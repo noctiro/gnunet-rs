@@ -69,6 +69,24 @@ fn policy() -> Limits {
 }
 
 #[test]
+fn challenge_hashes_the_signed_counter_and_commitments_in_wire_order() {
+    let mut ciphertext = [1; 516];
+    ciphertext[..4].copy_from_slice(&(-1_i32).to_be_bytes());
+    let fields = FairCommitments {
+        ciphertext: &ciphertext,
+        h: &[2; 128],
+        t1: &[3; 128],
+        t2: &[4; 512],
+    };
+    // SHA-512 of the four concatenated wire fields, starting with ff ff ff ff.
+    let expected = crypto_bigint::U512::from_be_hex(concat!(
+        "23bc341c091422d80f1e808fef9a1930cbd47f408b1ec4b8a51e7f10d4c5daf8",
+        "de47cb90f2fa17903fa31efe2d4a03da2542b3539b1667b5ab2a3111ddc43b24",
+    ));
+    assert_eq!(crate::fair::challenge(&fields), expected);
+}
+
+#[test]
 fn actual_representable_transcript_passes_the_existing_independent_equations() -> Result<(), Error>
 {
     let group = Group::new()?;
@@ -94,7 +112,8 @@ fn actual_representable_transcript_passes_the_existing_independent_equations() -
     check(fields.h().map_err(Error::Source)? == &group.generator().to_bytes())?;
     check(fields.t1().map_err(Error::Source)? == &crate::Subgroup::identity().to_bytes())?;
     check(fields.ciphertext().map_err(Error::Source)?[..4] == [0; 4])?;
-    let digest = gnunet_crypto::hash512(&proof[..1284]);
+    use sha2::{Digest, Sha512};
+    let digest: [u8; 64] = Sha512::digest(&proof[..1284]).into();
     check(
         fields.z().map_err(Error::Source)?[..64] == [0; 64]
             && fields.z().map_err(Error::Source)?[64..] == digest,

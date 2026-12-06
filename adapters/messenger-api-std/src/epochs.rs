@@ -70,15 +70,14 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     ) -> Result<Operation<'a>, Error> {
         let (now, span) = self.admission(timeout)?;
         let (_, source, epoch, member) = self.sending(room)?;
-        let operation = self.core.prepare_announcement(
-            source,
-            member,
-            id,
-            micros(lifetime)?,
-            &mut self.entropy,
-            now,
-            span.logical,
+        let timing = domain::AnnouncementTiming::new(
+            gnunet_types::AbsoluteTime::from_micros(now),
+            gnunet_types::AbsoluteTime::from_micros(span.logical),
+            gnunet_types::RelativeTime::from_micros(micros(lifetime)?),
         )?;
+        let operation =
+            self.core
+                .prepare_announcement(source, member, id, timing, &mut self.entropy)?;
         self.record_job(room, source, epoch, operation, span, Intent::User)?;
         Ok(operation)
     }

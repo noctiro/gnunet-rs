@@ -1,8 +1,9 @@
 import os,sys,json,subprocess,shutil,hashlib,argparse
 from pathlib import Path
 sys.dont_write_bytecode=True
-sys.path.insert(0,str(Path(__file__).resolve().parent))
-from normal_reference import load,compile_probe
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/reference"))
+from arm_reference import load_with_builder_identity as load, compile_diagnostic_probe as compile_probe
 from _common import sha,require_disjoint_output
 from validation import validate_configuration_locale
 BASE=Path(__file__).resolve().parents[1];p=argparse.ArgumentParser()
@@ -12,7 +13,7 @@ o=require_disjoint_output(o,[BASE,a.repo,a.source,a.reference.resolve().parent,a
 if o.exists():raise SystemExit('fresh output required')
 o.mkdir(parents=True)
 repo=a.repo.resolve();source=a.source.resolve();reference=a.reference.resolve();library=a.library.resolve();r,normal=load(reference,source,repo);tools=Path(__file__).resolve().parent
-inputs={str(path):sha(path) for path in [Path(__file__),Path(__file__).with_name('normal_reference.py'),library,BASE/'reference/configuration_locale.c',a.rust.resolve()]}
+inputs={str(path):sha(path) for path in [Path(__file__),library,BASE/'reference/configuration_locale.c',a.rust.resolve()]}
 (out_blobs:=o/'blobs').mkdir()
 for name,digest in inputs.items():shutil.copyfile(name,out_blobs/digest)
 rust=o/'rust-observer';shutil.copy2(a.rust.resolve(),rust);c=o/'normal-observer';compiled=compile_probe(BASE/'reference/configuration_locale.c',c,r,strict_fixture=True);catalogs=o/'owned-empty-catalogs';catalogs.mkdir();actors={str(x):sha(x) for x in [rust,c]}

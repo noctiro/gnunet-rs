@@ -8,6 +8,11 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
+    inputs:
+      require-release:
+        description: Require strict external conformance and verified desktop packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,20 +21,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: '0'
-  CARGO_BUILD_JOBS: '2'
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-  RUSTDOCFLAGS: -D warnings
-  PYTHONDONTWRITEBYTECODE: '1'
-  PYTHONOPTIMIZE: ''
-
 jobs:
   security:
     name: Supply chain security
     uses: ./.github/workflows/security.yml
+
+  profiles:
+    uses: ./.github/workflows/desktop-profiles.yml
 
   checks:
     name: Source policies and formatting
@@ -46,6 +44,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
       - uses: ./.github/actions/setup-rust
+        with:
+          verification: 'true'
       - run: cargo xtask verify source --log-dir target/ci/source
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -64,7 +64,7 @@ jobs:
           - { os: ubuntu-24.04, python: '3.11' }
           - { os: macos-15, python: '3.14' }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     env:
       TMPDIR: /tmp
     steps:
@@ -74,7 +74,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python3 -B tools/check_tools.py
+      - name: Set up the pinned Cargo for manifest comparison
+        run: sh tools/ci/setup-rust.sh
+      - run: env -u PYTHONOPTIMIZE python3 -B tools/check_tools.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -83,66 +85,77 @@ jobs:
           retention-days: 7
 
   native:
-    needs: checks
-    name: Native workspace (${{ matrix.host }})
+    needs: [checks, profiles]
+    name: Native workspace (${{ matrix.name }})
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, host: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, host: aarch64-unknown-linux-gnu }
-          - { os: macos-15-intel, host: x86_64-apple-darwin }
-          - { os: macos-15, host: aarch64-apple-darwin }
-          - { os: windows-2025, host: x86_64-pc-windows-msvc }
-          - { os: windows-11-arm, host: aarch64-pc-windows-msvc }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+      matrix: ${{ fromJSON(needs.profiles.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    # Leave time outside each phase for toolchain setup and failure artifacts.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
+        if: matrix.system != 'FreeBSD'
+        id: rust
         with:
-          host: ${{ matrix.host }}
-      - run: cargo xtask verify native --log-dir target/ci/native
-        env:
+          host: ${{ matrix.target }}
+          verification: 'true'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.system == 'Windows'
+        with:
+          python-version: '3.14'
+          architecture: ${{ matrix.machine == 'aarch64' && 'arm64' || 'x64' }}
+      - name: Check Windows desktop packaging and Cargo tools
+        if: matrix.system == 'Windows'
+        timeout-minutes: 5
+        run: python -B tools/check_tools.py --group desktop
+      - name: Check Apple DNS Proxy routes and configuration
+        if: matrix.system == 'Darwin'
+        run: |
+          xcrun swiftc -j1 -parse-as-library \
+            adapters/apple-dns-proxy/src/tcp/endpoint_interface.swift \
+            adapters/apple-dns-proxy/tests/site_tcp_endpoint.swift -o "$RUNNER_TEMP/site-tcp-endpoint"
+          "$RUNNER_TEMP/site-tcp-endpoint"
+          xcrun swiftc -j1 -swift-version 6 -parse-as-library \
+            platform/apple/Sources/GNUnetNode/DnsProxyConfiguration.swift \
+            tests/native-fixtures/apple-dns/startup_configuration.swift -o "$RUNNER_TEMP/dns-startup-configuration"
+          "$RUNNER_TEMP/dns-startup-configuration"
+      - name: Check native feature profiles, Clippy and rustdoc
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        timeout-minutes: 50
+        run: cargo xtask verify native-checks --log-dir target/ci/native
+        env: &native_environment
           # Keep Darwin paths short without using /tmp's final symlink.
           TMPDIR: ${{ runner.os == 'Windows' && runner.temp || runner.os == 'macOS' && '/private/tmp' || '/tmp' }}
-          # Bound peak compiler and linker memory on hosted Windows runners.
-          CARGO_BUILD_JOBS: ${{ runner.os == 'Windows' && '1' || '2' }}
+          # Link the DNS proxy's Swift overlay against the system Swift runtime.
+          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '15.0' || '' }}
           # GNU ld overflows CALL26 relocations in the large FS test executable.
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: native-logs-${{ matrix.host }}
-          path: target/ci/native
-          if-no-files-found: ignore
-          retention-days: 7
-
-  freebsd:
-    needs: checks
-    name: Native workspace (FreeBSD ${{ matrix.release }} x86_64)
-    strategy:
-      fail-fast: false
-      matrix:
-        release: ['14.5', '15.1']
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Run native workspace tests
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        timeout-minutes: 80
+        run: cargo xtask verify test --log-dir target/ci/native
+        env: *native_environment
       - uses: ./.github/actions/freebsd-vm
+        if: matrix.system == 'FreeBSD'
+        timeout-minutes: 130
         with:
           release: ${{ matrix.release }}
+          arch: ${{ matrix.machine }}
+          host: ${{ matrix.target }}
           workload: native
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
+        if: ${{ !success() }}
+        timeout-minutes: 5
         with:
-          name: freebsd-logs-${{ matrix.release }}-x86_64
-          path: target/ci/freebsd
+          name: native-logs-${{ matrix.name }}
+          path: |
+            ${{ matrix.system == 'FreeBSD' && 'target/ci/freebsd' || 'target/ci/native' }}
+            target/tool-controls
           if-no-files-found: ignore
           retention-days: 7
 
@@ -157,7 +170,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
         with:
-          targets: thumbv6m-none-eabi, thumbv7em-none-eabi, riscv32imac-unknown-none-elf
+          verification: 'true'
+      - name: Install the embedded verification targets
+        run: xargs rustup target add -- < tests/embedded/targets.txt
       - run: cargo xtask verify embedded --log-dir target/ci/embedded
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -167,411 +182,88 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  android-sdk:
+  postgres:
+    name: PostgreSQL storage
     needs: checks
-    name: Node SDK (Android)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
+    services:
+      store:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: gnunet_test
+          POSTGRES_PASSWORD: gnunet-test
+          POSTGRES_DB: gnunet_storage_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U gnunet_test -d gnunet_storage_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Read the Android Rust targets
-        id: android-profile
-        shell: bash
-        run: |
-          targets=$(bash platform/android/tools/build-sdk.sh --rust-targets)
-          printf 'targets=%s\n' "$(paste -sd, - <<< "$targets")" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-rust
-        with:
-          targets: ${{ steps.android-profile.outputs.targets }}
-      - name: Install the Android native SDK profile
-        shell: bash
-        run: |
-          export JAVA_HOME="$JAVA_HOME_17_X64"
-          printf 'JAVA_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
-          printf '%s/bin\n' "$JAVA_HOME" >> "$GITHUB_PATH"
-          logs="$PWD/target/ci/node-sdk-android"
-          mkdir -p "$logs"
-          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          sdk_packages=$(bash platform/android/tools/build-sdk.sh --sdk-packages)
-          mapfile -t packages <<< "$sdk_packages"
-          "$sdkmanager" --install "${packages[@]}" emulator </dev/null 2>&1 | tee "$logs/sdk-install.log"
-      - name: Enable acceleration for the managed Android emulator
-        shell: bash
-        run: |
-          test -c /dev/kvm
-          sudo chown "$(id -u)" /dev/kvm
-          "$ANDROID_HOME/emulator/emulator" -accel-check
-      - name: Package the Android SDK and exercise its Maven consumer
-        shell: bash
+      - name: Exercise storage and transaction settlement
         env:
-          GNUNET_ANDROID_OUTPUT: ${{ github.workspace }}/target/ci/node-sdk-android
-          GNUNET_ANDROID_BUILD_JOBS: ${{ env.CARGO_BUILD_JOBS }}
-        run: bash platform/android/tools/build-sdk.sh --verify-consumer-runtime
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: node-sdk-android
-          path: |
-            target/ci/node-sdk-android/gnunet-node-android.aar
-            target/ci/node-sdk-android/gnunet-node-android-maven.zip
-            target/ci/node-sdk-android/artifact.json
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: node-sdk-android-test-results
-          path: target/ci/node-sdk-android/build.*/consumer/build/outputs/androidTest-results/managedDevice
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: node-sdk-android-logs
-          path: |
-            target/ci/node-sdk-android/*.log
-            target/ci/node-sdk-android/build.*/logs/*.log
-            target/ci/node-sdk-android/build.*/logs/*.libs
-          if-no-files-found: ignore
-          retention-days: 7
+          GNUNET_TEST_POSTGRES_DSN: postgres://gnunet_test:gnunet-test@127.0.0.1:${{ job.services.store.ports['5432'] }}/gnunet_storage_test?sslmode=disable
+        run: |
+          cargo test --locked -p gnunet-postgres-host --test session -- --ignored
+          cargo test --locked -p gnunet-datastore-host --features postgres --test postgres -- --ignored
+          cargo test --locked -p gnunet-dht-service-host --features postgres --lib ::postgres:: -- --ignored
+          cargo test --locked -p gnunet-service-namecache --test normal_process -- --ignored
+          cargo test --locked -p gnunet-namestore-host --features postgres --test native postgres_batch_monitor_writer_lease_and_restart -- --ignored
 
-  ios-sdk:
-    name: Node SDK (iOS)
+  android-sdk:
+    name: Node SDK (Android)
     needs: checks
-    uses: ./.github/workflows/ios-sdk.yml
+    uses: ./.github/workflows/android-sdk.yml
+
+  apple-sdk:
+    name: Node SDK (Apple)
+    needs: checks
+    uses: ./.github/workflows/apple-sdk.yml
 
   openharmony-sdk:
     name: Node SDK (OpenHarmony)
     needs: checks
     uses: ./.github/workflows/openharmony-sdk.yml
 
-  reference:
+  official-reference:
+    name: Official GNUnet interoperability
     needs: checks
-    name: Pinned official C component and IPC reference
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      TMPDIR: /tmp
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-      - name: Set private reference paths
-        run: |
-          printf 'GNUNET_REFERENCE_SOURCE=%s/gnunet-reference\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          printf 'GNUNET_CONFIG_REFERENCE_SOURCE=%s/gnunet-config-reference\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Install independent reference tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential git python3 openssl
-      - name: Fetch and verify the fixed official release
-        run: |
-          release=$(python3 -B tools/reference/build_reference.py --print-target release)
-          revision=$(python3 -B tools/reference/build_reference.py --print-target revision)
-          git clone --depth 1 --branch "$release" https://git.gnunet.org/gnunet.git "$GNUNET_REFERENCE_SOURCE"
-          test "$(git -C "$GNUNET_REFERENCE_SOURCE" rev-parse HEAD)" = "$revision"
-          git -C "$GNUNET_REFERENCE_SOURCE" diff --exit-code HEAD --
-      - name: Fetch and verify the fixed configuration source
-        run: |
-          git init "$GNUNET_CONFIG_REFERENCE_SOURCE"
-          git -C "$GNUNET_CONFIG_REFERENCE_SOURCE" remote add origin https://git.gnunet.org/gnunet.git
-          git -C "$GNUNET_CONFIG_REFERENCE_SOURCE" fetch --depth 1 origin 7e0f9c3640310fd406fcf32c271ab583ef83d6c9
-          git -C "$GNUNET_CONFIG_REFERENCE_SOURCE" checkout --detach FETCH_HEAD
-          test "$(git -C "$GNUNET_CONFIG_REFERENCE_SOURCE" rev-parse HEAD)" = 7e0f9c3640310fd406fcf32c271ab583ef83d6c9
-          git -C "$GNUNET_CONFIG_REFERENCE_SOURCE" diff --exit-code HEAD --
-      - name: Run implemented official boundaries against the fixed reference
-        run: cargo xtask verify reference --log-dir target/ci/reference
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-reference-results
-          path: |
-            target/reference
-            target/ci/reference
-          if-no-files-found: warn
-          retention-days: 7
+    uses: ./.github/workflows/official-reference.yml
+    with:
+      compare-published: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
+      require-release: &release-mode ${{ startsWith(github.ref, 'refs/tags/v') || inputs.require-release == true }}
 
-  daemon-reference:
+  desktop-packages:
+    name: Desktop release packages
     needs: checks
-    name: Official C daemon interoperability
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      TMPDIR: /tmp
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-      - name: Set private reference paths
-        run: |
-          printf 'GNUNET_REFERENCE_SOURCE=%s/gnunet-daemon-reference\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          printf 'GNUNET_REFERENCE_BUILD=%s/gnunet-daemon-reference-build/build-result.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Install compiler and normal reference development dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y build-essential git curl gpg gpgv python3 python3-venv pkg-config gettext libltdl-dev libunistring-dev libsqlite3-dev libcurl4-gnutls-dev libgcrypt20-dev libgmp-dev libgnutls28-dev libidn2-dev
-          dpkg-query -W > "$RUNNER_TEMP/reference-system-packages.txt"
-      - name: Build fixed reference-only dependencies in a private prefix
-        id: reference_deps
-        run: python3 -B tools/reference/bootstrap_dependencies.py --output "$RUNNER_TEMP/gnunet-reference-dependencies" --jobs 4
-      - name: Build the native STATISTICS evidence participants
-        id: watch_actors
-        run: |
-          watch_tool=tools/external-contracts/statistics_watch_receipt.py
-          watch_build="$RUNNER_TEMP/gnunet-watch-rust"
-          service=$(python3 -B "$watch_tool" build-rust C-to-Rust --output "$watch_build")
-          client=$(python3 -B "$watch_tool" build-rust Rust-to-C --output "$watch_build")
-          printf 'GNUNET_WATCH_SERVICE=%s\nGNUNET_WATCH_CLIENT=%s\n' "$service" "$client" >> "$GITHUB_ENV"
-      - name: Fetch the pinned unmodified release and official submodule
-        run: |
-          release=$(python3 -B tools/reference/build_reference.py --print-target release)
-          revision=$(python3 -B tools/reference/build_reference.py --print-target revision)
-          git clone --depth 1 --branch "$release" https://git.gnunet.org/gnunet.git "$GNUNET_REFERENCE_SOURCE"
-          test "$(git -C "$GNUNET_REFERENCE_SOURCE" rev-parse HEAD)" = "$revision"
-          git -C "$GNUNET_REFERENCE_SOURCE" -c url.https://git.gnunet.org/.insteadOf=git://git.gnunet.org/ submodule update --init --recursive
-          git -C "$GNUNET_REFERENCE_SOURCE" diff --exit-code --ignore-submodules=none HEAD --
-      - name: Build upstream daemon reference programs
-        id: pinned_reference
-        run: |
-          python3 -B tools/reference/build_reference.py --source "$GNUNET_REFERENCE_SOURCE" \
-            --with-arm --with-nat --with-nat-test --with-nat-auto --with-resolver \
-            --output "$RUNNER_TEMP/gnunet-daemon-reference-build" \
-            --prefix "$RUNNER_TEMP/gnunet-daemon-reference-prefix" \
-            --deps-prefix "$RUNNER_TEMP/gnunet-reference-dependencies/prefix" \
-            --meson "$RUNNER_TEMP/gnunet-reference-dependencies/venv/bin/meson" \
-            --ninja "$RUNNER_TEMP/gnunet-reference-dependencies/venv/bin/ninja" --jobs 4
-      - name: Compare STATISTICS clients and daemons in both directions
-        run: cargo xtask verify daemon-reference --log-dir target/ci/daemon-reference
-      - name: Compare RESOLVER hosts lookups in both directions
-        if: ${{ !cancelled() && steps.pinned_reference.outcome == 'success' }}
-        env:
-          CARGO_TARGET_DIR: target/daemon-reference-build
-        run: |
-          cargo build --locked -p gnunet-resolver-command -p gnunet-service-resolver --bins
-          bin="$CARGO_TARGET_DIR/debug"
-          python3 -B tools/reference/resolver_daemons.py --reference "$GNUNET_REFERENCE_BUILD" \
-            --rust-client "$bin/gnunet-resolver" --rust-service "$bin/gnunet-service-resolver" \
-            --output target/ci/resolver-reference
-      - name: Compare ARM clients and daemons in both directions
-        if: ${{ !cancelled() && steps.pinned_reference.outcome == 'success' && steps.watch_actors.outcome == 'success' }}
-        env:
-          CARGO_TARGET_DIR: target/daemon-reference-build
-        run: |
-          cargo build --locked -p gnunet-arm-cli -p gnunet-service-arm -p gnunet-arm-host --bins
-          bin="$CARGO_TARGET_DIR/debug"
-          python3 -B tools/reference/arm_daemons.py --reference "$GNUNET_REFERENCE_BUILD" \
-            --rust-arm "$bin/gnunet-arm" --rust-service "$bin/gnunet-service-arm" \
-            --rust-helper "$bin/gnunet-arm-spawn-helper" --rust-statistics "$GNUNET_WATCH_SERVICE" \
-            --output target/ci/arm-reference
-      - name: Compare NAT registration in both directions
-        if: ${{ !cancelled() && steps.pinned_reference.outcome == 'success' }}
-        env:
-          CARGO_TARGET_DIR: target/daemon-reference-build
-        run: |
-          cargo build --locked -p gnunet-nat-cli -p gnunet-service-nat --bins
-          bin="$CARGO_TARGET_DIR/debug"
-          python3 -B tools/reference/nat_daemons.py --reference "$GNUNET_REFERENCE_BUILD" \
-            --rust-client "$bin/gnunet-nat" --rust-service "$bin/gnunet-service-nat" \
-            --output target/ci/nat-reference
-      - name: Compare direct NAT-TEST challenges in both directions
-        if: ${{ !cancelled() && steps.pinned_reference.outcome == 'success' }}
-        env:
-          CARGO_TARGET_DIR: target/daemon-reference-build
-        run: |
-          cargo build --locked -p gnunet-nat-auto-cli -p gnunet-nat-server -p gnunet-service-nat --bins
-          bin="$CARGO_TARGET_DIR/debug"
-          python3 -B tools/reference/nat_test.py --reference "$GNUNET_REFERENCE_BUILD" \
-            --rust-client "$bin/gnunet-nat-auto" --rust-service "$bin/gnunet-nat-server" \
-            --rust-nat "$bin/gnunet-service-nat" --output target/ci/nat-test-reference
-      - name: Compare Rust NAT-AUTO proposals against the upstream service
-        if: ${{ !cancelled() && steps.pinned_reference.outcome == 'success' }}
-        env:
-          CARGO_TARGET_DIR: target/daemon-reference-build
-        run: |
-          cargo build --locked -p gnunet-nat-auto-cli --bin gnunet-nat-auto
-          python3 -B tools/reference/nat_auto.py --reference "$GNUNET_REFERENCE_BUILD" \
-            --rust-client "$CARGO_TARGET_DIR/debug/gnunet-nat-auto" --output target/ci/nat-auto-reference
-      - name: Build STATISTICS from the signed GNU package
-        id: published_reference
-        if: ${{ !cancelled() && steps.reference_deps.outcome == 'success' && steps.watch_actors.outcome == 'success' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')) }}
-        run: |
-          builder=tools/reference/build_reference.py
-          published_inputs="$RUNNER_TEMP/gnunet-published-inputs"
-          published_build="$RUNNER_TEMP/gnunet-published-reference"
-          deps="$RUNNER_TEMP/gnunet-reference-dependencies"
-          mkdir -m 700 "$published_inputs"
-          for input in archive signature signing-key; do
-            url=$(python3 -B "$builder" --print-target "$input")
-            name=${url##*/}
-            if [ "$input" = signing-key ]; then name=release-key.asc; fi
-            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-              --max-time 90 --max-filesize 67108864 --output "$published_inputs/$name" "$url"
-          done
-          python3 -B "$builder" --published-inputs "$published_inputs" --output "$published_build" \
-            --prefix "$RUNNER_TEMP/gnunet-published-prefix" --deps-prefix "$deps/prefix" \
-            --meson "$deps/venv/bin/meson" --ninja "$deps/venv/bin/ninja" --jobs 4
-      - name: Capture and check STATISTICS WATCH and database exchange
-        if: ${{ !cancelled() && steps.watch_actors.outcome == 'success' && (steps.pinned_reference.outcome == 'success' || steps.published_reference.outcome == 'success') }}
-        env:
-          PINNED_READY: ${{ steps.pinned_reference.outcome == 'success' }}
-          PUBLISHED_READY: ${{ steps.published_reference.outcome == 'success' }}
-        shell: bash
-        run: |
-          harness=tools/reference/statistics_daemons.py
-          run_root="$RUNNER_TEMP/gnunet-statistics-runs"
-          watch_build="$RUNNER_TEMP/gnunet-watch-rust"
-          failed=0
-          watch_captures=() storage_captures=() source_args=() bundle_args=()
-          if [[ "$PINNED_READY" == true ]]; then
-            source_args=(--reference-source "$GNUNET_REFERENCE_SOURCE")
-          else
-            unset GNUNET_REFERENCE_SOURCE
-          fi
-          for origin in pinned published; do
-            case "$origin" in
-              pinned)
-                [[ "$PINNED_READY" == true ]] || continue
-                reference="$GNUNET_REFERENCE_BUILD" ;;
-              published)
-                [[ "$PUBLISHED_READY" == true ]] || continue
-                reference="$RUNNER_TEMP/gnunet-published-reference/build-result.json" ;;
-            esac
-            for direction in C-to-Rust Rust-to-C; do
-              case "$direction" in
-                C-to-Rust) watcher=(--rust-service "$GNUNET_WATCH_SERVICE") ;;
-                Rust-to-C) watcher=(--rust-statistics "$GNUNET_WATCH_CLIENT") ;;
-              esac
-              watch_run="$run_root/$origin/watch/$direction"
-              if python3 -B "$harness" --reference "$reference" "${watcher[@]}" \
-                --watch-initial "$direction" --capture-linux-images --output "$watch_run"; then
-                watch_captures+=(--capture "$direction" "$watch_run/result.json" "$watch_build/$direction/build-result.json")
-              else
-                failed=1
-              fi
-              storage_run="$run_root/$origin/storage/$direction"
-              if python3 -B "$harness" --reference "$reference" --rust-service "$GNUNET_WATCH_SERVICE" \
-                --storage-interchange "$direction" --output "$storage_run"; then
-                storage_captures+=(--run "$storage_run/result.json")
-              else
-                failed=1
-              fi
-            done
-          done
-          for profile in watch storage; do
-            case "$profile" in
-              watch)
-                ((${#watch_captures[@]} > 0)) || continue
-                assemble=(tools/external-contracts/statistics_watch_receipt.py assemble "${watch_captures[@]}") ;;
-              storage)
-                ((${#storage_captures[@]} > 0)) || continue
-                assemble=(tools/external-contracts/statistics_persistence_receipt.py "${storage_captures[@]}"
-                          --rust-build "$watch_build/C-to-Rust/build-result.json") ;;
-            esac
-            bundle="target/ci/statistics-$profile-evidence"
-            if python3 -B "${assemble[@]}" --evidence-root "$RUNNER_TEMP" \
-              "${source_args[@]}" --output "$bundle"; then
-              bundle_args+=(--evidence-bundle "$bundle")
-            else
-              failed=1
-            fi
-          done
-          if ((${#bundle_args[@]} > 0)); then
-            report=target/ci/statistics-release-report.json
-            if cargo xtask check-conformance "${bundle_args[@]}" > "$report"; then
-              jq -e --argjson pinned "$PINNED_READY" --argjson published "$PUBLISHED_READY" '
-                [.pending_evidence_slots[]
-                 | select(.adapter == "statistics-watch-initial-linux" or .adapter == "statistics-persistence-linux")
-                 | select(if has("published_release") then $published else $pinned end)]
-                | if length == 0 then true else error("Pending STATISTICS evidence slots: \(.)") end
-              ' "$report" || failed=1
-            else
-              failed=1
-            fi
-          fi
-          exit "$failed"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-statistics-daemon-reference-results
-          path: |
-            target/reference-daemons
-            target/ci/daemon-reference
-            target/ci/statistics-release-report.json
-            ${{ runner.temp }}/gnunet-statistics-runs/*/*/*/result.json
-            ${{ runner.temp }}/gnunet-watch-rust/*/cargo.stderr
-            ${{ runner.temp }}/gnunet-daemon-reference-build/*.json
-            ${{ runner.temp }}/gnunet-daemon-reference-build/*.log
-            ${{ runner.temp }}/gnunet-published-reference/*.json
-            ${{ runner.temp }}/gnunet-published-reference/*.log
-            ${{ runner.temp }}/gnunet-published-reference/publication/signature.log
-            ${{ runner.temp }}/gnunet-reference-dependencies/*.json
-            ${{ runner.temp }}/gnunet-reference-dependencies/*.log
-            ${{ runner.temp }}/reference-system-packages.txt
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-arm-daemon-reference-results
-          path: target/ci/arm-reference
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-resolver-daemon-reference-results
-          path: target/ci/resolver-reference
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-nat-registration-results
-          path: target/ci/nat-reference
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-nat-test-results
-          path: target/ci/nat-test-reference
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: official-nat-auto-results
-          path: target/ci/nat-auto-reference
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: statistics-storage-release-evidence
-          path: target/ci/statistics-storage-evidence
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: statistics-watch-release-evidence
-          path: target/ci/statistics-watch-evidence
-          if-no-files-found: warn
-          retention-days: 7
+    if: *release-mode
+    uses: ./.github/workflows/desktop-packages.yml
+
+  nixos:
+    name: NixOS packages
+    needs: checks
+    uses: ./.github/workflows/nixos.yml
 
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [checks, tools, native, freebsd, embedded, android-sdk, ios-sdk, openharmony-sdk, reference, daemon-reference, security]
+    needs: [checks, profiles, tools, native, embedded, postgres, android-sdk, apple-sdk, openharmony-sdk, official-reference, desktop-packages, nixos, security]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require every mandatory check to succeed
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
+          RELEASE_MODE: *release-mode
         run: |
           printf '%s\n' "$JOB_RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          printf '%s\n' "$JOB_RESULTS" | jq -e 'length > 0 and all(.[]; .result == "success")'
+          printf '%s\n' "$JOB_RESULTS" | jq -e --argjson release "$RELEASE_MODE" '
+            .["desktop-packages"].result == (if $release then "success" else "skipped" end)
+            and all(del(.["desktop-packages"])[]; .result == "success")
+          '

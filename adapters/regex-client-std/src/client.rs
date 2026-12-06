@@ -1,18 +1,21 @@
 //! One original registration intent; each physical MQ keeps its own write facts.
 use crate::{
-    Deadlines, End, EndCause, EndpointSource, Epoch, Error, Instance, Job, Limits, OwnedResult,
-    Progress, RelativeTime, ResultView, Submission, WriteId,
-    ipc::{Request, SearchResult, StringBytes},
+    Deadlines, End, EndCause, EndpointSource, Epoch, Error, Instance, Job, Limits, Progress,
+    RelativeTime, ResultView, Submission, WriteId,
+    ipc::{Request, StringBytes},
     scope::Scope,
 };
 use gnunet_client_host::channel::Channel;
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
-    framing::{Class, OwnedFrame},
+    framing::{Class, OwnedFrame, SharedFrame},
 };
 use gnunet_types::Error as ProtocolError;
 use std::{pin::Pin, sync::Arc};
 mod io;
+mod result;
+pub use result::OwnedResult;
+use result::ReadyResult;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mode {
     Announcement,
@@ -33,8 +36,7 @@ struct Client<'id> {
     deadlines: Deadlines,
     restoration_send_budget: Option<u64>,
     restoration_send_until: Option<u64>,
-    request: Option<OwnedFrame>,
-    source: Option<OwnedFrame>,
+    request: Option<SharedFrame>,
     total: usize,
     sent: usize,
     epoch: Option<Epoch<'id>>,
@@ -42,7 +44,7 @@ struct Client<'id> {
     written: bool,
     first_written: bool,
     ordinal: u64,
-    result_at: Option<u64>,
+    ready_result: Option<ReadyResult>,
     first_result: bool,
     grace: Option<u64>,
     alarm: Option<Pin<Box<Deadline>>>,
@@ -75,6 +77,8 @@ impl<'id> Client<'id> {
             .map_err(|_| ProtocolError::Capacity)?;
         bytes.resize(len, 0);
         request.encode(&mut bytes)?;
+        let request =
+            SharedFrame::try_new(OwnedFrame::new(bytes)).map_err(|rejected| rejected.reason)?;
         let channel = Channel::new(source, limits.framing())?;
         Ok(Self {
             scope: Scope::new(instance)?,
@@ -86,8 +90,7 @@ impl<'id> Client<'id> {
             restoration_send_budget: (deadlines.until == u64::MAX)
                 .then_some(deadlines.send_until - now),
             restoration_send_until: None,
-            request: Some(OwnedFrame::new(bytes)),
-            source: None,
+            request: Some(request),
             total: len,
             sent: 0,
             epoch: None,
@@ -95,7 +98,7 @@ impl<'id> Client<'id> {
             written: false,
             first_written: false,
             ordinal: 0,
-            result_at: None,
+            ready_result: None,
             first_result: false,
             grace: None,
             alarm: None,
@@ -125,10 +128,9 @@ impl<'id> Client<'id> {
         self.channel.close();
         self.closed = true;
         self.request = None;
-        self.source = None;
         self.alarm = None;
         self.alarm_at = None;
-        self.result_at = None;
+        self.ready_result = None;
         End {
             job: self.scope.job(),
             epoch: self.epoch,
@@ -159,10 +161,9 @@ impl<'id> Client<'id> {
             cause,
         };
         self.channel.detach();
-        self.source = None;
         // Until another physical attachment actually exists, preserve the last
         // source's queue/write receipt for cancel/deadline/stop observations.
-        self.result_at = None;
+        self.ready_result = None;
         self.alarm = None;
         self.alarm_at = None;
         self.read_first = false;
@@ -235,90 +236,22 @@ impl<'id> Client<'id> {
             return Ok(None);
         }
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
-        if self.source.is_none() {
-            self.source = Some(OwnedFrame::copy_from(
-                self.request.as_ref().ok_or(ProtocolError::Stale)?.bytes(),
-            )?);
-        }
-        let source = self.source.as_ref().ok_or(ProtocolError::Stale)?;
+        let request = self.request.as_ref().ok_or(ProtocolError::Stale)?;
         let frame = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
-        frame.reserve(source.len(), Class::Ordinary)?;
         let origin = Origin {
             epoch,
             job: self.scope.job(),
             write: self.scope.write(),
         };
-        let bytes = self.source.take().ok_or(ProtocolError::Stale)?;
-        if let Err(rejected) = frame.enqueue_owned(bytes, origin, Class::Ordinary) {
-            self.source = Some(rejected.value.0);
-            return Err(rejected.reason.into());
-        }
+        frame
+            .enqueue_frame(request.clone().into(), origin, Class::Ordinary)
+            .map_err(|rejected| rejected.reason)?;
         self.queued = true;
         Ok(Some(Progress::Queued {
             job: origin.job,
             epoch: origin.epoch,
             write: origin.write,
         }))
-    }
-    fn result(&self) -> Result<Option<ResultView<'_, 'id>>, Error> {
-        let Some(observed_at) = self.result_at else {
-            return Ok(None);
-        };
-        let frame = self
-            .channel
-            .framing()
-            .and_then(|frame| frame.frame())
-            .ok_or(ProtocolError::Stale)?;
-        Ok(Some(ResultView {
-            job: self.scope.job(),
-            epoch: self.epoch.ok_or(ProtocolError::Stale)?,
-            ordinal: self.ordinal,
-            observed_at,
-            result: SearchResult::decode(frame)?,
-        }))
-    }
-    fn release_result(&mut self) -> Result<(), Error> {
-        if self.result_at.is_none() {
-            return Err(ProtocolError::NotReady.into());
-        }
-        if !self
-            .channel
-            .framing_mut()
-            .ok_or(ProtocolError::Stale)?
-            .release_frame()
-        {
-            return Err(ProtocolError::Stale.into());
-        }
-        self.result_at = None;
-        Ok(())
-    }
-    fn take_result(&mut self) -> Result<Option<OwnedResult<'id>>, Error> {
-        let Some(view) = self.result()? else {
-            return Ok(None);
-        };
-        let len = view
-            .result
-            .get_path
-            .len()
-            .checked_add(view.result.put_path.len())
-            .ok_or(ProtocolError::Capacity)?;
-        let mut path = Vec::new();
-        path.try_reserve_exact(len)
-            .map_err(|_| ProtocolError::Capacity)?;
-        path.extend_from_slice(view.result.get_path);
-        path.extend_from_slice(view.result.put_path);
-        let owned = OwnedResult {
-            job: view.job,
-            epoch: view.epoch,
-            ordinal: view.ordinal,
-            observed_at: view.observed_at,
-            peer: view.result.peer,
-            path,
-            get_len: view.result.get_path.len(),
-        };
-        // Admission/allocation failure above leaves the original RX untouched.
-        self.release_result()?;
-        Ok(Some(owned))
     }
     fn stop_after_send(&mut self) -> Result<Option<End<'id>>, Error> {
         if self.closed {
@@ -346,7 +279,7 @@ impl<'id> Client<'id> {
             self.grace = Some(grace);
             // Suppress any already retained callback; no new RX occurs while
             // finishing the original suffix. No wire cancellation exists.
-            self.result_at = None;
+            self.ready_result = None;
             self.alarm = None;
             self.alarm_at = None;
         }
@@ -425,8 +358,8 @@ impl<'id> Search<'id> {
     pub fn result(&self) -> Result<Option<ResultView<'_, 'id>>, Error> {
         self.0.result()
     }
-    /// Copy combined GET/PUT paths once, then release the original RX. On
-    /// allocation failure the complete original frame remains available.
+    /// Move suitable receive storage or copy just the GET/PUT paths, then
+    /// release the original RX. Allocation failure leaves the result ready.
     pub fn take_result(&mut self) -> Result<Option<OwnedResult<'id>>, Error> {
         self.0.take_result()
     }

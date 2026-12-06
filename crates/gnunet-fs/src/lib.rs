@@ -68,7 +68,7 @@ impl Default for Limits {
 
 /// A content-hash key and exact file length. The URI carries both public hash
 /// values in key/query order; no actual content validation or I/O occurs here.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Content {
     /// SHA-512 hash-derived content encryption key.
     pub key: [u8; 64],
@@ -217,15 +217,15 @@ impl Location {
     }
 }
 
-/// One validated public FS URI. Variable-sized fields remain borrowed from the
-/// original input or caller-provided keyword list; no OS, allocator or C FFI.
+/// One typed FS URI view. Variable-sized fields borrow the original input or a
+/// caller-provided keyword list; canonical encoding checks representability.
 #[derive(Clone, Copy, Debug)]
 pub enum Uri<'a> {
     /// Content-hash-key file artifact.
     Content(Content),
     /// Signed-key-space namespace entry (the name itself is unsigned).
     Namespace(Namespace<'a>),
-    /// Keyword search artifact; no search is issued.
+    /// Keyword search terms. Only terms representable by KSK can be encoded.
     Keywords(Keywords<'a>),
     /// Verified peer placement claim.
     Location(Location),
@@ -291,8 +291,12 @@ impl<'a> Uri<'a> {
     }
     /// Exact number of bytes in the canonical C-compatible textual representation,
     /// without a terminating NUL. Noncanonical numeric suffixes are normalized.
-    /// Returns `InvalidInput` for an authenticated LOC timestamp that cannot be
-    /// expressed in whole seconds without changing the signed microseconds.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` if an authenticated LOC timestamp or a keyword
+    /// term cannot round-trip. KSK cannot express literal quotes, optional
+    /// empty labels or optional labels beginning with `+`. Returns `Overflow`
+    /// if the length does not fit in `usize`.
     pub fn encoded_len(self) -> Result<usize, Error> {
         let tail = match self {
             Self::Content(c) => 208 + decimal_len(c.size),
@@ -311,10 +315,11 @@ impl<'a> Uri<'a> {
         };
         tail.checked_add(PREFIX.len() + 4).ok_or(Error::Overflow)
     }
-    /// Write the complete URI after preflighting capacity, without a NUL terminator.
-    /// Any error leaves the output unchanged. LOC expiration uses whole seconds;
-    /// an authenticated wrapped timestamp that cannot retain its signature in
-    /// that representation is rejected with `InvalidInput` before writing.
+    /// Write the complete URI without a NUL terminator.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::encoded_len`] or `Capacity` if the
+    /// output is too short. Any error leaves the output unchanged.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
         let length = self.encoded_len()?;
         if output.len() < length {
@@ -325,11 +330,11 @@ impl<'a> Uri<'a> {
         match self {
             Self::Content(c) => {
                 w.put(b"chk/");
-                write_content(c, &mut w);
+                write_content(c, &mut w)?;
             }
             Self::Namespace(n) => {
                 w.put(b"sks/");
-                w.encoded(n.key.as_bytes());
+                w.encoded(n.key.as_bytes())?;
                 w.byte(b'/');
                 w.put(n.identifier);
             }
@@ -339,11 +344,11 @@ impl<'a> Uri<'a> {
             }
             Self::Location(l) => {
                 w.put(b"loc/");
-                write_content(l.content, &mut w);
+                write_content(l.content, &mut w)?;
                 w.byte(b'.');
-                w.encoded(l.peer.as_bytes());
+                w.encoded(l.peer.as_bytes())?;
                 w.byte(b'.');
-                w.encoded(l.signature.as_bytes());
+                w.encoded(l.signature.as_bytes())?;
                 w.byte(b'.');
                 w.decimal(l.expiration.as_micros() / 1_000_000);
             }
@@ -368,10 +373,11 @@ fn content(body: &[u8]) -> Result<Content, Error> {
         size: decimal(body.get(208..).ok_or(Error::Malformed)?)?,
     })
 }
-fn write_content(c: Content, w: &mut Writer<'_>) {
-    w.encoded(&c.key);
+fn write_content(c: Content, w: &mut Writer<'_>) -> Result<(), Error> {
+    w.encoded(&c.key)?;
     w.byte(b'.');
-    w.encoded(&c.query);
+    w.encoded(&c.query)?;
     w.byte(b'.');
     w.decimal(c.size);
+    Ok(())
 }

@@ -3,3 +3,5 @@
 #![forbid(unsafe_code)]
 /// Bounded native app/CADET ownership and real foreground scheduling.
 pub mod server;
+/// Checked configuration and native startup for SETU.
+pub mod startup;

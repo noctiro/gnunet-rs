@@ -1,8 +1,4 @@
 //! Real owned stream framing; no service dispatch or native process is simulated.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite actual IO and cursor invariants are asserted while IO setup errors propagate"
-)]
 use gnunet_arm_service_host::framed::{Error, FramedConnection, Received};
 use gnunet_service_runtime::connection::Connection;
 use std::{error::Error as StdError, future::poll_fn, task::Poll, time::Duration};
@@ -116,7 +112,7 @@ fn durable_fifo_and_mq_length_follow_partial_actual_write_attempts() -> Test {
         let (a, mut peer) = pair().await?;
         let mut io = FramedConnection::new(a, 64, 8, 2, 1)?;
         io.enqueue(&[0, 4, 0, 15])?;
-        io.enqueue(&[0, 4, 0, 15])?;
+        io.enqueue(&[0, 4, 0, 14])?;
         assert_eq!(io.mq_length(), 2);
         assert!(matches!(io.enqueue(&[0, 4, 0, 15]), Err(Error::Capacity)));
         assert_eq!(io.pending_bytes(), 8);
@@ -126,7 +122,13 @@ fn durable_fifo_and_mq_length_follow_partial_actual_write_attempts() -> Test {
         let mut byte = [0];
         peer.read_exact(&mut byte).await?;
         assert_eq!(byte, [0]);
-        // Canceling a pending outer caller retains the original offsets/envelopes.
+        for _ in 0..3 {
+            assert!(poll_fn(|cx| io.poll_send(cx)).await?);
+        }
+        assert_eq!(io.pending_bytes(), 4);
+        assert_eq!(io.mq_length(), 1, "the next frame has not attempted a send");
+        assert!(poll_fn(|cx| io.poll_send(cx)).await?);
+        assert_eq!(io.mq_length(), 0, "the new head is now in flight");
         while !io.tx_empty() {
             assert!(poll_fn(|cx| io.poll_send(cx)).await?);
         }
@@ -134,7 +136,7 @@ fn durable_fifo_and_mq_length_follow_partial_actual_write_attempts() -> Test {
         assert_eq!(io.pending_bytes(), 0);
         let mut rest = [0; 7];
         peer.read_exact(&mut rest).await?;
-        assert_eq!(rest, [4, 0, 15, 0, 4, 0, 15]);
+        assert_eq!(rest, [4, 0, 15, 0, 4, 0, 14]);
         Ok(())
     })
 }

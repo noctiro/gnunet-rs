@@ -246,7 +246,7 @@ fn completion_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::namestore::recordline::{Buffers, RecordFlags, RecordType};
+    use crate::namestore::recordline::{RecordFlags, RecordType, StoreBuffers};
 
     fn zone(owner: &str, byte: u8) -> Result<Zone> {
         let mut material = [byte; 36];
@@ -266,21 +266,21 @@ mod tests {
     #[test]
     fn packs_complete_sets_for_one_authority_into_a_bounded_frame() -> Result<()> {
         let zones = [zone("first", 3)?, zone("different", 4)?, zone("alias", 3)?];
-        let mut buffers = Buffers::new()?;
+        let mut buffers = StoreBuffers::new()?;
         let a = address_set("a", "first", 1)?;
         let b = address_set("b", "alias", 3)?;
-        let next_length = b.encode(&mut buffers)?;
-        let first_length = a.encode(&mut buffers)?;
-        let mut batch = Batch::new(2, first_length + next_length);
-        batch.stage(0, a, &buffers.sets[..first_length])?;
+        let next_length = b.encode(&mut buffers)?.len();
+        let first = a.encode(&mut buffers)?;
+        let mut batch = Batch::new(2, first.len() + next_length);
+        batch.stage(0, a, first)?;
         if batch.accepts(1, &zones, next_length)
             || batch.accepts(2, &zones, next_length + 1)
             || !batch.accepts(2, &zones, next_length)
         {
             return Err("batch admission did not respect authority and frame bounds".into());
         }
-        let length = b.encode(&mut buffers)?;
-        batch.stage(2, b, &buffers.sets[..length])?;
+        let next = b.encode(&mut buffers)?;
+        batch.stage(2, b, next)?;
         if !batch.full() || batch.zone != Some(0) || batch.records() != 2 {
             return Err("the completed batch has the wrong owner or record count".into());
         }

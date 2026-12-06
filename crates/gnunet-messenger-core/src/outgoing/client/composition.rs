@@ -1,67 +1,45 @@
-//! Client composition of private, group and key-control messages.
+//! Current member sends, including PRIVATE and SECRET composition.
 
-use crate::{engine::Core, graph::owner, recipient::MemberRecipient, *};
+use super::{AuthorStage, ClientAuthor, DraftAuthority, SigningDraft, SigningPosition};
+use crate::{
+    engine::Core,
+    graph::{epoch_kind, owner, owns, peer_kind},
+    recipient::MemberRecipient,
+    *,
+};
 use gnunet_types::Error as Fault;
 use wire::{body::Body, envelope::Kind};
 
-impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
-    /// Actual private-message composition for one real advertised recipient.
-    /// The caller owns bounded encrypted/plain scratch and real entropy.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "original source, member, crypto workspace and finite deadline remain explicit"
-    )]
-    pub fn prepare_private<const N: usize, const M: usize>(
-        &mut self,
-        source: Source<'id>,
-        member: MemberSession<'id>,
-        recipient: MemberSession<'id>,
-        body: Body<'_>,
-        encrypted: &mut SensitiveBuffer<N>,
-        scratch: &mut SensitiveBuffer<M>,
-        entropy: &mut impl crypto::Entropy,
-        now: u64,
-        deadline: u64,
-    ) -> Result<Operation<'id>, Error> {
-        self.prepare_private_profiled(
-            source,
-            member,
-            recipient,
-            body,
-            ShortLayout::same(self.profile),
-            encrypted,
-            scratch,
-            entropy,
-            now,
-            deadline,
-        )
-    }
-    /// Real recipient-specific short encoding, independent from this sender's
-    /// signed outer grammar and any later relay padding. Recipient/id/public
-    /// key remain exact raw protocol bytes, never byte-swapped by this method.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original source/member/recipient, explicit payload and bounded crypto owners stay separate"
-    )]
-    pub fn prepare_private_profiled<const N: usize, const M: usize>(
-        &mut self,
-        source: Source<'id>,
-        member: MemberSession<'id>,
+/// A single send bound to a joined member, the current room frontier and a
+/// finite signing deadline. The exclusive core borrow keeps these facts live
+/// until the send is queued or the composer is dropped.
+pub struct SendComposer<'core, 'id, const ROOMS: usize> {
+    core: &'core mut Core<'id, ROOMS>,
+    source: Source<'id>,
+    member: Slot,
+    public: PublicKey,
+    sender: ShortHash,
+    position: SigningPosition,
+    now: u64,
+    deadline: u64,
+}
+
+impl<'id, const ROOMS: usize> SendComposer<'_, 'id, ROOMS> {
+    /// Seal a PRIVATE body for an active member of this room and queue it for
+    /// signing. The short layout governs only the encrypted inner message.
+    pub fn private(
+        self,
         recipient: MemberSession<'id>,
         body: Body<'_>,
         payload: ShortLayout,
-        encrypted: &mut SensitiveBuffer<N>,
-        scratch: &mut SensitiveBuffer<M>,
         entropy: &mut impl crypto::Entropy,
-        now: u64,
-        deadline: u64,
     ) -> Result<Operation<'id>, Error> {
-        let (public, sender) = self.local_sender(source, member)?;
-        self.check_member(recipient)?;
-        if recipient.room != source.room {
+        self.core.check_member(recipient)?;
+        if recipient.room != self.source.room {
             return Err(Error::Permission);
         }
         let recipient = self
+            .core
             .rooms
             .get(recipient.room)?
             .sessions
@@ -71,203 +49,192 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         let attribution = MemberRecipient::new(owner(recipient), recipient.public);
         let (key, _) = crypto::EcdhePublic::decode_hpke(&recipient.hpke)?;
-        encrypted.seal_private_profiled(key, body, payload, scratch, entropy)?;
-        let result = self.queue_sign(
-            source,
-            Some(member),
-            Some(attribution),
-            public,
-            sender,
-            crypto::message::private_body(encrypted),
-            now,
-            deadline,
-        );
-        encrypted.clear();
-        result
+        let seal = crypto::message::PrivateSeal::new(key, body, payload)?;
+        let draft = self.draft([None; 2], Some(attribution));
+        self.core
+            .write_signing_draft(
+                self.source,
+                draft,
+                Kind::PRIVATE,
+                seal.encoded_len(),
+                |output| seal.seal_into(output, entropy).map_err(Error::from),
+            )
+            .map(|(operation, _)| operation)
     }
-    /// Encrypt only with an actual admitted current-epoch announcement key.
-    /// Group-subset identifiers cannot silently become whole-room SECRET keys.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "original source, member, crypto workspace and finite deadline remain explicit"
-    )]
-    pub fn prepare_secret<const N: usize, const M: usize>(
-        &mut self,
-        source: Source<'id>,
-        member: MemberSession<'id>,
-        body: Body<'_>,
-        encrypted: &mut SensitiveBuffer<N>,
-        scratch: &mut SensitiveBuffer<M>,
-        entropy: &mut impl crypto::Entropy,
-        now: u64,
-        deadline: u64,
-    ) -> Result<Operation<'id>, Error> {
-        self.prepare_secret_profiled(
-            source,
-            member,
-            body,
-            ShortLayout::same(self.profile),
-            encrypted,
-            scratch,
-            entropy,
-            now,
-            deadline,
-        )
-    }
-    /// Actually encrypt the selected epoch announcement using independent
-    /// plaintext encoders. The raw identifier and sender/recipient capabilities
-    /// are never normalized into this host's bitfield order.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Actual scoped providers and explicit plaintext profile require independent owners"
-    )]
-    pub fn prepare_secret_profiled<const N: usize, const M: usize>(
-        &mut self,
-        source: Source<'id>,
-        member: MemberSession<'id>,
+
+    /// Seal a SECRET body with the complete current epoch's whole-room
+    /// announcement key and write it into the admitted signing payload.
+    pub fn secret(
+        self,
         body: Body<'_>,
         payload: ShortLayout,
-        encrypted: &mut SensitiveBuffer<N>,
-        scratch: &mut SensitiveBuffer<M>,
         entropy: &mut impl crypto::Entropy,
-        now: u64,
-        deadline: u64,
     ) -> Result<Operation<'id>, Error> {
-        let (public, sender) = self.local_sender(source, member)?;
         if !crypto::message::permits_private(body.kind()) {
             return Err(Fault::InvalidInput.into());
         }
-        let row = self.rooms.get(source.room)?;
-        let epoch = row
-            .epochs
-            .get(row.find_epoch(&row.current_epoch).ok_or(Fault::NotReady)?)?;
-        let contact = row.sessions.get(member.slot)?.contact;
+        let draft = self.draft([None; 2], None);
+        let row = self.core.rooms.get(self.source.room)?;
+        let epoch_slot = row
+            .find_epoch(&self.position.epoch)
+            .ok_or(Fault::NotReady)?;
+        let epoch = row.epochs.get(epoch_slot)?;
+        let contact = row.sessions.get(self.member)?.contact;
         if !epoch.is_complete() || !row.epoch_has_member(epoch, contact) {
             return Err(Error::Permission);
         }
-        let group = epoch
-            .groups
-            .get(epoch.best_announcement.ok_or(Fault::NotReady)?)?;
+        let announcement = epoch.best_announcement.ok_or(Fault::NotReady)?;
+        let profile = self.core.profile;
+        let (publisher, epochs) = self.core.operation_room(self.source.room)?;
+        let group = epochs.get(epoch_slot)?.groups.get(announcement)?;
         if !group.valid
             || crate::epoch::identifier_order(group.identifier_order, &group.identifier).0
         {
             return Err(Error::Permission);
         }
-        encrypted.seal_secret_profiled(
-            &group.identifier,
-            group.key.as_ref().ok_or(Fault::NotReady)?,
-            body,
-            payload,
-            scratch,
-            entropy,
-        )?;
-        let encoded = Body::decode(Kind::SECRET, encrypted.expose(), self.profile)?;
-        let result = self.queue_sign(
-            source,
-            Some(member),
-            None,
-            public,
-            sender,
-            encoded,
-            now,
-            deadline,
-        );
-        encrypted.clear();
-        result
+        let key = group.key.as_ref().ok_or(Fault::NotReady)?;
+        let seal = crypto::message::SecretSeal::new(&group.identifier, key, body, payload)?;
+        draft
+            .write(
+                self.source.slot,
+                publisher,
+                Kind::SECRET,
+                seal.encoded_len(),
+                profile,
+                |output| Ok(seal.seal_into(output, entropy)?),
+            )
+            .map(|(operation, _)| operation)
     }
-    /// Create the exact official identifier bits from an explicit entropy port.
-    /// None means announcement(level0, group0); Some(level) means a group.
-    pub fn fresh_identifier(
+
+    fn queue(self, body: Body<'_>) -> Result<Operation<'id>, Error> {
+        let room = self.core.rooms.get(self.source.room)?;
+        let group_keys = self
+            .core
+            .group_keys_for_message(room, &self.position.epoch, body)?;
+        let draft = self.draft(group_keys, None);
+        self.core
+            .publish_signing_draft(self.source, draft, body)
+            .map(|(operation, _)| operation)
+    }
+
+    fn draft(
         &self,
-        level: Option<u32>,
-        entropy: &mut impl crypto::Entropy,
-    ) -> Result<ShortHash, Error> {
-        if level.is_some_and(|l| {
-            l >= usize::BITS
-                || l >= 128
-                || 1usize
-                    .checked_shl(l)
-                    .is_none_or(|n| n > self.limits.sessions_per_room)
-        }) {
-            return Err(Fault::InvalidInput.into());
-        }
-        let mut id = [0; 32];
-        entropy.fill(&mut id).map_err(|_| Fault::Entropy)?;
-        id[0] = match (self.profile.endian, level) {
-            (wire::profile::Endian::Little, Some(l)) => ((l as u8) << 1) | 1,
-            (wire::profile::Endian::Big, Some(l)) => (l as u8) | 0x80,
-            (_, None) => 0,
-        };
-        Ok(id)
-    }
-    /// Prepare the official AUTHORIZATION transfer for one admitted announcement
-    /// or group proposal, using the possessed target and wrapping-group keys.
-    ///
-    /// # Errors
-    /// Refuses stale epochs, invalid group relations, missing keys and original
-    /// member/source failures before queuing the signer operation.
-    pub fn prepare_authorization(
-        &mut self,
-        source: Source<'id>,
-        member: MemberSession<'id>,
-        identifier: ShortHash,
-        event: Hash,
-        now: u64,
-        deadline: u64,
-    ) -> Result<Operation<'id>, Error> {
-        self.local_sender(source, member)?;
-        let (authorization, expires) =
-            self.authorization_fields(source, member, identifier, event)?;
-        self.prepare_send(
-            source,
-            member,
-            authorization.body(),
-            now,
-            deadline.min(expires),
-        )
-    }
-    /// Compute and queue an actual key-authenticated revolution; receipt changes validity.
-    pub fn prepare_revolution(
-        &mut self,
-        source: Source<'id>,
-        member: MemberSession<'id>,
-        id: ShortHash,
-        entropy: &mut impl crypto::Entropy,
-        now: u64,
-        deadline: u64,
-    ) -> Result<Operation<'id>, Error> {
-        self.local_sender(source, member)?;
-        let row = self.rooms.get(source.room)?;
-        let e = row
-            .epochs
-            .get(row.find_epoch(&row.current_epoch).ok_or(Fault::NotReady)?)?;
-        let (_, g) = e
-            .groups
-            .iter()
-            .find(|(_, g)| g.identifier == id && g.valid)
-            .ok_or(Fault::NotReady)?;
-        let mut nonce = [0; 32];
-        entropy.fill(&mut nonce).map_err(|_| Fault::Entropy)?;
-        if e.nonces.iter().any(|n| n.value == nonce) {
-            return Err(Fault::Replay.into());
-        }
-        let zero = [0; 64];
-        let draft = Body::Revolution {
-            identifier: &id,
-            nonce: &nonce,
-            hmac: &zero,
-        };
-        let mac = crypto::group::message_mac(draft, g.key.as_ref().ok_or(Fault::NotReady)?)?;
-        self.prepare_send(
-            source,
-            member,
-            Body::Revolution {
-                identifier: &id,
-                nonce: &nonce,
-                hmac: &mac,
+        group_keys: [Option<Slot>; 2],
+        recipient: Option<MemberRecipient>,
+    ) -> SigningDraft {
+        SigningDraft {
+            authority: DraftAuthority::Client {
+                member: Some(self.member),
+                group_keys,
+                recipient,
             },
+            public: self.public,
+            sender: self.sender,
+            previous: self.position.previous,
+            epoch: self.position.epoch,
+            now: self.now,
+            deadline: self.deadline,
+        }
+    }
+}
+
+impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
+    /// Bind one encrypted send to a live local author before using entropy.
+    /// The composer borrows this core until it queues a message or is dropped.
+    pub fn compose_send(
+        &mut self,
+        source: Source<'id>,
+        member: MemberSession<'id>,
+        now: u64,
+        deadline: u64,
+    ) -> Result<SendComposer<'_, 'id, ROOMS>, Error> {
+        let author = self.local_author(source, member)?;
+        self.admit_current_send(author, now, deadline)
+    }
+
+    fn admit_current_send(
+        &mut self,
+        author: ClientAuthor<'id>,
+        now: u64,
+        deadline: u64,
+    ) -> Result<SendComposer<'_, 'id, ROOMS>, Error> {
+        let AuthorStage::Joined(member) = author.stage else {
+            return Err(Error::Permission);
+        };
+        let source = author.source;
+        if self.frontier_sync_required(self.event_room(source.room))? {
+            return Err(Fault::NotReady.into());
+        }
+        self.check_signing_draft(source, &author.public, now, deadline)?;
+        let room = self.rooms.get(source.room)?;
+        let position = SigningPosition {
+            previous: room.last_message,
+            epoch: room.current_epoch,
+        };
+        Ok(SendComposer {
+            core: self,
+            source,
+            member: member.slot,
+            public: author.public,
+            sender: author.sender,
+            position,
             now,
             deadline,
-        )
+        })
+    }
+
+    /// Prepare an actual member-owned message. Service/peer-generated kinds
+    /// require their separate actual signer port. Key-transfer producers should
+    /// use the dedicated preparation methods to bind actual possessed keys.
+    /// Key controls require their original epoch, groups and event references.
+    pub fn prepare_send(
+        &mut self,
+        source: Source<'id>,
+        member: MemberSession<'id>,
+        body: Body<'_>,
+        now: u64,
+        deadline: u64,
+    ) -> Result<Operation<'id>, Error> {
+        let author = self.local_author(source, member)?;
+        let row = self.rooms.get(source.room)?;
+        let session = row.sessions.get(member.slot)?;
+        if peer_kind(body.kind())
+            || matches!(
+                body,
+                Body::Join { .. } | Body::Private { .. } | Body::Secret { .. }
+            )
+        {
+            return Err(Error::Permission);
+        }
+        if let Body::Deletion { hash, .. } = body {
+            let target = row
+                .history
+                .get(row.find_node(hash).ok_or(Fault::NotFound)?)?;
+            if epoch_kind(target.kind) || !owns(session, target) {
+                return Err(Error::Permission);
+            }
+        }
+        if let Body::Group {
+            identifier,
+            initiator,
+            partner,
+            ..
+        } = body
+        {
+            let (group, level) = crate::epoch::identifier_order(self.profile.endian, identifier);
+            if !group {
+                return Err(Fault::InvalidInput.into());
+            }
+            let epoch = row.find_epoch(&row.current_epoch).ok_or(Fault::NotReady)?;
+            if row.group_proposal_position(epoch, identifier).is_ok() {
+                return Err(Fault::Conflict.into());
+            }
+            let parents = [
+                row.find_node(initiator).ok_or(Fault::NotReady)?,
+                row.find_node(partner).ok_or(Fault::NotReady)?,
+            ];
+            self.check_group_parents(source.room, epoch, level, parents, session.contact)?;
+        }
+        self.admit_current_send(author, now, deadline)?.queue(body)
     }
 }

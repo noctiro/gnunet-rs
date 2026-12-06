@@ -1,5 +1,5 @@
 //! Checked private graph bytes; official URI/metadata parsing stays authoritative.
-use super::{Error, Limits, Record};
+use super::{Error, Limits, Record, RecordMetadata};
 use gnunet_fs::{Uri, metadata};
 use gnunet_fs_codec::Inflate;
 #[derive(Clone, Copy)]
@@ -10,6 +10,30 @@ pub(super) struct Span {
 impl Span {
     pub fn get(self, body: &[u8]) -> &[u8] {
         &body[self.start as usize..self.end as usize]
+    }
+}
+impl RecordMetadata<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Selected(plan) => plan.report().wire_bytes,
+            Self::Encoded(bytes) => bytes.len(),
+        }
+    }
+
+    fn append(self, output: &mut Vec<u8>) -> Result<(), Error> {
+        match self {
+            Self::Encoded(bytes) => put_blob(output, bytes),
+            Self::Selected(plan) => {
+                let len = self.len();
+                output.extend_from_slice(
+                    &u32::try_from(len).map_err(|_| Error::Limit)?.to_be_bytes(),
+                );
+                let start = output.len();
+                output.resize(start + len, 0);
+                plan.write(&mut output[start..])?;
+                Ok(())
+            }
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -80,7 +104,7 @@ fn encode_origin(
     record.uri.encode(&mut bytes[start..])?;
     bytes.push(u8::from(record.metadata.is_some()));
     if let Some(value) = record.metadata {
-        put_blob(&mut bytes, value)?;
+        value.append(&mut bytes)?;
     }
     let index = decode(&bytes)?;
     Ok((bytes, index))

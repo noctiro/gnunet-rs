@@ -1,71 +1,64 @@
 //! Client-only signing, key providers and original native operations.
 
-use super::{DraftAuthority, SigningDraft};
-use crate::{
-    engine::Core,
-    graph::{epoch_kind, owns, peer_kind},
-    recipient::MemberRecipient,
-    state::*,
-    *,
-};
+use super::{DraftAuthority, SigningDraft, SigningPosition};
+use crate::{engine::Core, graph::owns, recipient::MemberRecipient, state::*, *};
 use gnunet_types::Error as Fault;
 use wire::{body::Body, envelope::Kind};
 
 mod composition;
+pub use composition::SendComposer;
 mod providers;
 
-impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "original source, member, crypto workspace and finite deadline remain explicit"
-    )]
-    fn queue_sign(
-        &mut self,
-        source: Source<'id>,
-        member: Option<MemberSession<'id>>,
-        recipient: Option<MemberRecipient>,
-        public: PublicKey,
-        sender: ShortHash,
-        body: Body<'_>,
-        now: u64,
-        deadline: u64,
-    ) -> Result<Operation<'id>, Error> {
-        self.check_source(source)?;
-        let room = self.rooms.get(source.room)?;
-        if self.frontier_sync_required(self.event_room(source.room))? {
-            return Err(Fault::NotReady.into());
-        }
-        let position = crate::key_controls::SigningPosition {
-            previous: room.last_message,
-            epoch: room.current_epoch,
-        };
-        self.queue_sign_at(
-            source, member, recipient, public, sender, body, position, now, deadline,
-        )
+enum AuthorStage<'id> {
+    Joining,
+    Joined(MemberSession<'id>),
+}
+
+/// The source and sender bound at client signing admission.
+pub(crate) struct ClientAuthor<'id> {
+    source: Source<'id>,
+    stage: AuthorStage<'id>,
+    public: PublicKey,
+    sender: ShortHash,
+}
+
+impl<'id> ClientAuthor<'id> {
+    pub(crate) const fn source(&self) -> Source<'id> {
+        self.source
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original signing authority, exact causal position and finite lifetime are independent"
-    )]
+}
+
+impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     pub(crate) fn queue_sign_at(
         &mut self,
-        source: Source<'id>,
-        member: Option<MemberSession<'id>>,
+        author: ClientAuthor<'id>,
         recipient: Option<MemberRecipient>,
-        public: PublicKey,
-        sender: ShortHash,
         body: Body<'_>,
-        position: crate::key_controls::SigningPosition,
+        position: SigningPosition,
         now: u64,
         deadline: u64,
     ) -> Result<Operation<'id>, Error> {
+        let ClientAuthor {
+            source,
+            stage,
+            public,
+            sender,
+        } = author;
         self.check_signing_draft(source, &public, now, deadline)?;
         let room = self.rooms.get(source.room)?;
         if self.mode != Mode::Client || room.sources.get(source.slot)?.role != SourceRole::Client {
             return Err(Error::Permission);
         }
         let historical = position.epoch != room.current_epoch;
-        let bootstrap = self.bootstrap_position(source, member, public, sender, body, &position)?;
+        let member = match stage {
+            AuthorStage::Joining => {
+                self.check_bootstrap_position(source, public, sender, body, &position)?;
+                None
+            }
+            AuthorStage::Joined(member) if body.kind() != Kind::JOIN => Some(member),
+            AuthorStage::Joined(_) => return Err(Error::Permission),
+        };
+        let bootstrap = member.is_none();
         let scope = self.event_room(source.room);
         if self.rooms.get(source.room)?.frontier_control.is_some()
             || self.frontier_sync_in_flight(scope)?
@@ -82,8 +75,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             ) {
                 return Err(Error::Permission);
             }
-            let actual = self.local_sender(source, member.ok_or(Error::Permission)?)?;
-            if actual != (public, sender) || position.previous != position.epoch {
+            if member.is_none() || position.previous != position.epoch {
                 return Err(Error::Permission);
             }
             self.reserve_frontier_scratch(source.room)?;
@@ -125,12 +117,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 },
                 public,
                 sender,
-                body,
                 previous: position.previous,
                 epoch: position.epoch,
                 now,
                 deadline,
             },
+            body,
         )?;
         if bootstrap {
             self.rooms
@@ -182,85 +174,24 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let public = row.local_public.ok_or(Fault::NotReady)?;
         let sender = s.member_id.ok_or(Fault::NotReady)?;
         let epoch = row.current_epoch;
-        let position = crate::key_controls::SigningPosition {
+        let position = SigningPosition {
             previous: row.last_message,
             epoch,
         };
         self.queue_sign_at(
-            source,
+            ClientAuthor {
+                source,
+                stage: AuthorStage::Joining,
+                public,
+                sender,
+            },
             None,
-            None,
-            public,
-            sender,
             Body::Join {
                 epoch: &epoch,
                 public_key: wire::PublicKey::new(&public)?,
                 hpke_key: wire::keys::HpkePublicKey::new(&hpke)?,
             },
             position,
-            now,
-            deadline,
-        )
-    }
-    /// Prepare an actual member-owned message. Service/peer-generated kinds
-    /// require their separate actual signer port. Key-transfer producers should
-    /// use the dedicated preparation methods to bind actual possessed keys.
-    /// Key controls require their original epoch, groups and event references.
-    pub fn prepare_send(
-        &mut self,
-        source: Source<'id>,
-        member: MemberSession<'id>,
-        body: Body<'_>,
-        now: u64,
-        deadline: u64,
-    ) -> Result<Operation<'id>, Error> {
-        let (public, sender) = self.local_sender(source, member)?;
-        let row = self.rooms.get(source.room)?;
-        let session = row.sessions.get(member.slot)?;
-        if peer_kind(body.kind())
-            || matches!(
-                body,
-                Body::Join { .. } | Body::Private { .. } | Body::Secret { .. }
-            )
-        {
-            return Err(Error::Permission);
-        }
-        if let Body::Deletion { hash, .. } = body {
-            let target = row
-                .history
-                .get(row.find_node(hash).ok_or(Fault::NotFound)?)?;
-            if epoch_kind(target.kind) || !owns(session, target) {
-                return Err(Error::Permission);
-            }
-        }
-        if let Body::Group {
-            identifier,
-            initiator,
-            partner,
-            ..
-        } = body
-        {
-            let (group, level) = crate::epoch::identifier_order(self.profile.endian, identifier);
-            if !group {
-                return Err(Fault::InvalidInput.into());
-            }
-            let epoch = row.find_epoch(&row.current_epoch).ok_or(Fault::NotReady)?;
-            if row.group_proposal_position(epoch, identifier).is_ok() {
-                return Err(Fault::Conflict.into());
-            }
-            let parents = [
-                row.find_node(initiator).ok_or(Fault::NotReady)?,
-                row.find_node(partner).ok_or(Fault::NotReady)?,
-            ];
-            self.check_group_parents(source.room, epoch, level, parents, session.contact)?;
-        }
-        self.queue_sign(
-            source,
-            Some(member),
-            None,
-            public,
-            sender,
-            body,
             now,
             deadline,
         )
@@ -345,12 +276,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 },
                 public,
                 sender,
-                body: Body::Request { hash: &hash },
                 previous,
                 epoch,
                 now,
                 deadline,
             },
+            Body::Request { hash: &hash },
         )
         .map(|(operation, _)| operation)
     }
@@ -437,6 +368,15 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         source: Source<'id>,
         member: MemberSession<'id>,
     ) -> Result<(PublicKey, ShortHash), Error> {
+        let author = self.local_author(source, member)?;
+        Ok((author.public, author.sender))
+    }
+
+    pub(crate) fn local_author(
+        &self,
+        source: Source<'id>,
+        member: MemberSession<'id>,
+    ) -> Result<ClientAuthor<'id>, Error> {
         if self.mode != Mode::Client {
             return Err(Error::Permission);
         }
@@ -460,7 +400,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             return Err(Error::Permission);
         }
-        Ok((m.public, m.id))
+        Ok(ClientAuthor {
+            source,
+            stage: AuthorStage::Joined(member),
+            public: m.public,
+            sender: m.id,
+        })
     }
     /// Withdraw this client room's local renewal timers when a higher owner
     /// drives its logical subscription intent. Signed interval/history facts and

@@ -132,10 +132,6 @@ fn installed_old_set_and_consensus_callbacks_keep_actual_no_group_contract() -> 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert both dispatch paths on the same preseeded Bloom group"
-)]
 fn wrapper_does_not_reuse_its_digest_for_the_nested_block() -> Result<(), Error> {
     let plugins = [Plugin::Consensus, Plugin::Test];
     let profile = NativeEndian::native();

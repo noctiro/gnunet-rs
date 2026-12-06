@@ -5,24 +5,34 @@ shared SERVICE listeners, native peer credentials and the process clock.
 
 ## Cache and persistence
 
-`Server::new` selects a memory cache. `Server::new_persistent` acquires the sole
-writer lease for a private directory and restores structurally valid, unexpired
-query records before the caller signals readiness. The file backend stores one
-opaque encrypted block per query, synchronizes each replacement file before
-atomic publication and synchronizes directory changes where the platform supports
-that barrier. Recovery moves structurally checked file buffers into the cache. Windows
-supports normal restart recovery with native file flush and rename operations.
+`Server::open` takes the caller's explicit `Backend` selection. It acquires the
+writer lease and loads the bounded cache for persistent backends. A caller with
+an existing memory cache can hand it to `Server::new`. `LocalStorage::Flat`
+keeps the latest write per query in memory. On normal close it streams the current blocks into
+one private file, synchronizes it before atomic replacement, and synchronizes
+directory changes where the platform supports that barrier. After an abrupt
+stop, the last published file remains the recovery point.
+`LocalStorage::Sqlite` (feature `sqlite`) uses the shared exclusive connection
+and updates rows within transactions. `Backend::Postgres` (feature
+`postgres`) retains one advisory writer lease and one session. Both databases
+validate the persisted query and expiration against the decoded block.
+Malformed or oversized storage fails startup.
 
-Both backends derive query and expiration from the enclosed block and retain the
-greatest-expiring version. Lookups return the exact stored block and its expiry.
-Queued hits share compact cache buffers and keep their original bytes after a
-replacement or deletion. If a buffer has spare capacity, only the visible bytes
-are copied so the queue cannot pin more ciphertext than it charges.
-Consumers check the carried-key signature. Maintenance applies the strict
-`expiry < now` predicate using the process clock. The file worker selects
-and removes a bounded batch, then compacts the in-memory index. A sweep is
-rescheduled when no rows are expired at the sampled cutoff. The logical clock
-target survives a clock rollback.
+All backends derive query and expiration from the enclosed block. SQLite,
+PostgreSQL and the volatile backend retain the greatest-expiring version.
+After reserving reply credit, the cache can take the receive allocation for a
+large CACHE request. Its budget covers the whole backing, including the IPC
+prefix. If that backing does not fit, the cache copies only the ciphertext.
+Live hits return the exact stored block and its expiry. A queued hit can share
+the cache backing if it fits the queue's budget; otherwise it copies the visible
+bytes. It keeps its original bytes after cache replacement or deletion.
+Consumers check the carried-key signature and expiry. Lookup, recovery and
+periodic maintenance remove entries with `expiry < now` using the process
+clock. A lookup that finds an expired block returns the official empty reply
+after removal and, for SQLite and PostgreSQL, after its commit. This avoids
+serving that copy after a clock correction. The pinned C SQL lookup can return
+expired blocks until maintenance; the reply format is unchanged. SQLite and
+PostgreSQL sweep in bounded batches; memory and flat sweep in place.
 
 ## Interfaces and request lifetime
 
@@ -30,17 +40,20 @@ target survives a clock rollback.
 clock. `server::Limits` bounds admitted sources, framing, TX credits, syscall
 slices and source deadlines. The [normal service](../../apps/gnunet-service-namecache/README.md)
 maps its configuration onto the shared server across all supported platforms.
+`embedded::serve_embedded` binds one owner-only socket in an existing private
+directory and announces readiness after storage recovery. The node supplies
+the clock and storage and keeps the driver alive through shutdown.
 
 The host reserves reply credit before dispatch and keeps the original input
-deadline during output or storage waits. A blocking file operation owns the
-cache and writer lease until completion, and writes from the retained ciphertext.
-Source readiness and deadlines are indexed. Storage completion makes waiting
-requests eligible one at a time, and a completed write releases output credit.
-Socket I/O continues while the file operation runs. If storage fails, the host
-closes the sources and returns the error. A persistent change is acknowledged
-after its commit succeeds, on the original live connection.
+deadline during output or storage waits. One SQLite or PostgreSQL commit owns
+the cache and writer lease until completion, writing from the retained ciphertext.
+SQLite operations and flat-file recovery and close run on a blocking worker;
+PostgreSQL uses the current async runtime. Socket I/O continues during commits.
+Only a successful database commit is acknowledged on the original live
+connection. A failed or uncertain commit closes the sources and drops the cache
+and storage owner without retrying the write.
 
-The caller drives the server and closes the original sockets on shutdown.
-`finish_storage` collects the outcome of any final file operation. Soft
-shutdown drains complete input and queued output within the caller's grace.
-Cache memory, source queues and the pending file operation have separate bounds.
+The caller invokes `retire_storage` to close the original sockets, settle any
+outstanding commit and publish a changed flat file. Soft shutdown drains complete
+input and queued output within the caller's grace. Cache memory, source queues
+and the pending storage operation have separate bounds.

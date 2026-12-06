@@ -2,7 +2,7 @@
 use super::{Error, LookupResult, Outcome, worker::Query};
 use crate::{
     Bounds, Close, Value,
-    native::{Error as NativeError, Report},
+    dependencies::{Error as NativeError, Report},
 };
 use gnunet_gns::BoxSelector;
 use gnunet_types::Error as Fault;

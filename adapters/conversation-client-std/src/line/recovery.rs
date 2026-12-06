@@ -121,10 +121,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Source assertions exercise the actual SDK recovery gate; no native or crypto result is claimed"
-    )]
     fn unconfirmed_recovery_keeps_targets_and_retires_old_handles() -> Result<(), Error> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -187,10 +183,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Explicit source fixtures test actual phase/cause policy without socket, clock or protocol execution claims"
-    )]
     fn established_registration_never_renews_whole_or_revives_cancelled_intent() -> Result<(), Error>
     {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -245,10 +237,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The actual SDK must reject an expired retained target before constructing replacement native IO"
-    )]
     fn expired_unconfirmed_registration_cannot_start_again() -> Result<(), Error> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

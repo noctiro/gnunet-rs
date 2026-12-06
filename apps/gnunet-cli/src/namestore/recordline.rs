@@ -1,14 +1,18 @@
 //! Bounded standard record-line IO over the actual original native clients.
-use super::{DirectEndpoints, KEY_BYTES, Result, bytes, row, text};
+use super::{
+    DirectEndpoints, KEY_BYTES, Result, bytes,
+    record_text::{LINE_BYTES, LineRenderer, ValueParser, storage},
+    row, text,
+};
 use crate::control::Control;
 use gnunet::{
     clients::{identity, namestore as ns},
     gnsrecord::{self, RecordData, RecordFlags, RecordType},
     gnsrecord_text::{
-        self, Codec, Profile, Workspace,
+        Profile,
         recordline::{self, Line},
     },
-    idna,
+    wire::MAX_MESSAGE_SIZE,
 };
 use serde_json::json;
 use std::{
@@ -26,10 +30,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod batch;
 use batch::{Batch, Sender};
 
-const FRAME: usize = u16::MAX as usize;
-const TEXT: usize = 262140;
-const LINE: usize = TEXT + 512;
-const RECORDS: usize = FRAME / gnsrecord::RECORD_HEADER_LEN;
+const RECORDS: usize = MAX_MESSAGE_SIZE / gnsrecord::RECORD_HEADER_LEN;
 // Keep each frame within the native service's default admission limit.
 const MAX_BATCH_SETS: usize = 256;
 struct Settings {
@@ -138,12 +139,6 @@ impl Settings {
             endpoints,
         ))
     }
-}
-fn storage(size: usize) -> Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    bytes.try_reserve_exact(size)?;
-    bytes.resize(size, 0);
-    Ok(bytes)
 }
 // No detached reader. The original budget is checked after synchronous OS IO;
 // an individual blocked Read/Write is not advertised as preemptible.
@@ -257,104 +252,20 @@ fn summary(out: &mut impl Write, failure: &mut Failure, import: bool) {
         failure.diagnostic.get_or_insert(error);
     }
 }
-pub(super) struct Buffers {
-    stage: Zeroizing<Vec<u8>>,
-    names: Zeroizing<Vec<u8>>,
-    work: Zeroizing<Vec<u8>>,
-    value: Zeroizing<Vec<u8>>,
+struct StoreBuffers {
     wire: Zeroizing<Vec<u8>>,
     sets: Zeroizing<Vec<u8>>,
-    text: Zeroizing<Vec<u8>>,
-    group_text: Zeroizing<Vec<u8>>,
-    idna: idna::Workspace,
 }
-impl Buffers {
-    pub(super) fn new() -> Result<Self> {
+
+impl StoreBuffers {
+    fn new() -> Result<Self> {
         Ok(Self {
-            stage: storage(TEXT)?,
-            names: storage(1024)?,
-            work: storage(4096)?,
-            value: storage(FRAME)?,
-            wire: storage(FRAME)?,
-            sets: storage(FRAME)?,
-            text: storage(TEXT)?,
-            group_text: Zeroizing::new(Vec::new()),
-            idna: idna::Workspace::new(),
+            wire: storage(MAX_MESSAGE_SIZE)?,
+            sets: storage(MAX_MESSAGE_SIZE)?,
         })
     }
-    fn convert(&mut self, kind: RecordType, value: &str, profile: Profile) -> Result<usize> {
-        let backend = idna::Backend::new(
-            &mut self.idna,
-            idna::Limits::GNUNET,
-            idna::NativeProfile::Libunistring1_5Unicode18_0,
-        );
-        let mut codec = Codec::new(
-            &backend,
-            Workspace::new(&mut self.stage, &mut self.names, &mut self.work),
-            profile,
-            gnsrecord_text::Limits {
-                input_bytes: TEXT,
-                output_bytes: TEXT,
-                ..Default::default()
-            },
-        )?;
-        Ok(codec.string_to_value(kind, value, &mut self.value)?)
-    }
-
-    pub(super) fn parse_value(&mut self, kind: RecordType, value: &str) -> Result<&[u8]> {
-        let len = self.convert(kind, value, Profile::NATIVE_255)?;
-        Ok(&self.value[..len])
-    }
-
-    pub(super) fn display_value(&mut self, record: RecordData<'_>) -> Result<&str> {
-        let len = self.render_with(record, Profile::NATIVE_255, false)?;
-        Ok(std::str::from_utf8(&self.text[..len])?)
-    }
-
-    pub(super) fn recordline_value(&mut self, record: RecordData<'_>) -> Result<&str> {
-        let len = self.render(record, Profile::NATIVE_255)?;
-        Ok(std::str::from_utf8(&self.text[..len])?)
-    }
-
-    fn render(&mut self, record: RecordData<'_>, profile: Profile) -> Result<usize> {
-        self.render_with(record, profile, true)
-    }
-
-    fn render_with(
-        &mut self,
-        record: RecordData<'_>,
-        profile: Profile,
-        lossless: bool,
-    ) -> Result<usize> {
-        let backend = idna::Backend::new(
-            &mut self.idna,
-            idna::Limits::GNUNET,
-            idna::NativeProfile::Libunistring1_5Unicode18_0,
-        );
-        let mut codec = Codec::new(
-            &backend,
-            Workspace::new(&mut self.stage, &mut self.names, &mut self.work),
-            profile,
-            gnsrecord_text::Limits {
-                input_bytes: TEXT,
-                output_bytes: TEXT,
-                ..Default::default()
-            },
-        )?;
-        let n = codec.value_to_string(record.record_type, record.data, &mut self.text)?;
-        if !lossless {
-            return Ok(n);
-        }
-        // Some official string schemas stop at NUL. Such a producer value can
-        // be displayed, but must not silently lose its tail during a backup.
-        let text = std::str::from_utf8(&self.text[..n])?;
-        let m = codec.string_to_value(record.record_type, text, &mut self.value)?;
-        if self.value[..m] != *record.data {
-            return Err("record-line text cannot preserve the original binary value".into());
-        }
-        Ok(n)
-    }
 }
+
 struct Meta {
     start: usize,
     end: usize,
@@ -401,7 +312,7 @@ impl Group {
             .ok_or("record-line data overflow")?;
         if end
             .checked_add((self.records.len() + 1) * gnsrecord::RECORD_HEADER_LEN)
-            .is_none_or(|n| n > FRAME)
+            .is_none_or(|n| n > MAX_MESSAGE_SIZE)
         {
             return Err("record-line group exceeds one STORE frame".into());
         }
@@ -424,7 +335,7 @@ impl Group {
         });
         Ok(())
     }
-    fn encode(&self, buffers: &mut Buffers) -> Result<usize> {
+    fn encode<'a>(&self, buffers: &'a mut StoreBuffers) -> Result<&'a [u8]> {
         let mut records = Vec::new();
         records.try_reserve_exact(self.records.len())?;
         for m in &self.records {
@@ -435,7 +346,7 @@ impl Group {
                 data: &self.data[m.start..m.end],
             });
         }
-        let n = gnsrecord::serialize(&records[..self.records.len()], &mut buffers.wire)?;
+        let n = gnsrecord::serialize(&records, &mut buffers.wire)?;
         let set = ns::ipc::StoreSet {
             label: ns::ipc::CString::new(self.label.as_bytes())?,
             records: ns::ipc::Records::new(&buffers.wire[..n], self.records.len().try_into()?)?,
@@ -443,11 +354,12 @@ impl Group {
         };
         let n = set.encoded_len()?;
         if n.checked_add(ns::ipc::STORE_PREFIX + KEY_BYTES)
-            .is_none_or(|n| n > FRAME)
+            .is_none_or(|n| n > MAX_MESSAGE_SIZE)
         {
             return Err("complete record-line set cannot fit one original STORE frame".into());
         }
-        Ok(set.encode(&mut buffers.sets)?)
+        let len = set.encode(&mut buffers.sets)?;
+        Ok(&buffers.sets[..len])
     }
 }
 // The only read-ahead storage is owned and zeroized, like the current line.
@@ -479,7 +391,7 @@ impl<R: Read> Input<R> {
                 // Read at most the first offending byte at either cap. Reaching
                 // a cap never masquerades as a real EOF.
                 let allowance = (maximum.saturating_sub(*total) + 1)
-                    .min(LINE.saturating_sub(line.len()) + 1)
+                    .min(LINE_BYTES.saturating_sub(line.len()) + 1)
                     .min(self.chunk.len());
                 self.chunk.as_mut_slice().zeroize();
                 self.end = match self.reader.read(&mut self.chunk[..allowance]) {
@@ -499,7 +411,7 @@ impl<R: Read> Input<R> {
             if n > maximum.saturating_sub(*total) {
                 return Err("record-line complete input byte bound exceeded".into());
             }
-            if n > LINE.saturating_sub(line.len()) {
+            if n > LINE_BYTES.saturating_sub(line.len()) {
                 return Err("record-line physical line bound exceeded".into());
             }
             line.try_reserve(n)?;
@@ -684,7 +596,7 @@ async fn stage_group(
     settings: &Settings,
     identity: &ns::EndpointSource,
     zones: &mut Vec<Zone>,
-    buffers: &mut Buffers,
+    buffers: &mut StoreBuffers,
     batch: &mut Batch,
     sender: &mut Sender<'_, '_, impl Write>,
 ) -> Result<()> {
@@ -705,11 +617,11 @@ async fn stage_group(
         sender.failure,
     )
     .await?;
-    let length = group.encode(buffers)?;
-    if !batch.accepts(zone, zones, length) {
+    let bytes = group.encode(buffers)?;
+    if !batch.accepts(zone, zones, bytes.len()) {
         sender.flush(batch, zones).await?;
     }
-    batch.stage(zone, group, &buffers.sets[..length])?;
+    batch.stage(zone, group, bytes)?;
     sender.failure.report.staged_records = batch.records();
     if batch.full() {
         sender.flush(batch, zones).await?;
@@ -757,7 +669,8 @@ async fn import(
         let max_bytes =
             limits.frame_bytes.min(limits.source_bytes) - ns::ipc::STORE_PREFIX - KEY_BYTES;
         let mut batch = Batch::new(max_sets, max_bytes);
-        let mut buffers = Buffers::new()?;
+        let mut parser = ValueParser::new(settings.profile)?;
+        let mut buffers = StoreBuffers::new()?;
         let mut line = Zeroizing::new(Vec::new());
         let mut zones = Vec::new();
         let mut group: Option<Group> = None;
@@ -839,10 +752,10 @@ async fn import(
                     if sender.failure.report.converted_records == settings.records {
                         return Err("record-line record bound exceeded".into());
                     }
-                    let n = buffers.convert(record_type, value, settings.profile)?;
+                    let value = parser.parse(record_type, value)?;
                     sender.failure.report.converted_records += 1;
                     sender.failure.report.converted_unstaged = true;
-                    group.push(record_type, expiration_time, flags, &buffers.value[..n])?;
+                    group.push(record_type, expiration_time, flags, value)?;
                     sender.failure.report.converted_unstaged = false;
                     group.end_line = sender.failure.report.line;
                     sender.failure.report.staged_records = batch.records() + group.records.len();
@@ -857,8 +770,22 @@ async fn import(
     result
 }
 
+struct ExportBuffers {
+    renderer: LineRenderer,
+    group_text: Zeroizing<Vec<u8>>,
+}
+
+impl ExportBuffers {
+    fn new(profile: Profile) -> Result<Self> {
+        Ok(Self {
+            renderer: LineRenderer::new(profile)?,
+            group_text: Zeroizing::new(Vec::new()),
+        })
+    }
+}
+
 fn export_group(
-    buffers: &mut Buffers,
+    buffers: &mut ExportBuffers,
     label: &[u8],
     owner: &[u8],
     records: ns::ipc::Records<'_>,
@@ -869,20 +796,17 @@ fn export_group(
     if failure.report.exported_sets == settings.sets {
         return Err("record-line export set bound before actual END; incomplete".into());
     }
-    let label = std::str::from_utf8(label)?;
-    let owner = std::str::from_utf8(owner)?;
+    let header = buffers.renderer.header(label, owner)?;
     buffers.group_text.as_mut_slice().zeroize();
     buffers.group_text.clear();
-    let mut line = storage(LINE)?;
-    let n = recordline::format_header(label, owner, &mut line)?;
-    buffers.group_text.try_reserve(n)?;
-    buffers.group_text.extend_from_slice(&line[..n]);
+    buffers.group_text.try_reserve(header.len())?;
+    buffers.group_text.extend_from_slice(header);
     let mut count = 0;
     for record in records.records().iter() {
         let record = record?;
         // Iteration appends the apex nickname elsewhere. The public C exporter
         // excludes this synthetic NICK from replacement record sets.
-        if record.record_type == RecordType::NICK && label != "@" {
+        if record.record_type == RecordType::NICK && label != b"@" {
             continue;
         }
         if count == settings.records_per_set as u64 {
@@ -891,19 +815,11 @@ fn export_group(
         if failure.report.exported_records + count == settings.records {
             return Err("record-line export record bound; incomplete".into());
         }
-        let n = buffers.render(record, settings.profile)?;
-        let value = std::str::from_utf8(&buffers.text[..n])?;
-        let n = recordline::format_record(
-            record.record_type,
-            record.expiration_time,
-            record.flags,
-            value,
-            &mut line,
-        )?;
+        let line = buffers.renderer.record(record)?;
         let next = buffers
             .group_text
             .len()
-            .checked_add(n)
+            .checked_add(line.len())
             .ok_or("record-line output group overflow")?;
         if failure
             .report
@@ -913,8 +829,8 @@ fn export_group(
         {
             return Err("record-line complete output byte bound; incomplete".into());
         }
-        buffers.group_text.try_reserve(n)?;
-        buffers.group_text.extend_from_slice(&line[..n]);
+        buffers.group_text.try_reserve(line.len())?;
+        buffers.group_text.extend_from_slice(line);
         count += 1;
     }
     // Empty/synthetic-only groups are ignored by the public importer. Do not
@@ -1018,7 +934,7 @@ async fn export(
     )?;
     let original = iterator.operation();
     let result = async {
-        let mut buffers = Buffers::new()?;
+        let mut buffers = None;
         loop {
             match control.drive(iterator.drive(Some(control.hard()))).await? {
                 ns::Progress::Record {
@@ -1043,8 +959,12 @@ async fn export(
                             "record-line iterator returned a different private authority".into(),
                         );
                     }
+                    let buffers = match buffers {
+                        Some(ref mut buffers) => buffers,
+                        None => buffers.insert(ExportBuffers::new(settings.profile)?),
+                    };
                     export_group(
-                        &mut buffers,
+                        buffers,
                         label.bytes(),
                         &owner,
                         records,
@@ -1112,7 +1032,7 @@ pub(super) fn help(out: &mut impl Write) -> Result<()> {
     )?;
     writeln!(
         out,
-        "Record-line: <label>.<existing-ego-or-typed-public-key>: then indented TYPE EXPIRATION [pSrsC] VALUE. p=public, absent p=private; S=supplemental, r=relative microseconds, s=shadow, C=critical. Header-only groups are ignored. Import replaces each nonempty adjacent header group via one original atomic STORE; no whole-file transaction/replay. Export text goes to stdout, completion diagnostics to stderr; actual iterator END and exit0 are required. Export --filter U16 defaults0 (standard visibility; include-maintenance1/omit-private2). This is not a raw database backup. Returned maintenance/unknown flags and unrepresentable text fail rather than lose data. --timeout-ms default30000, --max-bytes default16777216 (input/import or output/export), --max-records/--max-sets default65536, --max-records-per-set default4095 (actual STORE frame may impose less), --max-egos default128, --record-profile native|little|big. Input lines<=262652 bytes; complete groups must fit one actual STORE frame; synchronous OS IO cannot be preempted."
+        "Record-line: <label>.<existing-ego-or-typed-public-key>: then indented TYPE EXPIRATION [pSrsC] VALUE. p=public, absent p=private; S=supplemental, r=relative microseconds, s=shadow, C=critical. Header-only groups are ignored. Import replaces each nonempty adjacent header group via one original atomic STORE; no whole-file transaction/replay. Export text goes to stdout, completion diagnostics to stderr; actual iterator END and exit0 are required. Export --filter U16 defaults0 (standard visibility; include-maintenance1/omit-private2). This is not a raw database backup. Returned maintenance/unknown flags and unrepresentable text fail rather than lose data. --timeout-ms default30000, --max-bytes default16777216 (input/import or output/export), --max-records/--max-sets default65536, --max-records-per-set default4095 (actual STORE frame may impose less), --max-egos default128, --record-profile native|little|big. Input lines<={LINE_BYTES} bytes; complete groups must fit one actual STORE frame; synchronous OS IO cannot be preempted."
     )?;
     Ok(())
 }
@@ -1221,6 +1141,67 @@ fn finish(failure: Failure) -> Result<()> {
     {
         Err(Box::new(failure))
     } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_reuses_scratch_without_emitting_a_lossy_group() -> Result<()> {
+        let settings = Settings::configured_input(NonZeroUsize::MIN);
+        let mut buffers = ExportBuffers::new(settings.profile)?;
+        let mut failure = Failure::default();
+        let mut output = Vec::new();
+        let address = RecordData {
+            expiration_time: 3_600_000_000,
+            record_type: RecordType::A,
+            flags: RecordFlags::PRIVATE.union(RecordFlags::RELATIVE_EXPIRATION),
+            data: &[192, 0, 2, 51],
+        };
+        let lossy = RecordData {
+            record_type: RecordType::TXT,
+            data: b"text\0tail",
+            ..address
+        };
+        let mut wire = [0; 128];
+        let len = gnsrecord::serialize(&[address, lossy], &mut wire)?;
+        let error = export_group(
+            &mut buffers,
+            b"lossy",
+            b"zone",
+            ns::ipc::Records::new(&wire[..len], 2)?,
+            &settings,
+            &mut failure,
+            &mut output,
+        )
+        .expect_err("a value with an unrepresentable tail must fail before any output");
+        assert_eq!(
+            error.to_string(),
+            "record-line text cannot preserve the original binary value"
+        );
+        assert!(output.is_empty());
+
+        let len = gnsrecord::serialize(&[address], &mut wire)?;
+        for label in [b"first".as_slice(), b"second"] {
+            export_group(
+                &mut buffers,
+                label,
+                b"zone",
+                ns::ipc::Records::new(&wire[..len], 1)?,
+                &settings,
+                &mut failure,
+                &mut output,
+            )?;
+        }
+        assert_eq!(
+            output,
+            b"first.zone:\n  A 3600000000 [r] 192.0.2.51\nsecond.zone:\n  A 3600000000 [r] 192.0.2.51\n"
+        );
+        assert_eq!(failure.report.exported_sets, 2);
+        assert_eq!(failure.report.exported_records, 2);
         Ok(())
     }
 }

@@ -1,21 +1,28 @@
 //! Actual original standard communicator MQ; no backend or peer proof is hidden.
 mod gate;
 mod output;
+mod send;
 use crate::types::TransportLoss;
 use gnunet_client_host::{
     EndpointSource,
     channel::{Channel, ConnectionStep},
 };
-use gnunet_service_runtime::framing::{Accounting, Budget, Class, Limits, OwnedFrame, ReadStep};
+use gnunet_service_runtime::framing::{
+    Accounting, Budget, Class, Limits, MAX_MESSAGE_SIZE, ReadStep, ReceiveStorage,
+};
+use gnunet_transport_quic::Profile;
 use gnunet_types::Error as Protocol;
-use gnunet_wire::official::communicator::{Request, Response};
+use gnunet_wire::official::{
+    FrameParts,
+    communicator::{IncomingHeader, Request, Response},
+};
 use output::Outputs;
+pub(crate) use send::{SendBody, SendCommand};
 use std::{
     sync::Arc,
     task::{Context, Poll},
 };
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Role {
     Register,
@@ -72,11 +79,10 @@ pub(crate) enum Step {
 }
 pub(crate) struct Ipc {
     channel: Channel<Write>,
+    receive: ReceiveStorage,
     gate: Arc<gate::Gate>,
     outputs: Outputs,
     next: u64,
-    frames: usize,
-    bytes: usize,
     attached: bool,
     closed: bool,
     paused: bool,
@@ -88,26 +94,37 @@ pub(crate) struct Ipc {
     announcement_fence: u64,
     whole_write: u64,
 }
+
+/// Queue capacity for concurrent control frames and two maximum-size writes.
+pub(crate) fn output_budget(frames: usize, bytes: usize) -> Result<Budget, Protocol> {
+    if !(4..=usize::from(u16::MAX)).contains(&frames) || bytes < 2 * MAX_MESSAGE_SIZE {
+        return Err(Protocol::InvalidInput);
+    }
+    Ok(Budget { frames, bytes })
+}
+
 impl Ipc {
     pub(crate) fn new(
         source: EndpointSource,
+        profile: Profile,
         frames: usize,
         bytes: usize,
         slice: usize,
         hard: Instant,
         operation: std::time::Duration,
     ) -> Result<Self, Failure> {
-        if frames < 4 || bytes < 131070 || slice == 0 || operation.is_zero() {
+        if slice == 0 || operation.is_zero() {
             return Err(Protocol::InvalidInput.into());
         }
+        let ordinary = output_budget(frames, bytes)?;
         let outputs = Outputs::new(frames)?;
         let gate = Arc::new(gate::Gate::new(hard, source.clock()));
         let connect = gate.clone();
         let channel = Channel::new_guarded(
             source,
             Limits {
-                frame_bytes: 65535,
-                ordinary: Budget { frames, bytes },
+                frame_bytes: MAX_MESSAGE_SIZE,
+                ordinary,
                 reserved: Budget::default(),
                 accounting: Accounting::Retained,
                 io_slice_bytes: slice,
@@ -116,11 +133,10 @@ impl Ipc {
         )?;
         Ok(Self {
             channel,
+            receive: send::receive_storage(profile),
             gate,
             outputs,
             next: 0,
-            frames,
-            bytes,
             attached: false,
             closed: false,
             paused: false,
@@ -140,20 +156,19 @@ impl Ipc {
         self.gate.set(bound)?;
         Ok(())
     }
-    pub(crate) fn room(&self, frames: usize, bytes: usize) -> bool {
+    pub(crate) fn room_for(&self, encoded_len: usize) -> bool {
         self.attached
             && !self.closed
-            && self.outputs.len().saturating_add(frames) <= self.frames
             && self
                 .channel
                 .framing()
-                .is_some_and(|f| bytes <= self.bytes.saturating_sub(f.charged_bytes()))
+                .is_some_and(|framed| framed.capacity(encoded_len, Class::Ordinary))
     }
     /// Preflight the same encoded extent that enqueue will reserve. A caller
     /// keeps its original input/result until this returns true; lack of space
     /// is backpressure, not a terminal failure of the shared communicator.
     pub(crate) fn room_request(&self, request: Request<'_>) -> Result<bool, Failure> {
-        Ok(self.room(1, request.encoded_len()?))
+        Ok(self.room_for(request.encoded_len()?))
     }
     pub(crate) fn enqueue(
         &mut self,
@@ -170,26 +185,39 @@ impl Ipc {
             return Err(Protocol::Deadline.into());
         }
         let len = request.encoded_len()?;
-        if !self.room(1, len) {
+        if !self.room_for(len) {
             return Err(Protocol::WouldBlock.into());
         }
         let next = self.next.checked_add(1).ok_or(Protocol::Overflow)?;
         let id = Write { serial: next };
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|_| Protocol::Capacity)?;
-        bytes.resize(len, 0);
-        request.encode(&mut bytes)?;
-        self.channel
+        let mut queue = self
+            .channel
             .framing_mut()
             .ok_or(Protocol::NotReady)?
-            .enqueue_owned(
-                OwnedFrame::new(std::mem::take(&mut *bytes)),
-                id,
-                Class::Ordinary,
-            )
-            .map_err(|r| r.reason)?;
+            .send_queue();
+        if let Request::Incoming {
+            flow_control,
+            flow_id,
+            validity,
+            peer,
+            neighbour,
+            message,
+        } = request
+        {
+            // The profile still owns the received body until its callback.
+            // Copy it directly into the FIFO without first clearing that extent.
+            let (prefix, _) = IncomingHeader {
+                flow_control,
+                flow_id,
+                validity,
+                peer,
+                neighbour,
+            }
+            .encode(message.len())?;
+            queue.enqueue_copy_parts(FrameParts::new(&prefix, message)?, id, Class::Ordinary)?;
+        } else {
+            queue.enqueue_encoded(len, id, Class::Ordinary, |bytes| request.encode(bytes))?;
+        }
         self.next = next;
         if matches!(
             role,
@@ -211,6 +239,9 @@ impl Ipc {
     }
     pub(crate) fn input_hard(&self) -> Option<Instant> {
         self.input
+    }
+    pub(crate) fn has_frame(&self) -> bool {
+        self.channel.framing().is_some_and(|f| f.frame().is_some())
     }
     pub(crate) fn frame(&self) -> Result<Option<Response<'_>>, Failure> {
         self.channel
@@ -256,7 +287,10 @@ impl Ipc {
         }
         self.gate.check()?;
         if !self.attached {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, self.receive)
+            {
                 Poll::Pending => Ok(Step::Pending),
                 Poll::Ready(Err(e)) => Err(e.into()),
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {

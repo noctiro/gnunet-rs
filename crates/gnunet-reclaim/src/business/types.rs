@@ -1,11 +1,5 @@
-use super::{
-    Blob,
-    memory::{Lease, Quota},
-};
-use crate::{
-    Identifier, Presentation, PresentationRequest,
-    ipc::{Request, Response},
-};
+use super::memory::{Lease, Quota};
+use crate::{Identifier, Presentation, PresentationRequest};
 use alloc::rc::Rc;
 use core::{cell::Cell, fmt};
 use gnunet_gnsrecord::{RecordSet, RecordType, ZoneKey};
@@ -319,20 +313,6 @@ pub enum End {
     /// An admitted write is indeterminate.
     Unknown,
 }
-/// Borrow an immutable official response; expose key/record payload only through
-/// its typed checked view, never Debug of a complete secret-containing frame.
-pub struct ResponseView<'a> {
-    /// Exact original output identity.
-    pub output: &'a Output,
-    /// Actual response serialized once in zeroizing storage.
-    pub bytes: &'a Blob,
-}
-impl<'a> ResponseView<'a> {
-    /// Decode the exact actual prepared official response.
-    pub fn response(&self) -> Result<Response<'a>, Error> {
-        Response::decode(self.bytes.expose())
-    }
-}
 /// Original progress accounting retained across partial failure/cancellation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
@@ -351,16 +331,4 @@ pub struct Status {
     /// An actual admitted provider outcome was indeterminate, even if a caller
     /// cancellation/deadline was already the first terminal business reason.
     pub outcome_unknown: bool,
-}
-pub(super) fn request_key<'a>(request: Request<'a>) -> Option<SecretKeyView<'a>> {
-    match request {
-        Request::StoreAttribute { key, .. }
-        | Request::StoreCredential { key, .. }
-        | Request::DeleteAttribute { key, .. }
-        | Request::DeleteCredential { key, .. }
-        | Request::IterateStart { key, .. }
-        | Request::IssueTicket { key, .. }
-        | Request::RevokeTicket { key, .. } => Some(key),
-        _ => None,
-    }
 }

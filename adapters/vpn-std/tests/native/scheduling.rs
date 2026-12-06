@@ -1,13 +1,12 @@
 use super::*;
 use gnunet_cadet_host as cadet;
-use gnunet_vpn::{
-    AfProfile, IndexedStorage, PeerMessage, PeerProfiles, Prefix, RouteAction, packet,
-};
+use gnunet_vpn::{AfProfile, IndexedStorage, PeerMessage, PeerProfiles, Prefix, RouteAction};
 use gnunet_vpn_host::coordinator::{
     self, Coordinator, Device, Parts,
     application::{self, Command, Controller},
     provider::{PacketCompletion, PacketOutcome, RouteCompletion, RouteOutcome},
 };
+use gnunet_wire::ip as packet;
 use gnunet_wire::official::cadet::{Request as CadetRequest, Response as CadetResponse};
 use std::{num::NonZeroU16, os::unix::fs::DirBuilderExt, path::PathBuf};
 use tokio::net::{UnixListener as CadetListener, UnixStream as CadetStream};

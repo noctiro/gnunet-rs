@@ -3,7 +3,6 @@ use super::*;
 use crate::epoch::GROUP_PROPOSAL_RETRY_MICROS;
 
 const PROPOSAL_LIFETIME: u64 = 3_600_000_000;
-const ANNOUNCEMENT_LIFETIME: u64 = 60_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProposalStep {
@@ -247,10 +246,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     source,
                     member,
                     identifier,
-                    ANNOUNCEMENT_LIFETIME,
+                    AnnouncementTiming::refresh(now, deadline)?,
                     entropy,
-                    now,
-                    deadline,
                 )
                 .map(Some),
             Some(ProposalStep::Send {

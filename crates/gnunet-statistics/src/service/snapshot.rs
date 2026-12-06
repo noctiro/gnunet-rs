@@ -1,19 +1,25 @@
 //! Owned metadata snapshots. Names remain in never-evicted original core rows.
-use super::{ClientId, Row, Statistics};
-use crate::{
-    PERSIST_BIT, Reply, SET_PERSISTENT, Selector, Set, Statistic,
-    protocol::{names_len, raw_uid},
-};
+use super::{ClientId, Row, Statistics, raw_uid};
+use crate::{PERSIST_BIT, Reply, SET_PERSISTENT, Selector, Set, Statistic};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use gnunet_types::Error;
-use gnunet_wire::official::{MessageHeader, message_type};
+use gnunet_wire::official::{HEADER_LEN, MAX_MESSAGE_SIZE};
 
 /// One original GET snapshot owned by its actual client generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SnapshotId {
     client: ClientId,
     generation: u64,
+    max_frame_bytes: usize,
+}
+
+impl SnapshotId {
+    /// Largest encoded frame in the captured reply stream, including END.
+    #[must_use]
+    pub const fn max_frame_bytes(self) -> usize {
+        self.max_frame_bytes
+    }
 }
 struct Frozen {
     value: u64,
@@ -81,11 +87,26 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         client: ClientId,
         selector: Selector<'_>,
     ) -> Result<SnapshotId, Error> {
+        self.snapshot_with_frame_limit(client, selector, MAX_MESSAGE_SIZE)
+    }
+
+    /// Capture a GET snapshot whose individual replies all fit the host's
+    /// frame budget. A rejected snapshot does not claim the client's slot.
+    pub fn snapshot_with_frame_limit(
+        &mut self,
+        client: ClientId,
+        selector: Selector<'_>,
+        frame_limit: usize,
+    ) -> Result<SnapshotId, Error> {
         let slot = self.client_index(client)?;
         if self.clients[slot].snapshot.is_some() {
             return Err(Error::Conflict);
         }
-        MessageHeader::new(message_type::STATISTICS_GET, names_len(selector)?)?;
+        selector.encoded_len()?;
+        let mut max_frame_bytes = HEADER_LEN;
+        if frame_limit < max_frame_bytes {
+            return Err(Error::Capacity);
+        }
         let generation = self.clients[slot]
             .next_snapshot
             .checked_add(1)
@@ -93,6 +114,11 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         let (count, matching) = self.matching_rows(selector);
         let (mut rows, bytes) = self.reserve_snapshot(count)?;
         for row in matching {
+            let size = Reply::Value(row.statistic()).encoded_len()?;
+            if size > frame_limit {
+                return Err(Error::Capacity);
+            }
+            max_frame_bytes = max_frame_bytes.max(size);
             rows.push(Frozen::from_row(row));
         }
         // The vector preserves the admission order through any later SET.
@@ -104,7 +130,11 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             rows,
             cursor: 0,
         });
-        Ok(SnapshotId { client, generation })
+        Ok(SnapshotId {
+            client,
+            generation,
+            max_frame_bytes,
+        })
     }
     fn active_snapshot(&self, id: SnapshotId) -> Result<&Active, Error> {
         let slot = self.client_index(id.client)?;
@@ -114,11 +144,10 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             .filter(|s| s.generation == id.generation)
             .ok_or(Error::StaleGeneration)
     }
-    /// Encode only the next original snapshot response, without consuming it.
-    /// The caller must reserve/admit this exact frame before consuming the row.
-    pub fn snapshot_reply(&self, id: SnapshotId, output: &mut [u8]) -> Result<usize, Error> {
+    /// Borrow the next original snapshot reply without consuming it.
+    pub fn next_snapshot_reply(&self, id: SnapshotId) -> Result<Reply<'_>, Error> {
         let snapshot = self.active_snapshot(id)?;
-        let reply = if let Some(frozen) = snapshot.rows.get(snapshot.cursor) {
+        Ok(if let Some(frozen) = snapshot.rows.get(snapshot.cursor) {
             let row = self
                 .rows
                 .get(frozen.slot())
@@ -131,8 +160,12 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             })
         } else {
             Reply::End
-        };
-        reply.encode(output)
+        })
+    }
+    /// Encode the next original snapshot reply without consuming it.
+    /// The caller must admit this exact frame before consuming the row.
+    pub fn snapshot_reply(&self, id: SnapshotId, output: &mut [u8]) -> Result<usize, Error> {
+        self.next_snapshot_reply(id)?.encode(output)
     }
     /// Commit one actual host-queue admission. True means the original END was
     /// admitted and snapshot metadata is now released, not that bytes were sent.

@@ -4,19 +4,24 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+[features]
+postgres = ["gnunet-namestore-storage/postgres"]
+sqlite = ["gnunet-namestore-storage/sqlite"]
+
 [dependencies]
-gnunet-config.workspace = true
 gnunet-namestore = { workspace = true, features = ["alloc"] }
+gnunet-namestore-storage.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
-gnunet-snapshot-host.workspace = true
+gnunet-snapshot-host = { workspace = true, features = ["worker"] }
 gnunet-service-runtime.workspace = true
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
-zeroize = { workspace = true, features = ["alloc"] }
+gnunet-wire = { workspace = true, features = ["namestore"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }
 [dev-dependencies]
+gnunet-config.workspace = true
 gnunet-native.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
+zeroize = { workspace = true, features = ["alloc"] }
 [target.'cfg(windows)'.dev-dependencies]
 socket2.workspace = true
 

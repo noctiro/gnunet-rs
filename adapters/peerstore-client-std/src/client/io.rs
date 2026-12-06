@@ -18,10 +18,8 @@ use std::{
 };
 use tokio::time::Instant;
 
-const RECORD_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
-    message_type: message_type::PEERSTORE_RECORD,
-    headroom: 0,
-}]);
+const RECORD_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::exact(message_type::PEERSTORE_RECORD)]);
 
 impl<'a> Client<'a> {
     fn release_input(&mut self) -> Result<(), Error> {

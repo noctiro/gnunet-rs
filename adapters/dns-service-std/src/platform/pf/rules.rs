@@ -73,10 +73,6 @@ mod tests {
         assert!(!root_delegates(b"anchor \"gnunet-rs/dns-other\" all\n"));
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure rule fixtures check ownership and injection boundaries without accessing PF"
-    )]
     fn only_the_complete_original_rule_set_is_owned() -> io::Result<()> {
         let label = "gnunet-rs-dns-0123456789abcdef";
         let rules = render(

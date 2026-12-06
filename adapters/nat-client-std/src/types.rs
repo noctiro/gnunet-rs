@@ -343,10 +343,6 @@ pub enum Cancel<'id> {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure public metadata assertions delimit the allocation-brand model; no native or cryptographic operation occurs"
-    )]
     fn checked_allocations_do_not_rebind_original_native_tokens() -> Result<(), Fault> {
         let caller = Instance::new();
         let a = Brand::new(&caller)?;

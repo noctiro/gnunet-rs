@@ -52,7 +52,7 @@ impl EffectiveUser {
     }
 }
 
-/// Inherit a duplicate sharing the original file description and its flock.
+/// Inherit a duplicate sharing the original file description and its locks.
 /// The child retains it across exec without changing parent descriptor flags.
 /// No descriptor number or child-readiness receipt is returned. The selected
 /// executable must retain the descriptor for the lifetime of guarded work.
@@ -72,7 +72,7 @@ pub fn inherit_file(command: &mut Command, file: &File) -> io::Result<()> {
     let inherited = unsafe { OwnedFd::from_raw_fd(raw) };
     // SAFETY: the closure owns the duplicate throughout spawn. Only fcntl and
     // raw errno capture run after fork, without allocations, locks or borrowed
-    // parent state. Clearing CLOEXEC in the child preserves its shared flock;
+    // parent state. Clearing CLOEXEC preserves the shared file description;
     // the original parent's CLOEXEC descriptor remains unchanged.
     unsafe {
         command.pre_exec(move || {

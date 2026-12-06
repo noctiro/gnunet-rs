@@ -1,7 +1,10 @@
 use super::*;
 use gnunet_client_host::channel::ConnectionStep;
 use gnunet_service_runtime::clock::Alarm;
-use gnunet_service_runtime::framing::Class;
+use gnunet_service_runtime::framing::{Class, ReceiveLayout, ReceiveStorage};
+use gnunet_wire::official::message_type::CONVERSATION_CS_AUDIO;
+
+const RECEIVE_LAYOUTS: &[ReceiveLayout] = &[ReceiveLayout::exact(CONVERSATION_CS_AUDIO)];
 
 impl Line {
     fn admission(&mut self) -> Result<(), Error> {
@@ -285,7 +288,10 @@ impl Line {
         }
         self.check()?;
         if self.epoch.is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self.channel.poll_connect_with_receive_storage(
+                cx,
+                ReceiveStorage::TransferSelected(RECEIVE_LAYOUTS),
+            ) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
                 Poll::Ready(Ok(ConnectionStep::Unavailable(e))) => Poll::Ready(Err(e.into())),

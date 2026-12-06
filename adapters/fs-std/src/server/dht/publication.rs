@@ -1,12 +1,14 @@
 //! Service-owned periodic publication of actual zero-anonymity UBLOCK rows.
 //! Selection, DHT local writing and future republication remain different facts.
-use super::super::gap::storage::{Port, Progress as StoreProgress, Terminal};
+use super::super::ports::maintenance_store::{
+    Command, Port, Progress as StoreProgress, Terminal, ready_on,
+};
 use gnunet_datastore_host::{Interruption, Outcome as StoreOutcome};
 use gnunet_dht_client_host::{Cancel, Client, Completion, OperationId, Outcome};
 use gnunet_service_runtime::{clock::RuntimeClock, framing::OwnedFrame};
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    datastore::{self, Request, Response},
+    datastore::{self, Response},
     dht::{RouteOptions, ipc},
     fs::BlockType,
 };
@@ -194,8 +196,7 @@ impl<'id> Publisher<'id> {
         let empty_us = micros(limits.empty_interval)?;
         let timeout_us = micros(limits.operation_timeout)?;
         if minimum_us > maximum_us
-            || port.closed()
-            || !Arc::ptr_eq(&clock, &port.clock())
+            || !ready_on(port.as_ref(), &clock)
             || Instant::now()
                 .checked_add(limits.operation_timeout)
                 .is_none()
@@ -562,7 +563,7 @@ impl<'id> Publisher<'id> {
         let token = self.serial.checked_add(1).ok_or(Error::Overflow)?;
         self.port.start(
             token,
-            Request::ZeroAnonymity {
+            Command::ZeroAnonymity {
                 kind: BlockType::UBLOCK.value(),
                 next_uid: self.cursor,
             },

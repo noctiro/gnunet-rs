@@ -1,14 +1,15 @@
 //! Established links and the matching external loan pool for one endpoint.
 use crate::{
-    raw, tls,
+    SendId,
+    ipc::SendBody,
+    raw,
     types::{Buffers, Fault, Limits},
 };
 use gnunet_resources::{PackedSlot, PackedSlots};
-use gnunet_transport_quic::{Instance, Role, address::Profile, frame};
+use gnunet_transport_quic::{Instance, Profile, Role, frame};
 use gnunet_types::{Error as Protocol, MonoInstant};
 use std::{marker::PhantomData, task::Context};
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum FrameId<'id> {
@@ -64,8 +65,7 @@ impl<'pool, T, Loan> Store<'pool, T, Loan> {
             .get_mut(original.offset())
             .ok_or(Protocol::Capacity)?;
         // The final placement is known before the constructor takes the loan.
-        self.links.reserve_slot()?;
-        let slot = self.links.insert_reserved_with(|_| {
+        let slot = self.links.reserve_entry()?.try_insert_with(|_| {
             Ok::<_, Fault>(Established {
                 original,
                 link: build(loan)?,
@@ -133,14 +133,14 @@ pub(crate) struct Links<'id, 'pool, 'slots, 'buf>(Storage<'id, 'pool, 'slots, 'b
 impl<'id, 'pool, 'slots, 'buf> Links<'id, 'pool, 'slots, 'buf> {
     pub(crate) fn new(
         loans: Buffers<'pool, 'id, 'slots, 'buf>,
-        profile: tls::Profile,
+        profile: Profile,
         limits: Limits,
     ) -> Result<Self, Fault> {
         if loans.len() != limits.backend.connections {
             return Err(Protocol::InvalidInput.into());
         }
         let storage = match (loans, profile) {
-            (Buffers::Raw(loans), tls::Profile::Raw) => {
+            (Buffers::Raw(loans), Profile::Raw) => {
                 if loans.iter().any(|loan| {
                     loan.as_ref()
                         .is_none_or(|slot| slot.validate(limits.raw_body).is_err())
@@ -150,7 +150,7 @@ impl<'id, 'pool, 'slots, 'buf> Links<'id, 'pool, 'slots, 'buf> {
                 Storage::Raw(Store::new(loans)?, PhantomData)
             }
             #[cfg(feature = "h3-profile")]
-            (Buffers::Http3(loans), tls::Profile::Http3) => {
+            (Buffers::Http3(loans), Profile::Http3) => {
                 if limits.backend.bidi < (limits.h3_polls + 2) as u32
                     || loans.iter().any(|loan| {
                         loan.as_ref()
@@ -162,7 +162,7 @@ impl<'id, 'pool, 'slots, 'buf> Links<'id, 'pool, 'slots, 'buf> {
                 Storage::Http3(Store::new(loans)?)
             }
             #[cfg(not(feature = "h3-profile"))]
-            (Buffers::Http3(_), tls::Profile::Http3) => return Err(Protocol::Unsupported.into()),
+            (Buffers::Http3(_), Profile::Http3) => return Err(Protocol::Unsupported.into()),
             _ => return Err(Protocol::InvalidInput.into()),
         };
         Ok(Self(storage))
@@ -286,6 +286,24 @@ impl<'id, 'pool, 'slots, 'buf> Links<'id, 'pool, 'slots, 'buf> {
     }
 }
 
+/// Actual provider progress only; accepted plaintext is never a UDP-byte receipt.
+pub(crate) enum Step {
+    Pending,
+    Activity {
+        read: usize,
+    },
+    LinkReady,
+    Claim([u8; 32]),
+    Frame,
+    IdentityAccepted(usize),
+    ProviderAccepted {
+        id: SendId,
+        bytes: usize,
+        complete: bool,
+    },
+    Fin,
+}
+
 /// Borrowed dispatch for an established link. The store owns concrete values.
 pub(crate) trait Link<'id> {
     fn may_send(&self, now: MonoInstant) -> Result<bool, Fault>;
@@ -294,15 +312,15 @@ pub(crate) trait Link<'id> {
     fn release_frame(&mut self, id: FrameId<'id>) -> Result<usize, Fault>;
     fn queue(
         &mut self,
-        id: raw::SendId,
-        bytes: Zeroizing<Vec<u8>>,
+        id: SendId,
+        bytes: SendBody,
         hard: Instant,
         now: MonoInstant,
     ) -> Result<(), Fault>;
-    fn poll(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<raw::Step, Fault>;
-    fn take_accepted(&mut self, id: raw::SendId) -> Result<(), Fault>;
-    fn pending_send(&self) -> Option<(raw::SendId, usize, usize)>;
-    fn pending_send_unknown(&self) -> Option<raw::SendId> {
+    fn poll(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<Step, Fault>;
+    fn take_accepted(&mut self, id: SendId) -> Result<(), Fault>;
+    fn pending_send(&self) -> Option<(SendId, usize, usize)>;
+    fn pending_send_unknown(&self) -> Option<SendId> {
         None
     }
     fn close(&mut self);
@@ -334,23 +352,23 @@ impl<'id> Link<'id> for raw::Link<'id, '_> {
 
     fn queue(
         &mut self,
-        id: raw::SendId,
-        bytes: Zeroizing<Vec<u8>>,
+        id: SendId,
+        bytes: SendBody,
         hard: Instant,
         now: MonoInstant,
     ) -> Result<(), Fault> {
         Ok(Self::queue(self, id, bytes, hard, now)?)
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<raw::Step, Fault> {
+    fn poll(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<Step, Fault> {
         Ok(Self::poll(self, cx, now)?)
     }
 
-    fn take_accepted(&mut self, id: raw::SendId) -> Result<(), Fault> {
+    fn take_accepted(&mut self, id: SendId) -> Result<(), Fault> {
         Ok(Self::take_accepted(self, id)?)
     }
 
-    fn pending_send(&self) -> Option<(raw::SendId, usize, usize)> {
+    fn pending_send(&self) -> Option<(SendId, usize, usize)> {
         Self::pending_send(self)
     }
 
@@ -387,27 +405,27 @@ impl<'id> Link<'id> for crate::h3_link::Link<'id, '_, '_> {
 
     fn queue(
         &mut self,
-        id: raw::SendId,
-        bytes: Zeroizing<Vec<u8>>,
+        id: SendId,
+        bytes: SendBody,
         hard: Instant,
         now: MonoInstant,
     ) -> Result<(), Fault> {
         Self::queue(self, id, bytes, hard, now).map_err(Fault::Http3)
     }
 
-    fn poll(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<raw::Step, Fault> {
+    fn poll(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<Step, Fault> {
         Self::poll(self, cx, now).map_err(Fault::Http3)
     }
 
-    fn take_accepted(&mut self, id: raw::SendId) -> Result<(), Fault> {
+    fn take_accepted(&mut self, id: SendId) -> Result<(), Fault> {
         Self::take_accepted(self, id).map_err(Fault::Http3)
     }
 
-    fn pending_send(&self) -> Option<(raw::SendId, usize, usize)> {
+    fn pending_send(&self) -> Option<(SendId, usize, usize)> {
         Self::pending_send(self)
     }
 
-    fn pending_send_unknown(&self) -> Option<raw::SendId> {
+    fn pending_send_unknown(&self) -> Option<SendId> {
         Self::pending_send_unknown(self)
     }
 
@@ -421,10 +439,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Verify original loan ownership across out-of-order establishment and compaction"
-    )]
     fn compacted_links_recycle_to_their_original_rows() -> Result<(), Fault> {
         let mut loans = [Some(10), Some(20), Some(30)];
         let mut store = Store::new(&mut loans)?;

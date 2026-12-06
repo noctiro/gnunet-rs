@@ -1,5 +1,6 @@
 //! Complete private directory publication; existing unmarked stores are refused.
-use super::{DirectorySync, Failure, HeldFile, Namespace, failure, os};
+use super::continuity::Anchor;
+use super::{DirectoryBarrier, DirectorySync, Failure, HeldFile, Namespace, failure, os};
 use gnunet_native::filesystem::{
     Directory, ExclusiveFile, FileIdentity, private_single_file_identity, publication,
     validate_readonly,
@@ -10,29 +11,49 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     mem::DropGuard,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
+
+mod location;
+pub(super) use location::{Location, Root};
 
 pub(super) struct Opened {
     pub directory: Directory,
+    pub directory_id: FileIdentity,
     pub path: PathBuf,
     pub marker: HeldFile,
     pub writer: ExclusiveFile,
+    pub writer_id: FileIdentity,
     pub created: bool,
     pub parent_sync: DirectorySync,
 }
 
-pub(super) fn writer(directory: &Directory, name: &str) -> Result<ExclusiveFile, Failure> {
+fn writer(
+    directory: &Directory,
+    name: &str,
+    anchor: Option<&Anchor>,
+) -> Result<(ExclusiveFile, FileIdentity), Failure> {
     let name = OsStr::new(name);
-    let file = match directory.create_private_file(name) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory
+    let file = if anchor.is_some() {
+        directory
             .open_file_for_update(name)
-            .map_err(|error| os("writer-open", error))?,
-        Err(error) => return Err(os("writer-create", error)),
+            .map_err(|error| os("writer-open", error))?
+    } else {
+        match directory.create_private_file(name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory
+                .open_file_for_update(name)
+                .map_err(|error| os("writer-open", error))?,
+            Err(error) => return Err(os("writer-create", error)),
+        }
     };
-    private_single_file_identity(&file).map_err(|error| os("writer-policy", error))?;
-    ExclusiveFile::try_lock(file).map_err(writer_lock_error)
+    let identity =
+        private_single_file_identity(&file).map_err(|error| os("writer-policy", error))?;
+    if let Some(anchor) = anchor {
+        anchor.qualify_writer(identity)?;
+    }
+    let writer = ExclusiveFile::try_lock(file).map_err(writer_lock_error)?;
+    Ok((writer, identity))
 }
 
 fn writer_lock_error(error: fs::TryLockError) -> Failure {
@@ -42,48 +63,40 @@ fn writer_lock_error(error: fs::TryLockError) -> Failure {
             "writer-lock",
             Error::Conflict,
             Some(io::Error::other(error)),
-        ),
+        )
+        .retry_open(),
     }
 }
 
 #[cfg(windows)]
 mod windows;
 
-pub(super) fn open(path: &Path, namespace: Namespace) -> Result<Opened, Failure> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| failure("store-component", Error::InvalidInput, None))?;
-    let parent_path = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = Directory::open(parent_path).map_err(|error| os("open-parent", error))?;
+pub(super) fn open(
+    location: Location<'_>,
+    namespace: Namespace,
+    anchor: Option<&Anchor>,
+) -> Result<Opened, Failure> {
+    let barrier = location.barrier();
+    let (owner, name) = location.select(anchor.is_none())?;
+    let parent = owner.directory();
     if namespace == Namespace::TransportTcp {
         parent
             .validate_private()
             .map_err(|error| os("replay-parent-policy", error))?;
     }
-    let parent_id =
-        FileIdentity::of(parent.as_file()).map_err(|error| os("parent-identity", error))?;
-    let canonical = fs::canonicalize(parent_path).map_err(|error| os("canonical-parent", error))?;
-    let fence = || -> Result<(), Failure> {
-        let selected = Directory::open(&canonical).map_err(|error| os("parent-fence", error))?;
-        if FileIdentity::of(selected.as_file()).map_err(|error| os("parent-fence", error))?
-            != parent_id
-        {
-            return Err(failure("parent-replaced", Error::OutcomeUnknown, None));
-        }
-        Ok(())
-    };
-    fence()?;
+    let fence = || owner.verify();
+    if matches!(barrier, DirectoryBarrier::Require) {
+        let sync = parent.sync().map_err(|error| os("sync-parent", error))?;
+        barrier.check(sync, "sync-parent", Error::Unsupported)?;
+    }
     let existing = match parent.open_directory(name) {
         Ok(directory) => Some(directory),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) if anchor.is_none() && error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(os("open-store-directory", error)),
     };
     let (directory, initial, created) = match existing {
         Some(directory) => (directory, None, false),
-        None => match create(&parent, name, namespace, &fence)? {
+        None => match create(parent, name, namespace, barrier, &fence)? {
             Some((directory, marker, writer)) => (directory, Some((marker, writer)), true),
             None => (
                 parent
@@ -97,36 +110,63 @@ pub(super) fn open(path: &Path, namespace: Namespace) -> Result<Opened, Failure>
     directory
         .validate_private()
         .map_err(|error| os("directory-policy", error))?;
+    let directory_id =
+        FileIdentity::of(directory.as_file()).map_err(|error| os("directory-identity", error))?;
+    if let Some(anchor) = anchor {
+        anchor.qualify_directory(namespace, directory_id)?;
+    }
     super::namespace::guard(&directory, namespace)?;
-    let (marker, writer) = match initial {
-        Some(originals) => originals,
+    let (marker, writer, writer_id) = match initial {
+        Some((marker, writer)) => {
+            qualify_marker(&marker, namespace)?;
+            let writer_id = private_single_file_identity(writer.as_file())
+                .map_err(|error| os("writer-policy", error))?;
+            (marker, writer, writer_id)
+        }
         None => {
             #[cfg(windows)]
-            let _claim = windows::claim(&parent, name, &directory)?;
+            let _claim = windows::claim(parent, name, &directory).map_err(|error| {
+                if error.reason == Error::Conflict {
+                    error.retry_open()
+                } else {
+                    error
+                }
+            })?;
             // The fixed public marker is the only content read before namespace
             // qualification. No lock is created in an unmarked existing store.
             let marker = match directory.open_file(OsStr::new(namespace.mark())) {
                 Err(error)
-                    if namespace == Namespace::GnsPublication
+                    if anchor.is_none()
+                        && namespace == Namespace::GnsPublication
                         && error.kind() == io::ErrorKind::NotFound =>
                 {
-                    return Err(failure(
-                        "initialization-pending",
-                        Error::NotReady,
-                        Some(error),
-                    ));
+                    return Err(
+                        failure("initialization-pending", Error::NotReady, Some(error))
+                            .retry_open(),
+                    );
                 }
                 result => HeldFile::qualify(
                     result.map_err(|error| os("marked-store-required", error))?,
                     "marker-policy",
                 )?,
             };
+            if let Some(anchor) = anchor {
+                anchor.qualify_marker(&marker)?;
+            }
             qualify_marker(&marker, namespace)?;
-            let writer = writer(&directory, namespace.lock())?;
-            (marker, writer)
+            if matches!(barrier, DirectoryBarrier::Require) {
+                let sync = directory
+                    .sync()
+                    .map_err(|error| os("sync-open-store", error))?;
+                barrier.check(sync, "sync-open-store", Error::Unsupported)?;
+            }
+            let (writer, writer_id) = writer(&directory, namespace.lock(), anchor)?;
+            (marker, writer, writer_id)
         }
     };
-    qualify_marker(&marker, namespace)?;
+    // Completes a previous process's publication even if it stopped before its
+    // parent naming barrier. Unavailable is explicit on Windows.
+    let parent_sync = parent.sync().map_err(|error| os("sync-parent", error))?;
     fence()?;
     if !parent
         .same_directory(name, &directory)
@@ -134,14 +174,13 @@ pub(super) fn open(path: &Path, namespace: Namespace) -> Result<Opened, Failure>
     {
         return Err(failure("directory-replaced", Error::OutcomeUnknown, None));
     }
-    // Completes a previous process's publication even if it stopped before its
-    // parent naming barrier. Unavailable is explicit on Windows.
-    let parent_sync = parent.sync().map_err(|error| os("sync-parent", error))?;
     Ok(Opened {
         directory,
-        path: canonical.join(name),
+        directory_id,
+        path: owner.child_path(name),
         marker,
         writer,
+        writer_id,
         created,
         parent_sync,
     })
@@ -268,6 +307,7 @@ fn create(
     parent: &Directory,
     target: &OsStr,
     namespace: Namespace,
+    barrier: DirectoryBarrier,
     fence: &impl Fn() -> Result<(), Failure>,
 ) -> Result<Option<(Directory, HeldFile, ExclusiveFile)>, Failure> {
     let mut stage = None;
@@ -330,10 +370,11 @@ fn create(
             };
             os(stage, io::Error::new(error.cause.kind(), error))
         })?;
-        stage
+        let sync = stage
             .directory
             .sync()
             .map_err(|error| os("sync-staging", error))?;
+        barrier.check(sync, "sync-staging", Error::Unsupported)?;
         let marker = stage
             .marker
             .as_ref()

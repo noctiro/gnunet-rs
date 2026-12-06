@@ -1,7 +1,11 @@
 //! Actual private numeric loopback datagrams, not DHT business/C interoperability
 //! or authenticated-peer evidence. No interface traffic is emitted by snapshots.
 use super::*;
-use std::{future::poll_fn, time::Duration};
+use std::{
+    future::poll_fn,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 use tokio::{net::UdpSocket, runtime::Builder};
 
 fn raw_socket(endpoint: SocketAddr) -> Result<UdpSocket, Error> {
@@ -32,13 +36,13 @@ fn raw_socket(endpoint: SocketAddr) -> Result<UdpSocket, Error> {
     socket.bind(&endpoint.into())?;
     Ok(UdpSocket::from_std(std::net::UdpSocket::from(socket))?)
 }
-fn config(ip: IpAddr) -> Config {
-    Config {
-        bind: Some(ip),
+fn config(ip: IpAddr) -> Result<Config, Error> {
+    Ok(Config {
+        bind: Some(BindAddress::new(ip, None)?),
         port: 0,
         packets: 1,
         ..Config::default()
-    }
+    })
 }
 fn frame(length: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = vec![0x5a; length];
@@ -92,7 +96,7 @@ fn receive_credit_wakes_a_parked_owner_and_preserves_held_packets() -> Result<()
                 &mut instance,
                 Config {
                     packets: 2,
-                    ..config(ip)
+                    ..config(ip)?
                 },
             )?;
             client.set_identity([1; 32])?;
@@ -151,10 +155,67 @@ async fn closed(client: &mut Client<'_>) -> Result<(), Error> {
 }
 
 #[test]
+fn admission_metadata_grows_with_live_work_and_trims_after_drain() -> Result<(), Error> {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut instance = Instance::new();
+            let mut client = Client::new(
+                &mut instance,
+                Config {
+                    targets: 65_536,
+                    sends: 65_536,
+                    ..config(IpAddr::V4(Ipv4Addr::LOCALHOST))?
+                },
+            )?;
+            assert_eq!(client.queue_capacities(), (0, 0));
+            client.set_identity([1; 32])?;
+
+            let bytes = frame(4)?;
+            let hard = Instant::now() + Duration::from_secs(10);
+            let mut admitted = Vec::new();
+            for port in 10_001..=10_012 {
+                let url = format!("ip+udp://127.0.0.1:{port}");
+                let peer = client.try_connect([2; 32], url.as_bytes())?;
+                admitted.push((peer, client.send(peer, &bytes, hard)?));
+            }
+            let (target_capacity, send_capacity) = client.queue_capacities();
+            assert!(target_capacity >= admitted.len());
+            assert!(send_capacity >= admitted.len());
+
+            client.close();
+            for (original, expected) in &admitted {
+                assert!(matches!(
+                    next(&mut client).await?,
+                    Event::Finished {
+                        send,
+                        peer,
+                        outcome: Outcome::Disconnected(DisconnectReason::Closed),
+                        written: 0,
+                        ..
+                    } if peer == *original && send == *expected
+                ));
+            }
+            for (original, _) in admitted {
+                assert!(matches!(
+                    next(&mut client).await?,
+                    Event::Disconnected { peer, reason: DisconnectReason::Closed } if peer == original
+                ));
+            }
+            assert!(matches!(next(&mut client).await?, Event::Closed));
+            let (live_targets, live_sends) = client.queue_capacities();
+            assert!(live_targets < target_capacity);
+            assert!(live_sends < send_capacity);
+            Ok(())
+        })
+}
+
+#[test]
 fn isolated_receive_error_preserves_original_send_and_actual_udp_source() -> Result<(), Error> {
     Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut instance = Instance::new();
-        let mut client = Client::new(&mut instance, config(IpAddr::V4(Ipv4Addr::LOCALHOST)))?;
+        let mut client = Client::new(&mut instance, config(IpAddr::V4(Ipv4Addr::LOCALHOST))?)?;
         client.set_identity([1; 32])?;
         let remote = raw_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
         let destination = client.local_addrs()[0];
@@ -208,7 +269,7 @@ fn actual_v4_and_v6_envelopes_maximum_payload_and_original_buffer_reuse() -> Res
     Builder::new_current_thread().enable_all().build()?.block_on(async {
         for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
             let mut instance = Instance::new();
-            let mut client = Client::new(&mut instance, config(ip))?;
+            let mut client = Client::new(&mut instance, config(ip)?)?;
             client.set_identity([1; 32])?;
             let remote = raw_socket(SocketAddr::new(ip, 0))?;
             let endpoint = remote.local_addr()?;
@@ -268,7 +329,7 @@ fn bounded_eviction_cancellation_and_original_deadline_never_send_or_retarget_ol
 -> Result<(), Error> {
     Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut instance = Instance::new();
-        let mut client = Client::new(&mut instance, Config { targets: 1, sends: 2, ..config(IpAddr::V4(Ipv4Addr::LOCALHOST)) })?;
+        let mut client = Client::new(&mut instance, Config { targets: 1, sends: 2, ..config(IpAddr::V4(Ipv4Addr::LOCALHOST))? })?;
         client.set_identity([1; 32])?;
         let first = raw_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
         let second = raw_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
@@ -316,7 +377,7 @@ fn endpoint_claim_and_local_identity_changes_retire_original_generations_before_
 -> Result<(), Error> {
     Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut instance = Instance::new();
-        let mut client = Client::new(&mut instance, config(IpAddr::V4(Ipv4Addr::LOCALHOST)))?;
+        let mut client = Client::new(&mut instance, config(IpAddr::V4(Ipv4Addr::LOCALHOST))?)?;
         client.set_identity([1; 32])?;
         let remote = raw_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
         let destination = client.local_addrs()[0];
@@ -348,4 +409,47 @@ fn endpoint_claim_and_local_identity_changes_retire_original_generations_before_
         assert_eq!(&received[..32], &[4; 32]); assert_eq!(&received[32..length], bytes);
         closed(&mut client).await
     })
+}
+
+#[test]
+fn native_guard_wakes_for_the_earliest_queued_datagram() -> Result<(), Error> {
+    use std::task::Poll;
+
+    Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let mut instance = Instance::new();
+            let mut client = Client::new(&mut instance, config(ip)?)?;
+            client.set_identity([1; 32])?;
+            let remote = raw_socket(SocketAddr::new(ip, 0))?;
+            let url = format!("ip+udp://{}", remote.local_addr()?);
+            let peer = client.try_connect([2; 32], url.as_bytes())?;
+            assert!(matches!(next(&mut client).await?, Event::Connected(original) if original == peer));
+
+            let bytes = frame(4)?;
+            let now = Instant::now();
+            let later = client.send(peer, &bytes, now + Duration::from_secs(10))?;
+            let pending = poll_fn(|cx| Poll::Ready(client.poll_native_guard(cx))).await?;
+            assert!(pending.is_none());
+            let earlier = client.send(peer, &bytes, Instant::now() + Duration::from_millis(50))?;
+            let finished = tokio::time::timeout(
+                Duration::from_secs(2),
+                poll_fn(|cx| match client.poll_native_guard(cx) {
+                    Ok(Some(event)) => Poll::Ready(Ok(event)),
+                    Ok(None) => Poll::Pending,
+                    Err(error) => Poll::Ready(Err(error)),
+                }),
+            )
+            .await
+            .map_err(|_| Fault::Deadline)??;
+            assert!(matches!(finished, Event::Finished { send, outcome: Outcome::Deadline, written: 0, .. } if send == earlier));
+
+            client.cancel(later)?;
+            assert!(matches!(next(&mut client).await?, Event::Finished { send, outcome: Outcome::Cancelled, written: 0, .. } if send == later));
+            closed(&mut client).await?;
+            assert!(matches!(remote.try_recv_from(&mut [0; 64]), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+            Ok(())
+        })
 }

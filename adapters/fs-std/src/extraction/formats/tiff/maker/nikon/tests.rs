@@ -1,4 +1,7 @@
-use super::{super::tests::exif_with_photo, lens};
+use super::{
+    super::{IMAGE_QUALITY, tests::exif_with_photo},
+    lens,
+};
 use crate::extraction::formats::{
     camera::FOCAL_LENGTH,
     tiff::{reader::ByteOrder, visit_exif},
@@ -6,6 +9,18 @@ use crate::extraction::formats::{
 use std::convert::Infallible;
 
 const KEYS: [Record<'static>; 2] = [(0x001d, 2, 8, b"3001006\0"), (0x00a7, 4, 1, b"\0\0\0\x02")];
+
+#[test]
+fn external_quality_cannot_borrow_an_inline_value_from_the_directory() {
+    let mut note = make_note(
+        ByteOrder::Big,
+        &[(0x0004, 2, 5, b"FINE\0"), (0x001d, 2, 4, b"FAKE")],
+    );
+    assert_eq!(visit(&exif_file(&note, &[]), IMAGE_QUALITY), ["FINE"]);
+    // At offset 30 the next row's inline bytes and first link byte spell FAKE\0.
+    note[28..32].copy_from_slice(&30_u32.to_be_bytes());
+    assert!(visit(&exif_file(&note, &[]), IMAGE_QUALITY).is_empty());
+}
 
 #[test]
 fn lens_data_fills_focal_length_without_replacing_exif() {

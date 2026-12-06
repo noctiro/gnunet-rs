@@ -6,30 +6,37 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+postgres = ["startup", "dep:futures-core", "dep:gnunet-postgres-host", "dep:tokio-postgres", "tokio/sync"]
+sqlite = ["startup", "dep:rusqlite", "tokio/sync"]
 startup = [
     "dep:getrandom",
     "dep:gnunet-config",
+    "tokio/macros",
+]
+program = [
+    "startup",
     "dep:gnunet-program-host",
     "dep:gnunet-resolver-broker",
     "dep:gnunet-service-startup",
-    "tokio/macros",
 ]
 
 [dependencies]
+futures-core = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
-gnunet-block.workspace = true
+gnunet-block = { workspace = true, features = ["plugins"] }
 gnunet-client-host.workspace = true
 gnunet-config = { workspace = true, optional = true }
 gnunet-core-client-host.workspace = true
-gnunet-crypto = { workspace = true, features = ["pow"] }
-gnunet-dht = { workspace = true, features = ["shared-frame"] }
+gnunet-eddsa.workspace = true
+gnunet-dht = { workspace = true, features = ["builtin-blocks", "shared-frame"] }
 gnunet-hello = { workspace = true, features = ["alloc"] }
 gnunet-native.workspace = true
 gnunet-nse-client-host.workspace = true
 gnunet-peerstore-client-host.workspace = true
-gnunet-pils = { workspace = true, features = ["alloc"] }
+gnunet-pils.workspace = true
 gnunet-pils-host = { workspace = true, features = ["client"] }
-gnunet-program-host = { workspace = true, features = ["service-runtime"], optional = true }
+gnunet-postgres-host = { workspace = true, optional = true }
+gnunet-program-host = { workspace = true, features = ["runtime-clock", "service-ready"], optional = true }
 gnunet-resolver-broker = { workspace = true, optional = true }
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime.workspace = true
@@ -37,8 +44,13 @@ gnunet-service-startup = { workspace = true, optional = true }
 gnunet-transport-application-host.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
+rusqlite = { workspace = true, features = ["bundled", "cache", "functions", "hooks"], optional = true }
 socket2.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio-postgres = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

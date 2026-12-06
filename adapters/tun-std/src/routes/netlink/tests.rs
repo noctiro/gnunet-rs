@@ -1,8 +1,4 @@
 //! Native ACK vectors; these are protocol inputs, not successful route mutations.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Check correlated ACK/error vectors"
-)]
 use super::super::RouteOutcome;
 use super::*;
 

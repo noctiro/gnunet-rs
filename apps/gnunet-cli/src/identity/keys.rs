@@ -1,12 +1,10 @@
 //! Explicit standard private material boundary. No key files, RNG or services.
 use super::{Result, SecretKey, ipc};
+use crate::key_output::{TEXT_LEN, encoded};
 use gnunet::{gnsrecord, types::Error as Fault};
-use serde_json::Value;
 use std::{ffi::OsString, io::Write};
 use zeroize::Zeroizing;
 
-// 36 bytes: official BE32 key type followed by the original32 secret bytes.
-const TEXT_LEN: usize = 58;
 pub(super) struct Imported {
     pub at: usize,
     pub width: usize,
@@ -105,14 +103,6 @@ pub(super) fn decode(encoded: &[u8]) -> Result<SecretKey> {
     }
     Ok(SecretKey::from_serialized(&raw[..])?)
 }
-fn encoded(key: &SecretKey) -> Result<Zeroizing<[u8; TEXT_LEN]>> {
-    let mut bytes = Zeroizing::new([0; TEXT_LEN]);
-    let used = gnsrecord::encode_base32(key.expose_serialized(), &mut bytes[..])?;
-    if used != TEXT_LEN {
-        return Err(Fault::Malformed.into());
-    }
-    Ok(bytes)
-}
 /// Exact official text, one newline and no metadata rows. This function is only
 /// reached through the explicit export action, after the real lookup result.
 pub(super) fn line(out: &mut impl Write, key: &SecretKey) -> Result<()> {
@@ -130,7 +120,7 @@ pub(super) fn text(
     private: bool,
 ) -> Result<()> {
     let public = gnsrecord::ZoneKey::from_wire(&key.public_key()?)?;
-    let mut public_text = [0; TEXT_LEN];
+    let mut public_text = [0; gnsrecord::ZONE_TEXT_LEN];
     let public_text = public.write_ztld(&mut public_text)?;
     if let Some(name) = name {
         out.write_all(name)?;
@@ -149,24 +139,6 @@ pub(super) fn text(
         })?;
     }
     out.write_all(b"\n")?;
-    out.flush()?;
-    Ok(())
-}
-/// The prefix contains only public metadata. Secret ASCII is streamed directly
-/// from an erased fixed buffer, never inserted into an owned JSON Value/String.
-pub(super) fn row(out: &mut impl Write, public: &Value, key: &SecretKey) -> Result<()> {
-    if public.as_object().is_none_or(|object| object.is_empty()) {
-        return Err(Fault::InvalidInput.into());
-    }
-    let bytes = encoded(key)?;
-    let mut prefix = serde_json::to_vec(public)?;
-    if prefix.pop() != Some(b'}') {
-        return Err(Fault::InvalidInput.into());
-    }
-    out.write_all(&prefix)?;
-    out.write_all(b",\"private_key\":\"")?;
-    out.write_all(&bytes[..])?;
-    out.write_all(b"\"}\n")?;
     out.flush()?;
     Ok(())
 }

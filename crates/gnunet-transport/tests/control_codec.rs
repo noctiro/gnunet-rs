@@ -1,8 +1,4 @@
 //! Complete official1217 extent is independent from a local64-entry ACK batch.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Wire boundaries are finite assertions with fallible encoding"
-)]
 use gnunet_transport::p2p::{MAX_ACKNOWLEDGEMENTS, acknowledgements, encode_acknowledgements};
 use gnunet_types::Error;
 #[test]

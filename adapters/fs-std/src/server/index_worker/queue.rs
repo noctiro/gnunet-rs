@@ -1,5 +1,6 @@
 //! Weak waiters and one serialized admission boundary for the original worker.
-use super::{Error, Job, Output, Task};
+use super::{Answer, Error, Job, Reply};
+use gnunet_types::Error as ProtocolError;
 use std::{
     future::Future,
     pin::Pin,
@@ -47,17 +48,22 @@ impl Queue {
             Receiver(receiver),
         )
     }
-    pub(super) fn try_send(&self, job: Job) -> Result<(), Refusal> {
-        let slot = match Arc::clone(&self.slots).try_acquire_owned() {
-            Ok(slot) => slot,
-            Err(TryAcquireError::Closed) => {
-                return Err(Refusal::Closed);
-            }
-            Err(TryAcquireError::NoPermits) => {
-                return Err(Refusal::Full);
-            }
-        };
-        self.send(job, slot)
+    pub(super) fn try_send<T>(
+        &self,
+        make_job: impl FnOnce(Reply<T>) -> Job,
+    ) -> Result<oneshot::Receiver<Answer<T>>, Refusal> {
+        let slot = self.try_slot()?;
+        let (reply, result) = oneshot::channel();
+        self.send(make_job(reply), slot)?;
+        Ok(result)
+    }
+    fn try_slot(&self) -> Result<OwnedSemaphorePermit, Refusal> {
+        Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                TryAcquireError::Closed => Refusal::Closed,
+                TryAcquireError::NoPermits => Refusal::Full,
+            })
     }
     fn send(&self, job: Job, slot: OwnedSemaphorePermit) -> Result<(), Refusal> {
         let Ok(sender) = self.sender.lock() else {
@@ -84,66 +90,92 @@ impl Queue {
 
 type Permit = Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
 
-pub(in super::super) struct Pending {
-    queue: Weak<Queue>,
-    permit: Option<Permit>,
-    job: Option<Job>,
-    result: oneshot::Receiver<Result<Output, Arc<Error>>>,
+enum Phase {
+    Unsent { job: Job, permit: Option<Permit> },
+    Admitted,
+    Finished,
 }
-impl Pending {
-    pub(super) fn new(queue: &Arc<Queue>, task: Task) -> Self {
-        let (result, receiver) = oneshot::channel();
+
+pub(in super::super) struct Pending<T> {
+    queue: Weak<Queue>,
+    phase: Phase,
+    result: oneshot::Receiver<Answer<T>>,
+}
+impl<T> Pending<T> {
+    pub(super) fn new(queue: &Arc<Queue>, make_job: impl FnOnce(Reply<T>) -> Job) -> Self {
+        let (reply, result) = oneshot::channel();
         Self {
             queue: Arc::downgrade(queue),
-            // A capacity waiter retains only the semaphore, never a sender.
-            // Tokio's FIFO permits keep readonly try-send ports from starving
-            // already waiting registration, removal or enumeration requests.
-            permit: Some(Box::pin(Arc::clone(&queue.slots).acquire_owned())),
-            job: Some(Job { task, result }),
-            result: receiver,
+            phase: Phase::Unsent {
+                job: make_job(reply),
+                permit: None,
+            },
+            result,
         }
     }
     /// Only a successful queue send admits work to the original index thread.
     pub(in super::super) fn admitted(&self) -> bool {
-        self.job.is_none()
+        matches!(self.phase, Phase::Admitted)
     }
-    pub(in super::super) fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Output, Arc<Error>>> {
-        if let Some(permit) = &mut self.permit {
-            let slot = match permit.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(_)) => {
-                    self.permit = None;
-                    self.job = None;
-                    return Poll::Ready(Err(Arc::new(Error::WorkerGone)));
-                }
-                Poll::Ready(Ok(slot)) => slot,
-            };
-            self.permit = None;
-            let Some(queue) = self.queue.upgrade() else {
-                self.job = None;
-                return Poll::Ready(Err(Arc::new(Error::WorkerGone)));
-            };
-            let Some(job) = self.job.take() else {
-                return Poll::Ready(Err(Arc::new(Error::WorkerGone)));
-            };
-            if queue.send(job, slot).is_err() {
-                return Poll::Ready(Err(Arc::new(Error::WorkerGone)));
+    pub(in super::super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Answer<T>> {
+        match std::mem::replace(&mut self.phase, Phase::Finished) {
+            Phase::Unsent { job, mut permit } => {
+                let queue = self
+                    .queue
+                    .upgrade()
+                    .ok_or_else(|| Arc::new(Error::WorkerGone))?;
+                let slot = match permit.as_mut() {
+                    None => match queue.try_slot() {
+                        Ok(slot) => Some(slot),
+                        Err(Refusal::Full) => None,
+                        Err(Refusal::Closed) => {
+                            return Poll::Ready(Err(Arc::new(Error::WorkerGone)));
+                        }
+                    },
+                    Some(_) => None,
+                };
+                let slot = match slot {
+                    Some(slot) => slot,
+                    None => {
+                        // The uncontended path never boxes a waiter. A contended job
+                        // registers once and keeps its FIFO place across polls.
+                        let waiter = permit.get_or_insert_with(|| {
+                            Box::pin(Arc::clone(&queue.slots).acquire_owned())
+                        });
+                        match waiter.as_mut().poll(cx) {
+                            Poll::Pending => {
+                                self.phase = Phase::Unsent { job, permit };
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Ok(slot)) => slot,
+                            Poll::Ready(Err(_)) => {
+                                return Poll::Ready(Err(Arc::new(Error::WorkerGone)));
+                            }
+                        }
+                    }
+                };
+                queue
+                    .send(job, slot)
+                    .map_err(|_| Arc::new(Error::WorkerGone))?;
+            }
+            Phase::Admitted => {}
+            Phase::Finished => {
+                return Poll::Ready(Err(Arc::new(Error::Protocol(ProtocolError::Stale))));
             }
         }
-        Pin::new(&mut self.result)
-            .poll(cx)
-            .map(|result| result.unwrap_or_else(|_| Err(Arc::new(Error::WorkerGone))))
+        match Pin::new(&mut self.result).poll(cx) {
+            Poll::Pending => {
+                self.phase = Phase::Admitted;
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                Poll::Ready(result.unwrap_or_else(|_| Err(Arc::new(Error::WorkerGone))))
+            }
+        }
     }
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Queue tests propagate receive errors and assert admission, wake and retirement contracts"
-)]
 mod tests {
     use super::*;
     use std::task::{Wake, Waker};
@@ -163,8 +195,8 @@ mod tests {
     fn close_wakes_unissued_work_and_preserves_original_admitted_receipt()
     -> Result<(), mpsc::error::TryRecvError> {
         let (queue, mut receiver) = Queue::new(1);
-        let mut admitted = Pending::new(&queue, Task::CollectGarbage);
-        let mut waiting = Pending::new(&queue, Task::Next(None));
+        let mut admitted = Pending::new(&queue, Job::CollectGarbage);
+        let mut waiting = Pending::new(&queue, |reply| Job::Next { after: None, reply });
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(Arc::clone(&wakes));
         let mut cx = Context::from_waker(&waker);
@@ -177,12 +209,11 @@ mod tests {
             waiting.poll(&mut cx),
             Poll::Ready(Err(error)) if matches!(error.as_ref(), Error::WorkerGone)
         ));
-        let job = receiver.try_recv()?;
-        assert!(job.result.send(Ok(Output::Maintained)).is_ok());
-        assert!(matches!(
-            admitted.poll(&mut cx),
-            Poll::Ready(Ok(Output::Maintained))
-        ));
+        let Job::CollectGarbage(reply) = receiver.try_recv()? else {
+            return Err(mpsc::error::TryRecvError::Empty);
+        };
+        assert!(reply.send(Ok(())).is_ok());
+        assert!(matches!(admitted.poll(&mut cx), Poll::Ready(Ok(()))));
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
@@ -194,39 +225,36 @@ mod tests {
     fn dequeued_capacity_wakes_the_same_waiter_without_replaying_a_job()
     -> Result<(), mpsc::error::TryRecvError> {
         let (queue, mut receiver) = Queue::new(1);
-        let mut first = Pending::new(&queue, Task::CollectGarbage);
-        let mut second = Pending::new(&queue, Task::Next(None));
+        let mut first = Pending::new(&queue, Job::CollectGarbage);
+        let mut second = Pending::new(&queue, |reply| Job::Next { after: None, reply });
         let wakes = Arc::new(Wakes::default());
         let waker = Waker::from(Arc::clone(&wakes));
         let mut cx = Context::from_waker(&waker);
         assert!(first.poll(&mut cx).is_pending());
         assert!(second.poll(&mut cx).is_pending());
-        let original = receiver.try_recv()?;
+        let Job::CollectGarbage(original) = receiver.try_recv()? else {
+            return Err(mpsc::error::TryRecvError::Empty);
+        };
         assert!(wakes.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
-        let (result, _receiver) = oneshot::channel();
         assert!(
-            matches!(
-                queue.try_send(Job {
-                    task: Task::CollectGarbage,
-                    result
-                }),
-                Err(Refusal::Full)
-            ),
+            matches!(queue.try_send(Job::CollectGarbage), Err(Refusal::Full)),
             "a later readonly request stole the original waiter's capacity"
         );
         assert!(second.poll(&mut cx).is_pending());
-        let next = receiver.try_recv()?;
-        assert!(matches!(next.task, Task::Next(None)));
+        let Job::Next {
+            after: None,
+            reply: next,
+        } = receiver.try_recv()?
+        else {
+            return Err(mpsc::error::TryRecvError::Empty);
+        };
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-        assert!(original.result.send(Ok(Output::Maintained)).is_ok());
-        assert!(next.result.send(Err(Arc::new(Error::WorkerGone))).is_ok());
-        assert!(matches!(
-            first.poll(&mut cx),
-            Poll::Ready(Ok(Output::Maintained))
-        ));
+        assert!(original.send(Ok(())).is_ok());
+        assert!(next.send(Err(Arc::new(Error::WorkerGone))).is_ok());
+        assert!(matches!(first.poll(&mut cx), Poll::Ready(Ok(()))));
         assert!(matches!(second.poll(&mut cx), Poll::Ready(Err(_))));
         Ok(())
     }

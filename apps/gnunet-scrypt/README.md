@@ -36,7 +36,7 @@ utility's raw8 representation. Hash input is those original8 bytes, the public32
 and the existing `gnunet-nse-proof` salt. Missing proof starts at counter0;
 malformed, symlinked or short/long proof files fail.
 
-The shared [proof store](../../adapters/nse-std/src/proof.rs) holds the original
+The shared [proof store](../../adapters/nse-proof-std/README.md) holds the original
 private namespace and cooperating-writer lock. Atomic replacement, file sync,
 readback and directory synchronization remain distinct observations. Windows
 reports the naming barrier as Unavailable; successful file publication does not

@@ -1,8 +1,4 @@
 //! Deterministic fixture keys only; no C encrypted interoperability claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible crypto tests assert public observations and deterministic fixture vectors"
-)]
 use super::*;
 
 const PLAIN: [u8; 4] = [0, 4, 3, 244]; // Official header-only channel KEEPALIVE.

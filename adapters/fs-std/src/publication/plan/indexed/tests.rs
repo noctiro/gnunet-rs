@@ -1,8 +1,4 @@
 //! Actual indexed source, type6 payload and complete FileReader boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible indexed-source cases assert genuine authenticated receipts and source refusal"
-)]
 use super::*;
 use std::{
     fs,

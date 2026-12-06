@@ -116,6 +116,29 @@ pub enum Progress<'id> {
     /// Original terminal event already delivered.
     Closed,
 }
+
+/// Retirement from the native deadline guard, independent of ordinary I/O.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Physical close returns the original callback and address owners without allocating"
+)]
+pub enum NativeRetirement<'id> {
+    /// One expired unexposed write was removed; the original source remains live.
+    WriteExpired(WriteEnd<'id>),
+    /// The original source is closed and its retained resources have retired.
+    Ended(End<'id>),
+}
+
+impl<'id> From<NativeRetirement<'id>> for Progress<'id> {
+    fn from(retirement: NativeRetirement<'id>) -> Self {
+        match retirement {
+            NativeRetirement::WriteExpired(write) => Self::WriteExpired(write),
+            NativeRetirement::Ended(end) => Self::Ended(end),
+        }
+    }
+}
+
 /// Original registration, bounded cache and one retained zeroizing notification.
 /// No automatic reconnect, config re-read, helper, clock replacement or replay.
 pub struct Registration<'id> {
@@ -517,16 +540,18 @@ impl<'id> Registration<'id> {
     /// This performs no clock sample or socket read/write. Only a real original
     /// Ended/WriteExpired event is returned; idle/already-ended is Pending, not a
     /// fabricated wait or repeated terminal event. Ordinary poll shares the same
-    /// guard and event conversion, so consuming it here cannot duplicate it.
+    /// guard and original source cleanup, so consuming it here cannot duplicate it.
     pub fn poll_native_guard(
         &mut self,
         cx: &mut Context<'_>,
         wait: Option<tokio::time::Instant>,
-    ) -> Poll<Result<Progress<'id>, Error>> {
-        match self.io.poll_native_guard(cx, wait) {
-            Poll::Ready(step) => self.progress(step),
-            Poll::Pending => Poll::Pending,
-        }
+    ) -> Poll<NativeRetirement<'id>> {
+        self.io
+            .poll_native_guard(cx, wait)
+            .map(|retirement| match retirement {
+                io::Retirement::WriteExpired(write) => NativeRetirement::WriteExpired(write),
+                io::Retirement::Ended(source) => NativeRetirement::Ended(self.ended(source)),
+            })
     }
     /// Public poll closes the original MQ on every unexpected local failure,
     /// preserving the actual cause and unreleased original callback in End.

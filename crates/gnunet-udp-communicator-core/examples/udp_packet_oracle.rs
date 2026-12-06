@@ -3,13 +3,12 @@
     clippy::print_stdout,
     reason = "Finite component observer emits public fields and checked counters"
 )]
-use gnunet_crypto::Entropy;
 use gnunet_session_crypto::{
     exchange::{self, EcdhePublic},
     session,
     udp::DatagramKey,
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
     Identity, handshake,
     wire::{self, Ack, Body, Control, Rekey},

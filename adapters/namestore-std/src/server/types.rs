@@ -1,4 +1,4 @@
-use crate::{Error, backend, worker};
+use crate::{Error, worker};
 use gnunet_namestore::{ChangeKind, Code, StreamLimits, StreamLoss};
 use gnunet_service_runtime::{
     accepted::SocketEvent,
@@ -61,8 +61,6 @@ pub struct Limits {
     pub output_bytes: usize,
     /// One actual syscall quantum.
     pub io_slice_bytes: usize,
-    /// Maximum private encoded authoritative snapshot body.
-    pub snapshot_body_bytes: usize,
     /// Maximum simultaneous independent iterator cursors on one general MQ.
     pub iterators: usize,
     /// Pure bounded snapshot/monitor backlog and scanning policy.
@@ -73,8 +71,8 @@ pub struct Limits {
     pub input_lifetime: Duration,
     /// Oldest retained output cursor/TX lifetime; later outputs do not renew it.
     pub output_lifetime: Duration,
-    /// One original admitted worker wait; expiration closes MQs but never claims
-    /// cancellation of the actual disk IO or detaches its writer.
+    /// Maximum service wait for one admitted mutation. Expiration closes MQs;
+    /// their writer still settles the mutation and joins during shutdown.
     pub storage_lifetime: Duration,
 }
 impl Default for Limits {
@@ -86,7 +84,6 @@ impl Default for Limits {
             output_frames: 1,
             output_bytes: 65535,
             io_slice_bytes: 65535,
-            snapshot_body_bytes: crate::snapshot::DEFAULT_BODY_BYTES,
             iterators: 1,
             streams: StreamLimits::default(),
             first_input: Duration::from_secs(30),
@@ -160,16 +157,16 @@ pub enum Event {
         /// Actual numeric protocol result.
         code: Code,
     },
-    /// Actual original disk command admission.
+    /// Actual original storage command admission.
     StorageQueued {
-        /// Original source, which may retire before completion.
-        client: Client,
+        /// Original source, or none for inventory retirement.
+        client: Option<Client>,
         /// Actual worker job.
         job: worker::Job,
         /// Mutation kind without private data.
         kind: ChangeKind,
     },
-    /// Actual durable commit completed, even if its source already disconnected.
+    /// The backend acknowledged commit even if its source already disconnected.
     Committed {
         /// Actual original worker job.
         job: worker::Job,
@@ -179,7 +176,7 @@ pub enum Event {
         kind: ChangeKind,
     },
     /// Actual persistence cause, kept independently of source closure.
-    StorageFailed(Arc<backend::Failure>),
+    StorageFailed(worker::Failure),
     /// Independent cleanup error after every possible original source was closed.
     CleanupFailed(Fault),
 }
@@ -212,7 +209,7 @@ pub struct Report {
 pub struct Shutdown {
     /// Source/output counters.
     pub report: Report,
-    /// Actual original thread termination report.
+    /// Actual original worker termination report.
     pub worker: Option<worker::Stopped>,
     /// Original first error; all cleanup still attempted.
     pub failure: Option<Error>,

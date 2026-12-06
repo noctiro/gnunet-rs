@@ -57,7 +57,7 @@ guarantee. These observations grant no replay, epoch or remote-effect authority.
 
 ## Runtime integration
 
-The [TCP runtime](../tcp-runtime-std/README.md#persistent-replay-recovery) pairs
+The [TCP runtime](../tcp-communicator-runtime-std/README.md#persistent-replay-recovery) pairs
 this catalog with its signed-time frontier and original clock owner. Every
 PEERSTORE STORE waits for its exact worker receipt and frontier authorization.
 A later remote REPLACE cannot lower the local maximum. A floor neither verifies

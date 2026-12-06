@@ -1,0 +1,48 @@
+[package]
+name = "gnunet-rustls-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+tls12 = ["rustls/tls12"]
+certificate = ["dep:gnunet-certificate-host"]
+ca-issuance = ["certificate", "dep:time", "dep:x509-parser", "dep:yasna"]
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+chacha20.workspace = true
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
+cipher.workspace = true
+crypto-bigint.workspace = true
+ed25519-dalek = { workspace = true, features = ["pkcs8"] }
+getrandom = { workspace = true, features = ["sys_rng"] }
+gnunet-certificate-host = { workspace = true, optional = true }
+hmac.workspace = true
+ml-kem.workspace = true
+p256 = { workspace = true, features = ["alloc", "ecdh", "pkcs8"] }
+p384 = { workspace = true, features = ["alloc", "ecdh", "pkcs8"] }
+p521 = { workspace = true, features = ["alloc", "ecdsa", "pkcs8"] }
+rsa.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+time = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, features = ["precomputed-tables"] }
+x509-parser = { workspace = true, optional = true }
+yasna = { workspace = true, optional = true, features = ["time"] }
+zeroize.workspace = true
+
+[target.'cfg(not(target_arch = "x86"))'.dependencies]
+rscrypto.workspace = true
+
+[target.'cfg(target_arch = "x86")'.dependencies]
+macula-mldsa.workspace = true
+
+[dev-dependencies]
+macula-mldsa.workspace = true
+rcgen.workspace = true
+
+[lints]
+workspace = true

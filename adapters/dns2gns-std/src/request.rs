@@ -1,22 +1,20 @@
 //! One retained future owns all original native instances and request tokens.
 use crate::{
-    Limits, Ports, RequestError, RequestReport, Route, StopReason, VpnReport,
-    budget::{Budget, check_native},
+    Limits, Ports, RequestError, RequestReport, Route, VpnReport,
+    budget::{Budget, Lifetime},
     packet,
 };
 use gnunet_dns::AbsoluteTime;
 use gnunet_dnsstub_host as stub;
-use gnunet_gns_host::tld;
+use gnunet_gns_api_host::lookup;
 use gnunet_types::Error as Fault;
 use gnunet_vpn_client_host as vpn;
 use std::{
-    cell::Cell,
     future::poll_fn,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     rc::Rc,
     sync::Arc,
 };
-use tokio::time::Instant;
 
 pub(crate) struct Completion {
     pub(crate) report: RequestReport,
@@ -24,8 +22,22 @@ pub(crate) struct Completion {
 }
 
 pub(crate) struct Reply {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) payload: ReplyPayload,
     pub(crate) budget: Budget,
+}
+
+pub(crate) enum ReplyPayload {
+    Packed(Vec<u8>),
+    Upstream(stub::DatagramPayload),
+}
+
+impl ReplyPayload {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Packed(bytes) => bytes,
+            Self::Upstream(reply) => reply.bytes(),
+        }
+    }
 }
 
 pub(crate) struct Routes {
@@ -37,12 +49,10 @@ pub(crate) async fn run(
     raw: Vec<u8>,
     routes: Arc<Routes>,
     limits: Limits,
-    until: u64,
-    hard: Instant,
-    cancel: Rc<Cell<Option<StopReason>>>,
+    lifetime: Rc<Lifetime>,
     mut report: RequestReport,
 ) -> Completion {
-    let mut budget = match Budget::new(routes.ports.clock.clone(), until, hard, cancel) {
+    let mut budget = match Budget::new(routes.ports.clock.clone(), lifetime) {
         Ok(budget) => budget,
         Err(error) => {
             report.error = Some(error);
@@ -54,14 +64,11 @@ pub(crate) async fn run(
     };
     let result = execute(raw, &routes, limits, &mut budget, &mut report).await;
     match result {
-        Ok(reply) => {
-            report.reply_bytes = reply.len();
+        Ok(payload) => {
+            report.reply_bytes = payload.bytes().len();
             Completion {
                 report,
-                reply: Some(Reply {
-                    bytes: reply,
-                    budget,
-                }),
+                reply: Some(Reply { payload, budget }),
             }
         }
         Err(error) => {
@@ -79,7 +86,7 @@ async fn execute(
     limits: Limits,
     budget: &mut Budget,
     report: &mut RequestReport,
-) -> Result<Vec<u8>, RequestError> {
+) -> Result<ReplyPayload, RequestError> {
     let ports = &routes.ports;
     let now = budget.now()?;
     let query = {
@@ -96,7 +103,9 @@ async fn execute(
     };
     budget.now()?;
     match select(&query, ports, limits, budget, report).await? {
-        Selected::Dns => upstream(&query, routes, limits, budget, report).await,
+        Selected::Dns => upstream(&query, routes, limits, budget, report)
+            .await
+            .map(ReplyPayload::Upstream),
         Selected::Gns(mut response) => {
             // Reserve bounded diagnostic rows before any allocation request.
             while let Some(need) = response.next_vpn() {
@@ -146,7 +155,7 @@ async fn execute(
             report.skipped_records = reply.skipped;
             report.packed = Some(reply.report);
             budget.now()?;
-            Ok(reply.bytes)
+            Ok(ReplyPayload::Packed(reply.bytes))
         }
     }
 }
@@ -164,27 +173,26 @@ async fn select(
     let mut gns_instance = gnunet_gns_client_host::Instance::new();
     let identity_instance = gnunet_identity_client_host::Instance::new();
     budget.now()?;
-    let mut lookup = tld::Lookup::new(
+    let mut lookup = lookup::Lookup::new(
         &mut gns_instance,
         &identity_instance,
-        tld::Sources {
+        lookup::Sources {
             gns: ports
                 .gns
                 .duplicate()
-                .map_err(|error| RequestError::Lookup(tld::Cause::Gns(error)))?,
+                .map_err(|error| RequestError::Lookup(lookup::Cause::Gns(error)))?,
             identity: ports
                 .identity
                 .duplicate()
-                .map_err(|error| RequestError::Lookup(tld::Cause::Identity(error)))?,
+                .map_err(|error| RequestError::Lookup(lookup::Cause::Identity(error)))?,
         },
         &ports.configuration,
-        tld::Request {
-            name: query.name(),
-            record_type: gnunet_gnsrecord::RecordType::new(u32::from(query.kind().0)),
-            options: gnunet_gns_client_host::LocalOptions::DEFAULT,
-            recursion_depth: 128,
-        },
-        tld::Bounds::bounded(budget.until, budget.hard),
+        lookup::Request::new(
+            query.name(),
+            gnunet_gnsrecord::RecordType::new(u32::from(query.kind().0)),
+            gnunet_gns_client_host::LocalOptions::DEFAULT,
+        ),
+        lookup::Bounds::Bounded(budget.lifetime.bounds()),
         limits.lookup,
     )
     .map_err(RequestError::Lookup)?;
@@ -192,7 +200,7 @@ async fn select(
         let step = budget.wait(poll_fn(|cx| lookup.poll(cx))).await;
         match step {
             Err(error) => {
-                report.lookup = lookup.close().map(tld::Report::into_diagnostics);
+                report.lookup = lookup.close().map(lookup::Report::into_diagnostics);
                 return Err(error);
             }
             Ok(Err(failure)) => {
@@ -200,24 +208,24 @@ async fn select(
                 report.lookup = Some(diagnostics);
                 return Err(RequestError::Lookup(cause));
             }
-            Ok(Ok(tld::Progress::Finished(tld::Outcome::NotGns { report: facts }))) => {
+            Ok(Ok(lookup::Progress::Finished(lookup::Outcome::NotGns { report: facts }))) => {
                 report.lookup = Some(facts.into_diagnostics());
                 report.route = Some(Route::Dns);
                 budget.now()?;
                 return Ok(Selected::Dns);
             }
-            Ok(Ok(tld::Progress::Finished(tld::Outcome::Answer {
+            Ok(Ok(lookup::Progress::Finished(lookup::Outcome::Answer {
                 answer,
                 report: facts,
             }))) => {
                 report.lookup = Some(facts.into_diagnostics());
                 report.route = Some(Route::Gns);
                 let now = budget.now()?;
-                let result = answer.result().map_err(RequestError::Protocol)?;
-                report.gns_records = Some(result.records().len());
+                let records = answer.records();
+                report.gns_records = Some(records.len());
                 let response = packet::Response::from_gns(
                     query,
-                    result.records(),
+                    records,
                     AbsoluteTime::from_micros(now),
                     limits.packet,
                 )
@@ -226,13 +234,13 @@ async fn select(
                 budget.now()?;
                 return Ok(Selected::Gns(response));
             }
-            Ok(Ok(tld::Progress::Closed)) => {
-                report.lookup = lookup.close().map(tld::Report::into_diagnostics);
+            Ok(Ok(lookup::Progress::Closed)) => {
+                report.lookup = lookup.close().map(lookup::Report::into_diagnostics);
                 return Err(RequestError::Closed);
             }
             Ok(Ok(progress)) => {
                 match progress {
-                    tld::Progress::Gns(gnunet_gns_client_host::Progress::ConnectRetry {
+                    lookup::Progress::Gns(gnunet_gns_client_host::Progress::ConnectRetry {
                         error,
                         ..
                     }) => {
@@ -241,7 +249,7 @@ async fn select(
                             report.gns_connect_error = Some(error);
                         }
                     }
-                    tld::Progress::Identity(
+                    lookup::Progress::Identity(
                         gnunet_identity_client_host::Progress::ConnectRetry { error, .. },
                     ) => {
                         report.identity_connect_failures =
@@ -253,7 +261,7 @@ async fn select(
                     _ => {}
                 }
                 if let Err(error) = budget.yield_turn().await {
-                    report.lookup = lookup.close().map(tld::Report::into_diagnostics);
+                    report.lookup = lookup.close().map(lookup::Report::into_diagnostics);
                     return Err(error);
                 }
             }
@@ -267,7 +275,7 @@ async fn upstream(
     limits: Limits,
     budget: &mut Budget,
     report: &mut RequestReport,
-) -> Result<Vec<u8>, RequestError> {
+) -> Result<stub::DatagramPayload, RequestError> {
     // Share receive bytes only; each request owns its original socket and retry.
     let mut owner = stub::DnsStub::<1, 65507, 1>::start_with_datagram_scratch(
         1,
@@ -295,7 +303,7 @@ async fn upstream_owned(
     limits: Limits,
     budget: &mut Budget,
     report: &mut RequestReport,
-) -> Result<Vec<u8>, RequestError> {
+) -> Result<stub::DatagramPayload, RequestError> {
     budget.now()?;
     owner.add_dns_sa(server).map_err(RequestError::Protocol)?;
     budget.now()?;
@@ -312,51 +320,43 @@ async fn upstream_owned(
             .ok_or(RequestError::Protocol(Fault::Truncated))?
             .try_into()
             .map_err(|_| RequestError::Protocol(Fault::Truncated))?;
+        let lifetime = budget.lifetime.clone();
+        let clock = budget.clock.clone();
         loop {
             let mut received = None;
-            let cancel = budget.cancel.clone();
-            let hard = budget.hard;
-            let clock = budget.clock.clone();
-            let until = budget.until;
             let driven = budget
-                .wait(owner.drive(Some(hard), |event, _context| {
+                .wait(owner.drive(Some(lifetime.hard()), |event, _context| {
                     // This callback may follow IO in the same native poll. Check
                     // original bounds again before parsing or accepting an answer.
-                    if let Err(error) = check_native(&cancel, hard) {
+                    if let Err(error) = lifetime.check_native() {
                         received = Some(Err(error));
                         return stub::Flow::Return;
                     }
                     match event {
                         stub::Event::Datagram(datagram) => {
-                            let datagram = datagram.as_unverified();
-                            if datagram.request != request {
+                            if datagram.as_unverified().request != request {
                                 return stub::Flow::Continue;
                             }
-                            let now = match clock.sample() {
-                                Ok(sample) => sample.now.as_micros(),
+                            let now = match lifetime.now(&*clock) {
+                                Ok(now) => now,
                                 Err(error) => {
-                                    received = Some(Err(RequestError::Protocol(error)));
+                                    received = Some(Err(error));
                                     return stub::Flow::Return;
                                 }
                             };
-                            if let Err(error) = check_native(&cancel, hard) {
-                                received = Some(Err(error));
-                                return stub::Flow::Return;
-                            }
-                            if now >= until {
-                                received = Some(Err(RequestError::LogicalDeadline));
-                                return stub::Flow::Return;
-                            }
-                            match packet::validate_upstream(
-                                query,
-                                datagram.bytes,
-                                datagram.source,
-                                server,
-                                expected_id,
-                                AbsoluteTime::from_micros(now),
-                                limits.packet,
-                            ) {
-                                Ok(bytes) => received = Some(Ok(bytes)),
+                            match datagram.into_reply(|datagram| {
+                                packet::validate_upstream(
+                                    query,
+                                    datagram.bytes,
+                                    datagram.source,
+                                    server,
+                                    expected_id,
+                                    AbsoluteTime::from_micros(now),
+                                    limits.packet,
+                                )?;
+                                Ok(query.id())
+                            }) {
+                                Ok(reply) => received = Some(Ok(reply)),
                                 Err(
                                     error @ packet::Failure::Protocol(
                                         Fault::Capacity | Fault::Overflow,
@@ -437,12 +437,12 @@ async fn allocate(
             packet::Family::V6 => vpn::Family::V6,
         };
         let operation = owner
-            .service(target, Some(desired), lease_until, budget.until)
+            .service(target, Some(desired), lease_until, budget.lifetime.until())
             .map_err(RequestError::Vpn)?;
         active = Some(operation);
         facts.operation = Some(operation.diagnostic());
         loop {
-            let hard = budget.hard;
+            let hard = budget.lifetime.hard();
             let step = budget
                 .wait(owner.drive(Some(hard)))
                 .await?

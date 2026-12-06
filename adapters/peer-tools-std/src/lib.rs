@@ -1,5 +1,4 @@
-//! Current installed GNUnet HELLO/PILS PROGRAM utilities. No obsolete peerinfo
-//! protocol/command, local key file, C wrapper or transport owner is substituted.
+//! Public PILS identity observation and optional HELLO exchange commands.
 #![forbid(unsafe_code)]
 mod lifecycle;
 mod program;
@@ -9,6 +8,7 @@ pub use program::run;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tool {
     /// Export/import/dump official signed public HELLOs.
+    #[cfg(feature = "hello")]
     Hello,
     /// Observe public local identity from the real PILS MQ.
     Pils,

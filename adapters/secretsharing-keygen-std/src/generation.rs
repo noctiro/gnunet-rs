@@ -1,13 +1,10 @@
-//! One actual generation intent across both original consensus rounds. The
-//! persistent PILS client moves with its branded identity and signing facts.
+//! Optional two-round DKG stages over the configured raw peer key.
+//! The normal service does not start general generation with the current FAIR encoding.
 use crate::{
-    Bounds, Error, Instance, Limits, Request, Round1, Sources,
+    Bounds, Error, Limits, Request, Round1, Sources,
     finalize::{Finalization, Finalized},
     round2,
 };
-use gnunet_client_host::EndpointSource;
-use gnunet_pils::client::Identity;
-use gnunet_pils_host::client as pils;
 use gnunet_secretsharing as math;
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
@@ -17,23 +14,20 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::time::Instant;
 
 /// Actual original source facts, retained independently of the final result.
 #[derive(Default)]
-pub struct GenerationReport<'id> {
+pub struct GenerationReport {
     /// Original first-round commitment/signing/source facts.
-    pub round1: Option<crate::Report<'id>>,
+    pub round1: Option<crate::Report>,
     /// Original second-round local/remote/source facts.
-    pub round2: Option<round2::Report<'id>>,
+    pub round2: Option<round2::Report>,
     /// Both original consensus rounds and final aggregation actually completed.
     pub completed: bool,
-    /// Actual persistent PILS idle state after physical retirement.
-    pub pils_idle: bool,
     /// Explicit close requested before completion.
     pub cancelled: bool,
 }
-impl GenerationReport<'_> {
+impl GenerationReport {
     /// Actual independently retained failure-evidence containers. Fixed branded
     /// records are part of the enclosing owner; errors/native/RSS are separate.
     pub fn retained_storage_bytes(&self) -> Result<usize, Error> {
@@ -55,7 +49,7 @@ impl GenerationReport<'_> {
     clippy::large_enum_variant,
     reason = "Move the unique final secret and evidence without an additional fallible allocation"
 )]
-pub enum GenerationProgress<'id> {
+pub enum GenerationProgress {
     /// Actual bounded arithmetic/source progress.
     Activity,
     /// A first-round original peer element was actually rejected.
@@ -73,16 +67,16 @@ pub enum GenerationProgress<'id> {
         reason: round2::Rejection,
     },
     /// The actual whole flow completed; output publication remains caller-owned.
-    Complete(Finalized<'id>),
+    Complete(Finalized),
 }
 #[expect(
     clippy::large_enum_variant,
     reason = "Exclusive phases share inline storage and never allocate a second native owner"
 )]
-enum Stage<'id> {
-    Round1(Round1<'id>),
-    Round2(round2::Round2<'id>),
-    Finalizing(Finalization<'id>),
+enum Stage {
+    Round1(Round1),
+    Round2(round2::Round2),
+    Finalizing(Finalization),
     Closed,
 }
 #[derive(Clone, Copy)]
@@ -94,16 +88,15 @@ struct Plan {
 }
 /// Complete original generation owner. It does not change the general FAIR
 /// response profile: an actual unrepresentable response remains an error.
-pub struct Generation<'id> {
-    stage: Stage<'id>,
-    second_source: Option<EndpointSource>,
+pub struct Generation {
+    stage: Stage,
     clock: Arc<dyn RuntimeClock>,
     bounds: Bounds,
     math: math::Limits,
     plan: Plan,
-    report: Option<GenerationReport<'id>>,
+    report: Option<GenerationReport>,
 }
-impl<'id> Generation<'id> {
+impl Generation {
     fn allowance<T>(maximum: usize) -> Result<usize, Error> {
         let overhead = size_of::<Self>()
             .checked_sub(size_of::<T>())
@@ -116,7 +109,7 @@ impl<'id> Generation<'id> {
     fn plan(mut limits: Limits) -> Result<Plan, Error> {
         limits.validate()?;
         let maximum_bytes = limits.retained_bytes;
-        let final_bytes = Self::allowance::<Finalization<'id>>(maximum_bytes)?;
+        let final_bytes = Self::allowance::<Finalization>(maximum_bytes)?;
         let round2 = round2::Limits {
             math: limits.math,
             paillier: limits.paillier,
@@ -127,10 +120,10 @@ impl<'id> Generation<'id> {
                 .checked_sub(6)
                 .ok_or(Fault::Capacity)?
                 .min(65529),
-            retained_bytes: Self::allowance::<round2::Round2<'id>>(maximum_bytes)?,
+            retained_bytes: Self::allowance::<round2::Round2>(maximum_bytes)?,
         };
         round2.validate()?;
-        limits.retained_bytes = Self::allowance::<Round1<'id>>(maximum_bytes)?;
+        limits.retained_bytes = Self::allowance::<Round1>(maximum_bytes)?;
         Ok(Plan {
             round1: limits,
             round2,
@@ -140,20 +133,17 @@ impl<'id> Generation<'id> {
     }
     /// Construct original sources without starting native IO or entropy.
     pub fn new(
-        instance: &'id mut Instance,
         sources: Sources,
         request: Request,
         limits: Limits,
         original: Bounds,
     ) -> Result<Self, Error> {
         let plan = Self::plan(limits)?;
-        let second_source = sources.consensus.duplicate()?;
-        let clock = sources.pils.clock();
-        let round1 = Round1::new(instance, sources, request, plan.round1, original)?;
+        let clock = sources.consensus.clock();
+        let round1 = Round1::new(sources, request, plan.round1, original)?;
         let bounds = round1.bounds();
         Ok(Self {
             stage: Stage::Round1(round1),
-            second_source: Some(second_source),
             clock,
             bounds,
             math: limits.math,
@@ -161,47 +151,11 @@ impl<'id> Generation<'id> {
             report: Some(GenerationReport::default()),
         })
     }
-    /// Adopt the actual already-observed, idle PILS client, preserving its real
-    /// source epoch. Refusal closes that owned client, with no SIGN/native IO.
-    pub fn from_pils(
-        mut client: pils::Client<'id, 1>,
-        identity: Identity<'id>,
-        sources: Sources,
-        request: Request,
-        limits: Limits,
-        original: Bounds,
-    ) -> Result<Self, Error> {
-        let preflight = (|| -> Result<_, Error> {
-            let plan = Self::plan(limits)?;
-            let second_source = sources.consensus.duplicate()?;
-            let clock = sources.pils.clock();
-            Ok((plan, second_source, clock))
-        })();
-        let (plan, second_source, clock) = match preflight {
-            Ok(parts) => parts,
-            Err(error) => {
-                let _retired = client.close();
-                return Err(error);
-            }
-        };
-        let round1 = Round1::from_pils(client, identity, sources, request, plan.round1, original)?;
-        let bounds = round1.bounds();
-        Ok(Self {
-            stage: Stage::Round1(round1),
-            second_source: Some(second_source),
-            clock,
-            bounds,
-            math: limits.math,
-            plan,
-            report: Some(GenerationReport::default()),
-        })
-    }
-    fn facts(&mut self) -> Result<&mut GenerationReport<'id>, Error> {
+    fn facts(&mut self) -> Result<&mut GenerationReport, Error> {
         self.report.as_mut().ok_or_else(|| Fault::Closed.into())
     }
-    fn remember_round2(&mut self, mut report: round2::Report<'id>) {
+    fn remember_round2(&mut self, mut report: round2::Report) {
         if let Some(facts) = &mut self.report {
-            facts.pils_idle = report.pils_idle;
             if let Some(round1) = report.round1.take() {
                 facts.round1 = Some(round1);
             }
@@ -215,7 +169,6 @@ impl<'id> Generation<'id> {
                 if let Some(report) = report
                     && let Some(facts) = &mut self.report
                 {
-                    facts.pils_idle = report.pils_idle;
                     facts.round1 = Some(report);
                 }
             }
@@ -228,20 +181,13 @@ impl<'id> Generation<'id> {
             Stage::Closed => {}
         }
         self.stage = Stage::Closed;
-        self.second_source = None;
     }
-    fn failed(&mut self, error: Error) -> Poll<Result<GenerationProgress<'id>, Error>> {
+    fn failed(&mut self, error: Error) -> Poll<Result<GenerationProgress, Error>> {
         self.retire();
         Poll::Ready(Err(error))
     }
     fn guard(&self) -> Result<(), Error> {
-        if Instant::now() >= self.bounds.hard() {
-            return Err(Fault::Deadline.into());
-        }
-        let now = self.clock.sample()?.now.as_micros();
-        if Instant::now() >= self.bounds.hard() || now >= self.bounds.expires() {
-            return Err(Fault::Deadline.into());
-        }
+        self.bounds.check(self.clock.as_ref())?;
         if self.retained_bytes()? > self.plan.maximum_bytes {
             return Err(Fault::Capacity.into());
         }
@@ -251,9 +197,9 @@ impl<'id> Generation<'id> {
     /// capacities/reservations. Active inline storage is counted once.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
         let (retained, inline) = match &self.stage {
-            Stage::Round1(owner) => (owner.retained_bytes()?, size_of::<Round1<'id>>()),
-            Stage::Round2(owner) => (owner.retained_bytes()?, size_of::<round2::Round2<'id>>()),
-            Stage::Finalizing(owner) => (owner.retained_bytes()?, size_of::<Finalization<'id>>()),
+            Stage::Round1(owner) => (owner.retained_bytes()?, size_of::<Round1>()),
+            Stage::Round2(owner) => (owner.retained_bytes()?, size_of::<round2::Round2>()),
+            Stage::Finalizing(owner) => (owner.retained_bytes()?, size_of::<Finalization>()),
             Stage::Closed => (0, 0),
         };
         let dynamic = retained.checked_sub(inline).ok_or(Fault::Overflow)?;
@@ -271,7 +217,7 @@ impl<'id> Generation<'id> {
     pub fn poll_progress(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<GenerationProgress<'id>, Error>> {
+    ) -> Poll<Result<GenerationProgress, Error>> {
         if matches!(self.stage, Stage::Closed) {
             return Poll::Ready(Err(Fault::Closed.into()));
         }
@@ -284,18 +230,7 @@ impl<'id> Generation<'id> {
                 Poll::Ready(Err(error)) => self.failed(error),
                 Poll::Ready(Ok(crate::Progress::Complete(completed))) => {
                     self.stage = Stage::Closed;
-                    let Some(source) = self.second_source.take() else {
-                        let (_, mut session) = completed.into_parts();
-                        let report = session.close();
-                        if let Some(report) = report
-                            && let Some(facts) = &mut self.report
-                        {
-                            facts.pils_idle = report.pils_idle;
-                            facts.round1 = Some(report);
-                        }
-                        return self.failed(Fault::StaleGeneration.into());
-                    };
-                    match round2::Round2::new(completed, source, self.plan.round2) {
+                    match round2::Round2::new(completed, self.plan.round2) {
                         Ok(owner) => {
                             self.stage = Stage::Round2(owner);
                             Poll::Ready(Ok(GenerationProgress::Activity))
@@ -315,14 +250,11 @@ impl<'id> Generation<'id> {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(error)) => self.failed(error),
                 Poll::Ready(Ok(round2::Progress::Complete(transcript))) => {
-                    let report = owner.take_report();
-                    self.stage = Stage::Closed;
-                    if let Some(report) = report {
-                        self.remember_round2(report);
-                    }
-                    if !self.report.as_ref().is_some_and(|r| r.pils_idle) {
+                    let Some(report) = owner.take_report() else {
                         return self.failed(Fault::StaleGeneration.into());
-                    }
+                    };
+                    self.stage = Stage::Closed;
+                    self.remember_round2(report);
                     let reports = match self
                         .report
                         .as_ref()
@@ -356,7 +288,6 @@ impl<'id> Generation<'id> {
                         Err(error) => self.failed(error),
                         Ok(result) => {
                             self.stage = Stage::Closed;
-                            self.second_source = None;
                             match self.facts() {
                                 Ok(facts) => {
                                     facts.completed = true;
@@ -372,12 +303,12 @@ impl<'id> Generation<'id> {
         }
     }
     /// Cancel-safe observation; dropping it preserves the original source state.
-    pub async fn progress(&mut self) -> Result<GenerationProgress<'id>, Error> {
+    pub async fn progress(&mut self) -> Result<GenerationProgress, Error> {
         tokio::task::yield_now().await;
         poll_fn(|cx| self.poll_progress(cx)).await
     }
     /// Physically retire all live original sources before transferring facts.
-    pub fn close(&mut self) -> Option<GenerationReport<'id>> {
+    pub fn close(&mut self) -> Option<GenerationReport> {
         if !matches!(self.stage, Stage::Closed)
             && let Some(report) = &mut self.report
         {
@@ -387,7 +318,7 @@ impl<'id> Generation<'id> {
         self.report.take()
     }
     /// Transfer facts only after all native owners have retired.
-    pub fn take_report(&mut self) -> Option<GenerationReport<'id>> {
+    pub fn take_report(&mut self) -> Option<GenerationReport> {
         if matches!(self.stage, Stage::Closed) {
             self.report.take()
         } else {
@@ -395,7 +326,7 @@ impl<'id> Generation<'id> {
         }
     }
 }
-impl Drop for Generation<'_> {
+impl Drop for Generation {
     fn drop(&mut self) {
         self.retire();
     }
@@ -404,6 +335,7 @@ impl Drop for Generation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gnunet_client_host::EndpointSource;
     use gnunet_service_runtime::clock::SystemClock;
     type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
     fn check(ok: bool) -> Result {
@@ -462,17 +394,16 @@ mod tests {
         let plan = Generation::plan(limits)?;
         let mut generation = Generation {
             stage: Stage::Closed,
-            second_source: None,
             clock,
             bounds,
             math: limits.math,
             plan,
             report: Some(report),
         };
-        check(generation.retained_bytes()? == size_of::<Generation<'_>>() + retained)?;
+        check(generation.retained_bytes()? == size_of::<Generation>() + retained)?;
         let report = generation.take_report().ok_or(Fault::NotReady)?;
         check(
-            generation.retained_bytes()? == size_of::<Generation<'_>>()
+            generation.retained_bytes()? == size_of::<Generation>()
                 && report.retained_storage_bytes()? == retained,
         )
     }

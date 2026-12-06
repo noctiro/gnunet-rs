@@ -2,10 +2,6 @@
 //! Local Rust official-wire peers establish only this receipt/recovery scope;
 //! this is not original-C, P2P, or whole-node interoperability acceptance.
 #![cfg(all(any(unix, windows), feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The fallible native receipt regression asserts original frames, authority and recovery facts"
-)]
 use gnunet_fs::{
     Content, Uri,
     content::{self, BLOCK_BYTES, TAG_BYTES},

@@ -44,8 +44,9 @@ packet parser supplies no admission or network authority. Embeddings that requir
 additional DNS policy must select it explicitly rather than attribute it to that
 source profile. No owner `verified` promotion is made by these component implementations.
 
-`NativeScratch` holds explicit caller text work/output slices. Native graph forms
-preflight every name, shape, destination slot and independent arena capacity;
+`NativeScratch` holds temporary text slices. `NativePacketStorage` holds the
+caller arena and object slots for a native packet graph. Native graph forms
+preflight every name, shape, destination slot and arena capacity;
 backend conversions must be deterministic across planning/copy. `pack_native`
 checks all source projections before treating a ToASCII Malformed/InvalidInput
 result as native NO, so unrelated source/resource errors cannot become TC. Its

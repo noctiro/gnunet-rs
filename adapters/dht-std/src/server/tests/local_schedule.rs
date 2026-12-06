@@ -2,10 +2,6 @@ use super::{local_results::get, *};
 use std::task::Waker;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check that a complete blocked frame retains its original deadline and resumes on new credit"
-)]
 fn parked_local_request_resumes_when_another_stream_releases_capacity() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -74,10 +70,6 @@ fn parked_local_request_resumes_when_another_stream_releases_capacity() -> TestR
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check independent alarm orders, actual native wake and replacement isolation"
-)]
 fn original_native_and_canonical_bounds_select_different_streams() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -136,10 +128,6 @@ fn original_native_and_canonical_bounds_select_different_streams() -> TestResult
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Distinguish returned protocol credit from an actual native enqueue"
-)]
 fn staging_an_output_returns_protocol_credit_once_even_if_the_fifo_is_full() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -186,5 +174,152 @@ fn staging_an_output_returns_protocol_credit_once_even_if_the_fifo_is_full() -> 
                 1
             );
             close_model(&mut server).await
+        })
+}
+
+#[test]
+fn a_blocked_lane_does_not_delay_output_to_another_connection() -> TestResult {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            timeout(Duration::from_secs(8), async {
+                for peer_blocked in [true, false] {
+                    let mut instances = Instances::default();
+                    let mut server = model_server(&mut instances, None)?;
+                    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+                    let (monitor, monitor_slot, mut monitor_stream) =
+                        local_socket(&mut server, &listener).await?;
+                    let (requester, request_slot, mut request_stream) =
+                        local_socket(&mut server, &listener).await?;
+                    let (blocked, blocked_slot) = if peer_blocked {
+                        (monitor, monitor_slot)
+                    } else {
+                        (requester, request_slot)
+                    };
+                    let key = [0x74; 64];
+                    let mut start = [0; ipc::CONTROL_FIXED_LEN];
+                    ipc::Monitor {
+                        block_type: 65000,
+                        get: 0,
+                        get_response: 0,
+                        put: 1,
+                        key: Some(&key),
+                    }
+                    .encode(false, &mut start)?;
+                    local_request(&mut server, monitor_slot, &mut monitor_stream, &start).await?;
+
+                    let mut filler = [0; HEADER_LEN];
+                    ipc::encode_hello(None, false, &mut filler)?;
+                    server
+                        .locals
+                        .get_mut(blocked_slot)
+                        .ok_or(Fault::Stale)?
+                        .io
+                        .enqueue_copy(&filler, Origin { client: blocked }, Class::Ordinary)?;
+                    let now = server.anchor()?.now;
+                    let mut request = [0; HEADER_LEN];
+                    ipc::encode_hello(None, true, &mut request)?;
+                    {
+                        let owner = server.owner.as_mut().ok_or(Fault::NotReady)?;
+                        let mut blocks = server
+                            .block_work
+                            .plugins(&server.blocks, server.limits.hello);
+                        owner.ingest_client(
+                            requester,
+                            &request,
+                            now,
+                            &mut blocks,
+                            &mut FixedEntropy,
+                        )?;
+                    }
+                    if !peer_blocked {
+                        // Establish the local lane as preferred before the peer PUT arrives.
+                        assert!(server.local_output()?);
+                        assert!(!server.local_output()?);
+                    }
+                    let payload = b"original peer block";
+                    let put = PutMessage {
+                        block_type: 65000,
+                        options: RouteOptions::NONE,
+                        hop_count: 0,
+                        desired_replication_level: 1,
+                        expiration: AbsoluteTime::from_micros(now + 10_000_000),
+                        key: &key,
+                        peer_bloom: &[0; 128],
+                        truncated_peer: None,
+                        put_path: Path::empty(),
+                        sender_signature: None,
+                        payload,
+                    };
+                    let mut wire = vec![0; put.encoded_len()?];
+                    put.encode(&mut wire)?;
+                    {
+                        let owner = server.owner.as_mut().ok_or(Fault::NotReady)?;
+                        let peer = owner.connect_peer([2; 32])?;
+                        let mut blocks = server
+                            .block_work
+                            .plugins(&server.blocks, server.limits.hello);
+                        owner.ingest_peer(peer, &wire, now, &mut blocks, &mut FixedEntropy)?;
+                    }
+
+                    assert!(server.local_output()?);
+                    assert_eq!(
+                        server
+                            .locals
+                            .get(monitor_slot)
+                            .ok_or(Fault::Stale)?
+                            .io
+                            .queued_frames(),
+                        1
+                    );
+                    assert_eq!(
+                        server
+                            .locals
+                            .get(request_slot)
+                            .ok_or(Fault::Stale)?
+                            .io
+                            .queued_frames(),
+                        1
+                    );
+                    assert!(
+                        !server.local_output()?,
+                        "neither lane can admit another output"
+                    );
+
+                    let blocked_stream = if peer_blocked {
+                        &mut monitor_stream
+                    } else {
+                        &mut request_stream
+                    };
+                    let mut written = [0; HEADER_LEN];
+                    drain_local(
+                        server.locals.get_mut(blocked_slot).ok_or(Fault::Stale)?,
+                        blocked_stream,
+                        &mut written,
+                    )
+                    .await?;
+                    assert_eq!(written, filler);
+                    assert!(server.local_output()?);
+                    assert!(!server.local_output()?);
+                    let local = server.locals.get_mut(monitor_slot).ok_or(Fault::Stale)?;
+                    let mut note = vec![0; local.io.remaining_bytes()];
+                    drain_local(local, &mut monitor_stream, &mut note).await?;
+                    let note = ipc::MonitorPut::decode(&note)?;
+                    assert_eq!(note.key, &key);
+                    assert_eq!(note.payload, payload);
+                    drain_local(
+                        server.locals.get_mut(request_slot).ok_or(Fault::Stale)?,
+                        &mut request_stream,
+                        &mut written,
+                    )
+                    .await?;
+                    assert_eq!(written, filler);
+
+                    close_model(&mut server).await?;
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await?
         })
 }

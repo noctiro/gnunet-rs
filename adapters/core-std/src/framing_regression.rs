@@ -1,8 +1,4 @@
 //! Original physical FIFO/cancellation witnesses, shared before and after extraction.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Physical FIFO assertions accompany fallible setup"
-)]
 use super::*;
 use std::future::poll_fn;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

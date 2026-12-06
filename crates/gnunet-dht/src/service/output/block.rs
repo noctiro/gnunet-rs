@@ -1,10 +1,13 @@
 //! Ordered query and monitor deliveries using one original block payload.
 
 use super::{Correlation, Credit, Delivery, MonitorPrefix};
-use crate::service::{ClientId, Monitor, Query};
+use crate::service::{ClientId, Monitor, OutputBytes, Query};
 use alloc::{collections::VecDeque, vec::Vec};
 use core::fmt;
-use gnunet_wire::official::dht::ipc;
+use gnunet_types::{Error, Rejected};
+#[cfg(feature = "shared-frame")]
+use gnunet_wire::official::SharedFrame;
+use gnunet_wire::official::{OwnedFrame, dht::ipc};
 
 #[derive(Debug)]
 pub(in crate::service) enum BlockTarget<'id> {
@@ -15,7 +18,7 @@ pub(in crate::service) enum BlockTarget<'id> {
 pub(in crate::service) struct ResultRecipient<'id> {
     client: ClientId<'id>,
     correlation: Correlation<'id>,
-    prefix: Vec<u8>,
+    prefix: OutputBytes,
 }
 
 impl<'id> ResultRecipient<'id> {
@@ -23,7 +26,7 @@ impl<'id> ResultRecipient<'id> {
         Self {
             client: query.client,
             correlation: Correlation::new(query),
-            prefix,
+            prefix: OutputBytes::owned(OwnedFrame::new(prefix)),
         }
     }
 }
@@ -107,13 +110,55 @@ impl<'id> BlockRecipients<'id> {
         match self.targets.front()? {
             BlockTarget::Result(reply) => Some(BlockDelivery::Result {
                 client: reply.client,
-                prefix: &reply.prefix,
+                prefix: reply.prefix.bytes(),
             }),
             BlockTarget::Monitors(m) => Some(BlockDelivery::Monitor {
                 client: m.recipients.front()?,
-                prefix: &m.prefix,
+                prefix: m.prefix.bytes(),
                 recipients: m.recipients.len(),
             }),
+        }
+    }
+
+    /// Transfer the front query's prefix or the final monitor's exclusive prefix.
+    /// The admission sees the remaining recipients, so it can also transfer the
+    /// payload when none remain. A refusal restores the original target unchanged.
+    /// Returns `None` when the front prefix is shared, has multiple recipients,
+    /// or no recipient remains.
+    pub fn try_admit_prefix(
+        &mut self,
+        admit: impl FnOnce(OwnedFrame, &Self) -> Result<(), Rejected<OwnedFrame>>,
+    ) -> Option<Result<(), Error>> {
+        let last_target = self.targets.len() == 1;
+        let mut target = self.targets.pop_front_if(|target| match target {
+            BlockTarget::Result(_) => true,
+            BlockTarget::Monitors(m) => last_target && m.recipients.len() == 1,
+        })?;
+        let prefix = match &mut target {
+            BlockTarget::Result(reply) => &mut reply.prefix,
+            BlockTarget::Monitors(m) => &mut m.prefix,
+        };
+        let Some(owned) = prefix.take_owned() else {
+            self.targets.push_front(target);
+            return None;
+        };
+        Some(match admit(owned, self) {
+            Ok(()) => Ok(()),
+            Err(Rejected { reason, value }) => {
+                *prefix = OutputBytes::owned(value);
+                self.targets.push_front(target);
+                Err(reason)
+            }
+        })
+    }
+
+    /// Share the original front monitor prefix without advancing its recipients.
+    /// A retry shares the same allocation. A front query is not a monitor notice.
+    #[cfg(feature = "shared-frame")]
+    pub fn try_share_monitor_prefix(&mut self) -> Result<&SharedFrame, Error> {
+        match self.targets.front_mut() {
+            Some(BlockTarget::Monitors(monitor)) => monitor.prefix.try_share_frame(),
+            _ => Err(Error::Conflict),
         }
     }
 
@@ -172,7 +217,7 @@ impl<'id> BlockRecipients<'id> {
                 BlockTarget::Result(reply) => (
                     Some(Delivery {
                         client: reply.client,
-                        prefix: &reply.prefix,
+                        prefix: reply.prefix.bytes(),
                         payload,
                     }),
                     None,
@@ -184,7 +229,7 @@ impl<'id> BlockRecipients<'id> {
                 .chain(monitor.into_iter().flat_map(move |m| {
                     m.recipients.clients().map(move |client| Delivery {
                         client,
-                        prefix: &m.prefix,
+                        prefix: m.prefix.bytes(),
                         payload,
                     })
                 }))

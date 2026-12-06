@@ -5,6 +5,7 @@
 /// These guards report IO only and do not construct transport response receipts.
 pub mod bounded_io;
 mod exchange;
+mod limits;
 mod owner;
 mod progress;
 mod request;
@@ -12,11 +13,12 @@ mod transport;
 pub use bounded_io::WireReport;
 pub(crate) use bounded_io::{Counters, IoLease};
 pub use gnunet_types::Error as Fault;
+pub use limits::HttpLimits;
 pub use owner::{Client, Head, ObservedResponse, Response};
 pub(crate) use progress::State;
 pub use progress::{Progress, Snapshot};
-pub use request::{Instance, Job, Method, Redirects, Request};
-pub use transport::{HttpLimits, Proxy, ProxyKind, SocketDiagnostic, Tls, validate_uri};
+pub use request::{Instance, Job, Method, Redirects, Request, validate_uri};
+pub use transport::{Proxy, ProxyKind, SocketDiagnostic, Tls};
 
 /// Original transport/provider error; no URL/authentication payload is printed.
 #[derive(Debug)]

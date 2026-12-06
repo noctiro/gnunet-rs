@@ -141,7 +141,7 @@ impl<'a> DatagramLease<'a> {
             return Ok(DatagramRead::Oversized { source, len });
         }
         Ok(DatagramRead::Complete(ReceivedDatagram {
-            lease: self,
+            body: DatagramBody::Leased(self),
             source,
         }))
     }
@@ -197,20 +197,65 @@ impl DatagramRead<'_> {
     #[must_use]
     pub const fn received_len(&self) -> usize {
         match self {
-            Self::Complete(packet) => packet.lease.received,
+            Self::Complete(packet) => packet.len(),
             Self::Oversized { len, .. } => *len,
         }
     }
 }
 
-/// Actual sender and complete payload, with exclusive use of the receive buffer.
-#[derive(Debug)]
+enum DatagramBody<'a> {
+    Leased(DatagramLease<'a>),
+    Compact(CompactDatagram),
+}
+
+impl DatagramBody<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Leased(lease) => &lease.bytes[..lease.received],
+            Self::Compact(bytes) => &bytes.0,
+        }
+    }
+
+    fn into_retained(self) -> DatagramBody<'static> {
+        match self {
+            Self::Leased(lease) => DatagramBody::Leased(lease.into_retained()),
+            Self::Compact(bytes) => DatagramBody::Compact(bytes),
+        }
+    }
+}
+
+struct CompactDatagram(Vec<u8>);
+
+impl Drop for CompactDatagram {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Actual sender and complete payload, with exclusive use of its backing storage.
 pub struct ReceivedDatagram<'a> {
-    lease: DatagramLease<'a>,
+    body: DatagramBody<'a>,
     source: SocketAddr,
 }
 
+impl fmt::Debug for ReceivedDatagram<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReceivedDatagram")
+            .field("source", &self.source)
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ReceivedDatagram<'_> {
+    const fn len(&self) -> usize {
+        match &self.body {
+            DatagramBody::Leased(lease) => lease.received,
+            DatagramBody::Compact(bytes) => bytes.0.len(),
+        }
+    }
+
     /// Actual numeric sender returned by the socket.
     #[must_use]
     pub const fn source(&self) -> SocketAddr {
@@ -220,19 +265,84 @@ impl ReceivedDatagram<'_> {
     /// Exact complete payload, excluding unused storage.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        &self.lease.bytes[..self.lease.received]
+        self.body.bytes()
     }
 
-    /// Move this receive buffer into a datagram that can outlive the workspace borrow.
+    /// Capacity of the payload's current backing allocation, including spare bytes.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        match &self.body {
+            DatagramBody::Leased(lease) => lease.bytes.capacity(),
+            DatagramBody::Compact(bytes) => bytes.0.capacity(),
+        }
+    }
+
+    /// Release the receive lease if it has at least as much spare capacity as
+    /// payload. Larger payloads keep their original storage. Compact storage is
+    /// erased on drop, and a copy replaces a lease only if it saves capacity.
     ///
-    /// This neither allocates nor copies payload bytes. Dropping the datagram
-    /// returns the buffer to the workspace if its cache is still empty.
+    /// # Errors
+    /// Returns allocation failure with the original datagram and lease unchanged.
+    pub fn try_compact(&mut self) -> Result<(), TryReserveError> {
+        let DatagramBody::Leased(lease) = &self.body else {
+            return Ok(());
+        };
+        if lease.bytes.capacity() / 2 < lease.received {
+            return Ok(());
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(lease.received)?;
+        // The allocator may reserve more than the requested extent.
+        if bytes.capacity() < lease.bytes.capacity() {
+            bytes.extend_from_slice(&lease.bytes[..lease.received]);
+            self.body = DatagramBody::Compact(CompactDatagram(bytes));
+        }
+        Ok(())
+    }
+
+    /// Move the payload into a datagram that can outlive the workspace borrow.
+    ///
+    /// This neither allocates nor copies payload bytes. Dropping a leased
+    /// datagram returns the buffer to the workspace if its cache is still empty.
     #[must_use]
     pub fn into_retained(self) -> ReceivedDatagram<'static> {
         ReceivedDatagram {
-            lease: self.lease.into_retained(),
+            body: self.body.into_retained(),
             source: self.source,
         }
+    }
+
+    /// Retain only the payload for forwarding, replacing its fixed-size prefix.
+    /// Large values keep their original storage; small values use compact storage.
+    ///
+    /// # Errors
+    /// Returns [`Error::Truncated`] if the packet does not contain the full prefix
+    /// and [`Error::Capacity`] if compact storage cannot be allocated.
+    pub fn into_payload_with_prefix<const N: usize>(
+        mut self,
+        prefix: [u8; N],
+    ) -> Result<DatagramPayload, Error> {
+        if self.len() < N {
+            return Err(Error::Truncated);
+        }
+        self.try_compact().map_err(|_| Error::Capacity)?;
+        let bytes = match &mut self.body {
+            DatagramBody::Leased(lease) => &mut lease.bytes[..lease.received],
+            DatagramBody::Compact(bytes) => bytes.0.as_mut_slice(),
+        };
+        bytes[..N].copy_from_slice(&prefix);
+        Ok(DatagramPayload(self.body.into_retained()))
+    }
+}
+
+/// Retained datagram bytes ready for a later send, with no receive metadata.
+pub struct DatagramPayload(DatagramBody<'static>);
+
+impl DatagramPayload {
+    /// The complete payload to send.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.0.bytes()
     }
 }
 
@@ -265,15 +375,11 @@ impl std::error::Error for DatagramReceiveError {
 
 #[cfg(test)]
 mod tests {
-    use super::{DatagramRead, DatagramScratch};
-    use std::{future::poll_fn, time::Duration};
+    use super::{DatagramBody, DatagramRead, DatagramScratch, ReceivedDatagram};
+    use std::{future::poll_fn, net::SocketAddr, time::Duration};
     use tokio::{net::UdpSocket, time::timeout};
 
     #[tokio::test(flavor = "current_thread")]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert observed socket and buffer state"
-    )]
     async fn zeroizing_workspace_erases_a_retained_datagram_before_recycling()
     -> Result<(), Box<dyn std::error::Error>> {
         let sender = UdpSocket::bind("127.0.0.1:0").await?;
@@ -296,6 +402,33 @@ mod tests {
         let recycled = scratch.lease()?;
         assert_eq!(recycled.bytes.as_ptr().addr(), address);
         assert_eq!(recycled.bytes.as_slice(), &[0; 17]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_payload_releases_erased_receive_storage_while_still_live()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = DatagramScratch::zeroizing(128)?;
+        let mut lease = scratch.lease()?;
+        let bytes = b"packet";
+        lease.received = bytes.len();
+        lease.bytes[..bytes.len()].copy_from_slice(bytes);
+        let address = lease.bytes.as_ptr().addr();
+        let source = SocketAddr::from(([127, 0, 0, 1], 9876));
+        let mut packet = ReceivedDatagram {
+            body: DatagramBody::Leased(lease),
+            source,
+        }
+        .into_retained();
+        let original = packet.retained_bytes();
+
+        packet.try_compact()?;
+        let recycled = scratch.lease()?;
+        assert_eq!(recycled.bytes.as_ptr().addr(), address);
+        assert!(recycled.bytes.iter().all(|&byte| byte == 0));
+        assert_eq!(packet.source(), source);
+        assert_eq!(packet.bytes(), bytes);
+        assert!(packet.retained_bytes() < original);
         Ok(())
     }
 }

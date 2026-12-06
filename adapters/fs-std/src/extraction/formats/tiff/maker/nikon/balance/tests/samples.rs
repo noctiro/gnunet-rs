@@ -191,6 +191,52 @@ fn d850_color_balance_reads_as_shot_gains_across_white_balance_modes() {
 }
 
 #[test]
+fn j5_as_shot_gains_use_the_same_field_in_auto_and_manual_light() {
+    // raw.pixls.us #1883 (AUTO) and Commons' Fukusaki-Sumiyoshi-jinja-05.jpg
+    // (CLOUDY, CC0). Their direct 0x000c records independently give these gains.
+    for (encrypted, serial, shutter, expected) in [
+        (
+            [0x04, 0x92, 0xba, 0xab, 0x5d, 0xd4, 0x91, 0x16],
+            b"240\0".as_slice(),
+            [0x7e, 1, 0, 0],
+            "As-shot RGB gains 559:256:389",
+        ),
+        (
+            [0xbd, 0xaa, 0xc2, 0x1b, 0xad, 0x7c, 0xce, 0xd6],
+            b"88\0",
+            [0x38, 0x08, 0, 0],
+            "As-shot RGB gains 630:256:322",
+        ),
+    ] {
+        let bytes = payload(b"0405", 648, 196, &encrypted);
+        let color = (COLOR_BALANCE, 7, bytes.len(), bytes.as_slice());
+        let [serial, shutter] = keys(serial, &shutter);
+        let project = |fields: &[Record<'_>]| {
+            super::project_note(ByteOrder::Little, fields, &[], super::WHITE_BALANCE)
+        };
+        assert_eq!(project(&[color, serial, shutter]), [expected]);
+
+        let direct = direct_ratios(4, 5, 3);
+        let ratios = (WHITE_BALANCE_RED_BLUE, 5, 4, direct.as_slice());
+        assert_eq!(
+            project(&[color, ratios, serial, shutter]),
+            ["As-shot RGB gains 4:3:5"]
+        );
+        let mut mismatch = bytes.clone();
+        mismatch[198] ^= 1;
+        for fields in [
+            vec![color, serial],
+            vec![color, serial, shutter, ratios, ratios],
+            vec![color, serial, shutter, (WHITE_BALANCE_RED_BLUE, 0, 0, &[])],
+            vec![(COLOR_BALANCE, 7, 647, &bytes), serial, shutter],
+            vec![(COLOR_BALANCE, 7, 648, &mismatch), serial, shutter],
+        ] {
+            assert!(project(&fields).is_empty());
+        }
+    }
+}
+
+#[test]
 fn sample_presets_confirm_the_same_shot_gains_or_keep_the_direct_ratios() {
     // raw.pixls.us D500 (2504), D7500 (1531), D780 (3825),
     // Z 7 II (4213) and Z 6 II (4160).

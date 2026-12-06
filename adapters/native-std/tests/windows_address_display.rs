@@ -6,10 +6,6 @@ use std::{
 };
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "An independent Rust IP parser checks the native byte order and numeric output for IPv6 and embedded IPv4 forms"
-)]
 fn numeric_ipv6_keeps_exact_address_bytes_without_name_resolution()
 -> Result<(), Box<dyn std::error::Error>> {
     let mapped = Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped();
@@ -31,10 +27,6 @@ fn numeric_ipv6_keeps_exact_address_bytes_without_name_resolution()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The native Windows SDK sockaddr_un bounds remain separate from Unix libc typedef assumptions"
-)]
 fn native_unix_address_display_uses_windows_layout() -> io::Result<()> {
     let layout = gnunet_native::network::unix_address_layout();
     assert_eq!(layout.family_bytes, 2);

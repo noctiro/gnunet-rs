@@ -1,6 +1,7 @@
 //! Stable job identities and indexes for lifecycle work, deadlines, and dispatch.
 
-use super::{ClientId, End, Fault, Instant, Iteration, Job, Request};
+use super::{ClientId, End, Fault, Instant, Job};
+use gnunet_reclaim::business::Control;
 use gnunet_resources::{PackedSlot, PackedSlotHeap, PackedSlotSet, PackedSlots};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,56 +10,27 @@ pub(super) struct Tag {
     pub(super) serial: u64,
 }
 
-enum Kind {
-    Mutation,
-    Consume,
-    Iteration { kind: Iteration, stopped: bool },
-}
-
 pub(super) struct Entry {
     pub(super) tag: Tag,
     pub(super) client: Option<ClientId>,
-    pub(super) rid: u32,
     pub(super) job: Job,
     pub(super) hard: Instant,
     pub(super) output_until: Option<Instant>,
-    kind: Kind,
+    iteration_stopped: bool,
     lane: Option<Lane>,
 }
 
 impl Entry {
     pub(super) fn serializes_writes(&self) -> bool {
-        matches!(self.kind, Kind::Mutation)
-    }
-
-    pub(super) fn stopped(&self) -> bool {
-        matches!(self.kind, Kind::Iteration { stopped: true, .. })
-    }
-
-    pub(super) fn control(&mut self, request: Request<'_>) -> Result<(), Fault> {
-        let Kind::Iteration { kind, stopped } = &mut self.kind else {
-            return Err(Fault::Conflict);
-        };
-        match request {
-            Request::IterateNext {
-                kind: requested, ..
-            } if requested == *kind => self.job.grant_next(),
-            Request::IterateStop {
-                kind: requested, ..
-            } if requested == *kind => {
-                *stopped = true;
-                self.job.cancel();
-                Ok(())
-            }
-            _ => Err(Fault::Conflict),
-        }
+        self.job.iteration().is_none() && !self.job.is_consume()
     }
 
     pub(super) fn close_reason(&self) -> Option<End> {
-        if self.stopped() || self.job.response().is_some() {
+        let status = self.job.status();
+        if self.iteration_stopped || status.output_debt {
             return None;
         }
-        self.job.status().end.filter(|end| *end != End::Complete)
+        status.end.filter(|end| *end != End::Complete)
     }
 
     fn logical_due(&self) -> Option<u64> {
@@ -139,7 +111,6 @@ impl Jobs {
     pub(super) fn insert(
         &mut self,
         client: ClientId,
-        request: Request<'_>,
         hard: Instant,
         start: impl FnOnce() -> Result<Job, Fault>,
     ) -> Result<Tag, Fault> {
@@ -155,29 +126,46 @@ impl Jobs {
         }
         let tag = Tag { slot, serial };
         let job = start()?;
-        let kind = match request {
-            Request::IterateStart { kind, .. } => Kind::Iteration {
-                kind,
-                stopped: false,
-            },
-            Request::ConsumeTicket { .. } => Kind::Consume,
-            _ => Kind::Mutation,
-        };
         row.insert(Entry {
             tag,
             client: Some(client),
-            rid: request.request_id(),
             job,
             hard,
             output_until: None,
-            kind,
+            iteration_stopped: false,
             lane: None,
         });
         self.serial = serial;
-        self.logical.attach(slot);
-        self.native.attach(slot);
         self.dirty.insert_reserved(slot);
         Ok(tag)
+    }
+
+    pub(super) fn control(
+        &mut self,
+        tag: Tag,
+        client: ClientId,
+        control: Control,
+    ) -> Result<(), Fault> {
+        let entry = self
+            .rows
+            .get_mut(tag.slot)
+            .filter(|entry| entry.tag == tag && entry.client == Some(client))
+            .ok_or(Fault::StaleGeneration)?;
+        let kind = match control {
+            Control::Next { kind, .. } | Control::Stop { kind, .. } => kind,
+        };
+        if entry.job.iteration() != Some(kind) {
+            return Err(Fault::Conflict);
+        }
+        self.dirty.insert_reserved(tag.slot);
+        match control {
+            Control::Next { .. } => entry.job.grant_next(),
+            Control::Stop { .. } => {
+                entry.iteration_stopped = true;
+                entry.job.cancel();
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {

@@ -1,10 +1,6 @@
 //! Real member signatures, HPKE and record AEAD through the public core. Local
 //! CREATE/OPEN/write observations are explicit pure port inputs, not native IPC
 //! or interoperability receipts. No contact/authentication rows are fabricated.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible real-crypto fixtures assert recipient provenance and original ownership"
-)]
 use crate::*;
 use gnunet_identity::SecretKey;
 use gnunet_types::{AbsoluteTime, Error as Fault};
@@ -21,6 +17,7 @@ const REMOTE: ShortHash = [2; 32];
 mod derivation;
 mod frontier;
 mod recency;
+mod signing;
 mod synchronization;
 
 struct Entropy(u8);
@@ -123,6 +120,23 @@ fn signed(
     )?;
     Ok(bytes)
 }
+fn complete_test_signature<'id>(
+    core: &mut Core<'id>,
+    binding: Binding<'id>,
+    key: &SecretKey,
+    now: u64,
+) -> Result<(), Error> {
+    let tagged = crypto::signature::sign_digest(key, binding.message())?;
+    core.complete_signature(binding, wire::envelope::Signature::new(&tagged)?, now)
+}
+fn client_send<'a>(frame: &'a OwnedBytes, room_key: &Hash) -> Result<&'a [u8], Error> {
+    let wire::Request::Send { key, message } = wire::Request::decode(frame.expose())? else {
+        return Err(Fault::Conflict.into());
+    };
+    assert_eq!(key, room_key);
+    Ok(message.expose())
+}
+
 fn receive<'id>(
     core: &mut Core<'id>,
     (room, source): (Room<'id>, Source<'id>),
@@ -164,47 +178,26 @@ fn owned_join<'id>(
 ) -> Result<Hash, Error> {
     let (room, source) = address;
     let operation = core.prepare_join(source, hpke, 100, 10_000)?;
-    let Work::Sign {
-        binding,
-        kind,
-        body,
-        sender,
-        previous,
-        timestamp,
-        ..
-    } = core.take_work(room)?.ok_or(Fault::NotReady)?
-    else {
+    let Work::Sign { binding, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
         return Err(Fault::Conflict.into());
     };
-    let bytes = signed(
-        key,
-        &sender,
-        &previous,
-        Body::decode(kind, body.expose(), PROFILE)?,
-        timestamp,
-    )?;
-    core.complete_signature(
-        binding,
-        OwnedBytes::copy_from(bytes.expose())?,
-        padding::Decode::Absent,
-        100,
-    )
-    .map_err(|error| error.error)?;
+    complete_test_signature(core, binding, key, 100)?;
     let Work::Wire { binding, frame, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
         return Err(Fault::Conflict.into());
     };
+    let bytes = client_send(&frame, &ROOM)?;
     core.write_progress(binding, frame.expose().len(), true)?;
-    let hash = gnunet_crypto::hash512(&bytes.expose()[68..]);
+    let hash = *binding.message();
     core.on_notification(
         source,
         wire::Response::Receive {
             key: &ROOM,
-            sender: &gnunet_crypto::hash512(&key.public_key()?),
+            sender: &gnunet_hash::hash512(&key.public_key()?),
             context: &[0; 64],
             hash: &hash,
             epoch: &hash,
             flags: 8,
-            message: wire::SensitiveBytes::new(bytes.expose()),
+            message: wire::SensitiveBytes::new(bytes),
         },
         100,
     )?;
@@ -275,7 +268,6 @@ fn private(key: crypto::EcdhePublic, text: &[u8]) -> Result<SensitiveBuffer<8192
             text: Text::new(text)?,
         },
         PROFILE,
-        &mut SensitiveBuffer::<8192>::new(),
         &mut Entropy(7),
     )?;
     Ok(ciphertext)
@@ -660,32 +652,13 @@ fn submit<'id>(
     epoch: Hash,
 ) -> Result<Hash, Error> {
     let Work::Sign {
-        binding,
-        kind,
-        body,
-        public,
-        sender,
-        previous,
-        timestamp,
+        binding, public, ..
     } = core.take_work(room)?.ok_or(Fault::NotReady)?
     else {
         return Err(Fault::Conflict.into());
     };
     assert_eq!(key.public_key()?, public);
-    let bytes = signed(
-        key,
-        &sender,
-        &previous,
-        Body::decode(kind, body.expose(), PROFILE)?,
-        timestamp,
-    )?;
-    core.complete_signature(
-        binding,
-        OwnedBytes::copy_from(bytes.expose())?,
-        padding::Decode::Absent,
-        100,
-    )
-    .map_err(|e| e.error)?;
+    complete_test_signature(core, binding, key, 100)?;
     let Work::Wire {
         binding: written,
         frame,
@@ -695,18 +668,19 @@ fn submit<'id>(
         return Err(Fault::Conflict.into());
     };
     core.write_progress(written, frame.expose().len(), true)?;
-    let hash = gnunet_crypto::hash512(&bytes.expose()[68..]);
+    let hash = *binding.message();
     let room_key = *core.room_key(room)?;
+    let bytes = client_send(&frame, &room_key)?;
     core.on_notification(
         source,
         wire::Response::Receive {
             key: &room_key,
-            sender: &gnunet_crypto::hash512(&key.public_key()?),
+            sender: &gnunet_hash::hash512(&key.public_key()?),
             context: &[0; 64],
             hash: &hash,
             epoch: &epoch,
             flags: 8,
-            message: wire::SensitiveBytes::new(bytes.expose()),
+            message: wire::SensitiveBytes::new(bytes),
         },
         100,
     )?;
@@ -745,17 +719,9 @@ fn original_outgoing_target_and_own_transcript_recipient_stay_distinct() -> Resu
     let body = Body::Text {
         text: Text::new(b"original private target")?,
     };
-    core.prepare_private(
-        source,
-        local_member,
-        recipient_member,
-        body,
-        &mut SensitiveBuffer::<8192>::new(),
-        &mut SensitiveBuffer::<8192>::new(),
-        &mut Entropy(8),
-        100,
-        10_000,
-    )?;
+    let payload = ShortLayout::same(PROFILE);
+    core.compose_send(source, local_member, 100, 10_000)?
+        .private(recipient_member, body, payload, &mut Entropy(8))?;
     let original = submit(&mut core, room, source, &local, epoch)?;
     let remote_public = remote.public_key()?;
     assert_eq!(
@@ -774,17 +740,8 @@ fn original_outgoing_target_and_own_transcript_recipient_stay_distinct() -> Resu
         transcript.expose(),
         PROFILE,
     )?;
-    core.prepare_private(
-        source,
-        local_member,
-        local_member,
-        transcript_body,
-        &mut SensitiveBuffer::<8192>::new(),
-        &mut SensitiveBuffer::<8192>::new(),
-        &mut Entropy(9),
-        100,
-        10_000,
-    )?;
+    core.compose_send(source, local_member, 100, 10_000)?
+        .private(local_member, transcript_body, payload, &mut Entropy(9))?;
     let own_copy = submit(&mut core, room, source, &local, epoch)?;
     core.decrypt_message(room, &own_copy, &mut SensitiveBuffer::<8192>::new())?;
     drain(&mut core, room)?;
@@ -796,6 +753,92 @@ fn original_outgoing_target_and_own_transcript_recipient_stay_distinct() -> Resu
         core.message(room, &original)?.private_recipient(),
         Some(&remote_public)
     );
+    Ok(())
+}
+
+#[test]
+fn private_draft_admits_capacity_before_entropy_and_rolls_back_a_failed_seal() -> Result<(), Error>
+{
+    struct FailedDraw(usize);
+    impl crypto::Entropy for FailedDraw {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), Fault> {
+            self.0 += 1;
+            out.fill(0x7a);
+            Err(Fault::Entropy)
+        }
+    }
+
+    let local = identity(61)?;
+    let local_key = crypto::EcdheSecret::from_bytes([63; 32]);
+    let mut instance = Instance::new();
+    let limits = Limits {
+        frame_bytes: wire::SEND_PREFIX + wire::envelope::HEADER_LEN + 512,
+        name_bytes: 512,
+        ..limits()
+    };
+    let mut core = Core::new(&mut instance, Mode::Client, limits, PROFILE)?;
+    let (room, source) = open(&mut core, &local)?;
+    let (_, member, _) = join(
+        &mut core,
+        (room, source),
+        &local,
+        &LOCAL,
+        &[0; 64],
+        [0; 64],
+        &local_key,
+    )?;
+    let body = Body::Text {
+        text: Text::new(b"draft")?,
+    };
+    let large = Body::Text {
+        text: Text::new(&[b'x'; 513])?,
+    };
+    let payload = ShortLayout::same(PROFILE);
+    let mut entropy = FailedDraw(0);
+    assert_eq!(
+        core.compose_send(source, member, 100, 100).err(),
+        Some(Fault::Timeout.into()),
+    );
+    assert_eq!(
+        core.prepare_send(source, member, large, 100, 10_000).err(),
+        Some(Fault::TooLarge.into()),
+    );
+    assert_eq!(
+        core.compose_send(source, member, 100, 10_000)?
+            .private(member, large, payload, &mut entropy)
+            .err(),
+        Some(Fault::TooLarge.into()),
+    );
+    assert_eq!(entropy.0, 0);
+
+    let bytes = core.remaining_bytes();
+    let operations = core.operations(room)?.count();
+    assert_eq!(
+        core.compose_send(source, member, 100, 10_000)?
+            .private(member, body, payload, &mut entropy)
+            .err(),
+        Some(Error::Crypto(crypto::Error::Protocol(Fault::Entropy))),
+    );
+    assert_eq!(entropy.0, 1);
+    assert_eq!(core.remaining_bytes(), bytes);
+    assert_eq!(core.operations(room)?.count(), operations);
+    assert!(core.pop_event().is_none());
+
+    while core.ordinary_operation_capacity(room)? > 0 {
+        core.compose_send(source, member, 100, 10_000)?.private(
+            member,
+            body,
+            payload,
+            &mut Entropy(3),
+        )?;
+    }
+    assert_eq!(
+        core.compose_send(source, member, 100, 10_000)?
+            .private(member, body, payload, &mut entropy)
+            .err(),
+        Some(Fault::WouldBlock.into()),
+    );
+    assert_eq!(entropy.0, 1);
     Ok(())
 }
 

@@ -7,11 +7,12 @@ extern crate alloc;
 mod buffer;
 #[cfg(feature = "alloc")]
 mod frames;
+mod monitor_queue;
 mod schedule;
 mod selector;
 mod slots;
 
-use buffer::{ControlFrame, RecordBytes, RecordNotice};
+use buffer::{ControlFrame, RecordBytes};
 use core::{cell::Cell, ptr};
 #[cfg(feature = "alloc")]
 pub use frames::{OutputFrame, PreparedFrame, ScanRow, StoreFrame};
@@ -19,7 +20,12 @@ use gnunet_types::Error;
 pub use gnunet_wire::official::peerstore::{
     Envelope, Filter, Iteration, MAX_ROUND, Monitor, Record, Request, Response,
 };
-use gnunet_wire::official::{FrameParts, MAX_MESSAGE_SIZE, peerstore::RECORD_PREFIX};
+use gnunet_wire::official::{
+    FrameParts, MAX_MESSAGE_SIZE,
+    peerstore::{RECORD_PREFIX, RecordEncoding},
+};
+use monitor_queue::{MonitorQueue, Notice};
+pub use monitor_queue::{MonitorQueueLimits, MonitorSlot};
 use schedule::{Index, Lane, Links, Schedule, Source};
 #[cfg(feature = "alloc")]
 pub use selector::ScanQuery;
@@ -145,7 +151,7 @@ pub struct Loss<'id> {
     /// Original admitted storage effect still owned independently of this MQ.
     pub pending_store: Option<Store<'id>>,
 }
-/// One client row with room for at most one retained STORE or outgoing response.
+/// One client row with a single active frame and optional deferred monitor storage.
 #[derive(Debug)]
 pub struct ClientSlot<'a> {
     generation: u64,
@@ -153,29 +159,43 @@ pub struct ClientSlot<'a> {
     pending: Pending,
     fault: Option<Error>,
     bytes: RecordBytes<'a>,
+    monitor_queue: MonitorQueue<'a>,
     schedule: Source,
 }
 impl<'a> ClientSlot<'a> {
     /// Empty client row with a caller-supplied record buffer.
     #[must_use]
     pub const fn new(bytes: &'a mut [u8]) -> Self {
-        Self::empty(RecordBytes::borrowed(bytes))
+        Self::empty(RecordBytes::borrowed(bytes), MonitorQueue::empty())
+    }
+
+    /// Supply separate storage for credited monitor updates behind the active frame.
+    #[must_use]
+    pub const fn with_monitor_queue(
+        bytes: &'a mut [u8],
+        backlog: &'a mut [MonitorSlot<'a>],
+    ) -> Self {
+        Self::empty(
+            RecordBytes::borrowed(bytes),
+            MonitorQueue::borrowed(backlog),
+        )
     }
 
     /// Empty client row that allocates record bytes on demand up to `record_bytes`.
     #[cfg(feature = "alloc")]
     #[must_use]
     pub const fn lazy(record_bytes: usize) -> Self {
-        Self::empty(RecordBytes::lazy(record_bytes))
+        Self::empty(RecordBytes::lazy(record_bytes), MonitorQueue::growing())
     }
 
-    const fn empty(bytes: RecordBytes<'a>) -> Self {
+    const fn empty(bytes: RecordBytes<'a>, monitor_queue: MonitorQueue<'a>) -> Self {
         Self {
             generation: 0,
             live: false,
             pending: Pending::Idle,
             fault: None,
             bytes,
+            monitor_queue,
             schedule: Source::new(),
         }
     }
@@ -193,6 +213,7 @@ impl SlotRow for ClientSlot<'_> {
 
     fn reset(&mut self) {
         self.finish_pending();
+        self.monitor_queue.clear();
         self.live = false;
         self.fault = None;
         self.schedule = Source::new();
@@ -280,6 +301,7 @@ impl SlotRow for OperationSlot<'_> {
 #[derive(Debug)]
 enum Pending {
     Idle,
+    Scan(Index),
     Store(StoreState),
     Output(Reply),
 }
@@ -345,16 +367,19 @@ pub trait Storage {
     /// Atomically expire only records with expiry strictly below now.
     fn expire(&mut self, now: u64) -> Result<u64, Error>;
 }
-/// Complete frame bound shared by all client rows.
+/// Frame and backlog bounds shared by all client rows.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Maximum encoded RECORD/STORE frame including header.
     pub record_bytes: usize,
+    /// Per-monitor bounds for live updates waiting behind the active frame.
+    pub monitor_queue: MonitorQueueLimits,
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
             record_bytes: MAX_MESSAGE_SIZE,
+            monitor_queue: MonitorQueueLimits::default(),
         }
     }
 }
@@ -520,13 +545,10 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         Ok(self.client(index, generation))
     }
     fn enqueue(&mut self, index: usize, response: Response<'_>) -> Result<(), Error> {
-        let len = response.encoded_len()?;
         match response {
-            Response::Record(_) => self.enqueue_record(index, len, |body| {
-                body.retain(len, |bytes| response.encode(bytes).map(|_| ()))
-            }),
+            Response::Record(envelope) => self.enqueue_record(index, &envelope.prepare_record()?),
             Response::StoreResult { .. } | Response::IterateEnd { .. } | Response::MonitorSync => {
-                let serial = self.output_serial(index, len)?;
+                let serial = self.output_serial(index, response.encoded_len()?)?;
                 self.publish_reply(
                     index,
                     serial,
@@ -546,26 +568,35 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         self.next_output.checked_add(1).ok_or(Error::Overflow)
     }
 
-    fn enqueue_record(
-        &mut self,
-        index: usize,
-        length: usize,
-        stage: impl FnOnce(&mut RecordBytes<'bytes>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    fn enqueue_record(&mut self, index: usize, record: &RecordEncoding<'_>) -> Result<(), Error> {
+        let length = record.encoded_len();
         let serial = self.output_serial(index, length)?;
-        stage(&mut self.clients.row_mut(index)?.bytes)?;
+        self.clients.row_mut(index)?.bytes.retain_record(record)?;
         self.publish_reply(index, serial, ReplyBody::Record)
     }
 
     fn publish_reply(&mut self, index: usize, serial: u64, body: ReplyBody) -> Result<(), Error> {
+        self.prepare_reply(index, serial, body)?;
+        self.update_source(index)
+    }
+
+    fn prepare_reply(&mut self, index: usize, serial: u64, body: ReplyBody) -> Result<(), Error> {
         self.clients.row_mut(index)?.pending = Pending::Output(Reply {
             serial,
             body,
             phase: WritePhase::Prepared,
         });
         self.next_output = serial;
-        self.update_source(index)
+        Ok(())
     }
+
+    fn promote_monitor(&mut self, index: usize) -> Result<(), Error> {
+        let serial = self.output_serial(index, 0)?;
+        let row = self.clients.row_mut(index)?;
+        let body = row.monitor_queue.promote(&mut row.bytes)?;
+        self.prepare_reply(index, serial, body)
+    }
+
     fn start(
         &mut self,
         client: Client<'id>,
@@ -695,42 +726,33 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         Ok(())
     }
     fn notify(&mut self, record: Record<'_>) -> Result<(), Error> {
-        let mut notice = None;
-        self.notify_with(record, |service, index| {
-            let notice = match &mut notice {
-                Some(notice) => notice,
-                None => notice.insert(RecordNotice::new(record)?),
-            };
-            service.enqueue_record(index, notice.length, |body| notice.retain_in(body))
-        })
+        self.notify_with(record, core::convert::identity)
     }
 
-    fn notify_with(
+    fn notify_with<'record>(
         &mut self,
-        record: Record<'_>,
-        mut enqueue: impl FnMut(&mut Self, usize) -> Result<(), Error>,
+        record: Record<'record>,
+        prepare: impl FnOnce(Notice<'record>) -> Notice<'record>,
     ) -> Result<(), Error> {
+        let mut prepare = Some(prepare);
+        let mut notice = None;
         let mut next = self.schedule.first_monitor();
         while let Some(slot) = next {
             let row = self.operations.row(slot.offset())?;
             next = row.owner_link.next;
             let o = row.state.ok_or(Error::StaleGeneration)?;
-            if o.credit == 0 {
+            if o.credit == 0 || self.clients.row(o.client)?.fault.is_some() {
                 continue;
             }
             let filter = row.selector.filter().ok_or(Error::StaleGeneration)?;
             if !filter.matches(record) {
                 continue;
             }
-            // A no-iteration monitor has not entered its live phase until
-            // its original SYNC is queued. If that barrier still needs this
-            // source's bounded response slot, report the same explicit slow
-            // monitor failure instead of mislabelling a live record as initial.
-            if o.phase == OperationPhase::Sync || !self.clients.row(o.client)?.pending.is_idle() {
-                self.fault_source(o.client, Error::Capacity)?;
-                continue;
+            if let Some(prepare) = prepare.take() {
+                notice = Some(prepare(Notice::new(record)?));
             }
-            match enqueue(self, o.client) {
+            let notice = notice.as_mut().ok_or(Error::NotReady)?;
+            match self.stage_notice(o.client, notice) {
                 Ok(()) => {
                     self.operations
                         .row_mut(slot.offset())?
@@ -740,7 +762,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                         .credit -= 1;
                     self.update_scan(slot.offset())?;
                 }
-                Err(Error::Capacity | Error::WouldBlock) => {
+                Err(Error::Capacity | Error::TooLarge) => {
                     self.fault_source(o.client, Error::Capacity)?;
                 }
                 Err(e) => return Err(e),
@@ -748,6 +770,24 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         }
         Ok(())
     }
+
+    fn stage_notice(&mut self, client: usize, notice: &mut Notice<'_>) -> Result<(), Error> {
+        if notice.encoded_len() > self.limits.record_bytes {
+            return Err(Error::TooLarge);
+        }
+        let row = self.clients.row(client)?;
+        if row.pending.is_idle() && row.monitor_queue.is_empty() && !self.needs_sync(row) {
+            let serial = self.output_serial(client, notice.encoded_len())?;
+            let body = notice.stage(&mut self.clients.row_mut(client)?.bytes)?;
+            return self.prepare_reply(client, serial, body);
+        }
+        self.clients.row_mut(client)?.monitor_queue.push(
+            notice,
+            self.limits.monitor_queue,
+            self.limits.record_bytes,
+        )
+    }
+
     /// Retain the original STORE before actual backend admission. Rollback is
     /// permitted only if the actual external port refused it without admission.
     pub fn begin_store(
@@ -755,18 +795,16 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         client: Client<'id>,
         e: Envelope<'_>,
     ) -> Result<Store<'id>, Error> {
-        let (effect, len) = self.validate_store(client, e)?;
-        self.retain_store(effect, |body| {
-            body.retain(len, |bytes| Request::Store(e).encode(bytes).map(|_| ()))
-        })?;
+        let (effect, record) = self.validate_store(client, e)?;
+        self.retain_store(effect, |body| body.retain_record(&record))?;
         Ok(effect)
     }
 
-    fn validate_store(
+    fn validate_store<'a>(
         &self,
         client: Client<'id>,
-        e: Envelope<'_>,
-    ) -> Result<(Store<'id>, usize), Error> {
+        e: Envelope<'a>,
+    ) -> Result<(Store<'id>, RecordEncoding<'a>), Error> {
         let i = self.index(client)?;
         let row = self.clients.row(i)?;
         if row.fault.is_some() {
@@ -778,8 +816,8 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         if e.record.subsystem.is_none() || e.record.key.is_none() {
             return Err(Error::Malformed);
         }
-        let len = Request::Store(e).encoded_len()?;
-        if len > self.limits.record_bytes {
+        let record = e.prepare_store()?;
+        if record.encoded_len() > self.limits.record_bytes {
             return Err(Error::TooLarge);
         }
         let effects = u64::try_from(self.operations.capacity())
@@ -796,7 +834,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                 serial,
                 rid: e.rid,
             },
-            len,
+            record,
         ))
     }
 
@@ -973,7 +1011,12 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         scan: Scan<'id>,
         prepare: impl FnOnce(&SelectorSlot<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        self.scan_state(scan)?;
+        let operation = self.scan_state(scan)?;
+        let client = self.clients.row(operation.client)?;
+        if !client.pending.is_idle() || client.fault.is_some() {
+            return Err(Error::WouldBlock);
+        }
+        let index = Index::new(scan.slot)?;
         let row = self.operations.row_mut(scan.slot)?;
         let state = row.state.as_mut().ok_or(Error::StaleGeneration)?;
         if !state.wants_scan() {
@@ -982,6 +1025,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         let query = prepare(&row.selector)?;
         state.phase = OperationPhase::Scanning;
         state.credit -= 1;
+        self.clients.row_mut(operation.client)?.pending = Pending::Scan(index);
         self.update_scan(scan.slot)?;
         Ok(query)
     }
@@ -1000,10 +1044,11 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             .ok_or(Error::StaleGeneration)?;
         op.phase = OperationPhase::Snapshot;
         op.credit = credit;
+        self.clients.row_mut(o.client)?.pending = Pending::Idle;
         self.update_scan(scan.slot)
     }
-    /// Finish the exact actual scan, retaining a refused original result until
-    /// output capacity exists. STOP/reuse makes this old receipt stale.
+    /// Finish an actual scan in its reserved output slot.
+    /// STOP/reuse makes the original receipt stale.
     pub fn complete_scan(
         &mut self,
         scan: Scan<'id>,
@@ -1044,9 +1089,28 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         if o.phase != OperationPhase::Scanning {
             return Err(Error::InvalidInput);
         }
-        if !self.clients.row(o.client)?.pending.is_idle() {
-            return Err(Error::WouldBlock);
+        let slot = Index::new(scan.slot)?;
+        let owner = self.clients.row_mut(o.client)?;
+        if !matches!(owner.pending, Pending::Scan(active) if active == slot) {
+            return Err(Error::StaleGeneration);
         }
+        owner.pending = Pending::Idle;
+        let result = self.stage_scan_result(scan, o, result, stage_record);
+        // An invalid or unresolved receipt leaves the original reservation in
+        // place so it can neither be overwritten nor mistaken for completion.
+        if result.is_err() && self.clients.row(o.client)?.pending.is_idle() {
+            self.clients.row_mut(o.client)?.pending = Pending::Scan(slot);
+        }
+        result
+    }
+
+    fn stage_scan_result<T>(
+        &mut self,
+        scan: Scan<'id>,
+        o: Operation,
+        result: Result<Option<T>, Error>,
+        stage_record: impl FnOnce(&mut Self, Operation, T) -> Result<u64, Error>,
+    ) -> Result<(), Error> {
         let row = match result {
             Ok(row) => row,
             Err(Error::OutcomeUnknown) => return Err(Error::OutcomeUnknown),
@@ -1082,6 +1146,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                 }
                 Err(reason @ (Error::TooLarge | Error::Capacity)) => {
                     self.fault_source(o.client, reason)?;
+                    self.retire_operation(Index::new(scan.slot)?)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -1233,7 +1298,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             pending_store: None,
         };
         match &source.pending {
-            Pending::Idle => {}
+            Pending::Idle | Pending::Scan(_) => {}
             Pending::Store(store) => {
                 loss.unknown_store = store.outcome_unknown.then_some(store.rid);
                 loss.pending_store = Some(Store {
@@ -1251,6 +1316,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                 loss.exposed = reply.phase == WritePhase::Exposed;
             }
         }
+        self.clients.row_mut(i)?.monitor_queue.clear();
         self.retire_operations(i)?;
         self.clients.retire(i)?;
         Ok(loss)

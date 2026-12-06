@@ -6,7 +6,7 @@ use crate::{
 };
 use gnunet_client::transport::{self as tr, Request, Response};
 use gnunet_core::{record::ReceiveError, session::Identity};
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_service_runtime::framing::{Class, SendQueue};
 use gnunet_types::Error;
 use gnunet_wire::official::core::PeerId;
@@ -124,14 +124,20 @@ impl Ingress<'_, '_> {
                     inc(&mut self.events.report.peer_refusals);
                     return Ok(Outcome::PeerRefused);
                 }
-                let session = PeerSession::with_class(
+                let session = match PeerSession::with_class(
                     self.identity,
                     EddsaPublicKey::from_bytes(id.0),
                     self.order,
                     self.info,
                     self.class.0 as u16,
-                )
-                .map_err(HostError::from)?;
+                ) {
+                    Ok(session) => session,
+                    Err(Error::Authentication) => {
+                        inc(&mut self.events.report.peer_refusals);
+                        return Ok(Outcome::PeerRefused);
+                    }
+                    Err(error) => return Err(HostError::from(error).into()),
+                };
                 self.peers
                     .insert(id, Peer::new(session), self.events.applications)
                     .map_err(HostError::from)?;
@@ -158,6 +164,7 @@ impl Ingress<'_, '_> {
             && peer.session.established()
         {
             self.events
+                .report
                 .loss(peer.loss(id, PeerLossOrigin::TransportDisconnected, now));
         }
         let Some(peer) = self.peers.remove(&id, self.events.applications) else {
@@ -224,10 +231,6 @@ impl Ingress<'_, '_> {
         else {
             return Err(Error::Capacity.into());
         };
-        let edit = self.peers.edit(&id, self.events.applications);
-        if edit.as_ref().is_some_and(|peer| !peer.can_generate()) {
-            return Err(Error::Capacity.into());
-        }
         queue.reserve(tr::FIXED_LEN, Class::Reserved)?;
         let mut credit = credits.prepare().map_err(HostError::from)?;
         Request::ReceiveContinue {
@@ -236,36 +239,17 @@ impl Ingress<'_, '_> {
         }
         .encode(credit.bytes_mut())?;
 
-        if let Some(mut edit) = edit {
-            let (peer, applications) = edit.parts();
-            match peer
-                .session
-                .receive_in_place(now, message, &mut Random, self.output)
-            {
-                Ok(event) => PeerEvents {
+        if let Some(mut edit) = self.peers.edit(&id, self.events.applications) {
+            edit.expire(id, now, self.events.report);
+            if edit.can_generate() {
+                let (peer, applications) = edit.parts();
+                PeerEvents {
                     applications,
                     report: self.events.report,
                 }
-                .crypto_event(id, peer, event, self.output)?,
-                // Record rejection is isolated to this input. Unexpected
-                // local failures retain their cause for the owning foreground.
-                Err(ReceiveError::RejectedEpoch(_)) => {
-                    inc(&mut self.events.report.rejected_records);
-                    inc(&mut self.events.report.rejected_epoch);
-                }
-                Err(ReceiveError::Failed(error)) => {
-                    let counter = match error {
-                        Error::Authentication => &mut self.events.report.rejected_authentication,
-                        Error::Replay => &mut self.events.report.rejected_replay,
-                        Error::Truncated => &mut self.events.report.rejected_truncated,
-                        Error::Malformed => &mut self.events.report.rejected_malformed,
-                        Error::InvalidInput => &mut self.events.report.rejected_invalid_input,
-                        Error::Unsupported => &mut self.events.report.rejected_unsupported,
-                        _ => return Err(Failure::Host(error.into())),
-                    };
-                    inc(&mut self.events.report.rejected_records);
-                    inc(counter);
-                }
+                .receive(id, peer, now, message, self.output)?;
+            } else {
+                inc(&mut self.events.report.congested_records);
             }
         } else {
             // The MQ can keep delivering a locally refused peer. No unbounded
@@ -276,6 +260,37 @@ impl Ingress<'_, '_> {
             .enqueue_owned(credit.freeze(), (), Class::Reserved)
             .map_err(|rejected| rejected.reason)?;
         inc(&mut self.events.report.receive_credits);
+        Ok(())
+    }
+}
+
+impl PeerEvents<'_> {
+    fn receive(
+        &mut self,
+        id: PeerId,
+        peer: &mut Peer<'_>,
+        now: u64,
+        message: &mut [u8],
+        output: &mut [u8],
+    ) -> Result<(), HostError> {
+        let reason = match peer
+            .session
+            .receive_in_place(now, message, &mut Random, output)
+        {
+            Ok(event) => return self.crypto_event(id, peer, event, output),
+            Err(ReceiveError::RejectedEpoch(_)) => &mut self.report.rejected_epoch,
+            Err(ReceiveError::Failed(error)) => match error {
+                Error::Authentication => &mut self.report.rejected_authentication,
+                Error::Replay => &mut self.report.rejected_replay,
+                Error::Truncated => &mut self.report.rejected_truncated,
+                Error::Malformed => &mut self.report.rejected_malformed,
+                Error::InvalidInput => &mut self.report.rejected_invalid_input,
+                Error::Unsupported => &mut self.report.rejected_unsupported,
+                _ => return Err(error.into()),
+            },
+        };
+        inc(reason);
+        inc(&mut self.report.rejected_records);
         Ok(())
     }
 }

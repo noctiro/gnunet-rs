@@ -6,10 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = []
-alloc = ["zeroize/alloc"]
+alloc = ["gnunet-gnscrypto/alloc", "zeroize/alloc"]
 [dependencies]
-gnunet-crypto.workspace = true
-gnunet-gnscrypto.workspace = true
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
+gnunet-gnscrypto = { workspace = true, features = ["payload"] }
 gnunet-gnsrecord.workspace = true
 gnunet-identity.workspace = true
 gnunet-namestore.workspace = true

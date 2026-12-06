@@ -1,6 +1,9 @@
 use super::{BLOCK_BYTES, Error, MAGIC};
 use crate::{Uri, metadata};
 
+const HEADER_BYTES: usize = MAGIC.len() + size_of::<u32>();
+const ENTRY_FIELDS_BYTES: usize = size_of::<u8>() + size_of::<u32>();
+
 /// Valid present metadata bytes, sealed by a real plan or strict decode.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedMetadata<'a> {
@@ -35,6 +38,15 @@ impl<'a> PreparedMetadata<'a> {
             }),
         }
     }
+    /// Reuse a complete container already checked by the metadata codec.
+    pub fn from_wire(wire: metadata::Wire<'a>) -> Result<Self, Error> {
+        let bytes = wire.bytes();
+        u32::try_from(bytes.len()).map_err(|_| Error::Overflow)?;
+        Ok(Self {
+            bytes,
+            selection: None,
+        })
+    }
     /// Exact retained artifact bytes; no MIME or content verification is implied.
     #[must_use]
     pub const fn bytes(self) -> &'a [u8] {
@@ -65,7 +77,7 @@ impl<'a> PreparedEntry<'a> {
         }
         uri.encoded_len()
             .map_err(Error::Uri)?
-            .checked_add(5)
+            .checked_add(ENTRY_FIELDS_BYTES)
             .ok_or(Error::Overflow)
     }
 
@@ -83,7 +95,7 @@ impl<'a> PreparedEntry<'a> {
             .checked_add(metadata.bytes.len())
             .ok_or(Error::Overflow)?;
         let prefix = workspace.get_mut(..prefix_bytes).ok_or(Error::Capacity)?;
-        let uri_len = prefix_bytes - 5;
+        let uri_len = prefix_bytes - ENTRY_FIELDS_BYTES;
         uri.encode(&mut prefix[..uri_len]).map_err(Error::Uri)?;
         prefix[uri_len] = 0;
         prefix[uri_len + 1..].copy_from_slice(&md_len.to_be_bytes());
@@ -188,20 +200,7 @@ impl BuildPlan<'_> {
     /// Write after complete checked capacity preflight; refusal changes no output.
     pub fn write(&self, output: &mut [u8]) -> Result<usize, Error> {
         let n = usize::try_from(self.report.wire_bytes).map_err(|_| Error::Overflow)?;
-        if output.len() < n {
-            return Err(Error::Capacity);
-        }
-        output[..n].fill(0);
-        output[..8].copy_from_slice(MAGIC);
-        output[8..12].copy_from_slice(&(self.root.bytes.len() as u32).to_be_bytes());
-        output[12..12 + self.root.bytes.len()].copy_from_slice(self.root.bytes);
-        for placement in self.placements {
-            let [prefix, metadata] = self.entries[placement.source_index].wire_parts();
-            let start = placement.offset as usize;
-            let body = start + prefix.len();
-            output[start..body].copy_from_slice(prefix);
-            output[body..body + metadata.len()].copy_from_slice(metadata);
-        }
+        self.write_window(0, output.get_mut(..n).ok_or(Error::Capacity)?);
         Ok(n)
     }
     /// Read a portion of the planned artifact directly into reusable storage.
@@ -214,41 +213,67 @@ impl BuildPlan<'_> {
             return Err(Error::Input);
         }
         let count = (self.report.wire_bytes - offset).min(output.len() as u64) as usize;
-        let end = offset + count as u64;
-        let target = &mut output[..count];
-        target.fill(0);
-        let mut header = [0; 12];
-        header[..8].copy_from_slice(MAGIC);
-        header[8..].copy_from_slice(&(self.root.bytes.len() as u32).to_be_bytes());
-        copy_intersection(0, &header, offset, target);
-        copy_intersection(12, self.root.bytes, offset, target);
+        self.write_window(offset, &mut output[..count]);
+        Ok(count)
+    }
+
+    fn write_window(&self, offset: u64, output: &mut [u8]) {
+        if output.is_empty() {
+            return;
+        }
+        let mut window = Window {
+            offset,
+            output,
+            written: 0,
+        };
+        if offset < HEADER_BYTES as u64 {
+            window.copy(0, MAGIC);
+            window.copy(
+                MAGIC.len() as u64,
+                &(self.root.bytes.len() as u32).to_be_bytes(),
+            );
+        }
+        window.copy(HEADER_BYTES as u64, self.root.bytes);
         let first = self.placements.partition_point(|placement| {
             placement.offset + self.entries[placement.source_index].wire_bytes() as u64 <= offset
         });
         for placement in &self.placements[first..] {
-            if placement.offset >= end {
+            if placement.offset >= window.end() {
                 break;
             }
             let [prefix, metadata] = self.entries[placement.source_index].wire_parts();
-            copy_intersection(placement.offset, prefix, offset, target);
-            copy_intersection(
-                placement.offset + prefix.len() as u64,
-                metadata,
-                offset,
-                target,
-            );
+            window.copy(placement.offset, prefix);
+            window.copy(placement.offset + prefix.len() as u64, metadata);
         }
-        Ok(count)
+        window.output[window.written..].fill(0);
     }
 }
-fn copy_intersection(start: u64, bytes: &[u8], offset: u64, output: &mut [u8]) {
-    let left = start.max(offset);
-    let right = (start + bytes.len() as u64).min(offset + output.len() as u64);
-    if left < right {
-        let source = (left - start) as usize;
-        let destination = (left - offset) as usize;
-        let length = (right - left) as usize;
-        output[destination..destination + length].copy_from_slice(&bytes[source..source + length]);
+
+struct Window<'a> {
+    offset: u64,
+    output: &'a mut [u8],
+    written: usize,
+}
+
+impl Window<'_> {
+    fn end(&self) -> u64 {
+        self.offset + self.output.len() as u64
+    }
+
+    // The checked plan supplies disjoint segments in wire order. Write each
+    // intersecting segment directly and clear only the gap that precedes it.
+    fn copy(&mut self, start: u64, bytes: &[u8]) {
+        let left = start.max(self.offset);
+        let right = (start + bytes.len() as u64).min(self.end());
+        if left < right {
+            let source = (left - start) as usize;
+            let destination = (left - self.offset) as usize;
+            let length = (right - left) as usize;
+            self.output[self.written..destination].fill(0);
+            self.output[destination..destination + length]
+                .copy_from_slice(&bytes[source..source + length]);
+            self.written = destination + length;
+        }
     }
 }
 fn position(start: u64, len: u64) -> Result<u64, Error> {
@@ -279,7 +304,7 @@ pub fn plan<'a>(
         return Err(Error::PartialMetadata);
     }
     u32::try_from(root.bytes.len()).map_err(|_| Error::Overflow)?;
-    let mut end = 12_u64
+    let mut end = (HEADER_BYTES as u64)
         .checked_add(u64::try_from(root.bytes.len()).map_err(|_| Error::Overflow)?)
         .ok_or(Error::Overflow)?;
     if end > options.max_output_bytes {

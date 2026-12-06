@@ -10,8 +10,9 @@ Callers provide UTC, a byte arena, query and record slots, and work and input
 limits. Both parsers expand names with bounded compression, including forward
 pointers, and preserve original label bytes. `Packet::parse` copies data into
 the arena, so the input can be reused while the packet view is live.
-`Packet::parse_borrowed` keeps uncompressed names, raw fields and trailing bytes
-in the input and uses the arena only for expanded fields. Its view borrows both
+`Packet::parse_borrowed` borrows contiguous names (including pointer-only name
+references), raw fields and trailing bytes from the input. It uses the arena
+when fields must be assembled from multiple spans. Its view borrows both
 sources. A failed parse clears the slots it filled and publishes no packet.
 
 `Reader::query_borrowed` and `Reader::record_borrowed` apply the same borrowing
@@ -46,8 +47,11 @@ without TTL conversion.
 entire output unchanged, and append errors preserve the cursor. `pack` explicitly
 returns a truncated result when requested, with true emitted counts and TC. All objects are validated before any output commit. Full `encode` never truncates. These raw operations preserve the parsed wire octets. `native_builder_form`
 projects native Unicode/raw text through the selected ToASCII backend into an
-independent graph; `pack_native` applies that conversion and native per-section
-prefix packing. Semantic lookup refusal sets TC and stops the current section;
+independent graph. Both `native_builder_form` and `pack_native` take a
+`NativePacketStorage` for the graph's arena, query slots and record slots, and
+separate `NativeScratch` for temporary text conversion. `pack_native` uses the
+graph to write native section prefixes. Semantic lookup refusal sets TC and
+stops the current section;
 resource/unavailable/source-projection errors return Err and preserve wire output. It reproduces the C conservative `strlen(ASCII)+2` name prechecks, including root
 and early-empty-label cases. `native_size: Option<usize>` is full emitted wire
 size when every lookup succeeds, distinct from minimum no-truncation capacity. Native URI projection refuses interior NUL because C-string values cannot retain
@@ -63,27 +67,15 @@ ToUnicode16 profiles using fixed source tables and caller-owned scratch. Select
 its Unicode/library profile explicitly; the packet crate has no default ASCII
 or browser backend. Native checker preconditions and first-empty-label writer
 behavior remain distinct. `Unavailable` and resource errors never permit a raw
-fallback. The previously assessed `idna=1.1.0` browser profile accepted emoji
-that native lookup rejects and is not used. See the companion crate's provenance
-and scoped C comparison for the exact selected runtime profile.
+fallback. See the
+[IDNA profiles](../gnunet-idna/README.md).
 
 Corrected standard/safety behavior is deliberate: CERT uses the RFC4398 five-byte
 header, URI keeps the full RFC7553 target, DNAME serializes its domain name, and
 truncation reports true counts. No native padding leakage, CERT fallthrough,
 one-past pointer read, logical URI overwrite or C count underflow is reproduced. Readers restore their cursor on error; low-level C partial cursor writes are not
-an unsafe compatibility contract. See `UPSTREAM.md` and the external audit.
-
-Use explicit toolchain/cwd/target isolation:
-
-```sh
-cd crates/gnunet-dns
-cargo test --locked --offline
-cargo clippy --all-targets --locked --offline -- -D warnings
-```
-
-The153-row C corpus is linked with explicit native-comparison, protocol-correction,
-wire-projection and separately composed native-text categories. A separate actual-C oracle covers all
-65536 native two-byte hex inputs. No count is a blanket DNS-completeness claim.
+an unsafe compatibility contract. See the [upstream mapping](UPSTREAM.md) and
+[C packet comparisons](../../tools/reference/dns/README.md).
 
 Opaque raw RDATA is not inspected, authenticated or relocated. If a type outside
 the structured native set embeds compression pointers, blindly changing packet
@@ -91,6 +83,7 @@ layout can invalidate those opaque bytes, as with the C API. Callers that forwar
 such records should preserve the original packet or provide that type grammar. The parser does not turn AD/DNSSEC flag bits into a verification claim.
 
 The `dnssec-crypto` feature supplies `dnssec::crypto::Backend` for callers
-validating DNSSEC signatures, DS and NSEC3. The backend verifies RSA, ECDSA,
-Ed25519 and Ed448 signatures in fixed storage. Callers supply trust anchors
+validating DNSSEC signatures, DS and NSEC3. The backend uses
+[`gnunet-eddsa`](../gnunet-eddsa/) for Ed25519 and separate RSA, ECDSA
+and Ed448 verifiers. All use fixed storage. Callers supply trust anchors
 through their validation flow.

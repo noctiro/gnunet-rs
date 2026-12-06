@@ -12,8 +12,11 @@ extern crate alloc;
 use core::net::{IpAddr, SocketAddr};
 use gnunet_types::{Duration, Error, GenerationalId, MonoInstant};
 mod schedule;
+mod servers;
 mod storage;
 use schedule::{Ranks, Schedule, Work};
+pub use servers::ServerId;
+use servers::Servers;
 pub use storage::QueryStorage;
 use storage::Table;
 
@@ -52,9 +55,6 @@ impl RequestId {
         self.0
     }
 }
-/// Local stable configured server entry, including duplicate addresses.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct ServerId(u32);
 /// Native socket family, never an extra DNS field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Family {
@@ -175,11 +175,6 @@ pub struct Stopped {
     /// Open/opening cached socket tokens invalidated.
     pub socket_tokens: usize,
 }
-#[derive(Clone, Copy)]
-struct Server {
-    address: SocketAddr,
-    next: Option<ServerId>,
-}
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SocketState {
     Closed,
@@ -259,9 +254,7 @@ pub struct DnsStub<const R: usize, const N: usize, const S: usize, Q: QueryStora
     count: usize,
     active: usize,
     schedule: Schedule,
-    servers: Table<Q, Option<Server>, S>,
-    server_count: usize,
-    head: Option<ServerId>,
+    servers: Servers<Q, S>,
     retry: Duration,
     order: u64,
     closed: bool,
@@ -281,7 +274,7 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         Ok(Self::with_tables(
             num_sockets,
             core::array::from_fn(|_| Slot::new([0; N])),
-            [None; S],
+            Servers::inline(),
         ))
     }
 }
@@ -294,9 +287,7 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         slots
             .try_reserve_exact(num_sockets)
             .map_err(|_| Error::Capacity)?;
-        let mut servers = alloc::vec::Vec::new();
-        servers.try_reserve_exact(S).map_err(|_| Error::Capacity)?;
-        servers.resize(S, None);
+        let servers = Servers::heap()?;
         slots.resize_with(num_sockets, || Slot::new(Default::default()));
         Ok(HeapDnsStub::with_tables(num_sockets, slots, servers))
     }
@@ -311,19 +302,13 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         }
         Ok(())
     }
-    fn with_tables(
-        count: usize,
-        slots: Q::Table<Slot<Q>, R>,
-        servers: Q::Table<Option<Server>, S>,
-    ) -> Self {
+    fn with_tables(count: usize, slots: Q::Table<Slot<Q>, R>, servers: Servers<Q, S>) -> Self {
         Self {
             slots: Table::new(slots),
             count,
             active: 0,
             schedule: Schedule::default(),
-            servers: Table::new(servers),
-            server_count: 0,
-            head: None,
+            servers,
             retry: DEFAULT_RETRY,
             order: 0,
             closed: false,
@@ -342,21 +327,16 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         let ip: IpAddr = address.parse().map_err(|_| Error::InvalidInput)?;
         self.add_dns_sa(SocketAddr::new(ip, 53))
     }
-    /// Add a copied endpoint at the head, as the official DLL insert does.
-    /// Duplicate addresses and port0 remain representable; I/O errors are real
-    /// host results, not fabricated configuration success/failure guesses.
+    /// Add an endpoint as the first choice for new requests. Existing requests
+    /// keep their retry cursor. Duplicate addresses and port zero are allowed.
     pub fn add_dns_sa(&mut self, address: SocketAddr) -> Result<ServerId, Error> {
         self.open()?;
-        let index = self.server_count;
-        let entry = self.servers.get_mut(index).ok_or(Error::Capacity)?;
-        let id = ServerId(index as u32);
-        *entry = Some(Server {
-            address,
-            next: self.head,
-        });
-        self.head = Some(id);
-        self.server_count += 1;
-        Ok(id)
+        self.servers.add(address)
+    }
+    /// Iterate the registered endpoints in first-attempt order, retaining
+    /// duplicates, ports and native IPv6 scope IDs.
+    pub fn server_endpoints(&self) -> impl ExactSizeIterator<Item = SocketAddr> + '_ {
+        self.servers.endpoints()
     }
     /// Replace all upstreams in the supplied preference order. An empty list
     /// disables new admission until a server is configured. Success invalidates
@@ -364,22 +344,8 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     /// Capacity refusal leaves the previous configuration and work intact.
     pub fn replace_servers(&mut self, endpoints: &[SocketAddr]) -> Result<(), Error> {
         self.open()?;
-        if endpoints.len() > S {
-            return Err(Error::Capacity);
-        }
+        self.servers.replace(endpoints)?;
         self.retire_requests_and_sockets();
-        for (index, (entry, &address)) in self.servers.iter_mut().zip(endpoints).enumerate() {
-            let next = index + 1;
-            *entry = Some(Server {
-                address,
-                next: (next < endpoints.len()).then_some(ServerId(next as u32)),
-            });
-        }
-        if endpoints.len() < self.server_count {
-            self.servers[endpoints.len()..self.server_count].fill(None);
-        }
-        self.server_count = endpoints.len();
-        self.head = (!endpoints.is_empty()).then_some(ServerId(0));
         Ok(())
     }
     /// Change subsequent retry periods, including for existing requests. A
@@ -393,9 +359,6 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     #[must_use]
     pub const fn retry(&self) -> Duration {
         self.retry
-    }
-    fn server(&self, id: ServerId) -> Result<Server, Error> {
-        self.servers[id.0 as usize].ok_or(Error::NotReady)
     }
     fn reschedule(&mut self, index: usize) {
         self.schedule.update(&mut self.slots[..self.count], index);
@@ -495,7 +458,7 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
 
     fn check_admission(&self, request: &[u8]) -> Result<(ServerId, u64), Error> {
         self.open()?;
-        let head = self.head.ok_or(Error::Unavailable)?;
+        let head = self.servers.first().ok_or(Error::Unavailable)?;
         if request.len() > N {
             return Err(Error::Capacity);
         }
@@ -581,7 +544,7 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         if pending.socket != socket || pending.phase != Phase::AwaitSocket {
             return Err(Error::NotReady);
         }
-        Ok(self.server(pending.server)?.address)
+        self.servers.address(pending.server)
     }
     /// Reserve a cache generation during startup without inventing a query or
     /// datagram send. The host must report its actual bind through socket_opened.
@@ -661,7 +624,7 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
             Work::Send(_) => {
                 let request = self.slots[i].request.as_ref().ok_or(Error::NotReady)?;
                 let mut pending = request.pending.ok_or(Error::NotReady)?;
-                let destination = self.server(pending.server)?.address;
+                let destination = self.servers.address(pending.server)?;
                 let action = Self::send_action(request, pending, destination);
                 pending.phase = Phase::Emitted;
                 self.slots[i]
@@ -681,9 +644,8 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
             .as_ref()
             .ok_or(Error::NotReady)?
             .next_server;
-        let server = self.server(server_id)?;
-        let next_server = server.next.or(self.head).ok_or(Error::NotReady)?;
-        let family = Family::of(server.address);
+        let (destination, next_server) = self.servers.route(server_id)?;
+        let family = Family::of(destination);
         let fi = family.index();
         let cache = self.slots[i].sockets[fi];
         let generation = if cache.state == SocketState::Closed {
@@ -722,7 +684,7 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
                 };
                 Some(Action::OpenSocket { socket })
             }
-            SocketState::Open => Some(Self::send_action(request, pending, server.address)),
+            SocketState::Open => Some(Self::send_action(request, pending, destination)),
             SocketState::Opening => None,
         };
         self.reschedule(i);
@@ -795,10 +757,9 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         if !request.reading[fi] || slot.sockets[fi].state != SocketState::Open {
             return Err(DropReason::NotReading);
         }
-        if !self.servers[..self.server_count]
-            .iter()
-            .flatten()
-            .any(|server| matches_configured_peer(server.address, source))
+        if !self
+            .server_endpoints()
+            .any(|endpoint| matches_configured_peer(endpoint, source))
         {
             return Err(DropReason::UnknownPeer);
         }
@@ -828,9 +789,7 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     /// Host owners must close all cached sockets, including canceled slots.
     pub fn stop(&mut self) -> Stopped {
         let retired = self.retire_requests_and_sockets();
-        self.servers[..self.server_count].fill(None);
-        self.server_count = 0;
-        self.head = None;
+        self.servers.clear();
         self.closed = true;
         retired
     }

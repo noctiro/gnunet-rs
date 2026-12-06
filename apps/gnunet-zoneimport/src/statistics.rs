@@ -1,5 +1,5 @@
 //! Thin domain snapshot policy; the shared producer owns all MQ/Unknown state.
-use gnunet_ipc_unix::producer::{self, Metric, Snapshot};
+use gnunet_statistics_host::producer::{self, Metric, Snapshot};
 use gnunet_zoneimport_host::metrics::{COUNT, GAUGES, Metrics, NAMES};
 pub(super) type Owner<'id> = producer::Producer<'id, COUNT>;
 pub(super) type Report = producer::Report<COUNT>;

@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Build normal GNUnet STATISTICS programs, with optional pinned Git actors.
+"""Build normal GNUnet reference programs from a pinned tag or signed release.
 
 This is an external test reference, never a production Rust FFI backend. The
-Meson build graph is unchanged; selecting executable targets builds their normal
-upstream library dependencies. Staging copies official build outputs and
+Meson build graph is unchanged; selecting targets builds their normal upstream
+dependencies. Staging copies official build outputs and
 generated default configuration files without rewriting them.
 """
-from __future__ import annotations
-
 import argparse
-from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -22,55 +19,16 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from reference_policy import POLICY, published_target, reference_target
+from reference import build_targets, layout
+from reference.build_targets import (BUILD_TYPES, DEFAULT_BUILD_TYPE, OPTIONAL_ACTORS, PLUGIN_DIR, QUIC_PROFILE, STATISTICS_CONFIGS,
+                                     STATISTICS_LIBRARIES, STATISTICS_TARGETS, build_commands)
+from reference.layout import CONFIG_HEADER
+from reference.policy import POLICY, published_target, reference_target
 
 TAG, REVISION = reference_target()
 GIT_BUILD = "unmodified-official-c-reference-build"
 PUBLISHED_BUILD = "unmodified-signed-gnu-c-reference-build"
-
-
-@dataclass(frozen=True)
-class Executable:
-    build_path: str
-    install_dir: str
-
-
-@dataclass(frozen=True)
-class OptionalActors:
-    executables: dict[str, Executable]
-    libraries: tuple[tuple[str, str], ...] = ()
-    generated_config: str | None = None
-
-
-LIBEXEC = "lib/gnunet/libexec"
-NAT_LIBRARY = ("src/service/nat", "libgnunetnatnew")
-NAT_AUTO_LIBRARIES = (NAT_LIBRARY, ("src/service/nat-auto", "libgnunetnatauto"))
-STATISTICS_TARGETS = {
-    "client": Executable("src/cli/statistics/gnunet-statistics", "bin"),
-    "service": Executable("src/service/statistics/gnunet-service-statistics", LIBEXEC),
-}
-OPTIONAL_ACTORS = {
-    "arm": OptionalActors({
-        "client": Executable("src/cli/arm/gnunet-arm", "bin"),
-        "service": Executable("src/service/arm/gnunet-service-arm", LIBEXEC),
-    }, (("src/service/arm", "libgnunetarm"),), "src/service/arm/arm.conf"),
-    "nat": OptionalActors({
-        "client": Executable("src/cli/nat/gnunet-nat", "bin"),
-        "service": Executable("src/service/nat/gnunet-service-nat", LIBEXEC),
-    }, (NAT_LIBRARY,), "src/service/nat/nat.conf"),
-    "nat_test": OptionalActors({
-        "client": Executable("src/cli/nat-auto/gnunet-nat-auto", "bin"),
-        "service": Executable("src/cli/nat-auto/gnunet-nat-server", "bin"),
-    }, NAT_AUTO_LIBRARIES, "src/service/nat-auto/nat-auto.conf"),
-    "nat_auto": OptionalActors({
-        "service": Executable("src/service/nat-auto/gnunet-service-nat-auto", LIBEXEC),
-    }, NAT_AUTO_LIBRARIES, "src/service/nat-auto/nat-auto.conf"),
-    # Both executables link only the util library, which is already staged.
-    "resolver": OptionalActors({
-        "client": Executable("src/cli/util/gnunet-resolver", "bin"),
-        "service": Executable("src/service/util/gnunet-service-resolver", LIBEXEC),
-    }, generated_config="src/service/util/resolver.conf"),
-}
+BUILD_ORIGINS = {"pinned": GIT_BUILD, "published": PUBLISHED_BUILD}
 
 
 def sha256(path):
@@ -129,12 +87,44 @@ def recorded_source_state(receipt):
     raise ValueError("unknown official C build source")
 
 
+def reference_version(receipt):
+    upstream = receipt["upstream"]
+    if receipt["kind"] == GIT_BUILD:
+        return upstream["tag"].removeprefix("v")
+    if receipt["kind"] == PUBLISHED_BUILD:
+        return upstream["version"]
+    raise ValueError("unknown official C build source")
+
+
 def check_reference_config(path, version):
     macro = f'#define PACKAGE_VERSION "{version}"'
     definitions = [line for line in path.read_text(encoding="utf-8").splitlines()
                    if line.startswith("#define PACKAGE_VERSION ")]
     if definitions != [macro]:
         raise ValueError("generated C configuration does not identify the reference version")
+
+
+def loader_environment(prefix):
+    libraries = str(Path(prefix) / "lib")
+    return {"GNUNET_PREFIX": str(prefix), "LD_LIBRARY_PATH": libraries, "DYLD_LIBRARY_PATH": libraries}
+
+
+def meson_environment(dependencies, ninja, *, quiche=None):
+    env = dict(os.environ)
+    if dependencies:
+        deps = dependencies.resolve()
+        for name, value, separator in (
+                ("PKG_CONFIG_PATH", str(deps / "lib/pkgconfig"), os.pathsep),
+                ("CPPFLAGS", shlex.quote("-I" + str(deps / "include")), " "),
+                ("LDFLAGS", shlex.quote("-L" + str(deps / "lib")), " ")):
+            env[name] = separator.join(filter(None, (value, env.get(name))))
+    if quiche is not None:
+        pkg_config = str(quiche.prefix / "lib/pkgconfig")
+        env["PKG_CONFIG_PATH"] = os.pathsep.join(filter(None, (pkg_config, env.get("PKG_CONFIG_PATH"))))
+    if ninja:
+        env["NINJA"] = str(ninja.resolve())
+    recorded = {name: env[name] for name in ("CC", "CFLAGS", "CPPFLAGS", "LDFLAGS", "PKG_CONFIG_PATH") if name in env}
+    return env, recorded
 
 
 def run_logged(output, name, argv, env, timeout=1200):
@@ -156,7 +146,8 @@ def stage_executables(build, prefix, targets):
             raise ValueError("required reference binary missing: " + str(original))
         target = prefix / executable.install_dir / original.name
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(original, target)
+        if not target.exists():
+            shutil.copy2(original, target)
         staged_digest = sha256(target)
         if sha256(original) != staged_digest:
             raise ValueError("staged executable changed")
@@ -164,131 +155,187 @@ def stage_executables(build, prefix, targets):
     return records
 
 
-def stage_libraries(build, prefix, families):
-    library_files = []
+def library_pairs(build, prefix, families):
     for directory, stem in families:
-        start = len(library_files)
-        for original in sorted((build / directory).glob(stem + ".*")):
-            if not original.is_file() or not (".so" in original.name or original.name.endswith(".dylib")):
-                continue
-            target = prefix / "lib" / original.name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.is_symlink():
-                if not original.is_symlink() or target.readlink() != original.readlink():
-                    raise ValueError(f"conflicting reference library link: {target}")
-            elif target.exists():
-                if original.is_symlink() or sha256(target) != sha256(original):
-                    raise ValueError(f"conflicting reference library: {target}")
-            else:
-                shutil.copy2(original, target, follow_symlinks=False)
-            library_files.append({"path": str(target), "symlink": target.is_symlink()})
-        if len(library_files) == start:
+        libraries = sorted(path for path in (build / directory).glob(stem + ".*")
+                           if path.is_file() and (".so" in path.suffixes or path.suffix == ".dylib"))
+        if not libraries:
             raise ValueError("normal reference shared library was not built: " + stem)
-    for row in library_files:
+        for original in libraries:
+            yield original, prefix / "lib" / original.name
+
+
+def stage_libraries(build, prefix, families):
+    return stage_linked_files(library_pairs(build, prefix, families))
+
+
+def plugin_pairs(build, prefix, targets):
+    for target in targets:
+        directory, name = (build / target).parent, Path(target).name
+        candidates = [directory / f"lib{name}{suffix}" for suffix in (".so", ".dylib")]
+        modules = [path for path in candidates if path.is_file()]
+        if len(modules) != 1 or modules[0].is_symlink():
+            raise ValueError(f"expected one built reference plugin: {target}")
+        original, = modules
+        yield original, prefix / PLUGIN_DIR / original.name
+
+
+def stage_linked_files(pairs):
+    records = []
+    for original, target in pairs:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink():
+            if not original.is_symlink() or target.readlink() != original.readlink():
+                raise ValueError(f"conflicting reference library link: {target}")
+        elif target.exists():
+            if original.is_symlink() or sha256(target) != sha256(original):
+                raise ValueError(f"conflicting reference library: {target}")
+        else:
+            shutil.copy2(original, target, follow_symlinks=False)
+        records.append({"path": str(target), "symlink": target.is_symlink()})
+    for row in records:
         row["sha256"] = sha256(row["path"])
-    return library_files
+    return records
 
 
-def stage_outputs(build, prefix):
-    prefix.mkdir(parents=True, exist_ok=False)
-    records = stage_executables(build, prefix, STATISTICS_TARGETS)
-    library_files = stage_libraries(build, prefix, (("src/lib/util", "libgnunetutil"),
-                                                   ("src/service/statistics", "libgnunetstatistics")))
-    defaults = prefix / "share/gnunet/config.d"
-    defaults.mkdir(parents=True)
-    configurations = []
-    for relative in ("src/lib/util/util.conf", "src/service/statistics/statistics.conf"):
+def config_pairs(build, prefix, configs):
+    for relative in configs:
         original = build / relative
-        target = defaults / original.name
+        yield original, prefix / "share/gnunet/config.d" / original.name
+
+
+def stage_configurations(build, prefix, configs):
+    configurations = []
+    for original, target in config_pairs(build, prefix, configs):
+        target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, target)
         configurations.append({"path": str(target), "sha256": sha256(target)})
-    return records, library_files, configurations
+    return configurations
 
 
 def stage_optional_outputs(build, prefix, name):
     actors = OPTIONAL_ACTORS[name]
-    staged = {"artifacts": stage_executables(build, prefix, actors.executables),
-              "libraries": stage_libraries(build, prefix, actors.libraries)}
-    if actors.generated_config is not None:
-        # Optional runners use private settings without changing installed defaults.
-        generated = build / actors.generated_config
-        staged["generated_default_configuration"] = {"path": str(generated), "sha256": sha256(generated)}
-    return staged
+    # Bind generated configuration inputs in the Meson tree at their original paths.
+    return {"artifacts": stage_executables(build, prefix, actors.executables),
+            "libraries": stage_libraries(build, prefix, actors.libraries),
+            "plugins": stage_linked_files(plugin_pairs(build, prefix, actors.plugins)),
+            "generated_configurations": [{"path": str(build / config), "sha256": sha256(build / config)}
+                                         for config in actors.generated_configs]}
 
 
-def build_reference(args):
-    published = args.published_inputs is not None
-    source = None if published else args.source.resolve()
-    output, prefix = args.output.resolve(), args.prefix.resolve()
+def verify_quiche_link(output, executable, library, prefix):
+    env = {**os.environ, **loader_environment(prefix), "LC_ALL": "C"}
+    row = run_logged(output, "quiche-link", ["ldd", executable], env, timeout=30)
+    linked = []
+    for line in Path(row["log"]).read_text().splitlines():
+        name, separator, target = line.strip().partition(" => ")
+        if name == library.name and separator:
+            linked.append(Path(target.rsplit(" (0x", 1)[0]))
+    if row["exit_code"] or linked != [library]:
+        raise ValueError(f"the C QUIC communicator did not resolve the staged libquiche; see {row['log']}")
+    return row
+
+
+def build_reference(*, output, prefix, meson, ninja, jobs, deps_prefix, source=None, published_inputs=None, profiles=(),
+                    build_type=DEFAULT_BUILD_TYPE, quiche_provider=None):
+    if (source is None) == (published_inputs is None):
+        raise ValueError("choose exactly one official C source")
+    selected = frozenset(profiles)
+    if not 1 <= jobs <= 64 or not selected.issubset(OPTIONAL_ACTORS):
+        raise ValueError("invalid reference build jobs or profiles")
+    if build_type not in BUILD_TYPES:
+        raise ValueError(f"unsupported C reference build type: {build_type}")
+    experimental = QUIC_PROFILE in selected
+    if experimental != (quiche_provider is not None):
+        raise ValueError("the peer-quic profile and its libquiche provider receipt must be selected together")
+    published = published_inputs is not None
+    source = None if published else source.resolve()
+    output, prefix = output.resolve(), prefix.resolve()
+    protected = [path.resolve() for path in (source, published_inputs, deps_prefix) if path is not None]
+    if quiche_provider is not None:
+        quiche_provider = quiche_provider.resolve(strict=True)
+        protected.append(quiche_provider.parent)
+    def overlaps(left, right):
+        return left.is_relative_to(right) or right.is_relative_to(left)
+    if overlaps(output, prefix) or any(overlaps(dest, path) for dest in (output, prefix) for path in protected):
+        raise ValueError("build output and staging prefix must be disjoint from each other and the inputs")
     if output.exists() or prefix.exists():
         raise ValueError("output and staging prefix must both be new directories")
     output.mkdir(parents=True)
     build = output / "build"
     report = {"schema": 1, "kind": PUBLISHED_BUILD if published else GIT_BUILD, "status": "failed",
               "builder_sha256": sha256(__file__),
+              "build_targets_sha256": sha256(build_targets.__file__),
+              "build_layout_sha256": sha256(layout.__file__),
               "source": str(source) if source is not None else None,
-              "prefix": str(prefix), "build": str(build), "commands": [],
+              "prefix": str(prefix), "build": str(build), "build_type": build_type, "commands": [],
               "host": {"system": platform.system(), "machine": platform.machine()},
-              "scope": "Full upstream STATISTICS executables and normal util/statistics shared libraries; other GNUnet services are not built by this target selection."}
-    optional = [name for name in OPTIONAL_ACTORS if getattr(args, f"with_{name}")]
+              "scope": "Upstream STATISTICS executables and their normal shared libraries."}
+    optional = [name for name in OPTIONAL_ACTORS if name in selected]
     if optional:
-        names = ", ".join(name.replace("_", "-").upper() for name in ("statistics", *optional[:-1]))
-        last = optional[-1].replace("_", "-").upper()
-        report["scope"] = f"Full upstream {names} and {last} executables and their normal shared libraries."
+        names = ", ".join(name.replace("_", "-") for name in optional)
+        report["scope"] += f" Additional build profiles: {names}."
     try:
         policy_sha256 = sha256(POLICY)
         if published:
             import published_source
 
-            source, inputs = published_source.stage(args.published_inputs.resolve(), output)
+            source, inputs = published_source.stage(published_inputs.resolve(), output)
             report.update(source=str(source), published_inputs=inputs,
                           published_verifier_sha256=sha256(published_source.__file__))
         elif reference_target() != (TAG, REVISION):
             raise ValueError("reference policy changed before building")
         report["reference_policy_sha256"] = policy_sha256
         report["upstream"] = recorded_source_state(report)
-        env = dict(os.environ)
-        if args.deps_prefix:
-            dependencies = args.deps_prefix.resolve()
-            pkgconfig = str(dependencies / "lib/pkgconfig")
-            env["PKG_CONFIG_PATH"] = pkgconfig + (os.pathsep + env["PKG_CONFIG_PATH"] if env.get("PKG_CONFIG_PATH") else "")
-            env["CPPFLAGS"] = "-I" + str(dependencies / "include") + " " + env.get("CPPFLAGS", "")
-            env["LDFLAGS"] = "-L" + str(dependencies / "lib") + " " + env.get("LDFLAGS", "")
-        report["build_environment"] = {name: env[name] for name in ("CC", "CFLAGS", "CPPFLAGS", "LDFLAGS", "PKG_CONFIG_PATH") if name in env}
+        quiche = None
+        if quiche_provider is not None:
+            from reference.quiche_provider import load_provider
+
+            quiche = load_provider(quiche_provider)
+        env, report["build_environment"] = meson_environment(deps_prefix, ninja, quiche=quiche)
         report["tool_versions"] = []
-        for name, command in (("meson-version", [str(args.meson), "--version"]),
+        for name, command in (("meson-version", [str(meson), "--version"]),
                               ("compiler-version", [*shlex.split(env.get("CC", "cc")), "--version"])):
             row = run_logged(output, name, command, env, timeout=30)
             report["tool_versions"].append(row)
             if row["exit_code"]:
                 raise ValueError("cannot record actual build tool version: " + name)
-        setup = [str(args.meson), "setup", str(build), str(source), "--prefix=" + str(prefix), "--libdir=lib",
-                 "--buildtype=debugoptimized", "-Ddisable-autostart=true", "-Dexclude-manpages=true",
-                 "-Dinstall-rpath=true", "-Dtestbed=false", "-Dexperimental=false"]
-        if published:
-            setup.append("--wrap-mode=nodownload")
-        if args.ninja:
-            env["NINJA"] = str(args.ninja.resolve())
-        compile_targets = [Path(executable.build_path).name for executable in STATISTICS_TARGETS.values()]
+        executables = list(STATISTICS_TARGETS.values())
         for name in optional:
-            compile_targets.extend(Path(executable.build_path).name for executable in OPTIONAL_ACTORS[name].executables.values())
-        compile_command = [str(args.meson), "compile", "-C", str(build), "-j", str(args.jobs), *compile_targets]
-        for name, command in (("meson-setup", setup), ("meson-build", compile_command)):
+            executables.extend(OPTIONAL_ACTORS[name].executables.values())
+        plugins = [plugin for name in optional for plugin in OPTIONAL_ACTORS[name].plugins]
+        compile_targets = [target for name in optional for target in OPTIONAL_ACTORS[name].compile_targets]
+        for name, command in build_commands(meson, build, source, prefix, jobs, executables,
+                                            plugins=plugins, compile_targets=compile_targets, published=published,
+                                            build_type=build_type, experimental=experimental):
             row = run_logged(output, name, command, env)
             report["commands"].append(row)
             if row["exit_code"]:
                 raise ValueError("reference command failed: " + name + "; see " + row["log"])
-        generated = build / "gnunet_private_config.h"
-        version = report["upstream"]["version"] if published else TAG.removeprefix("v")
-        check_reference_config(generated, version)
-        report["artifacts"], report["libraries"], report["default_configurations"] = stage_outputs(build, prefix)
+        generated = build / CONFIG_HEADER
+        check_reference_config(generated, reference_version(report))
+        prefix.mkdir(parents=True, exist_ok=False)
+        report["artifacts"] = stage_executables(build, prefix, STATISTICS_TARGETS)
+        report["libraries"] = stage_libraries(build, prefix, STATISTICS_LIBRARIES)
+        report["default_configurations"] = stage_configurations(build, prefix, STATISTICS_CONFIGS)
         for name in optional:
             report[name] = stage_optional_outputs(build, prefix, name)
+        if quiche is not None:
+            staged = quiche.stage(prefix)
+            # Verify the chosen shared library under the same loader settings as the benchmark.
+            communicator = Path(report[QUIC_PROFILE]["artifacts"]["communicator"]["path"])
+            library = prefix / "lib" / quiche.library.name
+            report["quiche_provider"] = {"receipt": str(quiche_provider), "inputs": quiche.inputs, "library": staged}
+            report["commands"].append(verify_quiche_link(output, communicator, library, prefix))
+            if load_provider(quiche_provider).inputs != quiche.inputs:
+                raise ValueError("libquiche provider changed during reference build")
         report["generated_config"] = {"path": str(generated), "sha256": sha256(generated)}
         report["source_unchanged"] = recorded_source_state(report) == report["upstream"]
-        if not report["source_unchanged"] or sha256(POLICY) != policy_sha256:
-            raise ValueError("reference source or compatibility policy changed during build")
-        report["runtime_environment"] = {"GNUNET_PREFIX": str(prefix), "LD_LIBRARY_PATH": str(prefix / "lib"), "DYLD_LIBRARY_PATH": str(prefix / "lib")}
+        if (not report["source_unchanged"] or sha256(POLICY) != policy_sha256
+                or sha256(build_targets.__file__) != report["build_targets_sha256"]
+                or sha256(layout.__file__) != report["build_layout_sha256"]):
+            raise ValueError("reference source, target selection or compatibility policy changed during build")
+        report["runtime_environment"] = loader_environment(prefix)
         report["status"] = "passed"
     except Exception as error:
         report["failure"] = type(error).__name__ + ": " + str(error)
@@ -304,20 +351,23 @@ def main():
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--source", type=Path, help="unmodified checkout of the pinned C comparison tag")
     sources.add_argument("--published-inputs", type=Path, help="directory with the GNU archive, detached signature and release-key.asc")
+    parser.add_argument("--with-all", action="store_true", help="also build every optional nonexperimental profile")
     for name in OPTIONAL_ACTORS:
         profile = name.replace("_", "-")
-        parser.add_argument(f"--with-{profile}", action="store_true",
-                            help=f"also build normal {profile.upper()} programs from the pinned Git source")
+        parser.add_argument(f"--with-{profile}", dest="profiles", action="append_const", const=name, default=[],
+                            help=f"also build the official {profile} profile")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--deps-prefix", type=Path)
+    parser.add_argument("--quiche-provider", type=Path, help="verified private libquiche receipt for --with-peer-quic")
     parser.add_argument("--meson", default=shutil.which("meson") or "meson", type=Path)
     parser.add_argument("--ninja", type=Path)
     parser.add_argument("--jobs", default=4, type=int)
+    parser.add_argument("--build-type", choices=BUILD_TYPES, default=DEFAULT_BUILD_TYPE,
+                        help="Meson build type (use release for benchmarks)")
     args = parser.parse_args()
-    for name in OPTIONAL_ACTORS:
-        if getattr(args, f"with_{name}") and (args.source is None or args.print_target):
-            parser.error(f"--with-{name.replace('_', '-')} requires a pinned Git source build with --source")
+    if args.print_target and (args.with_all or args.profiles or args.quiche_provider):
+        parser.error("--print-target does not build programs")
     if args.print_target:
         if args.print_target in ("release", "revision"):
             print(TAG if args.print_target == "release" else REVISION)
@@ -328,7 +378,15 @@ def main():
         parser.error("choose --source or --published-inputs and specify --output and --prefix")
     if not 1 <= args.jobs <= 64:
         parser.error("--jobs must be 1..64")
-    return build_reference(args)
+    profiles = set(args.profiles)
+    if args.with_all:
+        profiles.update(name for name in OPTIONAL_ACTORS if name != QUIC_PROFILE)
+    if (QUIC_PROFILE in profiles) != (args.quiche_provider is not None):
+        parser.error("--with-peer-quic and --quiche-provider must be used together")
+    return build_reference(output=args.output, prefix=args.prefix, meson=args.meson, ninja=args.ninja,
+                           jobs=args.jobs, deps_prefix=args.deps_prefix, source=args.source,
+                           published_inputs=args.published_inputs, profiles=profiles,
+                           build_type=args.build_type, quiche_provider=args.quiche_provider)
 
 
 if __name__ == "__main__":

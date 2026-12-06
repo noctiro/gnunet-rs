@@ -15,7 +15,7 @@ internal class AndroidVpnProvider(
         val maximumPacket: Int,
         val protection: NativeSocketProtection,
         val active: AtomicBoolean,
-        val establish: (AndroidVpnSettings) -> ParcelFileDescriptor,
+        val establish: (AndroidVpnSettings, () -> Boolean) -> ParcelFileDescriptor?,
         val released: (Boolean) -> Unit,
     ) {
         init {
@@ -109,16 +109,28 @@ internal class AndroidVpnProvider(
         try {
             check(absent && descriptor == null) { "The original Android VPN routes must retire before installation" }
             val settings = settings(fields, addresses)
-            val original = launch.establish(settings)
-            descriptor = original
-            absent = false
-            check(launch.active.get()) { "Android VPN consent was withdrawn before descriptor handoff" }
-            checkStatus("install VPN descriptor", NativeNode.vpnInstalled(handle, token.epoch, token.revision, original.fd))
+            val original = launch.establish(settings) {
+                val status = NativeNode.vpnCheckSubmission(handle, token.epoch, token.revision)
+                if (status == RETIRED) false else {
+                    checkStatus("submit VPN routes", status)
+                    true
+                }
+            }
+            if (original != null) {
+                descriptor = original
+                absent = false
+                check(launch.active.get()) { "Android VPN consent was withdrawn before descriptor handoff" }
+                val status = NativeNode.vpnInstalled(handle, token.epoch, token.revision, original.fd)
+                if (status == RETIRED) closeOriginal() else checkStatus("install VPN descriptor", status)
+                return
+            }
         } catch (error: Exception) {
             record(error)
             closeOriginal()
             complete(token, if (absent) FAILED_ABSENT else FAILED, error)
+            return
         }
+        complete(token, FAILED_ABSENT, null)
     }
 
     private fun remove(token: Token) {
@@ -142,8 +154,8 @@ internal class AndroidVpnProvider(
 
     private fun complete(token: Token, outcome: Int, failure: Exception?) {
         val diagnostic = failure?.message?.take(1024)?.replace('\u0000', ' ')?.encodeToByteArray()
-        checkStatus("complete VPN routes",
-            NativeNode.vpnComplete(handle, token.epoch, token.revision, outcome, diagnostic))
+        val status = NativeNode.vpnComplete(handle, token.epoch, token.revision, outcome, diagnostic)
+        if (status != RETIRED) checkStatus("complete VPN routes", status)
     }
 
     private fun record(error: Throwable) {
@@ -176,6 +188,7 @@ internal class AndroidVpnProvider(
 
     private companion object {
         const val WAIT = 3
+        const val RETIRED = 6
         const val INSTALL = 1
         const val REMOVE = 2
         const val CLOSED = 4

@@ -1,11 +1,12 @@
 //! Operation quotas and atomic publication of a slot, its payload and event.
 
 use crate::{
-    Brand, Core, Error, Mode, Operation, OperationCell, OperationPhase, Room, Slot,
-    slots::bounded::SlotAdmission,
+    Brand, Core, Error, Limits, Mode, Operation, OperationCell, OperationPhase, Room, Slot,
+    room_tables::EpochCell,
+    slots::bounded::{BoundedTable, SlotAdmission},
     state::{
-        ByteStore, Job, OperationBinding, OperationClass, OperationRow, QueuedEvent, RetainedFrame,
-        RoomRow, VacantEvent,
+        ByteStore, EpochRow, EventQueue, Job, OperationBinding, OperationClass, OperationRow,
+        QueuedEvent, RetainedFrame, VacantEvent,
     },
 };
 #[cfg(feature = "alloc")]
@@ -97,10 +98,13 @@ impl<'id> Admission<'_, 'id> {
     }
 }
 
-fn class_capacity(room: &RoomRow<'_>, mode: Mode, class: OperationClass) -> usize {
-    let limit = room.operations.maximum();
+type OperationTable<'id> = BoundedTable<'id, OperationRow, OperationCell>;
+type EpochTable<'id> = BoundedTable<'id, EpochRow, EpochCell>;
+
+fn class_capacity(operations: &OperationTable<'_>, mode: Mode, class: OperationClass) -> usize {
+    let limit = operations.maximum();
     if !mode.is_client() {
-        return limit.saturating_sub(room.operations.len());
+        return limit.saturating_sub(operations.len());
     }
     let limit = match class {
         OperationClass::Ordinary => limit.saturating_sub(CLIENT_PROTOCOL_CREDITS),
@@ -109,11 +113,70 @@ fn class_capacity(room: &RoomRow<'_>, mode: Mode, class: OperationClass) -> usiz
         OperationClass::Dependency => 1,
     };
     limit.saturating_sub(
-        room.operations
+        operations
             .iter()
             .filter(|(_, op)| op.class == class)
             .count(),
     )
+}
+
+/// Resources bound to one room's operation table and event identity.
+pub(crate) struct OperationPublisher<'core, 'id> {
+    brand: Brand<'id>,
+    room: Slot,
+    pub(crate) room_key: &'core crate::Hash,
+    mode: Mode,
+    limits: &'core Limits,
+    operations: &'core mut OperationTable<'id>,
+    events: &'core mut EventQueue<'id>,
+    work: &'core mut ByteStore<'id>,
+    used: &'core mut usize,
+}
+
+impl<'core, 'id> OperationPublisher<'core, 'id> {
+    pub(crate) const fn limits(&self) -> &Limits {
+        self.limits
+    }
+
+    fn admit(
+        self,
+        class: OperationClass,
+        payload_len: usize,
+    ) -> Result<Admission<'core, 'id>, Error> {
+        let budget = self.limits.total_bytes.saturating_sub(*self.used);
+        if self.mode.is_client() && class_capacity(self.operations, self.mode, class) == 0 {
+            return Err(Fault::WouldBlock.into());
+        }
+        let event = self.events.vacant()?;
+        let slot = self
+            .operations
+            .prepare_admission(budget.checked_sub(payload_len).ok_or(Fault::Capacity)?)?;
+        let payload_budget = budget.checked_sub(slot.bytes()).ok_or(Fault::Capacity)?;
+        Ok(Admission {
+            brand: self.brand,
+            room: self.room,
+            class,
+            slot,
+            event,
+            work: self.work,
+            used: self.used,
+            payload_budget,
+        })
+    }
+
+    pub(crate) fn write<T>(
+        self,
+        class: OperationClass,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<T, Error>,
+        draft: impl FnOnce(RetainedFrame, &T) -> OperationDraft,
+    ) -> Result<(Operation<'id>, T), Error> {
+        let admission = self.admit(class, len)?;
+        let (payload, result) = admission.work.write(len, admission.payload_budget, write)?;
+        let charged = payload.capacity();
+        let operation = admission.publish(draft(payload, &result), charged);
+        Ok((operation, result))
+    }
 }
 
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
@@ -121,35 +184,34 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// This does not reserve bytes, event space or an operation handle.
     pub fn ordinary_operation_capacity(&self, room: Room<'id>) -> Result<usize, Error> {
         let row = self.rooms.get(self.check_room(room)?)?;
-        Ok(class_capacity(row, self.mode, OperationClass::Ordinary))
+        Ok(class_capacity(
+            &row.operations,
+            self.mode,
+            OperationClass::Ordinary,
+        ))
     }
 
-    fn admit_operation(
+    /// Bind the operation table and event identity together, leaving the same
+    /// room's epoch keys available for read-only payload preparation.
+    pub(crate) fn operation_room(
         &mut self,
         room: Slot,
-        class: OperationClass,
-        payload_len: usize,
-    ) -> Result<Admission<'_, 'id>, Error> {
-        let budget = self.remaining_bytes();
+    ) -> Result<(OperationPublisher<'_, 'id>, &EpochTable<'id>), Error> {
         let row = self.rooms.get_mut(room)?;
-        if self.mode.is_client() && class_capacity(row, self.mode, class) == 0 {
-            return Err(Fault::WouldBlock.into());
-        }
-        let event = self.events.vacant()?;
-        let slot = row
-            .operations
-            .prepare_admission(budget.checked_sub(payload_len).ok_or(Fault::Capacity)?)?;
-        let payload_budget = budget.checked_sub(slot.bytes()).ok_or(Fault::Capacity)?;
-        Ok(Admission {
-            brand: self.instance,
-            room,
-            class,
-            slot,
-            event,
-            work: &mut self.work,
-            used: &mut self.used,
-            payload_budget,
-        })
+        Ok((
+            OperationPublisher {
+                brand: self.instance,
+                room,
+                room_key: &row.key,
+                mode: self.mode,
+                limits: &self.limits,
+                operations: &mut row.operations,
+                events: &mut self.events,
+                work: &mut self.work,
+                used: &mut self.used,
+            },
+            &row.epochs,
+        ))
     }
 
     #[cfg(feature = "alloc")]
@@ -159,8 +221,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         draft: OperationDraft,
     ) -> Result<Operation<'id>, Error> {
         debug_assert!(draft.job.payload().is_none());
-        Ok(self
-            .admit_operation(room, OperationClass::Ordinary, 0)?
+        let (publisher, _) = self.operation_room(room)?;
+        Ok(publisher
+            .admit(OperationClass::Ordinary, 0)?
             .publish(draft, 0))
     }
 
@@ -172,10 +235,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         write: impl FnOnce(&mut [u8]) -> Result<T, Error>,
         draft: impl FnOnce(RetainedFrame, &T) -> OperationDraft,
     ) -> Result<(Operation<'id>, T), Error> {
-        let admission = self.admit_operation(room, class, len)?;
-        let (payload, result) = admission.work.write(len, admission.payload_budget, write)?;
-        let charged = payload.capacity();
-        let operation = admission.publish(draft(payload, &result), charged);
-        Ok((operation, result))
+        let (publisher, _) = self.operation_room(room)?;
+        publisher.write(class, len, write, draft)
     }
 }

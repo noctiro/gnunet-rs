@@ -7,6 +7,7 @@ pub enum Error {
     /// Exact supplied entropy/provider classification.
     Source(gnunet_types::Error),
     /// Exact original Paillier primitive failure.
+    #[cfg(feature = "fair")]
     Paillier(gnunet_paillier::Error),
     /// Noncanonical/out-of-domain value or inconsistent caller association.
     InvalidInput,
@@ -30,6 +31,7 @@ impl From<gnunet_types::Error> for Error {
         Self::Source(error)
     }
 }
+#[cfg(feature = "fair")]
 impl From<gnunet_paillier::Error> for Error {
     fn from(error: gnunet_paillier::Error) -> Self {
         Self::Paillier(error)
@@ -44,6 +46,7 @@ impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Source(e) => Some(e),
+            #[cfg(feature = "fair")]
             Self::Paillier(e) => Some(e),
             _ => None,
         }

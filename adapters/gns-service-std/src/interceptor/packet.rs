@@ -12,6 +12,7 @@ use gnunet_types::Error as Fault;
 mod tests;
 
 const CLASSIC_UDP: usize = 512;
+const TXT_STRING_BYTES: usize = u8::MAX as usize;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
@@ -122,6 +123,7 @@ impl Question {
             &mut queries,
             &mut records,
             limits.dns(limits.packet_bytes, limits.work),
+            extent,
         )?;
         let packet = parsed.packet();
         if packet.consumed != raw.len() || !packet.trailing.is_empty() {
@@ -203,8 +205,8 @@ impl Question {
         if records.len() > limits.records {
             return Err(Fault::Capacity);
         }
-        let extent = arena_extent(records, self.kind, now, allow_security, limits)?;
-        let mut storage = bytes(extent)?;
+        let capacity = reply_capacity(records, self.kind, now, allow_security, limits)?;
+        let mut storage = bytes(capacity.arena_bytes)?;
         let mut arena = Arena::new(&mut storage);
         let owner = Name::from_wire(&self.wire)?;
         let query = [Query {
@@ -215,47 +217,22 @@ impl Question {
         let mut answers = Vec::new();
         let mut additional = Vec::new();
         let mut omitted = 0;
-        let mut payload = 0usize;
         let mut work = limits.work;
-        if let Ok(records) = outcome {
-            if records.len() > limits.records {
-                return Err(Fault::Capacity);
-            }
-            let answer_slots = records
-                .iter()
-                .filter(|record| {
-                    self.kind == 255 || record.record_type.value() == u32::from(self.kind)
-                })
-                .count();
+        if !records.is_empty() {
             answers
-                .try_reserve_exact(answer_slots)
+                .try_reserve_exact(capacity.answers)
                 .map_err(|_| Fault::Capacity)?;
             additional
-                .try_reserve_exact(records.len() - answer_slots)
+                .try_reserve_exact(capacity.additional)
                 .map_err(|_| Fault::Capacity)?;
             for record in records {
-                let Some(kind) = eligible(record, self.kind, now, allow_security) else {
+                let Some(projection) = Projection::new(record, self.kind, now, allow_security)?
+                else {
                     omitted += 1;
                     continue;
                 };
-                let encoded = if kind == Type::TXT.0 {
-                    record
-                        .data
-                        .len()
-                        .checked_add(record.data.len().div_ceil(255).max(1))
-                        .ok_or(Fault::Overflow)?
-                } else {
-                    record.data.len()
-                };
-                if encoded > usize::from(u16::MAX) {
-                    omitted += 1;
-                    continue;
-                }
-                payload = payload.checked_add(encoded).ok_or(Fault::Overflow)?;
-                if payload > limits.record_bytes {
-                    return Err(Fault::Capacity);
-                }
-                let data = match project(kind, &record.data, &mut arena, limits, &mut work) {
+                let kind = projection.kind;
+                let data = match projection.data(&mut arena, limits, &mut work) {
                     Ok(data) => data,
                     Err(
                         Fault::Malformed
@@ -279,13 +256,13 @@ impl Question {
                     .ok_or(Fault::Overflow)?;
                 let projected = DnsRecord {
                     name: owner,
-                    kind: Type(kind),
+                    kind,
                     class: class::INTERNET,
                     expiration: AbsoluteTime::from_micros(expiration),
                     data,
                 };
                 projected.encoded_len()?;
-                if self.kind == 255 || self.kind == kind {
+                if projection.answers(self.kind) {
                     answers.push(projected);
                 } else {
                     additional.push(projected);
@@ -406,49 +383,53 @@ fn eligible(record: &Record, question: u16, now: u64, allow_security: bool) -> O
     }
     Some(kind)
 }
-fn arena_extent(
+#[derive(Default)]
+struct ReplyCapacity {
+    arena_bytes: usize,
+    answers: usize,
+    additional: usize,
+}
+
+fn reply_capacity(
     records: &[Record],
     question: u16,
     now: u64,
     allow_security: bool,
     limits: Limits,
-) -> Result<usize, Fault> {
-    let mut extent = 0usize;
+) -> Result<ReplyCapacity, Fault> {
+    let mut capacity = ReplyCapacity::default();
     let mut payload = 0usize;
     for record in records {
-        let Some(kind) = eligible(record, question, now, allow_security) else {
+        let Some(projection) = Projection::new(record, question, now, allow_security)? else {
             continue;
         };
-        let size = if kind == Type::TXT.0 {
-            record
-                .data
-                .len()
-                .checked_add(record.data.len().div_ceil(255).max(1))
-                .ok_or(Fault::Overflow)?
-        } else {
-            record.data.len()
-        };
-        if size > usize::from(u16::MAX) {
-            continue;
-        }
-        payload = payload.checked_add(size).ok_or(Fault::Overflow)?;
+        payload = payload
+            .checked_add(usize::from(projection.wire_bytes))
+            .ok_or(Fault::Overflow)?;
         if payload > limits.record_bytes {
             return Err(Fault::Capacity);
         }
         // Reader copies only one expanded name for host/MX/SRV, two for SOA;
         // CERT/URI/raw payload copies cannot exceed their original value size.
-        let copied = if kind == Type::SOA.0 {
-            gnunet_dns::MAX_WIRE_NAME_LENGTH
-                .checked_mul(2)
-                .ok_or(Fault::Overflow)?
-        } else if Type(kind).is_hostname() || matches!(kind, 15 | 33) {
-            gnunet_dns::MAX_WIRE_NAME_LENGTH
+        let copied = if projection.kind == Type::SOA {
+            2 * MAX_WIRE_NAME_LENGTH
+        } else if projection.kind.is_hostname() || matches!(projection.kind, Type::MX | Type::SRV) {
+            MAX_WIRE_NAME_LENGTH
         } else {
-            size
+            usize::from(projection.wire_bytes)
         };
-        extent = extent.checked_add(copied).ok_or(Fault::Overflow)?;
+        capacity.arena_bytes = capacity
+            .arena_bytes
+            .checked_add(copied)
+            .ok_or(Fault::Overflow)?;
+        if projection.answers(question) {
+            capacity.answers += 1;
+        } else {
+            capacity.additional += 1;
+        }
     }
-    Ok(extent.min(limits.arena_bytes))
+    capacity.arena_bytes = capacity.arena_bytes.min(limits.arena_bytes);
+    Ok(capacity)
 }
 #[derive(Clone, Copy)]
 struct Set {
@@ -527,49 +508,81 @@ fn options_valid(mut bytes: &[u8]) -> Result<(), Fault> {
     }
     Ok(())
 }
-fn project<'a>(
-    kind: u16,
-    input: &[u8],
-    arena: &mut Arena<'a>,
-    limits: Limits,
-    work: &mut usize,
-) -> Result<RData<'a>, Fault> {
-    if (kind == Type::A.0 && input.len() != 4) || (kind == Type::AAAA.0 && input.len() != 16) {
-        return Err(Fault::Malformed);
-    }
-    if kind == Type::TXT.0 {
-        // GNS text and the native DNS provider both expose raw concatenated TXT
-        // octets (auxiliary/dns.rs::txt). RFC1035 section3.3.14 requires one or
-        // more length-prefixed character-strings on DNS wire, including [0] for
-        // an empty text. Byte segmentation preserves binary/UTF8 octets exactly.
-        let count = input.len().div_ceil(255).max(1);
-        let size = input.len().checked_add(count).ok_or(Fault::Overflow)?;
-        if size > usize::from(u16::MAX) {
-            return Err(Fault::TooLarge);
+struct Projection<'r> {
+    kind: Type,
+    input: &'r [u8],
+    wire_bytes: u16,
+}
+
+impl<'r> Projection<'r> {
+    fn new(
+        record: &'r Record,
+        question: u16,
+        now: u64,
+        allow_security: bool,
+    ) -> Result<Option<Self>, Fault> {
+        let Some(kind) = eligible(record, question, now, allow_security).map(Type) else {
+            return Ok(None);
+        };
+        let input = &record.data;
+        let mut size = input.len();
+        if kind == Type::TXT {
+            let prefixes = size.div_ceil(TXT_STRING_BYTES).max(1);
+            size = size.checked_add(prefixes).ok_or(Fault::Overflow)?;
         }
-        *work = work.checked_sub(size).ok_or(Fault::Capacity)?;
-        let mut txt = bytes(size)?;
-        let mut offset = 0;
-        if input.is_empty() {
-            txt[0] = 0;
-        } else {
-            for part in input.chunks(255) {
-                txt[offset] = part.len() as u8;
-                offset += 1;
-                txt[offset..offset + part.len()].copy_from_slice(part);
-                offset += part.len();
+        Ok(u16::try_from(size).ok().map(|wire_bytes| Self {
+            kind,
+            input,
+            wire_bytes,
+        }))
+    }
+
+    fn answers(&self, question: u16) -> bool {
+        question == Type::ALL.0 || question == self.kind.0
+    }
+
+    fn data<'a>(
+        &self,
+        arena: &mut Arena<'a>,
+        limits: Limits,
+        work: &mut usize,
+    ) -> Result<RData<'a>, Fault> {
+        let Self {
+            kind,
+            input,
+            wire_bytes,
+        } = *self;
+        if (kind == Type::A && input.len() != 4) || (kind == Type::AAAA && input.len() != 16) {
+            return Err(Fault::Malformed);
+        }
+        if kind == Type::TXT {
+            // RFC 1035 §3.3.14: represent concatenated GNS text as one or more
+            // length-prefixed character strings, including one for empty text.
+            let size = usize::from(wire_bytes);
+            *work = work.checked_sub(size).ok_or(Fault::Capacity)?;
+            let txt = arena.allocate(size)?;
+            if input.is_empty() {
+                txt[0] = 0;
+            } else {
+                for (out, part) in txt
+                    .chunks_mut(TXT_STRING_BYTES + 1)
+                    .zip(input.chunks(TXT_STRING_BYTES))
+                {
+                    out[0] = part.len() as u8;
+                    out[1..].copy_from_slice(part);
+                }
             }
+            return Ok(RData::Raw(txt));
         }
-        return Ok(RData::Raw(arena.copy(&txt)?));
+        let mut reader = Reader::new(input, limits.dns(usize::from(u16::MAX), *work))?;
+        let data = reader.data(kind, arena);
+        *work = reader.remaining_work();
+        let data = data?;
+        if reader.position() != input.len() {
+            return Err(Fault::Malformed);
+        }
+        Ok(data)
     }
-    let mut reader = Reader::new(input, limits.dns(usize::from(u16::MAX), *work))?;
-    let data = reader.data(Type(kind), arena);
-    *work = reader.remaining_work();
-    let data = data?;
-    if reader.position() != input.len() {
-        return Err(Fault::Malformed);
-    }
-    Ok(data)
 }
 
 pub(super) struct Reply {

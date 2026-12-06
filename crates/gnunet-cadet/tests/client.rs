@@ -1,8 +1,4 @@
 //! State models for original-source identity, real CADET credit and no replay.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible model tests assert bounded protocol transitions and stale-source refusal"
-)]
 use gnunet_cadet::client::{
     Channel, ChannelSlot, Client, Direction, Epoch, Ignored, Inbound, Instance, Limits, PortSlot,
     TransmitKind,

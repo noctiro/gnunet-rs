@@ -103,9 +103,9 @@ pub struct Limits {
     pub input_bytes: usize,
     /// Maximum complete checked state/accepting block bytes.
     pub block_bytes: usize,
-    /// Conservative retained automaton and payload/path byte budget; not RSS.
+    /// Retained automata, reserved publication bodies and other payload/path bytes; not RSS.
     pub retained_bytes: usize,
-    /// Maximum conservative retained bytes for one compiled announcement.
+    /// Maximum heap capacity for one announcement's compiled records, edges and text.
     pub announcement_bytes: usize,
     /// Independent complete compiler work/graph/proof/workspace limits.
     pub compiler: gnunet_regex::Limits,

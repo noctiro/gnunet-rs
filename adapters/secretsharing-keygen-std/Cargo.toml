@@ -6,14 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-secretsharing = { workspace = true, features = ["alloc"] }
+gnunet-secretsharing = { workspace = true, features = ["alloc", "fair"] }
 gnunet-paillier.workspace = true
 gnunet-consensus-client-host.workspace = true
-gnunet-pils-host = { workspace = true, features = ["client"] }
-gnunet-pils = { workspace = true, features = ["alloc"] }
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
-gnunet-crypto.workspace = true
+gnunet-eddsa.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 getrandom.workspace = true
@@ -21,6 +19,3 @@ tokio = { workspace = true, features = ["rt", "time"] }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-gnunet-pils-host = { workspace = true, features = ["service"] }

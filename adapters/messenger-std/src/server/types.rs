@@ -79,6 +79,29 @@ impl From<gnunet_client_host::ConnectError> for Error {
         Self::Provider(e)
     }
 }
+
+/// Caller storage borrowed together by the service's CADET client.
+pub struct CadetStorage<'id, 'slots> {
+    pub(super) instance: &'id mut cadet::Instance,
+    pub(super) ports: &'slots mut [cadet::PortSlot],
+    pub(super) channels: &'slots mut [cadet::ChannelSlot],
+}
+
+impl<'id, 'slots> CadetStorage<'id, 'slots> {
+    /// Group the CADET client identity and its port and channel tables.
+    pub const fn new(
+        instance: &'id mut cadet::Instance,
+        ports: &'slots mut [cadet::PortSlot],
+        channels: &'slots mut [cadet::ChannelSlot],
+    ) -> Self {
+        Self {
+            instance,
+            ports,
+            channels,
+        }
+    }
+}
+
 /// Explicit original dependency/configuration/ACL/clock ports.
 pub struct Ports {
     /// SERVICE policy and address ACL.
@@ -110,7 +133,8 @@ pub struct Limits {
     pub signatures: usize,
     /// Small queued control notices per app, in addition to one original TX.
     pub controls: usize,
-    /// Ordinary frame cap.
+    /// Maximum complete application request. Notifications have a separate
+    /// bound derived from Core's original-message limit and the wire format.
     pub frame_bytes: usize,
     /// Real syscall quantum.
     pub io_slice_bytes: usize,
@@ -147,8 +171,8 @@ impl Default for Limits {
             deliveries: 512,
             signatures: 16,
             controls: 8,
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            frame_bytes: gnunet_wire::official::MAX_MESSAGE_SIZE,
+            io_slice_bytes: gnunet_wire::official::MAX_MESSAGE_SIZE,
             input_lifetime: Duration::from_secs(30),
             operation_lifetime: Duration::from_secs(60),
             retirement_grace: Duration::from_secs(5),
@@ -181,7 +205,7 @@ impl Limits {
             || self.min_routers > self.tunnels
             || self.controls < 2
             || self.frame_bytes < 1024
-            || self.frame_bytes > 65535
+            || self.frame_bytes > gnunet_wire::official::MAX_MESSAGE_SIZE
             || self.io_slice_bytes == 0
         {
             return Err(Fault::Capacity);
@@ -200,17 +224,43 @@ impl Limits {
         }
         Ok(())
     }
-    pub(super) fn framing(self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.frame_bytes,
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.frame_bytes,
+    pub(super) fn app_framing(self, original_bytes: usize) -> AppFraming {
+        let frame_bytes = wire::RECV_PREFIX + original_bytes.min(wire::MAX_RECEIVE_MESSAGE_BYTES);
+        AppFraming {
+            receive_bytes: self.frame_bytes,
+            output: FrameLimits {
+                frame_bytes,
+                ordinary: Budget {
+                    frames: 1,
+                    bytes: frame_bytes,
+                },
+                reserved: Budget::default(),
+                accounting: Accounting::Retained,
+                io_slice_bytes: self.io_slice_bytes,
             },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.io_slice_bytes,
         }
+    }
+}
+
+/// One IPC request bound and the response bound for the same service.
+#[derive(Clone, Copy)]
+pub(super) struct AppFraming {
+    receive_bytes: usize,
+    output: FrameLimits,
+}
+
+impl AppFraming {
+    pub(super) fn connect(self, connection: Connection) -> Result<Framed<Origin>, Fault> {
+        Framed::with_receive_limit(
+            connection,
+            self.output,
+            self.receive_bytes,
+            ReceiveStorage::Reuse,
+        )
+    }
+
+    pub(super) fn fits_delivery(self, original_bytes: usize) -> bool {
+        original_bytes <= self.output.frame_bytes - wire::RECV_PREFIX
     }
 }
 /// Private original accepted-MQ allocation; numerical diagnostics grant nothing.
@@ -418,11 +468,4 @@ pub struct Report {
     pub unknown: u64,
     /// Provider jobs still pending at forced closure, before actual MQ fencing.
     pub stopped_signatures: usize,
-}
-/// Entropy supplied by the local operating system when a draw is requested.
-pub struct SystemEntropy;
-impl gnunet_crypto::Entropy for SystemEntropy {
-    fn fill(&mut self, out: &mut [u8]) -> Result<(), Fault> {
-        gnunet_native::entropy::fill(out).map_err(|_| Fault::Entropy)
-    }
 }

@@ -1,8 +1,9 @@
 //! Original callback rows that hold their session slot until settlement.
 use super::{
-    Error, Key, reserve_row,
+    Error, Key,
     sessions::{Edit, Sessions},
 };
+use gnunet_resources::try_reserve_bounded_deque;
 use std::{collections::VecDeque, ops::Deref};
 
 pub(super) trait Callback {
@@ -17,7 +18,7 @@ impl<T> Callbacks<T> {
     }
 
     pub(super) fn reserve(&mut self, limit: usize) -> Result<Vacancy<'_, T>, Error> {
-        reserve_row(&mut self.0, limit)?;
+        try_reserve_bounded_deque(&mut self.0, limit, 1)?;
         Ok(Vacancy(&mut self.0))
     }
 }

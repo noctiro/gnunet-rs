@@ -1,13 +1,10 @@
 //! Independent original normal C primitive/declaration and extracted path vectors.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare independently generated normal C bytes and negative signatures."
-)]
-use gnunet_crypto::{EddsaPrivateKey, hash512};
 use gnunet_dht::{
     path,
     routing::{PeerBloom, peer_key},
 };
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_hash::hash512;
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,
@@ -89,15 +86,21 @@ fn normal_c_full_signed_chain_and_original_region_verify_without_reinterpretatio
     assert_eq!(&region, include_bytes!("fixtures/normal-c/last-region.bin"));
     assert_eq!(c.sign(6, &region)?.as_bytes(), &bytes[192..256]);
     path::verify_incoming(
-        payload,
-        exp,
-        0,
-        None,
-        put,
-        Path::new(&bytes[96..192])?,
-        c.public_key().as_bytes(),
-        &[4; 32],
-        c.sign(6, &region)?.as_bytes(),
+        &path::TrackedPath {
+            payload,
+            expiration: AbsoluteTime::from_micros(exp),
+            recorded: path::RecordedPath {
+                truncated: None,
+                put,
+                get: Path::new(&bytes[96..192])?,
+            },
+            sender_signature: c.sign(6, &region)?.as_bytes(),
+        },
+        path::ReceiveContext {
+            sender: c.public_key().as_bytes(),
+            recipient: &[4; 32],
+            now: AbsoluteTime::UNIX_EPOCH,
+        },
     )?;
     let mut invalid = *bytes;
     invalid[0] ^= 1;

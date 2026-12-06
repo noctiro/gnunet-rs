@@ -1,7 +1,6 @@
 use crate::{
-    Cancellation, Control, ControlKind, ControlLoss, Epoch, Error, Instance, Kind, Limits,
-    LocalReason, Loss, LossCause, Operation, Progress, SecretKey, Submission, ZoneKey, ipc,
-    scope::Scope,
+    Cancellation, Control, ControlKind, ControlLoss, Epoch, Error, Instance, Limits, LocalReason,
+    Loss, LossCause, Operation, Progress, SecretKey, Submission, ZoneKey, ipc, scope::Scope,
 };
 use gnunet_client_host::{EndpointSource, channel::Channel};
 use gnunet_resources::PackedSlot;
@@ -17,6 +16,7 @@ mod admission;
 mod control;
 mod io;
 mod operations;
+mod reply;
 mod store;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mode {
@@ -203,8 +203,8 @@ impl<'id> Client<'id> {
         }
         Ok(ipc::CString::new(bytes)?)
     }
-    /// Actual filtered label lookup. It returns the service's found1/0/-1 and
-    /// opaque record set without conflating loss/error with an absent label.
+    /// Filtered lookup of a UTF-8 label. Replies echo the case-preserving NFC
+    /// label and carry the service's found (1), absent (0), or failed (-1) status.
     pub fn lookup(
         &mut self,
         zone: &SecretKey,
@@ -222,8 +222,6 @@ impl<'id> Client<'id> {
                 filter,
                 unused: 0,
             },
-            Kind::Lookup,
-            Some(zone.try_clone_secret()),
             until,
         )
     }
@@ -242,8 +240,6 @@ impl<'id> Client<'id> {
                 zone: zone.view()?,
                 target,
             },
-            Kind::ZoneToName,
-            Some(zone.try_clone_secret()),
             until,
         )
     }
@@ -267,8 +263,6 @@ impl<'id> Client<'id> {
                 hint,
                 reserved: 0,
             },
-            Kind::EditBegin,
-            None,
             until,
         )
     }
@@ -294,8 +288,6 @@ impl<'id> Client<'id> {
                 hint,
                 replacement,
             },
-            Kind::EditCancel,
-            None,
             until,
         )
     }

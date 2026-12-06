@@ -1,14 +1,15 @@
 use crate::{Entropy, Error, Limits, Progress};
 use crypto_bigint::{
-    CtAssign, Odd, U1024, Uint,
+    Choice, CtAssign, CtOption, Odd, U1024, Uint,
     modular::{FixedMontyForm, FixedMontyParams},
     nlimbs,
 };
 use zeroize::{Zeroize, Zeroizing};
 
-pub(crate) const P: U1024 = U1024::from_be_hex(
+const PRIME: Odd<U1024> = Odd::<U1024>::from_be_hex(
     "8a347d3d69e8b2dd7d1b12a08dfbccbebf4ca6f4269a0814e158a34312964d946b3ef228823172bcf30fc08f772774cb404f9bc002a6f66b09a79d810d67c4f8cb3bedc6060e3c8ef874b1b64df716c7d2b002da880e269438d5a776e6b5f253c8df56a16b1c7ce58def07c03db48238aadfc52a354a27ed285b0c1675cad3f3",
 );
+pub(crate) const P: U1024 = PRIME.get_copy();
 pub(crate) const Q: U1024 = U1024::from_be_hex(
     "451a3e9eb4f4596ebe8d895046fde65f5fa6537a134d040a70ac51a1894b26ca359f79144118b95e7987e047bb93ba65a027cde001537b3584d3cec086b3e27c659df6e303071e477c3a58db26fb8b63e958016d4407134a1c6ad3bb735af929e46fab50b58e3e72c6f783e01eda411c556fe2951aa513f6942d860b3ae569f9",
 );
@@ -28,7 +29,7 @@ impl Group {
     /// Construct public reusable Montgomery parameters; no entropy or heap.
     pub fn new() -> Result<Self, Error> {
         Ok(Self {
-            p: Params::new(Odd::new(P).into_option().ok_or(Error::InvalidInput)?),
+            p: Params::new(PRIME),
             q: Params::new(Odd::new(Q).into_option().ok_or(Error::InvalidInput)?),
         })
     }
@@ -64,6 +65,16 @@ impl Group {
         Zeroizing::new(difference.retrieve())
     }
 }
+
+pub(crate) fn signed_generator(negative: Choice) -> Result<Zeroizing<U1024>, Error> {
+    // Derive the inverse from the fixed public group at compile time.
+    const INVERSE: CtOption<U1024> = G.invert_odd_mod_vartime(&PRIME);
+    let inverse = INVERSE.into_option().ok_or(Error::InvalidInput)?;
+    let mut base = Zeroizing::new(G);
+    base.ct_assign(&inverse, negative);
+    Ok(base)
+}
+
 pub(crate) fn mul<const N: usize>(
     a: &Uint<N>,
     b: &Uint<N>,
@@ -167,16 +178,6 @@ impl Scalar {
         let mut bytes = Zeroizing::new([0; 128]);
         bytes.copy_from_slice(encoded.as_ref());
         bytes
-    }
-    /// Convert an actual original Paillier decryption to an exact scalar. A
-    /// residue with a nonzero high half is not silently truncated or restored
-    /// using the C source's unrelated rational-reconstruction path.
-    pub fn from_paillier(value: gnunet_paillier::Plaintext) -> Result<Self, Error> {
-        let bytes = value.to_bytes();
-        if bytes[..128].iter().any(|b| *b != 0) {
-            return Err(Error::InvalidInput);
-        }
-        Self::from_bytes(bytes[128..].try_into().map_err(|_| Error::InvalidInput)?)
     }
 }
 

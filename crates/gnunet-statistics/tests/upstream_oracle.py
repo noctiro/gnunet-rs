@@ -19,6 +19,7 @@ HASHES = {
     "src/include/gnunet_common.h": "03bc808f9b183fda2ece71d1e0c5453af127d7f9be59ba80d28df68e46ca6861",
     "src/include/gnunet_container_lib.h": "83e7081220d11f2b3dd5dee676e723481277d50e34a07dc4c52be64e3fa27a1e",
     "src/include/gnunet_protocols.h": "9a86ea10c53da11d68c255fa732d24f9d8695a6405396b965893384d3c952392",
+    "src/include/gnunet_util_lib.h": "4ce105eeffdde0beb3b4367c98551dd7d601ef58d1116980e384cd61bb4da770",
     "src/lib/util/strings.c": "15559d5fda3c0254cda47cd88c5b09af758f19e085a99f228996dd94e6eaf4e9",
 }
 
@@ -45,7 +46,8 @@ def program(contents):
     strings = contents["src/lib/util/strings.c"]
     common = contents["src/include/gnunet_common.h"]
     container = contents["src/include/gnunet_container_lib.h"]
-    notices = "\n".join(text[:text.index("*/") + 2] for text in (service, header, strings, common, container))
+    util = contents["src/include/gnunet_util_lib.h"]
+    notices = "\n".join(text[:text.index("*/") + 2] for text in (service, header, strings, common, container, util))
     shim = r'''
 #include <arpa/inet.h>
 #include <assert.h>
@@ -61,7 +63,6 @@ def program(contents):
 #define GNUNET_YES 1
 #define GNUNET_NO 0
 #define GNUNET_SYSERR (-1)
-#define GNUNET_MAX_MESSAGE_SIZE 65535
 #define GNUNET_assert assert
 #define GNUNET_break(x) ((void)(x))
 #define GNUNET_log(...) ((void)0)
@@ -83,7 +84,8 @@ static uint64_t network64(uint64_t value) {
 #define GNUNET_htonll network64
 #define GNUNET_ntohll network64
 '''
-    bodies = [block(common, "struct GNUNET_MessageHeader\n", True)]
+    size_limit, = re.findall(r"^#define GNUNET_MAX_MESSAGE_SIZE[ \t]+[^\n]+$", util, re.M)
+    bodies = [size_limit, block(common, "struct GNUNET_MessageHeader\n", True)]
     bodies += [block(header, "struct " + name + "\n", True) for name in (
         "GNUNET_STATISTICS_ReplyMessage", "GNUNET_STATISTICS_SetMessage", "GNUNET_STATISTICS_WatchValueMessage")]
     bodies += ["\n".join(re.findall(r"^#define GNUNET_STATISTICS_(?:PERSIST_BIT|SETFLAG_\w+) .+$", header, re.M))]
@@ -153,6 +155,7 @@ static void request(unsigned client,const char *sub,const char *name,int watch) 
   free(msg);
 }
 int main(void) {
+  _Static_assert(GNUNET_MAX_MESSAGE_SIZE == UINT16_MAX + 1u,"exclusive wire size bound");
   _Static_assert(sizeof(struct GNUNET_STATISTICS_WatchValueMessage)==24,"watch ABI");
   struct GNUNET_SERVICE_Client transport[2]={{0},{1}};
   struct GNUNET_MQ_Handle queues[2]={{0},{1}};

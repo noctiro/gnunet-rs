@@ -1,8 +1,4 @@
 //! Caller-buffer datastore ownership without a daemon or native connection.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check original request identity, certainty and reservation accounting"
-)]
 use gnunet_client::datastore::*;
 use gnunet_types::{Duration, Error, MonoInstant};
 use gnunet_wire::official::AbsoluteTime;

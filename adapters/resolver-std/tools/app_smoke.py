@@ -27,8 +27,8 @@ import time
 TOOLS=Path(__file__).resolve().parents[3]/"tools"
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 
 
 def sha(path):
@@ -129,7 +129,7 @@ def main():
             expected = selected[-1].packed
             report['lookup_profile'] = {'file': '/etc/hosts', 'sha256': sha('/etc/hosts'), 'expected_address': str(selected[-1])}
         metadata = json.loads(run('metadata', cargo + ['metadata', '--manifest-path', repo / 'Cargo.toml', '--offline', '--locked', '--format-version', '1']))
-        paths = [Path(__file__).resolve(), TOOLS / 'cargo_artifacts.py', TOOLS / 'rust_toolchain.py', repo / 'Cargo.toml', repo / 'Cargo.lock', repo / 'rust-toolchain.toml', *machine_files]
+        paths = [Path(__file__).resolve(), ARTIFACTS_SOURCE, TOOLCHAIN_SOURCE, repo / 'Cargo.toml', repo / 'Cargo.lock', repo / 'rust-toolchain.toml', *machine_files]
         paths += [p for p in (repo / '.cargo').rglob('*') if p.is_file()]
         for package in metadata['packages']:
             if package['source'] is not None:

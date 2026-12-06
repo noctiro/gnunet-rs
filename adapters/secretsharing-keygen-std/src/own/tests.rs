@@ -1,5 +1,5 @@
 //! Original wire/signature boundaries and actual partial-owner retirement.
-//! No PreparedReveal, PILS result, Observation or completed DKG is fabricated.
+//! No PreparedReveal, Observation or completed DKG is fabricated.
 use super::*;
 
 fn check(condition: bool) -> Result<(), Error> {
@@ -11,8 +11,8 @@ fn check(condition: bool) -> Result<(), Error> {
 }
 #[test]
 fn signature_attachment_binds_original_peer_purpose_and_exact_region() -> Result<(), Error> {
-    let key = gnunet_crypto::EddsaPrivateKey::from_seed([9; 32]);
-    let wrong = gnunet_crypto::EddsaPrivateKey::from_seed([10; 32]);
+    let key = gnunet_eddsa::EddsaPrivateKey::from_seed([9; 32]);
+    let wrong = gnunet_eddsa::EddsaPrivateKey::from_seed([10; 32]);
     let peer = *key.public_key().as_bytes();
     // Deliberately unchecked proof bytes test only the signature/wire gate;
     // this helper cannot manufacture the builder's completed material type.

@@ -1,9 +1,5 @@
 //! General geometry, local encoding and authenticated traversal. Synthetic key
 //! cases validate geometry only; they do not represent actual enormous files.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare geometry and artifact ownership boundaries"
-)]
 use gnunet_fs::{
     Content, Limits, Uri,
     content::{
@@ -384,6 +380,51 @@ fn real_encoder_capacity_refusal_never_advances_a_node() -> Result<(), Error> {
     empty.push_data(&[], &mut [0; TAG_BYTES])?;
     assert!(empty.content().is_some());
     assert_eq!(unused, [fake(9)]);
+    Ok(())
+}
+
+#[test]
+fn retained_plaintext_reencoding_checks_both_chk_halves() -> Result<(), Error> {
+    let (_, blocks) = encode_file(&pattern(BLOCK_BYTES + 3))?;
+    for stored in blocks {
+        let reference = NodeRef::new(stored.node, stored.key);
+        let length = stored.node.plaintext_bytes();
+        let encoded_bytes = stored.bytes.len();
+        let mut plain = vec![0xee; encoded_bytes + 5];
+        content::open_data(stored.key, &stored.bytes, &mut plain)?;
+
+        let mut workspace = plain.clone();
+        let rebuilt = reference
+            .reencode_in_place(&mut workspace)?
+            .ok_or(Error::Authentication)?;
+        assert_eq!(rebuilt.key(), stored.key);
+        assert_eq!(rebuilt.bytes(), stored.bytes);
+        assert_eq!(workspace[encoded_bytes..], [0xee; 5]);
+
+        let mut workspace = plain.clone();
+        workspace[length - 1] ^= 1;
+        let mismatching = workspace.clone();
+        assert!(reference.reencode_in_place(&mut workspace)?.is_none());
+        assert_eq!(workspace, mismatching);
+
+        let mut workspace = plain.clone();
+        let mut wrong_query = stored.key;
+        wrong_query.query[0] ^= 1;
+        assert!(
+            NodeRef::new(stored.node, wrong_query)
+                .reencode_in_place(&mut workspace)?
+                .is_none()
+        );
+        assert_eq!(workspace[..encoded_bytes], stored.bytes);
+        assert_eq!(workspace[encoded_bytes..], [0xee; 5]);
+
+        let mut workspace = plain.clone();
+        assert!(matches!(
+            reference.reencode_in_place(&mut workspace[..encoded_bytes - 1]),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(workspace, plain);
+    }
     Ok(())
 }
 

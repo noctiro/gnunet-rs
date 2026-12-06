@@ -174,6 +174,7 @@ pub(crate) fn run() -> Result<()> {
         b"gnunet-vpn",
         b"Setup tunnels via VPN.",
         arguments.options(),
+        Default::default(),
     )?
     else {
         return Ok(());

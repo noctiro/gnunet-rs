@@ -1,12 +1,7 @@
 //! Rust packet/authentication checks only; actual C packet oracle is separate.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite packet boundaries and erasure assertions with fallible setup"
-)]
 use core::num::NonZeroUsize;
-use gnunet_crypto::Entropy;
 use gnunet_session_crypto::udp::DatagramKey;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
     Identity, handshake,
     wire::{self, Ack, Body, Confirmation, Control, Rekey},

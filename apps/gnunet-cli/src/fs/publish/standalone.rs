@@ -168,18 +168,7 @@ impl Arguments {
                 exclusive: false,
             },
             move |_: Context<'_>, _: &[u8], value: Option<&[u8]>, out: &mut Output<'_>| {
-                let parsed = value.is_some_and(|value| {
-                    metadata
-                        .try_borrow_mut()
-                        .is_ok_and(|mut metadata| metadata.push(value).is_ok())
-                });
-                if parsed {
-                    1
-                } else {
-                    let _diagnostic =
-                        out.error(b"Invalid or excessive publication metadata.\n", &[]);
-                    -1
-                }
+                metadata_option(&metadata, value, out)
             },
         );
         let keywords = self.keywords.clone();
@@ -215,6 +204,44 @@ impl Arguments {
     }
 }
 
+fn metadata_option(
+    metadata: &RefCell<ManualMetadata>,
+    value: Option<&[u8]>,
+    out: &mut Output<'_>,
+) -> i32 {
+    use gnunet::fs_host::extraction::Error;
+    use gnunet_program_host::format::Argument::Bytes;
+
+    if let Some(value) = value
+        && let Ok(mut metadata) = metadata.try_borrow_mut()
+    {
+        let translations = out.translations();
+        match metadata.push_with_translations(value, |name| {
+            translations.gettext(Some(b"libextractor"), name.as_bytes())
+        }) {
+            Ok(Some(_)) => return 1,
+            Ok(None) => {
+                let notice = b"Unknown metadata type in metadata option `%s'.  Using metadata type `unknown' instead.\n";
+                match out.format(Some(b"gnunet"), notice, &[Bytes(value)]) {
+                    Ok(message) => {
+                        out.stdout.extend_from_slice(&message);
+                        return 1;
+                    }
+                    Err(error) => out.failure = Some(error),
+                }
+                return -1;
+            }
+            Err(Error::Io(error)) => {
+                out.failure = Some(error);
+                return -1;
+            }
+            Err(_) => {}
+        }
+    }
+    let _diagnostic = out.error(b"Invalid or excessive publication metadata.\n", &[]);
+    -1
+}
+
 fn keyword(value: &[u8]) -> (&[u8], bool) {
     let literal = value.strip_prefix(b"+");
     let term = literal.unwrap_or(value);
@@ -232,6 +259,7 @@ pub(crate) fn run() -> Result<()> {
         b"gnunet-publish",
         b"Publish a file, a directory, or keywords for an existing FS URI. Files are indexed unless -n/--noindex is selected.",
         arguments.options(),
+        Default::default(),
     )? else { return Ok(()); };
     let main = prepared.main();
     let blocks = BlockOptions {
@@ -289,8 +317,8 @@ pub(crate) fn run() -> Result<()> {
         let keywords = (!terms.is_empty())
             .then(|| Keywords::new(&terms))
             .transpose()?;
-        let mut metadata = RecordMetadata::new(manual, None)?;
-        let plan = metadata.plan()?;
+        let metadata =
+            RecordMetadata::new(manual, Some(gnunet::fs::metadata::Compression::Adaptive))?;
         let hard = hard_deadline()?;
         return crate::configured::run(
             main.config,
@@ -302,7 +330,7 @@ pub(crate) fn run() -> Result<()> {
                     identity,
                     keywords,
                     uri,
-                    metadata: plan.as_ref(),
+                    metadata,
                     blocks,
                     namespace,
                     graph_root,
@@ -359,8 +387,11 @@ pub(crate) fn run() -> Result<()> {
                     hard,
                     metadata,
                     creation_time,
-                    &root_keywords,
-                    verbose,
+                    preview::Display {
+                        keywords: &root_keywords,
+                        verbose,
+                        translations: &*prepared.output().translations(),
+                    },
                     out,
                 )
             } else {
@@ -432,7 +463,7 @@ struct UriPublication<'a> {
     identity: EndpointSource,
     keywords: Option<Keywords<'a>>,
     uri: Uri<'a>,
-    metadata: Option<&'a gnunet::fs::metadata::Plan<'a>>,
+    metadata: RecordMetadata,
     blocks: BlockOptions,
     namespace: Option<namespace::Selection>,
     graph_root: Option<std::path::PathBuf>,
@@ -452,7 +483,7 @@ async fn publish_uri(request: UriPublication<'_>) -> Result<()> {
         identity,
         keywords,
         uri,
-        metadata,
+        mut metadata,
         blocks,
         namespace,
         graph_root,
@@ -468,22 +499,24 @@ async fn publish_uri(request: UriPublication<'_>) -> Result<()> {
     };
     let options = UblockOptions::new(remaining_deadline(&store, hard)?, blocks);
     if let Some(keywords) = keywords {
+        let plan = metadata.plan_keyword_copy()?;
         publish_uri_keywords(
             store.duplicate()?,
             keywords,
             uri,
-            metadata,
+            plan.as_ref(),
             options,
             &mut gate,
         )
         .await?;
     }
     if let Some(namespace) = namespace {
+        let plan = metadata.plan()?;
         namespace
             .publish(
                 store,
                 uri,
-                metadata,
+                plan.as_ref(),
                 options,
                 graph_root.as_deref(),
                 &mut gate,

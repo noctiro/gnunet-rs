@@ -1,41 +1,20 @@
 //! Bounded application-flow ownership; no packet injection or endpoint synthesis.
-use super::{Error, PacketExposure, PendingOutput, core, input};
-use gnunet_native::dns_proxy::{ReadDatagram, ReadLimits, UdpFlow};
-use gnunet_service_runtime::framing::OwnedFrame;
+use super::{Error, PacketExposure, PendingOutput, SubmissionError, core, input};
+use gnunet_apple_dns_proxy::{FlowId, ReadDatagram, UdpFlow};
+use gnunet_resources::{PackedEntry, PackedSlot, PackedSlots};
 use gnunet_types::Error as Fault;
-use std::{collections::VecDeque, io, pin::Pin, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    pin::Pin,
+};
 use tokio::time::{Instant, Sleep};
 mod multicast;
 mod poll;
 mod state;
 use state::{FlowState, Phase};
 
-/// Bounds for original application flows and each asynchronous read batch.
-#[derive(Clone, Copy, Debug)]
-pub struct FlowLimits {
-    /// Maximum live flows, including closing flows with outstanding callbacks.
-    pub flows: usize,
-    /// Original native read bounds, independent of the engine payload budget.
-    pub read: ReadLimits,
-    /// Finite time allowed for opening an accepted application flow.
-    pub open_timeout: Duration,
-    /// Hard lifetime of an explicitly enabled original-destination DNS exchange.
-    pub multicast_timeout: Option<Duration>,
-}
-impl Default for FlowLimits {
-    fn default() -> Self {
-        Self {
-            flows: 32,
-            read: ReadLimits {
-                datagrams: 16,
-                datagram_bytes: core::MAX_DNS_BYTES,
-                batch_bytes: 128 * 1024,
-            },
-            open_timeout: Duration::from_secs(5),
-            multicast_timeout: None,
-        }
-    }
-}
+pub use gnunet_dns_config::flows::FlowLimits;
 /// Refused admission preserves the same native flow for explicit retirement.
 #[derive(Debug)]
 pub struct RejectedFlow {
@@ -54,7 +33,7 @@ pub struct FlowRetirement {
     /// First SDK operation failure, independent of callback retirement.
     pub first_error: Option<io::Error>,
     /// First failed callback retirement receipt; subsequent faults are counted.
-    pub first_retirement: Option<gnunet_native::dns_proxy::Retirement>,
+    pub first_retirement: Option<gnunet_apple_dns_proxy::Retirement>,
     /// Number of failed callback retirement receipts.
     pub retirement_failures: u64,
     /// Multicast replies actually accepted by the original application's SDK write.
@@ -76,7 +55,7 @@ struct Entry<'id> {
     multicast: Option<multicast::Exchange>,
 }
 
-impl Entry<'_> {
+impl<'id> Entry<'id> {
     fn take_read(&mut self) -> Option<ReadDatagram> {
         if self.multicast.is_none() {
             return self.buffered.pop_front();
@@ -100,6 +79,62 @@ impl Entry<'_> {
                 .is_some_and(multicast::Exchange::reserves_write)
     }
 
+    fn check_write(&self) -> Result<(), Fault> {
+        if !matches!(self.state.phase(), Phase::Open) {
+            return Err(Fault::StaleGeneration);
+        }
+        if !self.can_write() {
+            return Err(Fault::WouldBlock);
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        reply: core::PreparedReply<'_, 'id>,
+        until: Instant,
+        permit: input::ReplyPermit<'id>,
+    ) -> Result<(), (SubmissionError, input::ReplyPermit<'id>)> {
+        let effect = reply.effect();
+        if let Err(error) = permit.check(effect) {
+            return Err((SubmissionError::Prepare(error), permit));
+        }
+        let (identity, route) = permit.into_parts();
+        #[cfg(not(any(dns_raw_sources, test)))]
+        let input::ReplyOwner::Flow(endpoint) = route;
+        #[cfg(any(dns_raw_sources, test))]
+        let input::ReplyOwner::Flow(endpoint) = route else {
+            return Err((
+                SubmissionError::Prepare(Fault::StaleGeneration),
+                identity.with_owner(route),
+            ));
+        };
+        let refused = |error, endpoint| {
+            (
+                SubmissionError::Admit(error),
+                identity.with_owner(input::ReplyOwner::Flow(endpoint)),
+            )
+        };
+        let dns = reply.dns();
+        let reservation = match self.state.begin(effect, dns.len(), Instant::now(), until) {
+            Ok(reservation) => reservation,
+            Err(error) => return Err(refused(error.into(), endpoint)),
+        };
+        match self.flow.begin_write(dns, endpoint) {
+            Ok(()) => {
+                reservation.submitted();
+                Ok(())
+            }
+            Err(rejected) => {
+                let (error, endpoint) = rejected.into_parts();
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    self.stop(Fault::Closed, false);
+                }
+                Err(refused(error.into(), endpoint))
+            }
+        }
+    }
+
     fn stop(&mut self, reason: Fault, notified: bool) {
         self.state.stop(reason, notified);
         self.close_io();
@@ -114,7 +149,8 @@ impl Entry<'_> {
     }
 }
 pub(super) struct Flows<'id> {
-    entries: Vec<Option<Entry<'id>>>,
+    entries: PackedSlots<Entry<'id>>,
+    by_id: HashMap<FlowId, PackedSlot>,
     limits: FlowLimits,
     closing: bool,
     report: Option<FlowRetirement>,
@@ -123,29 +159,10 @@ pub(super) struct Flows<'id> {
 }
 impl<'id> Flows<'id> {
     pub fn new(limits: FlowLimits) -> Result<Self, Fault> {
-        if limits.flows == 0
-            || !(1..=1024).contains(&limits.read.datagrams)
-            || !(12..=core::MAX_DNS_BYTES).contains(&limits.read.datagram_bytes)
-            || limits.read.batch_bytes < limits.read.datagram_bytes
-            || limits.open_timeout.is_zero()
-            || Instant::now().checked_add(limits.open_timeout).is_none()
-            || limits.multicast_timeout.is_some_and(|lifetime| {
-                lifetime.is_zero() || Instant::now().checked_add(lifetime).is_none()
-            })
-        {
-            return Err(Fault::InvalidInput);
-        }
-        limits
-            .flows
-            .checked_mul(limits.read.batch_bytes)
-            .ok_or(Fault::Overflow)?;
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(limits.flows)
-            .map_err(|_| Fault::Capacity)?;
-        entries.resize_with(limits.flows, || None);
+        limits.validate()?;
         Ok(Self {
-            entries,
+            entries: PackedSlots::new(limits.flows)?,
+            by_id: HashMap::new(),
             limits,
             closing: false,
             report: Some(FlowRetirement::default()),
@@ -153,154 +170,110 @@ impl<'id> Flows<'id> {
             timer: Box::pin(tokio::time::sleep_until(Instant::now())),
         })
     }
+    fn reserve(&mut self, id: FlowId) -> io::Result<PackedEntry<'_, Entry<'id>>> {
+        if self.closing {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if self.by_id.contains_key(&id) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if self.entries.is_full() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.by_id.try_reserve(1).map_err(io::Error::other)?;
+        self.entries
+            .reserve_entry_with_floor(1)
+            .map_err(io::Error::other)
+    }
+
     #[expect(
         clippy::result_large_err,
         reason = "Pre-admission refusal preserves the original SDK owner without a fallible error allocation"
     )]
     pub fn insert(&mut self, mut flow: UdpFlow) -> Result<(), RejectedFlow> {
-        let prepared = (|| {
-            if self.closing {
-                return Err(io::ErrorKind::NotConnected.into());
-            }
-            if self
-                .entries
-                .iter()
-                .flatten()
-                .any(|e| e.flow.id() == flow.id())
-            {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            let slot = self
-                .entries
-                .iter()
-                .position(Option::is_none)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
-            let until = Instant::now()
-                .checked_add(self.limits.open_timeout)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-            flow.begin_open()?;
-            Ok((slot, until))
-        })();
-        match prepared {
-            Ok((slot, until)) => {
-                self.entries[slot] = Some(Entry {
-                    flow,
-                    state: FlowState::opening(until),
-                    reading: false,
-                    buffered: VecDeque::new(),
-                    multicast: None,
-                });
-                Ok(())
-            }
-            Err(error) => Err(RejectedFlow { error, flow }),
+        let id = flow.id();
+        let open_timeout = self.limits.open_timeout;
+        let entry = match self.reserve(id) {
+            Ok(entry) => entry,
+            Err(error) => return Err(RejectedFlow { error, flow }),
+        };
+        let Some(until) = Instant::now().checked_add(open_timeout) else {
+            return Err(RejectedFlow {
+                error: io::ErrorKind::InvalidInput.into(),
+                flow,
+            });
+        };
+        if let Err(error) = flow.begin_open() {
+            return Err(RejectedFlow { error, flow });
+        }
+        let slot = entry.insert(Entry {
+            flow,
+            state: FlowState::opening(until),
+            reading: false,
+            buffered: VecDeque::new(),
+            multicast: None,
+        });
+        let prior = self.by_id.insert(id, slot);
+        debug_assert!(prior.is_none());
+        Ok(())
+    }
+    fn remove_retired(&mut self, slot: PackedSlot) {
+        if let Some(entry) = self.entries.remove(slot) {
+            let prior = self.by_id.remove(&entry.flow.id());
+            debug_assert_eq!(prior, Some(slot));
+        }
+        if self.entries.is_empty() {
+            self.by_id = HashMap::new();
+        } else if !self.closing {
+            self.entries.reclaim_sparse_capacity_above(1);
         }
     }
     pub fn initialized(&self) -> bool {
         !self.closing
     }
     pub fn writable(&self) -> bool {
-        !self.closing && self.entries.iter().flatten().any(Entry::can_write)
+        !self.closing && self.entries.values().any(Entry::can_write)
     }
-    pub fn write_available(&self, endpoint: &gnunet_native::dns_proxy::ReplyEndpoint) -> bool {
-        !self.closing
-            && self
-                .entries
-                .iter()
-                .flatten()
-                .any(|entry| entry.flow.id() == endpoint.flow_id() && entry.can_write())
-    }
-    pub fn accepts(&self, endpoint: &gnunet_native::dns_proxy::ReplyEndpoint) -> bool {
-        self.entries.iter().flatten().any(|entry| {
-            entry.flow.id() == endpoint.flow_id() && matches!(entry.state.phase(), Phase::Open)
+    pub fn pending_outputs(&self) -> impl Iterator<Item = PendingOutput<'id>> + '_ {
+        self.entries.ordered_from(0).filter_map(|(_, entry)| {
+            let output = entry.state.pending()?;
+            Some(PendingOutput {
+                effect: output.effect,
+                exposure: PacketExposure::FlowWritePending,
+                total: output.bytes,
+            })
         })
     }
-    pub fn pending_capacity(&self) -> usize {
-        self.entries.len()
-    }
-    pub fn pending_at(&self, index: usize) -> Option<PendingOutput<'id>> {
-        let output = self.entries.get(index)?.as_ref()?.state.pending()?;
-        Some(PendingOutput {
-            effect: output.effect,
-            exposure: PacketExposure::FlowWritePending,
-            total: output.bytes,
-        })
-    }
-    #[expect(
-        clippy::result_large_err,
-        reason = "Pre-submission refusal preserves both original payload and noncloneable native reply permit without allocation"
-    )]
-    pub fn queue(
+    pub fn submit(
         &mut self,
-        effect: core::Effect<'id>,
-        frame: OwnedFrame,
+        engine: &mut core::Engine<'id>,
         until: Instant,
         permit: input::ReplyPermit<'id>,
-    ) -> Result<(), (Error, OwnedFrame, input::ReplyPermit<'id>)> {
-        let refusal = if !self.writable() {
-            Some(Fault::WouldBlock)
-        } else if Instant::now() >= until {
-            Some(Fault::Deadline)
-        } else {
-            None
+    ) -> Result<core::Effect<'id>, (SubmissionError, input::ReplyPermit<'id>)> {
+        let Some(entry) = permit
+            .flow_id()
+            .and_then(|id| self.by_id.get(&id))
+            .and_then(|&slot| self.entries.get_mut(slot))
+        else {
+            return Err((SubmissionError::Prepare(Fault::StaleGeneration), permit));
         };
-        if let Some(error) = refusal {
-            return Err((error.into(), frame, permit));
+        if let Err(error) = entry.check_write() {
+            return Err((SubmissionError::Prepare(error), permit));
         }
-        let Some(slot) = self.entries.iter().position(|entry| {
-            entry.as_ref().is_some_and(|e| {
-                Some(e.flow.id()) == permit.flow_id() && matches!(e.state.phase(), Phase::Open)
-            })
-        }) else {
-            return Err((Fault::StaleGeneration.into(), frame, permit));
+        let prepared = match engine.prepare_source(permit.request()) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err((SubmissionError::Prepare(error), permit)),
         };
-        let Some(entry) = self.entries[slot].as_mut() else {
-            return Err((Fault::StaleGeneration.into(), frame, permit));
-        };
-        if !entry.can_write() {
-            return Err((Fault::WouldBlock.into(), frame, permit));
-        }
-        let (identity, route) = permit.into_parts();
-        let input::ReplyOwner::Flow(endpoint) = route else {
-            return Err((
-                Fault::InvalidInput.into(),
-                frame,
-                identity.with_owner(route),
-            ));
-        };
-        let bytes = frame.len();
-        let reservation = match entry.state.begin(effect, bytes, Instant::now(), until) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                return Err((
-                    error.into(),
-                    frame,
-                    identity.with_owner(input::ReplyOwner::Flow(endpoint)),
-                ));
-            }
-        };
-        match entry.flow.begin_write(frame.into_bytes(), endpoint) {
-            Ok(()) => {
-                reservation.submitted();
-                Ok(())
-            }
-            Err(rejected) => {
-                let (error, bytes, endpoint) = rejected.into_parts();
-                if error.kind() != io::ErrorKind::WouldBlock {
-                    entry.stop(Fault::Closed, false);
-                }
-                Err((
-                    error.into(),
-                    OwnedFrame::new(bytes),
-                    identity.with_owner(input::ReplyOwner::Flow(endpoint)),
-                ))
-            }
+        let effect = prepared.effect();
+        match entry.submit(prepared, until, permit) {
+            Ok(()) => Ok(effect),
+            Err((error, permit)) => Err((error.rollback(engine, effect), permit)),
         }
     }
     pub fn cancel_output(&mut self, request: core::Request<'id>) -> Result<(), Error> {
         let entry = self
             .entries
-            .iter_mut()
-            .flatten()
+            .values_mut()
             .find(|entry| {
                 entry
                     .state
@@ -324,7 +297,7 @@ impl<'id> Flows<'id> {
     }
     pub fn close(&mut self) {
         self.closing = true;
-        for entry in self.entries.iter_mut().flatten() {
+        for entry in self.entries.values_mut() {
             entry.stop(Fault::Closed, true);
         }
     }

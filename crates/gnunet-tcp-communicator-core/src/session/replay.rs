@@ -2,8 +2,7 @@
 
 use super::{Effect, Kind, Phase, ResultKind, Role, Session, Ticket, Time, wire};
 use crate::storage::Slots;
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 
 /// This local limit covers two initial operations and thirty overlapping rekeys.
 pub const REPLAY_CAPACITY: usize = u32::BITS as usize;

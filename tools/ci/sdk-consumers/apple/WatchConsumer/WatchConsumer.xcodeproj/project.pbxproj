@@ -1,0 +1,135 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        000000000000000000000001 = {
+            isa = PBXProject;
+            buildConfigurationList = 000000000000000000000002;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = en;
+            knownRegions = (en, Base);
+            mainGroup = 00000000000000000000000D;
+            packageReferences = (000000000000000000000003);
+            productRefGroup = 00000000000000000000000E;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (000000000000000000000004);
+        };
+        000000000000000000000002 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (000000000000000000000010);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Debug;
+        };
+        000000000000000000000003 = {
+            isa = XCLocalSwiftPackageReference;
+            relativePath = ../GNUnetGNSClient;
+        };
+        000000000000000000000004 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = 000000000000000000000005;
+            buildPhases = (000000000000000000000006, 000000000000000000000007);
+            buildRules = ();
+            dependencies = ();
+            name = WatchConsumer;
+            packageProductDependencies = (000000000000000000000008);
+            productName = WatchConsumer;
+            productReference = 00000000000000000000000C;
+            productType = "com.apple.product-type.application";
+        };
+        000000000000000000000005 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (000000000000000000000011);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Debug;
+        };
+        000000000000000000000006 = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (000000000000000000000009, 000000000000000000000012);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        000000000000000000000007 = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = (00000000000000000000000A);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        000000000000000000000008 = {
+            isa = XCSwiftPackageProductDependency;
+            package = 000000000000000000000003;
+            productName = GNUnetGNSClient;
+        };
+        000000000000000000000009 = {
+            isa = PBXBuildFile;
+            fileRef = 00000000000000000000000B;
+        };
+        00000000000000000000000A = {
+            isa = PBXBuildFile;
+            productRef = 000000000000000000000008;
+        };
+        00000000000000000000000B = {
+            isa = PBXFileReference;
+            lastKnownFileType = sourcecode.swift;
+            path = WatchConsumer.swift;
+            sourceTree = "<group>";
+        };
+        00000000000000000000000C = {
+            isa = PBXFileReference;
+            explicitFileType = wrapper.application;
+            path = WatchConsumer.app;
+            sourceTree = BUILT_PRODUCTS_DIR;
+        };
+        00000000000000000000000D = {
+            isa = PBXGroup;
+            children = (00000000000000000000000B, 000000000000000000000013, 00000000000000000000000E);
+            sourceTree = "<group>";
+        };
+        00000000000000000000000E = {
+            isa = PBXGroup;
+            children = (00000000000000000000000C);
+            name = Products;
+            sourceTree = "<group>";
+        };
+        000000000000000000000010 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CURRENT_PROJECT_VERSION = 1;
+                MARKETING_VERSION = 1.0;
+                SDKROOT = watchos;
+                SUPPORTED_PLATFORMS = "watchos watchsimulator";
+                TARGETED_DEVICE_FAMILY = 4;
+                WATCHOS_DEPLOYMENT_TARGET = 9.0;
+            };
+            name = Debug;
+        };
+        000000000000000000000011 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_KEY_WKApplication = YES;
+                INFOPLIST_KEY_WKWatchOnly = YES;
+                LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+                PRODUCT_BUNDLE_IDENTIFIER = org.gnunet.sdk.watch-consumer;
+                PRODUCT_NAME = WatchConsumer;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                SWIFT_VERSION = 6.0;
+            };
+            name = Debug;
+        };
+        000000000000000000000012 = {
+            isa = PBXBuildFile;
+            fileRef = 000000000000000000000013;
+        };
+        000000000000000000000013 = {
+            isa = PBXFileReference;
+            lastKnownFileType = sourcecode.swift;
+            path = HTTPSProbe.swift;
+            sourceTree = "<group>";
+        };
+    };
+    rootObject = 000000000000000000000001;
+}

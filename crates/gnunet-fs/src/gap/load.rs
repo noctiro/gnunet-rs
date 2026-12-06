@@ -135,10 +135,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check the reference policy at fixed input and clock boundaries"
-    )]
     fn capacity_charge_and_idle_decline_share_one_estimate() -> Result<(), Error> {
         let mut measure = DatastoreLoad::new();
         for sample in 1..=128 {
@@ -160,10 +156,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Verify sparse history and rejected time updates retain the original observation"
-    )]
     fn oversized_sample_declines_without_poll_sensitive_state() -> Result<(), Error> {
         let mut measure = DatastoreLoad::new();
         measure.record(0, MAX_SAMPLE_US + 1)?;

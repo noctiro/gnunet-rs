@@ -1,9 +1,5 @@
 //! Actual original-object reads and Windows read-only view lifetimes.
 #![cfg(any(unix, windows))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native regressions assert independent original-object, cursor and lifetime observations"
-)]
 use gnunet_native::filesystem::{
     BoundDirectory, Directory, EntryInfo, ExclusiveFile, FileIdentity, FileInfo, FileReader,
     file_info, file_links, private_data_file_info, private_single_file_identity, publication,

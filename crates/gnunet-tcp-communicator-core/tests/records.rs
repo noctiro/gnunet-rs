@@ -1,9 +1,5 @@
 //! Actual official record/identity component boundaries; no daemon proof.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible component tests assert exact protocol/resource observations"
-)]
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_session_crypto::Prk;
 use gnunet_tcp_communicator_core::{
     record::{Direction, Receiver, Record},

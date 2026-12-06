@@ -6,11 +6,13 @@ but neither participant issues any DNS request or opens a network socket.
 import argparse,json,os,shutil,subprocess,time,sys
 from pathlib import Path
 from _common import sha,require_disjoint_output,local_snapshot,require_lint_contract
-from normal_reference import load,compile_probe
+
 BASE=Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode=True
-sys.path.insert(0,str(BASE.parents[1]/"tools"))
-from rust_toolchain import rust_channel
+TOOLS = BASE.parents[1] / "tools"
+sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
+from arm_reference import load_with_builder_identity as load, compile_diagnostic_probe as compile_probe
+from rust_build.toolchain import rust_channel
 def save(path,value):path.write_text(json.dumps(value,indent=2)+'\n')
 def metadata(toolchain):
  env=os.environ.copy();env['CARGO_TARGET_DIR']=str(BASE/'target')

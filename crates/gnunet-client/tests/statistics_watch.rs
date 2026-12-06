@@ -1,8 +1,4 @@
 //! Independent literal WATCH notifications and connection ownership boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible tests assert independent official bytes and cancelled request ownership"
-)]
 use gnunet_client::statistics::{Selector, WatchSession, WatchValue};
 use gnunet_types::Error;
 

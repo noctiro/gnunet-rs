@@ -1,23 +1,27 @@
 //! Typed operation ownership, actual crypto, reconnect and secret-buffer boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible behavioral regressions assert independent protocol/resource outcomes"
-)]
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, hash512};
-use gnunet_hello::{HelloBuilder, SignatureCoverage};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
+use gnunet_hello::HelloBuilder;
+#[cfg(feature = "local-key")]
+use gnunet_hello::SignatureCoverage;
+#[cfg(feature = "local-key")]
+use gnunet_pils::client::LocalKeyStatus;
 use gnunet_pils::{
     Action, HELLO_LIFETIME, HelloLimits, MasterKey, Profile, Service,
     client::{
         Client, Completion, Epoch, Failure, FeedDisposition, Identity, Inbound, Instance,
-        KeyTarget, LocalKeyStatus, OperationKind, Outbound,
+        KeyTarget, LostFeed, OperationKind, Outbound,
     },
 };
 use gnunet_session_crypto::exchange::{EcdhePublic, EcdheSecret, kem_encapsulate};
 use gnunet_types::Error;
+#[cfg(feature = "local-key")]
+use gnunet_wire::official::pils::PeerUpdate;
 use gnunet_wire::official::{
     AbsoluteTime, SignaturePurpose,
-    pils::{PeerUpdate, Request, Response},
+    pils::{Request, Response},
 };
+#[cfg(feature = "local-key")]
+use sha2::{Digest, Sha512};
 type Owner<'a> = Client<'a, 8, 1024, 2048>;
 fn limits() -> HelloLimits {
     HelloLimits {
@@ -102,6 +106,7 @@ fn rotate(s: &mut Service<2048>, addresses: &[&[u8]]) -> Result<(), Error> {
     ));
     Ok(())
 }
+#[cfg(feature = "local-key")]
 #[test]
 fn initial_announcement_binds_profile_hash_identity_and_matching_local_key() -> Result<(), Error> {
     let mut instance = Instance::new();
@@ -114,7 +119,8 @@ fn initial_announcement_binds_profile_hash_identity_and_matching_local_key() -> 
     );
     let (e, identity) = connect(&mut c, &s)?;
     assert_eq!(identity.peer(), s.identity().public_key());
-    assert_eq!(identity.peer_hash(), hash512(identity.peer().as_bytes()));
+    let peer_hash: [u8; 64] = Sha512::digest(identity.peer().as_bytes()).into();
+    assert_eq!(identity.peer_hash(), peer_hash);
     assert_eq!(identity.address_hash(), s.address_hash());
     assert_eq!(identity.coverage(), SignatureCoverage::MetadataOnly);
     assert_eq!(c.local_key_status(), LocalKeyStatus::Matched);
@@ -185,6 +191,7 @@ fn invalid_expired_and_capacity_refused_announcements_do_not_replace_original_au
     assert_eq!(c.identity(), Some(identity));
     Ok(())
 }
+#[cfg(feature = "local-key")]
 #[test]
 fn profile_coverage_and_textual_label_difference_are_explicit_without_fallback() -> Result<(), Error>
 {
@@ -527,23 +534,32 @@ fn loss_reports_original_feed_submission_boundaries_without_replay() -> Result<(
     let (e, _) = connect(&mut c, &s)?;
     let mut store = [];
     let builder = HelloBuilder::new(&mut store, limits());
+    let canceled = c.ecdh([6; 32], KeyTarget::ServiceCurrent)?;
     let first = c.feed_addresses(e, builder.address_set(), AbsoluteTime::from_micros(100))?;
     let second = c.feed_addresses(e, builder.address_set(), AbsoluteTime::from_micros(100))?;
+    c.cancel(canceled)?;
+    let reused = c.feed_addresses(e, builder.address_set(), AbsoluteTime::from_micros(100))?;
     let crypto = c.ecdh([7; 32], KeyTarget::ServiceCurrent)?;
     let (out, _) = take(&mut c, e)?;
     assert_eq!(out.operation, first);
     let loss = c.connection_lost(e, AbsoluteTime::from_micros(100))?;
     let feeds: Vec<_> = loss.feeds().collect();
-    assert_eq!(feeds.len(), 2);
-    assert!(
-        feeds
-            .iter()
-            .any(|f| f.operation == first && f.disposition == FeedDisposition::SubmissionUnknown)
-    );
-    assert!(
-        feeds
-            .iter()
-            .any(|f| f.operation == second && f.disposition == FeedDisposition::NotSubmitted)
+    assert_eq!(
+        feeds,
+        [
+            LostFeed {
+                operation: reused,
+                disposition: FeedDisposition::NotSubmitted
+            },
+            LostFeed {
+                operation: first,
+                disposition: FeedDisposition::SubmissionUnknown
+            },
+            LostFeed {
+                operation: second,
+                disposition: FeedDisposition::NotSubmitted
+            },
+        ]
     );
     assert_eq!(loss.retained(), 1);
     let new = c.begin_connection(AbsoluteTime::from_micros(0))?;
@@ -659,6 +675,7 @@ fn canonical_backoff_zero_ready_cap_forever_and_result_reset_are_explicit() -> R
     assert!(!c.connection_needed(AbsoluteTime::from_micros(u64::MAX)));
     Ok(())
 }
+#[cfg(feature = "local-key")]
 #[test]
 fn local_key_enable_catches_up_mismatch_is_explicit_and_close_retires_every_original_owner()
 -> Result<(), Error> {
@@ -682,7 +699,7 @@ fn local_key_enable_catches_up_mismatch_is_explicit_and_close_retires_every_orig
         id.peer()
     );
     let constructed =
-        c.with_active_seed(|seed| gnunet_crypto::EddsaPrivateKey::from_seed(*seed).public_key())?;
+        c.with_active_seed(|seed| gnunet_eddsa::EddsaPrivateKey::from_seed(*seed).public_key())?;
     assert_eq!(constructed, id.peer());
     let a = c.ecdh([7; 32], KeyTarget::Exact(id))?;
     let b = c.sign(&region()?, KeyTarget::ServiceCurrent)?;
@@ -762,6 +779,7 @@ fn service_current_signature_returns_actual_new_signer_and_exact_target_refuses_
     }
     Ok(())
 }
+#[cfg(feature = "local-key")]
 #[test]
 fn valid_oversized_announcement_is_capacity_refused_before_replacing_verified_key()
 -> Result<(), Error> {

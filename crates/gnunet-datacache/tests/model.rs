@@ -47,10 +47,6 @@ impl Storage for Failing {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The local cache model asserts its public quota, ordering and failure contracts"
-)]
 fn public_local_cache_contract() -> Result<(), Error> {
     let now = Time::from_micros(50);
     let mut cache = Cache::memory(Limits {
@@ -140,10 +136,6 @@ fn public_local_cache_contract() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Opaque metadata sequence asserts one coherent original context"
-)]
 fn duplicate_selects_one_complete_expiry_and_path_context() -> Result<(), Error> {
     let now = Time::from_micros(50);
     let mut cache = Cache::memory(Limits {

@@ -1,0 +1,63 @@
+name: Build official C daemons
+description: Build a selected profile against one official source origin
+inputs:
+  origin:
+    description: Official source origin (pinned or published)
+    required: true
+  source:
+    description: Pinned checkout or directory of signed publication inputs
+    required: true
+  scope:
+    description: Label for the staged build and logs
+    required: true
+  reference-options:
+    description: Space-separated official build profile switches
+    required: true
+  dependencies:
+    description: Private reference dependency root with the prefix and Meson environment
+    required: true
+  jobs:
+    description: Maximum number of parallel C build jobs
+    default: '4'
+  build-type:
+    description: Meson build type for the official actors
+    default: debugoptimized
+outputs:
+  receipt:
+    description: Successful build-result.json for the selected origin and scope
+    value: ${{ steps.build.outputs.receipt }}
+  publication:
+    description: Verified archive, signature, key and verification log for the published origin
+    value: ${{ steps.build.outputs.publication }}
+runs:
+  using: composite
+  steps:
+    - id: build
+      name: Configure and build the official actors
+      shell: bash
+      env:
+        REFERENCE_ORIGIN: ${{ inputs.origin }}
+        REFERENCE_SOURCE: ${{ inputs.source }}
+        REFERENCE_SCOPE: ${{ inputs.scope }}
+        REFERENCE_OPTIONS: ${{ inputs.reference-options }}
+        REFERENCE_DEPENDENCIES: ${{ inputs.dependencies }}
+        REFERENCE_JOBS: ${{ inputs.jobs }}
+        REFERENCE_BUILD_TYPE: ${{ inputs.build-type }}
+      run: |
+        case "$REFERENCE_ORIGIN" in
+          pinned) source_flag=--source ;;
+          published) source_flag=--published-inputs ;;
+          *) echo 'Invalid official C build origin' >&2; exit 2 ;;
+        esac
+        read -r -a options <<< "$REFERENCE_OPTIONS"
+        root="$RUNNER_TEMP/gnunet-c-daemons/$REFERENCE_ORIGIN/$REFERENCE_SCOPE"
+        python3 -B tools/reference/build_reference.py "$source_flag" "$REFERENCE_SOURCE" "${options[@]}" \
+          --build-type "$REFERENCE_BUILD_TYPE" \
+          --output "$root/result" --prefix "$root/prefix" \
+          --deps-prefix "$REFERENCE_DEPENDENCIES/prefix" \
+          --meson "$REFERENCE_DEPENDENCIES/venv/bin/meson" \
+          --ninja "$REFERENCE_DEPENDENCIES/venv/bin/ninja" --jobs "$REFERENCE_JOBS"
+        printf 'receipt=%s/result/build-result.json\n' "$root" >> "$GITHUB_OUTPUT"
+        if [[ "$REFERENCE_ORIGIN" == published ]]; then
+          printf 'publication=%s/result/publication\n' "$root" >> "$GITHUB_OUTPUT"
+        fi

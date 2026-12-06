@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 use core::{cell::Cell, fmt, mem};
 use gnunet_types::Error as Fault;
 #[cfg(feature = "alloc")]
+use gnunet_wire::official::{FrameBuffer, OwnedFrame};
+#[cfg(feature = "alloc")]
 use zeroize::Zeroizing;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -70,7 +72,7 @@ pub type OwnedBytes = OriginalBytes<HeapStorage>;
 /// Heap backing for [`OwnedBytes`].
 #[cfg(feature = "alloc")]
 #[doc(hidden)]
-pub struct HeapStorage(Zeroizing<Vec<u8>>);
+pub struct HeapStorage(FrameBuffer);
 
 #[cfg(feature = "alloc")]
 impl sealed::Sealed for HeapStorage {}
@@ -81,19 +83,37 @@ impl ZeroizeOnDrop for HeapStorage {}
 #[cfg(feature = "alloc")]
 impl OriginalStorage for HeapStorage {
     fn initialized(&self) -> &[u8] {
-        &self.0
+        self.0.bytes()
     }
 
     fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.0.retained_bytes()
     }
 }
 
 #[cfg(feature = "alloc")]
 impl OwnedBytes {
+    pub(crate) fn from_buffer(buffer: FrameBuffer) -> Self {
+        Self(HeapStorage(buffer))
+    }
+
+    pub(crate) fn expose_mut(&mut self) -> &mut [u8] {
+        self.0.0.bytes_mut()
+    }
+
     /// Adopt independently owned zeroizing storage without copying.
     pub fn new(bytes: Zeroizing<Vec<u8>>) -> Self {
-        Self(HeapStorage(bytes))
+        Self::from_frame(OwnedFrame::from_zeroizing(bytes))
+    }
+
+    /// Take exclusive custody without copying or changing the visible frame.
+    pub fn from_frame(frame: OwnedFrame) -> Self {
+        Self::from_buffer(frame.into_buffer())
+    }
+
+    /// Move the original allocation and its visible suffix to another owner.
+    pub fn into_frame(self) -> OwnedFrame {
+        self.0.0.freeze()
     }
 
     /// Copy once into an independently owned erased allocation.
@@ -102,12 +122,7 @@ impl OwnedBytes {
     ///
     /// Returns capacity exhaustion if the heap does not grant the allocation.
     pub fn copy_from(bytes: &[u8]) -> Result<Self, Error> {
-        let mut storage = Zeroizing::new(Vec::new());
-        storage
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| Fault::Capacity)?;
-        storage.extend_from_slice(bytes);
-        Ok(Self::new(storage))
+        Ok(Self::from_frame(OwnedFrame::copy_from(bytes)?))
     }
 }
 

@@ -34,7 +34,7 @@ impl<'a> Target<'a> {
         if let Ok(address) = input.parse() {
             return Ok(Self::Address(address));
         }
-        let unrooted = input.strip_suffix('.').unwrap_or(input);
+        let unrooted = input.trim_suffix('.');
         let (name, last) = unrooted.rsplit_once('.').unwrap_or(("", unrooted));
         if last == "+" {
             validate_name(name)?;

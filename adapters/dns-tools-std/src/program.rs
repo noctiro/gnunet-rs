@@ -12,7 +12,6 @@ use gnunet_program_host::{
 use gnunet_service_startup::ParentControl;
 use std::{
     error::Error,
-    io,
     net::{Ipv4Addr, Ipv6Addr},
     sync::Arc,
     time::Duration,
@@ -126,7 +125,7 @@ pub fn run(action: Action, parent: Option<ParentControl>) -> Result<(), Failure>
         Action::Redirect => b"gnunet-dns-redirector".as_slice(),
     };
     let mut logger = Logger::new(binary, std::process::id(), false)?;
-    let prepared=program::prepare_installed(config,Invocation{binary_name:binary,help:Some(b"Actual official DNS interception monitor/answer redirector. -i/-o choose monitor directions; -4/-6 replace only answer A/AAAA. Whole write is local only; no subscription ACK. Default finite5-minute window, Native stop and parent control close the original MQ; reconnect resubscribes flags without replay."),select_default_filename:true,defaults:Defaults::Native},options,std::env::args_os(),&program::Environment::capture(),&mut logger,&clock,&mut io::stdout().lock(),&mut io::stderr().lock())?;
+    let prepared=program::prepare_installed(config,Invocation{binary_name:binary,help:Some(b"Actual official DNS interception monitor/answer redirector. -i/-o choose monitor directions; -4/-6 replace only answer A/AAAA. Whole write is local only; no subscription ACK. Default finite5-minute window, Native stop and parent control close the original MQ; reconnect resubscribes flags without replay."),select_default_filename:true,defaults:Defaults::Native},options,std::env::args_os(),&program::Environment::capture(),program::PreparationIo::stdio(&mut logger, &clock))?;
     let reporter = Reporter::new(logger, clock.clone());
     let prepared = match prepared {
         Preparation::Ready(p) => *p,

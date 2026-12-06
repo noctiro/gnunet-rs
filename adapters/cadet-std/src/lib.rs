@@ -7,17 +7,23 @@
 
 mod client;
 /// Actual CORE peer/physical-send bridge to the pure CADET connection book.
+#[cfg(feature = "peer-engine")]
 pub mod connection;
 /// Actual owned PILS MQ identity-DH provider; private scoped results only.
+#[cfg(feature = "peer-engine")]
 pub mod identity_dh;
 pub mod inspect;
 /// Actual bounded official management SERVICE snapshots/query ownership.
+#[cfg(feature = "service")]
 pub mod management;
 /// Actual bounded direct-neighbor CORE/KX/channel/application coordinator.
+#[cfg(feature = "peer-engine")]
 pub mod node;
 /// Caller-driven native application SERVICE; remote peer work is an explicit port.
+#[cfg(feature = "service")]
 pub mod server;
 /// Actual source-bound PILS signing and explicit durable monotime reservations.
+#[cfg(feature = "peer-engine")]
 pub mod signing;
 #[cfg(feature = "startup")]
 pub mod startup;

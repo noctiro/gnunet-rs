@@ -7,20 +7,24 @@ license.workspace = true
 
 [dependencies]
 gnunet-revocation.workspace = true
-gnunet-block.workspace = true
-gnunet-crypto.workspace = true
+gnunet-block = { workspace = true, features = ["revocation"] }
+gnunet-hash.workspace = true
 gnunet-gnsrecord.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-client-host.workspace = true
+gnunet-config.workspace = true
 gnunet-core-client-host.workspace = true
 gnunet-setu-client-host.workspace = true
-gnunet-snapshot-host.workspace = true
+gnunet-snapshot-host = { workspace = true, features = ["worker"] }
 gnunet-service-runtime.workspace = true
-tokio = { workspace = true, features = ["sync", "rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+gnunet-eddsa.workspace = true
+gnunet-test-fixtures.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 zeroize = { workspace = true, features = ["alloc"] }
 
 [lints]

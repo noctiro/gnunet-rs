@@ -6,8 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-ipc-unix.workspace = true
-gnunet-quic-communicator-host = { workspace = true, features = ["program", "fresh-tls"] }
+gnunet-statistics-host.workspace = true
+gnunet-quic-communicator-host = { workspace = true, features = ["program"] }
 gnunet-service-startup.workspace = true
 
 [lints]

@@ -41,6 +41,16 @@ impl fmt::Debug for Token<'_> {
         f.debug_tuple("DvRuntimeToken").field(&self.serial).finish()
     }
 }
+/// Identifies one adopted runtime, even when a later runtime reuses the instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EpochId<'id>(Token<'id>);
+
+impl<'id> EpochId<'id> {
+    pub(crate) fn new(instance: &'id Instance) -> Result<Self, Protocol> {
+        instance.token().map(Self)
+    }
+}
+
 /// Registered direct transport queue and its exact local Actor lease. Neither
 /// the queue nor the registration establishes end-to-end DV authentication.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -269,7 +279,7 @@ impl Default for Limits {
             outputs: 16,
             neighbours: 64,
             bytes: 1024 * 1024,
-            frame_bytes: 65535,
+            frame_bytes: gnunet_wire::official::MAX_MESSAGE_SIZE,
             operation: Duration(30_000_000),
             native_operation: std::time::Duration::from_secs(30),
             source: std::time::Duration::from_secs(86400),
@@ -317,7 +327,7 @@ pub enum Error {
     /// Original actual PILS native owner cause.
     Pils(gnunet_client_host::ConnectError),
     /// Actual job/source/result refusal.
-    Crypto(gnunet_transport_dv_crypto_host::Error),
+    Crypto(gnunet_transport_dv_pils_host::Error),
     /// Original persistent provider cause, including Unknown and cleanup.
     Store(store::Error),
     /// Original physical PILS source loss, preserved before explicit close.
@@ -346,8 +356,8 @@ impl From<gnunet_client_host::ConnectError> for Error {
         Self::Pils(e)
     }
 }
-impl From<gnunet_transport_dv_crypto_host::Error> for Error {
-    fn from(e: gnunet_transport_dv_crypto_host::Error) -> Self {
+impl From<gnunet_transport_dv_pils_host::Error> for Error {
+    fn from(e: gnunet_transport_dv_pils_host::Error) -> Self {
         Self::Crypto(e)
     }
 }
@@ -408,10 +418,33 @@ pub enum WriteOutcome {
 pub struct Finished<'id, J> {
     /// Original physical input metadata, never relabelled to a new source.
     pub origin: J,
-    /// Input processing outcome; only Delivery means actual Engine admission.
-    pub disposition: Disposition,
-    /// Original BOX store debt (if callback cancelled after actual admission).
-    pub disk_debt: Option<box_admission::Debt<'id>>,
+    /// Original actor result, independent of local flow-control completion.
+    pub completion: InputCompletion<'id>,
+}
+/// Result of an original actor input. The actor's provider still owns any
+/// admitted worker operation until it is drained.
+pub struct InputCompletion<'id> {
+    disposition: Disposition,
+    disk_debt: Option<box_admission::Debt<'id>>,
+}
+impl<'id> InputCompletion<'id> {
+    pub(super) const fn new(
+        disposition: Disposition,
+        disk_debt: Option<box_admission::Debt<'id>>,
+    ) -> Self {
+        Self {
+            disposition,
+            disk_debt,
+        }
+    }
+    /// Input processing outcome; only `Delivered` means actual Engine admission.
+    pub const fn disposition(&self) -> Disposition {
+        self.disposition
+    }
+    /// Original BOX store debt if the input retired after worker admission.
+    pub const fn disk_debt(&self) -> Option<&box_admission::Debt<'id>> {
+        self.disk_debt.as_ref()
+    }
 }
 /// Input processing facts. No variant is a remote application ACK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

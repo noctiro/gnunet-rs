@@ -7,6 +7,15 @@ use gnunet_types::Error;
 pub const CONTEXT_MAX: usize = 64512;
 /// Serialized IBF bucket stride, including native reference padding.
 pub const IBF_BUCKET_BYTES: usize = 20;
+/// Header bytes before the serialized buckets of an IBF slice.
+pub const IBF_PREFIX: usize = 16;
+/// Header bytes before the raw or compressed strata member.
+pub const STRATA_PREFIX: usize = 13;
+/// Minimum frame size of an EVALUATE request.
+pub const EVALUATE_PREFIX: usize = 144;
+/// Minimum frame size of a listener suggestion (SETU_REQUEST).
+pub const INCOMING_PREFIX: usize = 40;
+const OPERATION_PREFIX: usize = 72;
 /// Explicit order for active reference native fields and element fingerprints.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Order {
@@ -192,6 +201,39 @@ pub struct Element<'a> {
     /// Opaque complete data, at most65527 bytes on element P2P frames.
     pub data: &'a [u8],
 }
+/// A borrowed, complete application frame within the SETU context size limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ApplicationContext<'a>(&'a [u8]);
+impl<'a> ApplicationContext<'a> {
+    /// Check that the slice contains exactly one nested application frame.
+    pub fn new(bytes: &'a [u8]) -> Result<Self, Error> {
+        if bytes.len() > CONTEXT_MAX {
+            return Err(Error::TooLarge);
+        }
+        Frame::decode(bytes)?;
+        Ok(Self(bytes))
+    }
+
+    /// Return the original application frame, including its header.
+    #[must_use]
+    pub const fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+/// One original SETU operation request and its optional application context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Evaluate<'a> {
+    /// Original client request id.
+    pub request: u32,
+    /// Target peer.
+    pub peer: [u8; 32],
+    /// Application port hash.
+    pub app: [u8; 64],
+    /// Explicit local operation options.
+    pub options: Options,
+    /// Optional exact nested application message.
+    pub context: Option<ApplicationContext<'a>>,
+}
 /// All active client-to-service SETU commands. Active source has no REMOVE IPC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
@@ -207,18 +249,7 @@ pub enum Request<'a> {
         app: [u8; 64],
     },
     /// Initiate an original operation against this peer and application.
-    Evaluate {
-        /// Original client request id.
-        request: u32,
-        /// Target peer.
-        peer: [u8; 32],
-        /// Application port hash.
-        app: [u8; 64],
-        /// Explicit local operation options.
-        options: Options,
-        /// Optional exact nested application message.
-        context: Option<&'a [u8]>,
-    },
+    Evaluate(Evaluate<'a>),
     /// Accept an original incoming suggestion with this client's set.
     Accept {
         /// Original incoming suggestion id.
@@ -259,10 +290,61 @@ pub enum Response<'a> {
         request: u32,
         /// Official status.
         status: Status,
-        /// Typed element, absent only when status is terminal.
+        /// Raw element fields; only ADD_LOCAL and ADD_REMOTE expose an application element.
         element: Element<'a>,
     },
 }
+/// Wire fields shared by borrowed and in-place encoders of an IBF slice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IbfSliceHeader {
+    /// Whole filter bucket count, in native order.
+    pub size: u32,
+    /// Offset in buckets, in network order.
+    pub offset: u32,
+    /// Native 16-bit field; use [`Abi::effective_salt`].
+    pub salt_field: u16,
+    /// Counter width in bits, in native order.
+    pub counter_bits: u16,
+}
+
+impl IbfSliceHeader {
+    /// Complete frame length for a nonempty sequence of encoded buckets.
+    pub fn frame_len(payload_len: usize) -> Result<usize, Error> {
+        if payload_len == 0 || !payload_len.is_multiple_of(IBF_BUCKET_BYTES) {
+            return Err(Error::InvalidInput);
+        }
+        len(IBF_PREFIX, payload_len)
+    }
+
+    /// Encode buckets into their final frame. The header is written only after
+    /// `write_buckets` succeeds. A failing writer may modify the body it borrowed.
+    pub fn encode_with(
+        self,
+        abi: Abi,
+        payload_len: usize,
+        out: &mut [u8],
+        write_buckets: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        abi.validate()?;
+        let n = Self::frame_len(payload_len)?;
+        let (prefix, buckets) = out
+            .get_mut(..n)
+            .ok_or(Error::Capacity)?
+            .split_at_mut(IBF_PREFIX);
+        write_buckets(buckets)?;
+        MessageHeader::from_total_size(mt::SETU_P2P_IBF, n)?.encode(prefix)?;
+        self.encode_fields(abi, prefix);
+        Ok(n)
+    }
+
+    fn encode_fields(self, abi: Abi, out: &mut [u8]) {
+        out[4..8].copy_from_slice(&abi.order.u32(self.size));
+        out[8..12].copy_from_slice(&self.offset.to_be_bytes());
+        out[12..14].copy_from_slice(&abi.order.u16(self.salt_field));
+        out[14..IBF_PREFIX].copy_from_slice(&abi.order.u16(self.counter_bits));
+    }
+}
+
 /// Every active union P2P frame. Hash/key arrays remain borrowed original bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Peer<'a> {
@@ -273,7 +355,7 @@ pub enum Peer<'a> {
         /// Original application port hash.
         app: [u8; 64],
         /// Optional nested application message.
-        context: Option<&'a [u8]>,
+        context: Option<ApplicationContext<'a>>,
     },
     /// Strata estimate, optionally actual zlib compressed.
     Strata {
@@ -357,16 +439,12 @@ fn exact(bytes: &[u8], len: usize) -> Result<(), Error> {
         Err(Error::Malformed)
     }
 }
-fn nested(bytes: &[u8], at: usize) -> Result<Option<&[u8]>, Error> {
+fn nested(bytes: &[u8], at: usize) -> Result<Option<ApplicationContext<'_>>, Error> {
     let tail = bytes.get(at..).ok_or(Error::Truncated)?;
     if tail.is_empty() {
         return Ok(None);
     }
-    if tail.len() > CONTEXT_MAX {
-        return Err(Error::TooLarge);
-    }
-    Frame::decode(tail)?;
-    Ok(Some(tail))
+    ApplicationContext::new(tail).map(Some)
 }
 fn context_len(context: Option<&[u8]>) -> Result<usize, Error> {
     if let Some(context) = context {
@@ -462,13 +540,13 @@ impl<'a> Request<'a> {
                     options: opts(bytes, 12, if abi.align64 == 8 { 24 } else { 20 }, abi)?,
                 }
             }
-            mt::SETU_EVALUATE => Self::Evaluate {
+            mt::SETU_EVALUATE => Self::Evaluate(Evaluate {
                 request: be32(bytes, 4)?,
                 peer: fixed(bytes, 8)?,
                 app: fixed(bytes, 40)?,
                 options: opts(bytes, 104, 112, abi)?,
-                context: nested(bytes, 144)?,
-            },
+                context: nested(bytes, EVALUATE_PREFIX)?,
+            }),
             _ => return Err(Error::Unsupported),
         })
     }
@@ -481,7 +559,12 @@ impl<'a> Request<'a> {
             Self::Listen { .. } => Ok(72),
             Self::Accept { .. } => Ok(abi.accept_len()),
             Self::Reject { .. } | Self::Cancel { .. } => Ok(8),
-            Self::Evaluate { context, .. } => len(144, context_len(context)?),
+            Self::Evaluate(evaluate) => len(
+                EVALUATE_PREFIX,
+                evaluate
+                    .context
+                    .map_or(0, |context| context.as_bytes().len()),
+            ),
         }
     }
     /// Encode canonical source bytes, preserving active native field conventions.
@@ -491,7 +574,7 @@ impl<'a> Request<'a> {
             Self::Create => mt::SETU_CREATE,
             Self::Add(_) => mt::SETU_ADD,
             Self::Listen { .. } => mt::SETU_LISTEN,
-            Self::Evaluate { .. } => mt::SETU_EVALUATE,
+            Self::Evaluate(_) => mt::SETU_EVALUATE,
             Self::Accept { .. } => mt::SETU_ACCEPT,
             Self::Reject { .. } => mt::SETU_REJECT,
             Self::Cancel { .. } => mt::SETU_CANCEL,
@@ -518,19 +601,19 @@ impl<'a> Request<'a> {
                 b[8..12].copy_from_slice(&request.to_be_bytes());
                 put_opts(b, 12, if abi.align64 == 8 { 24 } else { 20 }, options, abi)
             }
-            Self::Evaluate {
+            Self::Evaluate(Evaluate {
                 request,
                 peer,
                 app,
                 options,
                 context,
-            } => {
+            }) => {
                 b[4..8].copy_from_slice(&request.to_be_bytes());
                 b[8..40].copy_from_slice(&peer);
                 b[40..104].copy_from_slice(&app);
                 put_opts(b, 104, 112, options, abi);
                 if let Some(context) = context {
-                    b[144..].copy_from_slice(context)
+                    b[EVALUATE_PREFIX..].copy_from_slice(context.as_bytes())
                 }
             }
         }
@@ -545,7 +628,7 @@ impl<'a> Response<'a> {
             mt::SETU_REQUEST => Self::Incoming {
                 incoming: be32(bytes, 4)?,
                 peer: fixed(bytes, 8)?,
-                context: nested(bytes, 40)?,
+                context: nested(bytes, INCOMING_PREFIX)?.map(ApplicationContext::as_bytes),
             },
             mt::SETU_RESULT => {
                 let at = if abi.align64 == 8 { 8 } else { 4 };
@@ -568,7 +651,7 @@ impl<'a> Response<'a> {
     pub fn encoded_len(self, abi: Abi) -> Result<usize, Error> {
         abi.validate()?;
         match self {
-            Self::Incoming { context, .. } => len(40, context_len(context)?),
+            Self::Incoming { context, .. } => len(INCOMING_PREFIX, context_len(context)?),
             Self::Result { element, .. } => len(abi.result_len(), element.data.len()),
         }
     }
@@ -587,9 +670,9 @@ impl<'a> Response<'a> {
                 context,
             } => {
                 b[4..8].copy_from_slice(&incoming.to_be_bytes());
-                b[8..40].copy_from_slice(&peer);
+                b[8..INCOMING_PREFIX].copy_from_slice(&peer);
                 if let Some(context) = context {
-                    b[40..].copy_from_slice(context)
+                    b[INCOMING_PREFIX..].copy_from_slice(context)
                 }
             }
             Self::Result {
@@ -618,7 +701,7 @@ impl<'a> Peer<'a> {
             mt::SETU_P2P_OPERATION_REQUEST => Self::Operation {
                 count: be32(bytes, 4)?,
                 app: fixed(bytes, 8)?,
-                context: nested(bytes, 72)?,
+                context: nested(bytes, OPERATION_PREFIX)?,
             },
             mt::SETU_P2P_SE | mt::SETU_P2P_SEC => {
                 let count = *bytes.get(4).ok_or(Error::Truncated)?;
@@ -629,11 +712,11 @@ impl<'a> Peer<'a> {
                     compressed: ty == mt::SETU_P2P_SEC,
                     count,
                     set_size: be64(bytes, 5)?,
-                    data: bytes.get(13..).ok_or(Error::Truncated)?,
+                    data: bytes.get(STRATA_PREFIX..).ok_or(Error::Truncated)?,
                 }
             }
             mt::SETU_P2P_IBF => {
-                let data = bytes.get(16..).ok_or(Error::Truncated)?;
+                let data = bytes.get(IBF_PREFIX..).ok_or(Error::Truncated)?;
                 if data.is_empty() || !data.len().is_multiple_of(IBF_BUCKET_BYTES) {
                     return Err(Error::Malformed);
                 }
@@ -693,19 +776,17 @@ impl<'a> Peer<'a> {
     /// Exact P2P wire bytes after structural preflight.
     pub fn encoded_len(self) -> Result<usize, Error> {
         match self {
-            Self::Operation { context, .. } => len(72, context_len(context)?),
+            Self::Operation { context, .. } => len(
+                OPERATION_PREFIX,
+                context.map_or(0, |context| context.as_bytes().len()),
+            ),
             Self::Strata { count, data, .. } => {
                 if !matches!(count, 1 | 2 | 4 | 8) {
                     return Err(Error::InvalidInput);
                 }
-                len(13, data.len())
+                len(STRATA_PREFIX, data.len())
             }
-            Self::Ibf { data, .. } => {
-                if data.is_empty() || !data.len().is_multiple_of(20) {
-                    return Err(Error::InvalidInput);
-                }
-                len(16, data.len())
-            }
+            Self::Ibf { data, .. } => IbfSliceHeader::frame_len(data.len()),
             Self::Inquiry { keys, .. } => {
                 if !keys.len().is_multiple_of(8) {
                     return Err(Error::InvalidInput);
@@ -745,7 +826,8 @@ impl<'a> Peer<'a> {
             Self::FullDone => mt::SETU_P2P_FULL_DONE,
             Self::Over => mt::SETU_P2P_OVER,
         };
-        let b = prepare(ty, n, out)?;
+        let b = out.get_mut(..n).ok_or(Error::Capacity)?;
+        MessageHeader::from_total_size(ty, n)?.encode(b)?;
         match self {
             Self::Operation {
                 count,
@@ -753,9 +835,9 @@ impl<'a> Peer<'a> {
                 context,
             } => {
                 b[4..8].copy_from_slice(&count.to_be_bytes());
-                b[8..72].copy_from_slice(&app);
+                b[8..OPERATION_PREFIX].copy_from_slice(&app);
                 if let Some(context) = context {
-                    b[72..].copy_from_slice(context)
+                    b[OPERATION_PREFIX..].copy_from_slice(context.as_bytes())
                 }
             }
             Self::Strata {
@@ -765,8 +847,8 @@ impl<'a> Peer<'a> {
                 ..
             } => {
                 b[4] = count;
-                b[5..13].copy_from_slice(&set_size.to_be_bytes());
-                b[13..].copy_from_slice(data)
+                b[5..STRATA_PREFIX].copy_from_slice(&set_size.to_be_bytes());
+                b[STRATA_PREFIX..].copy_from_slice(data)
             }
             Self::Ibf {
                 size,
@@ -775,11 +857,14 @@ impl<'a> Peer<'a> {
                 counter_bits,
                 data,
             } => {
-                b[4..8].copy_from_slice(&abi.order.u32(size));
-                b[8..12].copy_from_slice(&offset.to_be_bytes());
-                b[12..14].copy_from_slice(&abi.order.u16(salt_field));
-                b[14..16].copy_from_slice(&abi.order.u16(counter_bits));
-                b[16..].copy_from_slice(data)
+                IbfSliceHeader {
+                    size,
+                    offset,
+                    salt_field,
+                    counter_bits,
+                }
+                .encode_fields(abi, b);
+                b[IBF_PREFIX..].copy_from_slice(data)
             }
             Self::Inquiry { salt, keys } => {
                 b[4..8].copy_from_slice(&salt.to_be_bytes());
@@ -788,6 +873,7 @@ impl<'a> Peer<'a> {
             Self::Offer(h) | Self::Demand(h) => b[4..].copy_from_slice(h),
             Self::Element(e) | Self::FullElement(e) => {
                 b[4..6].copy_from_slice(&e.kind.to_be_bytes());
+                b[6..8].fill(0);
                 b[8..].copy_from_slice(e.data)
             }
             Self::Full {

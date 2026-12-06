@@ -1,9 +1,11 @@
 //! One bounded MQ admission per queue, independent of HTTP stream availability.
-use super::{Fault, Instant, MonoInstant, PackedSlot, Protocol, Response, Runtime, ipc::Ipc, raw};
-use zeroize::Zeroizing;
+use super::{
+    Fault, Instant, MonoInstant, PackedSlot, Protocol, Runtime, SendId,
+    ipc::{SendBody, SendCommand},
+};
 
 pub(super) enum Submission {
-    Queued(Zeroizing<Vec<u8>>),
+    Queued(SendBody),
     Native,
     Retired,
 }
@@ -54,7 +56,7 @@ impl Runtime<'_, '_, '_, '_, '_> {
 pub(super) struct Sending {
     pub(super) queue: u32,
     pub(super) orphaned: bool,
-    pub(super) id: raw::SendId,
+    pub(super) id: SendId,
     pub(super) mid: [u8; 8],
     pub(super) submission: Submission,
     pub(super) accepted: usize,
@@ -71,48 +73,23 @@ pub(super) struct Sending {
 impl Sending {
     /// Admit the complete validated command before releasing its physical MQ
     /// frame. No native send is submitted or acknowledged at this boundary.
-    pub(super) fn from_ipc(
-        ipc: &mut Ipc,
-        id: raw::SendId,
+    pub(super) fn admit(
+        command: SendCommand<'_>,
+        id: SendId,
         mtu: u32,
         source_hard: Instant,
     ) -> Result<Self, Fault> {
-        let Some(Response::Send(queue, mid, _, bytes)) = ipc.frame()? else {
-            return Err(Protocol::Conflict.into());
-        };
-        let hard = ipc.input_hard().ok_or(Protocol::Conflict)?.min(source_hard);
-        let send = Self::admit(queue, id, mid, bytes, mtu, hard)?;
-        ipc.release()?;
-        Ok(send)
-    }
-    fn admit(
-        queue: u32,
-        id: raw::SendId,
-        mid: [u8; 8],
-        bytes: &[u8],
-        mtu: u32,
-        hard: Instant,
-    ) -> Result<Self, Protocol> {
-        if Instant::now() >= hard {
-            return Err(Protocol::Deadline);
-        }
-        gnunet_wire::official::Frame::decode(bytes)?;
-        if bytes.len() > mtu as usize {
-            return Err(Protocol::TooLarge);
-        }
-        let mut owned = Zeroizing::new(Vec::new());
-        owned
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| Protocol::Capacity)?;
-        owned.extend_from_slice(bytes);
+        let (queue, mid) = command.correlation();
+        let (body, hard) = command.retain(mtu, source_hard)?;
+        let total = body.len();
         Ok(Self {
             queue,
             orphaned: false,
             id,
             mid,
-            submission: Submission::Queued(owned),
+            submission: Submission::Queued(body),
             accepted: 0,
-            total: bytes.len(),
+            total,
             result_queued: false,
             result_written: false,
             result_bytes: 0,

@@ -1,7 +1,8 @@
 //! Read-only configured-account verification, independent of service work.
 use gnunet_config::Configuration;
+use gnunet_service_runtime::account;
 #[cfg(unix)]
-use gnunet_service_startup::{Identity as ProcessIdentity, configured_user, resolve_user};
+use gnunet_service_runtime::account::Identity as ProcessIdentity;
 use std::error::Error;
 /// Current process does not have the selected native account's actual primary
 /// IDs. This is not a supplementary/saved-ID or capability guarantee.
@@ -27,21 +28,6 @@ impl std::fmt::Display for ConfiguredIdentityMismatch {
 }
 #[cfg(unix)]
 impl Error for ConfiguredIdentityMismatch {}
-#[cfg(unix)]
-pub(super) fn require_ids(
-    uid: u32,
-    gid: u32,
-    actual: ProcessIdentity,
-) -> Result<(), ConfiguredIdentityMismatch> {
-    if actual.uid != uid || actual.euid != uid || actual.gid != gid || actual.egid != gid {
-        return Err(ConfiguredIdentityMismatch {
-            expected_uid: uid,
-            expected_gid: gid,
-            actual,
-        });
-    }
-    Ok(())
-}
 /// Verify that the embedding caller already applied the configured account
 /// before proof/workers/native service initialization. This read-only check never
 /// changes process identity from an async host. The standard executable can
@@ -50,11 +36,18 @@ pub(super) fn require_ids(
 /// actual real/effective UID/GID check. Refusal never invents a privilege report.
 pub fn verify_configured_identity(config: &Configuration) -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
-    gnunet_service_startup::verify_configured_identity(config, b"NSE")?;
+    account::verify_configured_identity(config, b"NSE")?;
     #[cfg(unix)]
-    if let Some(name) = configured_user(config, b"NSE")? {
-        let plan = resolve_user(&name)?;
-        require_ids(plan.uid(), plan.gid(), ProcessIdentity::current())?;
-    }
+    account::verify_configured_identity(config, b"NSE").map_err(|error| -> Box<dyn Error> {
+        match error {
+            account::IdentityError::Configuration(error) => error.into(),
+            account::IdentityError::Lookup(error) => error.into(),
+            account::IdentityError::Mismatch(mismatch) => Box::new(ConfiguredIdentityMismatch {
+                expected_uid: mismatch.expected_uid,
+                expected_gid: mismatch.expected_gid,
+                actual: mismatch.actual,
+            }),
+        }
+    })?;
     Ok(())
 }

@@ -186,10 +186,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check caller-owned provenance ordering, charge and erasure"
-    )]
     fn fixed_provenance_restores_and_grows_within_its_charged_cells() -> Result<(), Error> {
         let mut cells = [[7; 32]; 2];
         let mut table = SignerTable::fixed(&mut cells, 2)?;

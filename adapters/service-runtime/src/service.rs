@@ -35,10 +35,10 @@ impl Listener<'_> {
         )
     }
 }
-/// Actual remote address supplied by accept, before core admission.
+/// Remote transport address observed on the original socket before core admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerAddress {
-    /// Filesystem-controlled local Unix peer.
+    /// Local Unix-domain peer, without an address-based identity.
     Unix,
     /// IPv4 or IPv6 TCP peer, including its OS source port.
     Tcp(SocketAddr),

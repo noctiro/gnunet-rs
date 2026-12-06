@@ -1,7 +1,7 @@
 //! Actual C-UNIX metrics published by the existing shared original-source owner.
 //! Loss/Unknown, whole-write coordinates and bounded final drain stay in Producer.
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
-use gnunet_ipc_unix::{
+use gnunet_statistics_host::{
     handle,
     producer::{self, Metric, Producer, Snapshot},
 };
@@ -38,10 +38,6 @@ pub(super) fn snapshot(observed: Statistics) -> Snapshot<7> {
         false,
     )
 }
-#[expect(
-    clippy::result_large_err,
-    reason = "Retain original shared producer IO/cleanup metadata without allocating an error wrapper after native failure"
-)]
 pub(super) fn new<'id>(
     instance: &'id mut handle::Instance,
     live: LiveConfiguration,

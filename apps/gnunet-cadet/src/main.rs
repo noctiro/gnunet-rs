@@ -67,7 +67,7 @@ fn execute(startup: gnunet_service_startup::ClientStartup) -> Result<(), Cause> 
         binary_name:b"gnunet-cadet",
         help: Some(b"Connect to PEER [PORT], listen with -o PORT, or enable echo with -e. Use -P to list peers, -T to list tunnels, or -p PEER to inspect paths."),
         select_default_filename:true,defaults:Defaults::Native,
-    },selection.options(),std::env::args_os(),&program::Environment::capture(),&mut logger,&clock,&mut io::stdout().lock(),&mut io::stderr().lock());
+    },selection.options(),std::env::args_os(),&program::Environment::capture(),program::PreparationIo::stdio(&mut logger, &clock));
     let reporter = Reporter::new(logger, clock.clone());
     #[cfg(unix)]
     if let Some(notice) = startup.notice {

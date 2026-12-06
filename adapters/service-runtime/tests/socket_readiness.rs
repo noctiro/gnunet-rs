@@ -1,9 +1,5 @@
 //! Actual private backlog observations without accepting or consuming a connection.
 #![cfg(any(unix, windows))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Regressions compare actual native readiness with the original separately accepted backlog bytes"
-)]
 use gnunet_service_runtime::readiness::RegisteredListener;
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
 use std::{

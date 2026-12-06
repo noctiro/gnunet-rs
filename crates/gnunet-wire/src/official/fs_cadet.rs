@@ -104,26 +104,44 @@ impl<'a> Reply<'a> {
     }
     /// Check the actual returned type and complete BE16 framing capacity.
     pub fn encoded_len(self) -> Result<usize, Error> {
+        self.header().map(MessageHeader::size)
+    }
+
+    fn header(self) -> Result<MessageHeader, Error> {
         if self.block_type == BlockType::ANY {
             return Err(Error::InvalidInput);
         }
         let size = REPLY_PREFIX
             .checked_add(self.block.len())
             .ok_or(Error::Overflow)?;
-        MessageHeader::from_total_size(mt::FS_CADET_REPLY, size)?;
-        Ok(size)
+        MessageHeader::from_total_size(mt::FS_CADET_REPLY, size)
     }
+
+    /// Encode the fixed reply prefix, declaring the complete length without copying the block.
+    ///
+    /// # Errors
+    /// Invalid fields or insufficient space leave the output unchanged.
+    pub fn encode_prefix(self, output: &mut [u8]) -> Result<(), Error> {
+        self.write_prefix(self.header()?, output)
+    }
+
     /// Encode only original reply fields; no local ClientPut fields are guessed.
     /// All validation/capacity refusals preserve the entire destination buffer.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
-        let size = self.encoded_len()?;
-        let header = MessageHeader::from_total_size(mt::FS_CADET_REPLY, size)?;
+        let header = self.header()?;
+        let size = header.size();
         let out = output.get_mut(..size).ok_or(Error::Capacity)?;
+        self.write_prefix(header, out)?;
+        out[REPLY_PREFIX..].copy_from_slice(self.block);
+        Ok(size)
+    }
+
+    fn write_prefix(self, header: MessageHeader, output: &mut [u8]) -> Result<(), Error> {
+        let out = output.get_mut(..REPLY_PREFIX).ok_or(Error::Capacity)?;
         header.encode(out)?;
         out[4..8].copy_from_slice(&self.block_type.value().to_be_bytes());
         out[8..REPLY_PREFIX].copy_from_slice(&self.expiration.to_be_bytes());
-        out[REPLY_PREFIX..].copy_from_slice(self.block);
-        Ok(size)
+        Ok(())
     }
 }
 fn number(bytes: &[u8], at: usize) -> Result<u32, Error> {

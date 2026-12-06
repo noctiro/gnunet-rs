@@ -8,11 +8,16 @@ license.workspace = true
 [features]
 default = []
 alloc = ["gnunet-wire/alloc"]
+gns = ["dep:gnunet-gnsrecord"]
 
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-gnsrecord.workspace = true
+gnunet-gnsrecord = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "gns"
+required-features = ["gns"]

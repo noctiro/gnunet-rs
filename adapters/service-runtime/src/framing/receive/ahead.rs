@@ -72,7 +72,7 @@ impl<const N: usize> ReceiveAhead<N> {
     ) -> Poll<Result<BufferedReadStep, FrameReadError>> {
         let mut native_bytes = 0;
         if self.pending.is_empty() {
-            let limit = N.min(usize::from(reader.io_slice_bytes));
+            let limit = N.min(usize::from(reader.bounds.slice));
             // Finish an unstaged body directly in frame storage. Also skip
             // staging if this read cannot cross the rest of the header.
             if !matches!(reader.phase, Phase::Header(used) if limit > usize::from(HEADER_BYTES - used))
@@ -80,7 +80,7 @@ impl<const N: usize> ReceiveAhead<N> {
                 return reader.poll_read(cx).map_ok(BufferedReadStep::from_native);
             }
             let mut buffer = ReadBuf::new(&mut self.bytes[..limit]);
-            match Pin::new(&mut reader.connection).poll_read(cx, &mut buffer) {
+            match Pin::new(&mut reader.source).poll_read(cx, &mut buffer) {
                 Poll::Pending => {
                     reader.trim_idle();
                     return Poll::Pending;
@@ -107,7 +107,7 @@ impl<const N: usize> ReceiveAhead<N> {
         self.pending.start = end;
         Poll::Ready(Ok(BufferedReadStep::Progress {
             native_bytes,
-            complete: matches!(reader.phase, Phase::Ready { .. }),
+            complete: matches!(reader.phase, Phase::Ready(_)),
         }))
     }
 }

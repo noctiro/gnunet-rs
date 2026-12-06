@@ -149,6 +149,40 @@ impl<'storage> PacketIndex<'_, 'storage> {
         }
     }
 
+    pub(super) fn probe(
+        &self,
+        pool: &BytePool<'_>,
+        key: BlobKey,
+        now: u64,
+    ) -> Result<LookupProbe, Error> {
+        self.index
+            .probe_packet(pool, pool.get_key(key)?, now, self.plan)
+    }
+
+    pub(super) fn new_bucket(&self) -> bool {
+        self.new_key().is_some()
+    }
+
+    pub(super) fn appended_chain_needs_expiry(&self, now: u64) -> bool {
+        self.records
+            .is_some_and(|chain| chain.earliest_expiry < now)
+    }
+
+    /// Copy the indexed rows including the prepared prefix. The same plan can
+    /// then publish in scratch without reprojecting the input packet.
+    pub(super) fn copy_into<'copy>(
+        &self,
+        dest: &'copy mut Dynamic<'storage>,
+    ) -> Result<PacketIndex<'copy, 'storage>, Error> {
+        dest.copy_from(self.index)?;
+        Ok(PacketIndex {
+            index: dest,
+            plan: self.plan,
+            records: self.records,
+            prefix: None,
+        })
+    }
+
     pub(super) fn new_key(&self) -> Option<BlobKey> {
         match self.plan.target {
             PacketTarget::New(key) => Some(key),
@@ -362,20 +396,47 @@ impl<'a> Dynamic<'a> {
         Ok(())
     }
 
-    pub(super) fn promote(&mut self, id: BucketId) -> Result<(), Error> {
+    fn validate_promotion(&self, id: BucketId) -> Result<(), Error> {
+        let bucket = self.buckets.get(id)?;
+        for linked in [bucket.newer, bucket.older, self.newest]
+            .into_iter()
+            .flatten()
+        {
+            self.buckets.get(linked)?;
+        }
+        Ok(())
+    }
+
+    fn promote_validated(&mut self, id: BucketId) -> Result<(), Error> {
         if self.newest != Some(id) {
             let bucket = *self.buckets.get(id)?;
-            // Check every affected slot before changing the first link.
-            for linked in [bucket.newer, bucket.older, self.newest]
-                .into_iter()
-                .flatten()
-            {
-                self.buckets.get(linked)?;
-            }
             self.unlink(bucket)?;
             self.link_newest(id)?;
         }
         Ok(())
+    }
+
+    pub(super) fn promote(&mut self, id: BucketId) -> Result<(), Error> {
+        if self.newest != Some(id) {
+            self.validate_promotion(id)?;
+        }
+        self.promote_validated(id)
+    }
+
+    pub(super) fn promote_lookup(
+        &mut self,
+        original: Option<BucketId>,
+        search: Option<BucketId>,
+    ) -> Result<(), Error> {
+        let (Some(initial), Some(expanded)) = (original, search) else {
+            return original.or(search).map_or(Ok(()), |id| self.promote(id));
+        };
+        self.validate_promotion(initial)?;
+        self.validate_promotion(expanded)?;
+        // A promotion retains all bucket slots. Any links changed by the
+        // first promotion point only to IDs already checked above.
+        self.promote_validated(initial)?;
+        self.promote_validated(expanded)
     }
 
     fn detach(&mut self, pool: &BytePool<'_>, id: BucketId) -> Result<Bucket, Error> {

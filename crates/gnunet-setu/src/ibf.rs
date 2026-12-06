@@ -66,7 +66,16 @@ impl Order {
 }
 /// Native reference bucket allocation/stride is8 count+8 key+4 checksum bytes.
 /// Actual packed counters can use less space; the remaining wire padding is ignored.
-pub const BUCKET_WIRE_BYTES: usize = 20;
+pub const BUCKET_WIRE_BYTES: usize = crate::wire::IBF_BUCKET_BYTES;
+
+/// Number of complete buckets that fit the caller's frame limit and CADET.
+pub(crate) fn slice_capacity(frame_limit: usize) -> usize {
+    frame_limit
+        .min(gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE)
+        .saturating_sub(crate::wire::IBF_PREFIX)
+        / BUCKET_WIRE_BYTES
+}
+
 /// All possible nonzero u8 hash multiplicities fit this fixed local index scratch.
 pub const MAX_HASHES: usize = 255;
 /// Explicit local collision-search work bound, not a wire/protocol parameter.
@@ -79,7 +88,7 @@ impl Key {
     /// context empty, output8 interpreted in the selected reference ABI order.
     pub fn from_element_hash(hash: &[u8; 64], order: Order) -> Result<Self, Error> {
         let mut bytes = [0; 8];
-        gnunet_crypto::hkdf_gnunet(hash, &[0, 0], &[], &mut bytes)?;
+        gnunet_hash::hkdf_gnunet(hash, &[0, 0], &[], &mut bytes)?;
         Ok(Self(order.read_u64(bytes)))
     }
     /// Reference `ibf_key_from_hashcode`, distinct from active element HKDF.
@@ -147,7 +156,7 @@ impl Key {
     }
 }
 /// Exact shared GNUnet checksum; this provides no authentication.
-pub use gnunet_crypto::crc32_n as crc32;
+pub use gnunet_hash::crc32_n as crc32;
 /// Logical native bucket. Rust layout is deliberately unrelated to wire layout.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Cell {
@@ -458,23 +467,25 @@ impl<'a> Ibf<'a> {
                 return Err(Error::Capacity);
             }
         }
-        let output = &mut out[..len];
-        output.fill(0);
-        for (index, cell) in cells.iter().enumerate() {
-            output[index * 8..index * 8 + 8].copy_from_slice(&self.order.u64(cell.key_xor));
-            let at = count * 8 + index * 4;
-            output[at..at + 4].copy_from_slice(&self.order.u32(cell.hash_xor));
+        let (keys, rest) = out[..len].split_at_mut(count * 8);
+        let (hashes, counters) = rest.split_at_mut(count * 4);
+        // Bit writes accumulate into the counter bytes; the trailing padding is zero.
+        counters.fill(0);
+        let counters = &mut counters[..packed - count * 12];
+        for (index, ((cell, key), hash)) in cells
+            .iter()
+            .zip(keys.as_chunks_mut::<8>().0)
+            .zip(hashes.as_chunks_mut::<4>().0)
+            .enumerate()
+        {
+            *key = self.order.u64(cell.key_xor);
+            *hash = self.order.u32(cell.hash_xor);
             let value = if truncate8 {
                 (cell.count as u64) & 255
             } else {
                 cell.count as u64
             };
-            put_bits(
-                &mut output[count * 12..packed],
-                index * usize::from(bits),
-                bits,
-                value,
-            );
+            put_bits(counters, index * usize::from(bits), bits, value);
         }
         Ok(len)
     }

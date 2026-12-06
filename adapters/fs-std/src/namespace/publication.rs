@@ -1,13 +1,13 @@
 //! Bind real single-label native acceptance to local namespace update bookkeeping.
 use super::{
-    graph::{self, Graph, Prepared, Record, RecordId},
+    Publication,
+    graph::{self, Graph, Prepared, Record, RecordId, RecordMetadata},
     key::{self, KeyFile},
 };
 use crate::network::ublock::{PublishedUblocks, UblockFailure, UblockOptions, UblockProgress};
 use crate::{Buffers, Control};
 use gnunet_crypto::gns::EdkeySecret;
 use gnunet_datastore_host::Client;
-use gnunet_fs::{Uri, metadata};
 use gnunet_types::Error as ProtocolError;
 use std::fmt;
 
@@ -59,8 +59,6 @@ pub enum FailureCause {
     Publication(Box<UblockFailure>),
     /// Explicit caller resource or checked representation refusal.
     Protocol(ProtocolError),
-    /// The caller's actual selected official metadata could not be encoded.
-    Metadata(metadata::Error),
 }
 impl fmt::Display for FailureCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,7 +67,6 @@ impl fmt::Display for FailureCause {
             Self::Graph(e) => e.fmt(f),
             Self::Publication(e) => e.fmt(f),
             Self::Protocol(e) => e.fmt(f),
-            Self::Metadata(e) => e.fmt(f),
         }
     }
 }
@@ -80,7 +77,6 @@ impl std::error::Error for FailureCause {
             Self::Graph(e) => Some(e),
             Self::Publication(e) => Some(e.as_ref()),
             Self::Protocol(e) => Some(e),
-            Self::Metadata(e) => Some(e),
         }
     }
 }
@@ -142,19 +138,12 @@ impl Buffers {
     /// Metadata is the exact explicit Plan selection sent on the wire, not an
     /// unselected caller container. An ACK-to-journal process crash can leave a
     /// missing graph entry; this immediate API is not a publication task journal.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Managed key, graph, publication fields and actual native policy remain explicit"
-    )]
     pub async fn store_managed_namespace<'id>(
         &mut self,
         store: Client<'id, '_>,
         key: &KeyFile,
         graph: &mut Graph,
-        identifier: &[u8],
-        update: Option<&[u8]>,
-        uri: Uri<'_>,
-        metadata: Option<&metadata::Plan<'_>>,
+        publication: Publication<'_, Option<&[u8]>>,
         options: UblockOptions,
         control: impl FnMut(UblockProgress) -> Control,
     ) -> Result<PublishedNamespace, Box<Failure>> {
@@ -162,10 +151,7 @@ impl Buffers {
             store,
             Authority::File(key),
             graph,
-            identifier,
-            update,
-            uri,
-            metadata,
+            publication,
             options,
             control,
         )
@@ -174,19 +160,12 @@ impl Buffers {
 
     /// Publish an Identity-held EdDSA key's update and record the actual ACK in
     /// its public-key-bound graph. The seed remains in its zeroizing owner.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep each signed field and the native transaction explicit"
-    )]
     pub async fn store_identity_namespace<'id>(
         &mut self,
         store: Client<'id, '_>,
         secret: &EdkeySecret,
         graph: &mut Graph,
-        identifier: &[u8],
-        update: &[u8],
-        uri: Uri<'_>,
-        metadata: Option<&metadata::Plan<'_>>,
+        publication: Publication<'_>,
         options: UblockOptions,
         control: impl FnMut(UblockProgress) -> Control,
     ) -> Result<PublishedNamespace, Box<Failure>> {
@@ -194,32 +173,33 @@ impl Buffers {
             store,
             Authority::Identity(secret),
             graph,
-            identifier,
-            Some(update),
-            uri,
-            metadata,
+            Publication {
+                identifier: publication.identifier,
+                update: Some(publication.update),
+                uri: publication.uri,
+                metadata: publication.metadata,
+            },
             options,
             control,
         )
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep each signed field and the native transaction explicit"
-    )]
     async fn store_namespace_graph<'id>(
         &mut self,
         mut store: Client<'id, '_>,
         key: Authority<'_>,
         graph: &mut Graph,
-        identifier: &[u8],
-        update: Option<&[u8]>,
-        uri: Uri<'_>,
-        metadata: Option<&metadata::Plan<'_>>,
+        publication: Publication<'_, Option<&[u8]>>,
         options: UblockOptions,
         control: impl FnMut(UblockProgress) -> Control,
     ) -> Result<PublishedNamespace, Box<Failure>> {
+        let Publication {
+            identifier,
+            update,
+            uri,
+            metadata,
+        } = publication;
         let prepared = (|| -> Result<Option<Prepared>, FailureCause> {
             let public = match &key {
                 Authority::File(key) => key.public_key(),
@@ -234,23 +214,12 @@ impl Buffers {
             let Some(update) = update else {
                 return Ok(None);
             };
-            let encoded = metadata
-                .map(|plan| {
-                    let mut bytes = Vec::new();
-                    bytes
-                        .try_reserve_exact(plan.report().wire_bytes)
-                        .map_err(|_| FailureCause::Protocol(ProtocolError::Capacity))?;
-                    bytes.resize(plan.report().wire_bytes, 0);
-                    plan.write(&mut bytes).map_err(FailureCause::Metadata)?;
-                    Ok::<_, FailureCause>(bytes)
-                })
-                .transpose()?;
             graph
                 .prepare(Record {
                     identifier,
                     update,
                     uri,
-                    metadata: encoded.as_deref(),
+                    metadata: metadata.map(RecordMetadata::Selected),
                 })
                 .map(Some)
                 .map_err(FailureCause::Graph)
@@ -269,10 +238,12 @@ impl Buffers {
             .store_namespace(
                 store,
                 key.secret(),
-                identifier,
-                update.unwrap_or_default(),
-                uri,
-                metadata,
+                Publication {
+                    identifier,
+                    update: update.unwrap_or_default(),
+                    uri,
+                    metadata,
+                },
                 options,
                 control,
             )

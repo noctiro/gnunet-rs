@@ -1,0 +1,44 @@
+[package]
+name = "gnunet-statistics-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+server = ["dep:gnunet-statistics"]
+
+[dependencies]
+gnunet-client-host.workspace = true
+gnunet-client = { workspace = true, features = ["alloc"] }
+gnunet-statistics = { workspace = true, features = ["alloc"], optional = true }
+gnunet-types.workspace = true
+gnunet-wire.workspace = true
+gnunet-config.workspace = true
+gnunet-service-runtime.workspace = true
+tokio = { workspace = true, features = ["net", "time", "io-util", "rt"] }
+
+[dev-dependencies]
+gnunet-native.workspace = true
+gnunet-resolver-broker.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["rt", "io-std", "sync"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "service_emfile"
+required-features = ["server"]
+
+[[test]]
+name = "native"
+required-features = ["server"]
+
+[[test]]
+name = "tcp_server"
+required-features = ["server"]

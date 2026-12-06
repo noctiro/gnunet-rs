@@ -30,6 +30,7 @@ pub(super) fn extract<E>(
     provider: &mut Provider,
     file: &File,
     stamp: SourceStamp,
+    output_bytes: usize,
     guard: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Extraction, Failure<E>> {
     let mut cursor = file;
@@ -66,7 +67,7 @@ pub(super) fn extract<E>(
             })
         })?;
         guard().map_err(Failure::caller)?;
-        provider.extract_filename(&path, guard)
+        provider.extract_filename(&path, output_bytes, guard)
     }))
     .unwrap_or_else(|payload| {
         Err(Failure::native(NativeError::CallbackPanicked(

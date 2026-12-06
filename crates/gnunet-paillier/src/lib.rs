@@ -12,7 +12,7 @@ mod pow;
 mod prime;
 use crypto_bigint::{U1024, U2048, U4096};
 pub use error::{Error, Progress};
-pub use gnunet_crypto::Entropy;
+pub use gnunet_types::Entropy;
 pub use jobs::{DecryptJob, EncryptJob, EncryptWithWitnessJob, EncryptionWitness};
 pub use keys::{Ciphertext, KeyPair, Limits, Plaintext, PrivateKey, PublicKey};
 pub use prime::Keygen;

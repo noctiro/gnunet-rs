@@ -36,14 +36,23 @@ impl<'i> Reader<'i> {
         length: usize,
     ) -> Result<Name<'a>, Error> {
         let end = pointer.at + 2;
-        let mut expanded = [0; MAX_WIRE_NAME_LENGTH];
+        let mut expanded = None;
         let mut used = 0;
-        let trailing_dot = self.follow_name(pointer, length, |span| {
+        let (tail, trailing_dot) = self.follow_name(pointer, length, |span| {
+            let bytes = expanded.get_or_insert([0; MAX_WIRE_NAME_LENGTH]);
             let next = used + span.len();
-            expanded[used..next].copy_from_slice(span);
+            bytes[used..next].copy_from_slice(span);
             used = next;
         })?;
-        let name = Name::from_checked_wire(storage.expanded(&expanded[..used])?)
+        let wire = match &mut expanded {
+            Some(bytes) => {
+                let next = used + tail.len();
+                bytes[used..next].copy_from_slice(tail);
+                storage.expanded(&bytes[..next])?
+            }
+            None => storage.compressed(tail)?,
+        };
+        let name = Name::from_checked_wire(wire)
             .with_native_parse_hints(trailing_dot, Some(self.input.len() - 1));
         self.pos = end;
         Ok(name)
@@ -105,32 +114,40 @@ impl<'i> Reader<'i> {
         }
     }
 
+    // Emit nonempty label spans followed by a pointer. Return the validated
+    // root-terminated tail separately so a pointer-only chain can borrow it.
     fn follow_name(
         &mut self,
         mut pointer: Pointer,
         mut length: usize,
-        mut span: impl FnMut(&'i [u8]),
-    ) -> Result<bool, Error> {
+        mut prefix: impl FnMut(&'i [u8]),
+    ) -> Result<(&'i [u8], bool), Error> {
         let bound = self.input.len();
         let mut hops = self
             .limits
             .maximum_compression_hops
             .min(MAX_COMPRESSION_HOPS);
-        span(&self.input[self.pos..pointer.at]);
+        if self.pos != pointer.at {
+            prefix(&self.input[self.pos..pointer.at]);
+        }
         loop {
             hops = hops.checked_sub(1).ok_or(Error::Malformed)?;
             let start = pointer.target;
             if start >= bound {
                 return Err(Error::Malformed);
             }
-            let prefix = length;
+            let prefix_len = length;
             match self.name_span(start, bound, &mut length)? {
                 Tail::Root(end) => {
-                    span(&self.input[start..end]);
-                    return Ok(prefix != 0 && prefix == length);
+                    return Ok((
+                        &self.input[start..end],
+                        prefix_len != 0 && prefix_len == length,
+                    ));
                 }
                 Tail::Pointer(next) => {
-                    span(&self.input[start..next.at]);
+                    if start != next.at {
+                        prefix(&self.input[start..next.at]);
+                    }
                     pointer = next;
                 }
             }

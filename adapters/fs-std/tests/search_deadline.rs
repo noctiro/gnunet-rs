@@ -1,9 +1,5 @@
 //! Original search timing across pending IO and staged authenticated advertisements.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible native fixtures assert exact timing and original MQ retirement"
-)]
 use gnunet_fs::{Content, Keyword, Keywords, Uri, client::Instance, ublock};
 use gnunet_fs_host::{
     ipc::EndpointSource,
@@ -75,15 +71,10 @@ fn search_preparation_and_cancel_need_no_tokio_runtime() -> Result {
     let terms = [Keyword::new(b"scope", false)?];
     let mut identities = [Instance::new()];
     let path = Socket::new();
-    let mut session = Session::<_, 4>::new(
+    let mut session = Session::<4>::new(
         Uri::Keywords(Keywords::new(&terms)?),
         &mut identities,
-        || {
-            Ok(EndpointSource::unix_with_clock(
-                path.0.clone(),
-                Arc::new(Frozen::new()),
-            ))
-        },
+        EndpointSource::unix_with_clock(path.0.clone(), Arc::new(Frozen::new())),
         policy(),
     )?;
     assert_eq!(session.query_count(), 1);
@@ -141,15 +132,10 @@ async fn frozen_source_cannot_extend_pending_or_staged_search_work() -> Result {
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         });
         let mut identities = [Instance::new()];
-        let mut session = Session::<_, 4>::new(
+        let mut session = Session::<4>::new(
             Uri::Keywords(Keywords::new(&terms)?),
             &mut identities,
-            || {
-                Ok(EndpointSource::unix_with_clock(
-                    socket.0.clone(),
-                    Arc::new(Frozen::new()),
-                ))
-            },
+            EndpointSource::unix_with_clock(socket.0.clone(), Arc::new(Frozen::new())),
             policy(),
         )?;
         if staged {
@@ -210,7 +196,7 @@ async fn frozen_source_cannot_extend_pending_or_staged_search_work() -> Result {
 }
 
 #[test]
-fn source_preparation_cannot_admit_a_probe_after_its_parent_search_expires() -> Result {
+fn a_detached_probe_cannot_start_after_its_parent_search_expires() -> Result {
     use gnunet_fs_host::search::{Step, observation::Observation, probe};
     let clock = Arc::new(Frozen::new());
     let terms = [Keyword::new(b"scope", false)?];
@@ -225,20 +211,10 @@ fn source_preparation_cannot_admit_a_probe_after_its_parent_search_expires() -> 
     let opener = ublock::Context::keyword(b"scope", Default::default())?.into_opener();
     let mut identities = [Instance::new()];
     let socket = Socket::new();
-    let mut calls = 0;
-    let mut session = Session::<_, 4>::new(
+    let mut session = Session::<4>::new(
         Uri::Keywords(Keywords::new(&terms)?),
         &mut identities,
-        || {
-            calls += 1;
-            if calls == 2 {
-                clock.0.store(NOW + 500_000, Ordering::Relaxed);
-            }
-            Ok(EndpointSource::unix_with_clock(
-                socket.0.clone(),
-                clock.clone(),
-            ))
-        },
+        EndpointSource::unix_with_clock(socket.0.clone(), clock.clone()),
         policy(),
     )?;
     let replayed = session.replay(Observation {
@@ -255,7 +231,8 @@ fn source_preparation_cannot_admit_a_probe_after_its_parent_search_expires() -> 
         return Err("authenticated replay did not expose its result".into());
     };
     // The independently selected probe deadline is still in the future. Only
-    // the original parent admission limit expired during source preparation.
+    // the original parent admission limit expired.
+    clock.0.store(NOW + 500_000, Ordering::Relaxed);
     assert!(matches!(
         session.begin_probe(
             result,

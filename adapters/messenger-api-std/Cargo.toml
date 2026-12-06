@@ -1,5 +1,5 @@
 [package]
-name = "gnunet-messenger-host"
+name = "gnunet-messenger-api-host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 gnunet-messenger-core = { workspace = true, features = ["alloc"] }
-gnunet-messenger.workspace = true
 gnunet-messenger-client-host.workspace = true
 gnunet-namestore-client-host.workspace = true
 gnunet-gns-client-host.workspace = true
@@ -16,7 +15,7 @@ gnunet-gnsrecord-text.workspace = true
 subtle.workspace = true
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
-gnunet-crypto.workspace = true
+gnunet-hash.workspace = true
 gnunet-identity.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

@@ -1,9 +1,6 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Single lease/duplex-flow model checks actual bytes and explicit original port transitions; OS receipts are modeled, not claimed native proof"
-)]
 use super::*;
 use gnunet_types::{AbsoluteTime, Error, MonoInstant};
+use gnunet_wire::ip as packet;
 fn settled<'id>(engine: &mut Engine<'id, '_, '_>, effect: Effect<'id>) -> Result<(), Error> {
     engine.queued(effect)?;
     engine.exposed(effect)?;

@@ -3,9 +3,9 @@ use super::{
     CandidateView, Provenance,
     record::{IngestError, NativeAddress},
 };
-use gnunet_resources::{try_reserve_bounded, validate_array_capacity};
+use gnunet_resources::{reclaim_sparse, try_reserve_bounded, validate_array_capacity};
 use gnunet_transport::PeerId;
-use gnunet_transport_host::discovery::{Visit, VisitControl};
+use gnunet_transport_ipc_host::discovery::{DiscoveryCursor, Visit, VisitControl};
 use gnunet_types::Error;
 use std::{num::NonZeroUsize, ops::Range};
 
@@ -17,7 +17,7 @@ struct Observation<'id> {
 
 struct Candidate<'id> {
     peer: PeerId,
-    serial: usize,
+    serial: u64,
     address: Vec<u8>,
     latest: Observation<'id>,
     hello: Option<Observation<'id>>,
@@ -40,7 +40,7 @@ pub(super) struct Candidates<'id> {
     max_records: usize,
     max_bytes: usize,
     bytes: usize,
-    last_serial: usize,
+    last_serial: u64,
     next_expiry: Option<u64>,
 }
 
@@ -63,10 +63,14 @@ impl<'id> Candidates<'id> {
         start..start + count
     }
 
-    fn after(&self, peer: PeerId, serial: usize) -> &[Candidate<'id>] {
+    fn after(&self, peer: PeerId, cursor: DiscoveryCursor) -> Result<&[Candidate<'id>], Error> {
+        let (serial, offset) = cursor.position();
+        if offset != 0 {
+            return Err(Error::InvalidInput);
+        }
         let rows = &self.rows[self.peer_range(peer)];
         let start = rows.partition_point(|entry| entry.serial <= serial);
-        &rows[start..]
+        Ok(&rows[start..])
     }
 
     pub(super) fn find(&self, peer: PeerId, address: &[u8]) -> Option<CandidateView<'_, 'id>> {
@@ -80,6 +84,7 @@ impl<'id> Candidates<'id> {
         &mut self,
         peer: PeerId,
         address: NativeAddress<'_>,
+        utc: u64,
         expires: u64,
         provenance: Provenance<'id>,
     ) -> Result<(), IngestError> {
@@ -90,18 +95,35 @@ impl<'id> Candidates<'id> {
             provenance,
         };
         let hello = matches!(provenance, Provenance::Hello { .. }).then_some(latest);
-        if let Some(entry) = self.rows[range]
-            .iter_mut()
-            .find(|entry| address.matches(&entry.address))
+        let rows = &mut self.rows[range];
+        if let Some(index) = rows
+            .iter()
+            .position(|entry| address.matches(&entry.address))
         {
-            if let Some(hello) = hello
-                && entry.hello.is_none_or(|old| expires > old.expires)
-            {
+            let entry = &mut rows[index];
+            let improved_hello =
+                hello.filter(|hint| entry.hello.is_none_or(|old| hint.expires > old.expires));
+            let improved_latest = expires > entry.latest.expires;
+            let newly_eligible = expires > utc
+                && (improved_latest && entry.latest.expires <= utc
+                    || improved_hello.is_some()
+                        && entry.hello.is_none_or(|old| old.expires <= utc));
+            let serial = newly_eligible
+                .then(|| self.last_serial.checked_add(1).ok_or(Error::Overflow))
+                .transpose()?;
+            if let Some(hello) = improved_hello {
                 entry.hello = Some(hello);
             }
-            if expires > entry.latest.expires {
+            if improved_latest {
                 // An earlier expiry hint can only cause one extra sweep.
                 entry.latest = latest;
+            }
+            if let Some(serial) = serial {
+                // An older continuation may have skipped this row. Re-admit
+                // its existing allocation only when eligibility changed.
+                entry.serial = serial;
+                rows[index..].rotate_left(1);
+                self.last_serial = serial;
             }
             return Ok(());
         }
@@ -155,8 +177,11 @@ impl<'id> Candidates<'id> {
             }
         });
         self.next_expiry = next_expiry;
-        self.release_empty();
-        self.rows.len() != before
+        let removed = self.rows.len() != before;
+        if removed {
+            self.reclaim_after_removal();
+        }
+        removed
     }
 
     pub(super) fn next_finite_expiry(&self) -> Option<u64> {
@@ -165,16 +190,21 @@ impl<'id> Candidates<'id> {
 
     pub(super) fn remove_peer(&mut self, peer: PeerId) {
         let range = self.peer_range(peer);
+        if range.is_empty() {
+            return;
+        }
         for entry in self.rows.drain(range) {
             self.bytes -= entry.address.capacity();
         }
-        self.release_empty();
+        self.reclaim_after_removal();
     }
 
-    fn release_empty(&mut self) {
+    fn reclaim_after_removal(&mut self) {
         if self.rows.is_empty() {
             self.rows = Vec::new();
             self.next_expiry = None;
+        } else {
+            reclaim_sparse(&mut self.rows);
         }
     }
 
@@ -182,53 +212,58 @@ impl<'id> Candidates<'id> {
         &self,
         peer: PeerId,
         utc: u64,
-        start: usize,
+        start: DiscoveryCursor,
         quantum: NonZeroUsize,
         visitor: &mut dyn FnMut(&[u8]) -> Result<VisitControl, Error>,
     ) -> Result<Visit, Error> {
-        let entries = self
-            .after(peer, start)
-            .iter()
-            .filter(|e| e.latest.expires > utc)
-            .map(|e| (e.serial, e.address.as_slice()));
-        walk(start, quantum, entries, visitor)
+        self.walk(peer, start, quantum, |entry| {
+            if entry.latest.expires > utc {
+                visitor(&entry.address)
+            } else {
+                Ok(VisitControl::Continue)
+            }
+        })
     }
 
     pub(super) fn visit_hello(
         &self,
         peer: PeerId,
         utc: u64,
-        start: usize,
+        start: DiscoveryCursor,
         quantum: NonZeroUsize,
         visitor: &mut dyn FnMut(CandidateView<'_, 'id>) -> Result<VisitControl, Error>,
     ) -> Result<Visit, Error> {
-        let entries = self.after(peer, start).iter().filter_map(|e| {
-            let hello = e.hello.filter(|hint| hint.expires > utc)?;
-            Some((e.serial, e.view(hello)))
-        });
-        walk(start, quantum, entries, visitor)
+        self.walk(peer, start, quantum, |entry| {
+            if let Some(hint) = entry.hello.filter(|hint| hint.expires > utc) {
+                visitor(entry.view(hint))
+            } else {
+                Ok(VisitControl::Continue)
+            }
+        })
     }
-}
 
-fn walk<T>(
-    mut cursor: usize,
-    quantum: NonZeroUsize,
-    mut entries: impl Iterator<Item = (usize, T)>,
-    mut visitor: impl FnMut(T) -> Result<VisitControl, Error>,
-) -> Result<Visit, Error> {
-    for (serial, value) in entries.by_ref().take(quantum.get()) {
-        if visitor(value)? == VisitControl::Pause {
-            return Ok(Visit {
-                cursor,
-                finished: false,
-            });
+    fn walk(
+        &self,
+        peer: PeerId,
+        mut cursor: DiscoveryCursor,
+        quantum: NonZeroUsize,
+        mut visit_row: impl FnMut(&Candidate<'id>) -> Result<VisitControl, Error>,
+    ) -> Result<Visit, Error> {
+        let rows = self.after(peer, cursor)?;
+        for entry in rows.iter().take(quantum.get()) {
+            if visit_row(entry)? == VisitControl::Pause {
+                return Ok(Visit {
+                    cursor,
+                    finished: false,
+                });
+            }
+            cursor = DiscoveryCursor::from_position(entry.serial, 0);
         }
-        cursor = serial;
+        Ok(Visit {
+            cursor,
+            finished: rows.len() <= quantum.get(),
+        })
     }
-    Ok(Visit {
-        cursor,
-        finished: entries.next().is_none(),
-    })
 }
 
 #[cfg(all(test, unix))]

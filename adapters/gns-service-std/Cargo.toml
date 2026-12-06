@@ -9,17 +9,16 @@ default = []
 [dependencies]
 gnunet-gns = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true
-gnunet-client.workspace = true
+gnunet-client = { workspace = true, features = ["gns"] }
 gnunet-gnsrecord.workspace = true
 gnunet-native.workspace = true
-gnunet-block.workspace = true
-gnunet-crypto.workspace = true
 gnunet-client-host.workspace = true
 gnunet-dht-client-host.workspace = true
 gnunet-namecache-client-host.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-revocation-client-host.workspace = true
 gnunet-service-runtime.workspace = true
+gnunet-snapshot-host = { workspace = true, features = ["worker"] }
 gnunet-wire.workspace = true
 gnunet-dns = { workspace = true, features = ["alloc", "dnssec-crypto"] }
 gnunet-dns-client-host.workspace = true
@@ -27,8 +26,10 @@ gnunet-config.workspace = true
 gnunet-idna.workspace = true
 gnunet-resolver-broker.workspace = true
 getrandom.workspace = true
-tokio = { workspace = true, features = ["time", "net", "io-util", "sync"] }
+tokio = { workspace = true, features = ["time", "net", "io-util", "sync", "rt"] }
 [dev-dependencies]
-gnunet-gnscrypto.workspace = true
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
+gnunet-gnscrypto = { workspace = true, features = ["payload"] }
+gnunet-test-fixtures.workspace = true
 [lints]
 workspace = true

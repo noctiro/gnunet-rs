@@ -2,7 +2,7 @@
 /*
  * Selected private three-node DV component. This is a caller of unchanged
  * official GNUnet libraries, not a peer, transport implementation or normal
- * installed GNUnet CLI. Expected reference: HEAD14698f19848af867f48a04521e274abd55972075.
+ * installed GNUnet CLI.
  *
  * Suggest only the supplied middle peer. Send one official TEST0 frame through
  * the remote peer's public CORE MQ. TEST is the official type0 assignment.

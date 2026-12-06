@@ -5,7 +5,7 @@ mod actual {
     use gnunet_program_host::{
         daemon::{self, Diagnostics, LoggingDiagnostics, Registry},
         logging::{Logger, Stamp},
-        program::{Defaults, Environment, Failure},
+        program::{Defaults, Environment, Failure, PreparationIo},
         runtime,
         shared_clock::SharedClock,
     };
@@ -173,10 +173,12 @@ mod actual {
                         std::env::args_os(),
                         Defaults::Native,
                         &Environment::capture(),
-                        &mut logger,
-                        &clock,
-                        &mut io::stdout(),
-                        &mut io::stderr(),
+                        PreparationIo::new(
+                            &mut logger,
+                            &clock,
+                            &mut io::stdout(),
+                            &mut io::stderr(),
+                        ),
                     )?
                 };
                 if let daemon::Preparation::Ready(ready) = ready {

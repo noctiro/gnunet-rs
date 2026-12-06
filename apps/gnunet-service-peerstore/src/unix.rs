@@ -1,19 +1,19 @@
 //! Unix original descriptors, daemon split and account transition.
 use super::{
-    Failure, aggregate, control::Control, finish, foreground, hellos, reporting, settings,
+    Failure, aggregate, control::Control, finish, foreground, reporting, settings, storage,
 };
 use gnunet_program_host::reporting::Reporter;
-use std::{io, process::ExitCode};
+use std::process::ExitCode;
 pub(super) fn run() -> Result<ExitCode, Failure> {
-    use gnunet_peerstore_host::{backend::Wal, worker::Worker};
+    use gnunet_peerstore_host::worker::Worker;
     use gnunet_program_host::{
         logging::Logger,
         policy::Level,
-        program::Environment,
+        program::{Environment, PreparationIo},
         service::{self, Preparation},
         shared_clock::SharedClock,
     };
-    use gnunet_service_runtime::{BoundListeners, private_parents};
+    use gnunet_service_runtime::BoundListeners;
     use gnunet_service_startup::{
         GroupsProfile, InheritedMode, InheritedResources, apply_privileges, configured_user,
         daemon::{self, Branch},
@@ -42,10 +42,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -104,7 +101,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 .enable_all()
                 .build()?;
             // Original activation/TCP preparation precedes the USER transition;
-            // no Unix endpoint, WAL, worker, signal or native task exists here.
+            // no Unix endpoint, storage, worker, signal or native task exists here.
             let listeners = {
                 let _entered = runtime.enter();
                 BoundListeners::prepare_before_identity(&config, b"peerstore", activation)?
@@ -119,7 +116,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 reports.startup_check()?;
             }
             // Target account owns every new Unix socket. All original actual
-            // listeners finish before either the WAL or its thread is opened.
+            // listeners finish before storage or its thread is opened.
             let bound = runtime.block_on(listeners.finish_with_access(settings.access.into()))?;
             for error in bound.failures() {
                 reports.warning(
@@ -135,17 +132,10 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                     .transpose()?;
                 Control::new(parent)?
             };
-            private_parents(&settings.directory)?;
-            let mut wal = Wal::open(&settings.directory, settings.backend)?;
-            hellos::import_hellos(
-                &mut wal,
-                settings.hellos.as_ref(),
-                gnunet_service_runtime::clock::RuntimeClock::sample(&clock)?.now,
-                &reports,
-            )?;
+            let storage = storage::open(&settings, &clock, &reports)?;
             reports.startup_check()?;
             runtime.block_on(super::foreground::before_start(&mut control, &reports))?;
-            let mut worker = Worker::start(wal, settings.worker)?;
+            let mut worker = Worker::start(storage, settings.worker)?;
             runtime.block_on(async {
                 let result = foreground::run(
                     foreground::Inputs {
@@ -183,7 +173,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             })
         })();
         // Running-service diagnostic failures stay latched through every actual
-        // source/WAL/worker cleanup; do not replace those original error objects.
+        // source/storage/worker cleanup; do not replace those original error objects.
         service::retain_diagnostic(result, reports.reporter().take_error())
     };
     let result = child

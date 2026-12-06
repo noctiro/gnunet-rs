@@ -1,9 +1,5 @@
 //! The same native acceptance and framing contract on every supported desktop OS.
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual original socket, wire prefix and FIFO assertions accompany fallible setup"
-)]
 use gnunet_service_runtime::{
     framing::{Accounting, Budget, Class, Framed, Limits},
     service::{Listener, PeerAddress},

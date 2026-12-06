@@ -112,10 +112,6 @@ fn invalid() -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Named Microsoft TZ fixtures cover fractional offsets, default daylight boundaries and malformed input"
-    )]
     use super::*;
     #[cfg(windows)]
     use crate::calendar::civil::Civil;

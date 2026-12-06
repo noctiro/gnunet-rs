@@ -80,15 +80,14 @@ impl<'id, 'slots> Server<'id, 'slots> {
             Effect::Send {
                 operation,
                 transmission,
-                bytes,
+                ..
             } => {
-                let owned = OwnedFrame::copy_from(bytes)?;
                 if let Some(slot) = self.op_slot(&operation) {
                     let p = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
                     if p.send.is_some() {
                         return Err(Fault::Conflict.into());
                     }
-                    p.send = Some((transmission, owned));
+                    p.send = Some(transmission);
                 } else {
                     self.core.abort(&operation, Fault::NotReady)?;
                 }
@@ -449,16 +448,21 @@ impl<'id, 'slots> Server<'id, 'slots> {
                 if peer.closing || peer.opening {
                     continue;
                 }
-                let Some((transmission, bytes)) = &peer.send else {
+                let Some(transmission) = &peer.send else {
                     continue;
                 };
-                let transmission = transmission.clone();
                 let channel = peer.channel;
-                let operation = peer.operation.as_ref().ok_or(Fault::Stale)?.clone();
+                let operation = peer.operation.as_ref().ok_or(Fault::Stale)?;
+                let bytes = self.core.leased_output(operation, transmission)?;
                 let started = Instant::now();
-                match self.cadet.send(channel, 0, bytes.bytes()) {
+                match self.cadet.send(channel, 0, bytes) {
                     Ok(transmit) => {
-                        self.peers.get_mut(slot).ok_or(Fault::Stale)?.send = None;
+                        let operation = operation.clone();
+                        let transmission = self
+                            .peers
+                            .get_mut(slot)
+                            .and_then(|peer| peer.send.take())
+                            .ok_or(Fault::Stale)?;
                         self.pending(
                             transmit,
                             Action::Send {
@@ -477,6 +481,7 @@ impl<'id, 'slots> Server<'id, 'slots> {
                             cadet::Error::Protocol(reason) => *reason,
                             _ => Fault::Io,
                         };
+                        let operation = operation.clone();
                         self.core.abort(&operation, reason)?;
                         self.mark_close(slot)?;
                         observe(Event::Refused {

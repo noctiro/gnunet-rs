@@ -12,8 +12,9 @@ noalloc builds keep the existing codec-only modules.
   entropy result only when the original object ID is zero. Newly assigned IDs
   are checked against a NAMESTORE scan and other IDs in the same plan.
   The relative expiration and object serialization are stored under the
-  official data-to-string identifier label. A store response is emitted only
-  after its original NAMESTORE code0 completion. The C credential
+  official data-to-string identifier label. The object is encoded directly
+  into the padded record set borrowed by the NAMESTORE effect. A store response
+  follows the original NAMESTORE code 0 completion. The C credential
   pre-lookup whose contents are ignored is unnecessary here.
 - Delete attributes/credentials, purge attributes referencing credentials that
   no longer exist, and update affected ticket refs/presentations. Each actual
@@ -73,10 +74,13 @@ than an endlessly pending native credit or invented fragmentation.
    and never claims endpoint authentication, socket creation or key derivation.
    `source.lost()` permanently revokes new use after loss/close; it is not
    the retirement receipt for any in-flight operation.
-3. `factory.start(ipc::Request, now, deadline)` retains the original complete
-   request once, including its original RID and opaque secret zone material.
-   It returns an independent `Job`, not a private network operation identifier.
-   The caller maps the original accepted app source and RID to that owner.
+3. Use `Incoming::decode` on a complete native `FrameInput`. NEXT and STOP
+   identify an existing iterator without retaining input. `factory.start_frame`
+   checks the deadline and quota and prepares the first transition before
+   taking transferable backing. It charges actual retained capacity; a
+   refused admission leaves the original input in place. Callers constructing
+   requests from typed values use `factory.start(ipc::Request, now, deadline)`.
+   Map the original accepted app source and RID to the returned `Job`.
 4. `job.prepared()` borrows the exact original `Effect` and `Action`. Native
    ports are explicit: `PublicKey`, `Identifier`, `Scan`, `Store`, scoped
    `Lookup`, and `Presentation`. Native adapters preserve the original
@@ -93,11 +97,13 @@ than an endlessly pending native credit or invented fragmentation.
    borrows the validated GNS record set from the original reply. A valid final `complete`
    consumes the original provider receipt once, even if later business memory
    allocation fails; do not replay it.
-7. `response()` borrows one immutable, already encoded official result. Keep its
-   exact `Output` as app-frame metadata and report `output_queued`,
-   positive `output_exposed` and `output_written`. Queue/write completion never
-   proves app consumption, GNS publication, durability beyond the provider's
-   own contract, or extra client NEXT credit.
+7. `response()` borrows one encoded official result before queue admission.
+   `enqueue_output` moves its zeroizing frame into the native queue, or restores
+   the original frame on refusal. Keep the returned `Output` token and use
+   `output_progress` to report actual writes and whole-frame completion. The job
+   retains its quota charge until the complete write or physical queue
+   retirement. Queue/write completion does not imply app consumption, provider
+   durability, or extra client NEXT credit.
 8. Cancel/STOP uses `job.cancel`; no RECLAIM RPC CANCEL/STOP ACK is fabricated.
    `expire(now)` never extends the original deadline and detects a regressing
    supplied monotonic clock. It leaves admitted provider/queued output debt

@@ -51,10 +51,10 @@
       "rust_entry_refs": [
         {
           "path": "crates/gnunet-statistics/src/protocol.rs",
-          "sha256": "ab592d849d5a7352b0c44524ad61a3101692de82911d99141f8e112a68361664",
+          "sha256": "1708fc91f24d0b9e15a06f384e51be751710fd45e3f45c232a1c8b0a0e9e3fae",
           "anchor": "pub fn decode(",
           "lines": [
-            25
+            27
           ]
         },
         {
@@ -76,19 +76,19 @@
         },
         {
           "path": "crates/gnunet-statistics/src/protocol.rs",
-          "sha256": "ab592d849d5a7352b0c44524ad61a3101692de82911d99141f8e112a68361664",
+          "sha256": "1708fc91f24d0b9e15a06f384e51be751710fd45e3f45c232a1c8b0a0e9e3fae",
           "anchor": "pub fn encode(self",
           "lines": [
-            91,
-            129
+            108,
+            158
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/server.rs",
-          "sha256": "2ce620f486563f077d57f8380043cc74a1c89a92ef211c168b34dec7bbf4973e",
+          "path": "adapters/statistics-std/src/server.rs",
+          "sha256": "33d7e1aa4c0f1bf7ad461b2ffed0d9cf1ca7304176617d0bd0d448684a05163b",
           "anchor": "fn dispatch(",
           "lines": [
-            572
+            606
           ]
         }
       ],
@@ -292,26 +292,26 @@
         },
         {
           "path": "crates/gnunet-statistics/src/service/snapshot.rs",
-          "sha256": "4573afed0f840991ac0ff2f4cf56eb247f6bebdf6aa66b0c1086a7810d92aaf5",
+          "sha256": "1a02258b52fd33d80424c03b12aa77dd1e761aca8f5d457a4f0d51242ce43b49",
           "anchor": "pub fn snapshot(",
           "lines": [
-            42
+            79
           ]
         },
         {
           "path": "crates/gnunet-statistics/src/service/snapshot.rs",
-          "sha256": "4573afed0f840991ac0ff2f4cf56eb247f6bebdf6aa66b0c1086a7810d92aaf5",
+          "sha256": "1a02258b52fd33d80424c03b12aa77dd1e761aca8f5d457a4f0d51242ce43b49",
           "anchor": "pub fn snapshot_reply(",
           "lines": [
-            123
+            137
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/server.rs",
-          "sha256": "2ce620f486563f077d57f8380043cc74a1c89a92ef211c168b34dec7bbf4973e",
+          "path": "adapters/statistics-std/src/server.rs",
+          "sha256": "33d7e1aa4c0f1bf7ad461b2ffed0d9cf1ca7304176617d0bd0d448684a05163b",
           "anchor": "fn outbound(",
           "lines": [
-            462
+            504
           ]
         }
       ],
@@ -402,10 +402,10 @@
         },
         {
           "path": "crates/gnunet-statistics/src/protocol.rs",
-          "sha256": "ab592d849d5a7352b0c44524ad61a3101692de82911d99141f8e112a68361664",
+          "sha256": "1708fc91f24d0b9e15a06f384e51be751710fd45e3f45c232a1c8b0a0e9e3fae",
           "anchor": "pub struct Notification",
           "lines": [
-            116
+            142
           ]
         },
         {
@@ -507,20 +507,20 @@
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/handle.rs",
-          "sha256": "b42d0a7955e742b39ff396b495ef7ca0f68306269c1e8a7810cbd51d7a626eea",
+          "path": "adapters/statistics-std/src/handle.rs",
+          "sha256": "96c9cce0f4aa3e773318713257acfe305606dfa78e5df2906efd82e34274705c",
           "anchor": "pub fn get_cancel(",
           "lines": [
-            430,
-            678
+            460,
+            692
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/handle.rs",
-          "sha256": "b42d0a7955e742b39ff396b495ef7ca0f68306269c1e8a7810cbd51d7a626eea",
+          "path": "adapters/statistics-std/src/handle.rs",
+          "sha256": "96c9cce0f4aa3e773318713257acfe305606dfa78e5df2906efd82e34274705c",
           "anchor": "async fn drive_step(",
           "lines": [
-            1108
+            1161
           ]
         },
         {
@@ -632,20 +632,20 @@
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/handle.rs",
-          "sha256": "b42d0a7955e742b39ff396b495ef7ca0f68306269c1e8a7810cbd51d7a626eea",
+          "path": "adapters/statistics-std/src/handle.rs",
+          "sha256": "96c9cce0f4aa3e773318713257acfe305606dfa78e5df2906efd82e34274705c",
           "anchor": "pub fn watch_cancel(",
           "lines": [
-            442,
-            690
+            471,
+            704
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/handle.rs",
-          "sha256": "b42d0a7955e742b39ff396b495ef7ca0f68306269c1e8a7810cbd51d7a626eea",
+          "path": "adapters/statistics-std/src/handle.rs",
+          "sha256": "96c9cce0f4aa3e773318713257acfe305606dfa78e5df2906efd82e34274705c",
           "anchor": "Event::WatchValue",
           "lines": [
-            1221
+            1273
           ]
         },
         {
@@ -746,20 +746,20 @@
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/handle.rs",
-          "sha256": "b42d0a7955e742b39ff396b495ef7ca0f68306269c1e8a7810cbd51d7a626eea",
+          "path": "adapters/statistics-std/src/handle.rs",
+          "sha256": "96c9cce0f4aa3e773318713257acfe305606dfa78e5df2906efd82e34274705c",
           "anchor": "IoEvent::Lost",
           "lines": [
-            778,
-            1179
+            827,
+            1233
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/handle.rs",
-          "sha256": "b42d0a7955e742b39ff396b495ef7ca0f68306269c1e8a7810cbd51d7a626eea",
+          "path": "adapters/statistics-std/src/handle.rs",
+          "sha256": "96c9cce0f4aa3e773318713257acfe305606dfa78e5df2906efd82e34274705c",
           "anchor": "pub fn take_io_error(",
           "lines": [
-            732
+            782
           ]
         },
         {
@@ -870,11 +870,11 @@
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/handle.rs",
-          "sha256": "b42d0a7955e742b39ff396b495ef7ca0f68306269c1e8a7810cbd51d7a626eea",
+          "path": "adapters/statistics-std/src/handle.rs",
+          "sha256": "96c9cce0f4aa3e773318713257acfe305606dfa78e5df2906efd82e34274705c",
           "anchor": "pub fn destroy(",
           "lines": [
-            698
+            712
           ]
         },
         {
@@ -949,18 +949,18 @@
       "rust_entry_refs": [
         {
           "path": "crates/gnunet-statistics/src/protocol.rs",
-          "sha256": "ab592d849d5a7352b0c44524ad61a3101692de82911d99141f8e112a68361664",
+          "sha256": "1708fc91f24d0b9e15a06f384e51be751710fd45e3f45c232a1c8b0a0e9e3fae",
           "anchor": "pub fn encode_disconnect_confirmation(",
           "lines": [
-            147
+            179
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/server.rs",
-          "sha256": "2ce620f486563f077d57f8380043cc74a1c89a92ef211c168b34dec7bbf4973e",
+          "path": "adapters/statistics-std/src/server.rs",
+          "sha256": "33d7e1aa4c0f1bf7ad461b2ffed0d9cf1ca7304176617d0bd0d448684a05163b",
           "anchor": "Request::Disconnect =>",
           "lines": [
-            597
+            638
           ]
         },
         {
@@ -1108,10 +1108,10 @@
         },
         {
           "path": "crates/gnunet-statistics/src/service/snapshot.rs",
-          "sha256": "4573afed0f840991ac0ff2f4cf56eb247f6bebdf6aa66b0c1086a7810d92aaf5",
+          "sha256": "1a02258b52fd33d80424c03b12aa77dd1e761aca8f5d457a4f0d51242ce43b49",
           "anchor": "pub fn persistent_snapshot(",
           "lines": [
-            163
+            161
           ]
         },
         {
@@ -1203,34 +1203,34 @@
       "rust_entry_refs": [
         {
           "path": "crates/gnunet-statistics/src/protocol.rs",
-          "sha256": "ab592d849d5a7352b0c44524ad61a3101692de82911d99141f8e112a68361664",
+          "sha256": "1708fc91f24d0b9e15a06f384e51be751710fd45e3f45c232a1c8b0a0e9e3fae",
           "anchor": "pub fn decode(",
           "lines": [
-            25
+            27
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/server.rs",
-          "sha256": "2ce620f486563f077d57f8380043cc74a1c89a92ef211c168b34dec7bbf4973e",
+          "path": "adapters/statistics-std/src/server.rs",
+          "sha256": "33d7e1aa4c0f1bf7ad461b2ffed0d9cf1ca7304176617d0bd0d448684a05163b",
           "anchor": "fn dispatch(",
           "lines": [
-            572
+            606
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/server.rs",
-          "sha256": "2ce620f486563f077d57f8380043cc74a1c89a92ef211c168b34dec7bbf4973e",
+          "path": "adapters/statistics-std/src/server.rs",
+          "sha256": "33d7e1aa4c0f1bf7ad461b2ffed0d9cf1ca7304176617d0bd0d448684a05163b",
           "anchor": "fn close(",
           "lines": [
-            297
+            311
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/server.rs",
-          "sha256": "2ce620f486563f077d57f8380043cc74a1c89a92ef211c168b34dec7bbf4973e",
+          "path": "adapters/statistics-std/src/server.rs",
+          "sha256": "33d7e1aa4c0f1bf7ad461b2ffed0d9cf1ca7304176617d0bd0d448684a05163b",
           "anchor": "fn notifications(",
           "lines": [
-            607
+            648
           ]
         },
         {
@@ -1266,11 +1266,11 @@
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/server.rs",
-          "sha256": "2ce620f486563f077d57f8380043cc74a1c89a92ef211c168b34dec7bbf4973e",
+          "path": "adapters/statistics-std/src/server.rs",
+          "sha256": "33d7e1aa4c0f1bf7ad461b2ffed0d9cf1ca7304176617d0bd0d448684a05163b",
           "anchor": "fn reserve_host<",
           "lines": [
-            328
+            342
           ]
         }
       ],
@@ -1365,27 +1365,27 @@
           ]
         },
         {
-          "path": "adapters/ipc-unix/src/server.rs",
-          "sha256": "2ce620f486563f077d57f8380043cc74a1c89a92ef211c168b34dec7bbf4973e",
+          "path": "adapters/statistics-std/src/server.rs",
+          "sha256": "33d7e1aa4c0f1bf7ad461b2ffed0d9cf1ca7304176617d0bd0d448684a05163b",
           "anchor": "fn accept(",
           "lines": [
-            486
+            532
           ]
         },
         {
           "path": "adapters/client-std/src/client_transport.rs",
-          "sha256": "34ceba495fbd83ae8244b8558ea16f7348010f4a9457a6494c2c03e0c127fbad",
+          "sha256": "f4c87a94e50f2e3bf4df1b8194e8bb4c8614d74ec378782c04c4ff572b9c10c8",
           "anchor": "fn basic(",
           "lines": [
-            88
+            98
           ]
         },
         {
           "path": "adapters/client-std/src/client_transport.rs",
-          "sha256": "34ceba495fbd83ae8244b8558ea16f7348010f4a9457a6494c2c03e0c127fbad",
+          "sha256": "f4c87a94e50f2e3bf4df1b8194e8bb4c8614d74ec378782c04c4ff572b9c10c8",
           "anchor": "pub(crate) fn resolve(",
           "lines": [
-            222
+            238
           ]
         }
       ],

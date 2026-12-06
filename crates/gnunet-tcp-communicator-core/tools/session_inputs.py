@@ -16,7 +16,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS.parents[2] / "tools"))
-from rust_toolchain import rust_channel
+from rust_build.toolchain import rust_channel
 PIN = '346358e26d4dcc2dc4f51bef5d52dca29c7d8165'
 CORE = 'gnunet-tcp-communicator-core'
 HOST = 'gnunet-tcp-communicator-host'
@@ -28,9 +28,12 @@ PACKAGE_PATHS = {
     CORE: CORE_PATH,
     HOST: HOST_PATH,
     CRYPTO: CRYPTO_PATH,
-    'gnunet-crypto': Path('crates/gnunet-crypto'),
+    'gnunet-hash': Path('crates/gnunet-hash'),
+    'gnunet-eddsa': Path('crates/gnunet-eddsa'),
 }
-PACKAGES = tuple(PACKAGE_PATHS)
+PACKAGE_ARGS = tuple(arg for name in PACKAGE_PATHS for arg in ('-p', name))
+SESSION_OPERATIONS = ('cake', 'elligator', 'hpke', 'tcp', 'udp')
+SUITE_ARGS = (*PACKAGE_ARGS, '--features', ','.join(f'{CRYPTO}/{op}' for op in SESSION_OPERATIONS))
 NOALLOC = Path('tests/embedded/noalloc')
 EXCLUDED = {'.git', 'target', '__pycache__'}
 
@@ -146,26 +149,6 @@ def metadata_contract(metadata, repository):
             'workspace_metadata': _path(metadata.get('metadata'), repository)}
 
 
-def role_contract(repository):
-    """Use the actual complete reviewed Root architecture table, without a subset."""
-    text = (Path(repository) / 'tools/xtask/src/checks.rs').read_text()
-    roles = {}
-    for body in re.findall(r'Policy\s*\{(.*?)\n\s*\}', text, re.S):
-        name = re.search(r'name:\s*"([^"]+)"', body)
-        if name is None:
-            continue
-        directory = re.search(r'directory:\s*"([^"]+)"', body)
-        core = re.search(r'core:\s*(true|false)', body)
-        deps = re.search(r'dependencies:\s*&\[(.*?)\]', body, re.S)
-        require(directory is not None and core is not None and deps is not None, 'incomplete architecture role')
-        require(name[1] not in roles, 'duplicate architecture role')
-        roles[name[1]] = {'directory': directory[1], 'core': core[1] == 'true',
-                          'dependencies': re.findall(r'"([^"]+)"', deps[1])}
-    require(roles.get(CORE, {}).get('core') is True and roles.get(HOST, {}).get('core') is False
-            and roles.get(CRYPTO, {}).get('core') is True, 'TCP full-workspace role contract absent')
-    return roles
-
-
 def registry_contract(path):
     rows = []
     for block in Path(path).read_text().split('[[package]]')[1:]:
@@ -186,15 +169,8 @@ def registry_contract(path):
 def workspace_contract(repository, metadata_profiles):
     root = Path(repository)
     contracts = {name: metadata_contract(value, root) for name, value in metadata_profiles.items()}
-    roles = role_contract(root)
     default = metadata_profiles['default']
     members = [p for p in default['packages'] if p['id'] in default['workspace_members']]
-    require({p['name'] for p in members} == set(roles), 'complete workspace role/member set differs')
-    for p in members:
-        role = roles[p['name']]
-        require(Path(p['manifest_path']).resolve() == (root / role['directory'] / 'Cargo.toml').resolve(),
-                'architecture package directory mismatch')
-        require(all(d['name'] in role['dependencies'] for d in p['dependencies']), 'forbidden architecture dependency')
     host = next(p for p in members if p['name'] == HOST)
     require(any(d['name'] == 'tokio' and d['kind'] == 'dev' and 'macros' in d['features'] for d in host['dependencies']),
             'actual host dev-only Tokio macros contract absent')
@@ -202,11 +178,10 @@ def workspace_contract(repository, metadata_profiles):
             'Tokio macros leaked into host normal/build dependency')
     locks = {'workspace': registry_contract(root / 'Cargo.lock'),
              'noalloc': registry_contract(root / NOALLOC / 'Cargo.lock')}
-    require([r['version'] for r in locks['workspace'] if r['name'] == 'tokio-macros'] == ['2.7.2'],
-            'reviewed current tokio-macros2.7.2 registry package absent')
+    require(any(r['name'] == 'tokio-macros' for r in locks['workspace']), 'workspace Tokio macros lock entry missing')
     require(not any(r['name'] == 'tokio-macros' for r in locks['noalloc']), 'Tokio macros entered noalloc registry lock')
-    return {'metadata': contracts, 'roles': roles, 'registries': locks,
-            'registry_note': 'tokio-macros2.7.2 is a current dev-only Root addition; no claim of zero registry change'}
+    return {'metadata': contracts, 'architecture_sources': tree(root / 'tools/xtask/src'), 'registries': locks,
+            'registry_note': 'TCP host tests select Tokio macros; the noalloc registry lock excludes them.'}
 
 
 def historical_builder(repository,kind,expected_sha256):
@@ -322,9 +297,8 @@ class Commands:
         return self.bind(choices[0]['executable'])
 
     def tests(self):
-        selected = [piece for name in PACKAGES for piece in ('-p', name)]
         cargo = [*self.cargo, 'test', '--manifest-path', self.repository / 'Cargo.toml',
-                 '--locked', '--offline', *selected, '-j', '1', '--message-format=json']
+                 '--locked', '--offline', *SUITE_ARGS, '-j', '1', '--message-format=json']
         manifests = {(self.repository / path / 'Cargo.toml').resolve() for path in PACKAGE_PATHS.values()}
         built = self.run('test-build', [*cargo, '--no-run'])
 

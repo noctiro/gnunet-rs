@@ -139,10 +139,11 @@ pub struct Failure {
 /// reply acknowledges that service operation, not durable DATASTORE publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event<'frame> {
-    /// Unknown well-framed messages or an already accepted duplicate block.
+    /// Unknown well-framed message, already accepted duplicate or expired UBLOCK
+    /// when the source clock was explicitly selected for UTC expiry checks.
     Ignored,
     /// Query-bound D/I ciphertext or a signature-verified UBLOCK, still encrypted.
-    /// Its expiry is returned unchanged; this client owner makes no UTC validity claim.
+    /// Its expiry is returned unchanged.
     Block(ClientPut<'frame>),
     /// A verified, request-bound LOC signature; current validity is caller policy.
     Location(Location),
@@ -173,6 +174,37 @@ enum Phase {
     Failed,
 }
 
+struct NewDigest {
+    digest: [u8; 64],
+    evict_oldest_history: bool,
+}
+
+enum ReplyChange {
+    None,
+    Complete,
+    Remember(NewDigest),
+}
+
+/// The state change for one checked reply on this client's current connection.
+/// A host can reserve delivery storage before applying it.
+#[must_use = "apply this only after the reply can be delivered"]
+pub struct ReplyAcceptance<'client, 'id, 'request, const KNOWN: usize> {
+    client: &'client mut Client<'id, 'request, KNOWN>,
+    change: ReplyChange,
+}
+
+impl<const KNOWN: usize> ReplyAcceptance<'_, '_, '_, KNOWN> {
+    /// Accept the checked reply. Dropping this guard instead leaves completion
+    /// and seen results unchanged; the operation clock has still advanced.
+    pub fn commit(self) {
+        match self.change {
+            ReplyChange::None => {}
+            ReplyChange::Complete => self.client.phase = Phase::Completed,
+            ReplyChange::Remember(new) => self.client.insert_digest(new),
+        }
+    }
+}
+
 /// One allocation-free operation with KNOWN slots for whole-block seen digests.
 /// Searches reconnect using their original query and accepted result digests.
 /// No scheduler, socket, clock sampling or automatic index mutation retry exists.
@@ -197,6 +229,7 @@ pub struct Client<'id, 'request, const KNOWN: usize> {
     known_len: usize,
     history_start: usize,
     history_end: usize,
+    check_ublock_expiry: bool,
     send_offset: usize,
     lease_sequence: u64,
     leased_end: usize,
@@ -256,6 +289,7 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
             known_len: 0,
             history_start: 0,
             history_end: 0,
+            check_ublock_expiry: false,
             send_offset: 0,
             lease_sequence: 0,
             leased_end: 0,
@@ -308,6 +342,22 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
         &self.known[..self.known_len]
     }
 
+    /// Opt in to checking UBLOCK expiry before accepting search results. The
+    /// supplied operation times must be absolute UTC, as used by GNUnet. Only
+    /// UBLOCK and ANY searches can select this policy, between connections.
+    pub fn filter_expired_ublocks_using_source_absolute_time(&mut self) -> Result<(), Error> {
+        if !matches!(self.request, Request::Search(search)
+            if matches!(search.block_type, BlockType::UBLOCK | BlockType::ANY))
+        {
+            return Err(Error::InvalidInput);
+        }
+        if !self.connection_needed() {
+            return Err(Error::NotReady);
+        }
+        self.check_ublock_expiry = true;
+        Ok(())
+    }
+
     /// Warm the initial streaming search's seen set from authenticated history.
     /// The caller must verify the complete original block against this exact
     /// query before supplying its whole-block digest. A query, URI or plaintext
@@ -341,8 +391,11 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
             }
             return Ok(());
         }
-        if self.known_len == KNOWN && !self.evict_history() {
-            return Ok(());
+        if self.known_len == KNOWN {
+            if self.history_start == self.history_end {
+                return Ok(());
+            }
+            self.evict_oldest_history();
         }
         self.known[self.known_len] = digest;
         self.known_len += 1;
@@ -495,6 +548,23 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
         now: AbsoluteTime,
         input: &'frame [u8],
     ) -> Result<Event<'frame>, Error> {
+        let (event, acceptance) = self.prepare_receive(epoch, now, input)?;
+        acceptance.commit();
+        Ok(event)
+    }
+
+    /// Validate one complete reply and stage its acceptance. Hosts that retain
+    /// frames can inspect the event before reserving storage. The guard borrows
+    /// this client exclusively but does not borrow the input storage.
+    ///
+    /// Clock and terminal errors take effect immediately. An unsuccessful
+    /// delivery reservation can drop the guard and retry the same frame.
+    pub fn prepare_receive<'frame>(
+        &mut self,
+        epoch: Epoch<'id>,
+        now: AbsoluteTime,
+        input: &'frame [u8],
+    ) -> Result<(Event<'frame>, ReplyAcceptance<'_, 'id, 'request, KNOWN>), Error> {
         self.check_epoch(epoch)?;
         self.observe(now)?;
         if self.phase != Phase::Waiting {
@@ -504,18 +574,35 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
             Ok(response) => response,
             Err(cause) => return Err(self.fail(cause)),
         };
-        match self.process(response) {
-            Ok(event) => Ok(event),
+        match self.classify(response, now) {
+            Ok((event, change)) => Ok((
+                event,
+                ReplyAcceptance {
+                    client: self,
+                    change,
+                },
+            )),
             Err(Error::Capacity) => Err(Error::Capacity),
             Err(cause) => Err(self.fail(cause)),
         }
     }
 
-    fn process<'frame>(&mut self, response: Response<'frame>) -> Result<Event<'frame>, Error> {
-        if let Response::Unknown(_) = response {
-            return Ok(Event::Ignored);
-        }
+    fn classify<'frame>(
+        &self,
+        response: Response<'frame>,
+        now: AbsoluteTime,
+    ) -> Result<(Event<'frame>, ReplyChange), Error> {
+        use ReplyChange::{Complete, None};
         match (self.request, response) {
+            (_, Response::Unknown(_)) => Ok((Event::Ignored, None)),
+            (Request::Search(_), Response::Put(result))
+                if self.check_ublock_expiry
+                    && result.block_type == BlockType::UBLOCK
+                    && !result.expiration.is_never()
+                    && result.expiration < now =>
+            {
+                Ok((Event::Ignored, None))
+            }
             (Request::Search(search), Response::Put(result)) => self.block(search, result),
             (
                 Request::LocSign {
@@ -549,37 +636,28 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
                     EddsaSignature::from_bytes(signature),
                     expiration,
                 )?;
-                self.phase = Phase::Completed;
-                Ok(Event::Location(location))
+                Ok((Event::Location(location), Complete))
             }
             (Request::IndexStart { .. }, Response::IndexStarted) => {
-                self.phase = Phase::Completed;
-                Ok(Event::IndexStarted)
+                Ok((Event::IndexStarted, Complete))
             }
             (Request::IndexStart { .. }, Response::IndexFailed { message }) => {
-                self.phase = Phase::Completed;
-                Ok(Event::IndexFailed(message))
+                Ok((Event::IndexFailed(message), Complete))
             }
             (Request::IndexList, Response::IndexEntry { file_id, filename }) => {
-                Ok(Event::IndexEntry { file_id, filename })
+                Ok((Event::IndexEntry { file_id, filename }, None))
             }
-            (Request::IndexList, Response::IndexEnd) => {
-                self.phase = Phase::Completed;
-                Ok(Event::IndexEnd)
-            }
-            (Request::Unindex { .. }, Response::Unindexed) => {
-                self.phase = Phase::Completed;
-                Ok(Event::Unindexed)
-            }
+            (Request::IndexList, Response::IndexEnd) => Ok((Event::IndexEnd, Complete)),
+            (Request::Unindex { .. }, Response::Unindexed) => Ok((Event::Unindexed, Complete)),
             _ => Err(Error::Malformed),
         }
     }
 
     fn block<'frame>(
-        &mut self,
+        &self,
         search: Search<'_>,
         result: ClientPut<'frame>,
-    ) -> Result<Event<'frame>, Error> {
+    ) -> Result<(Event<'frame>, ReplyChange), Error> {
         if result.block.len() > self.limits.max_block_bytes {
             return Err(Error::TooLarge);
         }
@@ -589,7 +667,6 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
         {
             return Err(Error::Authentication);
         }
-        let digest = hash512(result.block);
         if result.block_type == BlockType::UBLOCK {
             crate::ublock::verify_block(result.block, &search.query, self.limits.max_block_bytes)
                 .map_err(|error| match error {
@@ -598,52 +675,65 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
                 crate::ublock::Error::Limit => Error::TooLarge,
                 _ => Error::Authentication,
             })?;
-        } else if !bool::from(digest.ct_eq(&search.query)) {
+        }
+        let digest = hash512(result.block);
+        if result.block_type != BlockType::UBLOCK && !bool::from(digest.ct_eq(&search.query)) {
             return Err(Error::Authentication);
         }
         // D/I replies are terminal even if a caller's initial seen list contains
         // the digest. The plugin ignores seen filters for these single results.
         if search.block_type == BlockType::DBLOCK || search.block_type == BlockType::IBLOCK {
-            self.phase = Phase::Completed;
-            return Ok(Event::Block(result));
+            return Ok((Event::Block(result), ReplyChange::Complete));
         }
         // UBLOCK lookup key hashes its verification key, while the seen filter
         // hashes the entire signed block. Never substitute URI or CHK hashes.
         if self.contains(&digest) {
-            return Ok(Event::Ignored);
+            return Ok((Event::Ignored, ReplyChange::None));
         }
-        if result.block_type == BlockType::UBLOCK || search.block_type == BlockType::ANY {
-            self.remember(digest)?;
-        }
-        Ok(Event::Block(result))
+        Ok((
+            Event::Block(result),
+            ReplyChange::Remember(self.plan_digest_insert(digest)?),
+        ))
     }
 
     fn remember(&mut self, digest: [u8; 64]) -> Result<(), Error> {
         if !self.contains(&digest) {
-            if self.known_len == KNOWN && !self.evict_history() {
-                return Err(Error::Capacity);
-            }
-            let slot = self.known.get_mut(self.known_len).ok_or(Error::Capacity)?;
-            *slot = digest;
-            self.known_len += 1;
+            let new = self.plan_digest_insert(digest)?;
+            self.insert_digest(new);
         }
         Ok(())
     }
+
+    fn plan_digest_insert(&self, digest: [u8; 64]) -> Result<NewDigest, Error> {
+        let evict_oldest_history = self.known_len == KNOWN;
+        if evict_oldest_history && self.history_start == self.history_end {
+            return Err(Error::Capacity);
+        }
+        Ok(NewDigest {
+            digest,
+            evict_oldest_history,
+        })
+    }
+
+    fn insert_digest(&mut self, new: NewDigest) {
+        if new.evict_oldest_history {
+            self.evict_oldest_history();
+        }
+        self.known[self.known_len] = new.digest;
+        self.known_len += 1;
+    }
+
     fn contains(&self, digest: &[u8; 64]) -> bool {
         self.known[..self.known_len]
             .iter()
             .any(|seen| seen == digest)
     }
 
-    fn evict_history(&mut self) -> bool {
-        if self.history_start == self.history_end {
-            return false;
-        }
+    fn evict_oldest_history(&mut self) {
         self.known
             .copy_within(self.history_start + 1..self.known_len, self.history_start);
         self.known_len -= 1;
         self.history_end -= 1;
-        true
     }
     fn check_epoch(&self, epoch: Epoch<'id>) -> Result<(), Error> {
         if self.epoch == Some(epoch) {
@@ -737,10 +827,6 @@ fn supported(kind: BlockType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible owner regressions assert protocol and state boundaries"
-    )]
     use super::*;
     use gnunet_wire::official::{
         AbsoluteTime,
@@ -836,6 +922,11 @@ mod tests {
         client.written(&prepared, AbsoluteTime::from_micros(2))?;
         let mut rx = [0; 100];
         let len = put(BlockType::DBLOCK, body).encode(&mut rx)?;
+        // The host could not reserve delivery storage for the terminal reply.
+        let (event, _) = client.prepare_receive(epoch, AbsoluteTime::from_micros(3), &rx[..len])?;
+        assert!(matches!(event, Event::Block(_)));
+        assert!(!client.completed());
+        assert!(!client.retirement_needed());
         assert!(matches!(
             client.receive(epoch, AbsoluteTime::from_micros(3), &rx[..len]),
             Ok(Event::Block(_))
@@ -1239,13 +1330,8 @@ mod tests {
         assert_eq!(client.known_results(), &prior);
         Ok(())
     }
-    // Insert this one test in client.rs's existing cfg(test) module, or include it
-    // as a child test module of client. It needs no std, heap, fixtures or sockets.
+
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions verify a real signed UBLOCK and original connection replay"
-    )]
     fn signed_ublock_uses_whole_block_seen_and_replays_it_after_reconnect()
     -> Result<(), gnunet_types::Error> {
         use super::{Client, Event, Instance, Limits};
@@ -1315,6 +1401,10 @@ mod tests {
         })
         .encode(&mut result_bytes)?;
         let result = &result_bytes[..result_len];
+        // An uncommitted live block must still be deliverable, not a duplicate.
+        let (event, _) = client.prepare_receive(epoch, AbsoluteTime::from_micros(3), result)?;
+        assert!(matches!(event, Event::Block(_)));
+        assert!(client.known_results().is_empty());
         assert!(matches!(
             client.receive(epoch, AbsoluteTime::from_micros(3), result)?,
             Event::Block(block) if block.block == sealed.bytes()

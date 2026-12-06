@@ -1,21 +1,28 @@
 //! Original-budget DNSSEC owner for authenticated GNS2DNS delegations.
 //! Native exchanges remain in the parent's original Run; AD grants no trust.
+mod answer;
 mod roots;
+#[cfg(test)]
+mod tests;
+mod validation;
+
+use answer::Resolution;
+use validation::find;
 
 use super::{
-    Budget, Decision, Error, Inner, OperationFuture, OwnedQuery, OwnedRecord, Query, QueryFlags,
-    RecursiveDns, Reply, Run, Secure, Shared, address, address_data, canonical, cooperate,
-    copy_slice, kind, push_server, suffix, terminal, valid_server, wire_name, zeroes,
+    Budget, Error, Inner, OperationFuture, OwnedQuery, OwnedRecord, Query, QueryFlags,
+    RecursiveDns, Reply, Run, Secure, Shared, address, address_data, cooperate, copy_slice, kind,
+    push_server, suffix, terminal, valid_server, wire_name,
 };
 use crate::{
     Bounds, Operation, Value,
-    native::{Error as NativeError, Report},
+    dependencies::{Error as NativeError, Report},
 };
 use gnunet_dns::{
     Name, Type,
-    dnssec::{self as core, Rrset, Scratch, TrustedKeys, Validated, crypto::Backend, denial},
+    dnssec::{self as core, denial},
 };
-use gnunet_gns::{DnsAttempt, Origin, Record, RecordFlags, RecordType};
+use gnunet_gns::{DnsAttempt, Record, RecordFlags};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
 use std::{
@@ -296,39 +303,34 @@ impl Task {
             let fetched = self
                 .fetch(copy_slice(&name)?, wanted, &selected.route, 0)
                 .await?;
-            let code = fetched.reply.code;
-            let (decision, secure, cap) = match chain {
+            let decision = match chain {
                 Chain::Secure(keys) => {
-                    let (decision, cap) =
-                        self.secure_decision(&keys, &fetched.reply, &name, wanted)?;
-                    (decision, true, cap)
+                    self.secure_decision(&keys, fetched, &name, Type(wanted), alias_cap)?
                 }
                 Chain::Insecure { expires } => {
+                    all_secure = false;
                     self.run.state.trace.borrow_mut().dnssec_insecure = true;
-                    let decision =
-                        self.run
-                            .decision(fetched.reply, &name, wanted, &selected.zone)?;
-                    (decision, false, expires)
+                    self.insecure_decision(
+                        fetched,
+                        &name,
+                        wanted,
+                        &selected.zone,
+                        alias_cap.min(expires),
+                    )?
                 }
             };
-            all_secure &= secure;
-            alias_cap = alias_cap.min(cap);
             match decision {
-                Decision::Answer(records) => {
-                    let result = self.convert(records, fetched.server, alias_cap)?;
+                Resolution::Answer(records) => {
                     self.run.state.trace.borrow_mut().dnssec_verified = all_secure;
-                    return Ok(result);
+                    return Ok(records);
                 }
-                Decision::Negative => {
+                Resolution::Negative => {
                     self.run.state.trace.borrow_mut().dnssec_verified = all_secure;
                     return Ok(Vec::new());
                 }
-                Decision::Alias(target, expiration) if code == 0 => {
-                    alias_cap = alias_cap.min(expiration);
+                Resolution::Alias { target, expires } => {
+                    alias_cap = alias_cap.min(expires);
                     name = target;
-                }
-                Decision::Referral { .. } | Decision::Lame | Decision::Alias(..) => {
-                    return Err(Fault::Authentication.into());
                 }
             }
         }
@@ -384,16 +386,7 @@ impl Task {
             trust,
             records,
         };
-        let run = self.run.clone();
-        context(
-            &run,
-            &material,
-            None,
-            self.limits,
-            &self.crypto_left,
-            &mut self.denial_work,
-            |_, _, _, _, _, _| Ok(()),
-        )?;
+        self.validate(&material, None, |_| Ok(()))?;
         Ok(material)
     }
 
@@ -435,356 +428,61 @@ impl Task {
         reply: &Reply,
         name: &[u8],
     ) -> Result<DsResult, Error> {
-        let run = self.run.clone();
-        let limits = self.limits;
-        context(
-            &run,
-            keys,
-            Some(reply),
-            limits,
-            &self.crypto_left,
-            &mut self.denial_work,
-            |trusted, groups, workspace, backend, work, now| {
-                if !matches!(reply.code, 0 | 3) {
-                    return Err(Error::response_code(reply.code));
+        self.validate(keys, Some(reply), |validation| {
+            let (groups, now) = (validation.groups, validation.now);
+            if !matches!(reply.code, 0 | 3) {
+                return Err(Error::response_code(reply.code));
+            }
+            if let Some(group) = find(groups, name, 43) {
+                if reply.code != 0 {
+                    return Err(Fault::Authentication.into());
                 }
-                if let Some(group) = find(groups, name, 43) {
-                    if reply.code != 0 {
-                        return Err(Fault::Authentication.into());
-                    }
-                    let validated = verify(trusted, group, groups, now, backend, workspace)?;
-                    if validated.wildcard() {
-                        return Err(Fault::Authentication.into());
-                    }
-                    let mut records = Vec::new();
-                    records
-                        .try_reserve_exact(group.records.len())
-                        .map_err(Error::allocation)?;
-                    for raw in &group.records {
-                        check_ds(raw)?;
-                        records.push(AnchorRecord::Ds(Cow::Owned(copy_slice(raw)?)));
-                    }
-                    return Ok(DsResult::Cut(Arc::new(AnchorData {
-                        records,
-                        expires: expires(now, validated.ttl()),
-                    })));
+                let validated = validation.verify(group)?;
+                if validated.wildcard() {
+                    return Err(Fault::Authentication.into());
                 }
-                // An authenticated CNAME/DNAME cannot simultaneously be a DS
-                // delegation. Do not chase that alias as a new trust anchor.
-                let alias = groups
-                    .iter()
-                    .filter(|group| {
-                        group.kind == 39 && group.owner != name && suffix(name, group.owner)
-                    })
-                    .max_by_key(|group| group.owner.len())
-                    .or_else(|| find(groups, name, 5));
-                if let Some(group) = alias {
-                    let checked = verify(trusted, group, groups, now, backend, workspace)?;
-                    wildcard_check(
-                        checked, groups, trusted, now, backend, workspace, work, limits,
-                    )?;
-                    return Ok(if group.kind == 5 {
-                        DsResult::NotCut
-                    } else {
-                        DsResult::Alias
-                    });
+                let mut records = Vec::new();
+                records
+                    .try_reserve_exact(group.records.len())
+                    .map_err(Error::allocation)?;
+                for raw in &group.records {
+                    check_ds(raw)?;
+                    records.push(AnchorRecord::Ds(Cow::Owned(copy_slice(raw)?)));
                 }
-                let proofs = denial_sets(groups, trusted, now, backend, workspace)?;
-                let evidence = denial::Evidence::new(
-                    Name::from_wire(&keys.zone)?,
-                    1,
-                    &proofs,
-                    denial_limits(limits, groups.len()),
-                    work,
-                )?;
-                let question = denial::Question {
-                    name: Name::from_wire(name)?,
-                    kind: 43,
-                    class: 1,
-                };
-                if reply.code == 3 {
-                    let proof = denial::prove_nxdomain(question, &evidence, backend, work)?;
-                    if proof.security() == denial::Security::InsecureOptOut {
-                        return Ok(DsResult::Insecure(expires(now, proof.ttl())));
-                    }
-                    return Ok(DsResult::NameAbsent);
-                }
-                let proof = denial::prove_nodata(question, &evidence, backend, work)?;
-                if proof.delegation() {
+                return Ok(DsResult::Cut(Arc::new(AnchorData {
+                    records,
+                    expires: expires(now, validated.ttl()),
+                })));
+            }
+            // An authenticated CNAME/DNAME cannot simultaneously be a DS
+            // delegation. Do not chase that alias as a new trust anchor.
+            let alias = groups
+                .iter()
+                .filter(|group| {
+                    group.kind == 39 && group.owner != name && suffix(name, group.owner)
+                })
+                .max_by_key(|group| group.owner.len())
+                .or_else(|| find(groups, name, 5));
+            if let Some(group) = alias {
+                validation.positive_ttl(group)?;
+                return Ok(if group.kind == 5 {
+                    DsResult::NotCut
+                } else {
+                    DsResult::Alias
+                });
+            }
+            let proof = validation.prove_negative(name, 43, reply.code == 3)?;
+            if reply.code == 3 {
+                if proof.security() == denial::Security::InsecureOptOut {
                     return Ok(DsResult::Insecure(expires(now, proof.ttl())));
                 }
-                Ok(DsResult::NotCut)
-            },
-        )
-    }
-
-    fn secure_decision(
-        &mut self,
-        keys: &Keys<'_>,
-        reply: &Reply,
-        name: &[u8],
-        wanted: u16,
-    ) -> Result<(Decision, u64), Error> {
-        let run = self.run.clone();
-        let limits = self.limits;
-        context(
-            &run,
-            keys,
-            Some(reply),
-            limits,
-            &self.crypto_left,
-            &mut self.denial_work,
-            |trusted, groups, workspace, backend, work, now| {
-                if !matches!(reply.code, 0 | 3) {
-                    return Err(Error::response_code(reply.code));
-                }
-                // A DNAME-generated CNAME has no independent RRSIG (RFC 4035
-                // 4.8). Authenticate the DNAME first and bind the exact suffix
-                // substitution; never require or fabricate a CNAME signature.
-                if let Some(dname) = reply
-                    .answers
-                    .iter()
-                    .filter(|record| {
-                        record.class == 1
-                            && record.kind == 39
-                            && record.name != name
-                            && suffix(name, &record.name)
-                    })
-                    .max_by_key(|record| record.name.len())
-                {
-                    if reply.code != 0 {
-                        return Err(Fault::Authentication.into());
-                    }
-                    let group = find(groups, &dname.name, 39).ok_or(Fault::Malformed)?;
-                    let checked = verify(trusted, group, groups, now, backend, workspace)?;
-                    let ttl = wildcard_check(
-                        checked, groups, trusted, now, backend, workspace, work, limits,
-                    )?;
-                    let destination = dname.target.as_ref().ok_or(Fault::Malformed)?;
-                    if reply
-                        .answers
-                        .iter()
-                        .filter(|record| {
-                            record.class == 1 && record.kind == 39 && record.name == dname.name
-                        })
-                        .any(|record| record.target.as_ref() != Some(destination))
-                    {
-                        return Err(Fault::Malformed.into());
-                    }
-                    let split = name
-                        .len()
-                        .checked_sub(dname.name.len())
-                        .ok_or(Fault::Malformed)?;
-                    let mut target = copy_slice(&name[..split])?;
-                    target
-                        .try_reserve_exact(destination.len())
-                        .map_err(Error::allocation)?;
-                    target.extend_from_slice(destination);
-                    let target = canonical(&target)?;
-                    if reply
-                        .answers
-                        .iter()
-                        .filter(|record| {
-                            record.class == 1 && record.kind == 5 && record.name == name
-                        })
-                        .any(|record| record.target.as_ref() != Some(&target))
-                    {
-                        return Err(Fault::Authentication.into());
-                    }
-                    let cap = expires(now, ttl).min(dname.expiration);
-                    if matches!(wanted, 5 | 255) {
-                        let record = OwnedRecord {
-                            signed: None,
-                            ttl,
-                            name: copy_slice(name)?,
-                            kind: 5,
-                            class: 1,
-                            expiration: cap,
-                            data: copy_slice(&target)?,
-                            target: Some(target),
-                        };
-                        return Ok((Decision::Answer(vec![record]), cap));
-                    }
-                    return Ok((Decision::Alias(target, cap), cap));
-                }
-                let selected = reply
-                    .answers
-                    .iter()
-                    .filter(|record| {
-                        record.class == 1
-                            && record.name == name
-                            && (record.kind == wanted
-                                || (wanted == 255 && !matches!(record.kind, 41 | 46)))
-                    })
-                    .count();
-                if selected != 0 {
-                    if reply.code != 0 {
-                        return Err(Fault::Authentication.into());
-                    }
-                    let mut records = Vec::new();
-                    records
-                        .try_reserve_exact(selected)
-                        .map_err(Error::allocation)?;
-                    let mut cap = u64::MAX;
-                    for group in groups.iter().filter(|group| {
-                        group.owner == name
-                            && (group.kind == wanted
-                                || (wanted == 255 && !matches!(group.kind, 41 | 46)))
-                            && reply.answers.iter().any(|record| {
-                                record.class == 1
-                                    && record.name == name
-                                    && record.kind == group.kind
-                            })
-                    }) {
-                        let checked = verify(trusted, group, groups, now, backend, workspace)?;
-                        let ttl = wildcard_check(
-                            checked, groups, trusted, now, backend, workspace, work, limits,
-                        )?;
-                        cap = cap.min(expires(now, ttl));
-                        for record in reply.answers.iter().filter(|record| {
-                            record.class == 1 && record.name == name && record.kind == group.kind
-                        }) {
-                            records.push(copy_record(record)?);
-                        }
-                    }
-                    return Ok((Decision::Answer(records), cap));
-                }
-                let alias = reply
-                    .answers
-                    .iter()
-                    .find(|record| record.class == 1 && record.name == name && record.kind == 5)
-                    .or_else(|| {
-                        reply
-                            .answers
-                            .iter()
-                            .filter(|record| {
-                                record.class == 1
-                                    && record.kind == 39
-                                    && record.name != name
-                                    && suffix(name, &record.name)
-                            })
-                            .max_by_key(|record| record.name.len())
-                    });
-                if let Some(alias) = alias {
-                    if reply.code != 0 {
-                        return Err(Fault::Authentication.into());
-                    }
-                    let group = find(groups, &alias.name, alias.kind).ok_or(Fault::Malformed)?;
-                    let checked = verify(trusted, group, groups, now, backend, workspace)?;
-                    let ttl = wildcard_check(
-                        checked, groups, trusted, now, backend, workspace, work, limits,
-                    )?;
-                    let target = alias.target.as_ref().ok_or(Fault::Malformed)?;
-                    if reply
-                        .answers
-                        .iter()
-                        .filter(|record| {
-                            record.class == 1
-                                && record.name == alias.name
-                                && record.kind == alias.kind
-                        })
-                        .any(|record| record.target.as_ref() != Some(target))
-                    {
-                        return Err(Fault::Malformed.into());
-                    }
-                    let target = if alias.kind == 39 {
-                        let split = name
-                            .len()
-                            .checked_sub(alias.name.len())
-                            .ok_or(Fault::Malformed)?;
-                        let mut value = copy_slice(&name[..split])?;
-                        value
-                            .try_reserve_exact(target.len())
-                            .map_err(Error::allocation)?;
-                        value.extend_from_slice(target);
-                        canonical(&value)?
-                    } else {
-                        copy_slice(target)?
-                    };
-                    let cap = expires(now, ttl).min(alias.expiration);
-                    return Ok((Decision::Alias(target, cap), cap));
-                }
-                // A final negative needs both a genuine parent-trusted SOA and
-                // the complete denial proof. Neither an empty packet nor AD is
-                // a security receipt. The SOA's signed RDATA minimum caps cache.
-                let soa = find(groups, &keys.zone, 6).ok_or(Fault::Authentication)?;
-                let checked_soa = verify(trusted, soa, groups, now, backend, workspace)?;
-                if checked_soa.wildcard() {
-                    return Err(Fault::Authentication.into());
-                }
-                let mut ttl = checked_soa.ttl();
-                for data in &soa.records {
-                    let minimum = data
-                        .get(data.len().checked_sub(4).ok_or(Fault::Malformed)?..)
-                        .ok_or(Fault::Malformed)?;
-                    ttl = ttl.min(u32::from_be_bytes(
-                        minimum.try_into().map_err(|_| Fault::Malformed)?,
-                    ));
-                }
-                let proofs = denial_sets(groups, trusted, now, backend, workspace)?;
-                let evidence = denial::Evidence::new(
-                    Name::from_wire(&keys.zone)?,
-                    1,
-                    &proofs,
-                    denial_limits(limits, groups.len()),
-                    work,
-                )?;
-                let question = denial::Question {
-                    name: Name::from_wire(name)?,
-                    kind: wanted,
-                    class: 1,
-                };
-                let proof = if reply.code == 3 {
-                    denial::prove_nxdomain(question, &evidence, backend, work)?
-                } else {
-                    denial::prove_nodata(question, &evidence, backend, work)?
-                };
-                if proof.security() != denial::Security::Secure {
-                    // The chain walk, not a bare flag on an unrelated negative,
-                    // decides whether a real unsigned child may be queried.
-                    return Err(Fault::Authentication.into());
-                }
-                Ok((Decision::Negative, expires(now, ttl.min(proof.ttl()))))
-            },
-        )
-    }
-
-    fn convert(
-        &self,
-        records: Vec<OwnedRecord>,
-        server: SocketAddr,
-        cap: u64,
-    ) -> Result<Vec<Record>, Error> {
-        let now = self.run.now(self.run.bounds.until())?.as_micros();
-        let mut out = Vec::new();
-        out.try_reserve_exact(records.len())
-            .map_err(Error::allocation)?;
-        let mut bytes = 0usize;
-        for record in records {
-            self.run.native(self.run.bounds.hard())?;
-            bytes = bytes
-                .checked_add(record.data.len())
-                .ok_or(Fault::Overflow)?;
-            if out.len() == self.run.shared.limits.records || bytes > self.run.shared.limits.bytes {
-                return Err(Fault::Capacity.into());
+                return Ok(DsResult::NameAbsent);
             }
-            let end = record.expiration.min(cap);
-            let result = Record {
-                origin: Origin::Dns(server.ip()),
-                expiration_time: if end <= now { 0 } else { end },
-                record_type: RecordType::new(u32::from(record.kind)),
-                flags: if end <= now {
-                    RecordFlags::RELATIVE_EXPIRATION
-                } else {
-                    RecordFlags::NONE
-                },
-                data: record.data,
-            };
-            result.as_data().validate_fixed_size()?;
-            out.push(result);
-        }
-        self.run.now(self.run.bounds.until())?;
-        Ok(out)
+            if proof.delegation() {
+                return Ok(DsResult::Insecure(expires(now, proof.ttl())));
+            }
+            Ok(DsResult::NotCut)
+        })
     }
 
     fn fetch<'a>(
@@ -939,12 +637,12 @@ impl Task {
                     .run
                     .resolve(
                         super::Question {
-                            name: copy_slice(&ns)?,
+                            name: Cow::Borrowed(&ns),
                             kind: family,
                             recursion_desired: self.run.shared.limits.bootstrap_recursion_desired,
                         },
-                        copy_slice(bootstrap)?,
-                        vec![0],
+                        Cow::Borrowed(bootstrap),
+                        Cow::Borrowed(&[0]),
                         &mut self.budget,
                         depth + 1,
                         self.run.bounds.until(),
@@ -985,327 +683,6 @@ impl Task {
             self.run.retain(error);
         }
         Ok(addresses)
-    }
-}
-
-// Actual verification calls are guarded independently of network polling. A
-// synchronous backend call cannot be forcibly interrupted; its result is checked
-// against the original native bound before any trust/result is published.
-struct Guard<'a> {
-    run: &'a Run,
-    left: &'a Cell<usize>,
-    backend: Backend,
-}
-impl Guard<'_> {
-    fn before(&self) -> Result<(), Fault> {
-        self.run
-            .now(self.run.bounds.until())
-            .map_err(|error| error.reason())?;
-        let left = self.left.get().checked_sub(1).ok_or(Fault::Capacity)?;
-        self.left.set(left);
-        Ok(())
-    }
-    fn after(&self) -> Result<(), Fault> {
-        self.run
-            .now(self.run.bounds.until())
-            .map(|_| ())
-            .map_err(|error| error.reason())
-    }
-}
-impl core::Crypto for Guard<'_> {
-    fn supports_signature(&self, algorithm: u8) -> bool {
-        self.backend.supports_signature(algorithm)
-    }
-
-    fn supports_digest(&self, algorithm: u8) -> bool {
-        self.backend.supports_digest(algorithm)
-    }
-
-    fn verify(
-        &self,
-        algorithm: u8,
-        key: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), Fault> {
-        self.before()?;
-        self.backend.verify(algorithm, key, message, signature)?;
-        self.after()
-    }
-    fn digest(&self, algorithm: u8, parts: &[&[u8]], output: &mut [u8]) -> Result<usize, Fault> {
-        self.before()?;
-        let size = self.backend.digest(algorithm, parts, output)?;
-        self.after()?;
-        Ok(size)
-    }
-}
-impl denial::Sha1 for Guard<'_> {
-    fn hash(&mut self, input: &[u8], output: &mut [u8; 20]) -> Result<(), Fault> {
-        self.before()?;
-        self.backend.hash(input, output)?;
-        self.after()
-    }
-}
-
-struct Group<'a> {
-    owner: &'a [u8],
-    kind: u16,
-    ttl: u32,
-    records: Vec<&'a [u8]>,
-}
-impl Group<'_> {
-    fn set(&self) -> Result<Rrset<'_>, Error> {
-        Ok(Rrset {
-            owner: Name::from_wire(self.owner)?,
-            kind: self.kind,
-            class: 1,
-            ttl: self.ttl,
-            records: &self.records,
-        })
-    }
-}
-fn groups<'a>(
-    records: impl Iterator<Item = &'a OwnedRecord>,
-    now: u64,
-    maximum: usize,
-) -> Result<Vec<Group<'a>>, Error> {
-    let mut groups: Vec<Group<'a>> = Vec::new();
-    for record in records {
-        if record.class != 1 || record.kind == 41 {
-            continue;
-        }
-        let data = record.signed.as_deref().ok_or(Fault::Malformed)?;
-        if let Some(group) = groups
-            .iter_mut()
-            .find(|group| group.owner == record.name && group.kind == record.kind)
-        {
-            group.ttl = group.ttl.min(ttl(record.expiration, now));
-            if !group.records.contains(&data) {
-                group.records.try_reserve(1).map_err(Error::allocation)?;
-                group.records.push(data);
-            }
-        } else {
-            if groups.len() == maximum {
-                return Err(Fault::Capacity.into());
-            }
-            let mut values = Vec::new();
-            values.try_reserve_exact(1).map_err(Error::allocation)?;
-            values.push(data);
-            groups.try_reserve(1).map_err(Error::allocation)?;
-            groups.push(Group {
-                owner: &record.name,
-                kind: record.kind,
-                ttl: ttl(record.expiration, now),
-                records: values,
-            });
-        }
-    }
-    Ok(groups)
-}
-fn find<'g, 'a>(groups: &'g [Group<'a>], owner: &[u8], kind: u16) -> Option<&'g Group<'a>> {
-    groups
-        .iter()
-        .find(|group| group.owner == owner && group.kind == kind)
-}
-struct Workspace {
-    message: Vec<u8>,
-    record: Vec<u8>,
-    order: Vec<usize>,
-}
-impl Workspace {
-    fn new<'g, 'a: 'g>(
-        groups: impl Iterator<Item = &'g Group<'a>>,
-        maximum: usize,
-    ) -> Result<Self, Error> {
-        let mut message = 0usize;
-        let mut record = 0;
-        let mut count = 0;
-        for group in groups {
-            let mut bytes = 273usize; // longest actual DNS-width RRSIG prefix
-            for data in &group.records {
-                bytes = bytes
-                    .checked_add(group.owner.len() + 10)
-                    .and_then(|bytes| bytes.checked_add(data.len()))
-                    .ok_or(Fault::Overflow)?;
-                record = record.max(data.len());
-            }
-            message = message.max(bytes);
-            count = count.max(group.records.len());
-        }
-        if message > maximum || record > 65535 {
-            return Err(Fault::Capacity.into());
-        }
-        let mut order = Vec::new();
-        order.try_reserve_exact(count).map_err(Error::allocation)?;
-        order.resize(count, 0);
-        Ok(Self {
-            message: zeroes(message)?,
-            record: zeroes(record)?,
-            order,
-        })
-    }
-    fn scratch(&mut self) -> Scratch<'_> {
-        Scratch {
-            message: &mut self.message,
-            record: &mut self.record,
-            order: &mut self.order,
-        }
-    }
-}
-
-fn context<T>(
-    run: &Run,
-    keys: &Keys<'_>,
-    reply: Option<&Reply>,
-    limits: Limits,
-    crypto_left: &Cell<usize>,
-    work: &mut denial::Work,
-    action: impl FnOnce(
-        TrustedKeys<'_>,
-        &[Group<'_>],
-        &mut Workspace,
-        &mut Guard<'_>,
-        &mut denial::Work,
-        u64,
-    ) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let now = run.now(run.bounds.until())?.as_micros();
-    if now >= keys.trust.expires {
-        return Err(Fault::Deadline.into());
-    }
-    let mut key_groups = groups(keys.records.iter(), now, run.shared.limits.records)?;
-    let key_index = key_groups
-        .iter()
-        .position(|group| group.owner == keys.zone && group.kind == 48)
-        .ok_or(Fault::Authentication)?;
-    key_groups[key_index].ttl = key_groups[key_index].ttl.min(ttl(keys.trust.expires, now));
-    let keys_set = &key_groups[key_index];
-    let key_signatures = find(&key_groups, &keys.zone, 46).ok_or(Fault::Authentication)?;
-    let groups = match reply {
-        Some(reply) => groups(
-            reply.answers.iter().chain(&reply.authority),
-            now,
-            run.shared.limits.records,
-        )?,
-        None => Vec::new(),
-    };
-    let mut workspace = Workspace::new(key_groups.iter().chain(&groups), limits.scratch_bytes)?;
-    let mut backend = Guard {
-        run,
-        left: crypto_left,
-        backend: Backend,
-    };
-    let mut anchors = Vec::new();
-    anchors
-        .try_reserve_exact(keys.trust.records.len())
-        .map_err(Error::allocation)?;
-    anchors.extend(keys.trust.records.iter().map(AnchorRecord::borrow));
-    run.native(run.bounds.hard())?;
-    let trusted = core::trust_dnskeys_with_anchors(
-        Name::from_wire(&keys.zone)?,
-        &anchors,
-        keys_set.set()?,
-        key_signatures.set()?,
-        serial(now),
-        &backend,
-        &mut workspace.scratch(),
-    )?;
-    let after = run.now(run.bounds.until())?.as_micros();
-    age(serial(now), serial(after), trusted.ttl())?;
-    let result = action(trusted, &groups, &mut workspace, &mut backend, work, now)?;
-    run.now(run.bounds.until())?;
-    Ok(result)
-}
-fn verify<'a>(
-    keys: TrustedKeys<'a>,
-    group: &'a Group<'a>,
-    groups: &'a [Group<'a>],
-    _now: u64,
-    backend: &Guard<'_>,
-    workspace: &mut Workspace,
-) -> Result<Validated<'a>, Error> {
-    let signatures = find(groups, group.owner, 46).ok_or(Fault::Authentication)?;
-    let actual = backend.run.now(backend.run.bounds.until())?.as_micros();
-    let checked = core::verify_rrset(
-        keys,
-        group.set()?,
-        signatures.set()?,
-        serial(actual),
-        backend,
-        &mut workspace.scratch(),
-    )?;
-    let after = backend.run.now(backend.run.bounds.until())?.as_micros();
-    age(serial(actual), serial(after), checked.ttl())?;
-    Ok(checked)
-}
-fn denial_sets<'a>(
-    groups: &'a [Group<'a>],
-    keys: TrustedKeys<'a>,
-    now: u64,
-    backend: &Guard<'_>,
-    workspace: &mut Workspace,
-) -> Result<Vec<Validated<'a>>, Error> {
-    let count = groups
-        .iter()
-        .filter(|group| matches!(group.kind, 47 | 50))
-        .count();
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(count)
-        .map_err(Error::allocation)?;
-    for group in groups.iter().filter(|group| matches!(group.kind, 47 | 50)) {
-        records.push(verify(keys, group, groups, now, backend, workspace)?);
-    }
-    Ok(records)
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The original trusted keys, clock, proof, crypto and caller scratch/work limits remain explicit independent validation inputs"
-)]
-fn wildcard_check(
-    checked: Validated<'_>,
-    groups: &[Group<'_>],
-    keys: TrustedKeys<'_>,
-    now: u64,
-    backend: &mut Guard<'_>,
-    workspace: &mut Workspace,
-    work: &mut denial::Work,
-    limits: Limits,
-) -> Result<u32, Error> {
-    if !checked.wildcard() {
-        return Ok(checked.ttl());
-    }
-    let records = denial_sets(groups, keys, now, backend, workspace)?;
-    let evidence = denial::Evidence::new(
-        keys.zone(),
-        1,
-        &records,
-        denial_limits(limits, groups.len()),
-        work,
-    )?;
-    let set = checked.set();
-    let proof = denial::positive_wildcard(
-        denial::Question {
-            name: set.owner,
-            kind: set.kind,
-            class: set.class,
-        },
-        &checked,
-        &evidence,
-        backend,
-        work,
-    )?;
-    if proof.security() != denial::Security::Secure {
-        return Err(Fault::Authentication.into());
-    }
-    Ok(checked.ttl().min(proof.ttl()))
-}
-fn denial_limits(limits: Limits, records: usize) -> denial::Limits {
-    denial::Limits {
-        maximum_rrsets: records,
-        maximum_records: records,
-        maximum_rdata_bytes: 65535,
-        maximum_iterations: limits.nsec3_iterations,
     }
 }
 
@@ -1369,26 +746,6 @@ fn referral(
     }
     Ok(Some((next, names, addresses)))
 }
-fn copy_record(record: &OwnedRecord) -> Result<OwnedRecord, Error> {
-    Ok(OwnedRecord {
-        signed: record
-            .signed
-            .as_ref()
-            .map(|value| copy_slice(value))
-            .transpose()?,
-        ttl: record.ttl,
-        name: copy_slice(&record.name)?,
-        kind: record.kind,
-        class: record.class,
-        expiration: record.expiration,
-        data: copy_slice(&record.data)?,
-        target: record
-            .target
-            .as_ref()
-            .map(|value| copy_slice(value))
-            .transpose()?,
-    })
-}
 fn check_ds(raw: &[u8]) -> Result<(), Error> {
     if raw.len() < 4 {
         return Err(Fault::Malformed.into());
@@ -1405,21 +762,8 @@ fn check_ds(raw: &[u8]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn ttl(expires: u64, now: u64) -> u32 {
-    u32::try_from(expires.saturating_sub(now) / 1_000_000).unwrap_or(u32::MAX)
-}
 fn expires(now: u64, ttl: u32) -> u64 {
     now.saturating_add(u64::from(ttl) * 1_000_000)
-}
-fn serial(now: u64) -> u32 {
-    (now / 1_000_000) as u32
-}
-fn age(before: u32, after: u32, lifetime: u32) -> Result<(), Error> {
-    let elapsed = after.wrapping_sub(before);
-    if elapsed >= 0x8000_0000 || elapsed > lifetime {
-        return Err(Fault::Deadline.into());
-    }
-    Ok(())
 }
 fn parent_wire(name: &[u8]) -> Result<&[u8], Error> {
     Name::from_wire(name)?;

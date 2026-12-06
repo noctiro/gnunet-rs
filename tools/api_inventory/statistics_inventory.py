@@ -80,14 +80,14 @@ def document():
         ],
     }
     mappings = {
-        'create': ['gnunet_client::statistics_handle::StatisticsHandle::new', 'gnunet_ipc_unix::handle::StatisticsHandle::from_config'],
-        'destroy': ['gnunet_client::statistics_handle::StatisticsHandle::begin_destroy', 'gnunet_ipc_unix::handle::StatisticsHandle::destroy'],
-        'get': ['gnunet_client::statistics_handle::StatisticsHandle::get', 'gnunet_ipc_unix::handle::StatisticsHandle::get'],
-        'get_cancel': ['gnunet_client::statistics_handle::StatisticsHandle::get_cancel', 'gnunet_ipc_unix::handle::CallbackContext::get_cancel'],
-        'set': ['gnunet_client::statistics_handle::StatisticsHandle::set', 'gnunet_ipc_unix::handle::StatisticsHandle::set'],
-        'update': ['gnunet_client::statistics_handle::StatisticsHandle::update', 'gnunet_ipc_unix::handle::StatisticsHandle::update'],
-        'watch': ['gnunet_client::statistics_handle::StatisticsHandle::watch', 'gnunet_ipc_unix::handle::StatisticsHandle::watch'],
-        'watch_cancel': ['gnunet_client::statistics_handle::StatisticsHandle::watch_cancel', 'gnunet_ipc_unix::handle::CallbackContext::watch_cancel'],
+        'create': ['gnunet_client::statistics_handle::StatisticsHandle::new', 'gnunet_statistics_host::handle::StatisticsHandle::from_config'],
+        'destroy': ['gnunet_client::statistics_handle::StatisticsHandle::begin_destroy', 'gnunet_statistics_host::handle::StatisticsHandle::destroy'],
+        'get': ['gnunet_client::statistics_handle::StatisticsHandle::get', 'gnunet_statistics_host::handle::StatisticsHandle::get'],
+        'get_cancel': ['gnunet_client::statistics_handle::StatisticsHandle::get_cancel', 'gnunet_statistics_host::handle::CallbackContext::get_cancel'],
+        'set': ['gnunet_client::statistics_handle::StatisticsHandle::set', 'gnunet_statistics_host::handle::StatisticsHandle::set'],
+        'update': ['gnunet_client::statistics_handle::StatisticsHandle::update', 'gnunet_statistics_host::handle::StatisticsHandle::update'],
+        'watch': ['gnunet_client::statistics_handle::StatisticsHandle::watch', 'gnunet_statistics_host::handle::StatisticsHandle::watch'],
+        'watch_cancel': ['gnunet_client::statistics_handle::StatisticsHandle::watch_cancel', 'gnunet_statistics_host::handle::CallbackContext::watch_cancel'],
     }
     functions=[]
     for operation,cases in groups.items():

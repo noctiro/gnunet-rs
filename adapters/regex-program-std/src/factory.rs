@@ -1,23 +1,15 @@
 //! Caller-selected actual DHT ownership; no default or successful dummy provider.
 use crate::{Failure, Settings};
-use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution::SharedResolution};
+use gnunet_client_host::EndpointSource;
 use gnunet_regex_server_host::dht::Provider;
-use gnunet_service_runtime::clock::RuntimeClock;
-use std::sync::Arc;
 use tokio::time::Instant;
 /// Post-fork, target-account, active-runtime construction context.
 /// Borrowed storage is outside the provider/Driver and outlives all its debts.
 pub struct Context<'a, S> {
     /// Factory's stable caller-owned instances, slots or process resources.
     pub storage: &'a mut S,
-    /// The actual selected SERVICE configuration, shared by all clients.
-    pub configuration: LiveConfiguration,
-    /// Actual shared Resolver provider; no hidden system resolver is substituted.
-    pub resolution: SharedResolution,
-    /// Original configured DHT endpoint using this same Resolver and clock.
+    /// Original DHT endpoint with the selected configuration, Resolver and clock.
     pub endpoint: EndpointSource,
-    /// Exact original canonical clock authority, not an equivalent fresh source.
-    pub clock: Arc<dyn RuntimeClock>,
     /// First startup native deadline, never renewed by connection attempts.
     pub startup_until: Instant,
     /// Validated finite frontend capacities and phase bounds.

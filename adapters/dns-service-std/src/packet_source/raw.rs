@@ -1,9 +1,9 @@
 //! Raw helper/TUN/capture decoding and reply framing at the physical boundary.
 use super::input::{InputRefusal, OriginalInput, ReplyOwner};
-use crate::packet;
+use crate::{core::OwnedQuery, packet};
 use gnunet_service_runtime::framing::OwnedFrame;
-use gnunet_tun_host::OwnedPacket;
 use gnunet_types::Error as Fault;
+use gnunet_wire::ip::Packet;
 use tokio::time::Instant;
 
 #[derive(Debug, Default)]
@@ -26,12 +26,15 @@ impl Route {
 #[derive(Debug)]
 pub(super) struct Reply {
     tuple: packet::ReplyTuple,
+    #[cfg(dns_raw_sources)]
     pub route: Route,
 }
 impl Reply {
+    #[cfg(any(test, dns_helper_source))]
     pub fn helper(&self, dns: &[u8], capacity: usize) -> Result<OwnedFrame, Fault> {
         self.encode(dns, packet::Framing::Helper, capacity)
     }
+    #[cfg(any(test, windows, feature = "tun-device"))]
     pub fn packet(&self, dns: &[u8], capacity: usize) -> Result<OwnedFrame, Fault> {
         self.encode(dns, packet::Framing::Raw, capacity)
     }
@@ -52,86 +55,52 @@ impl Reply {
         Ok(OwnedFrame::new(std::mem::take(&mut *bytes)))
     }
 }
-enum Layout {
-    Helper,
-    Native { prefix: usize },
-}
 fn decode(
-    storage: OwnedFrame,
-    layout: Layout,
+    parsed: Packet<'_>,
     route: Route,
     received_at: Instant,
 ) -> Result<OriginalInput, InputRefusal> {
-    let parsed = match layout {
-        Layout::Helper => packet::decode_helper_packet(storage.bytes()),
-        Layout::Native { prefix } => storage
-            .bytes()
-            .get(prefix..)
-            .ok_or(Fault::Malformed)
-            .and_then(gnunet_vpn::packet::Packet::parse),
-    }
-    .map_err(InputRefusal::from)?;
     let (query, tuple) = packet::decode_parsed_query(parsed).map_err(|reason| InputRefusal {
         reason,
-        non_dns_udp: parsed.protocol() == gnunet_vpn::packet::UDP
-            && (parsed.ports().is_ok_and(|ports| ports.1 != 53) || parsed.segment().len() < 20),
+        non_dns_udp: packet::is_non_dns_udp(parsed),
     })?;
     if !tuple.raw_scope_supported(route.has_interface_scope()) {
         return Err(Fault::Unsupported.into());
     }
-    let prefix = match layout {
-        Layout::Helper => packet::HELPER_PREFIX,
-        Layout::Native { prefix } => prefix,
-    };
-    let start = prefix
-        .checked_add(parsed.transport_offset())
-        .and_then(|offset| offset.checked_add(8))
-        .ok_or(Fault::Overflow)?;
-    let end = start
-        .checked_add(query.bytes().len())
-        .ok_or(Fault::Overflow)?;
     Ok(OriginalInput::checked(
-        storage,
-        start..end,
-        ReplyOwner::Raw(Reply { tuple, route }),
+        OwnedQuery::copy_from(query)?,
+        ReplyOwner::Raw(Reply {
+            tuple,
+            #[cfg(dns_raw_sources)]
+            route,
+        }),
         received_at,
     ))
 }
+#[cfg(any(test, dns_helper_source))]
 impl OriginalInput {
     pub(crate) fn from_helper(frame: OwnedFrame) -> Result<Self, InputRefusal> {
-        decode(frame, Layout::Helper, Route::None, Instant::now())
+        let received_at = Instant::now();
+        decode(
+            packet::decode_helper_packet(frame.bytes())?,
+            Route::None,
+            received_at,
+        )
     }
 }
-pub(super) fn device(packet: OwnedPacket) -> Result<OriginalInput, InputRefusal> {
+
+/// Parse a TUN receive loan, retaining only the DNS body for later processing.
+#[cfg(any(test, feature = "tun-device"))]
+pub(super) fn device(raw: &[u8]) -> Result<OriginalInput, InputRefusal> {
     let received_at = Instant::now();
-    let prefix = packet.native_bytes().len() - packet.bytes().len();
-    decode(
-        OwnedFrame::new(packet.into_native_bytes()),
-        Layout::Native { prefix },
-        Route::None,
-        received_at,
-    )
+    decode(Packet::parse(raw)?, Route::None, received_at)
 }
+
 #[cfg(windows)]
 pub(super) fn captured(
-    packet: Vec<u8>,
+    packet: Packet<'_>,
     route: gnunet_native::windivert::ReplyAddress,
     received_at: Instant,
 ) -> Result<OriginalInput, InputRefusal> {
-    decode(
-        OwnedFrame::new(packet),
-        Layout::Native { prefix: 0 },
-        Route::Captured(route),
-        received_at,
-    )
-}
-
-#[cfg(test)]
-pub(super) fn native(packet: OwnedFrame, prefix: usize) -> Result<OriginalInput, InputRefusal> {
-    decode(
-        packet,
-        Layout::Native { prefix },
-        Route::None,
-        Instant::now(),
-    )
+    decode(packet, Route::Captured(route), received_at)
 }

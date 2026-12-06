@@ -1,8 +1,4 @@
 //! Real file tests for official include precedence, secret sections and rewrites.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible filesystem tests assert source provenance and actual atomic rewrite outcomes"
-)]
 use gnunet_config::{Configuration, Dirty, Environment, Error, Limits};
 use std::{
     fs, io,

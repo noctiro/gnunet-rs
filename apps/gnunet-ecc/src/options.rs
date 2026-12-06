@@ -99,16 +99,11 @@ impl Arguments {
     }
     pub fn select(&self, c: &Configuration, args: &[Vec<u8>]) -> Result<Settings, Failure> {
         let configured = |name: &[u8]| -> Result<u64, Failure> {
-            Ok(c.get(b"ecc-rust", name)
-                .map(|_| c.get_number(b"ecc-rust", name))
-                .transpose()?
-                .unwrap_or(0))
+            Ok(c.get_optional_number(b"ecc-rust", name)?.unwrap_or(0))
         };
         let timeout = self.timeout.get()?;
         let timeout = if timeout == 0 {
-            c.get(b"ecc-rust", b"TOTAL_TIMEOUT")
-                .map(|_| c.get_time(b"ecc-rust", b"TOTAL_TIMEOUT"))
-                .transpose()?
+            c.get_optional_time(b"ecc-rust", b"TOTAL_TIMEOUT")?
                 .unwrap_or(0)
         } else {
             timeout
@@ -125,9 +120,7 @@ impl Arguments {
             attempts
         };
         let work = c
-            .get(b"ecc-rust", b"WORK_UNITS")
-            .map(|_| c.get_number(b"ecc-rust", b"WORK_UNITS"))
-            .transpose()?
+            .get_optional_number(b"ecc-rust", b"WORK_UNITS")?
             .unwrap_or(32);
         if !(1..=65536).contains(&work) {
             return Err("ECC WORK_UNITS must be 1..=65536".into());

@@ -1,5 +1,5 @@
 //! Selected PROGRAM logger with once-only actual Ready output.
-use crate::{Event, tls::Profile};
+use crate::{Event, Profile};
 use gnunet_program_host::{logging::Logger, policy::Level, service, shared_clock::SharedClock};
 use std::{
     io::{self, Write},
@@ -50,10 +50,7 @@ impl Reports {
             }
             Event::Ready { .. } => {
                 if !self.ready && !self.failed() {
-                    let profile = match self.profile {
-                        Profile::Raw => "quic",
-                        Profile::Http3 => "http3",
-                    };
+                    let profile = self.profile.prefix();
                     let result = (|| {
                         let mut out = io::stdout().lock();
                         writeln!(
@@ -131,10 +128,7 @@ impl Reports {
             writeln!(
                 out,
                 "STOPPED communicator-{} ready-observed={} incoming-lost={} sends-retired={} original-sources=retired remote-delivery=not-claimed metrics={:?} statistics={:?}",
-                match self.profile {
-                    Profile::Raw => "quic",
-                    Profile::Http3 => "http3",
-                },
+                self.profile.prefix(),
                 self.ready,
                 closed.incoming_lost,
                 closed.sends_retired,

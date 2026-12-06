@@ -65,10 +65,6 @@ impl Arena {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "compares the fixed receiver with the canonical all-rotations estimator"
-)]
 fn receives_official_estimator_prefixes_with_one_rotation_of_storage() -> Result<(), Error> {
     let scope = Instance::new();
     let mut arena = Arena::EMPTY;
@@ -140,10 +136,6 @@ fn receives_official_estimator_prefixes_with_one_rotation_of_storage() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "validates leased filter fragments and peer controls across a differential exchange"
-)]
 fn differential_reconciles_both_directions_across_filter_fragments() -> Result<(), Error> {
     let left_scope = Instance::new();
     let right_scope = Instance::new();
@@ -277,10 +269,6 @@ fn differential_reconciles_both_directions_across_filter_fragments() -> Result<(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "checks a stalled filter emits a larger official IBF and obeys the round budget"
-)]
 fn differential_stalled_filter_grows_once_within_admitted_rounds() -> Result<(), Error> {
     let scope = Instance::new();
     let mut arena = Arena::EMPTY;
@@ -342,10 +330,6 @@ fn differential_stalled_filter_grows_once_within_admitted_rounds() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "checks compact staging and exact original send gating"
-)]
 fn initial_frame_uses_caller_storage_until_admission() -> Result<(), Error> {
     assert!(core::mem::size_of::<Session<'static, 'static, &'static [Element<'static>]>>() <= 328);
     let scope = Instance::new();
@@ -379,10 +363,6 @@ fn initial_frame_uses_caller_storage_until_admission() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "checks exact original SEC and two directional full phase transitions"
-)]
 fn complete_full_exchange_preserves_exact_backpressure_and_native_retirement() -> Result<(), Error>
 {
     let overlap = Element {

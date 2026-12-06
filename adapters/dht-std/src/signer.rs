@@ -1,7 +1,7 @@
 //! One original PILS signature and its actual copied-frame retirement debt.
 use crate::own_hello::SignRequest;
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
 use gnunet_dht::network::Job;
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_pils::{
     HelloLimits, Profile,
     client::{

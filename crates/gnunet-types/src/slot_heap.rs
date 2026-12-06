@@ -36,13 +36,25 @@ pub struct Heap {
 }
 
 impl Heap {
+    /// Number of slots with a key in this index.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no indexed slots.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Return the slot with the smallest key, breaking ties by slot index.
     ///
     /// # Panics
     ///
     /// Panics if the supplied table is empty while the heap contains entries.
     pub fn first<T>(&self, rows: &[T], cell: impl FnOnce(&T) -> &Cell) -> Option<usize> {
-        (self.len != 0).then(|| cell(&rows[0]).slot_at_rank as usize)
+        (!self.is_empty()).then(|| cell(&rows[0]).slot_at_rank as usize)
     }
 
     /// Visit indexed slots with parents before children. Return false to skip a subtree.
@@ -74,7 +86,7 @@ impl Heap {
             }
         }
 
-        if self.len != 0 {
+        if !self.is_empty() {
             subtree(&rows[..self.len], 0, &cell, &mut descend);
         }
     }

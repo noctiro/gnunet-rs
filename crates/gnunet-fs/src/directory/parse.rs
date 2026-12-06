@@ -131,9 +131,9 @@ pub enum Status<'a> {
         /// Minimum additional bytes to complete the current known field.
         minimum: usize,
     },
-    /// Grow the parser record arena using replace_buffer, then retry.
+    /// Grow or replace the record arena, then retry the remaining input.
     NeedRecord {
-        /// Total required carry capacity for the current known field.
+        /// Carry capacity needed for the current field, bounded by any known EOF.
         required: usize,
     },
     /// Supply a larger decompression buffer and retry without input advancement.
@@ -191,8 +191,11 @@ enum Phase {
 /// Bounded contiguous whole/incremental parser. The caller carry arena retains
 /// incomplete records; successful event references lend from it and plain scratch.
 /// This parser does no I/O and creates no authenticated source or file tokens.
-pub struct Parser<'a> {
-    carry: &'a mut [u8],
+pub type Parser<'a> = ParserStorage<&'a mut [u8]>;
+
+/// Parser state coupled to the original writable record storage.
+pub struct ParserStorage<B> {
+    carry: B,
     used: usize,
     need: usize,
     uri_len: usize,
@@ -208,26 +211,10 @@ pub struct Parser<'a> {
     tracked: bool,
     work: u64,
 }
-impl<'a> Parser<'a> {
+impl<'a> ParserStorage<&'a mut [u8]> {
     /// Start from the directory magic at absolute offset0.
     pub fn new(carry: &'a mut [u8], limits: Limits, policy: Policy) -> Self {
-        Self {
-            carry,
-            used: 0,
-            need: 12,
-            uri_len: 0,
-            cursor: 0,
-            record_start: 0,
-            extent: None,
-            phase: Phase::Header,
-            limits,
-            policy,
-            entries: 0,
-            root_seen: false,
-            recovered: false,
-            tracked: true,
-            work: 0,
-        }
+        Self::with_storage(carry, limits, policy)
     }
     /// Start at an explicitly caller-asserted entry boundary. This omits root
     /// coverage and always finishes Partial, even if every later entry is valid.
@@ -263,6 +250,67 @@ impl<'a> Parser<'a> {
         parser.tracked = false;
         Ok(parser)
     }
+    /// Replace insufficient carry without losing an unfinished record. Refusal
+    /// preserves both buffers. Returns the former caller buffer on success.
+    pub fn replace_buffer(&mut self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
+        if buffer.len() < self.used {
+            return Err(Error::Capacity);
+        }
+        buffer[..self.used].copy_from_slice(&self.carry[..self.used]);
+        Ok(core::mem::replace(&mut self.carry, buffer))
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl ParserStorage<&mut alloc::vec::Vec<u8>> {
+    fn record_limit(&self, extent: u64) -> usize {
+        self.limits
+            .max_record_bytes
+            .min(usize::try_from(extent).unwrap_or(usize::MAX))
+    }
+
+    pub(super) fn release_oversized_record(&mut self, extent: u64) {
+        if self.carry.capacity() > self.record_limit(extent) {
+            *self.carry = alloc::vec::Vec::new();
+        }
+    }
+
+    pub(super) fn grow_record(&mut self, required: usize, extent: u64) -> Result<(), Error> {
+        let cap = self.record_limit(extent);
+        if required > cap {
+            return Err(Error::Limit);
+        }
+        if required > self.carry.len() {
+            let length = required.checked_next_power_of_two().unwrap_or(cap).min(cap);
+            self.carry
+                .try_reserve_exact(length - self.carry.len())
+                .map_err(|_| Error::Capacity)?;
+            self.carry.resize(length, 0);
+        }
+        Ok(())
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> ParserStorage<B> {
+    pub(super) fn with_storage(carry: B, limits: Limits, policy: Policy) -> Self {
+        Self {
+            carry,
+            used: 0,
+            need: 12,
+            uri_len: 0,
+            cursor: 0,
+            record_start: 0,
+            extent: None,
+            phase: Phase::Header,
+            limits,
+            policy,
+            entries: 0,
+            root_seen: false,
+            recovered: false,
+            tracked: true,
+            work: 0,
+        }
+    }
     /// Exact next absolute byte expected, independent of the local slice index.
     #[must_use]
     pub const fn offset(&self) -> u64 {
@@ -278,15 +326,6 @@ impl<'a> Parser<'a> {
             recovered: self.recovered,
             work: self.work,
         }
-    }
-    /// Replace insufficient carry without losing an unfinished record. Refusal
-    /// preserves both buffers. Returns the former caller buffer on success.
-    pub fn replace_buffer(&mut self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
-        if buffer.len() < self.used {
-            return Err(Error::Capacity);
-        }
-        buffer[..self.used].copy_from_slice(&self.carry[..self.used]);
-        Ok(core::mem::replace(&mut self.carry, buffer))
     }
     fn stage(&self) -> Stage {
         match self.phase {
@@ -315,6 +354,13 @@ impl<'a> Parser<'a> {
         }
         self.charge(bytes)?;
         self.cursor = end;
+        Ok(())
+    }
+    fn append_record(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.advance(bytes.len())?;
+        let end = self.used + bytes.len();
+        self.carry.as_mut()[self.used..end].copy_from_slice(bytes);
+        self.used = end;
         Ok(())
     }
     /// Consume contiguous input until one event, capacity request or input end.
@@ -420,8 +466,8 @@ impl<'a> Parser<'a> {
                         },
                     });
                 }
-                if consumed < segment.bytes.len() {
-                    let byte = segment.bytes[consumed];
+                let input = &segment.bytes[consumed..];
+                if let Some(&byte) = input.first() {
                     if self.used == 0 && byte == 0 {
                         let start = self.cursor;
                         let end = attempt!(next_boundary(start));
@@ -444,20 +490,34 @@ impl<'a> Parser<'a> {
                     if required > self.limits.max_record_bytes {
                         fail!(Error::Limit);
                     }
-                    if required > self.carry.len() {
+                    let capacity = self.carry.as_ref().len();
+                    if required > capacity {
                         return Ok(Progress {
                             consumed,
                             status: Status::NeedRecord { required },
                         });
                     }
-                    attempt!(self.advance(1));
-                    consumed += 1;
-                    self.carry[self.used] = byte;
-                    self.used += 1;
-                    if byte == 0 {
+                    let text_room = self.limits.uri.max_input_bytes - self.used;
+                    // Let append_record report the exact failure for the next
+                    // byte when no work remains.
+                    let work_room = usize::try_from(self.limits.max_work - self.work)
+                        .unwrap_or(usize::MAX)
+                        .max(1);
+                    let scan = input
+                        .len()
+                        .min(capacity - self.used)
+                        .min(self.limits.max_record_bytes - self.used)
+                        .min(work_room)
+                        .min(text_room.saturating_add(1));
+                    // The extra byte at the text limit can only be the terminator.
+                    let terminator = input[..scan].iter().position(|&byte| byte == 0);
+                    let n = terminator.map_or(scan.min(text_room), |at| at + 1);
+                    attempt!(self.append_record(&input[..n]));
+                    consumed += n;
+                    if terminator.is_some() {
                         self.uri_len = self.used - 1;
                         attempt!(self.charge(self.uri_len as u64));
-                        match Uri::parse(&self.carry[..self.uri_len], self.limits.uri) {
+                        match Uri::parse(&self.carry.as_ref()[..self.uri_len], self.limits.uri) {
                             Ok(Uri::Keywords(_)) => fail!(Error::Keyword),
                             Ok(_) => {
                                 self.need =
@@ -484,27 +544,29 @@ impl<'a> Parser<'a> {
                 if self.need > self.limits.max_record_bytes {
                     fail!(Error::Limit);
                 }
-                if self.need > self.carry.len() {
+                let remaining = self.need - self.used;
+                // If the declared record runs past a known EOF, retain only
+                // the bytes that can arrive before reporting truncation.
+                let possible = self.extent.map_or(remaining, |extent| {
+                    remaining.min(usize::try_from(extent - self.cursor).unwrap_or(usize::MAX))
+                });
+                let required = self.used + possible;
+                if required > self.carry.as_ref().len() {
                     return Ok(Progress {
                         consumed,
-                        status: Status::NeedRecord {
-                            required: self.need,
-                        },
+                        status: Status::NeedRecord { required },
                     });
                 }
-                let n = (self.need - self.used).min(segment.bytes.len() - consumed);
-                attempt!(self.advance(n));
-                self.carry[self.used..self.used + n]
-                    .copy_from_slice(&segment.bytes[consumed..consumed + n]);
-                self.used += n;
+                let n = possible.min(segment.bytes.len() - consumed);
+                attempt!(self.append_record(&segment.bytes[consumed..consumed + n]));
                 consumed += n;
                 if self.used == self.need {
                     match self.phase {
                         Phase::Header => {
-                            if &self.carry[..8] != MAGIC {
+                            if &self.carry.as_ref()[..8] != MAGIC {
                                 fail!(Error::Magic);
                             }
-                            let length = word(self.carry, 8) as usize;
+                            let length = word(self.carry.as_ref(), 8) as usize;
                             if length > self.limits.metadata.max_coded_bytes {
                                 fail!(Error::Metadata(metadata::Error::Limit));
                             }
@@ -513,7 +575,7 @@ impl<'a> Parser<'a> {
                             self.phase = Phase::Root;
                         }
                         Phase::Length => {
-                            let length = word(self.carry, self.uri_len + 1) as usize;
+                            let length = word(self.carry.as_ref(), self.uri_len + 1) as usize;
                             if length > self.limits.metadata.max_coded_bytes {
                                 fail!(Error::Metadata(metadata::Error::Limit));
                             }
@@ -550,7 +612,7 @@ impl<'a> Parser<'a> {
         }
         let root = matches!(self.phase, Phase::RootReady);
         let md_start = if root { 12 } else { self.uri_len + 5 };
-        let raw = &self.carry[md_start..self.used];
+        let raw = &self.carry.as_ref()[md_start..self.used];
         let declared = if raw.len() >= 12 {
             word(raw, 8) as usize
         } else {
@@ -567,7 +629,7 @@ impl<'a> Parser<'a> {
             });
         }
         attempt!(self.charge(declared as u64));
-        let raw = &self.carry[md_start..self.used];
+        let raw = &self.carry.as_ref()[md_start..self.used];
         let decoded = metadata::decode(
             raw,
             plain,
@@ -596,7 +658,7 @@ impl<'a> Parser<'a> {
                 metadata: md,
             }
         } else {
-            let raw_uri = &self.carry[..self.uri_len];
+            let raw_uri = &self.carry.as_ref()[..self.uri_len];
             self.entries += 1;
             Event::Entry(Entry {
                 range: RangeRef {

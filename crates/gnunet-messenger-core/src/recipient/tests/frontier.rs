@@ -5,38 +5,24 @@ fn draft<'id>(
     core: &mut Core<'id>,
     room: Room<'id>,
     source: Source<'id>,
-    peer: &SecretKey,
     id: &ShortHash,
     body: Body<'_>,
-) -> Result<(Binding<'id>, SensitiveBuffer<8192>), Error> {
+) -> Result<Binding<'id>, Error> {
     let operation = core.prepare_peer(source, *id, body, 100, 10_000)?;
     let work = core
         .take_service_signing_work(room)?
         .ok_or(Fault::NotReady)?;
     assert_eq!(work.binding.operation(), operation);
-    let bytes = signed(
-        peer,
-        &work.sender,
-        &work.previous,
-        Body::decode(work.kind, work.body.expose(), PROFILE)?,
-        work.timestamp,
-    )?;
-    Ok((work.binding, bytes))
+    Ok(work.binding)
 }
 
 fn commit<'id>(
     core: &mut Core<'id>,
     room: Room<'id>,
     binding: Binding<'id>,
-    bytes: &[u8],
+    key: &SecretKey,
 ) -> Result<Hash, Error> {
-    core.complete_signature(
-        binding,
-        OwnedBytes::copy_from(bytes)?,
-        padding::Decode::Absent,
-        100,
-    )
-    .map_err(|rejected| rejected.error)?;
+    complete_test_signature(core, binding, key, 100)?;
     let hash = core.service_commit_signature(binding, 100)?;
     core.retire_operation(binding.operation())?;
     drain(core, room)?;
@@ -62,31 +48,24 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
     )?;
     // Both original drafts precede either native signature result, so neither
     // signed predecessor can be retargeted to the other's eventual commit.
-    let (connection_binding, connection_bytes) = draft(
+    let connection_binding = draft(
         &mut service,
         room,
         signer,
-        &peer,
         &peer_id,
         Body::Connection {
             amount: 3,
             flags: 1,
         },
     )?;
-    let (peer_binding, peer_bytes) = draft(
+    let peer_binding = draft(
         &mut service,
         room,
         signer,
-        &peer,
         &peer_id,
         Body::Peer { peer: &peer_id },
     )?;
-    let connection = commit(
-        &mut service,
-        room,
-        connection_binding,
-        connection_bytes.expose(),
-    )?;
+    let connection = commit(&mut service, room, connection_binding, &peer)?;
     let row = service.rooms.get(room.slot)?;
     let node = row
         .history
@@ -94,7 +73,7 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
     assert!(node.auth.is_some() && node.complete && node.frontier_applied);
     assert!(node.semantic_applied && row.queues.peers.is_empty());
     assert_eq!(row.history.frontier(), &[connection]);
-    let announcement = commit(&mut service, room, peer_binding, peer_bytes.expose())?;
+    let announcement = commit(&mut service, room, peer_binding, &peer)?;
     assert_eq!(
         service.service_room_ring(room)?.local_connection(),
         Some(ServiceConnection::default())
@@ -106,7 +85,11 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
     let mut client_instance = Instance::new();
     let mut client = Core::new(&mut client_instance, Mode::Client, limits(), PROFILE)?;
     let address = open(&mut client, &local)?;
-    for bytes in [peer_bytes.expose(), connection_bytes.expose()] {
+    for hash in [announcement, connection] {
+        let bytes = service
+            .message(room, &hash)?
+            .original()
+            .ok_or(Fault::NotReady)?;
         client
             .receive_owned(
                 address.1,
@@ -114,7 +97,7 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
                     epoch: [0; 64],
                     flags: 8,
                     requested: false,
-                    sender_hash: Some(gnunet_crypto::hash512(&peer_id)),
+                    sender_hash: Some(gnunet_hash::hash512(&peer_id)),
                     context: None,
                 },
                 OwnedBytes::copy_from(bytes)?,
@@ -154,11 +137,10 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
     drain(&mut service, room)?;
     let merge = service.service_merge(room)?.ok_or(Fault::NotReady)?;
     assert_eq!(merge.previous, announcement);
-    let (binding, bytes) = draft(
+    let binding = draft(
         &mut service,
         room,
         signer,
-        &peer,
         &peer_id,
         Body::Merge {
             first_epoch: &merge.first_epoch,
@@ -166,7 +148,7 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
             previous: &merge.previous,
         },
     )?;
-    let merged = commit(&mut service, room, binding, bytes.expose())?;
+    let merged = commit(&mut service, room, binding, &peer)?;
     assert!(service.service_merge(room)?.is_none());
     let state = service.service_state(room)?;
     assert_eq!((state.previous, state.epoch), (merged, merged));
@@ -177,6 +159,10 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
     };
     assert_eq!(binding.operation(), operation);
     client.write_progress(binding, frame.expose().len(), true)?;
+    let bytes = service
+        .message(room, &merged)?
+        .original()
+        .ok_or(Fault::NotReady)?;
     client
         .receive_owned(
             address.1,
@@ -184,10 +170,10 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
                 epoch: merged,
                 flags: 8,
                 requested: false,
-                sender_hash: Some(gnunet_crypto::hash512(&peer_id)),
+                sender_hash: Some(gnunet_hash::hash512(&peer_id)),
                 context: None,
             },
-            OwnedBytes::copy_from(bytes.expose())?,
+            OwnedBytes::copy_from(bytes)?,
         )
         .map_err(|rejected| rejected.error)?;
     client.on_notification(

@@ -29,7 +29,7 @@ nonzero and representable by the native monotonic clock.
 | `HELLO_FRAME_BYTES`, `ADDRESS_BYTES`, `MAX_ADDRESSES` | HELLO parsing and address extents |
 | `BODY_BYTES`, `HTTP_WIRE_BYTES` | Decoded download body and original wire bytes |
 | `HTTP_HEADER_BYTES`, `HTTP_HEADERS`, `HTTP_FRAMES`, `HTTP_PROBES` | HTTP parsing, framing and address-probe work |
-| `JSON_BYTES`, `RETAINED_PUBLICATION_BYTES` | JSON and retained publication storage |
+| `JSON_BYTES`, `RETAINED_PUBLICATION_BYTES` | JSON body limit and total capacity of current and in-flight body allocations. Both must fit `{"hellos":[]}`. |
 | `STORE_BYTES` | Qualified learned-metadata snapshot body |
 
 ## Time and wire profiles

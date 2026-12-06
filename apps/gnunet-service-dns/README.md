@@ -1,19 +1,13 @@
 # gnunet-service-dns
 
-The DNS interception service composes the bounded interception engine, native
-client IPC, DNSSTUB, STATISTICS and one explicitly selected packet source.
-The shared foreground runs on Linux, macOS, Windows and FreeBSD. Unix uses the
-bundled privileged helper. Windows selects WFP, WinDivert or a manually routed
-Wintun packet source. Linux supports automatic interception
-policy; macOS/FreeBSD provide a delegated
-[PF backend](../../adapters/dns-service-std/PF.md). The macOS system extension
-and iOS app extension use the same DNS foreground and official IPC.
-Open work is tracked in [implementation status](../../IMPLEMENTATION_STATUS.md).
+Runs DNS interception and official client IPC. Select a packet source below,
+or use the [PF configuration](../../adapters/dns-service-std/PF.md) on macOS
+and FreeBSD.
 
 ## Configuration and startup
 
-Standard SERVICE options include `-c/--config`, `-d/--daemonize`, help, version
-and logging. `[dns]` selects service listeners, ACLs, interface addresses and
+See [SERVICE startup](../../adapters/program-std/README.md#service-startup)
+for shared options. `[dns]` selects listeners, ACLs, interface addresses and
 `SKIP_ROUTING_SETUP`. On Unix, `[dns-rust] HELPER_BINARY` selects an absolute
 helper executable. Otherwise `gnunet-helper-dns` resolves through
 `[PATHS] SUID_BINARY_PATH` or the installation's libexec directory. Windows
@@ -30,42 +24,14 @@ zone for sending and response matching.
 gnunet-service-dns -c node.conf
 ```
 
-Unix startup captures inherited descriptors before other resources, prepares
-TCP/adopted listeners before configured identity changes, and creates local
-listeners under that identity. Windows startup captures native activation,
-checks configured identity and uses the qualified parent readiness channel.
-Detachment precedes runtime resources and stop subscriptions.
-
-On Unix, the helper receives the official six arguments and MQ214/TUN_PI framing.
-Process creation and local pipe writes do not acknowledge interception setup
-or TUN delivery. The READY line identifies the packet source and this
-unacknowledged interception boundary.
+`READY` identifies the packet source. Starting a Unix helper does not confirm
+that its interception rules are active.
 
 ## Apple DNS providers
 
-Build `gnunet-dns-proxy` with the `macos-dns-proxy` feature for macOS 15+.
-The OS launches its `GNUnetDNSProxyProvider` class; this executable is not a
-replacement invocation of the ordinary service CLI. UDP flows use the shared
-DNS phases, while TCP flows use a bounded byte relay with independent half-close.
-Provider UDP and TCP upstreams use Network.framework.
-UDP peer readiness and submitted sends have fixed monotonic bounds; a failed or
-busy peer leaves other configured resolver attempts eligible for normal retry.
-
-For macOS, set `GNUNET_CONFIG` in
-`NEDNSProxyProviderProtocol.providerConfiguration` to a readable absolute
-configuration filename. Installation defaults load from
-`Contents/Resources/share/gnunet/config.d`. The
-[iOS SDK](../../platform/ios/README.md) hosts the same service in an app
-extension on iOS and iPadOS 18 or newer.
-
-Provider startup preserves the OS process identity and environment. Omit
-`[dns] USER` and configure listeners and their access policy for the provider
-identity. Set `[statistics] DISABLE = YES` when no STATISTICS service is
-available.
-
-See [provider packaging and configuration](macos/README.md) for the Rust bundle
-helpers, containing application's explicit management commands, native resource
-settings, app-group mapping and deployment boundaries.
+Deploy the [macOS system extension](macos/README.md) or the
+[Apple SDK app extension](../../platform/apple/README.md#dns-proxy-provider).
+Both use the [shared provider settings](../../adapters/dns-config-std/README.md#apple-provider-settings).
 
 ## Linux helper routing
 
@@ -119,6 +85,7 @@ original-socket mechanism.
 capture with the original bound DNSSTUB sockets. Run the service with access
 to the device. The default device ACL grants this access to LocalSystem.
 Neither WinDivert nor Wintun DLL configuration applies to WFP.
+WFP and WinDivert do not read the TUN interface name or addresses.
 
 ```ini
 [dns]
@@ -131,12 +98,9 @@ WINDOWS_BACKEND = WFP
 `NATIVE_OPEN_TIMEOUT` bounds initial and replacement device open and START.
 It defaults to `5 s`. Replacement starts after the old native file has closed.
 
-The service tracks native completion separately from submission. Stopping
-revokes capture before relinquishing the reserved sockets. See the
-[Windows WFP adapter](../../adapters/wfp-dns-std/README.md) for the local device
-and [implementation status](../../IMPLEMENTATION_STATUS.md) for qualification.
-The [driver package and operator commands](../../platform/windows/wfp-driver/README.md#package-preparation)
-cover persistent metadata, native retirement and the separate service lifecycle.
+See the [driver package and operator commands](../../platform/windows/wfp-driver/README.md#package-preparation)
+for installation and lifecycle, and the [WFP adapter](../../adapters/wfp-dns-std/README.md)
+for the local device contract.
 
 ### WinDivert
 
@@ -156,16 +120,9 @@ SKIP_ROUTING_SETUP = NO
 WINDIVERT_DLL = C:\GNUnet\WinDivert.dll
 ```
 
-The filter captures outbound IPv4/IPv6 UDP destination-port 53 queries.
-DNSSTUB exclusively binds and retains its original upstream ports before filter
-creation; those ports are excluded to prevent recursive capture of `DNS_EXIT`
-queries. A failed original socket stops admission rather than opening an
-unexcluded replacement. Reply metadata stays bound to its captured request,
-original session and observed inbound interface identity. A stale route refuses
-only its query; fresh captures can use a newly observed interface. An expired
-injection is canceled and retains its original completion loan within a fixed
-retirement bound, without replaying the old reply. See [capture ownership](../../adapters/native-std/WINDIVERT.md)
-for finite queues, asynchronous loans and uncertain teardown.
+WinDivert captures outbound IPv4 and IPv6 UDP port 53 traffic and excludes
+the service's upstream sockets. See [capture ownership](../../adapters/native-std/WINDIVERT.md)
+for reply and teardown behavior.
 
 ## Windows manually routed interface
 
@@ -176,8 +133,8 @@ power-of-two ring capacity, default 128 KiB per direction.
 
 `WINTUN_MODE=create` creates the requested `[dns] IFNAME`, configures both address
 families, sets each IP family's MTU and raises administrative state.
-`WINTUN_MODE=existing` opens the named adapter unchanged; addresses, MTUs and
-routing remain with its administrator. Neither mode acknowledges IPv6 DAD or
+`WINTUN_MODE=existing` uses only `IFNAME` to open the adapter; addresses, MTUs
+and routing remain with its administrator. Neither mode acknowledges IPv6 DAD or
 remote reachability. The original provider/session and GUID/LUID identity remain
 owned through packet I/O and shutdown.
 
@@ -204,19 +161,7 @@ original pre-listen protection. TCP uses the configured IP ACL.
 
 ## Resource ownership and shutdown
 
-The [shared host](../../adapters/dns-service-std/README.md) owns client queues,
-packet transports and resolver requests. Native stop control and the selected
-Reporter feed the same foreground. Logger failure stops new work.
-
-Shutdown closes local admission and drives the original packet source, DNS
-upstream and STATISTICS producer within one fixed native grace interval. Provider
-shutdown also drains TCP relays and native callback resource leases before
-fulfilling the original OS stop obligation.
-Failed waits retain the original child; exit status, wait errors, native stop errors,
-forced termination and pending frame prefixes remain separate observations.
-Native device-close errors are retained synchronously, including early report
-conversion. Native whole-packet submissions are distinct from helper pipe writes.
-Unconfirmed process retirement or control cleanup fails the service.
-
-Ready/stopped output and diagnostics use synchronous output. Network deadlines
-do not preempt an operating-system output call.
+Shutdown retires the packet source, upstream requests and STATISTICS. Provider
+shutdown also drains TCP relays and native callbacks. The service reports a
+failure if it cannot confirm helper retirement or capture cleanup. See the
+[host lifecycle](../../adapters/dns-service-std/README.md#process-ownership-and-shutdown).

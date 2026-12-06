@@ -1,8 +1,4 @@
 //! Directory framing, actual inline CHKs and caller-storage refusal controls.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify directory wire and refusal contracts"
-)]
 use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey};
 use gnunet_fs::{
     Content, Namespace, Uri,
@@ -214,6 +210,46 @@ fn all_small_chunk_sizes_preserve_root_uris_names_and_metadata() -> TestResult {
 }
 
 #[test]
+fn uri_prefix_stops_at_the_exact_work_or_length_limit() -> TestResult {
+    let bytes = b"abcdef\0";
+    for limits in [
+        dir::Limits {
+            max_work: 4,
+            ..Default::default()
+        },
+        dir::Limits {
+            uri: gnunet_fs::Limits {
+                max_input_bytes: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    ] {
+        let mut carry = [0; 16];
+        let mut parser = Parser::from_boundary(&mut carry, 0, limits, Policy::default())?;
+        let result = parser.feed(
+            Segment {
+                base: 0,
+                bytes,
+                final_extent: Some(bytes.len() as u64),
+            },
+            &mut [],
+            &mut md::NoCodec,
+        );
+        assert!(matches!(
+            result,
+            Err(dir::Failure {
+                consumed: 4,
+                at: 4,
+                stage: dir::Stage::Uri,
+                error: Error::Limit,
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn boundary_padding_and_long_records_are_real_not_synthetic_geometry() -> TestResult {
     let root = raw(&[])?;
     let uri = content(0).uri();
@@ -294,8 +330,10 @@ fn split_record_reads_match_contiguous_wire_bytes() -> TestResult {
     assert_eq!(&whole[..expected.len()], expected.as_slice());
     assert_eq!(whole[expected.len()], 0x63);
     for offset in [
+        0,
         7,
         12 + root_bytes.len() - 5,
+        block / 2,
         block - 5,
         body - 5,
         2 * block - 5,
@@ -309,6 +347,13 @@ fn split_record_reads_match_contiguous_wire_bytes() -> TestResult {
         assert_eq!(&range[..n], &expected[offset..offset + n]);
         assert!(range[n..].iter().all(|&byte| byte == 0x63));
     }
+    assert_eq!(plan.read_at(0, &mut [])?, 0);
+    let mut beyond = [0x63; 19];
+    assert_eq!(
+        plan.read_at(expected.len() as u64 + 1, &mut beyond),
+        Err(Error::Input)
+    );
+    assert_eq!(beyond, [0x63; 19]);
     Ok(())
 }
 
@@ -360,13 +405,58 @@ fn known_final_truncation_identifies_header_uri_length_and_metadata_without_oob(
 }
 
 #[test]
+fn known_short_header_only_requests_carry_for_the_bytes_that_can_arrive() -> TestResult {
+    let mut initial = [];
+    let mut carry = [0; 6];
+    let mut parser = Parser::new(&mut initial, dir::Limits::default(), Policy::default());
+    let first = Segment {
+        base: 0,
+        bytes: &dir::MAGIC[..4],
+        final_extent: Some(6),
+    };
+    let result = parser.feed(first, &mut [], &mut md::NoCodec)?;
+    assert_eq!(result.consumed, 0);
+    assert!(matches!(result.status, Status::NeedRecord { required: 6 }));
+    parser.replace_buffer(&mut carry)?;
+    let result = parser.feed(first, &mut [], &mut md::NoCodec)?;
+    assert_eq!(result.consumed, 4);
+    assert!(matches!(result.status, Status::NeedMore { .. }));
+    assert!(matches!(
+        parser.feed(
+            Segment {
+                base: 4,
+                bytes: &dir::MAGIC[4..6],
+                final_extent: None,
+            },
+            &mut [],
+            &mut md::NoCodec,
+        ),
+        Err(dir::Failure {
+            consumed: 2,
+            at: 6,
+            stage: dir::Stage::Header,
+            error: Error::Truncated,
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn record_capacity_retry_preserves_partial_uri_and_emits_once() -> TestResult {
     let root = raw(&[])?;
-    let data = build(&root, &[(content(2).uri(), raw(&[item(4, b"abc")])?)])?;
+    let uri = content(2).uri();
+    let data = build(&root, &[(uri, raw(&[item(4, b"abc")])?)])?;
     let mut tiny = [0; 12];
     let mut medium = [0; 25];
     let mut enough = vec![0; data.len()];
-    let mut parser = Parser::new(&mut tiny, dir::Limits::default(), Policy::default());
+    let limits = dir::Limits {
+        uri: gnunet_fs::Limits {
+            max_input_bytes: uri.encoded_len()?,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut parser = Parser::new(&mut tiny, limits, Policy::default());
     let mut pos = 0;
     let p = parser.feed(
         Segment {
@@ -402,7 +492,8 @@ fn record_capacity_retry_preserves_partial_uri_and_emits_once() -> TestResult {
         &mut md::NoCodec,
     )?;
     pos += p.consumed;
-    assert!(matches!(p.status, Status::NeedRecord { .. }));
+    assert!(matches!(p.status, Status::NeedRecord { required: 26 }));
+    assert_eq!(p.consumed, 25);
     let retained = parser.offset();
     parser.replace_buffer(&mut enough)?;
     assert_eq!(parser.offset(), retained);
@@ -707,6 +798,23 @@ fn ksk_rejects_while_size_work_and_segment_limits_are_typed() -> TestResult {
 }
 
 #[test]
+fn inline_metadata_window_uses_the_serialized_entry_prefix() -> TestResult {
+    let uri = content(1).uri();
+    let prefix = dir::PreparedEntry::prefix_bytes(uri)?;
+    let boundary = content::BLOCK_BYTES - prefix;
+    assert_eq!(dir::inline_metadata_window(uri, boundary)?, 0..=boundary);
+    assert_eq!(
+        dir::inline_metadata_window(uri, boundary + 1)?,
+        boundary + 1..=boundary + content::BLOCK_BYTES
+    );
+    assert_eq!(
+        dir::inline_metadata_window(uri, usize::MAX),
+        Err(Error::Overflow)
+    );
+    Ok(())
+}
+
+#[test]
 fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone() -> TestResult {
     for size in [0, 1, 32767, 32768, 32769, 65535, 65536, 65537] {
         let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
@@ -733,7 +841,7 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
         let expected = encoder.content().ok_or(Error::Input)?;
         let hint = dir::InlineHint {
             index: 0,
-            item: item(174, &bytes),
+            item: item(md::GNUNET_FULL_DATA, &bytes),
         };
         let verified = dir::verify_inline(
             hint,
@@ -746,7 +854,11 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
         )?;
         assert_eq!(verified.bytes(), bytes);
         assert_eq!(verified.content(), expected);
-        assert_eq!(verified.item().kind, 174);
+        assert_eq!(verified.item().kind, md::GNUNET_FULL_DATA);
+        assert_eq!(
+            dir::inline_content_size(expected),
+            (size <= 65_536).then_some(size)
+        );
         assert_eq!(
             dir::automatic_inline_fits(expected.uri(), verified, 100, 101)?,
             size > 0 && size <= 65536

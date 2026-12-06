@@ -11,7 +11,7 @@ use gnunet_native::transparent_dns::{
         UnqualifiedDatagram,
     },
 };
-use gnunet_service_runtime::{framing::OwnedFrame, readiness::RegisteredIo};
+use gnunet_service_runtime::readiness::RegisteredIo;
 use std::{
     collections::VecDeque,
     io,
@@ -30,7 +30,7 @@ mod recovery;
 mod topology;
 use output::{Output, RegisteredReply};
 use probes::{Lane, Probes};
-use recovery::{Observed, Refresh, Restart};
+use recovery::{Candidate, Observed, Refresh, Restart, ValidatedCandidate};
 use topology::IngressWatch;
 
 const REPLY_SOCKETS: usize = 32;
@@ -130,25 +130,12 @@ struct Open {
 }
 
 impl Open {
-    fn start(
-        watch: IngressWatch,
-        mut ingress: Ingresses,
-        families: TransparentFamilies,
-        port: TransparentPort,
-        bypass_mark: NonZeroU32,
-    ) -> io::Result<Self> {
-        ingress.namespace().require(watch.namespace())?;
-        if !ingress.has_active() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no configured transparent DNS ingress",
-            ));
-        }
+    fn activate(candidate: ValidatedCandidate, bypass_mark: NonZeroU32) -> io::Result<Self> {
+        let (mut ingress, watch, listeners) = candidate.into_parts();
         let mut replies = VecDeque::new();
         replies
             .try_reserve_exact(REPLY_SOCKETS)
             .map_err(io::Error::other)?;
-        let listeners = Listeners::bind(&ingress, families, port)?;
         let probes = Probes::launch(ingress.take_probe_worker()?)?;
         Ok(Self {
             listeners,
@@ -224,7 +211,7 @@ enum State<'id> {
     },
     Restarting(Restart),
     Validating {
-        candidate: Box<Active<'id>>,
+        candidate: Box<Candidate>,
         until: std::time::Instant,
     },
     Closed,
@@ -252,8 +239,9 @@ impl<'id> Transparent<'id> {
         if reservations.sockets().len() == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let until = std::time::Instant::now() + recovery::OUTAGE_LIMIT;
         let interfaces = Arc::new(interfaces.0);
-        let observed = Observed::startup(Arc::clone(&interfaces)).await?;
+        let observed = Observed::startup(Arc::clone(&interfaces), until).await?;
         let namespace = observed.ingress.namespace();
         let mut read_buffer = Vec::new();
         read_buffer
@@ -261,13 +249,9 @@ impl<'id> Transparent<'id> {
             .map_err(io::Error::other)?;
         read_buffer.resize(core::MAX_DNS_BYTES, 0);
 
-        let open = Open::start(
-            observed.watch,
-            observed.ingress,
-            families,
-            port,
-            bypass_mark,
-        )?;
+        let candidate = Candidate::bind(observed, families, port)?;
+        let candidate = candidate.startup(&interfaces, until).await?;
+        let open = Open::activate(candidate, bypass_mark)?;
         let marks = BypassMarks::apply(
             reservations.sockets().map(AsFd::as_fd),
             namespace,
@@ -336,6 +320,9 @@ impl<'id> Transparent<'id> {
             return Poll::Pending;
         };
         let open = &mut active.open;
+        if open.watch.backlogged() {
+            return Poll::Pending;
+        }
         if active.received.is_some() {
             let receipt = ready!(open.probes.poll(cx, Lane::Input));
             let Some(PendingInput {
@@ -350,14 +337,10 @@ impl<'id> Transparent<'id> {
                 Ok(admitted) => admitted,
                 Err(error) => return Poll::Ready(SourceEvent::Refused(error.into())),
             };
-            let input = OwnedFrame::copy_from(&self.read_buffer[..length])
-                .map(|frame| {
-                    OriginalInput::checked(
-                        frame,
-                        0..length,
-                        ReplyOwner::Transparent(admitted),
-                        received_at,
-                    )
+            let input = crate::core::Query::decode(&self.read_buffer[..length])
+                .and_then(crate::core::OwnedQuery::copy_from)
+                .map(|query| {
+                    OriginalInput::checked(query, ReplyOwner::Transparent(admitted), received_at)
                 })
                 .map_err(input::InputRefusal::from);
             return Poll::Ready(SourceEvent::Input(input));

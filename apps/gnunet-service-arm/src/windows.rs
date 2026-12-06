@@ -1,14 +1,14 @@
 //! Fresh native Windows capture, console policy and normal ARM SERVICE entry.
-use super::{Failure, complete};
+use super::{Failure, SERVICE_FAILURE, complete};
 use gnunet_arm_service_host::service::Activation;
 use gnunet_program_host::{
     logging::Logger,
-    program::Environment,
+    program::{Environment, PreparationIo},
     service::{self, Preparation},
     shared_clock::SharedClock,
 };
 use gnunet_service_startup::ParentRole;
-use std::{io, process::ExitCode};
+use std::{process::ExitCode, sync::Arc};
 
 pub(super) fn run() -> Result<ExitCode, Failure> {
     #[expect(
@@ -19,22 +19,20 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
     let captured = unsafe { gnunet_service_startup::capture_from_environment() }?;
     let clock = SharedClock::native(128)?;
     let mut logger = Logger::new(b"arm", std::process::id(), true)?;
+    let project = Arc::new(gnunet_config::ProjectData::default());
     let selected = match service::prepare(
         b"arm",
-        &gnunet_config::ProjectData::default(),
+        &project,
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
             return Ok(if successful {
                 ExitCode::SUCCESS
             } else {
-                ExitCode::FAILURE
+                ExitCode::from(SERVICE_FAILURE)
             });
         }
     };
@@ -56,6 +54,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         .unwrap_or_default();
     let result = gnunet_arm_service_host::service::run(gnunet_arm_service_host::service::Startup {
         selected: &selected,
+        project,
         activation,
         parent: captured.parent_control,
         clock: &clock,

@@ -4,19 +4,22 @@
 mod connection;
 
 use crate::identity::KeyLease;
-use connection::{Client, Step};
+use connection::{Client, OUTPUT_CLASS, Output, Step, process_request, renewal_credit};
 use gnunet_pils::{Action, SharedService};
 use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
-    clock::RuntimeClock,
+    clock::{AbsoluteTime, Deadline, RuntimeClock},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits},
+    framing::{Accounting, Budget, Framed, Limits as FrameLimits},
     readiness::ReadySlots,
     service::{Listener, PeerAddress, ServiceOptions},
 };
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::{Frame, MessageType, message_type as mt};
+use gnunet_wire::official::{
+    Frame, MAX_MESSAGE_SIZE, MessageType, SharedFrame,
+    pils::{DecodedRequest, SIGN_RESULT_LEN},
+};
 use std::{
     alloc::Layout,
     collections::VecDeque,
@@ -27,15 +30,14 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::{Zeroize, Zeroizing};
 /// Local explicit resource bounds; none are new protocol fields.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Maximum admitted physical streams, including subscribers making no requests.
     pub clients: usize,
-    /// Maximum input/output frame bytes, through the official65535 limit.
+    /// Maximum input/output frame bytes, through the official frame limit.
     pub frame_bytes: usize,
-    /// Per-stream retained immutable output records and bytes.
+    /// Ordinary retained output per stream. A queued renewal adds one bounded frame.
     pub output: Budget,
     /// Shared public canonical-address scratch bytes.
     pub address_bytes: usize,
@@ -48,18 +50,22 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             clients: 64,
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             output: Budget {
                 frames: 8,
-                bytes: 262140,
+                bytes: 4 * MAX_MESSAGE_SIZE,
             },
-            address_bytes: 65535,
+            address_bytes: MAX_MESSAGE_SIZE,
             addresses: 4096,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
 impl Limits {
+    fn announcement_bytes(self) -> usize {
+        self.frame_bytes.min(self.output.bytes)
+    }
+
     fn framing(self) -> FrameLimits {
         FrameLimits {
             frame_bytes: self.frame_bytes,
@@ -74,8 +80,15 @@ impl Limits {
         self.validated_clients().map(drop)
     }
     fn validated_clients(self) -> Result<PackedSlots<Client>, ProtocolError> {
-        self.framing().validate()?;
-        if self.clients == 0 || self.frame_bytes < 104 || self.address_bytes > 65535 {
+        FrameLimits {
+            reserved: renewal_credit(self.announcement_bytes()),
+            ..self.framing()
+        }
+        .validate()?;
+        if self.clients == 0
+            || self.frame_bytes < SIGN_RESULT_LEN
+            || self.address_bytes > MAX_MESSAGE_SIZE
+        {
             return Err(ProtocolError::Capacity);
         }
         let events = self.clients.checked_add(1).ok_or(ProtocolError::Capacity)?;
@@ -209,6 +222,8 @@ pub enum Progress {
         /// Concrete local handling result.
         handled: Handled,
     },
+    /// The retained announcement was re-signed for delivery in each live stream's FIFO.
+    Renewed,
     /// This exact original admitted stream has already been physically closed.
     ClientClosed {
         /// Original stream identity.
@@ -234,10 +249,10 @@ pub struct Report {
     pub rejected: u64,
     /// Actual errors while admitting a stream.
     pub admission_failures: u64,
-    /// Complete registered requests with successful pure actions, including
-    /// locally refused output (which has a separate actual close cause).
+    /// Complete registered requests that produced a pure action. An output
+    /// refusal before key processing does not count as a handled request.
     pub requests: u64,
-    /// Actual address-feed broadcasts produced by the pure owner.
+    /// HELLO publications for existing subscribers, including deferred renewals.
     pub broadcasts: u64,
     /// Actual public-key changes produced by the selected explicit profile.
     pub identity_changes: u64,
@@ -276,7 +291,7 @@ impl Phase {
 
 /// One bounded caller-driven service. No hidden loop, per-peer task or disk I/O.
 /// The native writer lease outlives all physical MQs and the pure secret owner.
-pub struct Host<const H: usize = 65535> {
+pub struct Host<const H: usize = MAX_MESSAGE_SIZE> {
     clients: PackedSlots<Client>,
     ready: ReadySlots,
     root: Option<Root<H>>,
@@ -285,7 +300,6 @@ pub struct Host<const H: usize = 65535> {
     options: ServiceOptions,
     unix: UnixAccess,
     scratch: Vec<u8>,
-    reply: Zeroizing<Vec<u8>>,
     events: VecDeque<Progress>,
     next: u64,
     phase: Phase,
@@ -293,6 +307,7 @@ pub struct Host<const H: usize = 65535> {
     listener_cursor: usize,
     accept: AcceptState,
     wait: Option<Pin<Box<Sleep>>>,
+    renewal: Option<(AbsoluteTime, Deadline)>,
     report: Report,
 }
 fn storage<T>(len: usize) -> Result<Vec<T>, ProtocolError> {
@@ -314,19 +329,14 @@ impl<const H: usize> Host<H> {
         options: ServiceOptions,
         unix: UnixAccess,
     ) -> Result<Self, Error> {
-        let root = Root { service, lease };
+        let mut root = Root { service, lease };
         let clients = limits.validated_clients()?;
-        if root.service.announcement().len() > limits.frame_bytes
-            || root.service.announcement().len() > limits.output.bytes
-        {
-            return Err(ProtocolError::Capacity.into());
-        }
+        root.service
+            .limit_announcement_bytes(limits.announcement_bytes())?;
         root.lease.verify_fence()?;
         let ready = ReadySlots::new(limits.clients)?;
         let mut scratch = storage(limits.address_bytes)?;
         scratch.resize(limits.address_bytes, 0);
-        let mut reply = storage(104)?;
-        reply.resize(104, 0);
         Ok(Self {
             clients,
             ready,
@@ -336,7 +346,6 @@ impl<const H: usize> Host<H> {
             options,
             unix,
             scratch,
-            reply: Zeroizing::new(reply),
             events: VecDeque::new(),
             next: 0,
             phase: Phase::Clients,
@@ -344,6 +353,7 @@ impl<const H: usize> Host<H> {
             listener_cursor: 0,
             accept: AcceptState::default(),
             wait: None,
+            renewal: None,
             report: Report::default(),
         })
     }
@@ -374,17 +384,18 @@ impl<const H: usize> Host<H> {
     }
     fn reserve_admission_events(
         events: &mut VecDeque<Progress>,
-        clients: &PackedSlots<Client>,
+        clients: usize,
+        client_limit: usize,
     ) -> Result<(), ProtocolError> {
         // Admission requires a vacant slot and no outstanding events. Reserve
         // for one request plus one retirement for each client after admission.
-        let required = clients.len() + 2;
+        let required = clients + 2;
         if events.capacity() < required {
             let capacity = events
                 .capacity()
                 .saturating_mul(2)
                 .max(required)
-                .min(clients.limit() + 1);
+                .min(client_limit + 1);
             events
                 .try_reserve_exact(capacity - events.len())
                 .map_err(|_| ProtocolError::Capacity)?;
@@ -403,7 +414,9 @@ impl<const H: usize> Host<H> {
             observe(SocketEvent::Diagnostic(diagnostic));
         }
         let result = (|| -> Result<Option<ClientId>, Error> {
-            let service = &self.root.as_ref().ok_or(ProtocolError::Closed)?.service;
+            if self.root.is_none() {
+                return Err(ProtocolError::Closed.into());
+            }
             if !self.events.is_empty() {
                 return Err(ProtocolError::WouldBlock.into());
             }
@@ -416,23 +429,23 @@ impl<const H: usize> Host<H> {
                 self.report.rejected = self.report.rejected.saturating_add(1);
                 return Ok(None);
             }
-            let slot = self.clients.reserve_slot()?;
-            self.ready.reserve(slot.offset())?;
-            Self::reserve_admission_events(&mut self.events, &self.clients)?;
-            let generation = self.next.checked_add(1).ok_or(ProtocolError::Overflow)?;
             let mut framed = Framed::new(connection, self.limits.framing())?;
+            let now = self.clock.sample().map_err(Error::Clock)?.now;
+            self.renew(now)?;
+            let announcement = self.announcement()?;
+            let clients = self.clients.len();
+            let client_limit = self.clients.limit();
+            let entry = self.clients.reserve_entry()?;
+            let offset = entry.slot().offset();
+            self.ready.reserve(offset)?;
+            Self::reserve_admission_events(&mut self.events, clients, client_limit)?;
+            let generation = self.next.checked_add(1).ok_or(ProtocolError::Overflow)?;
             framed
-                .enqueue_frame(
-                    service.shared_announcement().clone().into(),
-                    (),
-                    Class::Ordinary,
-                )
+                .enqueue_frame(announcement.into(), Output::Ordinary, OUTPUT_CLASS)
                 .map_err(|rejected| rejected.reason)?;
             let id = ClientId(generation);
-            self.clients.insert_reserved_with(|slot| {
-                let wake = self.ready.install(slot.offset())?;
-                Ok::<_, ProtocolError>(Client::new(id, peer, framed, wake))
-            })?;
+            let wake = self.ready.install(offset)?;
+            entry.insert(Client::new(id, peer, framed, wake));
             self.next = generation;
             self.report.admitted = self.report.admitted.saturating_add(1);
             Ok(Some(id))
@@ -442,6 +455,72 @@ impl<const H: usize> Host<H> {
         }
         result
     }
+    fn announcement(&self) -> Result<SharedFrame, ProtocolError> {
+        let service = &self.root.as_ref().ok_or(ProtocolError::Closed)?.service;
+        Ok(service.shared_announcement().clone())
+    }
+    fn broadcast(&mut self, announcement: &SharedFrame) {
+        if !self.clients.is_empty() {
+            self.report.broadcasts = self.report.broadcasts.saturating_add(1);
+        }
+        let mut position = 0;
+        while let Some((target, client)) = self.clients.at_mut(position) {
+            match client.enqueue_announcement(announcement) {
+                Ok(()) => {
+                    self.ready.schedule(target.offset());
+                    position += 1;
+                }
+                Err(error) => self.retire(
+                    target,
+                    CloseCause::Output {
+                        error,
+                        crypto_error: None,
+                    },
+                ),
+            }
+        }
+    }
+    fn renew(&mut self, now: AbsoluteTime) -> Result<bool, ProtocolError> {
+        let service = &mut self.root.as_mut().ok_or(ProtocolError::Closed)?.service;
+        if !service.renew_if_due(now)? {
+            return Ok(false);
+        }
+        self.renewal = None;
+        if !self.clients.is_empty() {
+            self.report.broadcasts = self.report.broadcasts.saturating_add(1);
+            for (slot, client) in self.clients.iter_mut() {
+                client.defer_renewal();
+                self.ready.schedule(slot.offset());
+            }
+        }
+        Ok(true)
+    }
+    fn poll_renewal(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
+        let service = &self.root.as_ref().ok_or(ProtocolError::Closed)?.service;
+        let at = service.renewal_at();
+        if self.clients.is_empty() || at.is_never() {
+            self.renewal = None;
+            return Poll::Pending;
+        }
+        if self.renewal.as_ref().is_none_or(|(bound, _)| *bound != at) {
+            self.renewal = None;
+            let deadline = Deadline::at(Arc::clone(&self.clock), at).map_err(Error::Clock)?;
+            self.renewal = Some((at, deadline));
+        }
+        let (_, deadline) = self.renewal.as_mut().ok_or(ProtocolError::NotReady)?;
+        match Pin::new(deadline).poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(result) => result.map_err(Error::Clock)?,
+        }
+        self.renewal = None;
+        let now = self.clock.sample().map_err(Error::Clock)?.now;
+        if !self.renew(now)? {
+            // The clock rolled back after the deadline observed it. Rearm on the next poll.
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(Progress::Renewed))
+    }
     fn retire(&mut self, slot: PackedSlot, cause: CloseCause) {
         self.ready.remove(slot.offset());
         if let Some(client) = self.clients.remove(slot) {
@@ -450,6 +529,9 @@ impl<const H: usize> Host<H> {
             drop(client);
             self.accept.client_closed();
             self.report.closed = self.report.closed.saturating_add(1);
+            if self.clients.is_empty() {
+                self.renewal = None;
+            }
             // Admission reserved this event even if everyone retires at once.
             self.events
                 .push_back(Progress::ClientClosed { id, peer, cause });
@@ -461,11 +543,11 @@ impl<const H: usize> Host<H> {
         while let Some(slot) = self.clients.last_slot() {
             self.retire(slot, CloseCause::Shutdown);
         }
-        self.reply.as_mut_slice().zeroize();
         // Root declaration order erases the secret service before its fence.
         let retired = self.root.take();
         drop(retired);
         self.wait = None;
+        self.renewal = None;
     }
     fn event(&mut self) -> Result<Progress, Error> {
         self.next_event()
@@ -481,17 +563,14 @@ impl<const H: usize> Host<H> {
         };
         let (id, message, action) = {
             let client = self.clients.get_mut(slot).ok_or(ProtocolError::Stale)?;
-            let frame = client.framed.frame().ok_or(ProtocolError::NotReady)?;
-            let message = Frame::decode(frame)?.header().message_type();
-            let registered = matches!(
-                message,
-                mt::PILS_SIGN_REQUEST
-                    | mt::PILS_FEED_ADDRESSES
-                    | mt::PILS_KEM_DECAPS
-                    | mt::PILS_ECDH
-            );
-            if !registered {
-                if self.options.tolerant {
+            let (bytes, queue) = client
+                .framed
+                .frame_and_send_queue()
+                .ok_or(ProtocolError::NotReady)?;
+            let frame = Frame::decode(bytes)?;
+            let message = frame.header().message_type();
+            let request = match DecodedRequest::decode_frame(frame) {
+                Err(ProtocolError::Unsupported) if self.options.tolerant => {
                     let id = client.id;
                     let _released = client.framed.release_frame();
                     self.report.ignored = self.report.ignored.saturating_add(1);
@@ -501,88 +580,41 @@ impl<const H: usize> Host<H> {
                         handled: Handled::Ignored,
                     });
                 }
-                self.retire(slot, CloseCause::Protocol(ProtocolError::Unsupported));
-                return self.event();
-            }
+                Err(error) => {
+                    self.retire(slot, CloseCause::Protocol(error));
+                    return self.event();
+                }
+                Ok(request) => request,
+            };
             let service = &mut self.root.as_mut().ok_or(ProtocolError::Closed)?.service;
             (
                 client.id,
                 message,
-                service.receive(frame, &mut self.scratch, now, &mut self.reply),
+                process_request(service, request, &mut self.scratch, now, queue),
             )
         };
         if action.is_ok() {
             self.report.requests = self.report.requests.saturating_add(1);
         }
         let handled = match action {
-            Err(error) => {
-                self.reply.as_mut_slice().zeroize();
-                self.retire(slot, CloseCause::Protocol(error));
+            Err(cause) => {
+                self.retire(slot, cause);
                 return self.event();
             }
-            Ok(Action::Reply { len, crypto_error }) => {
+            Ok(Action::Reply { crypto_error, .. }) => {
                 if crypto_error.is_some() {
                     self.report.crypto_failures = self.report.crypto_failures.saturating_add(1);
-                }
-                let queued = self
-                    .clients
-                    .get_mut(slot)
-                    .ok_or(ProtocolError::Stale)?
-                    .framed
-                    .enqueue_copy(&self.reply[..len], (), Class::Ordinary);
-                self.reply.as_mut_slice().zeroize();
-                if let Err(error) = queued {
-                    self.retire(
-                        slot,
-                        CloseCause::Output {
-                            error,
-                            crypto_error,
-                        },
-                    );
-                    return self.event();
                 }
                 Handled::Reply { crypto_error }
             }
             Ok(Action::Broadcast { identity_changed }) => {
-                self.reply.as_mut_slice().zeroize();
-                let announcement = self
-                    .root
-                    .as_ref()
-                    .ok_or(ProtocolError::Closed)?
-                    .service
-                    .shared_announcement()
-                    .clone();
-                let mut position = 0;
-                while let Some((target, client)) = self.clients.at_mut(position) {
-                    let queued = client.framed.enqueue_frame(
-                        announcement.clone().into(),
-                        (),
-                        Class::Ordinary,
-                    );
-                    if let Err(rejected) = queued {
-                        // Removal moves the last live row to this position.
-                        self.retire(
-                            target,
-                            CloseCause::Output {
-                                error: rejected.reason,
-                                crypto_error: None,
-                            },
-                        );
-                    } else {
-                        self.ready.schedule(target.offset());
-                        position += 1;
-                    }
-                }
-                self.report.broadcasts = self.report.broadcasts.saturating_add(1);
+                self.broadcast(&self.announcement()?);
                 if identity_changed {
                     self.report.identity_changes = self.report.identity_changes.saturating_add(1);
                 }
                 Handled::Broadcast { identity_changed }
             }
-            Ok(Action::Unchanged) => {
-                self.reply.as_mut_slice().zeroize();
-                Handled::Unchanged
-            }
+            Ok(Action::Unchanged) => Handled::Unchanged,
         };
         if let Some(client) = self.clients.get_mut(slot) {
             let _released = client.framed.release_frame();
@@ -598,13 +630,15 @@ impl<const H: usize> Host<H> {
         if self.clients.is_empty() {
             return Poll::Pending;
         }
+        let service = &self.root.as_ref().ok_or(ProtocolError::Closed)?.service;
+        let announcement = service.shared_announcement();
         self.ready.begin(cx.waker());
         while let Some(slot) = self.ready.pop().and_then(PackedSlot::from_offset) {
             let Some(client) = self.clients.get_mut(slot) else {
                 continue;
             };
             let id = client.id;
-            let Poll::Ready(step) = client.poll() else {
+            let Poll::Ready(step) = client.poll(announcement) else {
                 continue;
             };
             let result = match step {
@@ -700,6 +734,12 @@ impl<const H: usize> Host<H> {
         } else {
             self.wait = None;
         }
+        if let Poll::Ready(result) = self.poll_renewal(cx) {
+            if result.is_err() {
+                self.close();
+            }
+            return Poll::Ready(result);
+        }
         for phase in [self.phase, self.phase.other()] {
             let progress = match phase {
                 Phase::Clients => self.poll_clients(cx),
@@ -733,8 +773,8 @@ impl<const H: usize> Host<H> {
     }
     /// Wait for one bounded actual action on the caller's current task. Dropping
     /// this future retains every immutable partial RX/TX and original FIFO.
-    /// There is no periodic identity/HELLO task in the active reference service;
-    /// only actual FEEDs generate updates. A deadline limits this wait alone.
+    /// HELLO renewal is driven here while clients are subscribed, without a
+    /// background task. A deadline limits this wait alone.
     pub async fn drive(
         &mut self,
         listeners: &[Listener<'_>],

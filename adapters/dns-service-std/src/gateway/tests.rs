@@ -1,8 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Verify gateway request and resolver ownership after native expiry"
-)]
-
 use super::{Gateway, GatewayLimits, GatewayProgress, requests::tests::query_input};
 use crate::{
     FlowLimits, Limits, PacketSource, Server,

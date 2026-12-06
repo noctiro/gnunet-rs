@@ -116,11 +116,11 @@ impl FileIdentity {
         Self::unix(metadata.dev(), metadata.ino())
     }
     #[cfg(unix)]
-    #[expect(
-        clippy::unnecessary_cast,
-        reason = "Normalize platform-sized dev_t/ino_t exactly as Unix MetadataExt does; either field can already be u64"
-    )]
     pub(crate) fn from_stat(stat: &nix::sys::stat::FileStat) -> Self {
-        Self::unix(stat.st_dev as u64, stat.st_ino as u64)
+        // Match MetadataExt for both signed and unsigned native stat fields.
+        Self::unix(
+            i128::from(stat.st_dev) as u64,
+            i128::from(stat.st_ino) as u64,
+        )
     }
 }

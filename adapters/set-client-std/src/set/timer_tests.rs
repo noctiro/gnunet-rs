@@ -573,7 +573,7 @@ fn completed_response_ends_partial_phase_but_not_original_operation() -> Result<
                     operation == id
                         && actual == epoch
                         && actual.live()
-                        && matches!(&value, crate::ResultValue::AddLocal(element) if element.data == b"original")
+                        && matches!(&value, crate::ResultValue::AddLocal(element) if element.as_element().data == b"original")
                         && terminal.is_none()
                         && owner.operations.len() == 1,
                 )?;

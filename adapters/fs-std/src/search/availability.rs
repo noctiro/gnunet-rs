@@ -496,10 +496,6 @@ impl Terminal {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "State-model tests assert checked accounting while propagating fallible setup"
-)]
 mod tests {
     use super::*;
 

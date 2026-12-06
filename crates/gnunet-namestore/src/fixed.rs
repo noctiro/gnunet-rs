@@ -237,6 +237,7 @@ struct Row<const D: usize> {
     records: Body<D>,
     hint: Option<Hint>,
     serial: u64,
+    withdrawal: Option<core::num::NonZeroU64>,
 }
 
 /// Exact borrowed authoritative row for recovery, raw lookup and persistence.
@@ -252,6 +253,8 @@ pub struct RowRef<'a> {
     pub serial: u64,
     /// Original advisory hint without NUL, if present.
     pub hint: Option<&'a [u8]>,
+    /// Local retention deadline for a prior version's private records.
+    pub withdrawal: Option<core::num::NonZeroU64>,
 }
 
 /// Exclusive caller-owned inventory and its qualified durable serial floor.
@@ -295,7 +298,10 @@ impl<const R: usize, const D: usize> Inventory<R, D> {
         self.live()?;
         dimensions::<R, D>()?;
         let label = scratch.labels.normalize(row.label)?;
-        if label.bytes() != row.label || row.serial == 0 || row.records.count() == 0 {
+        if label.bytes() != row.label
+            || row.serial == 0
+            || row.records.count() == 0 && (row.withdrawal.is_none() || row.hint.is_some())
+        {
             return Err(Error::InvalidInput);
         }
         query::validate_recovered(row.label, row.records)?;
@@ -333,6 +339,7 @@ impl<const R: usize, const D: usize> Inventory<R, D> {
             records,
             hint,
             serial: row.serial,
+            withdrawal: row.withdrawal,
         });
         self.next_serial = self.next_serial.max(next);
         Ok(())
@@ -387,6 +394,7 @@ impl<const R: usize, const D: usize> Inventory<R, D> {
             records: row.records.view()?,
             serial: row.serial,
             hint: row.hint.as_ref().map(Hint::bytes),
+            withdrawal: row.withdrawal,
         })
     }
 }

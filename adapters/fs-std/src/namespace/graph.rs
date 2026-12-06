@@ -109,7 +109,7 @@ impl From<metadata::Error> for Error {
 /// One caller-selected publication to remember after actual local acceptance.
 /// A missing update belongs to untracked publication and is not this type.
 #[derive(Clone, Copy)]
-pub struct Record<'a> {
+pub(crate) struct Record<'a> {
     /// Exact C-string payload; empty is legal, interior NUL is refused.
     pub identifier: &'a [u8],
     /// Exact caller-supplied update, including an explicitly selected empty value.
@@ -118,7 +118,14 @@ pub struct Record<'a> {
     pub uri: Uri<'a>,
     /// Exact complete selected metadata wire artifact, or explicit absence.
     /// This does not assert that unselected source metadata was published.
-    pub metadata: Option<&'a [u8]>,
+    pub metadata: Option<RecordMetadata<'a>>,
+}
+
+/// Metadata selected locally or recovered from an existing publication task.
+#[derive(Clone, Copy)]
+pub(crate) enum RecordMetadata<'a> {
+    Selected(&'a metadata::Plan<'a>),
+    Encoded(&'a [u8]),
 }
 /// The selected original graph store and public namespace. These persisted
 /// coordinates are local binding data, not a native or publication capability.
@@ -361,6 +368,7 @@ pub struct Graph {
     inflater: Inflate,
 }
 impl Graph {
+    #[cfg(feature = "extraction")]
     pub(crate) fn directory_identity(&self) -> std::io::Result<crate::FileIdentity> {
         crate::FileIdentity::of(self.store.directory())
     }
@@ -392,6 +400,7 @@ impl Graph {
     }
     /// Check the original registered directory descriptor before touching its
     /// lock/WAL or performing recovery; then load the same bound namespace graph.
+    #[cfg(feature = "extraction")]
     pub(crate) fn open_registered(
         path: impl AsRef<Path>,
         namespace: [u8; 32],

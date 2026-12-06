@@ -167,14 +167,10 @@ struct Device {
     pub send: AtomicBool,
 }
 impl Device {
-    #[expect(
-        clippy::expect_used,
-        reason = "A poisoned provenance cache is fatal; native loans must never use recovered data to invent interface identity"
-    )]
-    fn route_observations(&self) -> std::sync::MutexGuard<'_, observations::History> {
+    fn route_observations(&self) -> io::Result<std::sync::MutexGuard<'_, observations::History>> {
         self.observations
             .lock()
-            .expect("capture interface observations poisoned")
+            .map_err(|_| io::Error::other("capture interface observations poisoned"))
     }
     pub fn call<T>(&self, operation: impl FnOnce(HANDLE) -> io::Result<T>) -> io::Result<T> {
         let guard = self
@@ -211,10 +207,8 @@ impl Session {
     ///
     /// # Errors
     /// Native query, malformed/oversized table, compartment and clock errors
-    /// leave the previous observations intact.
-    ///
-    /// # Panics
-    /// Panics if the shared interface-observation mutex was poisoned.
+    /// leave the previous observations intact. A poisoned observation cache
+    /// refuses refresh and remains unavailable for route qualification.
     pub fn refresh_routes(&self) -> io::Result<()> {
         if crate::interfaces::compartment() != self.0.compartment {
             return Err(io::Error::new(
@@ -224,7 +218,7 @@ impl Session {
         }
         let (since, identities) = route::interface_snapshot()?;
         let prepared = observations::View::new(since, identities)?;
-        let retired = self.0.route_observations().publish(prepared)?;
+        let retired = self.0.route_observations()?.publish(prepared)?;
         drop(retired);
         Ok(())
     }

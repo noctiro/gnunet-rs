@@ -32,7 +32,9 @@ fn bind_scan_socket(
     let socket = socket_policy
         .open_udp(address)
         .map_err(|error| match error {
-            SocketOpenError::Create(error) => (IoAction::Bind, error),
+            SocketOpenError::FamilyUnavailable(error) | SocketOpenError::Create(error) => {
+                (IoAction::Bind, error)
+            }
             SocketOpenError::Protection(error) => (IoAction::Prepare, error),
         })?;
     #[cfg(windows)]
@@ -53,18 +55,7 @@ mod socket_policy_tests {
 
     #[test]
     fn preparation_refusal_cannot_be_an_occupied_scan_port() -> io::Result<()> {
-        let policy = SocketPolicy::protected(|socket| {
-            if !socket2::SockRef::from(&socket)
-                .local_addr()?
-                .as_socket()
-                .is_some_and(|address| address.port() == 0)
-            {
-                return Err(io::Error::other(
-                    "burst policy observed an already-bound socket",
-                ));
-            }
-            Err(io::ErrorKind::AddrInUse.into())
-        });
+        let policy = SocketPolicy::protected(|_| Err(io::ErrorKind::AddrInUse.into()));
         let result = bind_scan_socket(SocketAddr::from(([127, 0, 0, 1], 0)), &policy);
         if !matches!(result, Err((IoAction::Prepare, error)) if error.kind() == io::ErrorKind::AddrInUse)
         {

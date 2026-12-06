@@ -1,8 +1,5 @@
 # Protocol compatibility
 
-The Rust implementation targets complete interoperability with official GNUnet.
-[Implementation status](../../IMPLEMENTATION_STATUS.md) records open gaps.
-
 ## Reference versions
 
 The [machine-readable policy](compatibility-policy.json) records two distinct
@@ -16,15 +13,10 @@ upstream inputs:
   against a different revision apply only to their named scope, such as the
   [configuration oracle](../../tests/README.md#official-c-comparisons).
 
-Identify the standards and registry revisions that define the affected behavior.
-
-Check both the official source tags and published stable releases before
-qualification. When the source tag differs from the published release, compare
-their public operations, encodings and deployment profiles. Qualify each
-affected profile on the release named in the compatibility claim. When adopting
-a new baseline, update the pin and affected contracts together and requalify
-the changed profiles. Results stay bound to the revision, inputs and scope
-they actually tested.
+Identify the standards and registry revisions that define the behavior. If the
+source tag and stable archive differ, compare their public operations, encodings
+and deployment profiles. Update the pin and changed contracts together. Qualify
+each affected profile on the release named in the compatibility claim.
 
 ## Required external behavior
 
@@ -33,9 +25,9 @@ fields, encodings, cryptography, authentication, state transitions, flow control
 protocol-defined ordering and public artifacts. Cover the complete capabilities
 of the subsystem owners and foundations in [conformance.json](conformance.json),
 including relevant failures, cancellation, reconnection, restart and recovery.
+Rust APIs must expose the required capabilities with defined errors and lifetimes.
 
-A codec or one session covers part of a service or node. Differences between
-specifications and official implementations require an explicit policy. Rust
+Record differences between specifications and official implementations. Rust
 must handle undefined C behavior safely and report failures accurately.
 
 Admission, native writes, remote processing and durable commits are distinct
@@ -50,21 +42,20 @@ typed validators can replace C dynamic plugins; protocol behavior remains the
 external requirement. Reproducing C function signatures, internal callbacks,
 select loops or helper libraries is not required.
 
-Use appropriate Rust ownership, explicit backpressure, bounded memory and safe
-cancellation. Keep protocol-defined timing and observable results while allowing
-different internal retry, batching and scheduling policies. The shared
-[architecture](../../ARCHITECTURE.md) defines dependency and resource boundaries.
+Protocol and service logic ship as Rust. Official C programs and libraries
+serve as references and interoperability peers. The product does not provide
+a drop-in C ABI, use `libgnunet` as a production backend, or add private wire
+modes or migration from earlier Rust state formats.
+
+Rust may change internal retry, batching and scheduling while preserving
+protocol timing and observable results. See [architecture](../../ARCHITECTURE.md)
+for dependency and resource boundaries.
 
 ## Validation and claims
 
-Use focused checks while implementing capabilities, then the required
-interoperability and native-platform profiles. Compile checks, controlled models,
-component comparisons and full service execution retain their separate scopes.
-Documentation or policy changes do not refresh earlier results.
-
-Internal C function coverage helps locate reference behavior. The
-[release criteria](external/RELEASE.md) define required semantic coverage,
-performance measurements and evidence.
+Use the [test guide](../../tests/README.md) for targeted validation and the
+[release criteria](external/RELEASE.md) for qualification. Scope claims to
+the versions, inputs and operations actually tested.
 
 [archive]: https://ftp.gnu.org/gnu/gnunet/gnunet-0.29.0.tar.gz
 [signature]: https://ftp.gnu.org/gnu/gnunet/gnunet-0.29.0.tar.gz.sig

@@ -1,4 +1,5 @@
 //! Independent physical resource partitions and noncloneable reservations.
+use core::fmt;
 use gnunet_types::{Bytes, Error, MessageSlots, Rejected};
 
 /// Independent resource classes; DATA cannot borrow the control reserve.
@@ -21,6 +22,8 @@ pub enum Partition {
     Metadata,
 }
 
+const PARTITION_COUNT: usize = Partition::Metadata as usize + 1;
+
 /// Fresh identity of one live budget, independent of public process identifiers.
 /// Node integrations supply their private entropy-derived instance nonce. Independent live ledgers
 /// must never reuse a nonce; constructing this value alone reserves no storage.
@@ -37,8 +40,8 @@ impl BudgetOwner {
     }
 }
 
-impl core::fmt::Debug for BudgetOwner {
-    fn fmt(&self, output: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for BudgetOwner {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         output.write_str("BudgetOwner(REDACTED)")
     }
 }
@@ -80,9 +83,21 @@ impl PartitionUsage {
 
 /// Complete seven-partition physical cost or capacity. It grants no authority by itself.
 /// Rows follow `Partition`'s declared order. Work/crypto CPU units and airtime remain separate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct PartitionCost {
-    partitions: [PartitionUsage; 7],
+    // Store each dimension contiguously, without a padding word per partition.
+    bytes: [Bytes; PARTITION_COUNT],
+    slots: [MessageSlots; PARTITION_COUNT],
+}
+
+impl fmt::Debug for PartitionCost {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let partitions: [_; PARTITION_COUNT] = core::array::from_fn(|index| self.usage(index));
+        output
+            .debug_struct("PartitionCost")
+            .field("partitions", &partitions)
+            .finish()
+    }
 }
 
 impl Default for PartitionCost {
@@ -94,28 +109,44 @@ impl Default for PartitionCost {
 impl PartitionCost {
     /// No charge in any partition.
     pub const ZERO: Self = Self {
-        partitions: [PartitionUsage::ZERO; 7],
+        bytes: [Bytes(0); PARTITION_COUNT],
+        slots: [MessageSlots(0); PARTITION_COUNT],
     };
     /// A complete explicit profile, in `Partition` declaration order.
-    pub const fn from_partitions(partitions: [PartitionUsage; 7]) -> Self {
-        Self { partitions }
+    pub const fn from_partitions(partitions: [PartitionUsage; PARTITION_COUNT]) -> Self {
+        let mut result = Self::ZERO;
+        let mut index = 0;
+        while index < PARTITION_COUNT {
+            result.set_usage(index, partitions[index]);
+            index += 1;
+        }
+        result
     }
     /// Quote one partition; every other row remains zero.
     pub const fn single(partition: Partition, usage: PartitionUsage) -> Self {
-        let mut partitions = [PartitionUsage::ZERO; 7];
-        partitions[partition as usize] = usage;
-        Self { partitions }
+        let mut result = Self::ZERO;
+        result.set_usage(partition as usize, usage);
+        result
     }
     /// Read one explicitly typed row.
     pub const fn get(self, partition: Partition) -> PartitionUsage {
-        self.partitions[partition as usize]
+        self.usage(partition as usize)
+    }
+    const fn usage(&self, index: usize) -> PartitionUsage {
+        PartitionUsage {
+            bytes: self.bytes[index],
+            slots: self.slots[index],
+        }
+    }
+    const fn set_usage(&mut self, index: usize, usage: PartitionUsage) {
+        self.bytes[index] = usage.bytes;
+        self.slots[index] = usage.slots;
     }
     /// Compose all fourteen dimensions with checked arithmetic and no state changes.
     pub fn checked_add(self, other: Self) -> Result<Self, Error> {
         let mut result = Self::ZERO;
-        for index in 0..7 {
-            result.partitions[index] =
-                self.partitions[index].checked_add(other.partitions[index])?;
+        for index in 0..PARTITION_COUNT {
+            result.set_usage(index, self.usage(index).checked_add(other.usage(index))?);
         }
         Ok(result)
     }
@@ -123,27 +154,29 @@ impl PartitionCost {
     /// This only scales a description; it creates no spending or release authority.
     pub fn checked_mul(self, copies: u32) -> Result<Self, Error> {
         let mut result = Self::ZERO;
-        for index in 0..7 {
-            let usage = self.partitions[index];
-            result.partitions[index] = PartitionUsage {
-                bytes: Bytes(
-                    usage
-                        .bytes
-                        .0
-                        .checked_mul(u64::from(copies))
-                        .ok_or(Error::Overflow)?,
-                ),
-                slots: MessageSlots(usage.slots.0.checked_mul(copies).ok_or(Error::Overflow)?),
-            };
+        for index in 0..PARTITION_COUNT {
+            let usage = self.usage(index);
+            result.set_usage(
+                index,
+                PartitionUsage {
+                    bytes: Bytes(
+                        usage
+                            .bytes
+                            .0
+                            .checked_mul(u64::from(copies))
+                            .ok_or(Error::Overflow)?,
+                    ),
+                    slots: MessageSlots(usage.slots.0.checked_mul(copies).ok_or(Error::Overflow)?),
+                },
+            );
         }
         Ok(result)
     }
     /// Subtract all dimensions; underflow leaves both values unchanged.
     pub fn checked_sub(self, other: Self) -> Result<Self, Error> {
         let mut result = Self::ZERO;
-        for index in 0..7 {
-            result.partitions[index] =
-                self.partitions[index].checked_sub(other.partitions[index])?;
+        for index in 0..PARTITION_COUNT {
+            result.set_usage(index, self.usage(index).checked_sub(other.usage(index))?);
         }
         Ok(result)
     }
@@ -151,21 +184,24 @@ impl PartitionCost {
     pub const fn component_max(self, other: Self) -> Self {
         let mut result = Self::ZERO;
         let mut index = 0;
-        while index < 7 {
-            let a = self.partitions[index];
-            let b = other.partitions[index];
-            result.partitions[index] = PartitionUsage {
-                bytes: Bytes(if a.bytes.0 > b.bytes.0 {
-                    a.bytes.0
-                } else {
-                    b.bytes.0
-                }),
-                slots: MessageSlots(if a.slots.0 > b.slots.0 {
-                    a.slots.0
-                } else {
-                    b.slots.0
-                }),
-            };
+        while index < PARTITION_COUNT {
+            let a = self.usage(index);
+            let b = other.usage(index);
+            result.set_usage(
+                index,
+                PartitionUsage {
+                    bytes: Bytes(if a.bytes.0 > b.bytes.0 {
+                        a.bytes.0
+                    } else {
+                        b.bytes.0
+                    }),
+                    slots: MessageSlots(if a.slots.0 > b.slots.0 {
+                        a.slots.0
+                    } else {
+                        b.slots.0
+                    }),
+                },
+            );
             index += 1;
         }
         result
@@ -173,8 +209,8 @@ impl PartitionCost {
     /// Cover every partition and dimension; no cross-partition borrowing is permitted.
     pub const fn contains(self, other: Self) -> bool {
         let mut index = 0;
-        while index < 7 {
-            if !self.partitions[index].contains(other.partitions[index]) {
+        while index < PARTITION_COUNT {
+            if !self.usage(index).contains(other.usage(index)) {
                 return false;
             }
             index += 1;
@@ -261,10 +297,6 @@ impl PartitionBudget {
     }
     /// Release one original capability. Foreign identity or invalid subtraction returns it intact
     /// and changes no dimension; byte/slot metadata alone cannot authorize a release.
-    #[expect(
-        clippy::result_large_err,
-        reason = "A no-allocator rejection returns the complete noncloneable seven-partition reservation."
-    )]
     pub fn release(&mut self, reservation: Reservation) -> Result<(), Rejected<Reservation>> {
         if reservation.owner != self.owner {
             return Err(Rejected {
@@ -307,10 +339,38 @@ mod tests {
     }
 
     #[test]
+    fn compact_cost_preserves_partition_order_and_both_dimensions() {
+        use core::mem::{align_of, size_of};
+
+        let rows = [
+            (Partition::ReliableRetention, usage(1024, 1)),
+            (Partition::RecordProgress, usage(2048, 2)),
+            (Partition::Receive, usage(4096, 3)),
+            (Partition::ControlReserve, usage(8192, 4)),
+            (Partition::CryptoJobs, usage(16_384, 5)),
+            (Partition::StoreJobs, usage(32_768, 6)),
+            (Partition::Metadata, usage(65_536, 7)),
+        ];
+        let cost = PartitionCost::from_partitions(rows.map(|(_, usage)| usage));
+        for (partition, usage) in rows {
+            assert_eq!(cost.get(partition), usage);
+        }
+
+        let dimensions =
+            size_of::<[Bytes; PARTITION_COUNT]>() + size_of::<[MessageSlots; PARTITION_COUNT]>();
+        assert_eq!(
+            size_of::<PartitionCost>(),
+            dimensions.next_multiple_of(align_of::<PartitionCost>())
+        );
+    }
+
+    #[test]
     fn control_reserve_survives_data_exhaustion() -> Result<(), Error> {
         let owner = BudgetOwner::new([1; 16])?;
-        let mut budget =
-            PartitionBudget::new(owner, PartitionCost::from_partitions([usage(1, 1); 7]));
+        let mut budget = PartitionBudget::new(
+            owner,
+            PartitionCost::from_partitions([usage(1, 1); PARTITION_COUNT]),
+        );
         let data_cost = PartitionCost::single(Partition::RecordProgress, usage(1, 1));
         let data = budget.try_acquire(data_cost)?;
         let control = budget.try_acquire(PartitionCost::single(
@@ -329,21 +389,18 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions verify every insufficient dimension leaves the whole live ledger unchanged."
-    )]
     fn every_partition_byte_or_slot_failure_is_atomic() -> Result<(), Error> {
-        for row in 0..7 {
+        for row in 0..PARTITION_COUNT {
             for dimension in 0..2 {
                 let mut budget = PartitionBudget::new(
                     BudgetOwner::new([2; 16])?,
-                    PartitionCost::from_partitions([usage(10, 2); 7]),
+                    PartitionCost::from_partitions([usage(10, 2); PARTITION_COUNT]),
                 );
-                let original =
-                    budget.try_acquire(PartitionCost::from_partitions([usage(7, 1); 7]))?;
+                let original = budget.try_acquire(PartitionCost::from_partitions(
+                    [usage(7, 1); PARTITION_COUNT],
+                ))?;
                 let before = budget.used();
-                let mut costs = [usage(1, 0); 7];
+                let mut costs = [usage(1, 0); PARTITION_COUNT];
                 costs[row] = if dimension == 0 {
                     usage(4, 0)
                 } else {
@@ -378,13 +435,10 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions distinguish byte/slot overflow from capacity and check no partial writes."
-    )]
     fn composite_overflow_preserves_all_preexisting_reservations() -> Result<(), Error> {
         for dimension in 0..2 {
-            let limit = PartitionCost::from_partitions([usage(u64::MAX, u32::MAX); 7]);
+            let limit =
+                PartitionCost::from_partitions([usage(u64::MAX, u32::MAX); PARTITION_COUNT]);
             let mut budget = PartitionBudget::new(BudgetOwner::new([4; 16])?, limit);
             let amount = if dimension == 0 {
                 usage(u64::MAX, 0)
@@ -395,7 +449,9 @@ mod tests {
                 budget.try_acquire(PartitionCost::single(Partition::Metadata, amount))?;
             let before = budget.used();
             assert!(matches!(
-                budget.try_acquire(PartitionCost::from_partitions([usage(1, 1); 7])),
+                budget.try_acquire(PartitionCost::from_partitions(
+                    [usage(1, 1); PARTITION_COUNT]
+                )),
                 Err(Error::Overflow)
             ));
             assert_eq!(budget.used(), before);
@@ -411,17 +467,18 @@ mod tests {
     #[test]
     fn fixed_owner_multiplication_checks_every_dimension_without_changing_the_quote()
     -> Result<(), Error> {
-        let original = PartitionCost::from_partitions([usage(19, 3); 7]);
+        let original = PartitionCost::from_partitions([usage(19, 3); PARTITION_COUNT]);
         if original.checked_mul(0)? != PartitionCost::ZERO
             || original.checked_mul(1)? != original
-            || original.checked_mul(4)? != PartitionCost::from_partitions([usage(76, 12); 7])
+            || original.checked_mul(4)?
+                != PartitionCost::from_partitions([usage(76, 12); PARTITION_COUNT])
             || PartitionCost::ZERO.checked_mul(u32::MAX)? != PartitionCost::ZERO
         {
             return Err(Error::Conflict);
         }
-        for index in 0..7 {
+        for index in 0..PARTITION_COUNT {
             for amount in [usage(u64::MAX, 0), usage(0, u32::MAX)] {
-                let mut parts = [PartitionUsage::ZERO; 7];
+                let mut parts = [PartitionUsage::ZERO; PARTITION_COUNT];
                 parts[index] = amount;
                 let quote = PartitionCost::from_partitions(parts);
                 if quote.checked_mul(2) != Err(Error::Overflow)
@@ -435,10 +492,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions verify split conservation and foreign capabilities return without mutating either budget."
-    )]
     fn split_transfers_existing_charge_and_foreign_release_returns_it() -> Result<(), Error> {
         let device = PartitionCost::single(Partition::RecordProgress, usage(128, 1));
         let crypto = PartitionCost::single(Partition::CryptoJobs, usage(64, 1));

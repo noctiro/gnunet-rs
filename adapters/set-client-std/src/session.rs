@@ -9,7 +9,7 @@ use gnunet_client_host::{
 };
 use gnunet_service_runtime::{
     clock::RuntimeClock,
-    framing::{self, Class, OwnedFrame, ReadStep},
+    framing::{self, Class, FrameInput, OwnedFrame, ReadStep, ReceiveStorage},
 };
 use gnunet_types::Error as Fault;
 use std::{
@@ -17,6 +17,7 @@ use std::{
     task::{Context, Poll},
     time::Instant,
 };
+
 pub(crate) trait WriteLabel: Copy + Eq {
     fn write_label(self) -> DeadlineWrite;
 }
@@ -67,16 +68,14 @@ pub(crate) enum Step<T: Copy> {
         complete: bool,
         failure: Option<Error>,
     },
-    Frame {
-        epoch: Epoch,
-        bytes: Vec<u8>,
-    },
+    Frame,
     Activity,
     Eof,
 }
 pub(crate) struct Session<T: WriteLabel> {
     source: EndpointSource,
     channel: Channel<Origin<T>>,
+    receive: ReceiveStorage,
     limits: Limits,
     overall: Bounds,
     initial: Option<Bounds>,
@@ -97,6 +96,7 @@ impl<T: WriteLabel> Session<T> {
         initializer: Vec<u8>,
         limits: Limits,
         original: Bounds,
+        receive: ReceiveStorage,
     ) -> Result<Self, Error> {
         limits.validate()?;
         original.check_scoped(source.clock().as_ref(), DeadlineScope::Overall)?;
@@ -124,6 +124,7 @@ impl<T: WriteLabel> Session<T> {
         Ok(Self {
             source,
             channel,
+            receive,
             limits,
             overall: original,
             initial: Some(initial),
@@ -212,12 +213,11 @@ impl<T: WriteLabel> Session<T> {
     }
     #[cfg(test)]
     pub(crate) fn input_state(&self) -> (Option<Bounds>, bool) {
-        (
-            self.input,
-            self.channel
-                .framing()
-                .is_some_and(|framed| framed.frame().is_some()),
-        )
+        (self.input, self.complete_input().is_some())
+    }
+    #[cfg(test)]
+    pub(crate) fn complete_input(&self) -> Option<&[u8]> {
+        self.channel.framing()?.frame()
     }
     pub fn enqueue(
         &mut self,
@@ -285,22 +285,8 @@ impl<T: WriteLabel> Session<T> {
             return Poll::Pending;
         }
         let framed = self.channel.framing_mut().ok_or(Fault::NotReady)?;
-        if let Some(frame) = framed.frame() {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(frame.len())
-                .map_err(|_| Fault::Capacity)?;
-            bytes.extend_from_slice(frame);
-            if !framed.release_frame() {
-                return Poll::Ready(Err(Fault::NotReady.into()));
-            }
-            self.input = None;
-            self.input_bytes = 0;
-            self.read_first = false;
-            return Poll::Ready(Ok(Step::Frame {
-                epoch: self.epoch.clone().ok_or(Fault::NotReady)?,
-                bytes,
-            }));
+        if framed.frame().is_some() {
+            return Poll::Ready(Ok(Step::Frame));
         }
         match framed.poll_read(cx) {
             Poll::Pending => Poll::Pending,
@@ -329,6 +315,24 @@ impl<T: WriteLabel> Session<T> {
                 Poll::Ready(Ok(Step::Activity))
             }
         }
+    }
+
+    /// Consume the original complete input, transferring storage only if the
+    /// receiving protocol needs it.
+    pub(super) fn consume_frame<R>(
+        &mut self,
+        use_frame: impl FnOnce(Epoch, FrameInput<'_>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let epoch = self.epoch.clone().ok_or(Fault::NotReady)?;
+        let framed = self.channel.framing_mut().ok_or(Fault::NotReady)?;
+        framed
+            .consume_frame_input(|input| {
+                self.input = None;
+                self.input_bytes = 0;
+                self.read_first = false;
+                use_frame(epoch, input)
+            })
+            .ok_or(Fault::NotReady)?
     }
     fn write(&mut self, cx: &mut Context<'_>) -> Poll<Result<Step<T>, Error>> {
         match self
@@ -385,7 +389,10 @@ impl<T: WriteLabel> Session<T> {
         }
         self.check()?;
         if self.epoch.is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, self.receive)
+            {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(e)) => Poll::Ready(Err(Error::Client(e))),
                 Poll::Ready(Ok(ConnectionStep::Unavailable(e))) => {
@@ -479,6 +486,7 @@ impl<T: WriteLabel> Session<T> {
         Ok(())
     }
 }
+
 impl<T: WriteLabel> Drop for Session<T> {
     fn drop(&mut self) {
         let _actual = self.retire(true);

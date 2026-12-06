@@ -1,8 +1,4 @@
 //! Independent C-layout and adversarial-boundary checks for official GNUnet wire bytes.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Tests assert independent wire vectors while propagating fixture codec errors"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime, Frame, Frames, MAX_MESSAGE_SIZE, MessageHeader, MessageType, RelativeTime,
@@ -92,6 +88,133 @@ fn framed_stream_preserves_incomplete_and_invalid_suffix_without_false_eof() -> 
     assert_eq!(malformed.remaining(), &[0, 3, 0, 1, 0, 4, 0, 2]);
     assert_eq!(malformed.next(), None);
     assert_eq!(Frames::new(&[]).next(), None);
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn abandoned_prefix_is_erased_before_the_original_frame_is_offered_again() -> Result<(), Error> {
+    use gnunet_wire::official::FrameBuffer;
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    const PREFIX: usize = 4;
+    const WIRE: &[u8] = &[0, 5, 0, 99, 1];
+    let mut original = FrameBuffer::copy_from(WIRE, PREFIX + 2)?;
+    let capacity = original.retained_bytes();
+    let wire_ptr = original.as_ptr();
+    let mut input = original.input();
+
+    assert!(matches!(
+        input.try_take_buffer_with_prefix(PREFIX, capacity, |bytes| {
+            bytes[..PREFIX].fill(0x55);
+            Err::<(), _>(Error::Conflict)
+        }),
+        Err(Error::Conflict)
+    ));
+    let mut wrote_draft = false;
+    let interruption = catch_unwind(AssertUnwindSafe(|| {
+        input.try_take_buffer_with_prefix(PREFIX, capacity, |bytes| -> Result<(), Error> {
+            assert_eq!(bytes[..PREFIX], [0; PREFIX]);
+            bytes[..PREFIX].fill(0xaa);
+            wrote_draft = true;
+            resume_unwind(Box::new("abort prefix"))
+        })
+    }));
+    assert!(interruption.is_err());
+    assert!(wrote_draft);
+    assert_eq!(input.bytes(), WIRE);
+
+    let (frame, ()) = input
+        .try_take_buffer_with_prefix(PREFIX, capacity, |bytes| {
+            assert_eq!(bytes[..PREFIX], [0; PREFIX]);
+            bytes[..PREFIX].fill(0x99);
+            Ok::<_, Error>(())
+        })?
+        .ok_or(Error::NotReady)?;
+    assert!(original.is_empty());
+    assert_eq!(frame[..PREFIX], [0x99; PREFIX]);
+    assert_eq!(&frame[PREFIX..], WIRE);
+    assert_eq!(frame[PREFIX..].as_ptr(), wire_ptr);
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn retained_input_moves_spare_capacity_only_when_it_fits() -> Result<(), Error> {
+    use gnunet_wire::official::FrameBuffer;
+
+    let wire = [0, 5, 0, 1, 0x5a];
+    let prefix = [0xa5, 0xa5];
+    let mut original = Vec::with_capacity(64);
+    original.extend_from_slice(&prefix);
+    original.extend_from_slice(&wire);
+    let mut buffer = FrameBuffer::from(original);
+    let capacity = buffer.retained_bytes();
+    let mut input = buffer.input();
+    input.skip_prefix(prefix.len())?;
+    let original = input.bytes().as_ptr();
+
+    let (compact, reported) = input.try_retain_with(capacity - 1, |bytes, retained| {
+        assert_eq!(bytes, wire);
+        Ok(retained)
+    })?;
+    assert_eq!(compact.bytes(), wire);
+    assert_eq!(compact.retained_bytes(), reported);
+    assert!(compact.retained_bytes() < capacity);
+    assert_ne!(compact.bytes().as_ptr(), original);
+    assert_eq!(input.bytes().as_ptr(), original);
+
+    assert!(matches!(
+        input.try_retain_with(capacity, |bytes, retained| {
+            assert_eq!(bytes.as_ptr(), original);
+            assert_eq!(retained, capacity);
+            Err::<(), _>(Error::Conflict)
+        }),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(input.bytes(), wire);
+    assert_eq!(input.bytes().as_ptr(), original);
+
+    let (retained, (size, reported)) = input.try_retain_with(capacity, |bytes, retained| {
+        Ok((Frame::decode(bytes)?.header().size(), retained))
+    })?;
+    assert_eq!(size, wire.len());
+    assert_eq!(retained.bytes(), wire);
+    assert_eq!(retained.bytes().as_ptr(), original);
+    assert_eq!(retained.retained_bytes(), capacity);
+    assert_eq!(retained.retained_bytes(), reported);
+    assert!(input.bytes().is_empty());
+    assert!(buffer.bytes().is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "shared-frame")]
+#[test]
+fn prepending_moves_bounded_backing_and_resets_the_original_owner() -> Result<(), Error> {
+    use gnunet_wire::official::{FrameBuffer, FrameStorage};
+
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(b"HIDDEN!incoming payload");
+    let mut owner = FrameBuffer::from(bytes);
+    owner.try_set_extent(b"incoming payload".len(), b"HIDDEN!".len())?;
+    let address = owner.as_ptr();
+    let capacity = owner.retained_bytes();
+
+    let copy = FrameStorage::try_prepend(&mut owner.input(), b"OUT", capacity - 1, false)?;
+    assert_eq!(copy.bytes(), b"OUTincoming payload");
+    assert_eq!(owner.as_ptr(), address);
+    assert_eq!(&*owner, b"incoming payload");
+
+    let moved = FrameStorage::try_prepend(&mut owner.input(), b"OUT", capacity, true)?;
+    assert_eq!(moved.retained_bytes(), capacity);
+    assert_eq!(moved.bytes(), b"OUTincoming payload");
+    assert_eq!(moved.bytes()[b"OUT".len()..].as_ptr(), address);
+    assert!(owner.is_empty());
+    assert_eq!(owner.retained_bytes(), 0);
+
+    let mut empty = FrameStorage::from(owner.freeze());
+    assert!(!empty.try_overwrite(b"x"));
+    assert!(empty.try_overwrite(b""));
     Ok(())
 }
 
@@ -209,7 +332,7 @@ fn c_put_vectors_preserve_microseconds_bloom_path_and_sender_signature_order() -
     assert_eq!(put.put_path.len(), 1);
     let element = put.put_path.elements().next().ok_or(Error::NotFound)?;
     assert_eq!(element.signature(), &[0xd8; 64]);
-    assert_eq!(element.predecessor(), &[0xe9; 32]);
+    assert_eq!(element.signer(), &[0xe9; 32]);
     let mut encoded = [0; 412];
     put.encode(&mut encoded)?;
     assert_eq!(&encoded, tracked);
@@ -250,7 +373,7 @@ fn c_result_vector_preserves_opaque_reserved_and_rejects_impossible_path_counts(
             .elements()
             .next()
             .ok_or(Error::NotFound)?
-            .predecessor(),
+            .signer(),
         &[0xe9; 32]
     );
     assert_eq!(
@@ -268,7 +391,7 @@ fn c_result_vector_preserves_opaque_reserved_and_rejects_impossible_path_counts(
             .elements()
             .next()
             .ok_or(Error::NotFound)?
-            .predecessor(),
+            .signer(),
         &[0xfb; 32]
     );
     assert_eq!(result.payload, &[0xde, 0xad, 0xbe, 0xef]);
@@ -421,6 +544,63 @@ fn communicator_string_checks_follow_each_c_handler_contract() -> Result<(), Err
 }
 
 #[test]
+fn communicator_queue_create_encodes_opaque_id_and_borrows_address() -> Result<(), Error> {
+    use gnunet_wire::official::communicator::{QueueCreate, Response};
+
+    let address = b"unix-\xff\x80";
+    let id = [0x80, 0, 0xff, 0x51];
+    let peer = [0x2d; 32];
+    let request = QueueCreate::new(id, peer, address)?;
+    let mut expected = communicator_string_fixture(1206, 40, b"unix-\xff\x80\0");
+    expected[4..8].copy_from_slice(&id);
+    expected[8..40].copy_from_slice(&peer);
+    let n = request.encoded_len();
+    let mut output = vec![0xa5; n + 1];
+    assert_eq!(request.encode(&mut output)?, n);
+    assert_eq!(output[n], 0xa5);
+    let frame = &output[..n];
+    assert_eq!(frame, expected.as_slice());
+    let decoded = QueueCreate::decode(frame)?;
+    assert_eq!(decoded, request);
+    assert!(core::ptr::eq(decoded.address(), &frame[40..n - 1]));
+    assert_eq!(
+        Response::decode(frame)?,
+        Response::Create(id, peer, address)
+    );
+    assert_eq!(QueueCreate::decode(&output), Err(Error::InvalidInput));
+    assert_eq!(QueueCreate::decode(&frame[..n - 1]), Err(Error::Truncated));
+    Ok(())
+}
+
+#[test]
+fn communicator_queue_create_checks_bounds_before_writing() -> Result<(), Error> {
+    use gnunet_wire::official::communicator::QueueCreate;
+
+    let oversized = vec![b'x'; MAX_MESSAGE_SIZE - 40];
+    let id = [0; 4];
+    let peer = [8; 32];
+    let request = QueueCreate::new(id, peer, &oversized[..oversized.len() - 1])?;
+    let mut frame = vec![0xa5; MAX_MESSAGE_SIZE];
+    let (_, short) = frame.split_at_mut(1);
+    assert_eq!(request.encode(short), Err(Error::Capacity));
+    assert!(frame.iter().all(|&byte| byte == 0xa5));
+    assert_eq!(request.encode(&mut frame)?, MAX_MESSAGE_SIZE);
+    assert_eq!(QueueCreate::decode(&frame)?, request);
+
+    assert_eq!(QueueCreate::new(id, peer, &oversized), Err(Error::Overflow));
+    assert_eq!(
+        QueueCreate::new(id, peer, b"tcp-first\0second"),
+        Err(Error::InvalidInput)
+    );
+
+    let request = QueueCreate::new(id, peer, b"")?;
+    let n = request.encode(&mut frame)?;
+    assert_eq!(n, 41);
+    assert_eq!(QueueCreate::decode(&frame[..n])?, request);
+    Ok(())
+}
+
+#[test]
 fn communicator_backchannel_retains_first_byte_string_without_utf8_or_unique_nul_policy()
 -> Result<(), Error> {
     use gnunet_wire::official::communicator::Request;
@@ -446,6 +626,60 @@ fn communicator_backchannel_retains_first_byte_string_without_utf8_or_unique_nul
         *bytes.last_mut().ok_or(Error::Capacity)? = b'x';
         assert!(Request::decode(&bytes).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn communicator_backchannel_can_write_directly_into_reused_storage() -> Result<(), Error> {
+    use gnunet_wire::official::communicator::{
+        BackchannelIncoming, BackchannelRequest, Request, Response,
+    };
+
+    let inner = [0, 4, 0, 71];
+    let peer = [0xe3; 32];
+    let envelope = BackchannelRequest::new(peer, inner.len(), b"udp")?;
+    let request = Request::Backchannel {
+        peer,
+        message: &inner,
+        communicator: b"udp",
+    };
+    let mut expected = communicator_string_fixture(1212, 44, b"udp\0");
+    expected[8..40].copy_from_slice(&peer);
+    expected[40..44].copy_from_slice(&inner);
+    let mut output = [0xa5; 49];
+    assert_eq!(envelope.prepare(&mut output[..47]), Err(Error::Capacity));
+    assert_eq!(output, [0xa5; 49]);
+    assert_eq!(envelope.encoded_len(), expected.len());
+    let (len, body) = envelope.prepare(&mut output)?;
+    assert_eq!(body, [0xa5; 4]);
+    body.copy_from_slice(&inner);
+    assert_eq!(&output[..len], expected);
+    assert_eq!(output[len], 0xa5);
+    output.fill(0xa5);
+    assert_eq!(request.encode(&mut output)?, len);
+    assert_eq!(&output[..len], expected);
+    assert_eq!(output[len], 0xa5);
+
+    let mut incoming = expected;
+    incoming.truncate(44);
+    incoming[..2].copy_from_slice(&44_u16.to_be_bytes());
+    incoming[2..4].copy_from_slice(&1220_u16.to_be_bytes());
+    incoming[4] = 1;
+    let frame = Frame::decode(&incoming)?;
+    let view = BackchannelIncoming::from_frame(frame)?;
+    assert_eq!(view.reserved(), [1, 0, 0, 0]);
+    assert_eq!(view.peer(), peer);
+    assert!(core::ptr::eq(view.message(), &incoming[40..]));
+    assert_eq!(
+        Response::from_frame(frame)?,
+        Response::Backchannel(peer, &inner)
+    );
+    incoming.truncate(43);
+    incoming[..2].copy_from_slice(&43_u16.to_be_bytes());
+    assert_eq!(
+        BackchannelIncoming::from_frame(Frame::decode(&incoming)?),
+        Err(Error::Truncated)
+    );
     Ok(())
 }
 

@@ -5,14 +5,16 @@ mod inventory;
 
 use crate::{
     control::Control,
+    key_output,
     namestore::{
         Client, EncodedSets, EndpointSource, Instance, Limits, Monitor, Operation as Ticket,
         Outcome, Progress, RecordData, RecordFlags, RecordType, Result, SecretKey, Stream,
-        ZoneIterator, ZoneKey, gnsrecord, identity, ipc, orphans, recordline::Buffers,
+        ZoneIterator, ZoneKey, identity, ipc, orphans,
+        record_text::{TextRenderer, ValueParser},
     },
 };
 pub(super) use args::Arguments;
-use gnunet::clients::namestore::Reply;
+use gnunet::{clients::namestore::Reply, gnsrecord_text::Profile};
 use inventory::{Inventory, Names};
 use std::{
     io::{self, Write},
@@ -41,15 +43,16 @@ struct Record {
 
 impl Record {
     fn from_text(
-        codec: &mut Buffers,
+        parser: &mut ValueParser,
         kind: RecordType,
         expiration: u64,
         flags: RecordFlags,
         input: &[u8],
     ) -> Result<Self> {
-        let data = codec.parse_value(kind, std::str::from_utf8(input)?)?;
-        let mut value = storage(data.len())?;
-        value.copy_from_slice(data);
+        let data = parser.parse(kind, std::str::from_utf8(input)?)?;
+        let mut value = Zeroizing::new(Vec::new());
+        value.try_reserve_exact(data.len())?;
+        value.extend_from_slice(data);
         Ok(Self {
             kind,
             expiration,
@@ -433,7 +436,7 @@ async fn maintenance(
     if action != orphans::Action::List {
         return orphans::run_configured(action, owner, display.filter, endpoints, None).await;
     }
-    let mut writer = display::Writer::new(out, &display)?;
+    let mut writer = display::Writer::new(out, &display);
     let mut list = |zone: &SecretKey, label: &[u8], records: ipc::Records<'_>| -> Result<()> {
         if display
             .label
@@ -442,18 +445,10 @@ async fn maintenance(
         {
             return Ok(());
         }
-        let mut encoded = Zeroizing::new([0; 58]);
-        let size = gnsrecord::encode_base32(zone.expose_serialized(), &mut *encoded)?;
-        writer.records(&encoded[..size], label, records)
+        let encoded = key_output::encoded(zone)?;
+        writer.records(&encoded[..], label, records)
     };
     orphans::run_configured(action, owner, display.filter, endpoints, Some(&mut list)).await
-}
-
-fn storage(length: usize) -> Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(Vec::new());
-    bytes.try_reserve_exact(length)?;
-    bytes.resize(length, 0);
-    Ok(bytes)
 }
 
 enum Edit {
@@ -510,14 +505,25 @@ async fn mutate(
                 .await
         }
         Edit::Delete(selector) => {
-            let mut codec = Buffers::new()?;
+            let mut value_match = selector
+                .value
+                .as_ref()
+                .map(|value| {
+                    TextRenderer::new(Profile::NATIVE_255).map(|renderer| (value, renderer))
+                })
+                .transpose()?;
             let mut removed = false;
             for record in records.records().iter() {
                 let record = record?;
                 if !retain_record(label.bytes(), record) {
                     continue;
                 }
-                let selected = matches_selector(&selector, record, &mut codec);
+                let selected = matches_selector(&selector, record)
+                    && value_match.as_mut().is_none_or(|(value, renderer)| {
+                        renderer
+                            .render(record)
+                            .is_ok_and(|text| text.as_bytes() == value.as_slice())
+                    });
                 removed |= selected;
                 if !selected {
                     replacement.push(record);
@@ -537,19 +543,11 @@ fn retain_record(label: &[u8], record: RecordData<'_>) -> bool {
     label == b"@" || record.record_type != RecordType::NICK
 }
 
-fn matches_selector(selector: &Selector, record: RecordData<'_>, codec: &mut Buffers) -> bool {
-    if selector.kind.is_some_and(|kind| kind != record.record_type)
-        || (selector.filter & OMIT_PRIVATE != 0 && record.flags.contains(RecordFlags::PRIVATE))
-        || (selector.filter & INCLUDE_MAINTENANCE == 0
-            && record.flags.contains(RecordFlags::MAINTENANCE))
-    {
-        return false;
-    }
-    selector.value.as_ref().is_none_or(|value| {
-        codec
-            .display_value(record)
-            .is_ok_and(|text| text.as_bytes() == value.as_slice())
-    })
+fn matches_selector(selector: &Selector, record: RecordData<'_>) -> bool {
+    selector.kind.is_none_or(|kind| kind == record.record_type)
+        && (selector.filter & OMIT_PRIVATE == 0 || !record.flags.contains(RecordFlags::PRIVATE))
+        && (selector.filter & INCLUDE_MAINTENANCE != 0
+            || !record.flags.contains(RecordFlags::MAINTENANCE))
 }
 
 async fn show_label(
@@ -571,7 +569,7 @@ async fn show_label(
             label,
             records,
             ..
-        } => display::Writer::new(out, spec)?.records(&owner.name, label.bytes(), records),
+        } => display::Writer::new(out, spec).records(&owner.name, label.bytes(), records),
         ipc::Response::Lookup { found: 0, .. } => Ok(()),
         ipc::Response::Lookup { found, .. } => {
             Err(format!("NAMESTORE lookup returned status {found}").into())
@@ -656,7 +654,7 @@ async fn subscribe(
     };
     let operation = stream.operation();
     let mut hard = Some(session.control.hard());
-    let mut writer = display::Writer::new(out, &spec)?;
+    let mut writer = display::Writer::new(out, &spec);
     let result = async {
         let mut synchronized = false;
         loop {

@@ -1,9 +1,5 @@
 //! Actual native numeric-only calls; no ordinary hostname or external DNS query.
 #![cfg(any(unix, windows))]
-#![expect(
-    clippy::expect_used,
-    reason = "Finite numeric native calls must succeed before inspecting the actual owned result"
-)]
 use gnunet_native::addresses::{Error, Families, Hints, resolve};
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -27,13 +23,13 @@ mod platform {
     }
 }
 #[test]
-fn actual_native_ipv4_uses_exact_arm_hints_and_null_service_port() {
+fn actual_native_ipv4_uses_exact_arm_hints_and_null_service_port() -> Result<(), Error> {
     let hints = Hints::arm(Families::Ipv4Only);
     assert_eq!(hints.family, platform::AF_INET);
     assert_eq!(hints.socket_type, 0);
     assert_eq!(hints.protocol, platform::IPPROTO_TCP);
     assert_eq!(hints.flags, 0);
-    let addresses = resolve(OsStr::new("127.0.0.1"), hints, 64).expect("actual numeric IPv4");
+    let addresses = resolve(OsStr::new("127.0.0.1"), hints, 64)?;
     assert!(!addresses.is_empty());
     assert!(addresses.iter().all(|a| a.family == platform::AF_INET
         && a.address.is_ipv4()
@@ -41,19 +37,20 @@ fn actual_native_ipv4_uses_exact_arm_hints_and_null_service_port() {
         && a.address.ip().is_loopback()
         && (a.protocol == 0 || a.protocol == platform::IPPROTO_TCP)
         && (a.socket_type == 0 || a.socket_type == platform::SOCK_STREAM)));
+    Ok(())
 }
 #[test]
-fn actual_native_family_refusal_does_not_resolve_unspecified_then_filter() {
+fn actual_native_family_refusal_does_not_resolve_unspecified_then_filter() -> Result<(), Error> {
     assert!(matches!(
         resolve(OsStr::new("::1"), Hints::arm(Families::Ipv4Only), 64),
         Err(Error::Resolution { .. })
     ));
-    let addresses =
-        resolve(OsStr::new("::1"), Hints::arm(Families::Any), 64).expect("actual IPv6 numeric");
+    let addresses = resolve(OsStr::new("::1"), Hints::arm(Families::Any), 64)?;
     assert!(addresses.iter().all(|a| a.family == platform::AF_INET6
         && a.address.is_ipv6()
         && a.address.ip().is_loopback()
         && a.address.port() == 0));
+    Ok(())
 }
 #[test]
 fn raw_invalid_bytes_and_nul_are_classified_without_unicode_rewrite() {

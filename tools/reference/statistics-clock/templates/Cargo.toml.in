@@ -10,7 +10,7 @@ gnunet-client = { path = @CLIENT@ }
 gnunet-types = { path = @TYPES@ }
 gnunet-wire = { path = @WIRE@ }
 gnunet-config = { path = @CONFIG@ }
-gnunet-ipc-unix = { path = @IPC@ }
+gnunet-statistics-host = { path = @STATISTICS@ }
 runtime_real = { package = "gnunet-service-runtime", path = @RUNTIME@ }
 client_host_real = { package = "gnunet-client-host", path = @CLIENTHOST@ }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "time", "io-util", "rt"] }

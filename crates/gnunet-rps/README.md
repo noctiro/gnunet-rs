@@ -2,9 +2,13 @@
 
 The `alloc` feature provides a `no_std` GNUnet RPS protocol owner and independent
 client samplers. It implements the active v0.29.1 RPS peer messages through
-`gnunet-wire`, not a private request-for-N protocol. The default main port hash
-and shared-string subgroup KDF belong to the normal host/SDK; the core accepts
-exact public hashes and never substitutes another derivation.
+`gnunet-wire`.
+
+The `alloc` feature enables the sampler and service, which accept injected
+entropy and ranking. The independent `crypto` feature provides `HmacRank`,
+`main_group_hash` and `subgroup_hash` from [gnunet-hash](../gnunet-hash/README.md).
+Both native RPS adapters use these algorithms. For frame codecs alone, use
+`gnunet_wire::official::rps`.
 
 ## Public interface
 
@@ -69,16 +73,5 @@ table in place.
 
 ## Shutdown
 
-Shutdown stops new admission and cancels unadmitted ordinary actions before
-reserving close slots. Original admitted actions and already queued retirements
-remain owned. Capacity can require draining those originals and retrying the
-shutdown call; is_closed does not imply is_quiescent, which also requires no
-remaining live group and no original effect debt.
-
-`peer_closing(group,peer)` holds the original ClosePeer barrier until the host
-has retired every old channel/input/pending frame for that group/peer,
-then completes the original close effect. Discovery and incoming qualification
-return WouldBlock during it; history/reply candidates being retired are skipped.
-Hosts can observe queued retirements through the [effect contract](API.md)
-before polling old native owners. Public hints may start a fresh probe after
-retirement. Wire channel and epoch ownership remain with the CADET client.
+See the [core/host contract](API.md#contract) for effect retirement,
+`peer_closing` and retrying shutdown after `Capacity`.

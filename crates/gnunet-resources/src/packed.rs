@@ -1,6 +1,8 @@
 //! Locally owned rows with reusable slot numbers and packed live values.
+mod fifo;
 mod heap;
 mod order;
+mod queued;
 mod set;
 
 use super::allocation::{
@@ -8,9 +10,11 @@ use super::allocation::{
 };
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
+pub use fifo::{SlotFifo, SlotLinks, SlotRows};
 use gnunet_types::{Error, Rejected};
 pub use heap::PackedSlotHeap;
 use order::{Order, WIDTH};
+pub use queued::{QueuedEntry, QueuedSlots};
 pub use set::PackedSlotSet;
 
 /// Reusable location in a packed table. Keep the owner's separate identity
@@ -102,7 +106,7 @@ pub struct PackedEntry<'a, T> {
     position: NonZeroU32,
 }
 
-impl<T> PackedEntry<'_, T> {
+impl<'a, T> PackedEntry<'a, T> {
     /// The stable location the new row will occupy.
     #[must_use]
     pub const fn slot(&self) -> PackedSlot {
@@ -111,8 +115,25 @@ impl<T> PackedEntry<'_, T> {
 
     /// Publish the new row without allocating or rechecking capacity.
     pub fn insert(self, value: T) -> PackedSlot {
+        self.insert_with_table(value).0
+    }
+
+    /// Publish the row and return the table borrow to update an owner's indexes.
+    pub fn insert_with_table(self, value: T) -> (PackedSlot, &'a mut PackedSlots<T>) {
         self.table.fill_reserved(self.slot, self.position, value);
-        self.slot
+        (self.slot, self.table)
+    }
+
+    /// Construct and publish the row at this entry's fixed location.
+    ///
+    /// # Errors
+    /// If construction fails, the entry is left vacant.
+    pub fn try_insert_with<E>(
+        self,
+        build: impl FnOnce(PackedSlot) -> Result<T, E>,
+    ) -> Result<PackedSlot, E> {
+        let value = build(self.slot)?;
+        Ok(self.insert(value))
     }
 }
 
@@ -135,6 +156,13 @@ impl<T> PackedSlots<T> {
     #[must_use]
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    /// Number of values the packed row allocation can hold, distinct from
+    /// the size or capacity of the stable locator.
+    #[must_use]
+    pub fn row_capacity(&self) -> usize {
+        self.rows.capacity()
     }
 
     /// Number of slot locations through the highest live slot, including holes.
@@ -161,20 +189,10 @@ impl<T> PackedSlots<T> {
         self.rows.len() == self.limit()
     }
 
-    /// Prepare space for one insertion and return the lowest vacant slot.
-    /// The slot and reservation stay valid while no structural change intervenes.
+    /// Prepare capacity and report the current lowest vacant slot. Use
+    /// [`Self::reserve_entry`] to hold the placement through construction.
     pub fn reserve_slot(&mut self) -> Result<PackedSlot, Error> {
-        self.reserve_slot_with_floor(INITIAL_CAPACITY)
-    }
-
-    fn reserve_slot_with_floor(&mut self, floor: usize) -> Result<PackedSlot, Error> {
-        if self.is_full()
-            || self.rows.len() == self.rows.capacity()
-            || !self.order.covers(self.first_vacant)
-        {
-            self.grow_slot_storage(floor)?;
-        }
-        PackedSlot::from_offset(self.first_vacant as usize).ok_or(Error::Capacity)
+        Ok(self.reserve_entry()?.slot())
     }
 
     /// Reserve a row before creating a resource that cannot be returned
@@ -193,13 +211,14 @@ impl<T> PackedSlots<T> {
     /// # Errors
     /// Refuses a full table or failed storage reservation.
     pub fn reserve_entry_with_floor(&mut self, floor: usize) -> Result<PackedEntry<'_, T>, Error> {
-        self.reserve_slot_with_floor(floor)?;
-        let (slot, position) = self.reserved_placement()?;
-        Ok(PackedEntry {
-            table: self,
-            slot,
-            position,
-        })
+        let (slot, position) = match self.reserved_placement() {
+            Ok(placement) => placement,
+            Err(_) => {
+                self.grow_slot_storage(floor)?;
+                self.reserved_placement()?
+            }
+        };
+        Ok(self.entry_at(slot, position))
     }
 
     #[cold]
@@ -217,24 +236,28 @@ impl<T> PackedSlots<T> {
     /// Insert into already allocated capacity. On refusal, return the row
     /// without changing the table or allocating memory.
     pub fn insert_reserved(&mut self, value: T) -> Result<PackedSlot, Rejected<T>> {
-        let (slot, position) = match self.reserved_placement() {
-            Ok(placement) => placement,
-            Err(reason) => return Err(Rejected { value, reason }),
-        };
-        self.fill_reserved(slot, position, value);
-        Ok(slot)
+        match self.reserved_entry() {
+            Ok(entry) => Ok(entry.insert(value)),
+            Err(reason) => Err(Rejected { value, reason }),
+        }
     }
 
-    /// Construct a row with its reserved slot before making it live. The
-    /// constructor is called only after the table has room for that slot.
-    pub fn insert_reserved_with<E: From<Error>>(
-        &mut self,
-        build: impl FnOnce(PackedSlot) -> Result<T, E>,
-    ) -> Result<PackedSlot, E> {
+    /// Claim a vacant entry using storage allocated by an earlier preflight.
+    ///
+    /// # Errors
+    /// Returns `Error::Capacity` if the insertion would require an allocation
+    /// or exceed the table's limit.
+    pub fn reserved_entry(&mut self) -> Result<PackedEntry<'_, T>, Error> {
         let (slot, position) = self.reserved_placement()?;
-        let value = build(slot)?;
-        self.fill_reserved(slot, position, value);
-        Ok(slot)
+        Ok(self.entry_at(slot, position))
+    }
+
+    fn entry_at(&mut self, slot: PackedSlot, position: NonZeroU32) -> PackedEntry<'_, T> {
+        PackedEntry {
+            table: self,
+            slot,
+            position,
+        }
     }
 
     fn reserved_placement(&self) -> Result<(PackedSlot, NonZeroU32), Error> {
@@ -290,14 +313,19 @@ impl<T> PackedSlots<T> {
         first: PackedSlot,
         second: PackedSlot,
     ) -> Option<(&mut T, &mut T)> {
-        let position = |slot: PackedSlot| {
-            Some(self.positions.get(slot.offset()).copied().flatten()?.get() as usize - 1)
-        };
-        let [first, second] = self
-            .rows
-            .get_disjoint_mut([position(first)?, position(second)?])
-            .ok()?;
-        Some((&mut first.value, &mut second.value))
+        let [first, second] = self.get_disjoint_mut([first, second])?;
+        Some((first, second))
+    }
+
+    fn get_disjoint_mut<const N: usize>(&mut self, slots: [PackedSlot; N]) -> Option<[&mut T; N]> {
+        let mut positions = [0; N];
+        for (position, slot) in positions.iter_mut().zip(slots) {
+            *position = self.positions.get(slot.offset()).copied().flatten()?.get() as usize - 1;
+        }
+        self.rows
+            .get_disjoint_mut(positions)
+            .ok()
+            .map(|rows| rows.map(|row| &mut row.value))
     }
 
     /// Remove a row without changing the slots of other rows.
@@ -329,7 +357,8 @@ impl<T> PackedSlots<T> {
     }
 
     /// Remove a row, keeping an empty table's backing allocations only if both
-    /// capacities are within `keep` rows. This preserves every other live slot.
+    /// the row and locator capacities are within `keep` rows. This preserves
+    /// every other live slot.
     pub fn remove_retaining_capacity(&mut self, slot: PackedSlot, keep: usize) -> Option<T> {
         let index = slot.offset();
         let position = self.positions.get_mut(index)?.take()?;
@@ -342,8 +371,9 @@ impl<T> PackedSlots<T> {
             if self.rows.capacity() > keep || self.positions.capacity() > keep {
                 self.clear();
             } else {
+                // Retain the prepared index too. Appending clears old vacancy
+                // marks before making those offsets visible again.
                 self.positions.clear();
-                self.order.reset_inline();
                 self.first_vacant = 0;
             }
         } else {
@@ -478,10 +508,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check circular traversal across removals and a wrap"
-    )]
     fn round_skips_removed_slots_without_revisiting_survivors() -> Result<(), Error> {
         let mut table = PackedSlots::new(5)?;
         let mut slots = Vec::new();
@@ -502,10 +528,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check allocation preflight, abandonment and publication"
-    )]
     fn uncommitted_entry_leaves_the_original_slot_available() -> Result<(), Error> {
         let mut table = PackedSlots::new(1)?;
         let abandoned = table.reserve_entry()?.slot();
@@ -519,10 +541,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check stable lookup after compaction and refusal without reserved storage"
-    )]
     fn removal_preserves_other_slots_and_releases_empty_storage() -> Result<(), Error> {
         let mut table = PackedSlots::new(2)?;
         let refusal = table.insert_reserved(1).err().ok_or(Error::Conflict)?;
@@ -544,10 +562,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check reuse after churn and release after a burst"
-    )]
     fn retain_initial_capacity_reuses_small_storage_but_releases_a_larger_empty_table()
     -> Result<(), Error> {
         let limit = INITIAL_CAPACITY + 1;
@@ -569,10 +583,61 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check storage reclamation and original handle lookup after a burst"
-    )]
+    fn retained_layered_table_reuses_every_slot_after_draining() -> Result<(), Error> {
+        const LIMIT: usize = WIDTH * WIDTH + 3;
+        const VACANCIES: [usize; 3] = [WIDTH - 1, WIDTH, WIDTH * WIDTH];
+        let slot = |index| PackedSlot::from_offset(index).ok_or(Error::Capacity);
+        let mut table = PackedSlots::new(LIMIT)?;
+        table.reserve_entry_with_floor(LIMIT)?;
+        let keep = table.row_capacity().max(table.positions.capacity());
+        for value in 0..LIMIT {
+            table.insert_reserved(value).map_err(|r| r.reason)?;
+        }
+        for index in 0..LIMIT {
+            assert_eq!(
+                table.remove_retaining_capacity(slot(index)?, keep),
+                Some(index)
+            );
+        }
+        assert!(table.is_empty());
+        for value in 0..LIMIT {
+            assert_eq!(
+                table.insert_reserved(value).map_err(|r| r.reason)?,
+                slot(value)?
+            );
+        }
+
+        for index in VACANCIES.into_iter().rev() {
+            assert_eq!(table.remove(slot(index)?), Some(index));
+        }
+        assert_eq!(table.first_slot_from(WIDTH - 1), Some(slot(WIDTH + 1)?));
+        assert_eq!(
+            table.first_slot_from(WIDTH * WIDTH),
+            Some(slot(WIDTH * WIDTH + 1)?)
+        );
+        assert!(
+            table
+                .ordered_from(WIDTH - 1)
+                .map(|(slot, &value)| (slot.offset(), value))
+                .eq((WIDTH - 1..LIMIT)
+                    .filter(|index| !VACANCIES.contains(index))
+                    .map(|index| (index, index)))
+        );
+        for index in (LIMIT - 2..LIMIT).rev() {
+            assert_eq!(table.remove(slot(index)?), Some(index));
+        }
+        assert_eq!(table.extent(), WIDTH * WIDTH);
+        for index in VACANCIES.into_iter().chain(LIMIT - 2..LIMIT) {
+            assert_eq!(
+                table.insert_reserved(index).map_err(|r| r.reason)?,
+                slot(index)?
+            );
+        }
+        assert!(table.is_full());
+        Ok(())
+    }
+
+    #[test]
     fn sparse_reclamation_keeps_live_slots_and_frees_a_retired_locator_tail() -> Result<(), Error> {
         let limit = 32;
         let mut table = PackedSlots::new(limit)?;
@@ -601,10 +666,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check that sparse ordered walks see rows appended into a retired range"
-    )]
     fn reappending_over_retired_holes_restores_ordered_visibility() -> Result<(), Error> {
         let mut table = PackedSlots::new(WIDTH * 2)?;
         let slot = |index| PackedSlot::from_offset(index).ok_or(Error::Capacity);
@@ -636,10 +697,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check reuse and ordered lookup across word, summary and capacity boundaries"
-    )]
     fn vacancies_and_ordered_walks_survive_sparse_churn_across_summary_layers() -> Result<(), Error>
     {
         const LIMIT: usize = 8194;
@@ -655,15 +712,16 @@ mod tests {
             assert_eq!(table.remove(slot(index)?), Some(index), "slot {index}");
         }
         for index in [63, 4096, 8192] {
-            let reserved = table.reserve_slot()?;
+            let entry = table.reserve_entry()?;
+            let reserved = entry.slot();
             assert_eq!(reserved, slot(index)?, "admit the lowest current vacancy");
-            let rejected = table.insert_reserved_with(|_| Err(Error::Cancelled));
+            let rejected = entry.try_insert_with(|_| Err(Error::Cancelled));
             assert_eq!(
                 rejected,
                 Err(Error::Cancelled),
                 "failed build keeps the vacancy"
             );
-            let inserted = table.insert_reserved_with(|_| Ok::<_, Error>(index))?;
+            let inserted = table.reserved_entry()?.insert(index);
             assert_eq!(inserted, reserved, "reuse the original reserved location");
         }
 

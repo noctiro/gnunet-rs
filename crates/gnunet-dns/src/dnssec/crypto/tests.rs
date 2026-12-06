@@ -1,8 +1,4 @@
 //! Known answers for DNSKEY and RRSIG wire encodings.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare public DNSSEC fixtures and exact refusal results"
-)]
 
 use super::{Backend, canonical_ed448_point};
 use crate::{
@@ -12,7 +8,7 @@ use crate::{
         trust_dnskeys_with_anchors,
     },
 };
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 
 // OpenSSL-generated public keys and signatures over MESSAGE, in DNS wire
 // format. The RSA fixture uses a 1024-bit modulus and exponent 65537.
@@ -295,11 +291,9 @@ fn digest_preference_considers_only_supported_dnskey_algorithms() -> Result<(), 
     mismatched_sha256[2] = 15;
 
     let mut message = [0; 128];
-    let mut record = [0; 48];
     let mut order = [0; 1];
     let mut scratch = Scratch {
         message: &mut message,
-        record: &mut record,
         order: &mut order,
     };
     let mut trust = |anchors: &[&[u8]]| {
@@ -345,11 +339,9 @@ fn exact_dnskey_anchor_authenticates_the_whole_apex_rrset() -> Result<(), Error>
     let mut mismatched_ds = [0; 36];
     mismatched_ds[..4].copy_from_slice(&[tag[0], tag[1], 15, 2]);
     let mut message = [0; 192];
-    let mut record = [0; 48];
     let mut order = [0; 2];
     let mut scratch = Scratch {
         message: &mut message,
-        record: &mut record,
         order: &mut order,
     };
     let mut trust = |anchors: &[Anchor<'_>], keys| {

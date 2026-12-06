@@ -88,10 +88,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert values after checked issuance"
-    )]
     fn restart_burns_unissued_time_and_wall_rollback_keeps_order() -> Result<(), IssueError<Error>>
     {
         let mut before = Window::resume(0).map_err(IssueError::Sequence)?;
@@ -106,10 +102,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert terminal issuance results"
-    )]
     fn failed_or_invalid_reservation_fences_issuance() -> Result<(), Error> {
         let mut failed = Window::resume(5)?;
         let observed = AbsoluteTime::from_micros(20);

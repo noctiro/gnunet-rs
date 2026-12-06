@@ -1,6 +1,6 @@
 //! A local DHT HELLO assembled from actual public sources and signed by PILS.
 //! No address FEED/global PID derivation, private key or fabricated PILS update.
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_hello::{
     BLOCK_HEADER_LEN, BlockHeader, DhtPrefix, HelloBuilder, Limits, SIGNATURE_PURPOSE,
     SIGNED_PAYLOAD_LEN, SignatureProfile,
@@ -191,10 +191,9 @@ impl<'id> OwnHello<'id> {
         }));
         Ok(true)
     }
-    /// A real local identity change withdraws the old announcement at once.
-    /// Keep any actual old SIGN debt until its original completion/retirement;
-    /// an address rescan or a failed replacement cannot resurrect that result.
-    pub fn identity_changed(&mut self) -> Result<(), Error> {
+    /// Withdraw an announcement whose identity or address observation is no longer current.
+    /// Keep any pending SIGN until its original completion or retirement.
+    pub fn withdraw(&mut self) -> Result<(), Error> {
         self.revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
         self.latest = None;
         Ok(())
@@ -303,7 +302,7 @@ impl<'id> OwnHello<'id> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_eddsa::EddsaPrivateKey;
     use gnunet_hello::Hello;
     use gnunet_pils::{
         Profile,
@@ -550,7 +549,7 @@ mod tests {
         )?;
         // A new actual PILS PID withdraws even an installed announcement
         // before new addresses are available, releasing its retained block.
-        own.identity_changed()?;
+        own.withdraw()?;
         check(own.announcement().is_none() && own.latest.is_none())?;
         own.refresh(
             announcement,
@@ -567,8 +566,14 @@ mod tests {
             )
         };
         own.started(retiring_revision)?;
-        own.identity_changed()?;
+        own.withdraw()?;
         check(own.inflight.is_some())?;
+        // Recovering the same address bytes must not authorize the old SIGN.
+        check(own.refresh(
+            announcement,
+            [b"ip+udp://192.0.2.6:6666".as_slice()].into_iter(),
+            AbsoluteTime::from_micros(7),
+        )?)?;
         check(!own.complete(
             retiring_revision,
             identity,
@@ -577,6 +582,10 @@ mod tests {
             AbsoluteTime::from_micros(7),
         )?)?;
         check(own.inflight.is_none() && own.announcement().is_none())?;
+        check(
+            own.request(AbsoluteTime::from_micros(7))?
+                .is_some_and(|request| request.revision > retiring_revision),
+        )?;
         Ok(())
     }
 }

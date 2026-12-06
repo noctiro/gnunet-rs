@@ -1,8 +1,4 @@
 //! Literal and pinned-C HELLO framing, resource and unverified-state checks.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible codec tests assert independent C wire bytes and malformed input behavior."
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,

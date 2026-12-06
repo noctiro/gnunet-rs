@@ -1,5 +1,5 @@
 //! Original public core admission/retirement and typed shared-clock boundaries.
-//! No PILS identity, native write receipt, remote DONE or credit is fabricated.
+//! No native write receipt, remote DONE or credit is fabricated.
 use super::*;
 use gnunet_service_runtime::clock::{ClockSample, ClockSubscription, SystemClock};
 type Failure = Box<dyn std::error::Error>;

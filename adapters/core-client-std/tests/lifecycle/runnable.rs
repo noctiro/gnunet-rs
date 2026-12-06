@@ -120,10 +120,10 @@ fn canceling_an_earlier_send_preserves_the_granted_and_terminal_sources() -> Res
         assert_eq!(cancelled.outcome, SendOutcome::CancelledBeforePayload);
         assert!(matches!(
             next_action(&mut client).await?,
-            Progress::Finished { send, completion, payload, .. }
-                if send == admitted[1].0 && payload.complete()
-                    && completion.outcome == SendOutcome::Written
-                    && completion.source.as_ref().as_ptr() == admitted[1].1
+            Progress::Finished(finished)
+                if finished.payload().send() == admitted[1].0 && finished.payload().complete()
+                    && finished.completion().outcome == SendOutcome::Written
+                    && finished.completion().source.as_ref().as_ptr() == admitted[1].1
         ));
 
         assert!(matches!(
@@ -136,10 +136,10 @@ fn canceling_an_earlier_send_preserves_the_granted_and_terminal_sources() -> Res
         assert_eq!(cancelled.source.as_ref().as_ptr(), admitted[2].1);
         assert!(matches!(
             next_action(&mut client).await?,
-            Progress::Finished { send, completion, payload, .. }
-                if send == admitted[3].0 && !payload.exposed()
-                    && completion.outcome == SendOutcome::Rejected
-                    && completion.source.as_ref().as_ptr() == admitted[3].1
+            Progress::Finished(finished)
+                if finished.payload().send() == admitted[3].0 && !finished.payload().exposed()
+                    && finished.completion().outcome == SendOutcome::Rejected
+                    && finished.completion().source.as_ref().as_ptr() == admitted[3].1
         ));
         assert_eq!(client.pending(), 0);
         assert_eq!(client.source_bytes(), 0);
@@ -162,8 +162,9 @@ fn canceling_an_earlier_send_preserves_the_granted_and_terminal_sources() -> Res
         for expected in [first, second] {
             assert!(matches!(
                 next_action(&mut client).await?,
-                Progress::Finished { send, completion, .. }
-                    if send == expected && completion.outcome == SendOutcome::ConnectionLost
+                Progress::Finished(finished)
+                    if finished.payload().send() == expected
+                        && finished.completion().outcome == SendOutcome::ConnectionLost
             ));
         }
         assert!(matches!(

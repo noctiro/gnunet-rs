@@ -1,10 +1,10 @@
 //! Original-instance NSE effects. The host retains actual native writes until
 //! completion or physical retirement; these tokens never stand for delivery.
 use crate::{
-    crypto::{self, ReferenceEndian, WorkBits},
+    crypto::{self, ProofBlock, ReferenceEndian, WorkBits},
     history::{self, Summary},
 };
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, pow};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,
@@ -497,7 +497,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         key: [u8; 32],
         saved: [u8; 8],
         now: u64,
-        memory: &mut [pow::Block],
+        memory: &mut [ProofBlock],
     ) -> Result<(), Error> {
         self.finish_identity_change_from_saved(barrier, key, Some(saved), now, memory)
     }
@@ -511,7 +511,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         key: [u8; 32],
         saved: Option<[u8; 8]>,
         now: u64,
-        memory: &mut [pow::Block],
+        memory: &mut [ProofBlock],
     ) -> Result<(), Error> {
         self.finish_identity_change_inner(barrier, key, Recovery::Raw(saved), now, memory)
     }
@@ -525,7 +525,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         key: [u8; 32],
         recovery: ProofRecovery,
         now: u64,
-        memory: &mut [pow::Block],
+        memory: &mut [ProofBlock],
     ) -> Result<(), Error> {
         self.finish_identity_change_inner(barrier, key, Recovery::Durable(recovery), now, memory)
     }
@@ -536,7 +536,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         key: [u8; 32],
         recovery: Recovery,
         now: u64,
-        memory: &mut [pow::Block],
+        memory: &mut [ProofBlock],
     ) -> Result<(), Error> {
         self.live()?;
         if self.retirement != Some(barrier.id) {
@@ -932,7 +932,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         &mut self,
         peer: PeerId<'i>,
         bytes: &[u8],
-        memory: &mut [pow::Block],
+        memory: &mut [ProofBlock],
     ) -> Result<Received, Error> {
         let i = self.peer_index(peer)?;
         let Some(identity) = self.identity else {
@@ -1046,7 +1046,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         request: &WorkRequest<'i>,
         budget: u16,
         now: u64,
-        memory: &mut [pow::Block],
+        memory: &mut [ProofBlock],
     ) -> Result<WorkProgress, Error> {
         self.live()?;
         if budget == 0 || budget > 1024 {
@@ -1303,10 +1303,6 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
 
 #[cfg(test)]
 mod resource_boundaries {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Terminal counters and original leases require explicit assertions."
-    )]
     use super::*;
     struct NoRandom;
     impl Random for NoRandom {
@@ -1599,7 +1595,7 @@ mod resource_boundaries {
                 ..Config::default()
             },
         )?;
-        let mut memory = std::vec![pow::Block::new();pow::MEMORY_BLOCKS];
+        let mut memory = std::vec![ProofBlock::new();crypto::PROOF_MEMORY_BLOCKS];
         let barrier = service.begin_identity_change()?;
         service.finish_identity_change(
             &barrier,

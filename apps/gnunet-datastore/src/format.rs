@@ -8,13 +8,13 @@ pub(super) const MAGIC: [u8; 16] = *b"GNUNETDATASTORE1";
 pub(super) const HEADER: usize = 92;
 #[derive(Clone, Copy)]
 pub(super) struct Record {
-    pub size: usize,
-    pub kind: u32,
-    pub priority: u32,
-    pub anonymity: u32,
-    pub replication: u32,
-    pub expiration: AbsoluteTime,
-    pub key: [u8; 64],
+    size: usize,
+    kind: u32,
+    priority: u32,
+    anonymity: u32,
+    replication: u32,
+    expiration: AbsoluteTime,
+    key: [u8; 64],
 }
 fn word(bytes: &[u8; HEADER], offset: usize) -> Result<u32, Error> {
     Ok(u32::from_be_bytes(
@@ -58,9 +58,6 @@ impl Record {
         })
     }
     pub fn encode(self) -> Result<[u8; HEADER], Error> {
-        if self.size > MAX_VALUE_BYTES {
-            return Err(Error::TooLarge);
-        }
         let mut out = [0; HEADER];
         for (offset, value) in [
             (0, u32::try_from(self.size).map_err(|_| Error::TooLarge)?),
@@ -74,6 +71,9 @@ impl Record {
         out[20..28].copy_from_slice(&self.expiration.as_micros().to_be_bytes());
         out[28..92].copy_from_slice(&self.key);
         Ok(out)
+    }
+    pub const fn value_bytes(&self) -> usize {
+        self.size
     }
     pub fn put<'a>(&'a self, value: &'a [u8]) -> Result<Data<'a>, Error> {
         if self.size != value.len() {

@@ -1,6 +1,6 @@
 //! The private Quinn runtime transfers a single constructor future to its owner.
 use super::Driver;
-use crate::socket::{Gate, Socket};
+use crate::socket::Gate;
 use gnunet_types::Error;
 use quinn::{AsyncTimer, AsyncUdpSocket, Runtime};
 use std::{
@@ -14,6 +14,7 @@ enum Handoff {
     Idle,
     Armed,
     Captured(Driver),
+    Conflict([Driver; 2]),
 }
 
 pub(super) struct OwnedRuntime {
@@ -48,12 +49,8 @@ impl OwnedRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn take(&self) -> Option<Driver> {
-        let handoff = core::mem::replace(&mut *self.lock(), Handoff::Idle);
-        match handoff {
-            Handoff::Captured(future) => Some(future),
-            Handoff::Armed | Handoff::Idle => None,
-        }
+    fn take(&self) -> Handoff {
+        core::mem::replace(&mut *self.lock(), Handoff::Idle)
     }
 }
 
@@ -62,14 +59,21 @@ impl OwnedRuntime {
 pub(super) struct Capture<'a>(Option<&'a OwnedRuntime>);
 
 impl Capture<'_> {
-    pub(super) fn finish(mut self) -> Option<Driver> {
-        self.0.take().and_then(OwnedRuntime::take)
+    pub(super) fn finish(mut self) -> Result<Option<Driver>, Error> {
+        match self.0.take().map(OwnedRuntime::take) {
+            Some(Handoff::Captured(future)) => Ok(Some(future)),
+            Some(Handoff::Conflict(drivers)) => {
+                drop(drivers);
+                Err(Error::Conflict)
+            }
+            Some(Handoff::Armed | Handoff::Idle) | None => Ok(None),
+        }
     }
 }
 
 impl Drop for Capture<'_> {
     fn drop(&mut self) {
-        drop(self.0.take().and_then(OwnedRuntime::take));
+        drop(self.0.take().map(OwnedRuntime::take));
     }
 }
 
@@ -84,8 +88,10 @@ impl Runtime for OwnedRuntime {
         quinn::TokioRuntime.new_timer(at)
     }
 
-    fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        Ok(Arc::new(Socket::from_std(socket, self.gate.clone())?))
+    fn wrap_udp_socket(&self, _socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        // The endpoint supplies its checked original socket at construction.
+        // This runtime cannot infer a route policy for a replacement socket.
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     fn now(&self) -> Instant {
@@ -94,14 +100,26 @@ impl Runtime for OwnedRuntime {
 
     #[expect(
         clippy::panic,
-        reason = "The pinned private Quinn constructors synchronously spawn once; an unexpected spawn cannot be reported through this infallible trait"
+        reason = "A spawn outside a private Quinn constructor has no admission to report the failure to"
     )]
     fn spawn(&self, future: Driver) {
         let mut handoff = self.lock();
-        if !matches!(*handoff, Handoff::Armed) {
-            drop(handoff);
-            panic!("Quinn spawned a driver outside its reserved constructor handoff");
+        match core::mem::replace(&mut *handoff, Handoff::Idle) {
+            Handoff::Idle => {
+                drop(handoff);
+                panic!("Quinn spawned a driver outside its reserved constructor handoff");
+            }
+            Handoff::Armed => *handoff = Handoff::Captured(future),
+            Handoff::Captured(first) => {
+                // Quinn may still hold constructor locks. Defer both drops
+                // until the constructor returns and the handoff is reset.
+                *handoff = Handoff::Conflict([first, future]);
+            }
+            conflict @ Handoff::Conflict(_) => {
+                *handoff = conflict;
+                drop(handoff);
+                drop(future);
+            }
         }
-        *handoff = Handoff::Captured(future);
     }
 }

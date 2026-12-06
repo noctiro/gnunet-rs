@@ -46,6 +46,33 @@ pub const RECORD_PREFIX: usize = 24;
 pub const EDIT_RESPONSE_PREFIX: usize = 16;
 /// Monitor SYNC fixed frame size. It has no request ID or credit debit.
 pub const SYNC_LEN: usize = 4;
+/// Record selection flags carried by lookup, iteration and monitor requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Filter(u16);
+impl Filter {
+    /// Include ordinary private and public records.
+    pub const NONE: Self = Self(0);
+    /// Include maintenance records.
+    pub const INCLUDE_MAINTENANCE: Self = Self(1);
+    /// Omit private records.
+    pub const OMIT_PRIVATE: Self = Self(2);
+
+    /// Preserve the original wire bits, including unknown extensions.
+    #[must_use]
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+    /// Original bits for wire serialization.
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+    /// Whether all requested flags are present.
+    #[must_use]
+    pub const fn contains(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
+    }
+}
 /// Borrowed C string excluding the final NUL. A decoder preserves an accepted
 /// embedded-NUL suffix, while `.bytes()` exposes the actual first C word.
 #[derive(Clone, Copy)]
@@ -1087,10 +1114,6 @@ impl<'a> Response<'a> {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The pure model asserts active message-family layouts with public non-secret mocks"
-    )]
     fn active_families_exact_roundtrip_and_empty_replies() -> Result<(), Error> {
         // Published structural mock only; no entropy, derivation or secret file.
         let mut mock = [0x42; 36];

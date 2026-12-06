@@ -1,14 +1,10 @@
 //! Caller cancellation while the one original native FS query receives no reply.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native cancellation test asserts original MQ retirement and no query replay"
-)]
 use gnunet_fs::Content;
 use gnunet_fs_host::{
     Buffers, Control, Progress,
     ipc::EndpointSource,
-    network::{DownloadOptions, Error},
+    network::{DownloadOptions, DownloadRequest, Error},
 };
 use gnunet_types::AbsoluteTime;
 use gnunet_wire::official::fs::{BlockType, Request};
@@ -77,7 +73,7 @@ fn no_reply_fetch_observes_cancel_and_closes_one_original_query_before_deadline(
             let run = async {
                 let mut calls = 0;
                 let mut output = Vec::new();
-                let result = Buffers::new().download(source, content, &mut output, None, policy, |progress| {
+                let result = Buffers::new().download(DownloadRequest::new(source, content, policy), &mut output, None, |progress| {
                     assert_eq!(progress, Progress::default());
                     calls += 1;
                         observed.store(calls, Ordering::SeqCst);

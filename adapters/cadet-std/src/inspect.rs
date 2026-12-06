@@ -8,10 +8,15 @@ use gnunet_client_host::{
     channel::{Channel, ConnectionStep},
 };
 use gnunet_service_runtime::framing::{
-    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep,
+    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout,
+    ReceiveStorage,
 };
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::cadet::{Request, Response};
+use gnunet_wire::official::{
+    MAX_MESSAGE_SIZE,
+    cadet::{Request, Response},
+    message_type::CADET_LOCAL_INFO_PATH,
+};
 use std::{
     future::poll_fn,
     io,
@@ -19,6 +24,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+
+const RECEIVE_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::large(CADET_LOCAL_INFO_PATH, 0)]);
 
 /// One real management operation on its own physical MQ.
 /// GetChannel is omitted: the pinned official service registers no handler.
@@ -63,8 +71,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -169,7 +177,6 @@ pub enum Step {
 /// No background task, unbounded list, Resolver or automatic query replay exists.
 pub struct Inspector {
     physical: Channel<()>,
-    query: Query,
     report: Report,
     attached: bool,
     queued: bool,
@@ -177,13 +184,13 @@ pub struct Inspector {
 impl Inspector {
     /// Reserve bounded transport storage/subscription without connecting yet.
     pub fn new(source: EndpointSource, query: Query, limits: Limits) -> Result<Self, Error> {
-        limits.framing().validate()?;
+        let framing = limits.framing();
+        framing.validate()?;
         if query.request().encoded_len()? > limits.frame_bytes {
             return Err(ProtocolError::Capacity.into());
         }
         Ok(Self {
-            physical: Channel::new(source, limits.framing())?,
-            query,
+            physical: Channel::new(source, framing)?,
             report: Report {
                 query,
                 written_bytes: 0,
@@ -221,23 +228,26 @@ impl Inspector {
         }
     }
     fn queue(&mut self) -> Result<(), Error> {
-        let mut output = [0_u8; 40];
-        let length = self.query.request().encode(&mut output)?;
+        let request = self.report.query.request();
         let framed = self.physical.framing_mut().ok_or(ProtocolError::NotReady)?;
-        framed.enqueue_copy(&output[..length], (), Class::Ordinary)?;
+        framed.send_queue().enqueue_encoded(
+            request.encoded_len()?,
+            (),
+            Class::Ordinary,
+            |output| request.encode(output),
+        )?;
         self.queued = true;
         Ok(())
     }
     fn receive(&mut self) -> Result<Option<Step>, Error> {
-        let Some(frame) = self.physical.framing().and_then(|mq| mq.frame()) else {
+        let framed = self.physical.framing_mut().ok_or(ProtocolError::NotReady)?;
+        let Some(frame) = framed.frame() else {
             return Ok(None);
         };
-        let is_end = match Response::decode(frame).and_then(|r| self.query.classify(r)) {
+        let is_end = match Response::decode(frame).and_then(|r| self.report.query.classify(r)) {
             Ok(is_end) => is_end,
             Err(error) => return Ok(Some(self.interrupted(error.into()))),
         };
-        // Refuse allocation before accepting/releasing this original input.
-        let owned = Entry(OwnedFrame::copy_from(frame)?);
         let entries = if is_end {
             self.report.entries
         } else {
@@ -246,11 +256,14 @@ impl Inspector {
                 .checked_add(1)
                 .ok_or(ProtocolError::Overflow)?
         };
-        let _released = self
-            .physical
-            .framing_mut()
-            .ok_or(ProtocolError::NotReady)?
-            .release_frame();
+        // Returned entries can outlive the cursor. Move compact backing and
+        // keep oversized reusable buffers with the connection.
+        let capacity = frame.len();
+        let owned = Entry(
+            framed
+                .try_take_frame(capacity)?
+                .ok_or(ProtocolError::Stale)?,
+        );
         self.report.entries = entries;
         if is_end {
             self.physical.close();
@@ -283,7 +296,10 @@ impl Inspector {
             Poll::Ready(Ok(())) => {}
         }
         if !self.attached {
-            match self.physical.poll_connect(cx) {
+            match self
+                .physical
+                .poll_connect_with_receive_storage(cx, RECEIVE_STORAGE)
+            {
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {
                     self.attached = true;
                     return Poll::Ready(Ok(Step::Connected));

@@ -1,0 +1,23 @@
+[package]
+name = "gnunet-certificate-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+pem = ["p256/pem", "dep:pem-rfc7468", "dep:zeroize"]
+files = ["pem", "dep:gnunet-native", "dep:time"]
+
+[dependencies]
+getrandom = { workspace = true, features = ["sys_rng"] }
+gnunet-native = { workspace = true, optional = true }
+p256 = { workspace = true, features = ["alloc", "pkcs8"] }
+pem-rfc7468 = { workspace = true, features = ["alloc"], optional = true }
+rcgen.workspace = true
+sha2.workspace = true
+time = { workspace = true, features = ["std"], optional = true }
+zeroize = { workspace = true, features = ["alloc"], optional = true }
+
+[lints]
+workspace = true

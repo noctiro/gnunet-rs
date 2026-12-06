@@ -1,10 +1,6 @@
 //! One pure public metadata model; no HELLO signature/hash/native/store work.
 use super::*;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Public policy assertions with fallible bounded setup"
-)]
 fn unchanged_strength_does_not_issue_a_new_transport_intent() -> Result<(), Error> {
     let mut core = Engine::new(Limits::default(), 10)?;
     core.set_local([1; 32], 10);

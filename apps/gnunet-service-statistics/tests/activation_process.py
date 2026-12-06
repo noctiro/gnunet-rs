@@ -25,8 +25,8 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "tools"))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 REVISION = "346358e26d4dcc2dc4f51bef5d52dca29c7d8165"
 
 
@@ -49,7 +49,7 @@ def main():
     for item in [*receipt["artifacts"].values(), *receipt["libraries"], *receipt["default_configurations"]]:
         assert digest(item["path"]) == item["sha256"], item["path"]
     inputs = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / "rust-toolchain.toml",
-              ROOT / "tools/cargo_artifacts.py", ROOT / "tools/rust_toolchain.py",
+              ARTIFACTS_SOURCE, TOOLCHAIN_SOURCE,
               ROOT / "apps/gnunet-service-statistics/Cargo.toml",
               *sorted((ROOT / "apps/gnunet-service-statistics/src").rglob("*.rs")),
               ROOT / "adapters/service-runtime/Cargo.toml",

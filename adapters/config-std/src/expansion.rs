@@ -1,5 +1,5 @@
 //! Shared dollar expansion with explicit native filename contexts.
-use crate::diagnostic::{Argument as A, Level};
+use crate::diagnostic::{Argument as A, Level, Site};
 use crate::{Configuration, Error, bytes_path, path_bytes};
 use std::{
     io,
@@ -171,10 +171,8 @@ impl<E: Environment> Expansion<'_, '_, E> {
         if self.depth > self.cfg.limits.max_expansion_depth {
             self.cfg.note_to(
                 self.observer,
-                "config.dollar.depth",
+                Site::configuration("config.dollar.depth", b"expand_dollar", 2721),
                 Level::WARNING,
-                b"expand_dollar",
-                2721,
                 b"Recursive expansion suspected, aborting $-expansion for term `%s'\n",
                 &[A::Bytes(input)],
             );
@@ -188,20 +186,16 @@ impl<E: Environment> Expansion<'_, '_, E> {
     fn leading_inner(&mut self, input: &[u8]) -> Result<Term, Error> {
         self.cfg.note_to(
             self.observer,
-            "config.dollar.asked",
+            Site::configuration("config.dollar.asked", b"expand_dollar", 2726),
             Level::DEBUG,
-            b"expand_dollar",
-            2726,
             b"Asked to $-expand %s\n",
             &[A::Bytes(input)],
         );
         if !input.starts_with(b"$") {
             self.cfg.note_to(
                 self.observer,
-                "config.dollar.not-leading",
+                Site::configuration("config.dollar.not-leading", b"expand_dollar", 2730),
                 Level::DEBUG,
-                b"expand_dollar",
-                2730,
                 b"Doesn't start with $ - not expanding\n",
                 &[],
             );
@@ -232,10 +226,8 @@ impl<E: Environment> Expansion<'_, '_, E> {
             if depth != 0 {
                 self.cfg.note_to(
                     self.observer,
-                    "config.dollar.missing-brace",
+                    Site::configuration("config.dollar.missing-brace", b"expand_dollar", 2756),
                     Level::WARNING,
-                    b"expand_dollar",
-                    2756,
                     b"Missing closing `}' in option `%s'\n",
                     &[A::Bytes(input)],
                 );
@@ -266,10 +258,8 @@ impl<E: Environment> Expansion<'_, '_, E> {
         };
         self.cfg.note_to(
             self.observer,
-            "config.dollar.split",
+            Site::configuration("config.dollar.split", b"expand_dollar", 2805),
             Level::DEBUG,
-            b"expand_dollar",
-            2805,
             b"Split into `%s' and `%s' with default %s\n",
             &[
                 A::Bytes(name),
@@ -284,10 +274,8 @@ impl<E: Environment> Expansion<'_, '_, E> {
         let prefix = if recursive {
             self.cfg.note_to(
                 self.observer,
-                "config.dollar.self-reference",
+                Site::configuration("config.dollar.self-reference", b"expand_dollar", 2871),
                 Level::WARNING,
-                b"expand_dollar",
-                2871,
                 b"The definition of `%s' refers to itself, not expanding it\n",
                 &[A::Bytes(name)],
             );
@@ -308,7 +296,13 @@ impl<E: Environment> Expansion<'_, '_, E> {
                     prefix
                 }
                 None => {
-                    self.cfg.note_to(self.observer,"config.dollar.missing",Level::WARNING,b"expand_dollar",2828,b"Failed to expand `%s' in `%s' as it is neither found in [PATHS] nor defined as an environmental variable\n",&[A::Bytes(name),A::Bytes(input)]);
+                    self.cfg.note_to(
+                        self.observer,
+                        Site::configuration("config.dollar.missing", b"expand_dollar", 2828),
+                        Level::WARNING,
+                        b"Failed to expand `%s' in `%s' as it is neither found in [PATHS] nor defined as an environmental variable\n",
+                        &[A::Bytes(name), A::Bytes(input)],
+                    );
                     return Ok(Term::unchanged(input));
                 }
             },
@@ -515,10 +509,12 @@ impl Configuration {
         let Some(value) = self.get_observed(section, key, observer) else {
             self.note_to(
                 observer,
-                "config.filename.missing",
+                Site::configuration(
+                    "config.filename.missing",
+                    b"GNUNET_CONFIGURATION_get_value_filename",
+                    2895,
+                ),
                 Level::DEBUG,
-                b"GNUNET_CONFIGURATION_get_value_filename",
-                2895,
                 b"Failed to retrieve filename\n",
                 &[],
             );

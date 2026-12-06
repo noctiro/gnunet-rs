@@ -116,7 +116,6 @@ int main(void){struct GNUNET_CONFIGURATION_Handle cfg={0};
 
 def rust_test():
  text='''//! Actual Rust pending-action trace compared with original pinned C functions.
-#![expect(clippy::panic_in_result_fn,reason="Differential queue test compares independently executed original C action snapshots")]
 use gnunet_client::{statistics::Selector,statistics_handle::{StatisticsHandle,OutboundKind,GetId}};
 use gnunet_types::{Error,AbsoluteTime};
 use std::fmt::Write;

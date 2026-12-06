@@ -1,6 +1,6 @@
 //! Explicit directory ownership and original-handle recovery helpers.
 use super::FileIdentity;
-use super::{OutputDir, components, invalid_name};
+use super::{OutputDir, components, invalid_name, split_file};
 use crate::{Error, Result};
 use gnunet_native::filesystem::{Directory, validate_private_file};
 use std::{
@@ -67,7 +67,10 @@ impl OutputDir {
     pub fn identity(&self) -> Result<FileIdentity> {
         Ok(FileIdentity::of(self.root.as_file())?)
     }
-    pub(super) fn parent_existing(&self, parts: &[&OsStr]) -> Result<Directory> {
+    pub(super) fn open_parents<'a>(
+        &self,
+        parts: impl IntoIterator<Item = &'a OsStr>,
+    ) -> Result<Directory> {
         let mut parent = self.root.duplicate()?;
         for name in parts {
             parent = parent.open_directory(name)?;
@@ -81,8 +84,7 @@ impl OutputDir {
             return self.identity();
         }
         Ok(FileIdentity::of(
-            self.parent_existing(&components(relative.as_ref())?)?
-                .as_file(),
+            self.open_parents(components(relative.as_ref())?)?.as_file(),
         )?)
     }
     /// Create one native private directory and its exclusive synced owner marker.
@@ -97,9 +99,8 @@ impl OutputDir {
         let mut created = false;
         let mut identity = None;
         let result = (|| -> Result<Self> {
-            let parts = components(relative.as_ref())?;
-            let (name, ancestors) = parts.split_last().ok_or_else(invalid_name)?;
-            let parent = self.parent_existing(ancestors)?;
+            let (name, ancestors) = split_file(relative.as_ref())?;
+            let parent = self.open_parents(ancestors)?;
             let root = parent.create_private_directory(name)?;
             created = true;
             stage = DirectoryStage::Created;
@@ -138,9 +139,8 @@ impl OutputDir {
         let mut stage = DirectoryStage::Unverified;
         let mut identity = None;
         let result = (|| -> Result<Self> {
-            let parts = components(relative.as_ref())?;
-            let (name, ancestors) = parts.split_last().ok_or_else(invalid_name)?;
-            let parent = self.parent_existing(ancestors)?;
+            let (name, ancestors) = split_file(relative.as_ref())?;
+            let parent = self.open_parents(ancestors)?;
             let root = parent.open_directory(name)?;
             let id = FileIdentity::of(root.as_file())?;
             identity = Some(id);
@@ -187,9 +187,8 @@ impl OutputDir {
     /// Inspect one actual regular final inode; only actual final-name absence is
     /// None. Missing parents, symlinks and special files preserve their refusal.
     pub fn inspect_file(&self, relative: impl AsRef<Path>) -> Result<Option<FileIdentity>> {
-        let parts = components(relative.as_ref())?;
-        let (name, ancestors) = parts.split_last().ok_or_else(invalid_name)?;
-        let parent = self.parent_existing(ancestors)?;
+        let (name, ancestors) = split_file(relative.as_ref())?;
+        let parent = self.open_parents(ancestors)?;
         let file = match parent.open_file(name) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -208,13 +207,11 @@ impl OutputDir {
         parent_id: FileIdentity,
         temp_id: FileIdentity,
     ) -> Result<()> {
-        let parts = components(relative_temp.as_ref())?;
-        let (temp_name, ancestors) = parts.split_last().ok_or_else(invalid_name)?;
-        let temp_name = *temp_name;
+        let (temp_name, ancestors) = split_file(relative_temp.as_ref())?;
         if !super::temporary_name_valid(temp_name) {
             return Err(invalid_name());
         }
-        let parent = self.parent_existing(ancestors)?;
+        let parent = self.open_parents(ancestors)?;
         if FileIdentity::of(parent.as_file())? != parent_id {
             return Err(Error::SourceChanged);
         }
@@ -244,12 +241,10 @@ impl OutputDir {
         mut visit: impl FnMut(&OsStr, FileIdentity, bool) -> Result<()>,
     ) -> Result<()> {
         use gnunet_native::filesystem::{EntryInfo, file_info};
-        let parts = if relative.as_os_str().is_empty() {
-            Vec::new()
-        } else {
-            components(relative)?
-        };
-        let parent = self.parent_existing(&parts)?;
+        let parts = (!relative.as_os_str().is_empty())
+            .then(|| components(relative))
+            .transpose()?;
+        let parent = self.open_parents(parts.clone().into_iter().flatten())?;
         let original = file_info(parent.as_file())?;
         for (count, entry) in parent.entries()?.enumerate() {
             if count == max_entries {
@@ -264,7 +259,7 @@ impl OutputDir {
             visit(&name, actual.identity, is_dir)?;
         }
         if file_info(parent.as_file())? != original
-            || file_info(self.parent_existing(&parts)?.as_file())? != original
+            || file_info(self.open_parents(parts.into_iter().flatten())?.as_file())? != original
         {
             return Err(Error::SourceChanged);
         }

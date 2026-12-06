@@ -147,6 +147,7 @@ pub(crate) fn run() -> Result<()> {
         COMMAND,
         b"Query a public key or prepare and submit a GNUnet revocation certificate.",
         arguments.options(),
+        Default::default(),
     )?
     else {
         return Ok(());

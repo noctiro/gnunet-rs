@@ -2,14 +2,10 @@
 //! Pure Book receipts mint controller request capabilities; this is a provider
 //! test, not native CORE or official C tunnel interoperability acceptance.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible provider models assert actual source/operation/hash/retirement observations without formatting secrets"
-)]
 use gnunet_cadet::{
     connection::{
-        self, Authentication, Book, FrameSlot, Neighbor, NeighborSlot, OriginSlot, RouteSlot,
-        RouteStorage,
+        self, Authentication, Book, BookStorage, FrameSlot, Neighbor, NeighborSlot, OriginSlot,
+        RouteSlot, RouteStorage,
     },
     tunnel::{
         self, SkippedChainSlot, SkippedSlot, Storage, context,
@@ -21,10 +17,11 @@ use gnunet_cadet_host::{
     identity_dh::{Connecting, ContextSlot, JobSlot, Step},
     time::Timebase,
 };
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_pils::{Action, HelloLimits, MasterKey, Profile, Service, client::Instance};
 use gnunet_pils_host::client::{self as native, EndpointSource, Progress};
 use gnunet_session_crypto::exchange::EcdheSecret;
+use gnunet_types::Entropy;
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::cadet_peer::{PathPeers, PeerMessage};
 use std::{
@@ -313,15 +310,17 @@ fn one_actual_source_serves_two_contexts_reuses_high_water_and_stops_without_rep
         let mut book1 = Book::new(
             &mut bi1,
             local,
-            &mut ns1,
-            RouteStorage::new(
-                &mut rs1,
-                &mut rs1_cid_order,
-                &mut rs1_endpoint_order,
-                &mut rs1_route_work,
-            )?,
-            &mut os1,
-            &mut fs1,
+            BookStorage {
+                neighbors: &mut ns1,
+                routes: RouteStorage::new(
+                    &mut rs1,
+                    &mut rs1_cid_order,
+                    &mut rs1_endpoint_order,
+                    &mut rs1_route_work,
+                )?,
+                origins: &mut os1,
+                frames: &mut fs1,
+            },
             now,
             connection::Limits::default(),
         )?;
@@ -337,15 +336,17 @@ fn one_actual_source_serves_two_contexts_reuses_high_water_and_stops_without_rep
         let mut book2 = Book::new(
             &mut bi2,
             local,
-            &mut ns2,
-            RouteStorage::new(
-                &mut rs2,
-                &mut rs2_cid_order,
-                &mut rs2_endpoint_order,
-                &mut rs2_route_work,
-            )?,
-            &mut os2,
-            &mut fs2,
+            BookStorage {
+                neighbors: &mut ns2,
+                routes: RouteStorage::new(
+                    &mut rs2,
+                    &mut rs2_cid_order,
+                    &mut rs2_endpoint_order,
+                    &mut rs2_route_work,
+                )?,
+                origins: &mut os2,
+                frames: &mut fs2,
+            },
             now,
             connection::Limits::default(),
         )?;
@@ -549,15 +550,17 @@ fn cancel_partial_original_drains_same_mq_and_late_result_cannot_complete_next_r
         let mut book = Book::new(
             &mut bi,
             local,
-            &mut ns,
-            RouteStorage::new(
-                &mut rs,
-                &mut rs_cid_order,
-                &mut rs_endpoint_order,
-                &mut rs_route_work,
-            )?,
-            &mut os,
-            &mut fs,
+            BookStorage {
+                neighbors: &mut ns,
+                routes: RouteStorage::new(
+                    &mut rs,
+                    &mut rs_cid_order,
+                    &mut rs_endpoint_order,
+                    &mut rs_route_work,
+                )?,
+                origins: &mut os,
+                frames: &mut fs,
+            },
             now,
             connection::Limits::default(),
         )?;
@@ -731,15 +734,17 @@ fn closed_unsubmitted_context_cannot_reissue_and_one_slot_serves_new_peers_on_on
             let mut book = Book::new(
                 &mut bi,
                 local,
-                &mut ns,
-                RouteStorage::new(
-                    &mut rs,
-                    &mut rs_cid_order,
-                    &mut rs_endpoint_order,
-                    &mut rs_route_work,
-                )?,
-                &mut os,
-                &mut fs,
+                BookStorage {
+                    neighbors: &mut ns,
+                    routes: RouteStorage::new(
+                        &mut rs,
+                        &mut rs_cid_order,
+                        &mut rs_endpoint_order,
+                        &mut rs_route_work,
+                    )?,
+                    origins: &mut os,
+                    frames: &mut fs,
+                },
                 now,
                 connection::Limits::default(),
             )?;

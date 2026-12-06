@@ -4,7 +4,7 @@ use gnunet_core_host::startup;
 use gnunet_program_host::{
     logging::Logger,
     policy::Level,
-    program::Environment,
+    program::{Environment, PreparationIo},
     reporting::Reporter,
     service::{self, Preparation},
     shared_clock::SharedClock,
@@ -13,7 +13,7 @@ use gnunet_service_startup::{
     InheritedMode, InheritedResources, StopSignals,
     daemon::{self, Branch},
 };
-use std::{io, process::ExitCode};
+use std::process::ExitCode;
 pub(super) fn run() -> Result<ExitCode, Failure> {
     #[expect(
         unsafe_code,
@@ -35,10 +35,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {

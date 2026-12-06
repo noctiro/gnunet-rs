@@ -9,6 +9,8 @@ use gnunet_wire::official::namestore::{CString, RecordSets, Records, StoreSet, e
 
 #[path = "inventory/cursors.rs"]
 mod cursors;
+#[path = "inventory/retire.rs"]
+mod retire;
 
 fn critical(_: RecordType) -> bool {
     false
@@ -109,6 +111,9 @@ fn generic(reply: &Reply, code: Code) -> Result<(), Error> {
         _ => Err(Error::Malformed),
     }
 }
+fn generic_commit(commit: &Committed, code: Code) -> Result<(), Error> {
+    generic(commit.reply.as_ref().ok_or(Error::Conflict)?, code)
+}
 fn admitted_monitor(m: &mut Monitor) -> Result<(), Error> {
     let write = m.prepared().ok_or(Error::NotReady)?.write.clone();
     m.can_queue(&write)?;
@@ -118,10 +123,6 @@ fn admitted_monitor(m: &mut Monitor) -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The query may share canonical records, but a rewritten result needs its own bytes."
-)]
 fn lookup_pins_original_bytes_only_for_an_unchanged_canonical_reply() -> Result<(), Error> {
     let key = mock()?;
     let record = text(b"original");
@@ -177,16 +178,12 @@ fn lookup_pins_original_bytes_only_for_an_unchanged_canonical_reply() -> Result<
         &[(b"original", &[text(b"replacement")])],
         true,
     )?;
-    generic(&committed(&mut core, decision)?.reply, Code::NONE)?;
+    generic_commit(&committed(&mut core, decision)?, Code::NONE)?;
     assert_eq!(retained.records()?.bytes(), canonical.serialized());
     Ok(())
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Filtered output and expiry must agree between fixed and allocated owners."
-)]
 fn record_projection_preserves_filtered_order_expiry_and_supplemental_nickname() -> Result<(), Error>
 {
     use gnunet_namestore::fixed::{Inventory, Owner, ReadScratch, RowRef};
@@ -260,6 +257,7 @@ fn record_projection_preserves_filtered_order_expiry_and_supplemental_nickname()
                 records: row.records().view()?,
                 serial: row.serial(),
                 hint: row.hint(),
+                withdrawal: row.withdrawal(),
             },
             &mut scratch,
         )?;
@@ -278,10 +276,6 @@ fn record_projection_preserves_filtered_order_expiry_and_supplemental_nickname()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Both images and their notification order are checked after a mixed commit."
-)]
 fn mixed_batch_keeps_serial_order_and_reports_each_label_at_first_touch() -> Result<(), Error> {
     let own = mock()?;
     let other = mock_with(0x24)?;
@@ -316,14 +310,14 @@ fn mixed_batch_keeps_serial_order_and_reports_each_label_at_first_touch() -> Res
         true,
     )?;
     let commit = committed(&mut core, decision)?;
-    generic(&commit.reply, Code::NONE)?;
+    generic_commit(&commit, Code::NONE)?;
 
     let changes = &commit.change;
     let expected = [
-        (b"zulu".as_slice(), None, Some(11)),
-        (b"shared", Some(3), Some(9)),
-        (b"discard", Some(1), None),
-        (b"able", None, Some(8)),
+        (b"zulu".as_slice(), None, Some(12)),
+        (b"shared", Some(3), Some(10)),
+        (b"discard", Some(1), Some(8)),
+        (b"able", None, Some(9)),
     ];
     assert_eq!(changes.len(), expected.len());
     for (index, &expected) in expected.iter().enumerate() {
@@ -339,7 +333,7 @@ fn mixed_batch_keeps_serial_order_and_reports_each_label_at_first_touch() -> Res
         );
     }
     let serials: Vec<_> = changes.after().rows().iter().map(Row::serial).collect();
-    assert_eq!(serials, [2, 4, 5, 8, 9, 11]);
+    assert_eq!(serials, [2, 4, 5, 8, 9, 10, 12]);
     for (key, label, expected) in [
         (&own, b"shared".as_slice(), b"final".as_slice()),
         (&other, b"shared", b"other zone"),
@@ -358,17 +352,134 @@ fn mixed_batch_keeps_serial_order_and_reports_each_label_at_first_touch() -> Res
             expected
         );
     }
-    for label in [b"discard".as_slice(), b"temporary"] {
-        assert!(!core.lookup(own.view()?, label, Filter::NONE, 100)?.found());
-    }
+    let retired = core.lookup(own.view()?, b"discard", Filter::INCLUDE_MAINTENANCE, 100)?;
+    assert!(!retired.found());
+    let retired = changes
+        .after()
+        .rows()
+        .iter()
+        .find(|row| row.label() == b"discard")
+        .ok_or(Error::NotFound)?;
+    assert_eq!(
+        retired.withdrawal().map(core::num::NonZeroU64::get),
+        Some(private.expiration_time)
+    );
+    assert!(
+        !core
+            .lookup(own.view()?, b"temporary", Filter::NONE, 100)?
+            .found()
+    );
     Ok(())
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Duplicate recovery data must never produce a live authority."
-)]
+fn private_withdrawal_survives_recreation_and_inventory_recovery() -> Result<(), Error> {
+    let key = mock()?;
+    let private = RecordData {
+        flags: RecordFlags::PRIVATE.union(RecordFlags::RELATIVE_EXPIRATION),
+        expiration_time: 400,
+        ..text(b"original")
+    };
+    let replacement = RecordData {
+        expiration_time: 150,
+        flags: RecordFlags::PRIVATE,
+        ..private
+    };
+    let nickname = RecordData {
+        record_type: RecordType::NICK,
+        flags: RecordFlags::PRIVATE,
+        data: b"local zone\0",
+        ..text(b"")
+    };
+    let mut core = Core::new(
+        limits(),
+        vec![
+            recovered(&key, b"gone", 1, private)?,
+            recovered(&key, b"@", 2, nickname)?,
+        ],
+        critical,
+    )?;
+    let mut monitor = Monitor::new(
+        &core,
+        None,
+        false,
+        Filter::INCLUDE_MAINTENANCE,
+        StreamLimits::default(),
+    )?;
+    assert_eq!(monitor.prepare(&core, 100)?, StreamProgress::Prepared);
+    admitted_monitor(&mut monitor)?;
+    let changes = batch(
+        &mut core,
+        &key,
+        &[(b"gone", &[]), (b"gone", &[replacement]), (b"gone", &[])],
+        true,
+    )?;
+    let saved = committed(&mut core, changes)?;
+    generic_commit(&saved, Code::NONE)?;
+    let missing = batch(&mut core, &key, &[(b"gone", &[])], true)?;
+    let Decision::Immediate(reply) = missing else {
+        return Err(Error::Conflict);
+    };
+    generic(&reply, Code::RECORD_NOT_FOUND)?;
+    assert_eq!(
+        core.lookup(key.view()?, b"gone", Filter::NONE, 100)?
+            .records()?
+            .count(),
+        0
+    );
+    let rows = saved
+        .change
+        .after()
+        .rows()
+        .iter()
+        .map(|row| {
+            Row::restore(
+                Zone::new(row.zone().secret().try_clone_secret()),
+                row.label().to_vec(),
+                OwnedRecords::copy(row.records().view()?, limits().record_bytes)?,
+                None,
+                row.serial(),
+                row.withdrawal(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let check = |item: Item<'_>| -> Result<(), Error> {
+        let Item::Record { query, .. } = item else {
+            return Err(Error::NotFound);
+        };
+        assert_eq!(query.label(), b"gone");
+        assert!(query.expires() > 500);
+        let wire = query.records()?;
+        let mut records = wire.records().iter();
+        let tombstone = records.next().ok_or(Error::NotFound)??;
+        assert_eq!(tombstone.record_type, RecordType::TOMBSTONE);
+        assert_eq!(
+            tombstone.flags,
+            RecordFlags::PRIVATE.union(RecordFlags::MAINTENANCE)
+        );
+        assert_eq!(tombstone.expiration_time, query.expires());
+        assert!(records.next().is_none());
+        Ok(())
+    };
+    monitor.offer(saved.change).map_err(|(error, _)| error)?;
+    assert_eq!(monitor.prepare(&core, 100)?, StreamProgress::Prepared);
+    check(monitor.prepared().ok_or(Error::NotReady)?.item)?;
+    let restarted = Core::new(limits(), rows, critical)?;
+    let mut inventory = ZoneIterator::new(
+        &restarted,
+        1,
+        None,
+        Filter::INCLUDE_MAINTENANCE,
+        StreamLimits::default(),
+    )?;
+    assert_eq!(
+        inventory.prepare(&restarted, 101)?,
+        StreamProgress::Prepared
+    );
+    check(inventory.prepared().ok_or(Error::NotReady)?.item)
+}
+
+#[test]
 fn recovery_rejects_duplicate_labels_and_serials() -> Result<(), Error> {
     let own = mock()?;
     let other = mock_with(0x24)?;
@@ -386,10 +497,6 @@ fn recovery_rejects_duplicate_labels_and_serials() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Reverse queries preserve serial precedence across recovery and replacement."
-)]
 fn reverse_lookup_chooses_the_lowest_matching_serial_in_its_zone() -> Result<(), Error> {
     use gnunet_gnsrecord::ZoneKeyType;
 
@@ -416,7 +523,7 @@ fn reverse_lookup_chooses_the_lowest_matching_serial_in_its_zone() -> Result<(),
         b"zulu"
     );
     let decision = batch(&mut core, &own, &[(b"zulu", &[delegation])], true)?;
-    generic(&committed(&mut core, decision)?.reply, Code::NONE)?;
+    generic_commit(&committed(&mut core, decision)?, Code::NONE)?;
     assert_eq!(
         core.zone_to_name(own.view()?, target)?
             .ok_or(Error::NotFound)?
@@ -427,10 +534,6 @@ fn reverse_lookup_chooses_the_lowest_matching_serial_in_its_zone() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The original and successive staged publication lifetimes are checked directly."
-)]
 fn batch_replacement_preserves_the_previous_publication_floor() -> Result<(), Error> {
     let key = mock()?;
     let address = RecordData {
@@ -547,10 +650,6 @@ fn batch_replacement_preserves_the_previous_publication_floor() -> Result<(), Er
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fixed synthetic records verify the authoritative and published views"
-)]
 fn maintenance_lookup_preserves_apex_nickname_through_record_replacement() -> Result<(), Error> {
     let key = mock()?;
     let mut core = Core::new(limits(), Vec::new(), critical)?;
@@ -567,7 +666,7 @@ fn maintenance_lookup_preserves_apex_nickname_through_record_replacement() -> Re
         data: &[192, 0, 2, 1],
     };
     let decision = batch(&mut core, &key, &[(b"@", &[address, nickname])], true)?;
-    generic(&committed(&mut core, decision)?.reply, Code::NONE)?;
+    generic_commit(&committed(&mut core, decision)?, Code::NONE)?;
     let normal = core.lookup(key.view()?, b"@", Filter::NONE, 100)?;
     assert_eq!(normal.records()?.count(), 1);
     let view = core.lookup(key.view()?, b"@", Filter::INCLUDE_MAINTENANCE, 100)?;
@@ -598,7 +697,7 @@ fn maintenance_lookup_preserves_apex_nickname_through_record_replacement() -> Re
         ..address
     };
     let decision = batch(&mut core, &key, &[(b"@", &[replacement, retained])], true)?;
-    generic(&committed(&mut core, decision)?.reply, Code::NONE)?;
+    generic_commit(&committed(&mut core, decision)?, Code::NONE)?;
     let lookup = core.lookup(key.view()?, b"@", Filter::INCLUDE_MAINTENANCE, 100)?;
     let mut records = lookup.records()?.records().iter();
     assert_eq!(records.next().ok_or(Error::NotFound)??, replacement);
@@ -608,10 +707,6 @@ fn maintenance_lookup_preserves_apex_nickname_through_record_replacement() -> Re
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Committed and no-op edit responses preserve exact apex metadata"
-)]
 fn edit_begin_returns_original_apex_nickname_without_maintenance_records() -> Result<(), Error> {
     let key = mock()?;
     let mut core = Core::new(limits(), Vec::new(), critical)?;
@@ -643,9 +738,9 @@ fn edit_begin_returns_original_apex_nickname_without_maintenance_records() -> Re
         &[(b"@", &[address, nickname, tombstone])],
         true,
     )?;
-    generic(&committed(&mut core, store)?.reply, Code::NONE)?;
+    generic_commit(&committed(&mut core, store)?, Code::NONE)?;
     let edit = core.edit_begin(key.view()?, b"@", b"first editor", 100)?;
-    let opened = committed(&mut core, edit)?.reply;
+    let opened = committed(&mut core, edit)?.reply.ok_or(Error::Conflict)?;
     let Decision::Immediate(unchanged) =
         core.edit_begin(key.view()?, b"@", b"first editor", 100)?
     else {
@@ -666,10 +761,6 @@ fn edit_begin_returns_original_apex_nickname_without_maintenance_records() -> Re
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "One controlled pure model asserts original transaction and queue-state invariants with public fixed mock values"
-)]
 fn inventory_original_transactions_credits_hints_atomicity_and_unknown() -> Result<(), Error> {
     #[cfg(target_has_atomic = "ptr")]
     owned_records_stay_send_sync::<OwnedRecords>();
@@ -692,7 +783,7 @@ fn inventory_original_transactions_credits_hints_atomicity_and_unknown() -> Resu
     }];
     let decision = batch(&mut core, &key, &[(b"MiXeD", &rd)], true)?;
     let c = committed(&mut core, decision)?;
-    generic(&c.reply, Code::NONE)?;
+    generic_commit(&c, Code::NONE)?;
     monitor.offer(c.change).map_err(|(e, _)| e)?;
     let actual = core.lookup(key.view()?, b"MiXeD", Filter::NONE, 100)?;
     assert!(actual.found());
@@ -725,7 +816,7 @@ fn inventory_original_transactions_credits_hints_atomicity_and_unknown() -> Resu
     assert_eq!(stage.after.rows()[0].hint(), Some(b"editor".as_slice()));
     let c = committed(&mut core, d)?;
     assert!(historical.rows()[0].hint().is_none());
-    match &c.reply {
+    match c.reply.as_ref().ok_or(Error::Conflict)? {
         Reply::Edit { code, query } => {
             assert_eq!(*code, Code::NONE);
             assert!(query.hint().is_none());
@@ -796,7 +887,7 @@ fn inventory_original_transactions_credits_hints_atomicity_and_unknown() -> Resu
         false,
     )?;
     let c = committed(&mut core, nonatomic)?;
-    generic(&c.reply, Code::LABEL_INVALID)?;
+    generic_commit(&c, Code::LABEL_INVALID)?;
     // The transaction that adds a different label shares every unchanged byte
     // with the original snapshot, including through both intervening hint edits.
     let grown = core.snapshot()?;

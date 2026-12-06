@@ -6,8 +6,8 @@ import argparse, hashlib, json, os, pathlib, socket, stat, struct, subprocess, s
 sys.dont_write_bytecode = True
 TOOLS=pathlib.Path(__file__).resolve().parents[3]/"tools"
 sys.path.insert(0,str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 PIN = "346358e26d4dcc2dc4f51bef5d52dca29c7d8165"
 def sha(path): return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 def main():
@@ -26,7 +26,7 @@ def main():
  assert pathlib.Path(setups[0]['argv'][2]).resolve()==pathlib.Path(receipt['build']).resolve() and pathlib.Path(setups[0]['argv'][3]).resolve()==source
  assert build_reference.source_state(source)==receipt['upstream']
  def discover():
-  inputs={reference,pathlib.Path(__file__).resolve(),repo/'tools/reference/build_reference.py',repo/'Cargo.toml',repo/'Cargo.lock',repo/'rust-toolchain.toml',TOOLS/'cargo_artifacts.py',TOOLS/'rust_toolchain.py'}
+  inputs={reference,pathlib.Path(__file__).resolve(),repo/'tools/reference/build_reference.py',repo/'Cargo.toml',repo/'Cargo.lock',repo/'rust-toolchain.toml',ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE}
   for value in list(receipt['artifacts'].values())+receipt['libraries']+receipt['default_configurations']+[receipt['generated_config']]:
    path=pathlib.Path(value['path']);assert sha(path)==value['sha256'];inputs.add(path)
   # Every local package consumed by this manifest, including include_str docs,

@@ -12,5 +12,8 @@ gnunet-types.workspace = true
 gnunet-wire.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
+
 [lints]
 workspace = true

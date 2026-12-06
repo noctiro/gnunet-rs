@@ -547,7 +547,7 @@ fn caller_archive_preserves_schema_and_erases_written_bytes() -> Result<(), Erro
     assert_eq!(prepared.expose(), exact.into_body().as_slice());
     let range = index.get(&key, &CHILD).ok_or(Fault::NotFound)?;
     assert_eq!(range.length(), PAYLOAD.len());
-    assert_eq!(range.digest(), gnunet_crypto::hash256(PAYLOAD));
+    assert_eq!(range.digest(), gnunet_hash::hash256(PAYLOAD));
     assert_eq!(
         &prepared.expose()[range.offset()..][..range.length()],
         PAYLOAD
@@ -752,10 +752,6 @@ fn paged_original_preserves_the_archive_and_recovers_without_a_frame_pool() -> R
 
 #[cfg(feature = "std")]
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Compare actual chunk ownership, size limits and encoded bytes"
-)]
 fn streamed_archive_reuses_the_original_and_can_be_replayed_after_core_drops() -> Result<(), Error>
 {
     const ORIGINAL: &[u8] = &[0x61; 4096];

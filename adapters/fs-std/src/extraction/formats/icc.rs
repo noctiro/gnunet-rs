@@ -2,7 +2,7 @@
 
 pub(in crate::extraction) const KIND: u32 = 282;
 pub(in crate::extraction) const MIME: &[u8] = b"application/vnd.iccprofile\0";
-pub(super) const MIN_BYTES: usize = 132;
+pub(in crate::extraction) const MIN_BYTES: usize = 132;
 const TAG_BYTES: usize = 12;
 
 /// An original, bounded ICC blob. Publishing it does not interpret its transforms.

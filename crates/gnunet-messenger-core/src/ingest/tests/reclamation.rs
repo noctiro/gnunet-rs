@@ -62,9 +62,11 @@ fn source_retirement_reclaims_only_unverified_history_generations() -> Result<()
         &mut instance,
         limits,
         PROFILE,
-        pool,
-        &mut workspace,
-        RoomHistoryStorage::new(&mut nodes, &mut index, &mut ready, &mut maintenance),
+        FixedHistoryBuffers::new(
+            pool,
+            &mut workspace,
+            RoomHistoryStorage::new(&mut nodes, &mut index, &mut ready, &mut maintenance),
+        ),
     )?;
     let room = core.room([1; 64], None)?;
     let old_role = SourceRole::Peer([3; 32]);

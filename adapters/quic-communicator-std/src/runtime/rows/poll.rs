@@ -1,8 +1,8 @@
 //! Admission and application polling on the original connection slot.
 use super::{ConnectionPhase, Row, publication::Offer};
 use crate::runtime::{
-    AddressProfile, AdmissionCredit, Context, Event, Fault, Future, Instant, MonoInstant,
-    PackedSlot, Pin, Poll, Protocol, Role, Runtime, application, endpoint, micros, raw,
+    AdmissionCredit, Context, Event, Fault, Future, Instant, MonoInstant, PackedSlot, Pin, Poll,
+    Protocol, Role, Runtime, application, endpoint, micros,
 };
 
 impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
@@ -17,33 +17,31 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             .min(original.unwrap_or(self.hard));
         let idle = self.deadline(self.limits.idle)?;
         let local = self.identity.selected().ok_or(Protocol::NotReady)?;
-        self.rows.insert_reserved(|id, wake| Row {
-            id,
-            mtu: match self.links.profile() {
-                AddressProfile::Raw => gnunet_transport_quic::raw::ADVERTISED_MTU as u32,
-                AddressProfile::Http3 => gnunet_transport_quic::h3::ADVERTISED_MTU as u32,
-            },
-            network: self.scanner.classify(connecting.remote),
-            driver: connecting.driver,
-            connection: ConnectionPhase::Handshaking {
-                connecting: connecting.connecting,
-                local,
-            },
-            remote: connecting.remote,
-            peer: role.into(),
-            advertised: false,
-            queue_written: false,
-            admission: AdmissionCredit::Available,
-            down: false,
-            down_written: true,
-            hard,
-            idle,
-            input: None,
-            send: None,
-            incoming: None,
-            wake,
-            publication: None,
-        })?;
+        self.rows
+            .insert_reserved(connecting.route, |id, wake, route| Row {
+                id,
+                mtu: self.links.profile().advertised_mtu() as u32,
+                network: self.scanner.classify(route.address()),
+                driver: connecting.driver,
+                connection: ConnectionPhase::Handshaking {
+                    connecting: connecting.connecting,
+                    local,
+                },
+                route,
+                peer: role.into(),
+                advertised: false,
+                queue_written: false,
+                admission: AdmissionCredit::Available,
+                down: false,
+                down_written: true,
+                hard,
+                idle,
+                input: None,
+                send: None,
+                incoming: None,
+                wake,
+                publication: None,
+            })?;
         Ok(())
     }
     pub(in crate::runtime) fn poll_connections(
@@ -157,8 +155,8 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             }
         };
         match step {
-            raw::Step::Pending => {}
-            raw::Step::Frame => {
+            application::Step::Pending => {}
+            application::Step::Frame => {
                 // First observation only: repeated held availability must not
                 // extend the original input/callback or inactivity budget.
                 if row.input.is_none() && row.incoming.is_none() {
@@ -171,17 +169,17 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                     row_progress = true;
                 }
             }
-            raw::Step::Fin => {
+            application::Step::Fin => {
                 drop(change);
                 self.retire_row(slot, observe)?;
                 return Ok(true);
             }
-            raw::Step::Claim(peer) => {
+            application::Step::Claim(peer) => {
                 row.record_claim(peer)?;
                 row.input = None;
                 row_progress = true
             }
-            raw::Step::ProviderAccepted {
+            application::Step::ProviderAccepted {
                 id,
                 bytes,
                 complete,
@@ -203,7 +201,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 });
                 row_progress = true;
             }
-            raw::Step::Activity { read } => {
+            application::Step::Activity { read } => {
                 if read > 0 && row.input.is_none() {
                     row.input = Some(
                         Instant::now()
@@ -214,8 +212,8 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 }
                 row_progress = true
             }
-            raw::Step::StreamsReady => row_progress = true,
-            raw::Step::IdentityAccepted(bytes) => row_progress = bytes > 0,
+            application::Step::LinkReady => row_progress = true,
+            application::Step::IdentityAccepted(bytes) => row_progress = bytes > 0,
         }
         if row_progress {
             row.idle = Instant::now()

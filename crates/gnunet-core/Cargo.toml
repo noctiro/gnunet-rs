@@ -12,8 +12,9 @@ alloc = ["zeroize/alloc"]
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
-gnunet-session-crypto.workspace = true
+gnunet-eddsa.workspace = true
+gnunet-hash.workspace = true
+gnunet-session-crypto = { workspace = true, features = ["cake", "exchange"] }
 zeroize.workspace = true
 subtle.workspace = true
 

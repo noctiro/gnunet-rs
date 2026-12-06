@@ -1,19 +1,14 @@
 //! Official NAT reachability requests and observations over loopback sockets.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Loopback fixtures assert wire bytes and the resulting reachability receipts."
-)]
 
 use gnunet_client_host::resolution::{AddressLookup, ResolutionContext, ResolutionTimer};
 use gnunet_config::Configuration;
 use gnunet_nat_client_host::{Submission, native_profile};
-use gnunet_nat_host::deadline::Bounds;
 use gnunet_nat_test_host::{
     AddressId, EndpointSource, Failure, Instance, Limits, Observation, Outcome, Profiles, Progress,
     Request, Sources, TargetEnd, Test, Transport,
 };
 use gnunet_service_runtime::{
-    clock::{Deadline, RuntimeClock, SystemClock},
+    clock::{Bounds, ClockSample, ClockSubscription, Deadline, RuntimeClock, SystemClock},
     connection::ConnectionLease,
 };
 use gnunet_wire::official::nat::{self, Address, RawAddress, TestRequest};
@@ -41,16 +36,59 @@ const NAT: &[u8] = b"nat";
 const TEST_SERVER: &[u8] = b"gnunet-nat-server";
 
 struct LoopbackResolution {
-    clock: Arc<dyn RuntimeClock>,
+    clock: Arc<TrackedClock>,
     retry_seen: AtomicBool,
 }
 
 impl LoopbackResolution {
     fn new() -> Self {
         Self {
-            clock: Arc::new(SystemClock),
+            clock: Arc::new(TrackedClock::default()),
             retry_seen: AtomicBool::new(false),
         }
+    }
+}
+
+#[derive(Default)]
+struct TrackedClock {
+    slots: Arc<()>,
+    fail_sampling: AtomicBool,
+}
+
+impl TrackedClock {
+    fn subscriptions(&self) -> usize {
+        Arc::strong_count(&self.slots) - 1
+    }
+}
+
+impl RuntimeClock for TrackedClock {
+    fn sample(&self) -> Result<ClockSample, gnunet_types::Error> {
+        if self.fail_sampling.load(Ordering::Relaxed) {
+            Err(gnunet_types::Error::Deadline)
+        } else {
+            SystemClock.sample()
+        }
+    }
+    fn subscribe(&self) -> Result<Box<dyn ClockSubscription>, gnunet_types::Error> {
+        Ok(Box::new(TrackedSubscription {
+            _slot: self.slots.clone(),
+            system: SystemClock.subscribe()?,
+        }))
+    }
+}
+
+struct TrackedSubscription {
+    _slot: Arc<()>,
+    system: Box<dyn ClockSubscription>,
+}
+
+impl ClockSubscription for TrackedSubscription {
+    fn poll_changed(
+        &mut self,
+        cx: &mut Context<'_>,
+        observed: u64,
+    ) -> Poll<Result<ClockSample, gnunet_types::Error>> {
+        self.system.poll_changed(cx, observed)
     }
 }
 
@@ -214,10 +252,19 @@ impl<'id> Fixture<'id> {
         else {
             return Err("expected an official NAT_REGISTER".into());
         };
-        assert_eq!(flags, nat::ADDRESSES, "registration notification flags");
+        let reversal_flag = if matches!(transport, Transport::Reversal { .. }) {
+            nat::REVERSAL
+        } else {
+            0
+        };
+        assert_eq!(
+            flags,
+            nat::ADDRESSES | reversal_flag,
+            "registration notification flags"
+        );
         assert_eq!(
             protocol,
-            if transport == Transport::Tcp { 6 } else { 17 },
+            transport.protocol().number(),
             "registration IP protocol"
         );
         assert_eq!(section.strip_suffix(&[0]), Some(SECTION));
@@ -312,10 +359,17 @@ async fn test_request(
     stream.read_exact(&mut bytes).await?;
     let request = TestRequest::decode(&bytes)?;
     assert_eq!(request.destination, LOOPBACK.octets());
-    assert_eq!(request.port, to.port());
+    assert_eq!(
+        request.port,
+        if matches!(transport, Transport::Reversal { .. }) {
+            0
+        } else {
+            to.port()
+        }
+    );
     assert_eq!(
         request.is_tcp,
-        i32::from(transport == Transport::Tcp),
+        i32::from(transport.protocol() == gnunet_nat::PortProtocol::Tcp),
         "challenge transport selector"
     );
     assert_ne!(request.data, [0; 2], "a target has a nonzero challenge");
@@ -509,3 +563,6 @@ fn missing_test_server_is_rejected_before_socket_binding() -> Result<(), Failure
         Ok(())
     })
 }
+
+#[path = "reachability/lifecycle.rs"]
+mod lifecycle;

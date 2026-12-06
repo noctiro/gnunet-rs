@@ -2,6 +2,23 @@
 use super::*;
 
 #[test]
+fn unsupported_socket_options_are_not_unavailable_creation_families() {
+    #[cfg(unix)]
+    let (family, option) = (libc::EAFNOSUPPORT, libc::ENOPROTOOPT);
+    #[cfg(windows)]
+    let (family, option) = {
+        use windows_sys::Win32::Networking::WinSock::{WSAEAFNOSUPPORT, WSAENOPROTOOPT};
+        (WSAEAFNOSUPPORT, WSAENOPROTOOPT)
+    };
+    assert!(socket_creation_family_unavailable(
+        &io::Error::from_raw_os_error(family)
+    ));
+    let error = io::Error::from_raw_os_error(option);
+    assert!(socket_family_unavailable(&error));
+    assert!(!socket_creation_family_unavailable(&error));
+}
+
+#[test]
 fn receive_reports_preserve_raw_codes_and_keep_source_faults_terminal() {
     #[cfg(unix)]
     let reports = [libc::EMSGSIZE];

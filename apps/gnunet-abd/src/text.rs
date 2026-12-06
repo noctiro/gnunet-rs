@@ -1,5 +1,5 @@
 use crate::{Failure, options::Settings};
-use gnunet_gnsrecord::RecordType;
+use gnunet_gnsrecord::{RecordData, RecordFlags, RecordType};
 use gnunet_gnsrecord_text::{Codec, Profile, Workspace};
 use zeroize::Zeroizing;
 
@@ -56,11 +56,9 @@ impl Buffers {
         };
         Ok(n)
     }
-    pub fn parse(&mut self, kind: RecordType, text: &[u8]) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    pub fn parse(&mut self, kind: RecordType, text: &[u8]) -> Result<&[u8], Failure> {
         let n = self.convert(kind, text, false)?;
-        let mut out = bytes(n)?;
-        out.copy_from_slice(&self.result[..n]);
-        Ok(out)
+        Ok(&self.result[..n])
     }
     pub fn format(&mut self, kind: RecordType, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Failure> {
         let n = self.convert(kind, data, true)?;
@@ -72,7 +70,27 @@ impl Buffers {
 #[derive(Clone, Copy)]
 pub(super) struct Expiration {
     pub value: u64,
-    pub relative: bool,
+    relative: bool,
+}
+impl Expiration {
+    pub fn record(
+        self,
+        record_type: RecordType,
+        flags: RecordFlags,
+        data: &[u8],
+    ) -> RecordData<'_> {
+        let flags = flags.without(RecordFlags::RELATIVE_EXPIRATION);
+        RecordData {
+            expiration_time: self.value,
+            record_type,
+            flags: if self.relative {
+                flags.union(RecordFlags::RELATIVE_EXPIRATION)
+            } else {
+                flags
+            },
+            data,
+        }
+    }
 }
 pub(super) fn expiration(text: &[u8], absolute_only: bool) -> Result<Expiration, Failure> {
     if text == b"never" {

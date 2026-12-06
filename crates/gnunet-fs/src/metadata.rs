@@ -2,19 +2,23 @@
 //!
 //! Raw records, C-compatible container transformations and partial selection are
 //! separate. Recovered prefixes are reported explicitly and are never complete
-//! containers. This module owns no allocation, file, network or codec backend.
+//! containers. Borrowed codecs need no allocator. The optional owned format
+//! keeps complete uncompressed wire data without retaining decode scratch.
 mod decode;
 mod records;
 mod semantics;
 mod serialize;
 
+#[cfg(feature = "alloc")]
+pub use decode::OwnedUncompressed;
 pub use decode::{
     Decoded, Metadata, Mode, Recovery, Wire, decode, decode_length_prefixed, decode_uncompressed,
 };
 pub use records::{Format, Item, Items, c_prefix};
-pub use semantics::{Insert, Set, normalize_filename};
+pub use semantics::{Insert, Set, normalize_filename, normalize_filename_in_place};
 pub use serialize::{
     Compression, Encoding, Inclusion, Options, Plan, Report, plan, plan_uncompressed, write_absent,
+    write_uncompressed,
 };
 
 /// Serialized v2 envelope bytes, excluding its body.
@@ -23,6 +27,19 @@ pub const HEADER_BYTES: usize = 12;
 pub const ENTRY_BYTES: usize = 20;
 /// Compression flag in the big-endian version word.
 pub const COMPRESSED: u32 = 0x8000_0000;
+
+/// Libextractor metadata for an embedded filename, which may include a path.
+pub const FILENAME: u32 = 2;
+/// Complete plaintext offered as a GNUnet directory-member download hint.
+pub const GNUNET_FULL_DATA: u32 = 174;
+/// GNUnet publication name used for directory entries and download suggestions.
+pub const GNUNET_ORIGINAL_FILENAME: u32 = 180;
+
+/// Whether an item is either of the filename types subject to separator normalization.
+#[must_use]
+pub const fn is_filename(kind: u32) -> bool {
+    matches!(kind, FILENAME | GNUNET_ORIGINAL_FILENAME)
+}
 
 /// Caller resource policy, distinct from any embedding's wire budget.
 #[derive(Clone, Copy, Debug)]

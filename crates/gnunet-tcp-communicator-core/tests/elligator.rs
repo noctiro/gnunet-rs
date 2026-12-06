@@ -1,9 +1,5 @@
 //! Elligator resource/suite/identity boundaries; C failures are never replayed here.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible tests assert exact crypto/resource observations"
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_session_crypto::{
     elligator::{self, Representative, Secret},
     exchange::{EcdhePublic, EcdheSecret},
@@ -13,7 +9,7 @@ use gnunet_tcp_communicator_core::{
     record::{Receiver, Record},
     wire,
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use std::num::NonZeroUsize;
 struct ZeroEntropy {
     calls: Vec<usize>,

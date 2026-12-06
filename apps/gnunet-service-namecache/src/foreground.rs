@@ -1,8 +1,8 @@
 //! Actual NAMECACHE SERVICE and the shared original-MQ statistics producer.
 use crate::{Failure, control::Signals, lifecycle::Cleanup, settings::Settings};
 use gnunet_config::Configuration;
-use gnunet_ipc_unix::producer::{self, Metric, Producer, Snapshot};
-use gnunet_namecache::{Cache, Stats};
+use gnunet_statistics_host::producer::{self, Metric, Producer, Snapshot};
+use gnunet_namecache::Stats;
 use gnunet_namecache_host::server::{self, Event, Progress, Server};
 use gnunet_program_host::{reporting::Reporter, shared_clock::SharedClock};
 use gnunet_resolver_broker::{Driver as ResolverDriver, LiveConfiguration};
@@ -277,10 +277,11 @@ pub(super) async fn run(
     )?;
     // Retain and configure the same original Resolver context explicitly. The
     // standard SERVICE has no second PROGRAM scheduler or listener set.
-    let (backend, persistence) = if settings.directory.is_some() {
-        ("files", "yes")
+    let backend = settings.backend.name();
+    let persistence = if settings.backend.is_persistent() {
+        "yes"
     } else {
-        ("volatile-memory", "no")
+        "no"
     };
     let initialized: Result<_, Failure> = async {
         context.connect(config.duplicate()?)?;
@@ -290,12 +291,7 @@ pub(super) async fn run(
             unix: settings.unix,
             clock: runtime_clock.clone(),
         };
-        let server = match &settings.directory {
-            Some(path) => {
-                Server::new_persistent(path.clone(), settings.core, settings.native, ports).await?
-            }
-            None => Server::new(Cache::new(settings.core)?, settings.native, ports)?,
-        };
+        let server = Server::open(&settings.backend, settings.core, settings.native, ports).await?;
         Ok((signals, server))
     }
     .await;
@@ -310,7 +306,7 @@ pub(super) async fn run(
             .finish();
         }
     };
-    let mut statistics_instance = gnunet_ipc_unix::handle::Instance::new();
+    let mut statistics_instance = gnunet_statistics_host::handle::Instance::new();
     let mut errors = Failures::default();
     let statistics = match Producer::new(
         &mut statistics_instance,
@@ -382,12 +378,9 @@ pub(super) async fn run(
     }.await;
     // Physical app MQ close precedes diagnostic cleanup and listener release;
     // it never needs a new clock sample or a healthy logging destination.
-    owners
-        .server
-        .close_all(&mut |event| observe(&reports, event));
     errors.storage = owners
         .server
-        .finish_storage(|event| observe(&reports, event))
+        .retire_storage(|event| observe(&reports, event))
         .await
         .err();
     let stopped = owners.server.shutdown(|event| observe(&reports, event));

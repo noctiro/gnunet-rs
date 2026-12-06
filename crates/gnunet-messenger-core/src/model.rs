@@ -209,10 +209,6 @@ fn write_original<'id>(core: &mut Core<'id>, room: Room<'id>) -> Result<Binding<
     Ok(binding)
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Public causal-fork metadata assertions"
-)]
 fn frontier_keeps_predecessor_and_epoch_on_the_same_branch() -> Result<(), Error> {
     let mut instance = Instance::new();
     let core = structural_core(&mut instance)?;
@@ -232,10 +228,6 @@ fn frontier_keeps_predecessor_and_epoch_on_the_same_branch() -> Result<(), Error
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "One public structural model asserts ownership and table invariants with fallible setup"
-)]
 fn bounded_original_state_model() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;

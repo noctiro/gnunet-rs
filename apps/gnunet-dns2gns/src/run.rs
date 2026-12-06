@@ -44,7 +44,7 @@ pub(super) struct Report {
     resolver_connect: [Option<BrokerError>; 4],
     additional_resolver_errors: u64,
     request_events: u64,
-    retained_request_diagnostics: [Option<Arc<gateway::RequestReport>>; 4],
+    retained_request_diagnostics: [Option<gateway::SharedRequestReport>; 4],
     additional_request_diagnostics: u64,
 }
 #[derive(Default, Debug)]

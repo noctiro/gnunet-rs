@@ -6,13 +6,13 @@ use crate::{
     scope::Scope,
 };
 use gnunet_client_host::{channel::Channel, operations::Operations};
-use gnunet_resources::{PackedSlot, PackedSlots, try_reserve_bounded_deque};
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
     framing::{Class, OwnedFrame},
 };
 use gnunet_types::Error as ProtocolError;
-use std::{cell::Cell, collections::VecDeque, pin::Pin, rc::Rc, sync::Arc};
+use std::{cell::Cell, pin::Pin, rc::Rc, sync::Arc};
 mod io;
 
 #[derive(Clone)]
@@ -36,6 +36,8 @@ struct Pending {
     lease: Lease,
     clock: Arc<dyn RuntimeClock>,
     accept_id: u32,
+    peer: [u8; 32],
+    context_start: Option<usize>,
     expires: u64,
     reject_until: u64,
     state: Cell<Disposition>,
@@ -47,7 +49,6 @@ struct Pending {
 pub struct Incoming<'id> {
     epoch: Epoch<'id>,
     pending: Rc<Pending>,
-    abi: ipc::Abi,
 }
 impl Incoming<'_> {
     /// Original physical listener MQ.
@@ -60,9 +61,20 @@ impl Incoming<'_> {
     pub fn bytes(&self) -> &[u8] {
         self.pending.frame.bytes()
     }
-    /// Decode actual peer/context metadata from its original source.
-    pub fn request(&self) -> Result<Response<'_>, ProtocolError> {
-        Response::decode(self.bytes(), self.abi)
+    /// Original wire suggestion ID. Acceptance still requires this live owner.
+    #[must_use]
+    pub fn accept_id(&self) -> u32 {
+        self.pending.accept_id
+    }
+    /// Peer reported by the original service in this suggestion.
+    #[must_use]
+    pub fn peer(&self) -> [u8; 32] {
+        self.pending.peer
+    }
+    /// Borrow the checked application context from its original frame.
+    #[must_use]
+    pub fn context(&self) -> Option<&[u8]> {
+        self.pending.context_start.map(|at| &self.bytes()[at..])
     }
     /// Whether the listener still recognizes this unconsumed original input.
     /// ACCEPT additionally checks its finite deadline against the actual clock.
@@ -82,7 +94,11 @@ impl Drop for Incoming<'_> {
 pub struct ResultRecord<'id> {
     epoch: Epoch<'id>,
     operation: Operation<'id>,
-    abi: ipc::Abi,
+    current_size: u64,
+    request_id: u32,
+    status: ipc::Status,
+    element_kind: u16,
+    element_start: usize,
     frame: OwnedFrame,
 }
 impl ResultRecord<'_> {
@@ -101,21 +117,31 @@ impl ResultRecord<'_> {
     pub fn bytes(&self) -> &[u8] {
         self.frame.bytes()
     }
-    /// Explicitly decode the configured source ABI; never infer packing.
-    pub fn response(&self) -> Result<Response<'_>, ProtocolError> {
-        Response::decode(self.bytes(), self.abi)
+    /// Set size reported in the original result.
+    #[must_use]
+    pub const fn current_size(&self) -> u64 {
+        self.current_size
+    }
+    /// Original wire request ID, distinct from the local operation token.
+    #[must_use]
+    pub const fn request_id(&self) -> u32 {
+        self.request_id
+    }
+    /// Status checked when the result was matched to the live operation.
+    #[must_use]
+    pub const fn status(&self) -> ipc::Status {
+        self.status
     }
     /// Actual element on ADD_LOCAL/ADD_REMOTE. Terminal records retain their
     /// unchanged bytes but have no application element.
-    pub fn element(&self) -> Result<Option<ipc::Element<'_>>, ProtocolError> {
-        match self.response()? {
-            Response::Result {
-                status: ipc::Status::AddLocal | ipc::Status::AddRemote,
-                element,
-                ..
-            } => Ok(Some(element)),
-            Response::Result { .. } => Ok(None),
-            _ => Err(ProtocolError::Malformed),
+    #[must_use]
+    pub fn element(&self) -> Option<ipc::Element<'_>> {
+        match self.status {
+            ipc::Status::AddLocal | ipc::Status::AddRemote => Some(ipc::Element {
+                kind: self.element_kind,
+                data: &self.bytes()[self.element_start..],
+            }),
+            ipc::Status::Failure | ipc::Status::Done => None,
         }
     }
 }
@@ -125,11 +151,7 @@ struct Origin<'id> {
     write: WriteId<'id>,
     operation: Option<Operation<'id>>,
     command: Command,
-}
-struct Queued<'id> {
-    write: WriteId<'id>,
     expires: u64,
-    removed: bool,
 }
 struct Active<'id> {
     operation: Operation<'id>,
@@ -166,7 +188,6 @@ pub struct Client<'id> {
     operations: Operations<Active<'id>, LocalEnd<'id>>,
     incoming: PackedSlots<Rc<Pending>>,
     incoming_bytes: usize,
-    writes: VecDeque<Queued<'id>>,
     next_rid: u64,
     alarm: Option<Pin<Box<Deadline>>>,
     alarm_at: Option<u64>,
@@ -234,7 +255,6 @@ impl<'id> Client<'id> {
             operations: Operations::new(limits.operations)?,
             incoming: PackedSlots::new(limits.incoming)?,
             incoming_bytes: 0,
-            writes: VecDeque::new(),
             next_rid: 0,
             alarm: None,
             alarm_at: None,
@@ -299,34 +319,23 @@ impl<'id> Client<'id> {
             return Err(ProtocolError::Closed.into());
         }
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
-        if self.writes.len() >= self.limits.output.frames {
-            return Err(ProtocolError::WouldBlock.into());
-        }
-        let n = request.encoded_len(self.limits.abi)?;
+        let abi = self.limits.abi;
+        let n = request.encoded_len(abi)?;
         let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
-        framed.reserve(n, Class::Ordinary)?;
-        try_reserve_bounded_deque(&mut self.writes, self.limits.output.frames, 1)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(n)
-            .map_err(|_| ProtocolError::Capacity)?;
-        bytes.resize(n, 0);
-        request.encode(self.limits.abi, &mut bytes)?;
-        let write = self.scope.write()?;
-        let origin = Origin {
-            epoch,
-            write,
-            operation,
-            command,
-        };
-        framed
-            .enqueue_owned(OwnedFrame::new(bytes), origin, Class::Ordinary)
-            .map_err(|e| e.reason)?;
-        self.writes.push_back(Queued {
-            write,
-            expires: until,
-            removed: false,
-        });
+        let Origin { write, .. } = framed.send_queue().enqueue_encoded_with_origin(
+            n,
+            Class::Ordinary,
+            |out| request.encode(abi, out),
+            || {
+                Ok(Origin {
+                    epoch,
+                    write: self.scope.write()?,
+                    operation,
+                    command,
+                    expires: until,
+                })
+            },
+        )?;
         self.alarm = None;
         self.alarm_at = None;
         Ok(write)
@@ -403,13 +412,13 @@ impl<'id> Client<'id> {
     ) -> Result<Operation<'id>, Error> {
         let request_id = u32::try_from(self.next_rid).map_err(|_| ProtocolError::Overflow)?;
         self.admit(
-            Request::Evaluate {
+            Request::Evaluate(ipc::Evaluate {
                 request: request_id,
                 peer,
                 app: app_id,
                 options,
-                context,
-            },
+                context: context.map(ipc::ApplicationContext::new).transpose()?,
+            }),
             Command::Evaluate,
             until,
             None,
@@ -496,20 +505,12 @@ impl<'id> Client<'id> {
             );
         state.reason = Some(reason);
         state.hard = Some(until);
-        let journal = &mut self.writes;
         let removed = self
             .channel
             .framing_mut()
             .ok_or(ProtocolError::NotReady)?
-            .remove_unwritten(
-                |origin, _| origin.operation == Some(operation),
-                |origin, _| {
-                    if let Some(q) = journal.iter_mut().find(|q| q.write == origin.write) {
-                        q.removed = true;
-                    }
-                },
-            );
-        self.writes.retain(|q| !q.removed);
+            .send_queue()
+            .remove_unwritten_by_origin(|origin| origin.operation == Some(operation), |_, _| {});
         let state = self.operations.get_mut(index).ok_or(ProtocolError::Stale)?;
         state.pending = state
             .pending
@@ -551,7 +552,6 @@ impl<'id> Client<'id> {
         }
         self.incoming.clear();
         self.incoming_bytes = 0;
-        self.writes = VecDeque::new();
         self.alarm = None;
         self.alarm_at = None;
         let default_reason = if self.permanent {
@@ -601,11 +601,18 @@ impl<'id> Client<'id> {
         self.closed = false;
         Ok(())
     }
+    fn write_deadlines(&self) -> impl Iterator<Item = u64> {
+        self.channel
+            .framing()
+            .into_iter()
+            .flat_map(|framed| framed.queued_origins())
+            .map(|origin| origin.expires)
+    }
     fn target(&self) -> Option<u64> {
         let owner = (!self.initialized || self.listener.is_some()).then_some(self.owner_until);
         owner
             .into_iter()
-            .chain(self.writes.iter().map(|q| q.expires))
+            .chain(self.write_deadlines())
             .chain(
                 self.operations
                     .active()
@@ -621,7 +628,7 @@ impl<'id> Client<'id> {
     }
     fn expire(&mut self, now: u64) -> Result<Option<Step<'id>>, Error> {
         if ((!self.initialized || self.listener.is_some()) && now >= self.owner_until)
-            || self.writes.iter().any(|q| q.expires <= now)
+            || self.write_deadlines().any(|at| at <= now)
             || self
                 .operations
                 .active()
@@ -744,7 +751,8 @@ impl<'id> Client<'id> {
         match Response::decode(frame, self.limits.abi)? {
             Response::Incoming {
                 incoming: accept_id,
-                ..
+                peer,
+                context,
             } if self.listener.is_some() && self.initialized => {
                 if self.incoming.is_full() {
                     return Ok(Step::Capacity);
@@ -766,6 +774,7 @@ impl<'id> Client<'id> {
                     .checked_add(self.limits.retirement_grace_micros)
                     .filter(|n| *n < u64::MAX)
                     .ok_or(ProtocolError::Overflow)?;
+                let context_start = context.map(|tail| wire_len - tail.len());
                 let entry = self.incoming.reserve_entry()?;
                 let frame = framed
                     .try_take_frame(remaining)?
@@ -778,22 +787,21 @@ impl<'id> Client<'id> {
                     },
                     clock: self.clock.clone(),
                     accept_id,
+                    peer,
+                    context_start,
                     expires,
                     reject_until,
                     state: Cell::new(Disposition::Available),
                     frame,
                 });
                 entry.insert(pending.clone());
-                Ok(Step::Incoming(Incoming {
-                    epoch,
-                    pending,
-                    abi: self.limits.abi,
-                }))
+                Ok(Step::Incoming(Incoming { epoch, pending }))
             }
             Response::Result {
+                current_size,
                 request: request_id,
                 status,
-                ..
+                element,
             } if self.listener.is_none() => {
                 let Some((index, s)) = self
                     .operations
@@ -812,6 +820,9 @@ impl<'id> Client<'id> {
                     return Err(ProtocolError::Malformed.into());
                 }
                 let operation = s.operation;
+                let element_kind = element.kind;
+                // The decoder's element covers the entire frame suffix in either ABI.
+                let element_start = wire_len - element.data.len();
                 let frame = framed
                     .try_take_frame(wire_len)?
                     .ok_or(ProtocolError::Stale)?;
@@ -821,8 +832,12 @@ impl<'id> Client<'id> {
                 Ok(Step::Result(ResultRecord {
                     epoch,
                     operation,
+                    current_size,
+                    request_id,
+                    status,
+                    element_kind,
+                    element_start,
                     frame,
-                    abi: self.limits.abi,
                 }))
             }
             _ => Err(ProtocolError::Malformed.into()),

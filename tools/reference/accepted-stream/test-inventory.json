@@ -33,6 +33,8 @@
     "ipc": {
       "package": "gnunet-ipc-unix",
       "targets": [
+        "--features",
+        "server",
         "--tests"
       ],
       "files": [

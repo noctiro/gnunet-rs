@@ -1,14 +1,18 @@
 //! EXIT's original global forwarding/NAT operations, before TUN publication.
 //! There is no shell, configuration ACK, inferred rule absence or rule deletion.
-use crate::{failure::Failure, native, options::Options};
-use gnunet_native::nat_helper::Signals;
+use crate::{
+    failure::{Cause, Cleanup},
+    native,
+    options::Options,
+};
+use gnunet_native::{helper_process::Signals, linux_tools::NetworkTool};
 use std::{
     ffi::OsStr,
     fmt, fs,
     io::{self, Read},
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+        unix::{ffi::OsStrExt, process::CommandExt},
     },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
@@ -18,21 +22,30 @@ const CAPTURE: usize = 4096;
 const COMMAND_LIFETIME: Duration = Duration::from_secs(30);
 const CADENCE: i32 = 100;
 
-pub(super) fn configure(options: &Options, parent: i32, signals: &Signals) -> Result<(), Failure> {
+pub(super) fn configure(
+    options: &Options,
+    parent: i32,
+    signals: &Signals,
+    cleanup: &mut Cleanup,
+) -> Result<(), Cause> {
     let Some(egress) = &options.egress else {
         return Ok(());
     };
-    let sysctl = tool("sysctl", ["/sbin/sysctl", "/usr/sbin/sysctl"])?;
-    let iptables = if options.v4.is_some() {
-        Some(tool("iptables", ["/sbin/iptables", "/usr/sbin/iptables"])?)
-    } else {
-        None
+    let resolve = |tool: NetworkTool| {
+        tool.resolve()
+            .map_err(|cause| Cause::new("EXIT tool lookup", cause))
     };
+    let sysctl = resolve(NetworkTool::Sysctl)?;
+    let iptables = options
+        .v4
+        .is_some()
+        .then(|| resolve(NetworkTool::Iptables))
+        .transpose()?;
     // SIG_IGN/SA_NOCLDWAIT inherited from a caller would invalidate Child's wait
     // receipt. This dedicated process establishes and restores its own policy.
     let mut reaping =
-        Reaping::install().map_err(|cause| Failure::new("EXIT child wait policy", cause))?;
-    let mut result = (|| {
+        Reaping::install().map_err(|cause| Cause::new("EXIT child wait policy", cause))?;
+    let result = (|| {
         if options.v6.is_some() {
             execute(
                 sysctl,
@@ -44,15 +57,13 @@ pub(super) fn configure(options: &Options, parent: i32, signals: &Signals) -> Re
                 signals,
             )?;
         }
-        if options.v4.is_some() {
+        if let Some(iptables) = iptables {
             execute(
                 sysctl,
                 &[OsStr::new("-w"), OsStr::new("net.ipv4.ip_forward=1")],
                 parent,
                 signals,
             )?;
-            let iptables = iptables
-                .ok_or_else(|| Failure::invalid("EXIT setup", "missing resolved IPv4 tool"))?;
             execute(
                 iptables,
                 &[
@@ -71,68 +82,7 @@ pub(super) fn configure(options: &Options, parent: i32, signals: &Signals) -> Re
         }
         Ok(())
     })();
-    if let Err(cause) = reaping.restore() {
-        retain(&mut result, "child wait policy restore", cause);
-    }
-    result
-}
-fn retain(result: &mut Result<(), Failure>, stage: &'static str, cause: io::Error) {
-    if let Err(original) = result {
-        original.add(stage, cause);
-    } else {
-        *result = Err(Failure::new(stage, cause));
-    }
-}
-
-#[derive(Debug)]
-struct Lookup {
-    name: &'static str,
-    causes: [io::Error; 2],
-}
-impl fmt::Display for Lookup {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} approved paths refused: {}; {}",
-            self.name, self.causes[0], self.causes[1]
-        )
-    }
-}
-impl std::error::Error for Lookup {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.causes[0])
-    }
-}
-fn tool(name: &'static str, paths: [&'static str; 2]) -> Result<&'static str, Failure> {
-    let check = |path: &str| -> io::Result<()> {
-        let metadata = fs::metadata(path)?;
-        if !metadata.is_file()
-            || metadata.uid() != 0
-            || metadata.mode() & 0o022 != 0
-            || metadata.mode() & 0o111 == 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "expected a root-owned non-writable executable regular file",
-            ));
-        }
-        Ok(())
-    };
-    let first = match check(paths[0]) {
-        Ok(()) => return Ok(paths[0]),
-        Err(cause) => cause,
-    };
-    let second = match check(paths[1]) {
-        Ok(()) => return Ok(paths[1]),
-        Err(cause) => cause,
-    };
-    Err(Failure::new(
-        "EXIT tool lookup",
-        io::Error::other(Lookup {
-            name,
-            causes: [first, second],
-        }),
-    ))
+    cleanup.after(result, "child wait policy restore", reaping.restore())
 }
 
 #[derive(Debug)]
@@ -196,7 +146,7 @@ impl Pipe {
 
 #[derive(Debug)]
 struct CommandFailure {
-    tool: &'static str,
+    tool: &'static Path,
     status: Option<ExitStatus>,
     stdout: Capture,
     stderr: Capture,
@@ -224,7 +174,10 @@ impl fmt::Display for CommandFailure {
         write!(
             f,
             "{} status={:?} expired={} stopped={}",
-            self.tool, self.status, self.expired, self.stopped
+            self.tool.display(),
+            self.status,
+            self.expired,
+            self.stopped
         )?;
         for (stage, cause) in self.issues.iter().flatten() {
             write!(f, "; {stage}: {cause}")?;
@@ -252,17 +205,17 @@ impl std::error::Error for CommandFailure {
 }
 
 fn execute(
-    tool: &'static str,
+    tool: &'static Path,
     args: &[&OsStr],
     parent: i32,
     signals: &Signals,
-) -> Result<(), Failure> {
+) -> Result<(), Cause> {
     let started = Instant::now();
     let hard = started
         .checked_add(COMMAND_LIFETIME)
-        .ok_or_else(|| Failure::invalid("EXIT command", "native deadline overflow"))?;
-    let stdout = Capture::new().map_err(|cause| Failure::new("EXIT capture", cause))?;
-    let stderr = Capture::new().map_err(|cause| Failure::new("EXIT capture", cause))?;
+        .ok_or_else(|| Cause::invalid("EXIT command", "native deadline overflow"))?;
+    let stdout = Capture::new().map_err(|cause| Cause::new("EXIT capture", cause))?;
+    let stderr = Capture::new().map_err(|cause| Cause::new("EXIT capture", cause))?;
     let mut report = CommandFailure {
         tool,
         status: None,
@@ -274,12 +227,12 @@ fn execute(
     };
     if signals.stopped() || parent <= 1 || native::parent() != parent {
         report.stopped = true;
-        return Err(Failure::new(
+        return Err(Cause::new(
             "EXIT command before spawn",
             io::Error::other(report),
         ));
     }
-    let mut command = Command::new(Path::new(tool));
+    let mut command = Command::new(tool);
     command
         .args(args)
         .env_clear()
@@ -293,14 +246,14 @@ fn execute(
     if Instant::now() >= hard || signals.stopped() || native::parent() != parent {
         report.expired = Instant::now() >= hard;
         report.stopped = signals.stopped() || native::parent() != parent;
-        return Err(Failure::new(
+        return Err(Cause::new(
             "EXIT command before spawn",
             io::Error::other(report),
         ));
     }
     let mut child = command
         .spawn()
-        .map_err(|cause| Failure::new("EXIT command spawn", cause))?;
+        .map_err(|cause| Cause::new("EXIT command spawn", cause))?;
     let mut output = Pipe {
         file: child
             .stdout
@@ -421,7 +374,7 @@ fn execute(
     report.stdout = output.capture;
     report.stderr = error_output.capture;
     if report.failed() {
-        Err(Failure::new("EXIT network setup", io::Error::other(report)))
+        Err(Cause::new("EXIT network setup", io::Error::other(report)))
     } else {
         Ok(())
     }

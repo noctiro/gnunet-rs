@@ -31,10 +31,6 @@ fn catalog(messages: &[(&[u8], &[u8])], big_endian: bool) -> Vec<u8> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check byte-exact plural and locale selection"
-)]
 fn installed_catalogs_select_a_language_and_the_declared_plural_form() -> io::Result<()> {
     let names = preferences(|variable| match variable {
         "LC_MESSAGES" => Some("sr_RS.UTF-8@latin".to_owned()),

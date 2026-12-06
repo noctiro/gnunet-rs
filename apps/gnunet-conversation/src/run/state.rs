@@ -110,7 +110,7 @@ impl<'id, 'p> State<'id, 'p> {
         let terminal = Terminal::new(settings.command_bytes, settings.output_bytes)?;
         Ok(Self {
             config,
-            port: gnunet_crypto::hash512(&line),
+            port: gnunet_hash::hash512(&line),
             settings,
             selectors,
             original,

@@ -1,5 +1,6 @@
 //! Explicit public/private IDENTITY commands driven by the production original-MQ client.
 use super::peer::hexadecimal;
+use crate::key_output;
 mod crypt;
 mod keys;
 mod messages;
@@ -9,7 +10,7 @@ use gnunet::{
         Client, EndpointSource, Instance, KeyType, Limits, Lookup, LookupOutcome, LookupProgress,
         Operation, Outcome, Progress, SecretKey, ipc,
     },
-    crypto::Entropy,
+    types::Entropy,
     types::Error as Fault,
 };
 use serde_json::{Value, json};
@@ -248,12 +249,6 @@ fn row(out: &mut impl Write, value: Value) -> Result<()> {
     out.flush()?;
     Ok(())
 }
-/// Explicit private-key export shared by management frontdoors. The secret is
-/// streamed from the existing zeroizing fixed buffer, never a JSON Value.
-#[cfg(feature = "namestore")]
-pub(crate) fn private_key_row(out: &mut impl Write, public: &Value, key: &SecretKey) -> Result<()> {
-    keys::row(out, public, key)
-}
 fn identity_row(
     out: &mut impl Write,
     event: &str,
@@ -266,7 +261,7 @@ fn identity_row(
     let public = key.public_key()?;
     let public_row = json!({"event":event,"name":String::from_utf8_lossy(name),"name_bytes":name,"public_key_hex":hexadecimal(&public)});
     if private {
-        keys::row(out, &public_row, key)
+        key_output::json_row(out, &public_row, key)
     } else {
         row(out, public_row)
     }
@@ -674,7 +669,7 @@ async fn observe_mutation<'id>(
                                 Display::Json => {
                                     let public = json!({"event":"identity_created","public_key_hex":hexadecimal(&key.public_key()?)});
                                     if private_keys {
-                                        keys::row(out, &public, &key)?;
+                                        key_output::json_row(out, &public, &key)?;
                                     } else {
                                         row(out, public)?;
                                     }

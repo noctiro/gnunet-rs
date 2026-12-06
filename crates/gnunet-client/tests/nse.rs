@@ -1,8 +1,4 @@
 //! Official NSE wire fields and original-MQ subscription ownership.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible setup followed by explicit protocol and ownership assertions"
-)]
 use gnunet_client::nse::{Client, Double, ESTIMATE_LEN, Estimate, Instance};
 use gnunet_types::Error;
 use gnunet_wire::official::{AbsoluteTime, nse};

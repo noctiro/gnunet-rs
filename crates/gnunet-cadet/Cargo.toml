@@ -6,16 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-alloc = []
-shared-frame = ["alloc", "gnunet-wire/shared-frame"]
+alloc = ["gnunet-wire/alloc"]
+service = ["dep:gnunet-hash", "dep:zeroize"]
+peer-engine = ["service", "dep:gnunet-eddsa", "dep:gnunet-session-crypto", "dep:subtle"]
+shared-frame = ["peer-engine", "alloc", "gnunet-wire/shared-frame"]
 
 [dependencies]
-gnunet-crypto.workspace = true
-gnunet-session-crypto.workspace = true
+gnunet-eddsa = { workspace = true, optional = true }
+gnunet-hash = { workspace = true, optional = true }
+gnunet-session-crypto = { workspace = true, optional = true, features = ["aead", "exchange"] }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-subtle.workspace = true
-zeroize.workspace = true
+subtle = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [lints]
 workspace = true

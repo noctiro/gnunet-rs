@@ -8,7 +8,7 @@ use crate::{
     Buffers, Control as NativeControl,
     durable::store::{self, Store},
     extraction::{self, MetadataSettings},
-    network::unindex::{self, Observation, Operation, Recorder},
+    network::unindex::{self, Observation, Operation, Recorder, Removal, RemovalKind},
 };
 use gnunet_client_host::EndpointSource;
 use gnunet_crypto::Hash512State;
@@ -120,12 +120,11 @@ impl Intent {
     fn of(operation: Operation<'_>) -> Self {
         let mut hash = Hash512State::new();
         let (kind, key) = match operation {
-            Operation::Remove {
-                key,
-                value,
-                keyword,
-            } => {
-                let kind = if keyword { 3 } else { 1 };
+            Operation::Remove(Removal { key, value, kind }) => {
+                let kind = match kind {
+                    RemovalKind::Content => 1,
+                    RemovalKind::Keyword => 3,
+                };
                 hash.update(&[kind]);
                 hash.update(key);
                 hash.update(value);
@@ -947,8 +946,7 @@ impl Task {
             };
             let native = buffers
                 .unindex_file_recorded(
-                    &mut input,
-                    &filename,
+                    unindex::FileInput::new(&mut input, &filename),
                     fs_source,
                     store,
                     options,

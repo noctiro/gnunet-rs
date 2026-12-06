@@ -1,9 +1,5 @@
 //! The normal public C primitive's twelve existing BLOCK-corpus vectors.
 #![cfg(feature = "pow")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check exact external vectors and caller-storage boundaries."
-)]
 use gnunet_crypto::pow;
 use gnunet_types::Error;
 

@@ -144,7 +144,7 @@ pub(super) fn pack(repository: &OsStr, files: &[impl AsRef<OsStr>]) -> Result<Co
         terminated[..name.len()].copy_from_slice(name);
         let encoded_metadata = metadata.encode(
             md::Item {
-                kind: 180,
+                kind: md::GNUNET_ORIGINAL_FILENAME,
                 format: md::Format::CString,
                 data: &terminated,
                 plugin: None,
@@ -245,10 +245,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "One real disk test asserts raw filename and authenticated child content"
-    )]
     fn packs_native_filename_bytes_and_empty_files() -> Result<()> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let path = std::env::temp_dir().join(format!("gnunet-pack-{}-{nonce}", std::process::id()));

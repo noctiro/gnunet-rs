@@ -1,17 +1,12 @@
 //! Real original MQ/socket retirement and persistence-fence admission boundaries.
 #![cfg(feature = "transport")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite OS ownership witnesses assert original EOF, exact refusal and namespace/fence boundaries."
-)]
 
-#[cfg(feature = "pils-client")]
+#[cfg(feature = "pils-identity")]
 #[path = "support/local.rs"]
 mod local;
 mod support;
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::connection::Connection;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::Identity;
 use gnunet_udp_communicator_host::{
     driver::{Capacity, Configuration, Driver, DriverError},
@@ -64,7 +59,7 @@ async fn driver(local: &Identity) -> Result<(Driver, TcpStream), Box<dyn std::er
             io_slice: 1,
             ..Capacity::default()
         },
-        transmit: socket.profile().sender_policy(),
+        transmit: Default::default(),
     };
     Ok((
         Driver::new(
@@ -168,7 +163,7 @@ async fn replaced_real_writer_fence_stops_all_io_until_original_inode_restored()
     assert!(driver.is_quiescent());
     Ok(())
 }
-#[cfg(feature = "pils-client")]
+#[cfg(feature = "pils-identity")]
 #[tokio::test(flavor = "current_thread")]
 async fn actual_pils_mq_eof_revokes_bound_driver_and_discards_cached_old_output() -> Test {
     use gnunet_pils::{HelloLimits, MasterKey, Profile, Service, client::Instance};
@@ -218,7 +213,9 @@ async fn actual_pils_mq_eof_revokes_bound_driver_and_discards_cached_old_output(
         }
     }
     let mut binding = IdentityEpoch::from_native(&pils, AbsoluteTime::from_micros(now))?;
-    let local = binding.current_native(&pils, AbsoluteTime::from_micros(now))?;
+    let local = binding
+        .native_source(&pils)
+        .current(AbsoluteTime::from_micros(now))?;
     let (mut driver, service) = driver(local).await?;
     let mut journal = Journal::open(&scratch.0, local.peer(), 2)?;
     drop(physical_pils);
@@ -233,8 +230,7 @@ async fn actual_pils_mq_eof_revokes_bound_driver_and_discards_cached_old_output(
     let result = poll_fn(|cx| {
         driver.poll_bound(
             cx,
-            &binding,
-            &pils,
+            binding.native_source(&pils),
             &mut journal,
             Time {
                 now: sample,
@@ -272,7 +268,7 @@ async fn finish_cancels_original_unsent_datagram_then_drains_failure_and_queue_e
             io_slice: 1,
             ..Capacity::default()
         },
-        transmit: socket.profile().sender_policy(),
+        transmit: Default::default(),
     };
     let mut driver = Driver::new(
         Connection::from_tcp(communicator),

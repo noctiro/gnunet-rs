@@ -115,10 +115,6 @@ async fn drive_to_quiet_boundary(server: &mut Server<'_>) -> Result<(), Failure>
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert original close and slot identity"
-)]
 fn silent_source_expires_and_original_handle_cannot_close_replacement() -> Result<(), Failure> {
     run(async {
         let fixture = Fixture::new()?;
@@ -158,10 +154,6 @@ fn silent_source_expires_and_original_handle_cannot_close_replacement() -> Resul
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert an idle monitor closes on soft shutdown"
-)]
 fn soft_shutdown_closes_idle_monitor_without_socket_readiness() -> Result<(), Failure> {
     run(async {
         let fixture = Fixture::new()?;
@@ -201,10 +193,6 @@ impl Wake for WakeFlag {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert the parked request and real release wake"
-)]
 fn releasing_a_caller_snapshot_wakes_the_original_parked_request() -> Result<(), Failure> {
     run(async {
         let mut bytes = [0x42; 36];

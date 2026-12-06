@@ -1,5 +1,8 @@
-use gnunet_service_runtime::framing::{Accounting, Budget, Limits as Framing, OwnedFrame};
+use gnunet_service_runtime::framing::{
+    Accounting, Budget, Limits as Framing, MAX_MESSAGE_SIZE, OwnedFrame,
+};
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::{HEADER_LEN, conversation::LOCAL_AUDIO_PREFIX_LEN};
 use std::{fmt, io, sync::Arc, time::Duration};
 
 /// Actual selected native/protocol/syscall cause, without payload formatting.
@@ -265,7 +268,7 @@ pub struct Audio {
 impl Audio {
     /// Exact compressed source audio, excluding original header/CID.
     pub fn bytes(&self) -> &[u8] {
-        &self.frame.bytes()[8..]
+        &self.frame.bytes()[LOCAL_AUDIO_PREFIX_LEN..]
     }
     /// Actual retained allocation charged to its original Line quota until Drop.
     pub fn retained_bytes(&self) -> usize {
@@ -376,23 +379,27 @@ pub struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
+        let audio_frames = 8;
         Self {
             calls: 32,
             call_ids: 65536,
             pending: 64,
-            frame_bytes: 65535,
-            audio_bytes: gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE - 4,
-            audio_frames: 8,
-            audio_retained_bytes: 8 * 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            audio_bytes: MAX_AUDIO_BYTES,
+            audio_frames,
+            audio_retained_bytes: audio_frames * MAX_MESSAGE_SIZE,
             queued_bytes: 1048576,
             retained_bytes: 4194304,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             initial_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(10),
             input_timeout: Duration::from_secs(15),
         }
     }
 }
+const MAX_AUDIO_BYTES: usize =
+    gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE - HEADER_LEN;
+
 impl Limits {
     /// Validate bounded profiles before any native attachment.
     pub fn validate(self) -> Result<(), Error> {
@@ -402,12 +409,12 @@ impl Limits {
             || self.call_ids > 1048576
             || self.pending == 0
             || self.pending > 4096
-            || !(144..=65535).contains(&self.frame_bytes)
-            || self.audio_bytes > gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE - 4
-            || self.audio_bytes > self.frame_bytes - 8
+            || !(144..=MAX_MESSAGE_SIZE).contains(&self.frame_bytes)
+            || self.audio_bytes > MAX_AUDIO_BYTES
+            || self.audio_bytes > self.frame_bytes - LOCAL_AUDIO_PREFIX_LEN
             || self.audio_frames == 0
             || self.audio_frames > 4096
-            || self.audio_retained_bytes < self.frame_bytes
+            || self.audio_retained_bytes < LOCAL_AUDIO_PREFIX_LEN + self.audio_bytes
             || self.queued_bytes < self.frame_bytes
             || self.retained_bytes < self.queued_bytes
             || self.io_slice_bytes == 0

@@ -35,8 +35,7 @@ The pinned utility uses a global socket list, a freed scan continuation, an esca
 Native admission anchors its hard bound before clock subscription/sampling;
 post-sample/default input and post-recv scan checks cannot revive an expired
 original socket. This utility is independent of the NAT registration and
-autoconfiguration client and service. Selection is unauthenticated. Open runtime
-coverage is tracked in the central [implementation status](../../IMPLEMENTATION_STATUS.md).
+autoconfiguration client and service. Selection is unauthenticated.
 
 ## Already-synchronized communicator entry
 

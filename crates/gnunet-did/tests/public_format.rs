@@ -3,10 +3,6 @@ use gnunet_did::{self as did, Did, RecordForm};
 use gnunet_gnsrecord::{RecordData, RecordFlags, RecordSet, RecordType, ZoneKey, ZoneKeyType};
 use gnunet_json::{Nest, Token, Workspace};
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "One public format model asserts actual codec and document selection with fallible setup"
-)]
 fn actual_method_template_and_current_producer_selection() -> Result<(), gnunet_types::Error> {
     // Deliberately unvalidated public bytes, never a private key or point proof.
     let zone = ZoneKey::new(ZoneKeyType::Edkey, [0x42; 32]);
@@ -39,7 +35,7 @@ fn actual_method_template_and_current_producer_selection() -> Result<(), gnunet_
     };
     let bytes = gnunet_gnsrecord::serialize(&[txt], &mut encoded)?;
     let chosen = did::select(
-        RecordSet::parse(&encoded[..bytes], 1, 4)?,
+        RecordSet::parse(&encoded[..bytes], 1, 4)?.iter(),
         id,
         &mut workspace,
         limits,
@@ -48,7 +44,7 @@ fn actual_method_template_and_current_producer_selection() -> Result<(), gnunet_
     assert_eq!(chosen.form(), RecordForm::CurrentProducerTxt);
     let bytes = gnunet_gnsrecord::serialize(&[txt, authoritative], &mut encoded)?;
     let chosen = did::select(
-        RecordSet::parse(&encoded[..bytes], 2, 4)?,
+        RecordSet::parse(&encoded[..bytes], 2, 4)?.iter(),
         id,
         &mut workspace,
         limits,
@@ -67,7 +63,7 @@ fn actual_method_template_and_current_producer_selection() -> Result<(), gnunet_
     let bytes = gnunet_gnsrecord::serialize(&[authoritative, conflicting], &mut encoded)?;
     assert!(matches!(
         did::select(
-            RecordSet::parse(&encoded[..bytes], 2, 4)?,
+            RecordSet::parse(&encoded[..bytes], 2, 4)?.iter(),
             id,
             &mut workspace,
             limits

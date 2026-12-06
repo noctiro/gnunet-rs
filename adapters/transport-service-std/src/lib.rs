@@ -1,20 +1,16 @@
 //! Independent official TRANSPORT SERVICE/native provider composition.
 //! No aggregate peer node or implicit key/storage/communicator fallback.
 #![forbid(unsafe_code)]
+pub mod address_cache;
 pub mod burst;
 pub mod discovery;
 #[cfg(feature = "program")]
 mod dv_control;
-#[cfg(feature = "program")]
-mod dv_driver;
 pub mod dv_epoch;
 #[cfg(feature = "program")]
 mod dv_program;
-pub mod dv_resources;
 pub mod dv_schedule;
 pub mod dv_settings;
-/// Actual common Job to Actor submission using the one durable DV allocator.
-pub mod dv_transmit;
 #[cfg(feature = "program")]
 pub mod foreground;
 pub mod generation;
@@ -31,7 +27,6 @@ pub mod settings;
 #[cfg(feature = "program")]
 mod statistics;
 pub mod time;
-pub mod validated;
 pub mod writer;
 /// Original independent host or cleanup boundary failure.
 pub type Failure = Box<dyn std::error::Error>;

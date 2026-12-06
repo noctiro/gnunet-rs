@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+from collections import Counter
 from pathlib import Path
 import re
 import subprocess
@@ -20,18 +21,22 @@ APP = REPOSITORY/'apps/gnunet-service-resolver'
 TOOLS = REPOSITORY/'tools'
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 REQUIRED = {
     'actual_wall_clock_timer_wakes_no_upstream_lookup_after_thirty_seconds',
-    'queued_start_never_mints_after_deadline_and_unrelated_buffered_eof_is_cleaned',
+    'blocked_output_does_not_delay_unrelated_stub_cancellation_or_cached_reply',
+    'queued_deadline_moves_end_behind_surviving_start_at_capacity',
     'consumed_datagram_waits_behind_real_tx_pressure_then_recovers_on_drive',
     'actual_consumed_dns_capacity_error_retains_datagram_and_original_owner',
-    'genuine_socket_backpressure_retains_effect_ticket_across_canceled_drive',
+    'genuine_socket_backpressure_retains_queued_replies_across_canceled_drive',
     'actual_ipc_no_upstream_uses_original_thirty_second_monotonic_deadline',
-    'expired_queued_start_cannot_deadlock_full_effects_with_older_timeouts',
+    'timeouts_recover_when_slow_output_holds_shared_effect_slots',
     'eof_cleans_more_than_one_effect_budget_without_external_wakeup',
     'rx_clock_failure_discards_only_undated_packet_then_new_response_recovers',
+    'system::tests::timeout_and_late_callbacks_leave_reused_owners_alone',
+    'system::tests::blocked_output_still_advances_only_ready_flights_and_retains_replies',
+    'tests::partial_family_failure_preserves_completed_answers',
 }
 
 
@@ -69,21 +74,26 @@ def main():
             if directory==PACKAGE:
                 paths.extend(p for sub in ['tools','tests','examples'] for p in (directory/sub).rglob('*') if p.is_file())
             inputs.update({str(p):sha(p) for p in paths if '__pycache__' not in p.parts})
-        for p in [REPOSITORY/'Cargo.toml',REPOSITORY/'Cargo.lock',REPOSITORY/'rust-toolchain.toml',TOOLS/'cargo_artifacts.py',TOOLS/'rust_toolchain.py',a.build_receipt.resolve()]:inputs[str(p)]=sha(p)
+        for p in [REPOSITORY/'Cargo.toml',REPOSITORY/'Cargo.lock',REPOSITORY/'rust-toolchain.toml',ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE,a.build_receipt.resolve()]:inputs[str(p)]=sha(p)
         report['source_inputs']=inputs
-        names=[name for source in sorted((PACKAGE/'tests').glob('*.rs')) for name in re.findall(r'#\[test\]\s*fn\s+(\w+)',source.read_text())]
-        assert len(names)==16 and len(set(names))==16 and REQUIRED<=set(names),'actual test obligations changed; re-review coverage'
+        packages=['-p','gnunet-resolver-host','-p','gnunet-system-dns',
+                  '--features','gnunet-resolver-host/system-dns']
         run('format',cargo+['fmt','--all','--','--check'])
-        run('clippy',cargo+['clippy',*base,'-p','gnunet-resolver-host','-p','gnunet-service-resolver','--all-targets','--','-D','warnings'])
+        run('clippy',cargo+['clippy',*base,*packages,'-p','gnunet-service-resolver','--all-targets','--','-D','warnings'])
         app_build=run('build-app',cargo+['build',*base,'-p','gnunet-service-resolver','--message-format=json'])
         fixture_build=run('build-fixture',cargo+['build',*base,'-p','gnunet-resolver-host','--example','fixture','--message-format=json'])
         binary=CargoArtifacts(app_build).binary('gnunet-service-resolver',APP/'Cargo.toml')
         fixture=CargoArtifacts(fixture_build).example('fixture',PACKAGE/'Cargo.toml')
         built={str(p):sha(p) for p in (binary,fixture)}
         report['fresh_build_artifacts']=built
-        text=run('actual-socket-tests',cargo+['test',*base,'-p','gnunet-resolver-host','--tests','--','--test-threads=1'],timeout=90)
-        passed=re.findall(r'^test (\w+) \.\.\. ok$',text,re.M)
-        assert len(passed)==len(names) and set(passed)==set(names),'actual socket test witnesses missing'
+        tests=cargo+['test',*base,*packages,'--tests','--']
+        listing=run('list-rust-tests',tests+['--list','--format','terse'])
+        expected=Counter(re.findall(r'^(\S+): test$',listing,re.M))
+        missing=REQUIRED-expected.keys()
+        if missing: raise RuntimeError(f'missing Resolver checks: {sorted(missing)}')
+        text=run('rust-tests',tests+['--test-threads=1','--format','pretty'],timeout=180)
+        passed=re.findall(r'^test (\S+) \.\.\. ok$',text,re.M)
+        if Counter(passed)!=expected: raise RuntimeError('not all enumerated Resolver checks passed')
         report['rust_tests']={'passed':len(passed),'actual_names':passed,'actual_wall_clock_thirty_seconds':True}
         environment=dict(os.environ,RUSTDOCFLAGS='-D warnings')
         run('rustdoc',cargo+['doc',*base,'-p','gnunet-resolver-host','-p','gnunet-service-resolver','--no-deps'],env=environment)

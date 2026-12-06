@@ -1,15 +1,12 @@
 //! Independent file transfers admitted by the original verified tree walk.
-use super::{
-    TreeDownloadProgress, TreeFileFailure, inline::inline_blocks, namespace::checkpoint,
-    paths::Paths,
-};
+use super::{TreeDownloadProgress, TreeFileFailure, namespace::checkpoint, paths::Paths};
 use crate::{
-    Buffers, Control, Error, IncompleteOutput, OutputDir, ReadFile, Result,
-    network::{self, DownloadOptions},
-    output::TemporaryNames,
+    Buffers, Control, Error, OutputDir, ReadFile, Result,
+    network::{self, DownloadContent, DownloadOptions, inline},
+    output::{FileInput, RetainedOutput, TemporaryNames},
 };
 use gnunet_client_host::EndpointSource;
-use gnunet_fs::directory::walk::{AttemptId, FileWork, Walk};
+use gnunet_fs::directory::walk::{AttemptId, FileWork, GrowingWalk};
 use gnunet_types::AbsoluteTime;
 use std::{
     future::{Future, poll_fn},
@@ -30,13 +27,13 @@ pub(super) struct Files<'a> {
     pub transfer: DownloadOptions,
     pub slots: NonZeroU32,
     pub next_temporary: &'a AtomicU64,
-    pub incomplete: Option<IncompleteOutput>,
+    pub incomplete: Option<RetainedOutput<'a>>,
 }
 
 #[derive(Clone, Copy)]
 enum FileOutput<'a> {
     Atomic(TemporaryNames<'a>),
-    Reopen(IncompleteOutput),
+    Reopen(RetainedOutput<'a>),
 }
 
 pub(super) struct Status<'a> {
@@ -50,7 +47,7 @@ pub(super) struct Status<'a> {
 impl Files<'_> {
     pub(super) async fn run<'scope>(
         &self,
-        owner: &mut Walk<'scope>,
+        owner: &mut GrowingWalk<'scope>,
         paths: &mut Paths,
         status: Status<'_>,
         control: &mut impl FnMut(TreeDownloadProgress) -> Control,
@@ -81,7 +78,7 @@ impl Files<'_> {
                 &stage.directory,
                 self.next_temporary,
             )),
-            (None, Some(incomplete)) => FileOutput::Reopen(incomplete),
+            (None, Some(retained)) => FileOutput::Reopen(retained),
             _ => return Err(Error::Corrupt),
         };
         let mut active = Vec::new();
@@ -284,39 +281,38 @@ impl<'scope> File<'scope> {
                 return Err(Error::Cancelled);
             }
             let mut output = output.duplicate()?;
-            let mut inline = inline_blocks(
+            let mut inline = inline::prepare(
                 &mut buffers,
-                content,
-                self.hint,
+                DownloadContent::with_hint(content, self.hint.as_deref()),
                 self.transfer.limits,
                 &mut control,
             )?;
+            let input = FileInput {
+                source,
+                content,
+                options: self.transfer,
+                inline: inline.as_mut(),
+            };
             match file_output {
                 FileOutput::Atomic(temporary) => {
                     output
                         .download_tree_file(
                             self.path.as_ref(),
-                            source,
-                            content,
+                            input,
                             &mut buffers,
                             None,
-                            self.transfer,
-                            inline.as_mut(),
                             temporary,
                             &mut control,
                         )
                         .await
                 }
-                FileOutput::Reopen(incomplete) => {
+                FileOutput::Reopen(retained) => {
                     output
                         .download_resumable_with(
                             self.path.as_ref(),
-                            source.duplicate().map_err(network::Error::from)?,
-                            content,
+                            input.into_retained()?,
                             &mut buffers,
-                            self.transfer,
-                            incomplete,
-                            inline.as_mut(),
+                            retained,
                             &mut control,
                         )
                         .await

@@ -11,6 +11,7 @@ missing old /tmp prerequisites are errors, never reconstructed pass evidence.
 """
 import argparse
 import configparser
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -28,10 +29,11 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools/reference"))
 from conversation_owned import (Blocked, Controller, Deadline, ObservationError,
                                 Owner, described, file_hash)
+from daemon_compare import core_peer_contract
 from peer_budget import MissingPeerBudget, require_peer_budget
+import policy
 
 PROFILE = "three-normal-nodes-private-unix-dv-core"
-REVISION = "14698f19848af867f48a04521e274abd55972075"
 SERVICES = ("statistics", "peerstore", "pils", "nat", "transport", "core")
 STOP_ORDER = ("communicator", "core", "transport", "nat", "pils", "peerstore", "statistics")
 BASE32 = r"[0123456789ABCDEFGHJKMNPQRSTVWXYZ]"
@@ -41,11 +43,7 @@ REQUIRED_RUST = {"rust.service." + name for name in SERVICES} | {
     "rust.communicator.unix", "rust.cli.pils", "rust.cli.hello"}
 REQUIRED_C = {"c.cli.transport"}
 REQUIRED_COMPONENT = {"component.core_dv"}
-VALIDATION_DIAGNOSTIC = "reference-single-neighbour-validation"
-
-
-class DiagnosticComplete(ObservationError):
-    """The fixed observation window ended; this supplies no interop pass."""
+COLOCATED = "rust.service.transport-node"
 
 
 def absolute(value):
@@ -90,15 +88,15 @@ def checked(row):
 
 class Inputs:
     """Public compiler/source/default/artifact bindings, never node keys/DBs."""
-    def __init__(self, manifest, middle):
+    def __init__(self, manifest, middle, revision):
         if manifest.get("schema") != 1 or manifest.get("profile") != PROFILE:
             raise Blocked("manifest is not the reviewed three-node DV profile")
-        if manifest.get("official_revision") != REVISION:
+        if manifest.get("official_revision") != revision:
             raise Blocked("C must use the exact unmodified pinned official revision")
+        if manifest.get("diagnostic_mode") is not None:
+            raise Blocked("only the normal three-node DV topology is supported")
         self.middle = middle
-        self.diagnostic = manifest.get("diagnostic_mode")
-        if self.diagnostic is not None and (self.diagnostic != VALIDATION_DIAGNOSTIC or middle != "c"):
-            raise Blocked("unknown diagnostic mode or missing unchanged C relay")
+        required_rust = REQUIRED_RUST | ({COLOCATED} if middle == "colocated" else set())
         self.bindings = []
         self.manifest = manifest
         self.source_ref = checked(manifest["source_inputs"])
@@ -114,8 +112,10 @@ class Inputs:
             if relative.is_absolute() or ".." in relative.parts:
                 raise Blocked("source input path escapes its workspace")
             self.sources.append(checked({"path": str(REPO / relative), "sha256": digest}))
-        self.bindings.append(checked({"path": str(Path(__file__).resolve()),
-                                      "sha256": file_hash(Path(__file__))[0]}))
+        core_checker = Path(core_peer_contract.__file__).resolve()
+        for source in (Path(__file__).resolve(), Path(policy.__file__).resolve(), core_checker,
+                       core_checker.with_name("identity.py")):
+            self.bindings.append(checked({"path": str(source), "sha256": file_hash(source)[0]}))
         self.bindings.append(checked({"path": str(REPO / "tools/reference/conversation_owned.py"),
                                       "sha256": manifest["owner_module_sha256"]}))
         self.receipts = {}
@@ -144,6 +144,8 @@ class Inputs:
                     names = {"gnunet-service-" + n: "rust.service." + n for n in SERVICES}
                     names.update({"gnunet-communicator-unix": "rust.communicator.unix",
                                   "gnunet-pils": "rust.cli.pils", "gnunet-hello": "rust.cli.hello"})
+                    if middle == "colocated":
+                        names["gnunet-transport-node"] = COLOCATED
                     produced = {}
                     for row in binaries:
                         if row["name"] not in names or row.get("profile", {}).get("test") is not False:
@@ -152,8 +154,8 @@ class Inputs:
                         if ident in produced:
                             raise Blocked("duplicate normal Cargo binary")
                         produced[ident] = {"path": row["path"], "sha256": row["sha256"]}
-                    if set(produced) != REQUIRED_RUST:
-                        raise Blocked("Cargo cohort did not actually produce all nine selected normal programs")
+                    if set(produced) != required_rust:
+                        raise Blocked("Cargo cohort did not produce the selected normal programs")
                     proofs = [receipt["cargo.jsonl"], receipt["stderr.log"]]
                 else:
                     if (receipt.get("kind") != "normal-binary-build" or receipt.get("implementation") != "rust"
@@ -166,7 +168,7 @@ class Inputs:
                     raise Blocked("actual C/component compilation was not performed")
                 if receipt.get("native_system") != platform.system() or receipt.get("native_machine") != platform.machine():
                     raise Blocked("selected C/compiler-produced artifacts are not native")
-                if receipt.get("official_revision") != REVISION or receipt.get("modified_official_source") is not False:
+                if receipt.get("official_revision") != revision or receipt.get("modified_official_source") is not False:
                     raise Blocked("official C source revision/unchanged status differs")
                 expected = "normal-binary-build" if implementation == "c" else "public-api-component-build"
                 if receipt.get("kind") != expected:
@@ -202,7 +204,7 @@ class Inputs:
             if row["kind"] == "binary" and not os.access(row["path"], os.X_OK):
                 raise Blocked("normal participant is not executable: " + ident)
             self.artifacts[ident] = row
-        required = REQUIRED_RUST | REQUIRED_C | REQUIRED_COMPONENT
+        required = required_rust | REQUIRED_C | REQUIRED_COMPONENT
         if middle == "c":
             required = required | {"c.service.transport"}
         if not required <= self.artifacts.keys() or any(self.artifacts[x]["kind"] != "binary" for x in required):
@@ -234,7 +236,7 @@ class Inputs:
                 or config_producer.get("public_api_only") is not True
                 or config_producer.get("native_system") != platform.system()
                 or config_producer.get("native_machine") != platform.machine()
-                or config_producer.get("official_revision") != REVISION
+                or config_producer.get("official_revision") != revision
                 or config_producer.get("modified_official_source") is not False):
             raise Blocked("default expansion lacks an actual native public configuration component producer")
         sources = config_producer.get("source_bindings", [])
@@ -452,32 +454,6 @@ def command(control, inputs, nodes, envs, phase, ident, node, args, name, stdin=
     return bytes(owner.output["stdout"])
 
 
-def payload_observation(owner, local, remote, middle, role):
-    data = bytes(owner.output["stdout"]).replace(b"\r", b"")
-    expected = ["OPEN role=" + role,
-                "MIDDLE_INTEREST peer=" + middle + " admission=local-only",
-                "INITIALIZED peer=" + local + " matched=yes",
-                "TARGET peer=" + remote,
-                "PEER_MQ_HANDOFF peer=" + remote + " bytes=16 assurance=core-client-queue-only",
-                "RECEIVE peer=" + remote + " bytes=16 matched=yes",
-                "END passed=yes peer_mq_handoff=yes received=yes reason=complete"]
-    lines = data.decode("ascii").splitlines()
-    duplicate = "DUPLICATE_RECEIVE peer=" + remote + " bytes=16"
-    middle_disconnect = "DISCONNECTED peer=" + middle
-    optional = {duplicate, middle_disconnect}
-    if any(lines.count(line) != 1 for line in expected) or any(line not in expected and line not in optional for line in lines):
-        raise ObservationError("actual C public-API caller lacks exact once-only peer/handoff/receive evidence")
-    if lines[0] != expected[0] or lines[-1] != expected[-1]:
-        raise ObservationError("public API terminal observation is out of order")
-    if lines.index(expected[2]) > lines.index(expected[3]):
-        raise ObservationError("CORE target was reported before actual local initialization")
-    return {"owner": owner.row["id"], "role": role, "local": local, "remote": remote,
-            "middle": middle, "exact_lines": expected, "duplicate_receive_observations": lines.count(duplicate),
-            "middle_disconnect_observations": lines.count(middle_disconnect),
-            "peer_mq_handoff_proves_core_ipc_write": False,
-            "peer_mq_handoff_is_remote_ack": False}
-
-
 def route_observation(data, target):
     text = data.decode("utf-8").replace("\r", "")
     blocks = re.split(r"\n\s*\n", text.strip())
@@ -523,6 +499,29 @@ def early_snapshot(control, inputs, nodes, envs, phase, node, result):
             raise  # unreaped original output/child can never be ignored
 
 
+@dataclass(frozen=True)
+class ServiceLaunch:
+    artifact: str
+    arguments: tuple[str, ...]
+    endpoints: tuple[str, ...]
+
+
+def service_launch(middle, name, service, node):
+    config = ("-c", str(node["config"]))
+    if middle == "colocated" and name == "b":
+        if service == "peerstore":
+            # B's peerstore endpoint belongs to its TRANSPORT process.
+            return None
+        if service == "transport":
+            return ServiceLaunch(
+                COLOCATED,
+                (*config, "--state-directory", str(node["root"] / "data" / "transport-peerstore")),
+                ("transport", "peerstore"),
+            )
+    source = "c" if name == "b" and service == "transport" and middle == "c" else "rust"
+    return ServiceLaunch(f"{source}.service.{service}", (*config, "-L", "INFO"), (service,))
+
+
 def run_profile(control, inputs, runtime, result, nodes):
     phase = Deadline(230, control.deadline)
     phase.hard = min(phase.hard, control.deadline.hard - 10)
@@ -531,30 +530,24 @@ def run_profile(control, inputs, runtime, result, nodes):
     for name in ("a", "b", "c"):
         nodes[name] = build_config(inputs.sections, name, runtime, inputs)
         envs[name] = environment(nodes[name], inputs)
-    if inputs.diagnostic:
-        # Official, existing function/line log filters only. B sees one remote
-        # address; C remains isolated. No reference source or timing is changed.
-        functions = (("start_address_validation", "10749-10753"),
-                     ("handle_flow_control", "11992-11994"),
-                     ("handle_validation_challenge", "11088-11091"),
-                     ("validation_start_cb", ""), ("", "14800-15045"))
-        envs["b"]["GNUNET_FORCE_LOG"] = "/".join(
-            ";gnunet-service-transport.c;" + function + ";" + lines + ";DEBUG"
-            for function, lines in functions)
     result["nodes"] = {name: {"config": str(node["config"]), "config_sha256": node["config_sha256"],
                                     "runtime": str(node["root"]), "unix_address": node["unix_address"]}
                        for name, node in nodes.items()}
     # Per-node dependencies remain live until the reverse-dependency shutdown.
     for service in SERVICES:
         for name in nodes:
-            ident = "c.service.transport" if name == "b" and service == "transport" and inputs.middle == "c" else "rust.service." + service
-            child = control.start(name + "-" + service, [inputs.binary(ident), "-c", str(nodes[name]["config"]), "-L", "INFO"],
+            launch = service_launch(inputs.middle, name, service, nodes[name])
+            if launch is None:
+                continue
+            child = control.start(name + "-" + service, [inputs.binary(launch.artifact), *launch.arguments],
                                   envs[name], role="service", deadline=phase)
             services[name, service] = child
             startup = Deadline(15, phase)
-            control.wait(lambda name=name, service=service: True if unix_probe(nodes[name]["sections"][service.upper()]["UNIXPATH"]) else None,
-                         startup, "normal private listener")
-            if ident.startswith("rust."):
+            for endpoint in launch.endpoints:
+                path = nodes[name]["sections"][endpoint.upper()]["UNIXPATH"]
+                control.wait(lambda path=path: True if unix_probe(path) else None,
+                             startup, "normal private listener")
+            if launch.artifact.startswith("rust."):
                 control.observed(child, rb"(?m)^READY(?:[ \t]|$)", startup)
         if service == "transport":
             # Every NAT is already ready before any TRANSPORT is launched.
@@ -590,9 +583,7 @@ def run_profile(control, inputs, runtime, result, nodes):
         pids[name], hellos[name] = peer, hello
     result["active_public_peers"] = pids
     result["hello_import_edges"] = []
-    edges = (("a", "b"), ("b", "a")) if inputs.diagnostic else (
-        ("a", "b"), ("b", "a"), ("b", "c"), ("c", "b"))
-    for source, destination in edges:
+    for source, destination in (("a", "b"), ("b", "a"), ("b", "c"), ("c", "b")):
         command(control, inputs, nodes, envs, phase, "rust.cli.hello", destination, ["-i"],
                 destination + "-import-" + source, stdin=hellos[source])
         result["hello_import_edges"].append([source, destination])
@@ -611,16 +602,10 @@ def run_profile(control, inputs, runtime, result, nodes):
         child.allow_exit = True
         callers[name] = child
     snapshot_at = time.monotonic() + 20
-    diagnostic_until = time.monotonic() + 75 if inputs.diagnostic else None
-    if diagnostic_until is not None:
-        result["diagnostic_deadline_monotonic"] = diagnostic_until
-        result["diagnostic_observation_seconds"] = 75
     snapshotted = False
     while any(child.process.poll() is None for child in callers.values()):
         caller_bound.check()
         phase.check()
-        if diagnostic_until is not None and time.monotonic() >= diagnostic_until:
-            raise DiagnosticComplete("fixed single-neighbour validation observation ended; no interoperability result")
         for child in callers.values():
             code = child.process.poll()
             if code is not None and code != 0:
@@ -631,10 +616,14 @@ def run_profile(control, inputs, runtime, result, nodes):
                 for name in nodes:
                     early_snapshot(control, inputs, nodes, envs, phase, name, result)
         control.pump(min(0.1, caller_bound.remaining(), phase.remaining()))
-    observations = []
-    for name, remote in (("a", "c"), ("c", "a")):
-        wait_child(control, callers[name], caller_bound)
-        observations.append(payload_observation(callers[name], pids[name], pids[remote], pids["b"], name))
+    captures = {}
+    for name, child in callers.items():
+        code = wait_child(control, child, caller_bound)
+        captures[name] = core_peer_contract.ProbeCapture(child.row["id"], code, child.output["stdout"])
+    try:
+        observations = core_peer_contract.validate_dv_receives(pids, captures)
+    except ValueError as error:
+        raise ObservationError(str(error)) from error
     result["checks"].append({"id": "both-exact-public-CORE-receives-and-peer-MQ-handoff", "observations": observations})
     routes = []
     for name, remote in (("a", "c"), ("c", "a")):
@@ -649,7 +638,7 @@ def run_profile(control, inputs, runtime, result, nodes):
             raise ObservationError("actual original PILS identity changed during the case")
     stop = Deadline(20, phase)
     for role in STOP_ORDER:
-        group = [services[name, role] for name in nodes]
+        group = [services[name, role] for name in nodes if (name, role) in services]
         for child in group:
             child.allow_exit = True
             control.signal(child, signal.SIGTERM)
@@ -662,7 +651,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--middle", choices=("rust", "c"), required=True)
+    parser.add_argument("--middle", choices=("rust", "c", "colocated"), required=True)
     parser.add_argument("--execute", action="store_true", help="explicitly run the already authorized private profile")
     args = parser.parse_args(argv)
     if not args.execute:
@@ -675,7 +664,7 @@ def main(argv=None):
     if output.exists() or not any(within(output, root) for root in (REPO / "target", Path(tempfile.gettempdir()), Path("/tmp"))):
         raise Blocked("output must be a fresh selected private evidence directory")
     output.mkdir(mode=0o700)
-    result = {"schema": 1, "profile": PROFILE, "middle": args.middle, "official_revision": REVISION,
+    result = {"schema": 1, "profile": PROFILE, "middle": args.middle,
               "status": "blocked", "executed": False, "checks": [], "whole_goal_complete": False,
               "normal_services": True, "payload_caller_is_explicit_public_API_component": True,
               "full_C_CORE_or_BOX_endpoint_algorithm_credit": False,
@@ -683,11 +672,14 @@ def main(argv=None):
     control, inputs, runtime, nodes = None, None, None, {}
     previous = {}
     try:
+        policy_sha256 = file_hash(policy.POLICY, MAX_METADATA)[0]
+        release, revision = policy.reference_target(policy.POLICY)
+        policy_ref = checked({"path": str(policy.POLICY), "sha256": policy_sha256})
+        result.update(official_release=release, official_revision=revision, reference_policy=policy_ref)
         manifest_ref = checked({"path": str(absolute(args.manifest)), "sha256": file_hash(args.manifest, MAX_METADATA)[0]})
         result["manifest"] = manifest_ref
-        inputs = Inputs(load_json(manifest_ref["path"]), args.middle)
-        result["diagnostic_mode"] = inputs.diagnostic
-        inputs.bindings.append(manifest_ref)
+        inputs = Inputs(load_json(manifest_ref["path"]), args.middle, revision)
+        inputs.bindings.extend((policy_ref, manifest_ref))
         if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
             raise Blocked("ordinary exclusive consuming child-wait ownership is required")
         processes = output / "processes"
@@ -716,8 +708,7 @@ def main(argv=None):
     except BaseException as error:
         result["primary"] = described(error)
         spawned = control is not None and any(child.row["spawned"] for child in control.children)
-        result["status"] = ("observed" if isinstance(error, DiagnosticComplete) else
-                            "blocked" if isinstance(error, Blocked) and not spawned else "failed")
+        result["status"] = "blocked" if isinstance(error, Blocked) and not spawned else "failed"
     finally:
         if control is not None:
             control.active = False
@@ -772,14 +763,12 @@ def main(argv=None):
             except BaseException as error:
                 result["cleanup_errors"].append({"stage": "restore-signal-handler", "error": described(error)})
                 result["status"] = "failed"
-        result["selected_runtime_verified"] = (result["status"] == "passed"
-                                                and not result.get("diagnostic_mode")
-                                                and len(result["checks"]) == 3)
+        result["selected_runtime_verified"] = result["status"] == "passed" and len(result["checks"]) == 3
         if result["status"] == "passed" and not result["selected_runtime_verified"]:
             result["status"] = "failed"
         write_json(output / "result.json", result)
     print(json.dumps({"status": result["status"], "result": str(output / "result.json")}), flush=True)
-    return 0 if result["status"] in ("passed", "observed") else 1
+    return 0 if result["status"] == "passed" else 1
 
 
 if __name__ == "__main__":

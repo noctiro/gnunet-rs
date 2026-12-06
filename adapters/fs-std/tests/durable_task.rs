@@ -1,10 +1,6 @@
 //! Durable extraction uses actual encrypted blocks, anchored output and real replay.
 //! A missing native endpoint makes unintended cache misses fail the operation.
 #![cfg(all(any(unix, windows), feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible functional cases assert original durable state and authenticated physical output"
-)]
 use gnunet_fs::{
     Content, directory as dir,
     metadata::{self as md, Compression, Format, Item},
@@ -64,9 +60,9 @@ fn policy() -> TreeDownloadOptions {
         local_only: true,
         ..DownloadOptions::new(AbsoluteTime::from_micros(0))
     });
-    options.max_entries = 16;
-    options.max_path_bytes = 4096;
-    options.max_namespace_bytes = 1024;
+    options.limits.max_entries = 16;
+    options.limits.max_path_bytes = 4096;
+    options.limits.max_namespace_bytes = 1024;
     options
 }
 fn metadata(items: &[Item<'_>]) -> TestResult<Vec<u8>> {

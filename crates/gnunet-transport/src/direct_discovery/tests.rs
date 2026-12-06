@@ -1,5 +1,5 @@
 use super::*;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_hello::{HelloBuilder, MESSAGE_FIXED_LEN};
 
 const LIMITS: Limits = Limits {
@@ -29,10 +29,6 @@ fn message(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact proof and candidate selection after fallible encoding"
-)]
 fn metadata_only_hello_requires_its_original_authenticated_subject() -> Result<(), Error> {
     let subject = EddsaPrivateKey::from_seed([4; 32]);
     let other = EddsaPrivateKey::from_seed([5; 32]);
@@ -99,10 +95,6 @@ fn metadata_only_hello_requires_its_original_authenticated_subject() -> Result<(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact expiry, withdrawal and original record preservation"
-)]
 fn signed_set_replacement_and_expiry_preserve_the_original_floor() -> Result<(), Error> {
     let subject = EddsaPrivateKey::from_seed([6; 32]);
     let mut retained = [0; LIMITS.maximum_address_bytes];

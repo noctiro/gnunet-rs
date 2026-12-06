@@ -4,14 +4,23 @@ use crate::{Cause, Command, Error, Step, Submission};
 use gnunet_client_host::channel::ConnectionStep;
 use gnunet_service_runtime::{
     clock::Deadline,
-    framing::{ReadStep, ReceiveStorage},
+    framing::{ReadStep, ReceiveLayout, ReceiveStorage},
 };
 use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::message_type::{SETI_REQUEST, SETI_RESULT};
 use std::{
     future::{Future, poll_fn},
     task::{Context, Poll},
 };
 use tokio::time::Instant;
+
+// A matching result has a frame-sized retention budget. Allocate it at that
+// size on receive; listener contexts use the remaining aggregate budget.
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
+    ReceiveLayout::exact(SETI_RESULT),
+    ReceiveLayout::large(SETI_REQUEST, 0),
+]);
+
 impl<'id> Client<'id> {
     fn read(&mut self, cx: &mut Context<'_>) -> Poll<Result<Step<'id>, Error>> {
         match self
@@ -54,14 +63,6 @@ impl<'id> Client<'id> {
         if !progress.complete {
             return Poll::Ready(Ok(Step::Activity(0, progress.bytes)));
         }
-        if self
-            .writes
-            .front()
-            .is_none_or(|q| q.write != original.write)
-        {
-            return Poll::Ready(Err(ProtocolError::Stale.into()));
-        }
-        let _ = self.writes.pop_front();
         if matches!(original.command, Command::Create | Command::Listen) {
             self.initialized = true;
         }
@@ -143,7 +144,7 @@ impl<'id> Client<'id> {
         if self.epoch.is_none() {
             match self
                 .channel
-                .poll_connect_with_receive_storage(cx, ReceiveStorage::TransferLarge)
+                .poll_connect_with_receive_storage(cx, RECEIVE_STORAGE)
             {
                 Poll::Pending => {
                     return self

@@ -90,11 +90,16 @@ impl<'a, T: Serialized<'a>> List<'a, T> {
             rest = rest.get(used..).ok_or(Error::Malformed)?;
             count = count.checked_add(1).ok_or(Error::Overflow)?;
         }
-        Ok(Self {
+        Ok(Self::from_checked_bytes(bytes, count))
+    }
+
+    /// Reborrow the exact unchanged byte extent previously checked by `new`.
+    pub(crate) const fn from_checked_bytes(bytes: &'a [u8], count: usize) -> Self {
+        Self {
             bytes,
             count,
             marker: PhantomData,
-        })
+        }
     }
     /// The exact empty list, with no hidden sentinel or list-entry metadata.
     pub const fn empty() -> Self {

@@ -235,7 +235,7 @@ def check_build(artifacts, receipt, run, participants, profile):
     require(len(outputs) == 1, "Rust actor executable is absent or repeated in Cargo build output")
     target = outputs[0]["target"]
     package = workspace / "apps" / profile.package
-    require(outputs[0]["fresh"] is False
+    require(outputs[0]["fresh"] is False and outputs[0].get("profile", {}).get("test") is False
             and target["name"] == profile.program and target["kind"] == ["bin"]
             and Path(target["src_path"]) == package / profile.source
             and Path(outputs[0]["manifest_path"]) == package / "Cargo.toml",

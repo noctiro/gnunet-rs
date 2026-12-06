@@ -9,10 +9,12 @@ fail() {
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 platform="$repo/platform/openharmony"
 profiles="$platform/abis.tsv"
+check_images=false
 
 case "${1:-}" in
     --help|-h)
-        printf 'Usage: OHOS_NATIVE=/path/to/native sh %s [ABI...]\n' "$0"
+        printf 'Usage: OHOS_NATIVE=/path/to/native sh %s [--check-image-products] [ABI...]\n' "$0"
+        printf '%s\n' '--check-image-products checks the system image binaries for each selected ABI.'
         printf 'Inspect available ABIs with --abis or their Rust targets with --rust-targets.\n'
         exit 0 ;;
     --abis)
@@ -23,6 +25,7 @@ case "${1:-}" in
         [ "$#" -eq 1 ] || fail 'Expected --rust-targets without ABI arguments.'
         cut -f 2 "$profiles"
         exit 0 ;;
+    --check-image-products) check_images=true; shift ;;
 esac
 if [ "$#" -eq 0 ]; then
     abis=$(cut -f 1 "$profiles")
@@ -117,6 +120,14 @@ WRAPPER
 }
 
 notice_targets=
+# SDK and image commands pass their own --target; xtask runs on the build host.
+export CARGO_TARGET_DIR="$cache/rust" CARGO_BUILD_JOBS="$jobs" CARGO_BUILD_TARGET=host-tuple
+target_cargo() {
+    env "CARGO_TARGET_${cargo_key}_LINKER=$tools/clang" \
+        "CC_${key}=$tools/clang" "CXX_${key}=$tools/clang++" \
+        "AR_${key}=$llvm/llvm-ar" "RANLIB_${key}=$llvm/llvm-ranlib" cargo "$@"
+}
+
 for abi in "$@"; do
     target=$(rust_target "$abi")
     notice_targets="${notice_targets:+$notice_targets }$target"
@@ -127,14 +138,14 @@ for abi in "$@"; do
     compiler_wrapper "$tools/clang"
     compiler_wrapper "$tools/clang++"
     log="$work/$abi.rust.log"
-    if ! env "CARGO_TARGET_${cargo_key}_LINKER=$tools/clang" \
-        "CC_${key}=$tools/clang" "CXX_${key}=$tools/clang++" \
-        "AR_${key}=$llvm/llvm-ar" "RANLIB_${key}=$llvm/llvm-ranlib" \
-        cargo rustc --locked --release --lib --jobs "$jobs" --color never \
-        --target-dir "$cache/rust" --target "$target" -p gnunet-node-sdk \
+    if ! target_cargo rustc --locked --release --lib --color never \
+        --target "$target" -p gnunet-node-sdk \
         -- --print native-static-libs >"$log" 2>&1; then
         cat "$log" >&2
         fail "Could not build the Rust SDK archive for $abi."
+    fi
+    if "$check_images"; then
+        target_cargo xtask check-image-products --target "$target" >&2
     fi
     native_libs=$(sed -n 's/^note: native-static-libs: //p' "$log")
     [ -n "$native_libs" ] || fail "Rust did not report native link libraries for $abi."

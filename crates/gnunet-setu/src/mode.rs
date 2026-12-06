@@ -1,6 +1,9 @@
 use crate::wire::Options;
 use gnunet_types::Error;
 
+// The reference reconciliation algorithm starts filters at this odd size.
+pub(crate) const MIN_FILTER_BUCKETS: usize = 37;
+
 pub(crate) fn validate_options(options: Options) -> Result<(), Error> {
     if options.force_delta != 0 && options.force_full != 0
         || options.hashes == 0
@@ -17,7 +20,7 @@ pub(crate) fn initial_buckets(remote: u64, local: u64, factor: u64) -> Result<us
         .checked_add(local)
         .and_then(|difference| difference.checked_mul(factor))
         .ok_or(Error::Overflow)?;
-    usize::try_from(size.max(37) | 1).map_err(|_| Error::Capacity)
+    usize::try_from(size.max(MIN_FILTER_BUCKETS as u64) | 1).map_err(|_| Error::Capacity)
 }
 
 pub(crate) fn retry_buckets(previous: usize, decoded: usize, factor: u64) -> Result<usize, Error> {
@@ -30,7 +33,7 @@ pub(crate) fn retry_buckets(previous: usize, decoded: usize, factor: u64) -> Res
         .ok_or(Error::Overflow)?
         .saturating_sub(removed)
         .max(previous.checked_add(2).ok_or(Error::Overflow)?)
-        .max(37);
+        .max(MIN_FILTER_BUCKETS);
     Ok(next | 1)
 }
 /// Internal source cost alternatives; no new wire negotiation field.
@@ -72,7 +75,10 @@ pub fn choose(
         * (local_diff.checked_add(remote).ok_or(Error::Overflow)? as f64)
         + 12.0
         + 2.5 * (options.bandwidth_latency_tradeoff as f64);
-    let buckets = libm::fmax(37.0, (diff as f64) * (options.bucket_factor as f64));
+    let buckets = libm::fmax(
+        MIN_FILTER_BUCKETS as f64,
+        (diff as f64) * (options.bucket_factor as f64),
+    );
     let counter = libm::fmin(
         2.0 * libm::log2((local as f64) / buckets),
         libm::log2(local as f64),

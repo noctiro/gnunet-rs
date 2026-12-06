@@ -1,14 +1,10 @@
 use super::{Outcome, Source};
-use crate::{Bounds, Close, Value, native::Report};
+use crate::{Bounds, Close, Value, dependencies::Report};
 use gnunet_types::AbsoluteTime;
 use std::{future::poll_fn, io, time::Duration};
 use tokio::time::Instant;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Verify the actual result and join receipts"
-)]
 fn native_registry_reports_results_and_retires_its_original_worker()
 -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_current_thread()

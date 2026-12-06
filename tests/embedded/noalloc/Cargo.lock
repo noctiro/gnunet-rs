@@ -155,9 +155,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -315,27 +315,25 @@ name = "gnunet-block"
 version = "0.1.0"
 dependencies = [
  "gnunet-crypto",
+ "gnunet-eddsa",
+ "gnunet-hash",
  "gnunet-hello",
  "gnunet-types",
+ "sha2",
 ]
 
 [[package]]
 name = "gnunet-cadet"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
- "gnunet-session-crypto",
  "gnunet-types",
  "gnunet-wire",
- "subtle",
- "zeroize",
 ]
 
 [[package]]
 name = "gnunet-client"
 version = "0.1.0"
 dependencies = [
- "gnunet-gnsrecord",
  "gnunet-types",
  "gnunet-wire",
 ]
@@ -344,7 +342,8 @@ dependencies = [
 name = "gnunet-core"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-eddsa",
+ "gnunet-hash",
  "gnunet-session-crypto",
  "gnunet-types",
  "gnunet-wire",
@@ -361,9 +360,9 @@ dependencies = [
  "crypto-bigint",
  "ctr",
  "curve25519-dalek",
- "ed25519-dalek",
+ "gnunet-eddsa",
+ "gnunet-hash",
  "gnunet-types",
- "gnunet-wire",
  "poly1305",
  "salsa20",
  "sha2",
@@ -402,7 +401,8 @@ name = "gnunet-direct-peer"
 version = "0.1.0"
 dependencies = [
  "gnunet-core",
- "gnunet-crypto",
+ "gnunet-eddsa",
+ "gnunet-hash",
  "gnunet-tcp-communicator-core",
  "gnunet-transport",
  "gnunet-types",
@@ -433,6 +433,15 @@ name = "gnunet-dnsstub"
 version = "0.1.0"
 dependencies = [
  "gnunet-types",
+]
+
+[[package]]
+name = "gnunet-eddsa"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "gnunet-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -485,7 +494,6 @@ dependencies = [
  "gnunet-crypto",
  "gnunet-gnsrecord",
  "gnunet-types",
- "gnunet-wire",
  "zeroize",
 ]
 
@@ -508,12 +516,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gnunet-hash"
+version = "0.1.0"
+dependencies = [
+ "gnunet-types",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
 name = "gnunet-hello"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-eddsa",
  "gnunet-types",
  "gnunet-wire",
+ "sha2",
 ]
 
 [[package]]
@@ -529,6 +547,7 @@ name = "gnunet-identity"
 version = "0.1.0"
 dependencies = [
  "gnunet-crypto",
+ "gnunet-eddsa",
  "gnunet-types",
  "gnunet-wire",
  "subtle",
@@ -567,12 +586,11 @@ dependencies = [
 name = "gnunet-messenger-core"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-hash",
  "gnunet-identity",
  "gnunet-messenger",
  "gnunet-types",
  "gnunet-wire",
- "subtle",
  "zeroize",
 ]
 
@@ -618,6 +636,8 @@ name = "gnunet-nse"
 version = "0.1.0"
 dependencies = [
  "gnunet-crypto",
+ "gnunet-eddsa",
+ "gnunet-hash",
  "gnunet-types",
  "gnunet-wire",
  "libm",
@@ -635,7 +655,8 @@ dependencies = [
 name = "gnunet-pils"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-eddsa",
+ "gnunet-hash",
  "gnunet-hello",
  "gnunet-session-crypto",
  "gnunet-types",
@@ -647,7 +668,6 @@ dependencies = [
 name = "gnunet-pt"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
  "gnunet-dns",
  "gnunet-types",
  "gnunet-wire",
@@ -678,7 +698,8 @@ dependencies = [
 name = "gnunet-regex"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-eddsa",
+ "gnunet-hash",
  "gnunet-types",
 ]
 
@@ -686,7 +707,6 @@ dependencies = [
 name = "gnunet-regex-service"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
  "gnunet-regex",
  "gnunet-types",
  "gnunet-wire",
@@ -741,10 +761,9 @@ dependencies = [
  "ctr",
  "curve25519-dalek",
  "ghash",
- "gnunet-crypto",
+ "gnunet-hash",
  "gnunet-types",
  "poly1305",
- "polyval",
  "sha2",
  "subtle",
  "zeroize",
@@ -755,16 +774,16 @@ name = "gnunet-seti"
 version = "0.1.0"
 dependencies = [
  "gnunet-block",
- "gnunet-crypto",
  "gnunet-types",
  "gnunet-wire",
+ "sha2",
 ]
 
 [[package]]
 name = "gnunet-setu"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-hash",
  "gnunet-types",
  "gnunet-wire",
  "libm",
@@ -774,7 +793,6 @@ dependencies = [
 name = "gnunet-statistics"
 version = "0.1.0"
 dependencies = [
- "gnunet-client",
  "gnunet-types",
  "gnunet-wire",
 ]
@@ -783,7 +801,7 @@ dependencies = [
 name = "gnunet-tcp-communicator-core"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-eddsa",
  "gnunet-session-crypto",
  "gnunet-types",
  "gnunet-wire",
@@ -810,8 +828,10 @@ dependencies = [
 name = "gnunet-transport"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "gnunet-client",
- "gnunet-crypto",
+ "gnunet-eddsa",
+ "gnunet-hash",
  "gnunet-hello",
  "gnunet-types",
  "gnunet-wire",
@@ -822,7 +842,7 @@ dependencies = [
 name = "gnunet-transport-dv-crypto"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-eddsa",
  "gnunet-session-crypto",
  "gnunet-transport",
  "gnunet-types",
@@ -847,7 +867,7 @@ version = "0.1.0"
 name = "gnunet-udp-communicator-core"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
+ "gnunet-eddsa",
  "gnunet-session-crypto",
  "gnunet-types",
  "gnunet-wire",
@@ -866,9 +886,9 @@ dependencies = [
 name = "gnunet-vpn"
 version = "0.1.0"
 dependencies = [
- "gnunet-crypto",
  "gnunet-types",
  "gnunet-wire",
+ "sha2",
 ]
 
 [[package]]
@@ -996,9 +1016,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -1055,17 +1075,3 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
-dependencies = [
- "zeroize_derive",
-]
-
-[[package]]
-name = "zeroize_derive"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]

@@ -25,9 +25,7 @@ fn number(
     maximum: usize,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let value = config
-        .get(b"uri-rust", key)
-        .map(|_| config.get_number(b"uri-rust", key))
-        .transpose()?
+        .get_optional_number(b"uri-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default);
@@ -91,9 +89,7 @@ impl Settings {
             );
         }
         let micros = config
-            .get(b"uri-rust", b"STOP_GRACE")
-            .map(|_| config.get_time(b"uri-rust", b"STOP_GRACE"))
-            .transpose()?
+            .get_optional_time(b"uri-rust", b"STOP_GRACE")?
             .unwrap_or(5_000_000);
         if micros == 0 || micros > 3_600_000_000 {
             return Err("URI stop grace must be finite and at most one hour".into());

@@ -1,8 +1,8 @@
 //! Safe shared foreground; each binary performs once-only inherited-FD capture
 //! before logging/config/runtime, then supplies that original owner here.
 use crate::{
-    manager::Failure,
-    server::{self, Event, Progress, Server},
+    Failure,
+    server::{Event, Progress, Report, Server},
     startup::{Drive, Turn, Work, turn},
 };
 use gnunet_config::Configuration;
@@ -10,10 +10,9 @@ use gnunet_program_host::{
     program::Prepared, reporting::Reporter, runtime::run_tasks_with_speedup,
     shared_clock::SharedClock,
 };
-use gnunet_resolver_broker::LiveConfiguration;
-use gnunet_service_runtime::{
-    Activation, BoundListeners, clock::RuntimeClock, service::ShutdownMode,
-};
+#[cfg(any(feature = "service", feature = "challenge"))]
+use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_service_runtime::{Activation, BoundListeners, service::ShutdownMode};
 use gnunet_service_startup::ParentControl;
 use std::{
     cell::RefCell,
@@ -29,7 +28,7 @@ mod resolver;
 mod signals;
 pub use crate::startup::Settings;
 pub use process::main;
-use resolver::Resolver;
+use resolver::Auxiliary;
 use signals::Signals;
 /// Once-adopted parent descriptors supplied by the first operation in binary main.
 pub struct Inherited {
@@ -54,19 +53,11 @@ fn observe(event: Event, reports: &Reporter) {
             reports,
             format_args!("NAT source={} closed: {cause:?}", source.serial()),
         ),
-        Event::Discovery(crate::manager::Event::Failed { job, source, error }) => diagnostic(
-            reports,
-            format_args!("NAT job={job} source={source:?} failed: {error}"),
-        ),
-        Event::Discovery(crate::manager::Event::MappingUnknown { source, port }) => diagnostic(
-            reports,
-            format_args!(
-                "NAT original source={} external-port={port} mapping outcome remains unknown",
-                source.serial()
-            ),
-        ),
-        Event::Discovery(crate::manager::Event::Helper(e)) => {
-            diagnostic(reports, format_args!("NAT helper: {e:?}"))
+        #[cfg(feature = "service")]
+        Event::Discovery(event) => resolver::observe_discovery(event, reports),
+        #[cfg(feature = "challenge")]
+        Event::Challenge(event) if event.is_failure() => {
+            diagnostic(reports, format_args!("NAT challenge: {event:?}"));
         }
         _ => {}
     }
@@ -77,7 +68,7 @@ struct Failures {
     task: Option<Failure>,
     resolver: Option<Failure>,
     retirement: Option<Failure>,
-    cleanup_report: Option<server::Report>,
+    cleanup_report: Option<Report>,
     report: Option<io::Error>,
 }
 impl Failures {
@@ -127,17 +118,18 @@ impl std::error::Error for Failures {
             .or(self.report.as_ref().map(|e| e as &dyn std::error::Error))
     }
 }
+#[derive(Default)]
+struct Deferred {
+    resolver: Option<Failure>,
+    report: Option<Report>,
+}
+
 struct Owners {
     server: Server,
-    resolver: Option<Resolver>,
-    deferred: Rc<RefCell<resolver::Deferred>>,
+    auxiliary: Auxiliary,
+    deferred: Rc<RefCell<Deferred>>,
     reports: Reporter,
     done: bool,
-}
-impl Owners {
-    fn close_resolver(&mut self) -> Option<Result<(), gnunet_resolver_broker::BrokerError>> {
-        self.resolver.as_mut().map(Resolver::close)
-    }
 }
 impl Drop for Owners {
     fn drop(&mut self) {
@@ -160,8 +152,7 @@ impl Drop for Owners {
 }
 /// Drive the prepared service with the PROGRAM clock and scoped lifetime.
 ///
-/// READY establishes local listener setup. NAT discovery and active test modes
-/// own a Resolver; the configuration proposal service only needs IPC.
+/// READY establishes local listener setup. Only NAT discovery owns a Resolver.
 ///
 /// # Errors
 ///
@@ -174,8 +165,9 @@ pub async fn scheduled(
     reports: Reporter,
 ) -> Result<(), Failure> {
     let config = prepared.main().config.duplicate()?;
+    #[cfg(any(feature = "service", feature = "challenge"))]
     let runtime_clock: Arc<dyn RuntimeClock> = Arc::new(clock.clone());
-    let deferred = Rc::new(RefCell::new(resolver::Deferred::default()));
+    let deferred = Rc::new(RefCell::new(Deferred::default()));
     let result = Rc::new(RefCell::new(None));
     let program = run_tasks_with_speedup(clock, 1, config, None, |config, scope| {
         let destination = Rc::clone(&result);
@@ -187,6 +179,7 @@ pub async fn scheduled(
                 settings,
                 inherited,
                 deferred,
+                #[cfg(any(feature = "service", feature = "challenge"))]
                 clock: runtime_clock,
                 reports,
             })
@@ -216,7 +209,7 @@ pub async fn scheduled(
     Failures {
         program: program.err(),
         task,
-        resolver: deferred.resolver.map(|error| Box::new(error) as Failure),
+        resolver: deferred.resolver,
         cleanup_report: deferred.report,
         ..Failures::default()
     }
@@ -226,7 +219,8 @@ struct Inputs {
     config: Configuration,
     settings: Settings,
     inherited: Inherited,
-    deferred: Rc<RefCell<resolver::Deferred>>,
+    deferred: Rc<RefCell<Deferred>>,
+    #[cfg(any(feature = "service", feature = "challenge"))]
     clock: Arc<dyn RuntimeClock>,
     reports: Reporter,
 }
@@ -236,6 +230,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
         settings,
         inherited,
         deferred,
+        #[cfg(any(feature = "service", feature = "challenge"))]
         clock,
         reports,
     } = input;
@@ -245,44 +240,39 @@ async fn run(input: Inputs) -> Result<(), Failure> {
     #[cfg(windows)]
     let unix = listener.ports.unix;
     let mut signals = Signals::new(inherited.parent)?;
-    let (server, resolver) = match settings.work {
+    let (server, auxiliary) = match settings.work {
         Work::Auto => (
             Server::new_auto(
                 Arc::new(config.project_data().clone()),
                 listener.native,
                 listener.ports,
             )?,
-            None,
+            Auxiliary::default(),
         ),
-        Work::Managed(mode, settings) => {
-            let live = LiveConfiguration::new(config.duplicate()?);
-            let (context, driver) = gnunet_resolver_broker::broker::<64, 1024>(
-                live.clone(),
-                settings.resolver,
-                gnunet_resolver_broker::native_profile()?,
+        #[cfg(feature = "service")]
+        Work::Discovery(settings) => resolver::connect(
+            &config,
+            *settings,
+            listener.native,
+            listener.ports,
+            clock,
+            deferred.clone(),
+        )?,
+        #[cfg(feature = "challenge")]
+        Work::Test(settings) => (
+            Server::new_test(
+                settings,
                 clock,
-            )?;
-            let resolver = Resolver::new(driver, deferred.clone());
-            context.connect_live(live)?;
-            let server = Server::new_managed(
-                config.duplicate()?,
-                settings.discovery,
-                settings.core,
+                Default::default(),
                 listener.native,
                 listener.ports,
-                server::ProviderPorts {
-                    resolver: context.resolution_context(),
-                    changes: Default::default(),
-                    socket_policy: Default::default(),
-                },
-                mode,
-            )?;
-            (server, Some(resolver))
-        }
+            )?,
+            Auxiliary::default(),
+        ),
     };
     let mut owners = Owners {
         server,
-        resolver,
+        auxiliary,
         deferred,
         reports: reports.clone(),
         done: false,
@@ -299,10 +289,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
         Ok(b) => b,
         Err(e) => {
             owners.server.abort(&mut |event| observe(event, &reports));
-            let cleanup = owners
-                .close_resolver()
-                .and_then(Result::err)
-                .map(|e| Box::new(e) as Failure);
+            let cleanup = owners.auxiliary.close().and_then(Result::err);
             owners.done = true;
             return Failures {
                 task: Some(e),
@@ -350,18 +337,14 @@ async fn run(input: Inputs) -> Result<(), Failure> {
         async {
             let listeners = bound.listeners();
             let mut until = None;
-            let mut resolver_first = false;
+            let mut auxiliary_first = false;
             loop {
                 let next = turn(
                     Drive {
                         server: &mut owners.server,
-                        resolver: owners
-                            .resolver
-                            .as_mut()
-                            .map(|resolver| &mut resolver.driver),
                         listeners: &listeners,
                         until,
-                        resolver_first,
+                        auxiliary_first,
                     },
                     |cx| {
                         reports.register(cx);
@@ -373,10 +356,10 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                         signals.stop.poll_stop(cx).map_err(Into::into)
                     },
                     |event| observe(event, &reports),
-                    |event| diagnostic(&reports, format_args!("NAT Resolver: {event:?}")),
+                    owners.auxiliary.drive(until, &reports),
                 )
                 .await;
-                resolver_first = !resolver_first;
+                auxiliary_first = !auxiliary_first;
                 match next {
                     Ok(Turn::Stop) if until.is_none() && shutdown == ShutdownMode::Soft => {
                         owners.server.request_shutdown(ShutdownMode::Soft);
@@ -391,7 +374,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                         break Ok(());
                     }
                     Ok(Turn::Server(Progress::Stopped)) => break Ok(()),
-                    Ok(Turn::Resolver | Turn::Server(Progress::Activity)) => {}
+                    Ok(Turn::Auxiliary | Turn::Server(Progress::Activity)) => {}
                     Err(e) => break Err(e),
                 }
             }
@@ -406,7 +389,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
     })
     .await;
     let report = owners.server.report();
-    let cleanup = owners.close_resolver();
+    let cleanup = owners.auxiliary.close();
     owners.done = true;
     drop(owners);
     drop(bound);
@@ -423,9 +406,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
         task: outcome.err(),
         retirement: retirement.err(),
         cleanup_report: (report.pending != 0 || report.unresolved != 0).then_some(report),
-        resolver: cleanup
-            .and_then(Result::err)
-            .map(|e| Box::new(e) as Failure),
+        resolver: cleanup.and_then(Result::err),
         report: report_io.err(),
         ..Failures::default()
     }

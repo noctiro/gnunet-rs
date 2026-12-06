@@ -5,10 +5,9 @@ use crate::{
     Cause, Error,
     budget::{Anchor, Bound},
 };
-use gnunet_crypto::Entropy;
 use gnunet_dht::network::{NetworkBlocks, NetworkOwner};
 use gnunet_service_runtime::clock::RuntimeClock;
-use gnunet_types::Error as Fault;
+use gnunet_types::{Entropy, Error as Fault};
 use std::{task::Context, time::Duration};
 const MINIMUM: u64 = 120_000_000;
 const AVERAGE: u64 = 6_000_000;

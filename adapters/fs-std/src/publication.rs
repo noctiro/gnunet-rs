@@ -1,6 +1,7 @@
 //! Durable prepared publications over actual official DATASTORE PUTs.
 //! Immutable local payloads are verified before sending; unresolved original
 //! mutations are never automatically replayed. This introduces no wire fields.
+#[cfg(feature = "extraction")]
 pub mod auto_prepare;
 mod codec;
 mod graph_runner;
@@ -10,6 +11,7 @@ mod model;
 mod parked;
 pub mod plan;
 mod registration;
+mod request;
 mod runner;
 use crate::{
     Buffers, Repository,
@@ -21,7 +23,7 @@ use gnunet_datastore_host::{Interruption, Outcome as NativeOutcome};
 use gnunet_fs::{Keywords, Uri, metadata};
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
-use gnunet_wire::official::datastore::{Data, Request, Response};
+use gnunet_wire::official::datastore::Response;
 pub use graph_runner::{GraphOutcome, GraphResult};
 pub use graph_state::{GraphTarget, Recorded as GraphRecorded};
 pub use index_runner::NativeIndexResult;
@@ -451,6 +453,7 @@ struct PersistedTask {
 }
 
 impl Task {
+    #[cfg(feature = "extraction")]
     pub(crate) fn directory_identity(&self) -> std::io::Result<crate::FileIdentity> {
         crate::FileIdentity::of(self.store.directory())
     }
@@ -462,6 +465,7 @@ impl Task {
     ) -> Result<Self, Box<Failure>> {
         Self::prepare_graph(path, blocks, limits, None, build)
     }
+    #[cfg(feature = "extraction")]
     fn prepare_admitted(
         parent: &File,
         name: &OsStr,
@@ -539,7 +543,9 @@ impl Task {
                         identifier,
                         update,
                         uri,
-                        metadata: metadata.as_deref(),
+                        metadata: metadata
+                            .as_deref()
+                            .map(crate::namespace::graph::RecordMetadata::Encoded),
                     },
                 )?;
             }
@@ -548,6 +554,7 @@ impl Task {
             // WAL codec's exact body length. No task manifest becomes durable
             // or escapes to its group before the original owner grants credit.
             admit(manifest.get(), bytes.len())?;
+            store.sync_prepared_objects(repo.naming_sync())?;
             store.append(kind, &bytes)?;
             Ok(PersistedTask { store, manifest })
         })();
@@ -594,71 +601,53 @@ impl Task {
             })
         })
     }
-    /// Prepare a complete postorder directory publication without a service port.
+    /// Prepare a recursive tree with its standard directory and filename metadata.
+    /// An indexed source remains required after preparation; no registration is performed.
     pub fn create_tree(
         path: impl AsRef<Path>,
-        input: &crate::input_tree::InputDir,
+        source: plan::tree::Source<'_>,
         buffers: &mut Buffers,
         blocks: BlockOptions,
         limits: Limits,
         control: impl FnMut(crate::Progress) -> crate::Control,
     ) -> Result<Self, Box<Failure>> {
-        Self::prepare(path, blocks, limits, |repo| {
-            let (tree, puts) =
-                plan::tree::prepare_tree(repo, input, None, buffers, limits.plan, control)?;
-            Ok(plan::Plan {
-                artifact: plan::Artifact::Tree(tree),
-                puts,
-            })
-        })
-    }
-    /// Prepare on-demand regular files and complete directory artifacts. Named
-    /// sources remain required after preparation; no registration is performed.
-    pub fn create_indexed_tree(
-        path: impl AsRef<Path>,
-        input: &crate::input_tree::InputDir,
-        named_root: &Path,
-        buffers: &mut Buffers,
-        blocks: BlockOptions,
-        limits: Limits,
-        control: impl FnMut(crate::Progress) -> crate::Control,
-    ) -> Result<Self, Box<Failure>> {
-        Self::prepare(path, blocks, limits, |repo| {
-            let (tree, puts) = plan::tree::prepare_tree(
-                repo,
-                input,
-                Some(named_root),
-                buffers,
-                limits.plan,
-                control,
-            )?;
-            Ok(plan::Plan {
-                artifact: plan::Artifact::Tree(tree),
-                puts,
-            })
-        })
+        Self::create_tree_with_storage(
+            path,
+            source,
+            buffers,
+            blocks,
+            limits,
+            &mut plan::tree::OriginalMetadata,
+            control,
+        )
     }
     /// Prepare an anchored tree with explicit bounded metadata transformation.
-    /// `named_root` selects real indexed leaves; None retains complete blocks.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Caller storage, real source, block policy and metadata authority are explicit"
-    )]
+    /// Directory objects are stored in full for either source mode.
     pub fn create_tree_with_metadata(
         path: impl AsRef<Path>,
-        input: &crate::input_tree::InputDir,
-        named_root: Option<&Path>,
+        source: plan::tree::Source<'_>,
         buffers: &mut Buffers,
         blocks: BlockOptions,
         limits: Limits,
         metadata: &mut impl plan::tree::MetadataProvider,
         control: impl FnMut(crate::Progress) -> crate::Control,
     ) -> Result<Self, Box<Failure>> {
+        Self::create_tree_with_storage(path, source, buffers, blocks, limits, metadata, control)
+    }
+
+    fn create_tree_with_storage(
+        path: impl AsRef<Path>,
+        source: plan::tree::Source<'_>,
+        buffers: &mut Buffers,
+        blocks: BlockOptions,
+        limits: Limits,
+        metadata: &mut impl plan::tree::MetadataStorage,
+        control: impl FnMut(crate::Progress) -> crate::Control,
+    ) -> Result<Self, Box<Failure>> {
         Self::prepare(path, blocks, limits, |repo| {
-            let (tree, puts) = plan::tree::prepare_tree_with_metadata(
+            let (tree, puts) = plan::tree::prepare_tree_with_storage(
                 repo,
-                input,
-                named_root,
+                source,
                 buffers,
                 limits.plan,
                 metadata,
@@ -691,17 +680,10 @@ impl Task {
     }
     /// Seal one exact namespace payload using the original validated key file.
     /// Only signed public artifacts, never seed bytes, enter the task.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit key, identifier, update, target and original task policy remain separate"
-    )]
     pub fn create_namespace(
         path: impl AsRef<Path>,
         key: &crate::namespace::key::KeyFile,
-        identifier: &[u8],
-        update: &[u8],
-        target: Uri<'_>,
-        metadata: Option<&metadata::Plan<'_>>,
+        publication: crate::namespace::Publication<'_>,
         blocks: BlockOptions,
         limits: Limits,
     ) -> Result<Self, Box<Failure>> {
@@ -709,10 +691,10 @@ impl Task {
             plan::prepare_namespace(
                 repo,
                 key,
-                identifier,
-                update,
-                target,
-                metadata.map(metadata::Encoding::Planned),
+                publication.identifier,
+                publication.update,
+                publication.uri,
+                publication.metadata.map(metadata::Encoding::Planned),
                 limits.plan,
             )
         })
@@ -720,18 +702,11 @@ impl Task {
     /// Seal a namespace publication and retain its optional graph selection.
     /// None is untracked; Some(empty) keeps an explicit graph record, although
     /// both use the same empty update bytes on the official wire.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit task, managed key/graph, namespace fields and publication policy"
-    )]
     pub fn create_managed_namespace(
         path: impl AsRef<Path>,
         key: &crate::namespace::key::KeyFile,
         graph: &mut crate::namespace::graph::Graph,
-        identifier: &[u8],
-        update: Option<&[u8]>,
-        target: Uri<'_>,
-        metadata: Option<&metadata::Plan<'_>>,
+        publication: crate::namespace::Publication<'_, Option<&[u8]>>,
         blocks: BlockOptions,
         limits: Limits,
     ) -> Result<Self, Box<Failure>> {
@@ -740,15 +715,15 @@ impl Task {
                 crate::namespace::graph::Error::Binding.into(),
             ));
         }
-        let tracked = update.is_some().then_some(graph);
+        let tracked = publication.update.is_some().then_some(graph);
         Self::prepare_graph(path, blocks, limits, tracked, |repo| {
             plan::prepare_namespace(
                 repo,
                 key,
-                identifier,
-                update.unwrap_or_default(),
-                target,
-                metadata.map(metadata::Encoding::Planned),
+                publication.identifier,
+                publication.update.unwrap_or_default(),
+                publication.uri,
+                publication.metadata.map(metadata::Encoding::Planned),
                 limits.plan,
             )
         })
@@ -758,16 +733,18 @@ impl Task {
         Self::open_with(|| Store::open(path, limits))
     }
     #[cfg(feature = "auto-share")]
-    pub(crate) fn open_at(
+    pub(crate) fn open_bound_at(
         parent: &File,
         name: &OsStr,
         limits: store::Limits,
+        expected: store::ManifestBinding,
+        recovery_bytes: &mut u64,
     ) -> Result<Self, Box<Failure>> {
-        Self::open_with(|| Store::open_at(parent, name, limits))
+        Self::open_with(|| Store::open_bound_at(parent, name, limits, expected, recovery_bytes))
     }
     /// Open only the catalog's original directory before journal recovery can
     /// touch any replacement. The original typed history is then loaded normally.
-    #[cfg(feature = "network")]
+    #[cfg(feature = "extraction")]
     pub(crate) fn open_registered(
         path: impl AsRef<Path>,
         limits: store::Limits,
@@ -1073,43 +1050,5 @@ fn empty_failure(cause: Cause) -> Box<Failure> {
         requested_stop: None,
     })
 }
-fn request<'a>(put: &'a plan::Put, blocks: BlockOptions, body: &'a [u8]) -> Request<'a> {
-    Request::Put(Data {
-        reservation: 0,
-        kind: put.kind,
-        priority: blocks.priority,
-        anonymity: blocks.anonymity,
-        replication: blocks.replication,
-        uid: 0,
-        expiration: blocks.expiration,
-        key: &put.key,
-        value: body,
-    })
-}
-fn read_request(
-    repo: &mut Repository,
-    put: &plan::Put,
-    blocks: BlockOptions,
-    body: &mut Vec<u8>,
-    wire: &mut Vec<u8>,
-) -> Result<[u8; 64], Cause> {
-    body.try_reserve(put.payload.bytes.saturating_sub(body.len()))
-        .map_err(|_| ProtocolError::Capacity)?;
-    body.resize(put.payload.bytes, 0);
-    let used = repo
-        .read_payload(&put.payload.hash, body)
-        .map_err(plan::Error::Host)?;
-    if used != put.payload.bytes {
-        return Err(plan::Error::Binding.into());
-    }
-    let message = request(put, blocks, body);
-    let size = message.encoded_len()?;
-    wire.try_reserve(size.saturating_sub(wire.len()))
-        .map_err(|_| ProtocolError::Capacity)?;
-    wire.resize(size, 0);
-    message.encode(wire)?;
-    Ok(gnunet_crypto::hash512(wire))
-}
-
 #[cfg(test)]
 mod tests;

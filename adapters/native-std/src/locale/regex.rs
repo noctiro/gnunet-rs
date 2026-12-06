@@ -179,10 +179,6 @@ mod tests {
     use super::{Collation, Locale, LocaleSnapshot, Strength, nls};
     use std::{cmp::Ordering, io};
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "System ICU sorting fixtures distinguish the selected alternate sort from its base culture without global locale changes"
-    )]
     fn alternate_sort_name_keeps_phonebook_primary_weights() -> io::Result<()> {
         let locale = |name: &str| -> io::Result<Locale> {
             Ok(Locale {
@@ -205,10 +201,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Read-only system ICU fixtures distinguish actual Czech contractions from arbitrary Unicode strings"
-    )]
     fn contraction_inventory_owns_boundaries_and_ordering() -> io::Result<()> {
         let locale = Locale {
             snapshot: LocaleSnapshot::named(b"C")?,

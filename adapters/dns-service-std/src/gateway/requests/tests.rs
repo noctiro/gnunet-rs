@@ -1,8 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert original request and permit ownership across hard expiry and reuse"
-)]
-
 use super::*;
 use crate::{
     core::{Destination, Instance, Limits, Source, Work},
@@ -10,7 +5,7 @@ use crate::{
     packet_source::OriginalInput,
 };
 use gnunet_service_runtime::framing::OwnedFrame;
-use gnunet_vpn::packet::{self as raw, Address};
+use gnunet_wire::ip::{self as raw, Address};
 use std::time::Duration;
 
 const DNS: [u8; 12] = [18, 52, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -39,9 +34,7 @@ fn admit<'id>(
     source: Source<'id>,
     hard: Instant,
 ) -> Result<Request<'id>, Fault> {
-    requests
-        .admit(engine, source, query_input()?, 1, 100, hard)
-        .map_err(|e| e.reason)
+    requests.admit(engine, source, query_input()?, 1, 100, hard)
 }
 
 #[test]

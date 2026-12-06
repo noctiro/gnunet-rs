@@ -1,9 +1,5 @@
 //! Independent public TRANSPORT server decoder checks the UDP client's exact IPC.
 #![cfg(feature = "transport")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite cross-layer wire assertions use the existing independent transport decoder."
-)]
 use gnunet_transport::{
     PeerId,
     communicator::{Characteristics, Request},
@@ -11,8 +7,84 @@ use gnunet_transport::{
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::wire::Ack;
 use gnunet_udp_communicator_host::transport::{self, Event, Queue};
+use gnunet_wire::official::{
+    communicator::{QueueCreate, SEND_PREFIX, StartBurst},
+    message_type::{TRANSPORT_SEND_MSG, TRANSPORT_START_BURST},
+};
 fn message() -> [u8; 8] {
     [0, 8, 0, 0, 0, 0, 0, 1]
+}
+#[test]
+fn udp_queue_create_preserves_opaque_id_and_checks_address_text() -> Result<(), Error> {
+    let command = QueueCreate::new([0x2b, 0, 0xff, 0x81], [3; 32], b"udp-127.0.0.1:42")?;
+    let mut buffer = [0; 64];
+    let n = command.encode(&mut buffer)?;
+    assert_eq!(
+        Event::decode(&buffer[..n])?,
+        Event::Create {
+            request: command.request_id(),
+            peer: command.peer(),
+            address: command.address(),
+        }
+    );
+    buffer[n - 2] = 0xff;
+    assert_eq!(Event::decode(&buffer[..n]), Err(Error::Malformed));
+    Ok(())
+}
+
+#[test]
+fn udp_send_keeps_original_ids_and_borrows_one_complete_frame() -> Result<(), Error> {
+    let mid = [0x92; 8];
+    let mut wire = [0; SEND_PREFIX + 8];
+    let size = u16::try_from(wire.len()).map_err(|_| Error::Overflow)?;
+    wire[..2].copy_from_slice(&size.to_be_bytes());
+    wire[2..4].copy_from_slice(&TRANSPORT_SEND_MSG.value().to_be_bytes());
+    wire[4..8].copy_from_slice(&7u32.to_be_bytes());
+    wire[8..16].copy_from_slice(&mid);
+    wire[16..48].copy_from_slice(&[3; 32]);
+    wire[SEND_PREFIX..].copy_from_slice(&message());
+    let Event::Send {
+        qid,
+        mid: actual,
+        peer,
+        message,
+    } = Event::decode(&wire)?
+    else {
+        return Err(Error::Malformed);
+    };
+    assert_eq!((qid, actual, peer), (7, mid, [3; 32]));
+    assert!(std::ptr::eq(message, &wire[SEND_PREFIX..]));
+
+    wire[SEND_PREFIX + 1] = 4;
+    assert_eq!(Event::decode(&wire), Err(Error::InvalidInput));
+    Ok(())
+}
+
+#[test]
+fn udp_start_burst_keeps_text_and_rejects_a_missing_terminator() -> Result<(), Error> {
+    let command = StartBurst {
+        peer: [0x66; 32],
+        rtt_micros: 243,
+        address: b"udp-127.0.0.1",
+    };
+    let mut wire = [0; 64];
+    let size = command.encode(&mut wire)?;
+    assert_eq!(
+        Event::decode(&wire[..size])?,
+        Event::Burst {
+            peer: command.peer,
+            rtt_us: command.rtt_micros,
+            address: command.address,
+        }
+    );
+    wire[size - 2] = 0xff;
+    assert_eq!(Event::decode(&wire[..size]), Err(Error::Malformed));
+
+    let mut missing = [0; 44];
+    missing[..2].copy_from_slice(&44u16.to_be_bytes());
+    missing[2..4].copy_from_slice(&TRANSPORT_START_BURST.value().to_be_bytes());
+    assert_eq!(Event::decode(&missing), Err(Error::Truncated));
+    Ok(())
 }
 #[test]
 fn udp_registration_and_original_queue_grants_decode_at_public_server() -> Result<(), Error> {

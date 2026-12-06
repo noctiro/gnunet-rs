@@ -10,6 +10,8 @@ entropy) consumes native owners and fixed resources. The foreground owns
 the CADET Instance/PortSlot/ChannelSlot vectors outside the borrowed Client,
 avoiding self references. The TUN descriptor must already be genuinely verified
 by gnunet-tun-host; this adapter registers it on the current shared Tokio reactor.
+On Linux, `helper-process` exposes `PacketSource::helper` for adopting an
+already spawned official EXIT helper and retaining it through process retirement.
 Windows uses the same packet/admin path through the [Wintun reactor](../tun-std/WINDOWS.md). DNS-only EXIT may supply None and requires no TUN. A non-DNS binding without an
 device is refused. Fresh/idle CADET ownership is required; no old pending
 byte cursor or logical operation is adopted from another driver.

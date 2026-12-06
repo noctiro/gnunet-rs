@@ -21,7 +21,6 @@ path = "src/bin/gnunet-cmds-helper.rs"
 gnunet-testbed-host.workspace = true
 gnunet-program-host.workspace = true
 gnunet-config.workspace = true
-gnunet-types.workspace = true
 gnunet-service-startup.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "signal"] }
 

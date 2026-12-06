@@ -21,19 +21,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             })
         })?;
         self.ipc.set_recovery_bound(self.identity.bounds())?;
-        self.attached = false;
-        self.register_queued = false;
-        self.register_written = false;
-        self.ready = false;
-        self.rows.discard_publications();
-        self.restored = false;
-        self.local_advertised = false;
-        self.local_address_wire = 0;
-        self.local_address_written = false;
-        for advert in &mut self.advertisements {
-            advert.wire = 0;
-            advert.written = false;
-        }
+        self.discard_transport_publications();
         let bound = self
             .deadline(self.limits.close_grace)?
             .min(self.identity.bound().ok_or(Protocol::NotReady)?);

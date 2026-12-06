@@ -127,10 +127,6 @@ impl Window {
         self.0.iter().copied().filter_map(Tx::source)
     }
 
-    pub(super) fn funded(&self) -> bool {
-        self.sources().next().is_some()
-    }
-
     pub(super) fn unused_credits(&self) -> impl Iterator<Item = Index> + '_ {
         self.entries().filter_map(|(index, tx)| {
             matches!(tx, Tx::Preparing(_) | Tx::Granted(_)).then_some(index)

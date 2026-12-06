@@ -1,11 +1,11 @@
 //! Immutable UID objects, bounded reads and original-object cleanup.
 use super::super::Stored;
 use super::{Error, Files, ProtocolError};
-use gnunet_crypto::Hash256State;
 use gnunet_datastore::backend::{Meta, SelectedValue};
 use gnunet_native::filesystem::{
     FileIdentity, file_links, private_single_file_identity, validate_private_file,
 };
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -88,11 +88,9 @@ impl Files {
         let mut stage = DropGuard::new(stage, |file| {
             let _cleanup = self.values.remove_file(staging, &file);
         });
-        for chunk in value.chunks(8192) {
-            stage
-                .write_all(chunk)
-                .map_err(|e| Error::io("value-write", e))?;
-        }
+        stage
+            .write_all(value)
+            .map_err(|e| Error::io("value-write", e))?;
         stage.sync_all().map_err(|e| Error::io("value-sync", e))?;
         let identity =
             private_single_file_identity(&stage).map_err(|e| Error::io("value-stage-kind", e))?;
@@ -136,7 +134,7 @@ impl Files {
     ) -> Result<bool, Error> {
         let mut file = self.object(uid, value.len() as u64)?;
         let mut scratch = [0; 8192];
-        let mut hash = Hash256State::new();
+        let mut hash = Sha256::new();
         let mut equal = true;
         for chunk in value.chunks(scratch.len()) {
             file.read_exact(&mut scratch[..chunk.len()])
@@ -144,7 +142,7 @@ impl Files {
             hash.update(&scratch[..chunk.len()]);
             equal &= scratch[..chunk.len()] == *chunk;
         }
-        if hash.finish() != *digest {
+        if hash.finalize().as_slice() != digest {
             return Err(Error::protocol(
                 "value-compare-checksum",
                 ProtocolError::Authentication,
@@ -226,14 +224,10 @@ fn check_destination(length: u64, output: &[u8]) -> Result<(), Error> {
 }
 
 fn read_verified(mut file: File, digest: &[u8; 32], output: &mut [u8]) -> Result<(), Error> {
-    let mut hash = Hash256State::new();
     let result = (|| {
-        for chunk in output.chunks_mut(8192) {
-            file.read_exact(chunk)
-                .map_err(|error| Error::io("value-read", error))?;
-            hash.update(chunk);
-        }
-        if hash.finish() != *digest {
+        file.read_exact(output)
+            .map_err(|error| Error::io("value-read", error))?;
+        if Sha256::digest(&*output).as_slice() != digest {
             return Err(Error::protocol(
                 "value-checksum",
                 ProtocolError::Authentication,

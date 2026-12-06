@@ -3,6 +3,8 @@
 //! C string decoding follows the service's first-NUL semantics; encoding emits
 //! canonical strings with one terminal NUL. Records never prove peer authority.
 use super::{Frame, MessageHeader, MessageType, message_type as mt};
+#[cfg(feature = "alloc")]
+use super::{FrameBuffer, OwnedFrame};
 use gnunet_types::Error;
 /// Complete record prefix, before subsystem, key and arbitrary value bytes.
 pub const RECORD_PREFIX: usize = 60;
@@ -10,6 +12,17 @@ pub const RECORD_PREFIX: usize = 60;
 pub const START_PREFIX: usize = 48;
 /// Official maximum requested records per iteration/monitor credit increment.
 pub const MAX_ROUND: u64 = 256;
+/// Official public namespace for peer HELLO announcements.
+pub const HELLO_SUBSYSTEM: &[u8] = b"peerstore";
+/// Official PEERSTORE record key for HELLO URI frames.
+pub const HELLO_KEY: &[u8] = b"peerstore-peer-hello-uri";
+/// Canonical HELLO STORE and RECORD bytes preceding the value, including both string terminators.
+pub const HELLO_RECORD_OVERHEAD: usize =
+    RECORD_PREFIX + HELLO_SUBSYSTEM.len() + HELLO_KEY.len() + 2;
+/// Official namespace for successfully validated transport address hints.
+pub const TRANSPORT_URL_SUBSYSTEM: &[u8] = b"transport";
+/// Official record key for transport communicator addresses, with a final NUL in the value.
+pub const TRANSPORT_URL_KEY: &[u8] = b"transport-communicator-url";
 /// Borrowed opaque cache record; HELLO is ordinary record data here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record<'a> {
@@ -56,7 +69,23 @@ pub struct Envelope<'a> {
     pub record: Record<'a>,
 }
 
-impl Envelope<'_> {
+impl<'a> Envelope<'a> {
+    /// Validate the fields and frame size before allocating STORE output.
+    ///
+    /// # Errors
+    /// Refuses invalid strings or a record too large for an official frame.
+    pub fn prepare_store(self) -> Result<RecordEncoding<'a>, Error> {
+        RecordEncoding::new(self, mt::PEERSTORE_STORE)
+    }
+
+    /// Validate the fields and frame size before allocating RECORD output.
+    ///
+    /// # Errors
+    /// Refuses invalid strings or a record too large for an official frame.
+    pub fn prepare_record(self) -> Result<RecordEncoding<'a>, Error> {
+        RecordEncoding::new(self, mt::PEERSTORE_RECORD)
+    }
+
     /// Encode the STORE header and field lengths for this canonical record.
     ///
     /// Append the subsystem and key with their terminal NULs, then the value,
@@ -66,8 +95,7 @@ impl Envelope<'_> {
     ///
     /// Refuses invalid strings or a record too large for an official frame.
     pub fn store_prefix(self) -> Result<[u8; RECORD_PREFIX], Error> {
-        let length = Request::Store(self).encoded_len()?;
-        self.encode_prefix(mt::PEERSTORE_STORE, length)
+        self.prepare_store()?.prefix()
     }
 
     /// Encode the RECORD prefix for a canonical record tail.
@@ -76,15 +104,98 @@ impl Envelope<'_> {
     ///
     /// Refuses invalid strings or a record too large for an official frame.
     pub fn record_prefix(self) -> Result<[u8; RECORD_PREFIX], Error> {
-        let length = Response::Record(self).encoded_len()?;
-        self.encode_prefix(mt::PEERSTORE_RECORD, length)
+        self.prepare_record()?.prefix()
+    }
+}
+
+/// Checked fields and wire length for one canonical STORE or RECORD.
+///
+/// The same value can reserve output and encode it without scanning the
+/// subsystem and key again. It borrows the original record bytes.
+pub struct RecordEncoding<'a> {
+    envelope: Envelope<'a>,
+    header: MessageHeader,
+    strings: StringLengths,
+}
+
+impl<'a> RecordEncoding<'a> {
+    fn new(envelope: Envelope<'a>, ty: MessageType) -> Result<Self, Error> {
+        let strings = StringLengths::new(envelope.record.subsystem, envelope.record.key)?;
+        let length = strings.frame_len(RECORD_PREFIX, envelope.record.value.len())?;
+        Ok(Self {
+            envelope,
+            header: MessageHeader::from_total_size(ty, length)?,
+            strings,
+        })
     }
 
-    fn encode_prefix(self, ty: MessageType, length: usize) -> Result<[u8; RECORD_PREFIX], Error> {
+    /// The exact canonical frame length, including the common header.
+    #[must_use]
+    pub const fn encoded_len(&self) -> usize {
+        self.header.size()
+    }
+
+    /// Encode only the prefix, for a canonical tail retained elsewhere.
+    ///
+    /// # Errors
+    /// Returns a codec error if the common header cannot be written.
+    pub fn prefix(&self) -> Result<[u8; RECORD_PREFIX], Error> {
         let mut prefix = [0; RECORD_PREFIX];
-        MessageHeader::from_total_size(ty, length)?.encode(&mut prefix)?;
-        write_envelope_prefix(self, &mut prefix)?;
+        self.write_prefix(&mut prefix)?;
         Ok(prefix)
+    }
+
+    /// Encode the complete frame. Insufficient space leaves output unchanged.
+    ///
+    /// # Errors
+    /// Returns a capacity error if the complete frame cannot fit.
+    pub fn encode(&self, output: &mut [u8]) -> Result<usize, Error> {
+        let length = self.encoded_len();
+        let bytes = output.get_mut(..length).ok_or(Error::Capacity)?;
+        let (prefix, tail) = bytes.split_first_chunk_mut().ok_or(Error::Capacity)?;
+        self.write_prefix(prefix)?;
+        let at = write_string(tail, 0, self.envelope.record.subsystem);
+        let at = write_string(tail, at, self.envelope.record.key);
+        tail[at..].copy_from_slice(self.envelope.record.value);
+        Ok(length)
+    }
+
+    /// Materialize the frame in one allocation, appending each field once.
+    ///
+    /// # Errors
+    /// Returns a capacity error if allocation fails.
+    #[cfg(feature = "alloc")]
+    pub fn encode_owned(&self) -> Result<OwnedFrame, Error> {
+        let prefix = self.prefix()?;
+        let record = self.envelope.record;
+        let terminator =
+            |value: Option<&[u8]>| -> &[u8] { if value.is_some() { &[0] } else { &[] } };
+        let frame = FrameBuffer::copy_from_slices(
+            &[
+                &prefix,
+                record.subsystem.unwrap_or_default(),
+                terminator(record.subsystem),
+                record.key.unwrap_or_default(),
+                terminator(record.key),
+                record.value,
+            ],
+            0,
+        )?;
+        Ok(frame.freeze())
+    }
+
+    fn write_prefix(&self, bytes: &mut [u8; RECORD_PREFIX]) -> Result<(), Error> {
+        let e = self.envelope;
+        self.header.encode(bytes)?;
+        bytes[4..36].copy_from_slice(&e.record.peer);
+        bytes[36..44].copy_from_slice(&e.record.expiry.to_be_bytes());
+        bytes[44..48].copy_from_slice(&e.rid.to_be_bytes());
+        bytes[48..52].copy_from_slice(&e.options.to_be_bytes());
+        bytes[52..54].copy_from_slice(&self.strings.key.to_be_bytes());
+        bytes[54..56].copy_from_slice(&(e.record.value.len() as u16).to_be_bytes());
+        bytes[56..58].copy_from_slice(&self.strings.subsystem.to_be_bytes());
+        bytes[58..60].copy_from_slice(&e.reserved.to_be_bytes());
+        Ok(())
     }
 }
 /// Iterator creation; its implicit first round has one record of credit.
@@ -184,7 +295,7 @@ fn text(b: &[u8], at: usize, length: usize) -> Result<Option<&[u8]>, Error> {
     let end = raw.iter().position(|v| *v == 0).ok_or(Error::Malformed)?;
     Ok(Some(&raw[..end]))
 }
-fn string_len(s: Option<&[u8]>) -> Result<usize, Error> {
+fn string_len(s: Option<&[u8]>) -> Result<u16, Error> {
     match s {
         None => Ok(0),
         Some(s) => {
@@ -192,26 +303,42 @@ fn string_len(s: Option<&[u8]>) -> Result<usize, Error> {
                 return Err(Error::InvalidInput);
             }
             let n = s.len().checked_add(1).ok_or(Error::Overflow)?;
-            u16::try_from(n).map_err(|_| Error::TooLarge)?;
-            Ok(n)
+            u16::try_from(n).map_err(|_| Error::TooLarge)
         }
     }
 }
-fn strings_len(
-    prefix: usize,
-    s: Option<&[u8]>,
-    k: Option<&[u8]>,
-    v: usize,
-) -> Result<usize, Error> {
-    let ss = string_len(s)?;
-    let ks = string_len(k)?;
-    let n = prefix
-        .checked_add(ss)
-        .and_then(|n| n.checked_add(ks))
-        .and_then(|n| n.checked_add(v))
-        .ok_or(Error::TooLarge)?;
-    MessageHeader::from_total_size(MessageType::new(0), n)?;
-    Ok(n)
+struct StringLengths {
+    subsystem: u16,
+    key: u16,
+}
+
+impl StringLengths {
+    fn new(subsystem: Option<&[u8]>, key: Option<&[u8]>) -> Result<Self, Error> {
+        Ok(Self {
+            subsystem: string_len(subsystem)?,
+            key: string_len(key)?,
+        })
+    }
+
+    fn frame_len(&self, prefix: usize, value_len: usize) -> Result<usize, Error> {
+        let length = prefix
+            .checked_add(usize::from(self.subsystem))
+            .and_then(|n| n.checked_add(usize::from(self.key)))
+            .and_then(|n| n.checked_add(value_len))
+            .ok_or(Error::TooLarge)?;
+        if length > super::MAX_MESSAGE_SIZE {
+            return Err(Error::TooLarge);
+        }
+        Ok(length)
+    }
+}
+
+fn control_frame(out: &mut [u8], ty: MessageType, size: usize) -> Result<&mut [u8], Error> {
+    let header = MessageHeader::from_total_size(ty, size)?;
+    let bytes = out.get_mut(..size).ok_or(Error::Capacity)?;
+    bytes.fill(0);
+    header.encode(bytes)?;
+    Ok(bytes)
 }
 fn envelope(b: &[u8]) -> Result<Envelope<'_>, Error> {
     if b.len() < RECORD_PREFIX {
@@ -256,24 +383,6 @@ fn write_string(b: &mut [u8], at: usize, s: Option<&[u8]>) -> usize {
         }
     }
 }
-fn write_envelope_prefix(e: Envelope<'_>, b: &mut [u8]) -> Result<(), Error> {
-    b[4..36].copy_from_slice(&e.record.peer);
-    b[36..44].copy_from_slice(&e.record.expiry.to_be_bytes());
-    b[44..48].copy_from_slice(&e.rid.to_be_bytes());
-    b[48..52].copy_from_slice(&e.options.to_be_bytes());
-    b[52..54].copy_from_slice(&(string_len(e.record.key)? as u16).to_be_bytes());
-    b[54..56].copy_from_slice(&(e.record.value.len() as u16).to_be_bytes());
-    b[56..58].copy_from_slice(&(string_len(e.record.subsystem)? as u16).to_be_bytes());
-    b[58..60].copy_from_slice(&e.reserved.to_be_bytes());
-    Ok(())
-}
-fn write_envelope(e: Envelope<'_>, b: &mut [u8]) -> Result<(), Error> {
-    write_envelope_prefix(e, b)?;
-    let at = write_string(b, RECORD_PREFIX, e.record.subsystem);
-    let at = write_string(b, at, e.record.key);
-    b[at..].copy_from_slice(e.record.value);
-    Ok(())
-}
 impl<'a> Request<'a> {
     /// Decode one complete active official command without allocation.
     pub fn decode(b: &'a [u8]) -> Result<Self, Error> {
@@ -316,11 +425,13 @@ impl<'a> Request<'a> {
     /// Exact canonical frame size; refusal occurs before output mutation.
     pub fn encoded_len(self) -> Result<usize, Error> {
         Ok(match self {
-            Self::Store(e) => {
-                strings_len(60, e.record.subsystem, e.record.key, e.record.value.len())?
+            Self::Store(e) => e.prepare_store()?.encoded_len(),
+            Self::IterateStart(i) => {
+                StringLengths::new(i.filter.subsystem, i.filter.key)?.frame_len(START_PREFIX, 0)?
             }
-            Self::IterateStart(i) => strings_len(48, i.filter.subsystem, i.filter.key, 0)?,
-            Self::MonitorStart(m) => strings_len(48, m.filter.subsystem, m.filter.key, 0)?,
+            Self::MonitorStart(m) => {
+                StringLengths::new(m.filter.subsystem, m.filter.key)?.frame_len(START_PREFIX, 0)?
+            }
             Self::IterateNext { .. } => 16,
             Self::IterateStop { .. } => 8,
             Self::MonitorNext { .. } => 12,
@@ -328,53 +439,59 @@ impl<'a> Request<'a> {
     }
     /// Encode canonical official bytes; capacity/validation errors are atomic.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
-        let n = self.encoded_len()?;
-        let b = out.get_mut(..n).ok_or(Error::Capacity)?;
-        b.fill(0);
-        let ty = match self {
-            Self::Store(_) => mt::PEERSTORE_STORE,
-            Self::IterateStart(_) => mt::PEERSTORE_ITERATE_START,
-            Self::MonitorStart(_) => mt::PEERSTORE_MONITOR_START,
-            Self::IterateNext { .. } => mt::PEERSTORE_ITERATE_NEXT,
-            Self::IterateStop { .. } => mt::PEERSTORE_ITERATE_STOP,
-            Self::MonitorNext { .. } => mt::PEERSTORE_MONITOR_NEXT,
-        };
-        MessageHeader::from_total_size(ty, n)?.encode(b)?;
-        match self {
-            Self::Store(e) => write_envelope(e, b)?,
+        let b = match self {
+            Self::Store(record) => return record.prepare_store()?.encode(out),
             Self::IterateStart(i) => {
+                let strings = StringLengths::new(i.filter.subsystem, i.filter.key)?;
+                let size = strings.frame_len(START_PREFIX, 0)?;
+                let b = control_frame(out, mt::PEERSTORE_ITERATE_START, size)?;
                 if let Some(p) = i.filter.peer {
                     b[4..36].copy_from_slice(&p);
                     b[40..42].copy_from_slice(&1u16.to_be_bytes())
                 }
                 b[36..40].copy_from_slice(&i.rid.to_be_bytes());
-                b[42..44].copy_from_slice(&(string_len(i.filter.subsystem)? as u16).to_be_bytes());
+                b[42..44].copy_from_slice(&strings.subsystem.to_be_bytes());
                 b[44..46].copy_from_slice(&i.reserved.to_be_bytes());
-                b[46..48].copy_from_slice(&(string_len(i.filter.key)? as u16).to_be_bytes());
-                let at = write_string(b, 48, i.filter.subsystem);
+                b[46..48].copy_from_slice(&strings.key.to_be_bytes());
+                let at = write_string(b, START_PREFIX, i.filter.subsystem);
                 write_string(b, at, i.filter.key);
+                b
             }
             Self::MonitorStart(m) => {
+                let strings = StringLengths::new(m.filter.subsystem, m.filter.key)?;
+                let size = strings.frame_len(START_PREFIX, 0)?;
+                let b = control_frame(out, mt::PEERSTORE_MONITOR_START, size)?;
                 if let Some(p) = m.filter.peer {
                     b[4..36].copy_from_slice(&p);
                     b[42..44].copy_from_slice(&1u16.to_be_bytes())
                 }
                 b[36..40].copy_from_slice(&m.rid.to_be_bytes());
-                b[40..42].copy_from_slice(&(string_len(m.filter.key)? as u16).to_be_bytes());
-                b[44..46].copy_from_slice(&(string_len(m.filter.subsystem)? as u16).to_be_bytes());
+                b[40..42].copy_from_slice(&strings.key.to_be_bytes());
+                b[44..46].copy_from_slice(&strings.subsystem.to_be_bytes());
                 let first = if m.iterate_first { 1_u16 } else { 0_u16 };
                 b[46..48].copy_from_slice(&first.to_be_bytes());
-                let at = write_string(b, 48, m.filter.subsystem);
+                let at = write_string(b, START_PREFIX, m.filter.subsystem);
                 write_string(b, at, m.filter.key);
+                b
             }
             Self::IterateNext { rid, limit } => {
+                let b = control_frame(out, mt::PEERSTORE_ITERATE_NEXT, 16)?;
                 b[4..12].copy_from_slice(&limit.to_be_bytes());
                 b[12..16].copy_from_slice(&rid.to_be_bytes());
+                b
             }
-            Self::IterateStop { rid } => b[4..8].copy_from_slice(&rid.to_be_bytes()),
-            Self::MonitorNext { limit } => b[4..12].copy_from_slice(&limit.to_be_bytes()),
-        }
-        Ok(n)
+            Self::IterateStop { rid } => {
+                let b = control_frame(out, mt::PEERSTORE_ITERATE_STOP, 8)?;
+                b[4..8].copy_from_slice(&rid.to_be_bytes());
+                b
+            }
+            Self::MonitorNext { limit } => {
+                let b = control_frame(out, mt::PEERSTORE_MONITOR_NEXT, 12)?;
+                b[4..12].copy_from_slice(&limit.to_be_bytes());
+                b
+            }
+        };
+        Ok(b.len())
     }
 }
 impl<'a> Response<'a> {
@@ -401,33 +518,24 @@ impl<'a> Response<'a> {
     /// Exact complete canonical frame size.
     pub fn encoded_len(self) -> Result<usize, Error> {
         match self {
-            Self::Record(e) => {
-                strings_len(60, e.record.subsystem, e.record.key, e.record.value.len())
-            }
+            Self::Record(e) => Ok(e.prepare_record()?.encoded_len()),
             Self::StoreResult { .. } | Self::IterateEnd { .. } => Ok(12),
             Self::MonitorSync => Ok(4),
         }
     }
     /// Encode exact official output, after complete size validation.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
-        let n = self.encoded_len()?;
-        let b = out.get_mut(..n).ok_or(Error::Capacity)?;
-        b.fill(0);
         let ty = match self {
-            Self::Record(_) => mt::PEERSTORE_RECORD,
+            Self::Record(record) => return record.prepare_record()?.encode(out),
             Self::StoreResult { .. } => mt::PEERSTORE_STORE_RESULT,
             Self::IterateEnd { .. } => mt::PEERSTORE_ITERATE_END,
             Self::MonitorSync => mt::PEERSTORE_MONITOR_SYNC,
         };
-        MessageHeader::from_total_size(ty, n)?.encode(b)?;
-        match self {
-            Self::Record(e) => write_envelope(e, b)?,
-            Self::StoreResult { rid, result } | Self::IterateEnd { rid, result } => {
-                b[4..8].copy_from_slice(&rid.to_be_bytes());
-                b[8..12].copy_from_slice(&result.to_be_bytes());
-            }
-            Self::MonitorSync => {}
+        let b = control_frame(out, ty, self.encoded_len()?)?;
+        if let Self::StoreResult { rid, result } | Self::IterateEnd { rid, result } = self {
+            b[4..8].copy_from_slice(&rid.to_be_bytes());
+            b[8..12].copy_from_slice(&result.to_be_bytes());
         }
-        Ok(n)
+        Ok(b.len())
     }
 }

@@ -23,8 +23,12 @@ pub(crate) fn index() -> Result {
         list.clone(),
     ));
     options.add(helpers::verbose(verbose.clone()));
-    let Some((prepared, clock)) =
-        configured::prepare(b"gnunet-fs", b"Special file-sharing operations", options)?
+    let Some((prepared, clock)) = configured::prepare(
+        b"gnunet-fs",
+        b"Special file-sharing operations",
+        options,
+        Default::default(),
+    )?
     else {
         return Ok(());
     };
@@ -50,6 +54,7 @@ pub(crate) fn unindex() -> Result {
         b"gnunet-unindex",
         b"Unindex a file previously indexed with gnunet-publish. Supply one filename.",
         options,
+        Default::default(),
     )?
     else {
         return Ok(());

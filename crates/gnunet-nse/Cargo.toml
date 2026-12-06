@@ -9,6 +9,8 @@ license.workspace = true
 default = []
 
 [dependencies]
+gnunet-eddsa.workspace = true
+gnunet-hash.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-crypto = { workspace = true, features = ["pow"] }

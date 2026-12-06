@@ -126,10 +126,7 @@ mod actual {
             std::env::args_os(),
             &Environment::capture(),
             &mut NlsDisabled,
-            &mut logger,
-            &clock,
-            &mut io::stdout(),
-            &mut io::stderr(),
+            program::PreparationIo::new(&mut logger, &clock, &mut io::stdout(), &mut io::stderr()),
         )?;
         let request_context = context.clone();
         let result_slot = Rc::new(RefCell::new(None));

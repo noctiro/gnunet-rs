@@ -1,21 +1,20 @@
 //! Native source traversal, actual DATASTORE acknowledgement and source checks.
 use super::super::{
-    Error as NetworkError, IndexedFile, PublishOptions, StoredFile, TimeLimit,
-    publish::payload_bytes_wide,
-};
-use super::plan::{
-    self as arenas, DirectoryWorkspace, Frame, Ledger, add_u64, add_usize, metadata,
+    Error as NetworkError, IndexedFile, PublishOptions, StoredFile, TimeLimit, publish::PutProgress,
 };
 use super::{
     InputDir, SourceError, StoredTree, TreeBudget, TreeEvent, TreeProgress, TreePublishCause,
     TreePublishFailure, TreePublishOptions, TreeStage,
 };
-use crate::input_tree::{self as source, FrameSource, Kind, Stamp};
+use crate::input_tree::{self as source, FrameSource, Kind, TreeFingerprint};
+use crate::payload::payload_bytes_wide;
+use crate::tree::{
+    self, DirectoryWorkspace, Frame, Ledger, ParentEntry, add_u64, add_usize, metadata,
+};
 use crate::{Buffers, Control, Progress};
 use gnunet_client_host::EndpointSource;
-use gnunet_crypto::Hash512State;
 use gnunet_datastore_host::{Client, Instance, ProtocolClient, ReservationSlot, Slot};
-use gnunet_fs::{Content, content::Layout, directory as dir};
+use gnunet_fs::{Content, content::Layout, directory as dir, metadata as md};
 use gnunet_types::Error as ProtocolError;
 use std::{
     fs::File,
@@ -63,7 +62,10 @@ enum Mode {
     },
 }
 enum FilePublication {
-    Full(StoredFile),
+    Full {
+        stored: StoredFile,
+        stored_bytes: u128,
+    },
     Indexed(IndexedFile),
 }
 struct FileReceipt {
@@ -75,38 +77,40 @@ struct Runner<'a, C> {
     buffers: &'a mut Buffers,
     source: EndpointSource,
     mode: Mode,
-    options: TreePublishOptions,
+    options: &'a TreePublishOptions,
     control: C,
     progress: TreeProgress,
-    ledger: Ledger,
+    ledger: Ledger<'a>,
     time: TimeLimit,
-}
-fn hash_source(hash: &mut Hash512State, path: &Path, stamp: Stamp) {
-    let bytes = gnunet_native::os_bytes::encode(path.as_os_str());
-    hash.update(&(bytes.len() as u64).to_be_bytes());
-    hash.update(&bytes);
-    stamp.hash(hash);
 }
 fn fresh<'id, 'slots>(
     identity: &'id mut Instance,
     slots: &'slots mut [Slot],
     reservations: &'slots mut [ReservationSlot],
     source: EndpointSource,
-    options: TreePublishOptions,
+    options: &TreePublishOptions,
 ) -> Result<Client<'id, 'slots>, NetworkError> {
     let core = ProtocolClient::new(identity, slots, reservations, options.protocol)?;
     Client::new(core, source, options.native).map_err(Into::into)
 }
 impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
+    fn progress(&self) -> TreeProgress {
+        TreeProgress {
+            entries: self.ledger.entries(),
+            ..self.progress
+        }
+    }
+
     async fn check(&mut self, path: &Path, stage: TreeStage) -> Result<(), Box<Failed>> {
         self.time
             .during(std::future::ready(()))
             .await
             .map_err(|e| Failed::at(path, e))?;
+        let progress = self.progress();
         if (self.control)(TreeEvent {
             path,
             stage,
-            progress: self.progress,
+            progress,
             current: Progress::default(),
             completed: None,
             file_id: None,
@@ -120,21 +124,11 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
         &mut self,
         file: File,
         path: PathBuf,
-        parent_slot: Option<usize>,
-        expected: Option<Stamp>,
-        root_metadata: &[u8],
+        parent: Option<ParentEntry>,
+        root_metadata: md::Wire<'_>,
     ) -> Result<Frame, Box<Failed>> {
-        arenas::frame(
-            file,
-            path.clone(),
-            parent_slot,
-            expected,
-            self.options.limits,
-            &mut self.progress.entries,
-            &mut self.ledger,
-            root_metadata,
-        )
-        .map_err(|error| Failed::at(&path, error))
+        tree::frame(file, path.clone(), parent, &mut self.ledger, root_metadata)
+            .map_err(|error| Failed::at(&path, error))
     }
     fn admit(&mut self, size: u64, directory: bool) -> Result<PublishOptions, TreePublishCause> {
         let limits = self.options.limits;
@@ -269,10 +263,11 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                     .indexed(file_id),
             );
         }
+        let progress = self.progress();
         if (self.control)(TreeEvent {
             path,
             stage,
-            progress: self.progress,
+            progress,
             current: Progress::default(),
             completed: Some(done.content),
             file_id,
@@ -290,10 +285,10 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
         publication: FilePublication,
     ) -> Result<FileReceipt, Box<Failed>> {
         let (mut stored, bytes, file_id) = match publication {
-            FilePublication::Full(stored) => {
-                let bytes = stored.progress.encoded_bytes;
-                (stored, bytes, None)
-            }
+            FilePublication::Full {
+                stored,
+                stored_bytes,
+            } => (stored, stored_bytes, None),
             FilePublication::Indexed(receipt) => {
                 let id = Some(receipt.file_id);
                 if receipt.index_retirement_error.is_some() || receipt.stored.cleanup.is_some() {
@@ -393,9 +388,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             self.options,
         )
         .map_err(|e| Failed::at(path, e))?;
-        let mut current = Progress::default();
-        let mut bytes = 0;
-        let progress = self.progress;
+        let progress = self.progress();
         let control = &mut self.control;
         if let Some((filename, fs_source)) = indexed {
             // The indexed API takes a fresh actual FD size itself. A source
@@ -432,32 +425,28 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                     })
                 });
         }
+        let mut puts = PutProgress::default();
         self.buffers
-            .store_file_tracked(
-                input,
-                size,
-                store,
-                options,
-                &mut current,
-                &mut bytes,
-                |current| {
-                    control(TreeEvent {
-                        path,
-                        stage: TreeStage::File,
-                        progress,
-                        current,
-                        completed: None,
-                        file_id: None,
-                    })
-                },
-            )
+            .store_file_tracked(input, size, store, options, &mut puts, |current| {
+                control(TreeEvent {
+                    path,
+                    stage: TreeStage::File,
+                    progress,
+                    current,
+                    completed: None,
+                    file_id: None,
+                })
+            })
             .await
-            .map(FilePublication::Full)
+            .map(|stored| FilePublication::Full {
+                stored,
+                stored_bytes: puts.stored_bytes(),
+            })
             .map_err(|cause| {
                 Box::new(Failed {
                     path: path.to_path_buf(),
-                    current,
-                    bytes,
+                    current: puts.progress(),
+                    bytes: puts.stored_bytes(),
                     content: None,
                     file_id: None,
                     cause: cause.into(),
@@ -469,7 +458,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
         plan: &dir::BuildPlan<'_>,
         path: &Path,
         options: PublishOptions,
-    ) -> Result<StoredFile, Box<Failed>> {
+    ) -> Result<(StoredFile, u128), Box<Failed>> {
         let source = self
             .source
             .duplicate()
@@ -486,12 +475,11 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             self.options,
         )
         .map_err(|e| Failed::at(path, e))?;
-        let mut current = Progress::default();
-        let mut bytes = 0;
-        let progress = self.progress;
+        let mut puts = PutProgress::default();
+        let progress = self.progress();
         let control = &mut self.control;
         self.buffers
-            .store_directory_tracked(plan, store, options, &mut current, &mut bytes, |current| {
+            .store_directory_tracked(plan, store, options, &mut puts, |current| {
                 control(TreeEvent {
                     path,
                     stage: TreeStage::Directory,
@@ -502,11 +490,12 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                 })
             })
             .await
+            .map(|stored| (stored, puts.stored_bytes()))
             .map_err(|cause| {
                 Box::new(Failed {
                     path: path.to_path_buf(),
-                    current,
-                    bytes,
+                    current: puts.progress(),
+                    bytes: puts.stored_bytes(),
                     content: None,
                     file_id: None,
                     cause: cause.into(),
@@ -546,9 +535,8 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                 TreePublishCause::Limit(TreeBudget::Entries),
             ));
         }
-        let mut hash = Hash512State::new();
-        hash.update(b"gnunet-rs native tree source v2\0");
-        hash_source(&mut hash, &root_path, root.stamp);
+        let mut hash = TreeFingerprint::new();
+        hash.record(&root_path, root.stamp);
         let mut frames = Vec::new();
         frames
             .try_reserve(limits.max_depth.saturating_add(1))
@@ -620,14 +608,14 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                     TreeBudget::Entries,
                 )
                 .map_err(|e| Failed::at(&child, e))?;
-                hash_source(&mut hash, &child, frame.stamp);
+                hash.record(&child, frame.stamp);
                 frames.push(VerifyFrame {
                     source: frame,
                     next: 0,
                     path: child,
                 });
             } else {
-                hash_source(&mut hash, &child, expected_stamp);
+                hash.record(&child, expected_stamp);
             }
         }
         if hash.finish() != expected {
@@ -638,7 +626,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
     async fn run(
         &mut self,
         input: &InputDir,
-        root_metadata: &[u8],
+        root_metadata: md::Wire<'_>,
     ) -> Result<StoredTree, Box<Failed>> {
         let path = PathBuf::new();
         self.check(&path, TreeStage::Directory).await?;
@@ -647,10 +635,9 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             .try_clone()
             .map_err(SourceError::from)
             .map_err(|e| Failed::at(&path, e))?;
-        let root = self.frame(file, path, None, None, root_metadata)?;
-        let mut hash = Hash512State::new();
-        hash.update(b"gnunet-rs native tree source v2\0");
-        hash_source(&mut hash, &root.path, root.source.stamp);
+        let root = self.frame(file, path, None, root_metadata)?;
+        let mut hash = TreeFingerprint::new();
+        hash.record(&root.path, root.source.stamp);
         let mut frames = Vec::new();
         frames
             .try_reserve(self.options.limits.max_depth.saturating_add(1))
@@ -681,14 +668,17 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                 frames[last].next += 1;
                 if kind == Kind::Directory {
                     self.check(&path, TreeStage::Directory).await?;
-                    let frame =
-                        self.frame(file, path, Some(index), Some(expected), root_metadata)?;
-                    hash_source(&mut hash, &frame.path, frame.source.stamp);
+                    let parent = ParentEntry {
+                        index,
+                        stamp: expected,
+                    };
+                    let frame = self.frame(file, path, Some(parent), root_metadata)?;
+                    hash.record(&frame.path, frame.source.stamp);
                     frames.push(frame);
                     continue;
                 }
                 self.check(&path, TreeStage::File).await?;
-                hash_source(&mut hash, &path, expected);
+                hash.record(&path, expected);
                 let options = self
                     .admit(expected.bytes, false)
                     .map_err(|e| Failed::at(&path, e))?;
@@ -729,10 +719,8 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             // A finished frame no longer needs its enumerated basename list.
             // Release it before directory transfer/final coherence passes so
             // verification shares the same global retained-name bound.
-            self.ledger.names -= frame.source.names_bytes;
-            frame.source.names_bytes = 0;
-            frame.source.names = Vec::new();
-            let mut done = {
+            self.ledger.release_names(&mut frame);
+            let (mut done, bytes) = {
                 let mut prepared = directory
                     .prepare(&frame.entries, root_metadata, self.options.limits, &[])
                     .map_err(|error| Failed::at(&path, error))?;
@@ -742,17 +730,13 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                     .map_err(|e| Failed::at(&path, e))?;
                 self.directory(&plan, &path, options).await?
             };
-            let bytes = done.progress.encoded_bytes;
             self.completion(&path, TreeStage::Directory, &mut done, bytes, None)?;
             frame
                 .source
                 .verify()
                 .map_err(|e| Failed::at(&path, e).accepted(done.content))?;
-            self.ledger.names -= frame.source.names_bytes;
-            self.ledger.metadata -= frame.metadata_bytes;
-            self.ledger.records -= frame.record_bytes;
             let parent_slot = frame.parent_slot;
-            drop(frame);
+            self.ledger.release(frame);
             if let Some(index) = parent_slot {
                 let parent = frames
                     .last_mut()
@@ -771,7 +755,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                     .map_err(|failure| failure.accepted(done.content))?;
                 return Ok(StoredTree {
                     root: done,
-                    progress: self.progress,
+                    progress: self.progress(),
                     source_fingerprint: fingerprint,
                 });
             }
@@ -849,9 +833,9 @@ impl Buffers {
         control: impl for<'event> FnMut(TreeEvent<'event>) -> Control,
         indexed: Option<(&Path, EndpointSource)>,
     ) -> Result<StoredTree, Box<TreePublishFailure>> {
-        let initial = (|| -> Result<(Vec<u8>, TimeLimit), TreePublishCause> {
+        let initial = (|| -> Result<(md::OwnedUncompressed, TimeLimit), TreePublishCause> {
             if options.protocol.max_pending != 1
-                || options.protocol.max_frame_bytes > 65535
+                || options.protocol.max_frame_bytes > gnunet_wire::official::MAX_MESSAGE_SIZE
                 || options.protocol.max_frame_bytes == 0
             {
                 return Err(ProtocolError::InvalidInput.into());
@@ -862,7 +846,7 @@ impl Buffers {
                 options.publish.native_deadline,
             )?;
             let root = metadata(&[dir::MIME_ITEM], options.limits.max_metadata_bytes)?;
-            if root.len() > options.limits.max_retained_metadata_bytes {
+            if root.as_ref().len() > options.limits.max_retained_metadata_bytes {
                 return Err(TreePublishCause::Limit(TreeBudget::Metadata));
             }
             Ok((root, time))
@@ -883,23 +867,23 @@ impl Buffers {
             buffers: self,
             source,
             mode: Mode::Full,
-            options,
+            options: &options,
             control,
             progress: TreeProgress::default(),
-            ledger: Ledger::default(),
+            ledger: Ledger::new(&options.limits),
             time,
         };
         let result = async {
             if let Some((root, fs_source)) = indexed {
                 runner.bind_indexed_root(input, root, fs_source).await?;
             }
-            runner.run(input, &root_metadata).await
+            runner.run(input, root_metadata.wire()).await
         }
         .await;
         result.map_err(|failure| {
             Box::new(TreePublishFailure {
                 path: failure.path,
-                progress: runner.progress,
+                progress: runner.progress(),
                 current: failure.current,
                 current_stored_bytes: failure.bytes,
                 acknowledged_content: failure.content,

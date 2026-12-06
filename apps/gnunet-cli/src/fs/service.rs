@@ -5,7 +5,11 @@ use gnunet::{
         Slot,
     },
     fs::{Limits as UriLimits, Uri},
-    fs_host::{Buffers, Control, OutputDir, ipc::EndpointSource, network::DownloadOptions},
+    fs_host::{
+        Buffers, Control, OutputDir,
+        ipc::EndpointSource,
+        network::{DownloadOptions, DownloadRequest},
+    },
     types::AbsoluteTime,
 };
 use std::{
@@ -187,7 +191,7 @@ pub(super) fn fetch(
         .ok_or("fs fetch requires a new file name")?;
     let mut output = OutputDir::open(parent)?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        let done=output.download_file(name,source,content,&mut Buffers::new(),None,options, |_|Control::Continue).await?;
+        let done=output.download_file(name,DownloadRequest::new(source, content, options),&mut Buffers::new(),None, |_|Control::Continue).await?;
         out.cleanup()?;
         let row=serde_json::json!({"event":"fs_download_complete","bytes":done.progress.plaintext_bytes,"blocks":done.progress.blocks});
         serde_json::to_writer(&mut *out,&row).map_err(io::Error::other)?;writeln!(out)?;
@@ -200,10 +204,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The source regression checks the actual fetch argument-to-transfer policy boundary without I/O or crypto"
-    )]
     fn fetch_anonymity_preserves_original_target_deadline_and_native_arguments()
     -> Result<(), Box<dyn Error>> {
         let ordinary = fetch_arguments(&["socket", "uri", "new-file"])?;

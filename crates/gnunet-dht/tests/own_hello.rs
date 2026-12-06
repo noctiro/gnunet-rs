@@ -1,20 +1,15 @@
 //! DHT announcement and GET routing with a controlled BLOCK provider.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions inspect fallible original owner transitions"
-)]
 use gnunet_block::{
     BlockType, ReplyEvaluation,
     bloom::{BloomGroup, NativeEndian},
 };
-use gnunet_crypto::Entropy;
 use gnunet_dht::{
     network::{Filter, JobKind, KeyedValidity, NetworkBlocks, NetworkOwner, Policy, Work},
     routing::{Estimate, peer_key},
     service::{Blocks, Instance, Limits, LocalOwner, TypeCapability, ValidatedReply, Validity},
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::{
     AbsoluteTime,
     dht::{GetMessage, ResultMessage, RouteOptions, ipc},
@@ -336,30 +331,69 @@ fn full_cache_and_nearest_key_cannot_hide_newest_own_hello() -> Result<(), Error
             ..
         } if frame.slices()[1] == latest
     )));
-    let client = owner.connect_client()?;
     let key = peer_key(&[1; 32]);
-    let message = ipc::Get {
-        options: 0,
-        replication: 1,
-        block_type: 13,
-        key: &key,
-        id: ipc::RequestId([7; 8]),
-        extended_query: &[],
-    };
-    let mut wire = [0; 88];
-    message.encode(&mut wire)?;
-    owner.ingest_client(client, &wire, 20, &mut blocks, &mut FixedEntropy)?;
-    let output = owner.take_local_output().ok_or(Error::NotFound)?;
-    let reply = output.deliveries().next().ok_or(Error::NotFound)?;
-    let wire = reply.wire()?;
-    let mut bytes = vec![0; wire.encoded_len()];
-    wire.encode(&mut bytes)?;
-    assert_eq!(ipc::ResultMessage::decode(&bytes)?.payload, &changed);
+    owner.ingest_peer(
+        peer,
+        &get(13, &key, &[])?,
+        20,
+        &mut blocks,
+        &mut FixedEntropy,
+    )?;
+    assert!(owner.work().any(|work| matches!(
+        work,
+        Work::Send {
+            kind: JobKind::Result,
+            frame,
+            until: 1_000,
+            ..
+        } if frame.slices()[1] == changed
+    )));
     owner.tick(1_001, &mut blocks, &mut FixedEntropy)?;
     assert_eq!(owner.local_snapshot().own_hello_bytes, 0);
     assert_eq!(owner.local_snapshot().cache_records, 1);
     owner.close();
     assert_eq!(owner.local_snapshot().own_hello_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn an_own_publication_does_not_reply_to_ordinary_local_gets() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut owner = owner(&mut instance)?;
+    let mut blocks = Registry {
+        valid: true,
+        known: None,
+    };
+    let client = owner.connect_client()?;
+    let key = peer_key(&[1; 32]);
+    let mut monitor = [0; ipc::MONITOR_LEN];
+    ipc::Monitor {
+        block_type: BlockType::DHT_HELLO.0,
+        get: 0,
+        get_response: 1,
+        put: 0,
+        key: Some(&key),
+    }
+    .encode(false, &mut monitor)?;
+    owner.ingest_client(client, &monitor, 19, &mut blocks, &mut FixedEntropy)?;
+
+    owner.observe_local_hello(&hello([1; 32], 100), 20, &mut blocks)?;
+    assert!(owner.take_local_output().is_none());
+    let message = ipc::Get {
+        options: 0,
+        replication: 1,
+        block_type: BlockType::DHT_HELLO.0,
+        key: &key,
+        id: ipc::RequestId([7; 8]),
+        extended_query: &[],
+    };
+    let mut wire = [0; ipc::GET_FIXED_LEN];
+    message.encode(&mut wire)?;
+    owner.ingest_client(client, &wire, 21, &mut blocks, &mut FixedEntropy)?;
+    assert!(owner.take_local_output().is_none());
+    owner.observe_local_hello(&hello([1; 32], 200), 22, &mut blocks)?;
+    assert!(owner.take_local_output().is_none());
+    assert_eq!(owner.local_snapshot().queries, 1);
     Ok(())
 }
 #[test]

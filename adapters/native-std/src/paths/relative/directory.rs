@@ -9,13 +9,14 @@ use windows_sys::{
     },
     Win32::Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
 };
 const DIRECTORY_SHARING: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const SOURCE_SHARING: u32 = FILE_SHARE_READ | FILE_SHARE_DELETE;
 const FILE_SHARING: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+const DIRECTORY_FLAGS: u32 = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
 /// Held ordinary directory, independent of its later pathname. General owners
 /// permit compatible metadata mutation; explicit source constructors retain a
 /// read-only sharing fence. Child names remain exact native components.
@@ -33,9 +34,22 @@ impl Directory {
         let file = File::options()
             .read(true)
             .share_mode(DIRECTORY_SHARING)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(DIRECTORY_FLAGS)
             .open(path)?;
         Self::checked(file)
+    }
+    /// Observe an ordinary directory's complete native identity without
+    /// following the final name surrogate or requesting directory-listing
+    /// access. Ancestors resolve normally. The identity does not retain the
+    /// selected object.
+    pub fn identity_at(path: &Path) -> io::Result<crate::filesystem::FileIdentity> {
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(DIRECTORY_SHARING)
+            .custom_flags(DIRECTORY_FLAGS)
+            .open(path)?;
+        Self::validate_handle(&file)?;
+        crate::filesystem::FileIdentity::of(&file)
     }
     /// Open an original source directory with a read-only sharing fence.
     /// Other generic-write opens are refused while this lease lives; this is
@@ -45,7 +59,7 @@ impl Directory {
             File::options()
                 .read(true)
                 .share_mode(SOURCE_SHARING)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .custom_flags(DIRECTORY_FLAGS)
                 .open(path)?,
         )
     }
@@ -98,7 +112,6 @@ impl Directory {
     /// Observe a child through an attributes-only no-follow open. Name-surrogate
     /// and special objects are classified without reading their contents.
     pub fn entry_info(&self, name: &OsStr) -> io::Result<crate::filesystem::EntryInfo> {
-        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
         let mut leaf = Leaf::new(name)?;
         let (file, _) = open::child(
             &self.file,

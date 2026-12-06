@@ -12,7 +12,7 @@ fixed-zlib = ["dep:gnunet-compression", "gnunet-compression/fixed-zlib"]
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
+gnunet-hash.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 libm.workspace = true
 gnunet-compression = { workspace = true, optional = true }

@@ -1,5 +1,5 @@
 //! Deterministic utility-component observer, never a TCP communicator daemon.
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_session_crypto::Prk;
 use gnunet_tcp_communicator_core::{
     record::Direction,

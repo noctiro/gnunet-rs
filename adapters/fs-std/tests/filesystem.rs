@@ -1,9 +1,5 @@
 //! Local disk operations over real official blocks and authenticated directories.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible disk tests assert authenticated results and refusal boundaries"
-)]
 use gnunet_fs::{
     Uri,
     content::{BLOCK_BYTES, NodeRef, TAG_BYTES},
@@ -270,8 +266,7 @@ fn directory_plan_streams_large_raw_and_compressed_metadata_with_real_parent() -
     assert_eq!(read.verified.content(), published.content);
     assert_eq!(copied, expected);
     let mut seen = Vec::new();
-    // A fresh reader has a 4KiB record arena and zero decompression capacity.
-    // These actual records force both growth paths without an oversized caller buffer.
+    // A fresh reader grows both scratch buffers from actual record demands.
     let mut reader = Buffers::new();
     let receipt = reader.visit_directory(
         &mut repository,

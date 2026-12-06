@@ -1,11 +1,7 @@
 //! Trusted-provider ownership models with real local ECDH, not C interoperability evidence.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible async KX models assert exact source/epoch/candidate ownership, real DH and original retirement"
-)]
 use super::*;
 use crate::{
-    connection::{FrameSlot, Instance, NeighborSlot, RouteSlot, RouteStorage},
+    connection::{BookStorage, FrameSlot, Instance, NeighborSlot, RouteSlot, RouteStorage},
     tunnel::{
         SkippedChainSlot, SkippedSlot,
         identity_dh::{Completion, Port, Request, Source},
@@ -41,6 +37,7 @@ impl<'id> Port<'id> for ModelPort<'id> {
         if self.pending.is_some() {
             return Err(Error::Conflict);
         }
+        request.admission()?;
         self.pending = Some(request);
         self.submitted += 1;
         Ok(())
@@ -60,14 +57,12 @@ impl<'id> Port<'id> for ModelPort<'id> {
         self.finished += 1;
         // Same exact SHA512(identity-private × original peer ephemeral) supplied
         // by standard PILS; the test provider actually computes it locally.
-        let hash = self
-            .identity
-            .dh
-            .exchange_hashed(EcdhePublic::from_bytes(
-                request.remote_exchange().ephemeral_key,
-            ))?
-            .into_secret_bytes();
-        Ok(Completion::Finished(accept(&hash)))
+        let hash = self.identity.dh.exchange_hashed(EcdhePublic::from_bytes(
+            request.remote_exchange().ephemeral_key,
+        ));
+        Ok(Completion::Finished(
+            hash.and_then(|hash| accept(&hash.into_secret_bytes())),
+        ))
     }
     fn retire(&mut self, request: Request<'id>) -> Result<bool, Error> {
         if self.pending != Some(request) {
@@ -130,30 +125,34 @@ fn fixture(
     let abook = Book::new(
         &mut ai,
         a.peer(),
-        &mut an,
-        RouteStorage::new(
-            &mut ar,
-            &mut ar_cid_order,
-            &mut ar_endpoint_order,
-            &mut ar_route_work,
-        )?,
-        &mut ao,
-        &mut af,
+        BookStorage {
+            neighbors: &mut an,
+            routes: RouteStorage::new(
+                &mut ar,
+                &mut ar_cid_order,
+                &mut ar_endpoint_order,
+                &mut ar_route_work,
+            )?,
+            origins: &mut ao,
+            frames: &mut af,
+        },
         MonoInstant(0),
         connection::Limits::default(),
     )?;
     let bbook = Book::new(
         &mut bi,
         b.peer(),
-        &mut bn,
-        RouteStorage::new(
-            &mut br,
-            &mut br_cid_order,
-            &mut br_endpoint_order,
-            &mut br_route_work,
-        )?,
-        &mut bo,
-        &mut bf,
+        BookStorage {
+            neighbors: &mut bn,
+            routes: RouteStorage::new(
+                &mut br,
+                &mut br_cid_order,
+                &mut br_endpoint_order,
+                &mut br_route_work,
+            )?,
+            origins: &mut bo,
+            frames: &mut bf,
+        },
         MonoInstant(0),
         connection::Limits::default(),
     )?;
@@ -231,10 +230,13 @@ fn begin<'id>(
         a.request(a.scope(), MonoInstant(0), draw)?,
         Event::Started(_)
     ));
-    let Some(Candidate::Alice { exchange, .. }) = a.candidate.as_ref() else {
+    let Some(Candidate::Alice(candidate)) = a.candidate.as_ref() else {
         return Err(Error::NotReady);
     };
-    assert!(matches!(b.kx(*exchange, draw)?, Event::AwaitIdentityDh(_)));
+    assert!(matches!(
+        b.kx(candidate.exchange, draw)?,
+        Event::AwaitIdentityDh(_)
+    ));
     assert!(b.intent.is_none());
     assert!(matches!(
         b.advance_identity_dh(b.scope(), bp, MonoInstant(0))?,
@@ -325,6 +327,50 @@ fn async_original_hash_matches_direct_schedule_for_both_roles_once() -> Result<(
             Event::Idle
         );
         assert_eq!(a.crypto_snapshot(), snapshot);
+        Ok(())
+    })
+}
+#[test]
+fn queued_expiry_revokes_the_request_without_contacting_the_port() -> Result<(), Error> {
+    fixture(|_, b, _, port, draw| {
+        let remote = LocalKeys::generate(draw)?.exchange();
+        assert!(matches!(b.kx(remote, draw)?, Event::AwaitIdentityDh(_)));
+        let request = b.pending_identity_dh().ok_or(Error::NotReady)?;
+        request.admission()?;
+        assert_eq!(
+            b.advance_identity_dh(b.scope(), port, request.expires())?,
+            Event::Expired
+        );
+        assert_eq!(request.admission(), Err(Error::StaleGeneration));
+        assert!(b.pending_identity_dh().is_none());
+        assert_eq!(port.submitted, 0);
+        assert!(matches!(b.kx(remote, draw)?, Event::AwaitIdentityDh(_)));
+        Ok(())
+    })
+}
+#[test]
+fn finished_key_derivation_failure_has_no_retirement_obligation() -> Result<(), Error> {
+    fixture(|_, b, _, port, draw| {
+        let good = LocalKeys::generate(draw)?.exchange();
+        let bad = Exchange {
+            ratchet_key: [0; 32],
+            ..good
+        };
+        assert!(matches!(b.kx(bad, draw)?, Event::AwaitIdentityDh(_)));
+        let request = b.pending_identity_dh().ok_or(Error::NotReady)?;
+        assert!(matches!(
+            b.advance_identity_dh(b.scope(), port, MonoInstant(0))?,
+            Event::IdentityDhSubmitted(_)
+        ));
+        port.ready = true;
+        assert_eq!(
+            b.advance_identity_dh(b.scope(), port, MonoInstant(0)),
+            Err(Error::Authentication)
+        );
+        assert_eq!(port.finished, 1);
+        assert_eq!(request.admission(), Err(Error::StaleGeneration));
+        assert!(b.pending_identity_dh().is_none());
+        assert!(matches!(b.kx(good, draw)?, Event::AwaitIdentityDh(_)));
         Ok(())
     })
 }

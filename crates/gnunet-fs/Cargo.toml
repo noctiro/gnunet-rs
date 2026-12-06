@@ -7,14 +7,17 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["zeroize/alloc"]
+alloc = ["frame-storage", "zeroize/alloc"]
+frame-storage = ["gnunet-wire/alloc"]
+walk-storage = ["alloc", "dep:gnunet-resources"]
 
 [dependencies]
 gnunet-block.workspace = true
+gnunet-resources = { workspace = true, optional = true, features = ["alloc"] }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
-gnunet-session-crypto.workspace = true
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
+gnunet-session-crypto = { workspace = true, features = ["aead"] }
 libm.workspace = true
 subtle.workspace = true
 zeroize.workspace = true

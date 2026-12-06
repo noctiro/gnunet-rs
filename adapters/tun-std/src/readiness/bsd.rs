@@ -110,10 +110,6 @@ fn prefix(mask: [u8; 16]) -> io::Result<u8> {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check real read-only BSD loopback getters and native absence/error classification; this creates no TUN or address"
-    )]
     fn loopback_ipv6_queries_keep_exact_prefix_flags_and_native_absence() -> io::Result<()> {
         let interface = Info {
             name: "lo0".to_owned(),

@@ -100,8 +100,7 @@ identity changes and permission errors do not trigger creation. A reopened sourc
 remains borrowed; a created source carries fresh provisioning responsibility.
 The installed VPN and EXIT services settle the old scope only from its sealed
 absence observation, then configure a created replacement or verify a borrowed
-one. Both require fresh route/DAD checks. Native device qualification remains in
-[open work](../../IMPLEMENTATION_STATUS.md).
+one. Both require fresh route and DAD checks.
 
 Creation, alias restoration, session startup, qualification and registration
 refusals retain at most one actual provisional creator. Retries finish that owner

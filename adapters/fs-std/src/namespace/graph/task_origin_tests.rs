@@ -1,8 +1,4 @@
 //! Actual local graph/WAL task-origin semantics; no native publication claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible graph fixtures assert original binding, stable origin and private WAL recovery"
-)]
 use super::*;
 use gnunet_fs::Content;
 use std::{

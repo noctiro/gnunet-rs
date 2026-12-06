@@ -12,17 +12,32 @@ optional generic lease drops before the exact original socket. The broker's
 lookup drain implements that lower-level lease. PortError preserves the original
 resolution/time cause and terminal attempts retain it on repeated polls.
 
-AddressLookup::poll_socket_addr observes the same original callback with the full
-native SocketAddr, preserving IPv6 scope/flow information through the TCP
-probe. CLIENT replaces only the service port. IP-only Resolver ports use the
-default single-callback lift with scope/flow zero; no extra lookup, acknowledgement,
-lease or native effect is created. A source that supplies native metadata must
-not silently discard it through its IP-only observation method.
+`AddressLookup::poll_endpoint` selects the service port on the original
+`SocketAddr`. CLIENT and HTTP pass its IPv6 scope and flow information through
+to the native TCP socket. An IP-only Resolver supplies an unscoped address;
+a source of scoped addresses must reject an IP-only observation it cannot represent.
 
 Protocol frames, partial framing cursors, acknowledgement credits, peer epochs,
 request cancellation and retry policy remain in domain owners. Socket readiness
 never reports transferred bytes or application success. `official-client` exposes
-this layer in the SDK; `official-ipc` additionally enables the STATISTICS host.
+this layer in the SDK; `official-statistics` additionally enables the STATISTICS host.
+
+## Live service configuration
+
+`Endpoint::configuration_live(config, section, resolution)` reads the service
+configuration when a logical connection is created. It caches `HOSTNAME` and
+`PORT` for that connection. Each attempt that tries local IPC reads the current
+`UNIXPATH` when the attempt starts: on even rounds, or every round if no TCP
+endpoint was configured. A new logical connection reads all three settings again.
+Each selection reads one immutable revision of the supplied configuration,
+including its current `[PATHS]`, and retains only the selected endpoint values.
+`LiveConfiguration::snapshot` separately provides an owned configuration copy.
+
+`LiveConfiguration::replace` swaps the configuration without waking a client,
+restarting an attempt or moving an established stream. The separate
+`SharedResolution` argument comes from the caller's
+[Resolver broker](../resolver-broker-std/README.md#configuration-and-lifetime).
+Replacing the service configuration does not select a different Resolver.
 
 ## Native endpoints
 

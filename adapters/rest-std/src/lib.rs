@@ -14,6 +14,7 @@ mod namestore;
 pub mod oidc;
 mod output;
 mod reclaim;
+mod records;
 pub use handlers::{Context, Instances, Limits, OwnedRequest, Response, ResponseHeader, Sources};
 pub use output::{Error, OAuthChallenge};
 #[cfg(test)]

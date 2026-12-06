@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible state models assert actual channel wire effects, retained payloads and original attempt ownership"
-)]
 use super::*;
 const PAYLOAD: [u8; 8] = [0, 8, 0x12, 0x34, 1, 2, 3, 4];
 
@@ -208,19 +204,27 @@ fn dropped_first_data_retransmits_same_mid_while_sack_only_accepts_buffered_peer
     }
     assert_eq!(a.available_send(), 0);
     for (index, send) in sends.iter().enumerate() {
+        if index == 0 {
+            let next = a.next_output(MonoInstant(0))?.ok_or(Error::NotReady)?;
+            assert_eq!(
+                next.header().message_type(),
+                gnunet_wire::official::message_type::CADET_CHANNEL_APP_DATA
+            );
+            next.discard_for_diagnostic()?;
+            assert_eq!(a.pending(), None);
+            continue;
+        }
         let (attempt, length) = emit(&mut a, 0, &mut wire)?;
         assert_eq!(attempt.send(), *send);
-        if index != 0 {
-            assert!(matches!(
-                b.receive(
-                    b.scope(),
-                    ChannelMessage::decode(&wire[..length])?,
-                    [7; 32],
-                    MonoInstant(0)
-                )?,
-                Event::Buffered(_)
-            ));
-        }
+        assert!(matches!(
+            b.receive(
+                b.scope(),
+                ChannelMessage::decode(&wire[..length])?,
+                [7; 32],
+                MonoInstant(0)
+            )?,
+            Event::Buffered(_)
+        ));
     }
     assert!(b.peek_delivery().is_none());
     assert_eq!(b.ack(), (1, 7));

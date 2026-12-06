@@ -3,10 +3,65 @@ use super::*;
 use crate::framed::{FramedConnection, Received};
 use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_service_runtime::{
-    accepted::{AcceptError, SocketEvent},
+    accepted::{AcceptError, AcceptState, AcceptedConnection, SocketEvent},
     connection::Connection,
     service::PeerAddress,
 };
+
+/// Acceptance state belongs to the original control endpoints, not a Driver borrow.
+pub(super) struct ControlListeners {
+    bound: BoundListeners,
+    accept: AcceptState,
+    next: usize,
+}
+
+impl ControlListeners {
+    pub(super) fn new(bound: BoundListeners) -> Self {
+        Self {
+            bound,
+            accept: AcceptState::default(),
+            next: 0,
+        }
+    }
+
+    pub(super) fn ordinary_ready(&self) -> io::Result<bool> {
+        if self.accept.ready() {
+            for listener in self.bound.iter() {
+                if listener.level_readiness()?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn poll_accept(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<AcceptedConnection, SocketEvent>> {
+        if !self.accept.ready() {
+            return Poll::Pending;
+        }
+        let listeners = self.bound.iter();
+        let count = listeners.len();
+        for (index, listener) in listeners
+            .enumerate()
+            .skip(self.next)
+            .chain(self.bound.iter().enumerate().take(self.next))
+        {
+            if let Poll::Ready(result) = listener.poll_canonical_connection(cx) {
+                // A rejected connection or listener error still took this turn.
+                self.next = if index + 1 == count { 0 } else { index + 1 };
+                return Poll::Ready(result.map_err(|error| self.accept.failed(error)));
+            }
+        }
+        Poll::Pending
+    }
+
+    fn client_closed(&mut self) {
+        self.accept.client_closed();
+    }
+}
 
 struct Session<'scope> {
     id: ClientId<'scope>,
@@ -118,19 +173,27 @@ impl<'scope> Sessions<'scope> {
 impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     Driver<'view, 'scope, 'spec, 'slots, 'bytes, C>
 {
-    /// Admit one already accepted physical connection after peer policy. This is
-    /// also a safe embedding port; it performs no fake listener readiness.
-    pub fn admit(&mut self, stream: Connection, peer: PeerAddress) -> Result<bool, Error> {
-        if matches!(peer, PeerAddress::Unix)
-            && !self.state.unix_access.allows(&stream).map_err(Error::Io)?
-        {
-            drop(stream);
-            return Ok(false);
-        }
-        if let PeerAddress::Tcp(address) = peer
-            && !self.options.access.allows(address.ip())
-        {
-            drop(stream);
+    /// Admit an externally accepted connection using its original socket to check peer policy.
+    /// Returns false when access is denied, or an I/O error when the peer cannot be checked.
+    pub fn admit(&mut self, stream: Connection) -> Result<bool, Error> {
+        let peer = stream
+            .tcp_peer_address()
+            .map_err(Error::Io)?
+            .map_or(PeerAddress::Unix, PeerAddress::Tcp);
+        self.admit_peer(stream, peer)
+    }
+
+    fn admit_peer(&mut self, stream: Connection, peer: PeerAddress) -> Result<bool, Error> {
+        let allowed = match peer {
+            PeerAddress::Unix => self
+                .state
+                .access
+                .unix_access()
+                .allows(&stream)
+                .map_err(Error::Io)?,
+            PeerAddress::Tcp(address) => self.state.access.tcp.allows(address.ip()),
+        };
+        if !allowed {
             return Ok(false);
         }
         let l = self.state.limits;
@@ -148,7 +211,9 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         })?;
         if closed {
             // Only a physical close can resume EMFILE acceptance.
-            self.state.control_accept.client_closed();
+            if let Some(control) = &mut self.state.control {
+                control.client_closed();
+            }
             self.state.counters.closed = self.state.counters.closed.saturating_add(1);
             self.state.counters.resource_closes = self
                 .state
@@ -206,26 +271,14 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         Ok(true)
     }
     pub(super) fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, Error>> {
-        if !self.state.control_accept.ready() {
-            return Poll::Pending;
-        }
-        let Some(control) = self.state.control.as_ref() else {
+        let Some(control) = &mut self.state.control else {
             return Poll::Pending;
         };
-        let Some(result) =
-            control
-                .iter()
-                .find_map(|listener| match listener.poll_canonical_connection(cx) {
-                    Poll::Ready(result) => Some(result),
-                    Poll::Pending => None,
-                })
-        else {
-            return Poll::Pending;
-        };
-        let accepted = match result {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                match self.state.control_accept.failed(error) {
+        let accepted = match control.poll_accept(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(accepted)) => accepted,
+            Poll::Ready(Err(event)) => {
+                match event {
                     SocketEvent::Failed(AcceptError::Initialization(error)) => self
                         .state
                         .diagnostic(Diagnostic::AcceptedSocketFailure(error)),
@@ -248,9 +301,9 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             self.state
                 .diagnostic(Diagnostic::AcceptedSocket(diagnostic));
         }
-        Poll::Ready(match self.admit(stream, peer) {
+        Poll::Ready(match self.admit_peer(stream, peer) {
             Ok(_admitted) => Ok(true),
-            // In admit, only the original credential query returns Io.
+            // The original accept supplied the address; only a credential query can fail here.
             Err(Error::Io(error)) => {
                 self.state.diagnostic(Diagnostic::Credentials(error));
                 Ok(true)
@@ -270,11 +323,13 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         index: usize,
         cx: &mut Context<'_>,
     ) -> Result<bool, Error> {
-        let now = self.utc()?;
         let session = &mut self.state.sessions.active[index];
         let buffered = session.io.buffered_bytes();
         match session.io.poll_receive(cx) {
             Poll::Ready(Ok(Received::Frame(bytes))) => {
+                // Timestamp dispatch, not socket readiness. A failed clock
+                // read leaves the complete frame available on the next poll.
+                let now = self.clock.utc().map_err(Error::Clock)?;
                 match self.owner.receive(session.id, bytes, now, self.rows) {
                     Ok(()) => {
                         if let Err(error) = session.io.consume_frame() {

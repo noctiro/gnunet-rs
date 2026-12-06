@@ -4,7 +4,7 @@
 mod codec;
 #[cfg(test)]
 mod tests;
-#[cfg(feature = "network")]
+#[cfg(all(feature = "network", feature = "extraction"))]
 use crate::FileIdentity;
 use crate::{
     Buffers, Control as NativeControl, Progress,
@@ -660,7 +660,7 @@ impl Task {
     ) -> Result<Self, Box<Failure>> {
         Self::open_with(|| Store::open_at(parent, name, limits.storage), limits)
     }
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(crate) fn open_registered(
         path: impl AsRef<Path>,
         limits: Limits,
@@ -763,7 +763,7 @@ impl Task {
     pub fn storage_directory_sync(&self) -> Option<crate::DirectorySync> {
         self.store.directory_sync()
     }
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(crate) fn directory_identity(&self) -> std::io::Result<FileIdentity> {
         FileIdentity::of(self.store.directory())
     }

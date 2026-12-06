@@ -100,10 +100,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "End observations must match the original slot occupants and order"
-    )]
     fn explicit_end_precedes_remaining_operations_in_slot_order() -> Result<(), Error> {
         let mut operations = Operations::new(6)?;
         let first = operations.reserve()?.insert(0);

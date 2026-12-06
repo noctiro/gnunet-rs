@@ -6,12 +6,12 @@ use crate::CreatedPath;
 use crate::local::Listener as LocalListener;
 use crate::{
     acl::AccessPolicy,
+    network::listener_socket,
     service::{Listener, ServiceOptions, ShutdownMode},
 };
 use gnunet_config::Configuration;
 #[cfg(any(unix, windows))]
 use gnunet_config::ProcessEnvironment;
-use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     error::Error,
     io,
@@ -191,29 +191,9 @@ async fn local(
 }
 
 fn tcp(address: SocketAddr) -> io::Result<TcpListener> {
-    let socket = Socket::new(
-        if address.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        },
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    #[cfg(unix)]
-    socket.set_reuse_address(true)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsSocket;
-        gnunet_native::network::set_exclusive_address_use(socket.as_socket())?;
-    }
-    if address.is_ipv6() {
-        socket.set_only_v6(true)?;
-    }
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
-    socket.listen(5)?;
-    TcpListener::from_std(socket.into())
+    let address = listener_socket::BindAddress::new(address)?;
+    let (listener, _) = listener_socket::tcp(address, &Default::default())?;
+    TcpListener::from_std(listener)
 }
 
 impl BoundListeners {
@@ -260,7 +240,7 @@ fn configured_addresses(
         .get(section, b"UNIXPATH")
         .map(|_| config.get_filename(section, b"UNIXPATH", &ProcessEnvironment))
         .transpose()?
-        .map(|path| crate::network::shorten_unixpath(&path))
+        .map(|path| crate::network::shorten_unixpath(path.into()).map(std::borrow::Cow::into_owned))
         .transpose()?;
     let addresses = configured_tcp_addresses(config, section)?;
     if path.is_none() && addresses.is_empty() {
@@ -272,11 +252,7 @@ fn configured_tcp_addresses(
     config: &Configuration,
     section: &[u8],
 ) -> Result<Vec<SocketAddr>, Box<dyn Error>> {
-    let port = config
-        .get(section, b"PORT")
-        .map(|_| config.get_number(section, b"PORT"))
-        .transpose()?
-        .unwrap_or(0);
+    let port = config.get_optional_number(section, b"PORT")?.unwrap_or(0);
     let port = u16::try_from(port).map_err(|_| "service PORT exceeds 65535")?;
     let disable6 = matches!(config.get_yesno(section, b"DISABLEV6"), Ok(true));
     let mut addresses = Vec::new();
@@ -318,11 +294,9 @@ pub fn service_options(
 ) -> Result<ServiceOptions, Box<dyn Error>> {
     Ok(ServiceOptions {
         access: AccessPolicy::from_config(config, section)?,
-        tolerant: if config.get(section, b"TOLERANT").is_some() {
-            config.get_yesno(section, b"TOLERANT")?
-        } else {
-            false
-        },
+        tolerant: config
+            .get_optional_yesno(section, b"TOLERANT")?
+            .unwrap_or(false),
         shutdown,
     })
 }

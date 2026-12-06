@@ -6,10 +6,7 @@ pub use local::{
     ScopedLocalRoomRequest,
 };
 
-use crate::{
-    Hash, ShortHash, carrier,
-    wire::{envelope::Kind, message::Message, profile::Endian},
-};
+use crate::{Hash, ShortHash, wire::profile::Endian};
 use gnunet_types::Error;
 
 /// Room capability bits interpreted in the creator's declared bitfield order.
@@ -174,55 +171,6 @@ impl PeerHandshake {
     }
 }
 
-/// An unpadded signed body of a kind accepted from the local Messenger IPC.
-/// The original bytes remain borrowed. The caller must still authenticate the
-/// signed body against the exact room and client before accepting it.
-#[derive(Clone, Copy, Debug)]
-pub struct ClientSend<'message>(Message<'message>);
-
-impl<'message> ClientSend<'message> {
-    /// Check an original SEND body decoded with its declared producer profile.
-    ///
-    /// # Errors
-    /// Returns [`Error::PermissionDenied`] for an unknown or peer-control kind,
-    /// or [`Error::Malformed`] if the decoded message carried outer padding.
-    pub fn new(message: Message<'message>) -> Result<Self, Error> {
-        let kind = message.header().kind;
-        if !kind.is_known()
-            || matches!(
-                kind,
-                Kind::INFO | Kind::PEER | Kind::MISS | Kind::MERGE | Kind::CONNECTION
-            )
-        {
-            return Err(Error::PermissionDenied);
-        }
-        if !message.padding().is_empty() {
-            return Err(Error::Malformed);
-        }
-        Ok(Self(message))
-    }
-
-    /// Original kind, for any additional local policy gates.
-    #[must_use]
-    pub const fn kind(self) -> Kind {
-        self.0.header().kind
-    }
-
-    /// Return the original unmodified message if it can be relayed in one
-    /// complete CADET application frame, including the carrier header and
-    /// smallest permitted outer padding. `frame_limit` is the local carrier's
-    /// bound and may be stricter than the protocol limit.
-    ///
-    /// # Errors
-    /// Returns [`Error::TooLarge`] if the message cannot fit.
-    pub fn for_carrier(self, frame_limit: usize) -> Result<Message<'message>, Error> {
-        if carrier::minimum_frame_len(self.0) > frame_limit.min(carrier::MAX_FRAME_BYTES) {
-            return Err(Error::TooLarge);
-        }
-        Ok(self.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,84 +196,5 @@ mod tests {
         replacement.observe_info();
         assert!(original.is_ready());
         assert!(replacement.is_ready());
-    }
-
-    fn encode(kind: Kind, body: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-        use crate::wire::{
-            KeyType, SensitiveBytes,
-            envelope::{self, Header, SIGNATURE_LEN, Signature},
-        };
-        use gnunet_types::AbsoluteTime;
-
-        let mut tagged = [0; SIGNATURE_LEN];
-        tagged[..4].copy_from_slice(&KeyType::Eddsa.value().to_be_bytes());
-        envelope::encode(
-            Header {
-                signature: Signature::new(&tagged)?,
-                timestamp: AbsoluteTime::UNIX_EPOCH,
-                sender_id: &[1; 32],
-                previous: &[2; 64],
-                kind,
-            },
-            SensitiveBytes::new(body),
-            output,
-        )
-    }
-
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "check the exact SEND body and its smallest carrier size"
-    )]
-    fn client_send_respects_the_actual_carrier_budget() -> Result<(), Error> {
-        use crate::wire::{padding, profile::Profile};
-
-        let mut raw = [0; 256];
-        let len = encode(Kind::TEXT, b"unchanged", &mut raw)?;
-        let message = Message::decode(&raw[..len], Profile::LITTLE_255, padding::Decode::Absent)?;
-        let send = ClientSend::new(message)?;
-        let minimum = gnunet_wire::official::HEADER_LEN + len + padding::MIN_PADDING;
-        assert_eq!(send.kind(), Kind::TEXT);
-        assert!(matches!(
-            send.for_carrier(minimum - 1),
-            Err(Error::TooLarge)
-        ));
-        assert_eq!(
-            send.for_carrier(minimum)?.original().expose_encoded(),
-            &raw[..len]
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "check peer control and unsigned padding refusals independently"
-    )]
-    fn client_send_rejects_peer_control_and_outer_padding() -> Result<(), Error> {
-        use crate::wire::{padding, profile::Profile};
-
-        let profile = Profile::LITTLE_255;
-        let mut raw = [0; 256];
-        let len = encode(Kind::PEER, &[5; 32], &mut raw)?;
-        let peer = Message::decode(&raw[..len], profile, padding::Decode::Absent)?;
-        assert!(matches!(
-            ClientSend::new(peer),
-            Err(Error::PermissionDenied)
-        ));
-
-        let len = encode(Kind::TEXT, b"unchanged", &mut raw)?;
-        let padded = padding::write(
-            len,
-            padding::Encode::ToLength {
-                total: len + padding::MIN_PADDING,
-                noise: crate::wire::SensitiveBytes::new(&[]),
-            },
-            profile,
-            &mut raw,
-        )?;
-        let relay = Message::decode(&raw[..padded], profile, padding::Decode::Required)?;
-        assert!(matches!(ClientSend::new(relay), Err(Error::Malformed)));
-        Ok(())
     }
 }

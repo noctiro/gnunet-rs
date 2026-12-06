@@ -1,10 +1,9 @@
 # Official DHT logical client
 
-The explicit `alloc` feature provides a caller-driven owner for the public GNUnet
-v0.29.1 DHT client protocol: GET, known-result hashes, STOP, PUT, monitors and
-HELLO observations/offers. The empty default is `no_std` without allocation and
-exports the official borrowed codec and branded identity types. Native IO lives
-in the independent `gnunet-dht-client-host` adapter.
+The default `no_std` API exports borrowed DHT codecs and request identities.
+`alloc` adds the logical owner for GET, known-result hashes, STOP, PUT, monitors
+and HELLO observations. Enable `hello-offer` to verify and submit a signed
+HELLO URL. Native I/O lives in the [host adapter](../../adapters/dht-client-std/README.md).
 
 `Instance` storage brands each client. Logical requests, physical MQ epochs and
 immutable output attempts have separate private identities. Eight-byte GET IDs
@@ -42,7 +41,3 @@ Duplicates remain observable. Results, paths, monitors and returned HELLO URLs
 are unverified observations. HELLO offers require a valid unexpired official
 signature at caller-supplied UTC; v0.29.1 coverage is `MetadataOnly`, which does
 not authenticate its addresses.
-
-This is a client component. Its local IPC tests and single-node normal official
-C-service interoperation do not establish cross-node R5N routing, block plugin
-completeness or an entire GNUnet node implementation.

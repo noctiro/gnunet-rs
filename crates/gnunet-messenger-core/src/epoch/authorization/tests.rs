@@ -1,9 +1,5 @@
 //! Actual body cryptography over explicitly staged admitted-state metadata.
 //! Signature admission is outside this focused state transition fixture.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Original key/state promotion and refusal outcomes are asserted"
-)]
 use super::*;
 use crate::model::{node, structural_core};
 use wire::{
@@ -191,8 +187,6 @@ fn apply_event<'id>(
         scope.epoch,
         scope.input,
         message,
-        WRAP,
-        event,
         scope.sender,
         now,
     )

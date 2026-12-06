@@ -2,7 +2,6 @@
 mod codec;
 mod file;
 mod model;
-mod namespace;
 pub mod store;
 mod target;
 mod task;
@@ -22,6 +21,7 @@ use gnunet_fs::directory::walk;
 pub use model::{
     EntryBinding, EntryState, Manifest, ModelError, Phase, RootMode, SelectionRef, TempFact,
 };
+pub(crate) use model::{SearchOrigin, SearchRoot};
 use std::{fmt, path::PathBuf};
 pub use task::{Status, Task};
 

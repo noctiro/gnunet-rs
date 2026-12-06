@@ -2,7 +2,7 @@
 
 The base library exposes private replay journals and numeric datagram sockets.
 `transport` enables official TRANSPORT IPC drivers, multi-peer ownership and
-LAN discovery; `pils-client` adds provenance-bound identity selection. The normal
+LAN discovery; `pils-identity` adds provenance-bound identity selection. The normal
 [UDP PROGRAM](../../apps/gnunet-communicator-udp/) owns configuration and startup.
 
 ## Replay state
@@ -85,8 +85,11 @@ socket retires. Received bytes are erased before the buffer can be reused.
 Wait cancellation preserves the socket identity, generation and payload of an
 outstanding receipt. Sends use one whole datagram
 syscall; errors retain the same packet and original OS cause. There is no suffix
-send, nonce regeneration, implicit remote receipt or cryptographic credit refund. IPv6 sets IPV6_V6ONLY. The source profiles are IPv4 base1452/KX1300/BOX1404
-and IPv6 base1232/KX1080/BOX1184; source-compatible rekey adds36 to the BOX extent.
+send, nonce regeneration, implicit remote receipt or cryptographic credit refund.
+New IPv6 sockets are IPv6-only. Each sender gets its
+[datagram layout](../../crates/gnunet-udp-communicator-core/README.md#wire-format)
+from the actual socket. IPv4 allows 1452 bytes per ordinary datagram and IPv6
+allows 1232; the core derives the Initial, BOX and rekey extents.
 On Windows, a newly created default socket sets `SO_EXCLUSIVEADDRUSE` before
 binding. Adopted sockets retain their original bind configuration.
 
@@ -99,7 +102,7 @@ rekeys across C and Rust packet observers. It requires received bytes to match
 the original transmitted packet images. These finite packet observers do not
 stand in for normal communicator daemons, TRANSPORT IPC, PILS or NAT owners.
 
-The optional `pils-client` feature adds `identity::IdentityEpoch`. It obtains an
+The optional `pils-identity` feature adds `identity::IdentityEpoch`. It obtains an
 active UDP key only from matched current verified pure/native PILS client access,
 using PILS's existing profile/derivation. Every key borrow checks that actual
 client's original epoch/revision and key status plus explicit current UTC. The
@@ -124,9 +127,10 @@ after the same prepared packet's whole native send. Losing/evicting a BOX master
 cannot turn an unsent message into success. A payload that also fits KX may use
 a fresh durable initial exchange; otherwise the original send fails.
 
-The caller supplies clocks, entropy, local history and current keys. `poll_bound`
-also checks the native PILS client epoch/revision/key/UTC before every
-step, retiring original UDP/MQ owners on identity loss. Waiting cancellation
+The caller supplies clocks, entropy and local history. Both the communicator and
+the single-peer driver accept a borrowed `NativeIdentity` in `poll_bound`.
+They check its original PILS connection, key and expiry before using it and
+retire the original UDP and MQ owners on identity loss. Waiting cancellation
 retains partial original frames and the same pending datagram. `finish` freezes all queue-teardown buffers before canceling a pending native
 attempt or publishing teardown, then drains the original MQ; immediate `close` is loss. An unknown/replaced history fence blocks every IO until the original outcome or
 fence is actually settled. Foreign local keys/history namespaces close both IO
@@ -141,6 +145,18 @@ a negative result for one of its queues. A later CREATE gets fresh queue IDs;
 old ACKs cannot return credit or resurrect that sender. Peer and endpoint rows
 allocate as they are admitted, within the configured limits. CREATE matches the
 peer and address; UDP and burst admission also match the original socket.
+Invalid native targets are refused before route reservation or classification.
+UDP queue labels use the official numeric IP and port without a zone. For
+IPv6 link-local CREATE, the socket owner reuses an exact peer, IP and port
+route with native scope, or selects an explicitly scoped local bind. A wildcard
+bind can use a short lease from a verified discovery datagram on an observed
+link. The lease binds the exact peer, address, port, receiving socket and
+interface. The application validation write enables the lease for CREATE; it
+does not confirm the peer or the route. An authenticated datagram on that
+exact path confirms the endpoint. Ambiguous routes and routes still draining
+return negative CREATED. The original scoped address stays with the native
+send path. Public address reports require a shared `PortableEndpoint` and exclude
+host-local routes.
 Endpoint admission distinguishes Live, Retiring and New. Native input encountering a
 retiring endpoint is consumed before replay commit, while other key-id candidates
 can still authenticate. A burst selection waits for retirement under its original
@@ -208,7 +224,10 @@ OpenHarmony standard system. Windows uses provider-qualified `WSASendMsg` on the
 original socket. The native adapter prepares source metadata once per pending
 send. The discovery owner signs with the SDK's socket ABI, shared with NAT IPC.
 Verification checks the four supported producer layouts with the observed IP,
-flow and scope. Unknown layouts fail discovery setup. Windows interface facts
+flow and scope. Sender and receiver scope indices can differ, preventing a
+link-local signature from verifying; the receiver never guesses another index.
+The signature does not cover the port or establish freshness. Unknown layouts
+fail discovery setup. Windows interface facts
 include native access type and address DAD state. Snapshot errors preserve
 existing interface claims. LAN observations enter APPLICATION validation.
 
@@ -226,7 +245,9 @@ the original send/join/leave action, interface and native cause. Failed sends
 are not replayed. A native deadline retires its original announcement before
 canonical-clock work; its observation occupies at most one slot per default
 socket. A complete replacement interface snapshot revokes pending announcements
-whose exact source row disappeared. Invalid snapshots leave existing work intact.
+whose exact source row disappeared. A replaced or expired discovery snapshot,
+application or TRANSPORT loss and identity retirement revoke provisional route
+authority. Established encrypted endpoints retain their own lifecycle.
 
 Interface/network failures during send or membership changes preserve the shared
 socket, TRANSPORT MQ, peer keys and encrypted queues. Joins and unresolved leaves

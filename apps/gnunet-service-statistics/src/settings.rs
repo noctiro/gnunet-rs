@@ -1,13 +1,13 @@
 //! Official service configuration and explicit bounded deployment resources.
 use crate::Failure;
 use gnunet_config::{Configuration, Environment, ProcessEnvironment, ProjectData};
-use gnunet_ipc_unix::server::Limits as HostLimits;
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
     service_options,
 };
 use gnunet_statistics::{ResourceLimits, Set};
+use gnunet_statistics_host::server::Limits as HostLimits;
 use gnunet_statistics_store::Limits as StoreLimits;
 use std::{
     path::{Path, PathBuf},
@@ -38,28 +38,19 @@ pub(crate) fn configuration(selected: Option<&Path>) -> Result<Configuration, Fa
     Ok(config)
 }
 fn number(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Failure> {
-    Ok(c.get(b"statistics-rust", key)
-        .map(|_| c.get_number(b"statistics-rust", key))
-        .transpose()?
+    Ok(c.get_optional_number(b"statistics-rust", key)?
         .unwrap_or(default))
 }
 fn size(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Failure> {
-    Ok(c.get(b"statistics-rust", key)
-        .map(|_| c.get_size(b"statistics-rust", key))
-        .transpose()?
+    Ok(c.get_optional_size(b"statistics-rust", key)?
         .unwrap_or(default))
 }
 fn interval(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Failure> {
-    Ok(c.get(b"statistics-rust", key)
-        .map(|_| c.get_time(b"statistics-rust", key))
-        .transpose()?
+    Ok(c.get_optional_time(b"statistics-rust", key)?
         .unwrap_or(default))
 }
 fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
-    Ok(c.get(b"statistics", key)
-        .map(|_| c.get_yesno(b"statistics", key))
-        .transpose()?
-        .unwrap_or(false))
+    Ok(c.get_optional_yesno(b"statistics", key)?.unwrap_or(false))
 }
 pub(crate) struct Settings {
     pub(crate) database: Option<Database>,

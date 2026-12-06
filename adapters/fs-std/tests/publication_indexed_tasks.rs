@@ -1,10 +1,6 @@
 //! Original FS registration and DATASTORE PUTs through real local native peers.
 //! These task recovery profiles establish no unchanged-C or P2P acceptance.
 #![cfg(all(any(unix, windows), feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native task fixtures assert actual original replies, uncertain mutations and WAL receipt recovery"
-)]
 use gnunet_client_host::EndpointSource;
 use gnunet_datastore_host::Outcome as NativeOutcome;
 use gnunet_fs::{
@@ -12,12 +8,13 @@ use gnunet_fs::{
     content::{self, BLOCK_BYTES},
 };
 use gnunet_fs_host::{
-    Buffers,
+    Buffers, Repository,
     durable::store,
+    input_tree::InputDir,
     network::{BlockOptions, IndexRegistration},
     publication::{
         Cause, Control, Counts, Effect, IndexDisposition, Limits, Phase, StopReason, Task,
-        plan::{Artifact, Put, indexed::Source},
+        plan::{self, Artifact, Put, indexed::Source, tree},
     },
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
@@ -47,6 +44,123 @@ use local_peer::{Listener, Temporary};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const WAIT: Duration = Duration::from_secs(8);
+
+#[test]
+fn standard_and_explicit_metadata_produce_identical_publication() -> TestResult {
+    struct CopyMetadata;
+    impl tree::MetadataProvider for CopyMetadata {
+        fn prepare(
+            &mut self,
+            _: &fs::File,
+            _: &Path,
+            _: bool,
+            base: &[u8],
+            _: usize,
+        ) -> Result<Vec<u8>, plan::Error> {
+            let mut wire = Vec::with_capacity(base.len() * 8);
+            wire.extend_from_slice(base);
+            Ok(wire)
+        }
+    }
+
+    let temp = Temporary::new()?;
+    let path = temp.0.join("source");
+    fs::create_dir(&path)?;
+    fs::create_dir(path.join("nested"))?;
+    fs::write(path.join("nested/file"), b"content")?;
+    let input = InputDir::open(&path)?;
+    let mut repo = Repository::open(temp.0.join("objects"))?;
+    let mut buffers = Buffers::new();
+    let limits = plan::Limits::default();
+    let keep_going = |_| gnunet_fs_host::Control::Continue;
+    for source in [
+        tree::Source::Full(&input),
+        tree::Source::Indexed {
+            input: &input,
+            named_root: &path,
+        },
+    ] {
+        let (standard, standard_puts) =
+            tree::prepare_tree(&mut repo, source, &mut buffers, limits, keep_going)?;
+        let (explicit, explicit_puts) = tree::prepare_tree_with_metadata(
+            &mut repo,
+            source,
+            &mut buffers,
+            limits,
+            &mut CopyMetadata,
+            keep_going,
+        )?;
+        assert_eq!(standard.root, explicit.root, "{source:?}");
+        assert_eq!(standard_puts, explicit_puts, "{source:?}");
+        let measured = tree::measure_tree(source, &mut buffers, limits, keep_going)?;
+        assert_eq!(measured.len(), standard.objects.len(), "{source:?}");
+        for (measured, expected) in measured.iter().zip(&standard.objects) {
+            assert_eq!(measured.content, expected.content, "{source:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_tree_metadata_rejects_broken_container_and_wrong_name() -> TestResult {
+    enum Damage {
+        Truncated,
+        WrongName,
+    }
+
+    impl tree::MetadataProvider for Damage {
+        fn prepare(
+            &mut self,
+            _: &fs::File,
+            _: &Path,
+            directory: bool,
+            base: &[u8],
+            _: usize,
+        ) -> Result<Vec<u8>, plan::Error> {
+            let mut bytes = base.to_vec();
+            if !directory {
+                match self {
+                    Self::Truncated => bytes.truncate(bytes.len() - 1),
+                    Self::WrongName => {
+                        let name = bytes
+                            .windows(b"file\0".len())
+                            .position(|name| name == b"file\0")
+                            .ok_or(plan::Error::Protocol(ProtocolError::NotReady))?;
+                        bytes[name] = b'x';
+                    }
+                }
+            }
+            Ok(bytes)
+        }
+    }
+
+    let temp = Temporary::new()?;
+    let path = temp.0.join("source");
+    fs::create_dir(&path)?;
+    fs::write(path.join("file"), b"content")?;
+    let input = InputDir::open(&path)?;
+    let mut repo = Repository::open(temp.0.join("objects"))?;
+    let mut prepare = |mut damage| {
+        tree::prepare_tree_with_metadata(
+            &mut repo,
+            tree::Source::Full(&input),
+            &mut Buffers::new(),
+            plan::Limits::default(),
+            &mut damage,
+            |_| gnunet_fs_host::Control::Continue,
+        )
+    };
+    assert!(matches!(
+        prepare(Damage::Truncated),
+        Err(plan::Error::Artifact(gnunet_fs::ublock::Error::Metadata(_)))
+    ));
+    assert!(matches!(
+        prepare(Damage::WrongName),
+        Err(plan::Error::Binding)
+    ));
+    Ok(())
+}
+
 struct Socket(PathBuf);
 impl Socket {
     async fn bind(root: &Path, name: &str) -> TestResult<(Self, Listener)> {

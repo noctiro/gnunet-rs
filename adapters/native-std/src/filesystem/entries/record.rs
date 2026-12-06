@@ -59,16 +59,15 @@ pub(super) fn parse(buffer: &[u8], at: usize) -> io::Result<Record<'_>> {
 #[cfg(test)]
 mod tests {
     use super::parse;
+    use std::io;
+
     #[test]
-    #[expect(
-        clippy::expect_used,
-        reason = "The fixed valid record must parse before checking malformed variants"
-    )]
-    fn malformed_offsets_and_truncated_native_names_never_become_end_of_directory() {
+    fn malformed_offsets_and_truncated_native_names_never_become_end_of_directory() -> io::Result<()>
+    {
         let mut bytes = [0; 160];
         bytes[60..64].copy_from_slice(&2_u32.to_le_bytes());
         bytes[68..70].copy_from_slice(&u16::from(b'a').to_le_bytes());
-        let first = parse(&bytes, 0).expect("complete native directory record");
+        let first = parse(&bytes, 0)?;
         assert_eq!(first.name, &[b'a', 0]);
         assert_eq!(first.next, None);
         for offset in [1, 64, 160, u32::MAX] {
@@ -78,11 +77,8 @@ mod tests {
         bytes[..4].copy_from_slice(&72_u32.to_le_bytes());
         bytes[132..136].copy_from_slice(&2_u32.to_le_bytes());
         bytes[140..142].copy_from_slice(&0xd800_u16.to_le_bytes());
-        assert_eq!(
-            parse(&bytes, 0).expect("first chained record").next,
-            Some(72)
-        );
-        let last = parse(&bytes, 72).expect("native isolated surrogate is preserved");
+        assert_eq!(parse(&bytes, 0)?.next, Some(72));
+        let last = parse(&bytes, 72)?;
         assert_eq!(last.name, &[0, 0xd8]);
         assert_eq!(last.next, None);
         bytes[..4].fill(0);
@@ -90,5 +86,6 @@ mod tests {
         assert!(parse(&bytes, 0).is_err());
         bytes[60..64].copy_from_slice(&510_u32.to_le_bytes());
         assert!(parse(&bytes, 0).is_err());
+        Ok(())
     }
 }

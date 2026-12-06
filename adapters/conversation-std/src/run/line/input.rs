@@ -1,7 +1,8 @@
 use super::{Call, Completion, Error, Fault, LocalEvent, State};
-use gnunet_conversation::{RequestOutcome, wire::Message};
+use gnunet_conversation::{PeerDelivery, RequestOutcome, wire::Message};
 use gnunet_service_runtime::framing::{ReadStep, WriteProgress};
-use gnunet_wire::official::{Frame, MessageHeader};
+use gnunet_types::{AbsoluteTime, MonoInstant};
+use gnunet_wire::official::Frame;
 use std::task::{Context, Poll};
 impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
     pub(super) fn client_read(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
@@ -14,18 +15,20 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
             let utc = self.utc()?;
             let current = self.selected()?;
             let bytes = self.io.frame().ok_or(Fault::Conflict)?;
-            let header = MessageHeader::decode(bytes)?;
-            if self.tolerant && !(730..=745).contains(&header.message_type().value()) {
-                if !self.io.release_frame() {
-                    return Err(Fault::Conflict.into());
+            let message = match Message::decode(bytes) {
+                Ok(message) => message,
+                Err(Fault::Unsupported) if self.tolerant => {
+                    if !self.io.release_frame() {
+                        return Err(Fault::Conflict.into());
+                    }
+                    self.client_input = None;
+                    return Ok(true);
                 }
-                self.client_input = None;
-                return Ok(true);
-            }
-            let message = Message::decode(bytes)?;
+                Err(error) => return Err(error.into()),
+            };
             if let Message::Audio { data, .. } = &message {
                 let peer_size = Message::PeerAudio(data).encoded_len()?;
-                if peer_size > self.limits.core.frame_bytes.min(64348)
+                if peer_size > self.limits.core.max_peer_frame_bytes()
                     || peer_size > self.limits.cadet.max_payload_bytes
                 {
                     return Err(Fault::TooLarge.into());
@@ -47,10 +50,9 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
                 None
             };
             let lease = if creating {
-                match self.registry.call() {
-                    Ok(lease) => Some(lease),
-                    Err(Error::Protocol(Fault::Capacity)) => return Ok(false),
-                    Err(error) => return Err(error),
+                match self.quota.poll_acquire(cx) {
+                    Poll::Ready(lease) => Some(lease?),
+                    Poll::Pending => return Ok(false),
                 }
             } else {
                 None
@@ -212,10 +214,10 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
                     }
                     let rest = &bytes[packet.validation..];
                     match Frame::decode_prefix(rest).and_then(|(frame, _)| {
-                        if frame.encoded_len() > self.limits.core.frame_bytes.min(64348) {
+                        if frame.encoded_len() > self.limits.core.max_peer_frame_bytes() {
                             return Err(Fault::Capacity);
                         }
-                        match Message::decode(&rest[..frame.encoded_len()])? {
+                        match Message::decode_frame(frame)? {
                             Message::PeerRing { .. }
                             | Message::PeerControl(_)
                             | Message::PeerAudio(_) => Ok(frame.encoded_len()),
@@ -242,8 +244,8 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
                 self.call_cursor = (index + 1) % count;
                 return Ok(advanced || packet.validated);
             }
-            let now = self.now()?;
-            let utc = self.utc()?;
+            let now = MonoInstant(self.now()?);
+            let utc = AbsoluteTime::from_micros(self.utc()?);
             let current = self.selected()?;
             let serial = self.next_delivery.ok_or(Fault::Overflow)?;
             let (end, result) = {
@@ -255,7 +257,7 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
                 let bytes = packet.received.messages();
                 let rest = bytes.get(packet.offset..).ok_or(Fault::Malformed)?;
                 let (frame, _) = Frame::decode_prefix(rest)?;
-                let message = Message::decode(&rest[..frame.encoded_len()])?;
+                let message = Message::decode_frame(frame)?;
                 if let Message::PeerAudio(data) = &message {
                     let client_size = Message::Audio { cid: 0, data }.encoded_len()?;
                     if client_size > self.limits.core.frame_bytes
@@ -270,10 +272,12 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
                     .ok_or(Fault::Overflow)?;
                 (
                     end,
-                    self.session
-                        .core_mut()
-                        .ok_or(Fault::NotReady)?
-                        .receive(&current, id, source, serial, message, now, utc),
+                    self.session.core_mut().ok_or(Fault::NotReady)?.receive(
+                        &current,
+                        PeerDelivery::new(id, source, serial, message),
+                        now,
+                        utc,
+                    ),
                 )
             };
             match result {

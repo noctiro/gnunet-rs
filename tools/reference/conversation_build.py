@@ -19,20 +19,14 @@ import tempfile
 import time
 
 from conversation_build_stage import Blocked, Stager, digest, inside, metadata, target_index
+import conversation_profile as topology
 
-REVISION = '346358e26d4dcc2dc4f51bef5d52dca29c7d8165'
-HANDBOOK = 'cede13d10fb1ca0c1b33d8ed8a21507eda41d03b'
 PROFILE = 'conversation-selected-c-build'
-SERVICES = ('resolver', 'statistics', 'peerstore', 'pils', 'nat', 'transport',
-            'core', 'dht', 'cadet', 'identity', 'namestore', 'namecache', 'zonemaster', 'gns', 'conversation')
-CLIENTS = ('pils', 'hello', 'identity', 'namestore', 'transport', 'conversation')
-TARGETS = {'c.service.' + n: 'gnunet-service-' + n for n in SERVICES}
-TARGETS.update({'c.cli.' + n: 'gnunet-' + n for n in CLIENTS})
-TARGETS['c.communicator.tcp'] = 'gnunet-communicator-tcp'
 PLUGINS = ('peerstore_sqlite', 'namestore_sqlite', 'namecache_sqlite', 'datacache_heap',
            'block_dht', 'block_gns', 'gnsrecord_gns', 'gnsrecord_dns', 'gnsrecord_conversation')
 PLUGIN_TARGETS = tuple('gnunet_plugin_' + n for n in PLUGINS)
-PERMISSIONS = {'private-source-copy', 'native-configure-probes', 'selected-31-target-compile-link',
+MESON_TARGETS = sorted((*topology.C_TARGETS.values(), *PLUGIN_TARGETS))
+PERMISSIONS = {'private-source-copy', 'native-configure-probes', 'selected-target-compile-link',
                'readonly-dependencies-static-inspection', 'private-selected-staging', 'owned-build-process-groups'}
 
 
@@ -317,10 +311,10 @@ def tree_state(runner, git, source, label, expected, tag=None):
 
 
 def source_state(runner, git, source, label):
-    main = tree_state(runner, git, source, label, REVISION, 'v0.29.1')
-    if main['gitlinks'] != [{'path': 'doc/handbook', 'commit': HANDBOOK}]:
+    main = tree_state(runner, git, source, label, topology.REVISION, topology.RELEASE)
+    if main['gitlinks'] != [{'path': 'doc/handbook', 'commit': topology.HANDBOOK}]:
         raise Blocked('fixed source gitlink inventory differs from reviewed handbook')
-    book = tree_state(runner, git, source / 'doc/handbook', label + '-handbook', HANDBOOK)
+    book = tree_state(runner, git, source / 'doc/handbook', label + '-handbook', topology.HANDBOOK)
     if book['gitlinks']:
         raise Blocked('unexpected recursive handbook gitlinks require explicit source preparation')
     return {'main': main, 'handbook': book}
@@ -340,21 +334,29 @@ def build(request_path, approval_path, output):
               'product_execution_qualification': 'No selected GNUnet daemon, CLI or helper is launched; normal Meson compiler/configure probes are separately authorized.'}
     runner, previous = None, {}
     stager = None
-    bindings, original_state, copied_state = [], None, None
+    bindings, reviewed_sources, original_state, copied_state = [], {}, None, None
     source = original = None
     tools = {}
     try:
+        reviewed_sources = {
+            'request_sha256': reference(request_path),
+            'builder_sha256': reference(__file__),
+            'stager_sha256': reference(Path(__file__).with_name('conversation_build_stage.py')),
+            'profile_module_sha256': reference(topology.__file__),
+        }
         request = metadata(request_path)
         approve = metadata(approval_path)
-        module = Path(__file__).with_name('conversation_build_stage.py')
         if approve.get('schema') != 1 or approve.get('authorized') is not True or approve.get('profile') != PROFILE or set(approve.get('permissions', [])) != PERMISSIONS:
             raise Blocked('new explicit private C build authorization is absent or scope differs')
-        if approve.get('request_sha256') != digest(request_path)[0] or approve.get('builder_sha256') != digest(__file__)[0] or approve.get('stager_sha256') != digest(module)[0]:
+        if any(approve.get(key) != row['sha256'] for key, row in reviewed_sources.items()):
             raise Blocked('approval does not bind the exact reviewed tools/request')
         if not isinstance(approve.get('human_authorization_reference'), str) or not approve['human_authorization_reference'].strip() or not time.time() < approve.get('expires_unix', 0) <= time.time() + 86400:
             raise Blocked('actual human authorization reference/current expiry is absent')
-        if request.get('schema') != 1 or request.get('official_revision') != REVISION or request.get('profile') != PROFILE:
+        if request.get('schema') != 1 or request.get('official_revision') != topology.REVISION or request.get('profile') != PROFILE:
             raise Blocked('request is not the fixed selected native C build profile')
+        if request.get('meson_targets') != MESON_TARGETS:
+            raise Blocked('request must name the exact Conversation Meson targets, including the caller ARM')
+        report['meson_targets'] = MESON_TARGETS
         if platform.system() not in ('Darwin', 'Linux'):
             raise Blocked('selected native build platform unsupported')
         required_tools = {'git', 'meson', 'ninja', 'cc', 'pkg_config', 'otool' if platform.system() == 'Darwin' else 'readelf'}
@@ -424,9 +426,9 @@ def build(request_path, approval_path, output):
         source = output / 'source'
         git = tools['git']
         runner.run('private-clone', [git, '-c', 'core.hooksPath=/dev/null', 'clone', '--no-hardlinks', '--no-checkout', '--no-recurse-submodules', original, source], timeout=120)
-        runner.git(git, source, 'private-checkout', ['checkout', '--detach', REVISION])
+        runner.git(git, source, 'private-checkout', ['checkout', '--detach', topology.REVISION])
         runner.run('handbook-clone', [git, '-c', 'core.hooksPath=/dev/null', 'clone', '--no-hardlinks', '--no-checkout', '--no-recurse-submodules', original / 'doc/handbook', source / 'doc/handbook'], timeout=120)
-        runner.git(git, source / 'doc/handbook', 'handbook-checkout', ['checkout', '--detach', HANDBOOK])
+        runner.git(git, source / 'doc/handbook', 'handbook-checkout', ['checkout', '--detach', topology.HANDBOOK])
         copied_state = source_state(runner, git, source, 'private-before')
         if copied_state != original_state:
             raise Blocked('private source copy is not the exact complete original closure')
@@ -438,17 +440,14 @@ def build(request_path, approval_path, output):
                  '-Dexclude-manpages=true', '-Dinstall-rpath=true', '-Dtestbed=false', '-Dexperimental=false']
         runner.run('meson-setup', setup, timeout=1200)
         index, installed = target_index(builddir)
-        selected = list(TARGETS.values()) + list(PLUGIN_TARGETS)
-        missing = [name for name in selected if name not in index]
+        missing = [name for name in MESON_TARGETS if name not in index]
         if missing:
             raise Blocked('actual normal Conversation/backend/plugin graph missing: ' + ','.join(missing))
-        if len(selected) != 31:
-            raise Blocked('internal selected target contract drift')
         machines = metadata(builddir / 'meson-info/intro-machines.json')
         native = {'arm64': 'aarch64', 'aarch64': 'aarch64', 'x86_64': 'x86_64'}.get(platform.machine())
         if machines.get('host', {}).get('cpu_family') != native or machines.get('host', {}).get('system') != ('darwin' if platform.system() == 'Darwin' else 'linux'):
             raise Blocked('actual Meson host machine is not the selected native target')
-        runner.run('meson-selected-compile-link', [tools['meson'], 'compile', '-C', builddir, '-j', str(jobs)] + selected, timeout=2400)
+        runner.run('meson-selected-compile-link', [tools['meson'], 'compile', '-C', builddir, '-j', str(jobs)] + MESON_TARGETS, timeout=2400)
         for name in ('gnunet-helper-audio-record', 'gnunet-helper-audio-playback'):
             if name not in index:
                 raise Blocked('selected real Conversation backend lacks its normal declared audio targets')
@@ -456,7 +455,7 @@ def build(request_path, approval_path, output):
                 report['audio_helpers_built'] = True
                 raise ToolFailure('excluded audio helper was unexpectedly built')
         stager = Stager(builddir, source, prefix, deps, tools, runner.run, roots + [builddir], library_dirs)
-        for ident, name in TARGETS.items():
+        for ident, name in topology.C_TARGETS.items():
             stager.stage_target(name, ident, 'binary')
         for name in PLUGIN_TARGETS:
             stager.stage_target(name, 'c.plugin.' + name, 'plugin')
@@ -464,7 +463,7 @@ def build(request_path, approval_path, output):
         defaults = stager.defaults(required={
             'util.conf', 'conversation.conf', 'identity.conf', 'peerstore.conf',
             'gns.conf', 'namestore.conf', 'namecache.conf', 'dht.conf',
-            'pils.conf', 'transport.conf',
+            'arm.conf', 'pils.conf', 'setu.conf', 'revocation.conf', 'transport.conf',
         })
         save(output / 'runtime-closure.json', closure)
         save(output / 'raw-defaults.json', defaults)
@@ -499,9 +498,9 @@ def build(request_path, approval_path, output):
         for row in stager.rows:
             if digest(row['built_path'])[0] != row['sha256'] or digest(row['path'])[0] != row['sha256']:
                 raise Blocked('actual selected original/staged output changed')
-        for row in bindings:
+        for row in (*bindings, *reviewed_sources.values()):
             if digest(row['path'])[0] != row['sha256']:
-                raise Blocked('actual existing dependency/tool evidence changed')
+                raise Blocked('reviewed build input changed: ' + row['path'])
         report['status'] = 'passed'
     except BaseException as error:
         report['failure'] = reason(error)
@@ -564,9 +563,9 @@ def build(request_path, approval_path, output):
             source_bindings = [reference(output / name) for name in (
                 'source-before.json', 'source-after.json', 'source-original-before.json', 'source-original-after.json',
                 'generated-headers.json', 'actual-meson-metadata.json', 'raw-defaults.json', 'runtime-closure.json') if (output / name).is_file()]
-            source_bindings += bindings + [reference(request_path), reference(__file__), reference(Path(__file__).with_name('conversation_build_stage.py'))]
+            source_bindings += [*bindings, *reviewed_sources.values()]
             result = {'schema': 1, 'kind': 'normal-binary-build', 'status': report['status'], 'implementation': 'c',
-                      'official_revision': REVISION,
+                      'official_revision': topology.REVISION,
                       'modified_official_source': None if report['source_unchanged'] is None else not report['source_unchanged'],
                       'native_system': platform.system(), 'native_machine': platform.machine(),
                       'build_executed': report['build_executed'],
@@ -579,19 +578,28 @@ def build(request_path, approval_path, output):
             save(output / 'normal-build-index.json', result)
             save(output / 'controller-artifacts.json', stager.rows if stager is not None else [])
         except BaseException as error:
-            sys.stderr.write(json.dumps({'report_failure': reason(error), 'original': report.get('failure')}) + '\n')
-            return 2
+            report['report_failure'] = reason(error)
+            sys.stderr.write(json.dumps({'report_failure': report['report_failure'], 'original': report.get('failure')}) + '\n')
+    if 'report_failure' in report:
+        return 2
     return 0 if report['status'] == 'passed' else 3 if report['status'] == 'blocked' else 1
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--request', required=True, type=Path)
-    parser.add_argument('--approval', required=True, type=Path)
-    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--print-targets', action='store_true', help='print the exact request target list without building')
+    parser.add_argument('--request', type=Path)
+    parser.add_argument('--approval', type=Path)
+    parser.add_argument('--output', type=Path)
     args = parser.parse_args()
-    if not all(p.is_absolute() for p in (args.request, args.approval, args.output)):
-        parser.error('all explicit paths must be absolute')
+    paths = (args.request, args.approval, args.output)
+    if args.print_targets:
+        if any(paths):
+            parser.error('--print-targets takes no build inputs')
+        print(json.dumps(MESON_TARGETS, indent=2))
+        return 0
+    if not all(p and p.is_absolute() for p in paths):
+        parser.error('builds require absolute --request, --approval and --output paths')
     return build(args.request.resolve(), args.approval.resolve(), args.output.resolve())
 
 

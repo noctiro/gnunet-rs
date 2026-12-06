@@ -1,10 +1,6 @@
 //! Registered-handler policy and original-operation/result authority.
 //! Early WATCH/CONFIRM inputs are deliberately stricter than the pinned C
 //! implementation; valid service interactions never require those inputs.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The witness tests assert protocol/result authority and unregistered dispatch."
-)]
 use gnunet_client::{
     statistics::Selector,
     statistics_handle::{DestroyOutcome, Inbound, OutboundKind, StatisticsHandle},

@@ -7,13 +7,14 @@ rust-version.workspace = true
 
 [features]
 default = []
-oidc = ["gnunet-rest/oidc", "dep:gnunet-oidc-crypto-host", "dep:gnunet-snapshot-host"]
+oidc = ["gnunet-rest/oidc", "dep:gnunet-oidc-signing-host", "dep:gnunet-snapshot-host"]
 
 [dependencies]
-gnunet-snapshot-host = { workspace = true, optional = true }
-gnunet-oidc-crypto-host = { workspace = true, optional = true }
+gnunet-snapshot-host = { workspace = true, features = ["worker"], optional = true }
+gnunet-oidc-signing-host = { workspace = true, optional = true }
 gnunet-config.workspace = true
 gnunet-gns-client-host.workspace = true
+gnunet-gns-api-host.workspace = true
 gnunet-native.workspace = true
 gnunet-rest.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
@@ -29,12 +30,13 @@ gnunet-namestore-client-host.workspace = true
 gnunet-reclaim.workspace = true
 gnunet-reclaim-client-host.workspace = true
 gnunet-reclaim-credentials = { workspace = true, features = ["attributes"] }
-gnunet-crypto.workspace = true
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
-tokio = { workspace = true, features = ["sync"] }
-zeroize.workspace = true
-getrandom.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+zeroize = { workspace = true, features = ["alloc"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "rt"] }
 
 [lints]
 workspace = true

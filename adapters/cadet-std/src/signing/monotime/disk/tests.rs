@@ -1,8 +1,4 @@
 //! One actual-filesystem reservation model; no C/node interoperability claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible disk model asserts actual lock, committed ranges, restart rollback, original uncertainty and exact public-peer ownership"
-)]
 use super::*;
 use gnunet_types::Error as ProtocolError;
 use std::{

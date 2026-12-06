@@ -1,8 +1,4 @@
 //! Actual private WAL tests, not typed-task execution or network acceptance.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible catalog tests assert real journal recovery and unchanged physical authority"
-)]
 use super::*;
 use std::{
     io::{Read, Seek, SeekFrom, Write},

@@ -1,6 +1,6 @@
 //! Official TRANSPORT configuration plus explicit bounded Rust resource policy.
 //! Reading this policy neither opens a store/socket nor manufactures identity.
-use crate::{Failure, discovery, pils, publication, validated};
+use crate::{Failure, address_cache, discovery, pils, publication};
 use gnunet_config::{Configuration, ProcessEnvironment};
 use gnunet_peerstore_client_host as peerstore;
 use gnunet_service_runtime::{
@@ -8,8 +8,11 @@ use gnunet_service_runtime::{
     service::{ServiceOptions, ShutdownMode},
     service_options,
 };
+use gnunet_transport_dv_bridge_host::session::settings::{Timing, duration};
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 use std::{num::NonZeroUsize, path::PathBuf, time::Duration};
 const LOCAL: &[u8] = b"transport-rust";
+const RESOURCE_RANGE: &str = "TRANSPORT resource parameter is outside its explicit bounded range";
 /// Actual public provider, source and service limits selected before runtime IO.
 pub struct Settings {
     /// Pure protocol metadata/payload/control pools.
@@ -17,9 +20,7 @@ pub struct Settings {
     /// Actual independent DV Actor/worker/shared-pool production composition.
     pub dv: crate::dv_settings::Policy,
     /// Original accepted-source/native frame/output deadlines.
-    pub native: gnunet_transport_host::NativeLimits,
-    /// Maximum actual local accepted IPC sources, matching the pure core limit.
-    pub clients: usize,
+    pub native: gnunet_transport_ipc_host::NativeLimits,
     /// Per-source retained original native FIFO byte cap; allocation is lazy.
     pub pending_bytes: usize,
     /// Actual external URL/HELLO discovery pool and original source bounds.
@@ -28,8 +29,8 @@ pub struct Settings {
     pub peerstore: peerstore::Limits,
     /// Actual one-node PILS source and original pending effect metadata.
     pub pils: pils::Limits,
-    /// Actual validated-address STORE source and original operation bounds.
-    pub validated: validated::Limits,
+    /// Foreign-address cache source and write deadline policy.
+    pub address_cache: address_cache::Limits,
     /// Source-owned address/HELLO output caps and original publication budgets.
     pub publication: publication::Limits,
     /// Explicit official PILS/HELLO source profile shared by discovery and
@@ -37,7 +38,7 @@ pub struct Settings {
     pub profile: gnunet_pils::Profile,
     /// Original general provider work budget, distinct from queued/written.
     pub operation: Duration,
-    /// Minimum stable native session duration for resetting restart backoff.
+    /// Minimum continuous time accepting work before a failure resets restart backoff.
     pub recovery: Duration,
     /// Official optional burst orchestration and finite original work budget.
     pub burst: gnunet_transport::burst::Policy,
@@ -58,49 +59,28 @@ pub struct Settings {
     pub resolver: gnunet_resolver_broker::Limits,
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_number(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_number(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn bytes(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_size(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_size(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn bounded(value: usize, min: usize, max: usize) -> Result<usize, Failure> {
     if !(min..=max).contains(&value) {
-        return Err("TRANSPORT resource parameter is outside its explicit bounded range".into());
+        return Err(RESOURCE_RANGE.into());
     }
     Ok(value)
 }
-fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
-    let value = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .map(Duration::from_micros)
-        .unwrap_or(default);
-    if value.is_zero()
-        || value == Duration::MAX
-        || u64::try_from(value.as_micros()).is_err()
-        || value.as_micros() == u128::from(u64::MAX)
-        || tokio::time::Instant::now().checked_add(value).is_none()
-    {
-        return Err("TRANSPORT native budgets must be finite, positive and representable".into());
-    }
-    Ok(value)
+fn capped(value: usize, max: usize) -> Result<usize, Failure> {
+    bounded(value, 0, max)
 }
 fn yes(c: &Configuration, section: &[u8], key: &[u8], default: bool) -> Result<bool, Failure> {
-    Ok(c.get(section, key)
-        .map(|_| c.get_yesno(section, key))
-        .transpose()?
-        .unwrap_or(default))
+    Ok(c.get_optional_yesno(section, key)?.unwrap_or(default))
 }
 impl Settings {
     /// Parse actual official listener keys and all local resource limits before
@@ -112,55 +92,51 @@ impl Settings {
             c.get(LOCAL, b"PILS_PROFILE"),
         )?;
         let defaults = gnunet_transport::Limits::default();
-        let clients = bounded(number(c, b"MAX_CLIENTS", defaults.clients)?, 1, 128)?;
         let core = gnunet_transport::Limits {
-            clients,
-            queues: bounded(number(c, b"MAX_QUEUES", defaults.queues)?, 1, 1024)?,
-            peers: bounded(number(c, b"MAX_PEERS", defaults.peers)?, 1, 1024)?,
-            messages: bounded(number(c, b"MAX_MESSAGES", defaults.messages)?, 8, 4096)?,
-            bytes: bounded(
+            clients: capped(number(c, b"MAX_CLIENTS", defaults.clients)?, 128)?,
+            queues: capped(number(c, b"MAX_QUEUES", defaults.queues)?, 1024)?,
+            peers: capped(number(c, b"MAX_PEERS", defaults.peers)?, 1024)?,
+            messages: capped(number(c, b"MAX_MESSAGES", defaults.messages)?, 4096)?,
+            bytes: capped(
                 bytes(c, b"PAYLOAD_BYTES", defaults.bytes)?,
-                65535,
                 256 * 1024 * 1024,
             )?,
-            control_messages: bounded(
+            control_messages: capped(
                 number(c, b"CONTROL_MESSAGES", defaults.control_messages)?,
-                1,
                 128,
             )?,
-            control_bytes: bounded(
+            control_bytes: capped(
                 bytes(c, b"CONTROL_BYTES", defaults.control_bytes)?,
-                120,
-                65535,
+                MAX_MESSAGE_SIZE,
             )?,
-            assemblies: bounded(number(c, b"MAX_ASSEMBLIES", defaults.assemblies)?, 1, 1024)?,
-            assemblies_per_peer: bounded(
+            assemblies: capped(number(c, b"MAX_ASSEMBLIES", defaults.assemblies)?, 1024)?,
+            assemblies_per_peer: capped(
                 number(c, b"ASSEMBLIES_PER_PEER", defaults.assemblies_per_peer)?,
-                1,
                 1024,
             )?,
         };
+        core.validate().map_err(|error| -> Failure {
+            match error {
+                gnunet_types::Error::InvalidInput => RESOURCE_RANGE.into(),
+                error => error.into(),
+            }
+        })?;
         if core.assemblies_per_peer > core.assemblies {
             return Err("ASSEMBLIES_PER_PEER exceeds the shared assembly pool".into());
         }
-        core.messages
-            .checked_mul(8192)
-            .ok_or("TRANSPORT retry bitmap capacity overflow")?;
-        core.bytes
-            .checked_add(core.control_bytes)
-            .ok_or("TRANSPORT byte budget overflow")?;
         let pending_bytes = bounded(
             bytes(c, b"PENDING_BYTES", 256 * 1024)?,
-            65535,
+            MAX_MESSAGE_SIZE,
             16 * 1024 * 1024,
         )?;
-        clients
+        core.clients
             .checked_mul(pending_bytes)
             .ok_or("TRANSPORT native FIFO budget overflow")?;
         if c.get(LOCAL, b"CLIENT_INITIAL_LIFETIME").is_some() {
             return Err("CLIENT_INITIAL_LIFETIME was removed: idle applications have no INIT; remove the option and use CLIENT_SOURCE_LIFETIME for the accepted-source lease".into());
         }
-        let operation = duration(c, b"OPERATION_LIFETIME", Duration::from_secs(60))?;
+        let timing = Timing::read(c)?;
+        let operation = timing.operation;
         let recovery = duration(c, b"RECOVERY_WINDOW", Duration::from_secs(10))?;
         let burst_lifetime = operation
             .checked_add(Duration::from_secs(60))
@@ -184,12 +160,16 @@ impl Settings {
         if tick < Duration::from_millis(1) || tick > Duration::from_secs(1) {
             return Err("MAINTENANCE_INTERVAL must be between1ms and1s".into());
         }
-        let native = gnunet_transport_host::NativeLimits {
+        let native = gnunet_transport_ipc_host::NativeLimits {
             lifetime: duration(c, b"CLIENT_SOURCE_LIFETIME", Duration::from_secs(86400))?,
             input: duration(c, b"CLIENT_INPUT_LIFETIME", Duration::from_secs(10))?,
             output: duration(c, b"CLIENT_OUTPUT_LIFETIME", Duration::from_secs(10))?,
         };
-        let slice = bounded(bytes(c, b"IO_SLICE_BYTES", 65535)?, 1, 65535)?;
+        let slice = bounded(
+            bytes(c, b"IO_SLICE_BYTES", MAX_MESSAGE_SIZE)?,
+            1,
+            MAX_MESSAGE_SIZE,
+        )?;
         let discovery_peers = bounded(
             number(c, b"DISCOVERY_PEERS", 16.min(core.peers))?,
             1,
@@ -206,10 +186,10 @@ impl Settings {
                 discovery_peers,
                 128,
             )?,
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             source_bytes: bounded(
                 bytes(c, b"PEERSTORE_SOURCE_BYTES", ps_defaults.source_bytes)?,
-                65535,
+                MAX_MESSAGE_SIZE,
                 16 * 1024 * 1024,
             )?,
             output: gnunet_service_runtime::framing::Budget {
@@ -220,7 +200,7 @@ impl Settings {
                 )?,
                 bytes: bounded(
                     bytes(c, b"PEERSTORE_OUTPUT_BYTES", ps_defaults.output.bytes)?,
-                    65535,
+                    MAX_MESSAGE_SIZE,
                     16 * 1024 * 1024,
                 )?,
             },
@@ -239,12 +219,12 @@ impl Settings {
             address_bytes: bounded(
                 bytes(c, b"ADDRESS_BYTES", dd.address_bytes)?,
                 1,
-                65535 - 128,
+                MAX_MESSAGE_SIZE - 128,
             )?,
             hello_bytes: bounded(
                 bytes(c, b"HELLO_BYTES", dd.hello_bytes)?,
                 gnunet_hello::MESSAGE_FIXED_LEN,
-                65535,
+                MAX_MESSAGE_SIZE,
             )?,
             hello_addresses: bounded(number(c, b"HELLO_ADDRESSES", dd.hello_addresses)?, 1, 4096)?,
             record_quantum: NonZeroUsize::new(bounded(
@@ -282,26 +262,26 @@ impl Settings {
         let pils = pils::Limits {
             client: gnunet_pils_host::client::Limits {
                 pending_operations: jobs,
-                frame_bytes: 65535,
+                frame_bytes: MAX_MESSAGE_SIZE,
                 io_slice_bytes: slice,
             },
-            source: duration(c, b"PILS_SOURCE_LIFETIME", pd.source)?,
-            initial: duration(c, b"PILS_INITIAL_LIFETIME", pd.initial)?,
-            input: duration(c, b"PILS_INPUT_LIFETIME", pd.input)?,
-            retire: duration(c, b"PILS_RETIREMENT", pd.retire)?,
+            source: timing.source,
+            initial: timing.initial,
+            input: timing.input,
+            retire: timing.retirement,
             jobs,
         };
-        let vd = validated::Limits::default();
-        let validated = validated::Limits {
+        let cache_defaults = address_cache::Limits::default();
+        let address_cache = address_cache::Limits {
             client: peerstore::Limits {
                 operations: 1,
                 ..peerstore
             },
             operation,
-            initial: duration(c, b"PEERSTORE_INITIAL_LIFETIME", vd.initial)?,
-            input: duration(c, b"PEERSTORE_INPUT_LIFETIME", vd.input)?,
-            source: duration(c, b"PEERSTORE_SOURCE_LIFETIME", vd.source)?,
-            retry: duration(c, b"PEERSTORE_RETRY", vd.retry)?,
+            initial: duration(c, b"PEERSTORE_INITIAL_LIFETIME", cache_defaults.initial)?,
+            input: duration(c, b"PEERSTORE_INPUT_LIFETIME", cache_defaults.input)?,
+            source: duration(c, b"PEERSTORE_SOURCE_LIFETIME", cache_defaults.source)?,
+            retry: duration(c, b"PEERSTORE_RETRY", cache_defaults.retry)?,
         };
         let output = gnunet_transport::own::PublicationBounds::checked(
             core.control_messages,
@@ -313,8 +293,8 @@ impl Settings {
             signature_profile: profile.hello(),
             addresses: core.control_messages,
             hello: gnunet_hello::Limits {
-                maximum_input_bytes: 65535,
-                maximum_address_bytes: output.address_bytes,
+                maximum_input_bytes: MAX_MESSAGE_SIZE,
+                maximum_address_bytes: output.address_bytes(),
                 maximum_addresses: core.control_messages,
             },
             output,
@@ -340,12 +320,11 @@ impl Settings {
             core,
             dv,
             native,
-            clients,
             pending_bytes,
             discovery,
             peerstore,
             pils,
-            validated,
+            address_cache,
             publication,
             profile,
             operation,
@@ -361,7 +340,7 @@ impl Settings {
                 match_gid: yes(c, b"transport", b"UNIX_MATCH_GID", false)?,
             },
             resolver: gnunet_resolver_broker::Limits {
-                max_frame_bytes: 65535,
+                max_frame_bytes: MAX_MESSAGE_SIZE,
                 io_chunk_bytes: slice,
                 max_queued_frames: bounded(number(c, b"RESOLVER_QUEUE_FRAMES", 8)?, 1, 64)?,
             },

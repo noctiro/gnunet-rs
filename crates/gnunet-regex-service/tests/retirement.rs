@@ -5,10 +5,6 @@ use gnunet_regex_service::{Admission, Core, Error, Limits, Times, Work};
 use gnunet_wire::official::regex::{Request, StringBytes};
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check action and receipt ordering at capacity"
-)]
 fn cancellation_releases_the_job_slot_only_after_its_own_receipt() -> Result<(), Error> {
     let request = Request::Search {
         string: StringBytes::new(b"anything")?,

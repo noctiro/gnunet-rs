@@ -52,16 +52,10 @@ pub enum Work<'id, Bytes> {
         binding: Binding<'id>,
         /// Actual official body kind to sign.
         kind: Kind,
-        /// Original exclusively owned typed-body encoding, erased on drop.
-        body: Bytes,
         /// Original authorized public signing key; no secret key is returned.
         public: PublicKey,
-        /// Original room member identifier selected for the signature.
+        /// Original room sender selected for this draft.
         sender: ShortHash,
-        /// Original DAG predecessor selected before signature work was admitted.
-        previous: Hash,
-        /// Original absolute microsecond signing timestamp.
-        timestamp: u64,
     },
     /// Request an actual scoped owned shared-key capability.
     #[cfg(feature = "alloc")]
@@ -88,6 +82,22 @@ pub enum Work<'id, Bytes> {
         valid_until: u64,
     },
 }
+impl<'id, Bytes> Work<'id, Bytes> {
+    /// Identifies the original operation and authority for any work kind.
+    pub const fn binding(&self) -> Binding<'id> {
+        match self {
+            Self::Wire { binding, .. } | Self::Sign { binding, .. } => *binding,
+            #[cfg(feature = "alloc")]
+            Self::SharedKey { binding }
+            | Self::EphemeralKey { binding, .. }
+            | Self::EpochRecord { binding, .. } => *binding,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) const SHARED_KEY_COMPLETION_EVENTS: usize = 3;
+
 impl<Bytes> fmt::Debug for Work<'_, Bytes> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MessengerWork([REDACTED], actual result pending)")
@@ -95,25 +105,55 @@ impl<Bytes> fmt::Debug for Work<'_, Bytes> {
 }
 /// One original SERVICE signing draft. Taking this value never consumes an
 /// already signed Wire job or any member/key-provider work in the same room.
-pub struct ServiceSignWork<'id, Bytes> {
+pub struct ServiceSignWork<'id> {
     /// Immutable original operation/source/member/message scope.
     pub binding: Binding<'id>,
     /// Actual official body kind to sign.
     pub kind: Kind,
-    /// Original exclusively owned typed body; no second payload copy is retained.
-    pub body: Bytes,
     /// Exact authorized public key snapshot.
     pub public: PublicKey,
-    /// Original room sender, predecessor and absolute timestamp.
+    /// Original room sender selected for this draft.
     pub sender: ShortHash,
-    /// Original DAG predecessor.
-    pub previous: Hash,
-    /// Original absolute signing timestamp.
-    pub timestamp: u64,
 }
-impl<Bytes> fmt::Debug for ServiceSignWork<'_, Bytes> {
+impl fmt::Debug for ServiceSignWork<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MessengerServiceSignWork([REDACTED], actual result pending)")
+    }
+}
+
+/// Caller-owned storage for signed originals and room history in an allocating service.
+#[cfg(feature = "alloc")]
+pub struct FixedHistoryBuffers<'id> {
+    frames: OriginalPool<'id, 'id>,
+    workspace: &'id mut [u8],
+    rooms: RoomHistoryStorage<'id>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'id> FixedHistoryBuffers<'id> {
+    /// Supply an empty frame pool, scratch for one incoming maximum frame and
+    /// the room history partitions. Remaining service tables use the allocator.
+    #[must_use]
+    pub const fn new(
+        frames: OriginalPool<'id, 'id>,
+        workspace: &'id mut [u8],
+        rooms: RoomHistoryStorage<'id>,
+    ) -> Self {
+        Self {
+            frames,
+            workspace,
+            rooms,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl fmt::Debug for FixedHistoryBuffers<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FixedHistoryBuffers")
+            .field("frame_pool", &self.frames)
+            .field("workspace_bytes", &self.workspace.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -280,11 +320,9 @@ impl<'id> Core<'id> {
         instance: &'id mut Instance,
         limits: Limits,
         profile: Profile,
-        pool: OriginalPool<'id, 'id>,
-        workspace: &'id mut [u8],
-        storage: RoomHistoryStorage<'id>,
+        buffers: FixedHistoryBuffers<'id>,
     ) -> Result<Self, Error> {
-        let frames = Self::fixed_frames(limits, pool, workspace)?;
+        let frames = Self::fixed_frames(limits, buffers.frames, buffers.workspace)?;
         Self::build(
             instance,
             Mode::Service,
@@ -292,7 +330,7 @@ impl<'id> Core<'id> {
             profile,
             CoreStorage::Heap {
                 frames,
-                history: Some(storage),
+                history: Some(buffers.rooms),
             },
         )
     }
@@ -300,8 +338,8 @@ impl<'id> Core<'id> {
 
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Use caller-owned buffers for SERVICE history, work, names and room state.
-    /// Take byte-bearing work through [`Self::take_work_into`] or
-    /// [`Self::take_service_signing_work_into`]. Epoch membership snapshots
+    /// Take byte-bearing work through [`Self::take_work_into`]. Signing
+    /// requests leave bytes in the work pool. Epoch membership snapshots
     /// share one caller-owned arena per room.
     ///
     /// # Errors
@@ -483,6 +521,25 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             .pop_front()
             .map(|event| event.bind(self.instance))
     }
+
+    /// Whether the event queue can accept the synchronous result of this work.
+    /// Use this before computing a signature or generating a key on the same
+    /// turn. Starting wire I/O or a record lookup needs no completion event yet.
+    /// This observes capacity; it neither reserves a slot nor validates a result.
+    pub fn can_complete_inline<Bytes>(&self, work: &Work<'id, Bytes>) -> bool {
+        let count = match work {
+            Work::Wire { .. } => 0,
+            Work::Sign { .. } => 1,
+            #[cfg(feature = "alloc")]
+            Work::EphemeralKey { .. } => 1,
+            #[cfg(feature = "alloc")]
+            Work::SharedKey { .. } => SHARED_KEY_COMPLETION_EVENTS,
+            #[cfg(feature = "alloc")]
+            Work::EpochRecord { .. } => 0,
+        };
+        self.reserve_events(count).is_ok()
+    }
+
     pub(crate) fn event_room(&self, slot: Slot) -> Room<'id> {
         self.instance.room_id(slot)
     }
@@ -960,58 +1017,37 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             |store, frame| store.take_into(frame, output),
         )
     }
-    /// Take only a prepared original signature draft from this SERVICE room.
-    /// Signed Wire work stays prepared and owned by Core until its original
-    /// local commit or normal generic transport work extraction.
-    #[cfg(feature = "alloc")]
+    /// Take only a prepared original signature request from this SERVICE room.
+    /// Unsigned and signed frame bytes remain in Core's original storage.
     pub fn take_service_signing_work(
         &mut self,
         room: Room<'id>,
-    ) -> Result<Option<ServiceSignWork<'id, OwnedBytes>>, Error> {
-        self.take_sign_matching(room, ByteStore::take_owned)
-    }
-
-    /// Take a prepared SERVICE signing draft into an exclusive caller buffer.
-    /// A busy or short slot leaves the original draft prepared for retry.
-    pub fn take_service_signing_work_into<'slot, 'buffer>(
-        &mut self,
-        room: Room<'id>,
-        output: &'slot ByteSlot<'buffer>,
-    ) -> Result<Option<ServiceSignWork<'id, BorrowedBytes<'slot, 'buffer>>>, Error> {
-        self.take_sign_matching(room, |store, frame| store.take_into(frame, output))
-    }
-
-    fn take_sign_matching<Bytes>(
-        &mut self,
-        room: Room<'id>,
-        take: impl FnOnce(&mut ByteStore<'id>, &mut Option<RetainedFrame>) -> Result<Bytes, Error>,
-    ) -> Result<Option<ServiceSignWork<'id, Bytes>>, Error> {
+    ) -> Result<Option<ServiceSignWork<'id>>, Error> {
         if self.mode != Mode::Service {
             return Err(Error::Permission);
         }
-        match self.take_work_matching(room, |job| matches!(job, Job::Sign { .. }), take)? {
+        let work = self.take_work_matching::<()>(
+            room,
+            |job| matches!(job, Job::Sign { .. }),
+            |_, _| Err(Fault::Conflict.into()),
+        )?;
+        match work {
             Some(Work::Sign {
                 binding,
                 kind,
-                body,
                 public,
                 sender,
-                previous,
-                timestamp,
             }) => Ok(Some(ServiceSignWork {
                 binding,
                 kind,
-                body,
                 public,
                 sender,
-                previous,
-                timestamp,
             })),
             None => Ok(None),
-            // No mutation or observer runs between selection and extraction.
             Some(_) => Err(Fault::Conflict.into()),
         }
     }
+
     fn take_work_matching<Bytes>(
         &mut self,
         room: Room<'id>,
@@ -1041,20 +1077,15 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 frame: take(&mut self.work, frame)?,
             },
             Job::Sign {
-                body,
                 kind,
                 public,
                 sender,
-                previous,
-                timestamp,
+                ..
             } => Work::Sign {
                 binding,
                 kind: *kind,
-                body: take(&mut self.work, body)?,
                 public: *public,
                 sender: *sender,
-                previous: *previous,
-                timestamp: *timestamp,
             },
             #[cfg(feature = "alloc")]
             Job::SharedKey => Work::SharedKey { binding },

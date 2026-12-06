@@ -81,18 +81,10 @@ async fn frame(stream: &mut Stream) -> Result<Zeroizing<Vec<u8>>, Failure> {
     stream.read_exact(&mut bytes[4..]).await?;
     Ok(bytes)
 }
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the actual mock response code"
-)]
 fn code(bytes: &[u8], expected: u32) -> Result<(), Failure> {
     assert!(matches!(Response::decode(bytes)?,Response::ResultCode{code} if code==expected));
     Ok(())
 }
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the actual mock update fields"
-)]
 fn update(bytes: &[u8], name: Option<&[u8]>, mock: &[u8; 36]) -> Result<(), Failure> {
     match Response::decode(bytes)? {
         Response::Update { name: actual, key } => {
@@ -150,10 +142,6 @@ async fn actor(path: PathBuf, mock: &[u8; 36]) -> Result<(), Failure> {
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The model asserts original callback and persistence receipts while propagating setup failures"
-)]
 fn actual_original_mq_durable_mock_inventory_order() -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

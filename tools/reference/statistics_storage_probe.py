@@ -30,9 +30,9 @@ def update(counter, flags):
     return frame(SET, struct.pack("!IQ", flags, counter[1]) + names(counter))
 
 
-def exchange(path, expected_pid, steps, transcript):
+def exchange(path, expected_pid, steps, transcript, *, timeout=TIMEOUT):
     """Retain actual bytes from the owned daemon within one socket deadline."""
-    deadline = time.monotonic() + TIMEOUT
+    deadline = time.monotonic() + timeout
     with socket.socket(socket.AF_UNIX) as peer:
         def check_deadline():
             remaining = deadline - time.monotonic()

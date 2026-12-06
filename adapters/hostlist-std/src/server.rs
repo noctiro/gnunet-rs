@@ -2,7 +2,7 @@
 use crate::{
     Error, Fault,
     http::{Counted, Counters, HttpLimits, IoLease, WireReport},
-    publication::View,
+    publication::{Representation, View},
 };
 use bytes::Bytes;
 use gnunet_service_runtime::clock::DeadlineGuard;
@@ -122,14 +122,18 @@ fn cors(builder: hyper::http::response::Builder) -> hyper::http::response::Build
         .header("Access-Control-Max-Age", "86400")
         .header("Connection", "close")
 }
-fn response(status: u16, bytes: Bytes, json: bool) -> Result<Response<Full<Bytes>>, Error> {
-    let builder = cors(Response::builder().status(status));
-    let builder = if json {
-        builder.header("Content-Type", "application/json")
-    } else {
-        builder.header("Content-Type", "application/octet-stream")
+fn response(
+    status: u16,
+    bytes: Bytes,
+    representation: Representation,
+) -> Result<Response<Full<Bytes>>, Error> {
+    let content_type = match representation {
+        Representation::Binary => "application/octet-stream",
+        Representation::Json => "application/json",
     };
-    Ok(builder.body(Full::new(bytes))?)
+    Ok(cors(Response::builder().status(status))
+        .header("Content-Type", content_type)
+        .body(Full::new(bytes))?)
 }
 async fn answer(
     mut request: Request<Incoming>,
@@ -141,11 +145,11 @@ async fn answer(
     lease.check()?;
     if request.method() == Method::OPTIONS {
         prepared.set(Some((None, 200)));
-        return response(200, Bytes::new(), false);
+        return response(200, Bytes::new(), Representation::Binary);
     }
     if request.method() != Method::GET {
         prepared.set(Some((None, 405)));
-        return response(405, Bytes::new(), false);
+        return response(405, Bytes::new(), Representation::Binary);
     }
     let mut frames = 0usize;
     loop {
@@ -158,17 +162,22 @@ async fn answer(
         }
         if frame.data_ref().is_some_and(|bytes| !bytes.is_empty()) {
             prepared.set(Some((None, 400)));
-            return response(400, Bytes::new(), false);
+            return response(400, Bytes::new(), Representation::Binary);
         }
         tokio::task::yield_now().await;
     }
     let now = clock.sample().map_err(Error::Clock)?.now.as_micros();
-    let publication = view
-        .borrow()
-        .as_ref()
-        .filter(|p| p.observed <= now && now < p.expires)
-        .cloned()
-        .ok_or(Fault::NotReady)?;
+    let representation = if request
+        .headers()
+        .get_all(hyper::header::ACCEPT)
+        .iter()
+        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"application/json"))
+    {
+        Representation::Json
+    } else {
+        Representation::Binary
+    };
+    let publication = view.select(representation, now).ok_or(Fault::NotReady)?;
     let mut hard = lease.bounds().hard();
     if publication.expires != u64::MAX {
         let bound = Instant::now()
@@ -177,18 +186,8 @@ async fn answer(
         hard = hard.min(bound);
     }
     lease.tighten(publication.expires, hard, publication.observed);
-    let json = request
-        .headers()
-        .get_all(hyper::header::ACCEPT)
-        .iter()
-        .any(|value| value.as_bytes().eq_ignore_ascii_case(b"application/json"));
-    let bytes = if json {
-        publication.json
-    } else {
-        publication.binary
-    };
     prepared.set(Some((Some(publication.revision), 200)));
-    response(200, bytes, json)
+    response(200, publication.bytes, representation)
 }
 impl Server {
     pub fn new(
@@ -297,7 +296,7 @@ impl Server {
                 return Poll::Ready(Ok(()));
             }
         }
-        if self.sessions.len() >= self.connections || self.view.borrow().is_none() {
+        if self.sessions.len() >= self.connections || self.view.revision().is_none() {
             return Poll::Pending;
         }
         for listener in &self.listeners {

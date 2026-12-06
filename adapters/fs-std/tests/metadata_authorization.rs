@@ -1,9 +1,5 @@
 //! Configuration restoration cannot recreate native execution authority.
 #![cfg(all(any(unix, windows), feature = "extraction"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native regressions compare restored authority, exact selections and real loader refusals"
-)]
 use gnunet_fs_host::{
     Control,
     extraction::{self, MetadataSettings, NativeMetadataAuthorization},

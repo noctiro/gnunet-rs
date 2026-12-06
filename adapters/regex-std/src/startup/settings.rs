@@ -1,7 +1,7 @@
 //! Native limits and admission policy shared by REGEX hosts.
 use crate::{
     Limits, core,
-    dht::NativeLimits,
+    dht::IpcLimits,
     driver::{self, Failure},
 };
 use gnunet_config::Configuration;
@@ -80,13 +80,13 @@ pub fn service_options(config: &Configuration) -> Result<ServiceOptions, Failure
     gnunet_service_runtime::service_options(config, b"regex", ShutdownMode::Immediate)
 }
 
-/// Derive the actual native DHT request/IO budgets from the same service owners.
+/// Derive DHT IPC limits from the same service owners.
 pub fn dht_limits(
     core: core::Limits,
     host: Limits,
     driver: driver::Limits,
-) -> Result<NativeLimits, Fault> {
-    Ok(NativeLimits {
+) -> Result<IpcLimits, Fault> {
+    Ok(IpcLimits {
         operations: driver.operations,
         bytes: core.retained_bytes,
         query_bytes: core.input_bytes.checked_add(1).ok_or(Fault::Overflow)?,
@@ -105,11 +105,11 @@ fn size(
     min: usize,
     max: usize,
 ) -> Result<usize, Failure> {
-    let value = if config.get(b"regex", key).is_some() {
-        usize::try_from(config.get_size(b"regex", key)?)?
-    } else {
-        default
-    };
+    let value = config
+        .get_optional_size(b"regex", key)?
+        .map(usize::try_from)
+        .transpose()?
+        .unwrap_or(default);
     if !(min..=max).contains(&value) {
         return Err(format!(
             "REGEX resource {} outside {min}..={max}",
@@ -120,11 +120,9 @@ fn size(
     Ok(value)
 }
 fn duration(config: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
-    let value = if config.get(b"regex", key).is_some() {
-        Duration::from_micros(config.get_time(b"regex", key)?)
-    } else {
-        default
-    };
+    let value = config
+        .get_optional_time(b"regex", key)?
+        .map_or(default, Duration::from_micros);
     if value.is_zero()
         || value > Duration::from_secs(86400)
         || tokio::time::Instant::now().checked_add(value).is_none()

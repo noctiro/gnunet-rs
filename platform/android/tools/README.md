@@ -28,41 +28,45 @@ Set `GNUNET_ANDROID_OUTPUT` to choose another output directory and
 `GNUNET_ANDROID_BUILD_JOBS` to choose positive Cargo/Gradle concurrency; its
 default is one. Logs and intermediate files remain in the output directory.
 
-Set `GNUNET_BOOTSTRAP_HELLO_DIR` to package explicitly selected local HELLO
-files. The [shared asset builder](../../../tools/ci/stage-bootstrap-hellos.sh)
-produces the indexed assets consumed by the SDK's opt-in installer.
+To include trusted peers, follow the [SDK bootstrap contract](../../sdk/README.md#bootstrap-hellos).
 
 ## Artifact checks
 
-The builder checks every declared JNI ELF architecture, Kotlin classes, JNI
-exports, static Rust ABI linkage and system-library dependencies. The 64-bit
-ELF load segments must support 16 KB pages. Packaged bootstrap assets must
-match the staged files byte for byte.
+CI adds `--check-image-products` to check the [system image binaries](../../../tools/xtask/node/README.md#stage-a-system-image-input)
+for each ABI with the same NDK toolchain.
 
-The local Maven repository uses the version of the workspace Rust SDK crate.
-Its AAR must be identical to the compiled release AAR. The builder verifies
-the publication coordinates and Kotlin standard library dependency in the
-POM and Gradle runtime variant before producing these files.
+The builder verifies ABI, JNI linkage, 16 KiB alignment for 64-bit ELF load
+segments, bundled resources and Maven runtime metadata. The Maven version
+follows the Rust SDK crate version.
 
 - `gnunet-node-android-maven.zip` contains the Maven repository under `maven/`,
   alongside `LICENSE` and `NOTICE.md`.
 - `gnunet-node-android.aar` contains the verified release variant.
 - `artifact.json` records the profile, Maven coordinate and SHA-256 of each artifact.
 
-Use `build-sdk.sh --verify-consumer` to build a standalone Java app against
-the verified ZIP. The app resolves the SDK only from the extracted Maven
-repository. The check confirms that the debug APK contains the Kotlin runtime
-and one uncompressed JNI library for each ABI in the SDK profile. The pinned
-Build Tools' `zipalign` verifies that the libraries start on 16 KiB boundaries
-in the final APK. [Android page size guidance](https://developer.android.com/guide/practices/page-sizes)
+Use `build-sdk.sh --verify-consumer` to build a Java app from the Maven ZIP and
+check that the APK carries the exact JNI libraries, uncompressed with
+[16 KiB alignment](https://developer.android.com/guide/practices/page-sizes).
+`--verify-consumer-runtime` also checks listening, port release and same-identity
+outbound restart on a managed x86_64 API 30 emulator. It requires the emulator,
+platform tools, system image and hardware acceleration. Retain both APKs,
+`consumer.json` and the JUnit report for replay. See the
+[release criteria](../../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
+for device checks.
 
-CI uses `--verify-consumer-runtime` to also install that app on a managed
-x86_64 Android API 30 emulator. Its test waits for the Rust node to bind TCP
-and UDP, requests a network rescan and shutdown, then starts another node in
-the same app state and checks that its peer identity is unchanged. This mode
-requires the SDK emulator and platform tools, hardware acceleration and the
-Android system image. Real-device qualification follows the
-[release criteria](../../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
+## Replay the CI evidence
 
-[Application integration](../README.md#add-the-sdk-to-an-app) ·
-[Android local Maven publishing](https://developer.android.com/build/publish-library/upload-library#local-repo)
+Download and extract `node-sdk-android` and `node-sdk-android-consumer` from
+the same [Android CI run](../../../.github/workflows/android-sdk.yml). Copy
+the consumer receipt SHA-256 from that job's summary. From the clean candidate
+checkout, replay the uploads with Python 3.11 or later and Git:
+
+```sh
+python3 -B platform/android/tools/replay_consumer.py \
+  --publication /path/to/node-sdk-android/artifact.json \
+  --evidence /path/to/node-sdk-android-consumer \
+  --revision "$candidate_commit" --receipt-sha256 "$ci_receipt_sha256"
+```
+
+Replay requires the runtime receipt and checks the retained results without
+building or running the app.

@@ -3,6 +3,7 @@ use crate::{
     options::{Action, Selection, Settings},
 };
 use gnunet_abd_client_host::{Bounds, EndpointSource};
+use gnunet_gnsrecord::{RecordData, RecordType};
 use gnunet_program_host::reporting::Reporter;
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_service_startup::StopSignals;
@@ -294,7 +295,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                 attribute,
                 policy,
                 expiration,
-                private,
+                flags,
             } => {
                 let identity = identity::lookup(
                     &mut control,
@@ -304,7 +305,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                     &ego,
                 )
                 .await?;
-                let record = buffers.parse(gnunet_gnsrecord::RecordType::ATTRIBUTE, &policy)?;
+                let record = buffers.parse(RecordType::ATTRIBUTE, &policy)?;
                 let expiry = crate::text::expiration(&expiration, false)?;
                 namestore::prepend(
                     &mut control,
@@ -313,22 +314,15 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                         .ok_or("missing original NAMESTORE selector")?,
                     identity.into_secret(),
                     &attribute,
-                    &record,
-                    gnunet_gnsrecord::RecordType::ATTRIBUTE,
-                    expiry,
-                    private,
+                    expiry.record(RecordType::ATTRIBUTE, flags, record),
                 )
                 .await?;
                 crate::output::write(&mut control, b"Adding successful.\n").await
             }
-            Action::SubjectStore {
-                ego,
-                record,
-                private,
-            } => {
-                let canonical = buffers.parse(gnunet_gnsrecord::RecordType::DELEGATE, &record)?;
+            Action::SubjectStore { ego, record, flags } => {
+                let canonical = buffers.parse(RecordType::DELEGATE, &record)?;
                 let credential = gnunet_abd::Credential::verify_record(
-                    &canonical,
+                    canonical,
                     control.time()?,
                     settings.name_bytes,
                     settings.text_bytes,
@@ -347,10 +341,6 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                         "signed import subject does not match the actual ego public key".into(),
                     );
                 }
-                let expiry = crate::text::Expiration {
-                    value: delegate.expiration_us,
-                    relative: false,
-                };
                 namestore::prepend(
                     &mut control,
                     sources
@@ -358,10 +348,12 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                         .ok_or("missing original NAMESTORE selector")?,
                     identity.into_secret(),
                     b"@",
-                    credential.bytes(),
-                    gnunet_gnsrecord::RecordType::DELEGATE,
-                    expiry,
-                    private,
+                    RecordData {
+                        expiration_time: delegate.expiration_us,
+                        record_type: RecordType::DELEGATE,
+                        flags,
+                        data: credential.bytes(),
+                    },
                 )
                 .await?;
                 crate::output::write(&mut control, b"Adding successful.\n").await
@@ -386,28 +378,24 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                 let secret = identity.into_secret();
                 let credential = gnunet_abd::issue(
                     &secret,
-                    subject,
-                    &attribute,
-                    subject_role.as_deref(),
-                    expiry.value,
+                    gnunet_abd::Grant {
+                        subject,
+                        issuer_attribute: &attribute,
+                        subject_attribute: subject_role.as_deref(),
+                        expiration_us: expiry.value,
+                    },
                     control.time()?,
                     settings.name_bytes,
                     settings.text_bytes,
                 )?;
                 drop(secret);
-                let mut formatted =
-                    buffers.format(gnunet_gnsrecord::RecordType::DELEGATE, credential.bytes())?;
+                let mut formatted = buffers.format(RecordType::DELEGATE, credential.bytes())?;
                 formatted.try_reserve_exact(1)?;
                 crate::output::record_line(&formatted)?;
                 formatted.push(b'\n');
                 crate::output::write(&mut control, &formatted).await
             }
-            Action::Collect {
-                ego,
-                issuer,
-                attribute,
-                direction,
-            } => {
+            Action::Collect { ego, scope } => {
                 let identity = identity::lookup(
                     &mut control,
                     sources
@@ -420,28 +408,22 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                     &mut control,
                     sources.abd.ok_or("missing original ABD selector")?,
                     identity.into_secret(),
-                    issuer,
-                    &attribute,
-                    direction,
+                    &scope,
                     &mut buffers,
                 )
                 .await
             }
             Action::Verify {
                 subject,
-                issuer,
-                attribute,
+                scope,
                 delegates,
-                direction,
             } => {
                 request::verify(
                     &mut control,
                     sources.abd.ok_or("missing original ABD selector")?,
                     subject,
-                    issuer,
-                    &attribute,
+                    &scope,
                     &delegates,
-                    direction,
                     &mut buffers,
                 )
                 .await

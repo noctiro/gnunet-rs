@@ -1,6 +1,6 @@
 //! Narrow Linux UAPI and original-fd boundary; no libgnunet or hidden runtime.
 use crate::{
-    failure::Failure,
+    failure::{Cause, Cleanup, Failure},
     options::{MAX_PACKET, Options},
 };
 use std::{
@@ -64,32 +64,25 @@ pub(super) fn close(fd: OwnedFd) -> io::Result<()> {
         Ok(())
     }
 }
-fn close_into(error: &mut Failure, stage: &'static str, fd: OwnedFd) {
-    if let Err(cause) = close(fd) {
-        error.add(stage, cause);
-    }
-}
 #[expect(
     unsafe_code,
     reason = "F_DUPFD_CLOEXEC returns one fresh descriptor above stdio; only that successful new fd is adopted once"
 )]
-fn lift(fd: OwnedFd) -> Result<OwnedFd, Failure> {
+fn lift(fd: OwnedFd, cleanup: &mut Cleanup) -> Result<OwnedFd, Cause> {
     if fd.as_raw_fd() >= 3 {
         return Ok(fd);
     }
     // SAFETY: the source is owned and F_DUPFD_CLOEXEC has an integer minimum argument.
     let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
     if raw < 0 {
-        let mut error = Failure::new("descriptor lift", io::Error::last_os_error());
-        close_into(&mut error, "unlifted descriptor close", fd);
-        return Err(error);
+        let primary = Cause::new("descriptor lift", io::Error::last_os_error());
+        return cleanup.after(Err(primary), "unlifted descriptor close", close(fd));
     }
     // SAFETY: fcntl returned one new fd with no other Rust owner.
     let duplicate = unsafe { OwnedFd::from_raw_fd(raw) };
     if let Err(cause) = close(fd) {
-        let mut error = Failure::new("unlifted descriptor close", cause);
-        close_into(&mut error, "lifted descriptor close", duplicate);
-        return Err(error);
+        let primary = Cause::new("unlifted descriptor close", cause);
+        return cleanup.after(Err(primary), "lifted descriptor close", close(duplicate));
     }
     Ok(duplicate)
 }
@@ -97,9 +90,9 @@ fn lift(fd: OwnedFd) -> Result<OwnedFd, Failure> {
     unsafe_code,
     reason = "libc::ifreq is a C scalar/union record for which zero is valid; all kernel inputs are explicitly initialized before use"
 )]
-fn request(name: &[u8]) -> Result<libc::ifreq, Failure> {
+fn request(name: &[u8]) -> Result<libc::ifreq, Cause> {
     if name.len() >= libc::IFNAMSIZ || name.contains(&0) {
-        return Err(Failure::invalid("interface", "invalid interface name"));
+        return Err(Cause::invalid("interface", "invalid interface name"));
     }
     // SAFETY: ifreq contains no Rust references/enums; zeroed scalar and pointer
     // representations are valid. The selected union member is written before ioctl.
@@ -118,10 +111,10 @@ fn ioctl(
     code: libc::c_ulong,
     request: &mut libc::ifreq,
     stage: &'static str,
-) -> Result<(), Failure> {
+) -> Result<(), Cause> {
     // SAFETY: selected code/ifreq ABI and writable lifetime are paired by callers below.
     if unsafe { libc::ioctl(fd.as_raw_fd(), code as _, request as *mut libc::ifreq) } < 0 {
-        Err(Failure::new(stage, io::Error::last_os_error()))
+        Err(Cause::new(stage, io::Error::last_os_error()))
     } else {
         Ok(())
     }
@@ -132,35 +125,27 @@ fn ioctl(
 )]
 fn control<T>(
     family: i32,
-    action: impl FnOnce(&OwnedFd) -> Result<T, Failure>,
-) -> Result<T, Failure> {
+    cleanup: &mut Cleanup,
+    action: impl FnOnce(&OwnedFd) -> Result<T, Cause>,
+) -> Result<T, Cause> {
     // SAFETY: constant AF_INET/AF_INET6 and datagram/CLOEXEC flags, no pointers.
     let raw = unsafe { libc::socket(family, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if raw < 0 {
-        return Err(Failure::new(
+        return Err(Cause::new(
             "interface control socket",
             io::Error::last_os_error(),
         ));
     }
     // SAFETY: successful socket returned a unique unowned descriptor.
-    let fd = lift(unsafe { OwnedFd::from_raw_fd(raw) })?;
+    let fd = lift(unsafe { OwnedFd::from_raw_fd(raw) }, cleanup)?;
     let result = action(&fd);
-    let closed = close(fd);
-    match (result, closed) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Ok(_), Err(cause)) => Err(Failure::new("control socket close", cause)),
-        (Err(mut error), Err(cause)) => {
-            error.add("control socket close", cause);
-            Err(error)
-        }
-        (Err(error), Ok(())) => Err(error),
-    }
+    cleanup.after(result, "control socket close", close(fd))
 }
 #[expect(
     unsafe_code,
     reason = "Successful kernel getter calls initialize the corresponding documented ifreq union member before each scalar read"
 )]
-fn flags_mtu(fd: &OwnedFd, name: &[u8], up: bool) -> Result<u32, Failure> {
+fn flags_mtu(fd: &OwnedFd, name: &[u8], up: bool) -> Result<u32, Cause> {
     if up {
         let mut req = request(name)?;
         ioctl(
@@ -178,9 +163,9 @@ fn flags_mtu(fd: &OwnedFd, name: &[u8], up: bool) -> Result<u32, Failure> {
     ioctl(fd, libc::SIOCGIFMTU as _, &mut req, "read actual MTU")?;
     // SAFETY: SIOCGIFMTU wrote ifru_mtu in this local record.
     let mtu = u32::try_from(unsafe { req.ifr_ifru.ifru_mtu })
-        .map_err(|_| Failure::invalid("MTU", "negative kernel MTU"))?;
+        .map_err(|_| Cause::invalid("MTU", "negative kernel MTU"))?;
     if mtu == 0 || mtu > MAX_PACKET as u32 {
-        return Err(Failure::invalid(
+        return Err(Cause::invalid(
             "MTU",
             "actual MTU cannot fit one official helper frame",
         ));
@@ -191,7 +176,7 @@ fn flags_mtu(fd: &OwnedFd, name: &[u8], up: bool) -> Result<u32, Failure> {
     unsafe_code,
     reason = "SIOCGIFINDEX initializes ifru_ifindex; exact libc in6_ifreq address/prefix/index storage is borrowed for one synchronous IPv6 ioctl"
 )]
-fn ipv6(fd: &OwnedFd, name: &[u8], address: std::net::Ipv6Addr, prefix: u8) -> Result<(), Failure> {
+fn ipv6(fd: &OwnedFd, name: &[u8], address: std::net::Ipv6Addr, prefix: u8) -> Result<(), Cause> {
     let mut req = request(name)?;
     ioctl(
         fd,
@@ -202,7 +187,7 @@ fn ipv6(fd: &OwnedFd, name: &[u8], address: std::net::Ipv6Addr, prefix: u8) -> R
     // SAFETY: the matching successful getter wrote the native index member.
     let index = unsafe { req.ifr_ifru.ifru_ifindex };
     if index <= 0 {
-        return Err(Failure::invalid(
+        return Err(Cause::invalid(
             "IPv6",
             "kernel returned invalid interface index",
         ));
@@ -224,7 +209,7 @@ fn ipv6(fd: &OwnedFd, name: &[u8], address: std::net::Ipv6Addr, prefix: u8) -> R
         )
     } < 0
     {
-        Err(Failure::new("set IPv6 address", io::Error::last_os_error()))
+        Err(Cause::new("set IPv6 address", io::Error::last_os_error()))
     } else {
         Ok(())
     }
@@ -234,7 +219,7 @@ fn ipv4(
     name: &[u8],
     address: std::net::Ipv4Addr,
     mask: std::net::Ipv4Addr,
-) -> Result<(), Failure> {
+) -> Result<(), Cause> {
     for (value, code, stage) in [
         (address, libc::SIOCSIFADDR, "set IPv4 address"),
         (mask, libc::SIOCSIFNETMASK, "set IPv4 netmask"),
@@ -250,15 +235,15 @@ fn ipv4(
     }
     Ok(())
 }
-pub(super) fn create(options: &Options) -> Result<Tun, Failure> {
+pub(super) fn create(options: &Options, cleanup: &mut Cleanup) -> Result<Tun, Cause> {
     let fd: OwnedFd = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open("/dev/net/tun")
-        .map_err(|error| Failure::new("open /dev/net/tun", error))?
+        .map_err(|error| Cause::new("open /dev/net/tun", error))?
         .into();
-    let fd = lift(fd)?;
+    let fd = lift(fd, cleanup)?;
     let result = (|| {
         let mut req = request(&options.name)?;
         // Atomic fresh creation: never attach/mutate an existing foreign TUN.
@@ -269,13 +254,13 @@ pub(super) fn create(options: &Options) -> Result<Tun, Failure> {
             .ifr_name
             .iter()
             .position(|byte| *byte == 0)
-            .ok_or_else(|| Failure::invalid("interface", "unterminated actual kernel name"))?;
+            .ok_or_else(|| Cause::invalid("interface", "unterminated actual kernel name"))?;
         let name: Vec<u8> = req.ifr_name[..used]
             .iter()
             .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))
             .collect();
         if name.is_empty() {
-            return Err(Failure::invalid("interface", "kernel returned empty name"));
+            return Err(Cause::invalid("interface", "kernel returned empty name"));
         }
         let family = if options.v4.is_some() || options.v6.is_none() {
             libc::AF_INET
@@ -283,7 +268,7 @@ pub(super) fn create(options: &Options) -> Result<Tun, Failure> {
             libc::AF_INET6
         };
         if let Some(mtu) = options.mtu {
-            control(family, |socket| {
+            control(family, cleanup, |socket| {
                 let mut req = request(&name)?;
                 req.ifr_ifru.ifru_mtu = mtu as libc::c_int;
                 ioctl(
@@ -295,27 +280,24 @@ pub(super) fn create(options: &Options) -> Result<Tun, Failure> {
             })?;
         }
         if let Some((address, prefix)) = options.v6 {
-            control(libc::AF_INET6, |socket| {
+            control(libc::AF_INET6, cleanup, |socket| {
                 ipv6(socket, &name, address, prefix)
             })?;
         }
-        let mtu = control(family, |socket| {
+        let mtu = control(family, cleanup, |socket| {
             if let Some((address, mask)) = options.v4 {
                 ipv4(socket, &name, address, mask)?;
             }
             flags_mtu(socket, &name, options.v4.is_some() || options.v6.is_some())
         })?;
         if options.v6.is_some() && mtu < 1280 {
-            return Err(Failure::invalid("MTU", "actual IPv6 MTU below1280"));
+            return Err(Cause::invalid("MTU", "actual IPv6 MTU below1280"));
         }
         Ok(mtu)
     })();
     match result {
         Ok(mtu) => Ok(Tun { fd, mtu }),
-        Err(mut error) => {
-            close_into(&mut error, "failed original TUN close", fd);
-            Err(error)
-        }
+        Err(primary) => cleanup.after(Err(primary), "failed original TUN close", close(fd)),
     }
 }
 #[expect(

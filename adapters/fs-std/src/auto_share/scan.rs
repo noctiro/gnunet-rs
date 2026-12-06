@@ -1,8 +1,16 @@
 //! Descriptor-anchored sorted stat trees. No file plaintext is read by a scan.
 use super::{Error, Stop};
-use crate::input_tree::{FrameSource, InputDir, Kind, SourceError, Stamp, stamp};
+use crate::{
+    FileIdentity,
+    input_tree::{FrameSource, InputDir, Kind, Selected, SourceError, Stamp, stamp},
+};
 use gnunet_crypto::Hash512State;
-use std::{fs::File, path::Path};
+use gnunet_native::filesystem::require_comparable_identity;
+use std::{ffi::OsStr, fs::File, path::PathBuf};
+
+#[cfg(all(test, unix))]
+mod tests;
+
 /// Finite source-enumeration bounds. Symlinks/special files are refused rather
 /// than followed; this prevents cycles and publishing outside the selected root.
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +64,8 @@ pub enum ScanError {
     Source(SourceError),
     /// Root/path changed around the scan.
     Changed,
+    /// The original state directory is reachable through the watched tree.
+    StateOverlap,
     /// Caller stopped between bounded native operations.
     Stopped,
     /// An explicit source/work/storage limit refused the scan.
@@ -66,6 +76,9 @@ impl std::fmt::Display for ScanError {
         match self {
             Self::Source(e) => e.fmt(f),
             Self::Changed => f.write_str("auto-share source changed during scan"),
+            Self::StateOverlap => {
+                f.write_str("auto-share source contains an alias of its state directory")
+            }
             Self::Stopped => f.write_str("auto-share scan stopped"),
             Self::Limit => f.write_str("auto-share scan limit exceeded"),
         }
@@ -102,6 +115,15 @@ pub(crate) struct Snapshot {
     pub objects: u64,
     pub bytes: u64,
 }
+pub(super) struct Selection {
+    pub entry: Entry,
+    pub source: Selected,
+}
+pub(super) struct Watch {
+    pub root: PathBuf,
+    pub root_id: FileIdentity,
+    pub state_id: FileIdentity,
+}
 struct Frame {
     source: FrameSource,
     next: usize,
@@ -113,8 +135,41 @@ fn cancelled(stop: &Stop) -> Result<(), ScanError> {
         Ok(())
     }
 }
-fn identity(a: Stamp, b: Stamp) -> bool {
-    a.kind == b.kind && a.identity == b.identity
+fn check_stamp(file: &File, expected: Stamp) -> Result<(), ScanError> {
+    if stamp(file)? != expected {
+        return Err(ScanError::Changed);
+    }
+    Ok(())
+}
+fn scan_directory(
+    file: File,
+    expected: Stamp,
+    limits: ScanLimits,
+    include: impl FnMut(&OsStr) -> bool,
+) -> Result<FrameSource, ScanError> {
+    let source = FrameSource::scan_including(
+        file,
+        limits.children,
+        limits.name_bytes,
+        limits.names_bytes,
+        include,
+    )?;
+    // The listing must describe the same generation the parent supplied to the hash.
+    if source.stamp != expected {
+        return Err(ScanError::Changed);
+    }
+    Ok(source)
+}
+
+fn reserved(name: &[u8]) -> bool {
+    const PREFIX: &[u8] = b".auto-share";
+    name.get(..PREFIX.len()).is_some_and(|prefix| {
+        if cfg!(windows) {
+            prefix.eq_ignore_ascii_case(PREFIX)
+        } else {
+            prefix == PREFIX
+        }
+    })
 }
 fn item(hash: &mut Hash512State, name: &[u8], stamp: Stamp) {
     hash.update(&(name.len() as u64).to_be_bytes());
@@ -133,8 +188,15 @@ fn tree(
     original: Stamp,
     limits: ScanLimits,
     stop: &Stop,
+    excluded_state: Option<FileIdentity>,
 ) -> Result<([u8; 64], u64, u64), ScanError> {
     cancelled(stop)?;
+    if let Some(state) = excluded_state {
+        require_comparable_identity(&file).map_err(SourceError::from)?;
+        if state == original.identity {
+            return Err(ScanError::StateOverlap);
+        }
+    }
     let mut hash = Hash512State::new();
     hash.update(b"gnunet-rs auto-share stat tree v2\0");
     original.hash(&mut hash);
@@ -151,12 +213,10 @@ fn tree(
         return Err(ScanError::Limit);
     }
     if original.kind == Kind::File {
-        if stamp(&file)? != original {
-            return Err(ScanError::Changed);
-        }
+        check_stamp(&file, original)?;
         return Ok((hash.finish(), objects, bytes));
     }
-    let first = FrameSource::scan(file, limits.children, limits.name_bytes, limits.names_bytes)?;
+    let first = scan_directory(file, original, limits, |_| true)?;
     let mut charged = first.names_bytes;
     let mut stack = Vec::new();
     stack
@@ -181,10 +241,13 @@ fn tree(
         let index = stack[last].next;
         stack[last].next += 1;
         let child = stack[last].source.open(index)?;
-        let observed = stamp(&child)?;
         let name = &stack[last].source.names[index];
-        if observed != name.stamp {
-            return Err(ScanError::Changed);
+        let observed = name.stamp;
+        if let Some(state) = excluded_state {
+            require_comparable_identity(&child).map_err(SourceError::from)?;
+            if state == observed.identity {
+                return Err(ScanError::StateOverlap);
+            }
         }
         item(
             &mut hash,
@@ -200,9 +263,7 @@ fn tree(
                 .checked_add(observed.bytes)
                 .filter(|n| *n <= limits.file_bytes)
                 .ok_or(ScanError::Limit)?;
-            if stamp(&child)? != observed {
-                return Err(ScanError::Changed);
-            }
+            check_stamp(&child, observed)?;
         } else {
             if stack.len() == limits.depth {
                 return Err(ScanError::Limit);
@@ -211,7 +272,15 @@ fn tree(
                 .names_bytes
                 .checked_sub(charged)
                 .ok_or(ScanError::Limit)?;
-            let source = FrameSource::scan(child, limits.children, limits.name_bytes, remaining)?;
+            let source = scan_directory(
+                child,
+                observed,
+                ScanLimits {
+                    names_bytes: remaining,
+                    ..limits
+                },
+                |_| true,
+            )?;
             charged = charged
                 .checked_add(source.names_bytes)
                 .ok_or(ScanError::Limit)?;
@@ -220,24 +289,38 @@ fn tree(
     }
     Ok((hash.finish(), objects, bytes))
 }
-pub(crate) fn observe(
-    root: &Path,
-    expected: crate::FileIdentity,
+pub(super) fn observe(
+    watch: &Watch,
     limits: ScanLimits,
     stop: &Stop,
 ) -> Result<Snapshot, ScanError> {
     cancelled(stop)?;
-    let input = InputDir::open(root)?;
+    let input = InputDir::open(&watch.root)?;
+    require_comparable_identity(input.descriptor()).map_err(SourceError::from)?;
     let original = stamp(input.descriptor())?;
-    if original.identity != expected {
+    if original.identity != watch.root_id {
         return Err(ScanError::Changed);
     }
-    let frame = FrameSource::scan(
+    let mut excluded = 0u64;
+    // Exclude the private state name before observing it. These names still
+    // consume the same enumeration budget as any other top-level entry.
+    let frame = scan_directory(
         input.descriptor().try_clone().map_err(SourceError::from)?,
-        limits.children,
-        limits.name_bytes,
-        limits.names_bytes,
+        original,
+        limits,
+        |name| {
+            if reserved(name.as_encoded_bytes()) {
+                excluded += 1;
+                false
+            } else {
+                true
+            }
+        },
     )?;
+    let object_budget = limits
+        .objects
+        .checked_sub(excluded)
+        .ok_or(ScanError::Limit)?;
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(frame.names.len())
@@ -247,17 +330,7 @@ pub(crate) fn observe(
     let mut output_names = 0usize;
     for (index, name) in frame.names.iter().enumerate() {
         cancelled(stop)?;
-        // C's private state and this independently marked Rust state are never part
-        // of published content. No C state body is opened/read/adopted.
         let local_name = gnunet_native::os_bytes::encode(&name.native);
-        if local_name.starts_with(b".auto-share")
-            || cfg!(windows)
-                && local_name
-                    .get(..b".auto-share".len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b".auto-share"))
-        {
-            continue;
-        }
         let child = frame.open(index)?;
         output_names = output_names
             .checked_add(local_name.len())
@@ -268,15 +341,13 @@ pub(crate) fn observe(
             .checked_sub(frame.names_bytes)
             .and_then(|n| n.checked_sub(output_names))
             .ok_or(ScanError::Limit)?;
-        available.objects = limits
-            .objects
-            .checked_sub(objects)
-            .ok_or(ScanError::Limit)?;
+        available.objects = object_budget.checked_sub(objects).ok_or(ScanError::Limit)?;
         available.file_bytes = limits
             .file_bytes
             .checked_sub(bytes)
             .ok_or(ScanError::Limit)?;
-        let (fingerprint, count, size) = tree(child, name.stamp, available, stop)?;
+        let (fingerprint, count, size) =
+            tree(child, name.stamp, available, stop, Some(watch.state_id))?;
         objects = objects.checked_add(count).ok_or(ScanError::Limit)?;
         bytes = bytes.checked_add(size).ok_or(ScanError::Limit)?;
         entries.push(Entry {
@@ -292,10 +363,8 @@ pub(crate) fn observe(
         });
     }
     frame.verify()?;
-    let named = InputDir::open(root)?;
-    if !identity(original, stamp(named.descriptor())?) || stamp(input.descriptor())? != original {
-        return Err(ScanError::Changed);
-    }
+    let named = InputDir::open(&watch.root)?;
+    check_stamp(named.descriptor(), original)?;
     Ok(Snapshot {
         entries,
         objects,
@@ -303,62 +372,71 @@ pub(crate) fn observe(
     })
 }
 
-/// Recheck one original top-level path without scanning all other subtrees.
+/// Recheck one top-level path and retain the source that produced its fingerprint.
 pub(super) fn single(
-    root: &Path,
-    expected: crate::FileIdentity,
+    watch: &Watch,
     name: &[u8],
     limits: ScanLimits,
     stop: &Stop,
-) -> Result<Entry, ScanError> {
+) -> Result<Selection, ScanError> {
     cancelled(stop)?;
-    let directory = InputDir::open(root)?;
-    if stamp(directory.descriptor())?.identity != expected {
+    if reserved(name) {
+        return Err(SourceError::Unsupported.into());
+    }
+    let directory = InputDir::open(&watch.root)?;
+    require_comparable_identity(directory.descriptor()).map_err(SourceError::from)?;
+    if stamp(directory.descriptor())?.identity != watch.root_id {
         return Err(ScanError::Changed);
     }
     let component = gnunet_native::os_bytes::decode(name).map_err(SourceError::from)?;
-    let file = directory.open_child(component.as_ref())?;
-    let observed = stamp(&file)?;
-    let (fingerprint, objects, bytes) = tree(file, observed, limits, stop)?;
-    let after = directory.open_child(component.as_ref())?;
-    let named = InputDir::open(root)?;
-    if stamp(&after)? != observed || stamp(named.descriptor())?.identity != expected {
+    let source = Selected::from_file(
+        watch.root.join(&*component),
+        directory.open_child(component.as_ref())?,
+    )?;
+    let observed = source.stamp();
+    let (fingerprint, objects, bytes) = tree(
+        source.descriptor().try_clone().map_err(SourceError::from)?,
+        observed,
+        limits,
+        stop,
+        Some(watch.state_id),
+    )?;
+    let named = InputDir::open(&watch.root)?;
+    if stamp(named.descriptor())?.identity != watch.root_id {
         return Err(ScanError::Changed);
     }
-    Ok(Entry {
-        name: copy(name)?,
-        fingerprint,
-        kind: if observed.kind == Kind::File {
-            EntryKind::File
-        } else {
-            EntryKind::Directory
+    let after = named.open_child(component.as_ref())?;
+    check_stamp(&after, observed)?;
+    source.verify()?;
+    Ok(Selection {
+        entry: Entry {
+            name: copy(name)?,
+            fingerprint,
+            kind: if observed.kind == Kind::File {
+                EntryKind::File
+            } else {
+                EntryKind::Directory
+            },
+            bytes,
+            objects,
         },
-        bytes,
-        objects,
+        source,
     })
 }
 /// Logical bytes of regular files in an owned prepared group; no payload body
 /// is read. This is not physical block/RSS accounting or a storage ACK.
 pub(super) fn owned_bytes(
-    path: &Path,
-    expected: crate::FileIdentity,
+    directory: &gnunet_native::filesystem::Directory,
     limits: ScanLimits,
     stop: &Stop,
 ) -> Result<u64, ScanError> {
-    let input = InputDir::open(path)?;
-    let original = stamp(input.descriptor())?;
-    if original.identity != expected {
-        return Err(ScanError::Changed);
-    }
+    let original = stamp(directory.as_file())?;
     let (_, _, bytes) = tree(
-        input.descriptor().try_clone().map_err(SourceError::from)?,
+        directory.as_file().try_clone().map_err(SourceError::from)?,
         original,
         limits,
         stop,
+        None,
     )?;
-    let named = InputDir::open(path)?;
-    if !identity(original, stamp(named.descriptor())?) {
-        return Err(ScanError::Changed);
-    }
     Ok(bytes)
 }

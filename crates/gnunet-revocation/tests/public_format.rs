@@ -6,10 +6,6 @@ use gnunet_revocation::{
 };
 use gnunet_types::Error;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "One public structural codec model uses fallible setup and assertions"
-)]
 fn original_public_certificate_framing_and_raw_status() -> Result<(), Error> {
     let zone = ZoneKey::new(ZoneKeyType::Edkey, [0x42; 32]);
     let nonces = core::array::from_fn::<_, NONCES, _>(|i| i as u64 + 7);

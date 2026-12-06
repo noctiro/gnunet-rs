@@ -1,15 +1,17 @@
 //! Bounded keyword/namespace searches over the actual local FS CLIENT port.
-//! No task or Resolver is created. The source factory supplies one dedicated
-//! endpoint source per query, in the same logical clock domain and deadline.
+//! No task or Resolver is created. Each query uses the original endpoint
+//! selection policy, clock domain and search deadline.
 //! Keyword hits are aggregated by URI with mandatory intersection and optional
 //! applicability counts. Namespace update labels create real subsequent queries
 //! in the same namespace; a bounded graph prevents cycles from spawning MQs.
 pub mod automatic;
 pub mod availability;
+pub mod download;
 pub mod observation;
 pub mod probe;
 pub mod proof;
 pub mod task;
+mod terms;
 use crate::ipc;
 use gnunet_fs::{
     Content, Location, Uri,
@@ -23,13 +25,15 @@ use gnunet_wire::official::fs::SEARCH_LOOPBACK_ONLY;
 use observation::{Pending, Staged};
 mod timing;
 use proof::{NamespaceSelection, Retained as RetainedProof};
-use std::sync::Arc;
 use std::{
     fmt,
     future::poll_fn,
     mem::size_of,
     slice::IterMut,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
 };
 use tokio::time::Instant;
@@ -52,7 +56,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            queries: 64,
+            queries: ManagedLimits::MAX_QUERIES,
             results: 1024,
             retained_bytes: 16 * 1024 * 1024,
             metadata_entries: 4096,
@@ -60,6 +64,35 @@ impl Default for Limits {
         }
     }
 }
+impl Limits {
+    const fn has_capacity(&self) -> bool {
+        self.queries != 0 && self.results != 0
+    }
+}
+
+/// Search limits for operations that provide their own query identities.
+#[derive(Clone, Copy)]
+pub(crate) struct ManagedLimits(Limits);
+impl ManagedLimits {
+    const MAX_QUERIES: usize = 64;
+
+    pub(crate) const fn new(limits: Limits) -> Option<Self> {
+        if limits.has_capacity() && limits.queries <= Self::MAX_QUERIES {
+            Some(Self(limits))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn get(self) -> Limits {
+        self.0
+    }
+
+    pub(crate) const fn identities() -> [Instance; Self::MAX_QUERIES] {
+        [const { Instance::new() }; Self::MAX_QUERIES]
+    }
+}
+
 /// Original operation policy shared by all query connections and update children.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -186,7 +219,7 @@ impl MetadataItem {
             mime: self.mime.as_deref(),
         }
     }
-    fn from_item(item: md::Item<'_>) -> Result<Self, Error> {
+    pub(crate) fn from_item(item: md::Item<'_>) -> Result<Self, Error> {
         Ok(Self {
             kind: item.kind,
             format: item.format,
@@ -202,14 +235,7 @@ impl MetadataItem {
             + self.mime.as_ref().map_or(0, Vec::len)
     }
     fn normalize(&mut self) {
-        if matches!(self.kind, 2 | 180) {
-            let length = md::c_prefix(&self.data).len();
-            for byte in &mut self.data[..length] {
-                if *byte == b'\\' {
-                    *byte = b'/';
-                }
-            }
-        }
+        md::normalize_filename_in_place(self.kind, &mut self.data);
     }
 }
 
@@ -226,6 +252,7 @@ pub struct ResultRecord {
     continuation: Option<QueryId>,
     proof: Option<RetainedProof>,
     probe_book: Option<usize>,
+    download: Weak<()>,
 }
 impl ResultRecord {
     /// Canonical complete URI bytes, excluding a final NUL.
@@ -241,6 +268,19 @@ impl ResultRecord {
     #[must_use]
     pub fn metadata(&self) -> &[MetadataItem] {
         &self.metadata
+    }
+    /// Whether this result already has a download ticket or running transfer.
+    #[must_use]
+    pub fn download_active(&self) -> bool {
+        self.download.strong_count() != 0
+    }
+    pub(crate) fn transfer_target(&self) -> Option<crate::network::FetchTarget> {
+        use crate::network::FetchTarget;
+        match self.identity {
+            Identity::Content(content) => Some(FetchTarget::Content(content)),
+            Identity::Location(location) => Some(FetchTarget::Location(location)),
+            _ => None,
+        }
     }
     /// Query connections whose authenticated records contributed to this URI.
     #[must_use]
@@ -291,10 +331,6 @@ pub struct QueryInfo<'a> {
 
 /// A real search event or one native progress step. There is no whole-search
 /// completion or negative lookup event: silence is not a service response.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Inline native progress preserves owned event/error provenance without a fallible allocation after acceptance"
-)]
 pub enum Step {
     /// First visible result after satisfying all mandatory terms, or a new SKS URI.
     Result {
@@ -324,8 +360,8 @@ pub enum Step {
     Native {
         /// Original query.
         query: QueryId,
-        /// Original native step, without a fabricated FS event.
-        step: ipc::Step,
+        /// Original observation from the query's connection or wait.
+        progress: ipc::Progress,
     },
     /// A query reached a terminal native/protocol failure. Other queries remain
     /// caller-driven; no successful empty result set is inferred.
@@ -410,28 +446,24 @@ struct Merge {
     extra_bytes: usize,
 }
 
-/// Caller-driven, fully retained multi-query search. F supplies one independent
-/// source for each query; it must preserve the caller's Resolver and clock domain.
+/// Caller-driven, fully retained multi-query search. The original selector
+/// supplies each query and associated transfer with the same clock and Resolver.
 /// This native search selects the GNUnet absolute-time source profile: clock
 /// values must be UTC microseconds as in service_runtime::clock::SystemClock,
 /// not an arbitrary monotonic origin. Expiry is filtered before raw seen commit.
 /// `identities` bounds lifetime query creation, including update descendants.
-pub struct Session<'id, F, const KNOWN: usize>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+pub struct Session<'id, const KNOWN: usize> {
     owner: OwnerStamp,
     identities: IterMut<'id, Instance>,
-    source: F,
-    clock: Option<Arc<dyn gnunet_service_runtime::clock::RuntimeClock>>,
+    source: ipc::EndpointSource,
     last_now: Option<AbsoluteTime>,
     time: Option<crate::time_limit::TimeLimit<ProtocolError>>,
-    origin: Instant,
     options: Options,
     queries: Vec<Query<'id, KNOWN>>,
     initial_queries: usize,
     results: Vec<ResultRecord>,
-    probe_books: Vec<availability::Book>,
+    probe_books: Vec<probe::Track>,
+    attachment: Option<Arc<()>>,
     mandatory: usize,
     retained: usize,
     cursor: usize,
@@ -444,17 +476,14 @@ where
     inflater: Inflate,
     closed: bool,
 }
-impl<'id, F, const KNOWN: usize> Session<'id, F, KNOWN>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+impl<'id, const KNOWN: usize> Session<'id, KNOWN> {
     /// Prepare actual queries without opening sockets. All mandatory/optional
     /// positions are preserved; identical decoded labels share one MQ and one
     /// verified hit satisfies all their identical positions.
     pub fn new(
         query: Uri<'_>,
         identities: &'id mut [Instance],
-        source: F,
+        source: ipc::EndpointSource,
         options: Options,
     ) -> Result<Self, Error> {
         Self::new_mode(query, identities, source, options, false)
@@ -465,7 +494,7 @@ where
     pub fn new_with_namespace_proof(
         query: Uri<'_>,
         identities: &'id mut [Instance],
-        source: F,
+        source: ipc::EndpointSource,
         options: Options,
     ) -> Result<Self, Error> {
         if !matches!(query, Uri::Namespace(_)) {
@@ -477,52 +506,48 @@ where
     fn new_mode(
         query: Uri<'_>,
         identities: &'id mut [Instance],
-        source: F,
+        source: ipc::EndpointSource,
         options: Options,
         capture_namespace_proof: bool,
     ) -> Result<Self, Error> {
         let origin = Instant::now();
-        if options.limits.queries == 0 || options.limits.results == 0 || identities.is_empty() {
+        if !options.limits.has_capacity() || identities.is_empty() {
             return Err(Error::Limit);
         }
-        let mut specs: Vec<Spec> = Vec::new();
-        let mut mandatory = 0_usize;
-        match query {
+        let (specs, mandatory) = match query {
             Uri::Keywords(keywords) => {
-                if keywords.len() > options.block.uri.max_keywords {
+                if keywords.len() > options.block.uri.max_keywords
+                    || keywords
+                        .iter()
+                        .any(|keyword| keyword.len() > options.block.max_label_bytes)
+                {
                     return Err(Error::Limit);
                 }
-                for keyword in keywords.iter() {
-                    if keyword.len() > options.block.max_label_bytes {
-                        return Err(Error::Limit);
-                    }
-                    let mut label = filled(keyword.len())?;
-                    keyword.write(&mut label)?;
-                    mandatory = mandatory
-                        .checked_add(usize::from(keyword.mandatory()))
-                        .ok_or(ProtocolError::Overflow)?;
-                    if let Some(spec) = specs.iter_mut().find(|spec| spec.label == label) {
-                        if keyword.mandatory() {
-                            spec.mandatory += 1;
-                        } else {
-                            spec.optional += 1;
-                        }
-                    } else {
-                        if specs.len() >= options.limits.queries || specs.len() >= identities.len()
-                        {
-                            return Err(Error::Limit);
-                        }
-                        reserve(&mut specs, 1)?;
-                        specs.push(Spec {
-                            label,
-                            namespace: None,
-                            mandatory: usize::from(keyword.mandatory()),
-                            optional: usize::from(!keyword.mandatory()),
-                        });
-                    }
+                let (groups, mandatory) = terms::group(
+                    keywords.iter().map(|word| (word, word.mandatory())),
+                    options.limits.queries.min(identities.len()),
+                    |a, b| a.bytes().eq(b.bytes()),
+                )
+                .map_err(|error| match error {
+                    ProtocolError::Capacity => Error::Limit,
+                    other => other.into(),
+                })?;
+                let mut specs = Vec::new();
+                reserve(&mut specs, groups.len())?;
+                for group in groups {
+                    let mut label = filled(group.label.len())?;
+                    group.label.write(&mut label)?;
+                    specs.push(Spec {
+                        label,
+                        namespace: None,
+                        mandatory: group.mandatory,
+                        optional: group.optional,
+                    });
                 }
+                (specs, mandatory)
             }
             Uri::Namespace(namespace) => {
+                let mut specs = Vec::new();
                 reserve(&mut specs, 1)?;
                 specs.push(Spec {
                     label: copy(namespace.identifier())?,
@@ -530,25 +555,24 @@ where
                     mandatory: 0,
                     optional: 0,
                 });
+                (specs, 0)
             }
             _ => return Err(ProtocolError::InvalidInput.into()),
-        }
-        if specs.len() > options.limits.queries || specs.len() > identities.len() {
-            return Err(Error::Limit);
-        }
+        };
+        let time =
+            crate::time_limit::TimeLimit::admit(source.clock(), options.deadline, origin, None)?;
         let mut session = Self {
             owner: OwnerStamp::new()?,
             identities: identities.iter_mut(),
             source,
-            clock: None,
             last_now: None,
-            time: None,
-            origin,
+            time: Some(time),
             options,
             queries: Vec::new(),
             initial_queries: specs.len(),
             results: Vec::new(),
             probe_books: Vec::new(),
+            attachment: None,
             mandatory,
             retained: 0,
             cursor: 0,
@@ -597,6 +621,11 @@ where
     fn owns_result(&self, id: ResultId) -> bool {
         id.1 == self.owner
     }
+    fn result_source(&mut self) -> Result<ipc::EndpointSource, Error> {
+        let endpoint = self.source.duplicate()?;
+        self.check_time()?;
+        Ok(endpoint)
+    }
     /// Retained result; foreign IDs are refused even if their index exists here.
     #[must_use]
     pub fn result(&self, id: ResultId) -> Option<&ResultRecord> {
@@ -643,8 +672,9 @@ where
         Ok(())
     }
     /// Cancel every dedicated query MQ. Detached probes remain caller-owned and
-    /// must be stopped or dropped separately. Continue closing query owners if one port refuses;
-    /// the first actual native cause is returned. No synthetic cancel is sent.
+    /// must be stopped or dropped separately. Result downloads lose their search
+    /// attachment; their independent transfers continue. The first actual native
+    /// cause is returned after closing all query owners.
     pub fn cancel(&mut self) -> Result<(), Error> {
         self.abort(ProtocolError::Cancelled)
     }
@@ -666,6 +696,7 @@ where
         self.closed = true;
         self.pending = None;
         self.time = None;
+        self.attachment = None;
         match first {
             Some(error) => Err(error.into()),
             None => Ok(()),
@@ -733,11 +764,14 @@ where
                             });
                             self.stage_pending()
                         }
-                        Ok(step) => {
-                            if matches!(step, ipc::Step::Finished) {
+                        Ok(ipc::Step::Progress(progress)) => {
+                            if matches!(progress, ipc::Progress::Finished) {
                                 self.queries[index].stopped = true;
                             }
-                            Ok(Staged::Step(Step::Native { query: id, step }))
+                            Ok(Staged::Step(Step::Native {
+                                query: id,
+                                progress,
+                            }))
                         }
                         Err(cause) => {
                             if self.queries[index].client.failure().is_some() {
@@ -781,16 +815,7 @@ where
             None => BlockContext::keyword(&spec.label, self.options.block)?,
         }
         .into_opener();
-        let source = (self.source)()?;
-        if self.time.is_none() {
-            self.clock = Some(source.clock());
-            self.time = Some(crate::time_limit::TimeLimit::admit(
-                source.clock(),
-                self.options.deadline,
-                self.origin,
-                None,
-            )?);
-        }
+        let source = self.source.duplicate()?;
         let mut parents = Vec::new();
         if let Some(parent) = parent {
             reserve(&mut parents, 1)?;
@@ -1072,6 +1097,7 @@ where
                 continuation,
                 proof,
                 probe_book: None,
+                download: Weak::new(),
             });
         }
         let result = &mut self.results[index];
@@ -1122,7 +1148,7 @@ fn merge_plan(
             if old.mime.is_none() && upgrades[slot].mime.is_none() {
                 upgrades[slot].mime = item.mime.take();
             }
-            upgrades[slot].utf8 |= old.format == Format::CString && item.format == Format::Utf8;
+            upgrades[slot].utf8 |= old.format.merge_duplicate(item.format) != old.format;
         } else if let Some(old) = additions
             .iter_mut()
             .find(|old| old.kind == item.kind && old.data == item.data)
@@ -1130,9 +1156,7 @@ fn merge_plan(
             if old.mime.is_none() {
                 old.mime = item.mime.take();
             }
-            if old.format == Format::CString && item.format == Format::Utf8 {
-                old.format = Format::Utf8;
-            }
+            old.format = old.format.merge_duplicate(item.format);
         } else {
             item.normalize();
             additions.push(item);
@@ -1241,15 +1265,10 @@ fn grow(output: &mut Vec<u8>, length: usize) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible search regressions assert authenticated matching and atomic admission"
-    )]
     use super::*;
     use gnunet_crypto::{EddsaPublicKey, gns::EdkeySecret};
     use gnunet_fs::{Keyword, Keywords, Namespace, ublock::Publisher};
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-    type Factory = fn() -> Result<ipc::EndpointSource, ipc::Error>;
 
     fn source() -> Result<ipc::EndpointSource, ipc::Error> {
         // Construction opens no socket; actual native driving is covered by
@@ -1298,7 +1317,7 @@ mod tests {
             .to_vec())
     }
     fn ingest<const N: usize>(
-        session: &mut Session<'_, Factory, N>,
+        session: &mut Session<'_, N>,
         query: QueryId,
         wire: &[u8],
     ) -> Result<Step, Error> {
@@ -1352,6 +1371,26 @@ mod tests {
     }
 
     #[test]
+    fn caller_supplied_session_accepts_more_than_managed_query_limit() -> TestResult {
+        let labels: Vec<_> = (1_u8..=65).map(|byte| [byte]).collect();
+        let terms = labels
+            .iter()
+            .map(|label| Keyword::new(label, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut identities = [const { Instance::new() }; 65];
+        let mut policy = options();
+        policy.limits.queries = identities.len();
+        let session = Session::<8>::new(
+            Uri::Keywords(Keywords::new(&terms)?),
+            &mut identities,
+            source()?,
+            policy,
+        )?;
+        assert_eq!(session.query_count(), terms.len());
+        Ok(())
+    }
+
+    #[test]
     fn real_keyword_hits_gate_mandatory_merge_metadata_and_refuse_atomically() -> TestResult {
         let terms = [
             Keyword::new(b"alpha", true)?,
@@ -1359,10 +1398,10 @@ mod tests {
             Keyword::new(b"gamma", false)?,
         ];
         let mut identities = core::array::from_fn::<_, 4, _>(|_| Instance::new());
-        let mut session = Session::<_, 8>::new(
+        let mut session = Session::<8>::new(
             Uri::Keywords(Keywords::new(&terms)?),
             &mut identities,
-            source as Factory,
+            source()?,
             options(),
         )?;
         let alpha = seal(
@@ -1451,16 +1490,16 @@ mod tests {
         let root = Namespace::new(EddsaPublicKey::from_bytes(secret.public_key()), b"root")?;
         let mut first_identities = [Instance::new()];
         let mut second_identities = [Instance::new()];
-        let mut first = Session::<_, 8>::new_with_namespace_proof(
+        let mut first = Session::<8>::new_with_namespace_proof(
             Uri::Namespace(root),
             &mut first_identities,
-            source as Factory,
+            source()?,
             options(),
         )?;
-        let mut second = Session::<_, 8>::new_with_namespace_proof(
+        let mut second = Session::<8>::new_with_namespace_proof(
             Uri::Namespace(root),
             &mut second_identities,
-            source as Factory,
+            source()?,
             options(),
         )?;
         let publisher = Publisher::namespace(&secret, b"root", ublock::Limits::default())?;
@@ -1509,12 +1548,8 @@ mod tests {
         let mut identities = core::array::from_fn::<_, 4, _>(|_| Instance::new());
         let mut policy = options();
         policy.limits.queries = 1;
-        let mut session = Session::<_, 8>::new(
-            Uri::Namespace(root),
-            &mut identities,
-            source as Factory,
-            policy,
-        )?;
+        let mut session =
+            Session::<8>::new(Uri::Namespace(root), &mut identities, source()?, policy)?;
         let first = seal(
             &Publisher::namespace(&secret, b"root", ublock::Limits::default())?,
             b"next",

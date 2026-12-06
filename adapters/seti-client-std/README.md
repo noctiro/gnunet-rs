@@ -30,8 +30,11 @@ still-live listen intent on a new epoch; earlier suggestions remain invalid.
 
 `Limits::result_layout` selects `Packed20` or `Aligned24` (the default is native).
 `Limits::element_type_order` selects network order or the native C producer's
-element type order. The adapter preserves the raw bytes and uses the configured
-format to decode them.
+element type order. `ResultRecord::element()` applies that byte order to element
+types. `ResultRecord::bytes()` returns the original frame, including on terminal
+results. `raw_element_type()` exposes the type field in network byte order,
+before applying the producer profile. `Incoming::context()` and
+`ResultRecord::element()` borrow from the original frame.
 
 Operation and suggestion storage grows within the configured limits. The client
 reserves space for each operation's local end before queuing its request. Large

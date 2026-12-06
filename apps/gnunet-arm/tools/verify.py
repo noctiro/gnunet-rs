@@ -7,14 +7,15 @@ before and after. No service owner or generic PROGRAM completion is inferred.
 """
 import argparse, hashlib, json, os, pathlib, subprocess, sys, time
 from _common import local_snapshot, require_disjoint_output, require_lint_contract, sha
-from normal_reference import load
+
 from checks import require_inventory, require_receipt, require_rust
 
 TOOLS=pathlib.Path(__file__).resolve().parents[3]/"tools"
 sys.dont_write_bytecode=True
-sys.path.insert(0,str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
+from arm_reference import load_with_builder_identity as load
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 
 def main():
     parser=argparse.ArgumentParser()
@@ -32,7 +33,7 @@ def main():
         if child.returncode:raise RuntimeError(label+' returned '+str(child.returncode)+': '+child.stderr.decode(errors='replace')[-1800:])
         return child.stdout.decode()
     def tooling_inputs():
-        return {str(path):sha(path) for path in [TOOLS/'cargo_artifacts.py',TOOLS/'rust_toolchain.py',repo/'rust-toolchain.toml']}
+        return {str(path):sha(path) for path in [ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE,repo/'rust-toolchain.toml']}
     def normal_inputs():
         receipt,inputs=load(args.reference,args.source,repo)
         for name in ['client','service']:
@@ -62,10 +63,10 @@ def main():
         binaries_built=CargoArtifacts(run('build',cargo+['build',*pinned,*common,'--bins','--message-format=json']))
         rust=binaries_built.binary('gnunet-arm',manifest)
         # The staging package contains a test-only forwarding helper binary.
-        # In the real workspace the existing arm-std helper owns this bin name.
+        # In the real workspace the existing arm-client-std helper owns this bin name.
         if not any(row['name']=='gnunet-arm-spawn-helper'and 'bin'in row['kind']for row in selected['targets']):
-            helper_build=run('build-helper',cargo+['build','--manifest-path',repo/'Cargo.toml','--offline','--locked','--package','gnunet-arm-host','--bin','gnunet-arm-spawn-helper','--message-format=json',*target])
-            helper=CargoArtifacts(helper_build).binary('gnunet-arm-spawn-helper',repo/'adapters/arm-std/Cargo.toml')
+            helper_build=run('build-helper',cargo+['build','--manifest-path',repo/'Cargo.toml','--offline','--locked','--package','gnunet-arm-client-host','--bin','gnunet-arm-spawn-helper','--message-format=json',*target])
+            helper=CargoArtifacts(helper_build).binary('gnunet-arm-spawn-helper',repo/'adapters/arm-client-std/Cargo.toml')
         else:
             helper=binaries_built.binary('gnunet-arm-spawn-helper',manifest)
         binaries={str(path):sha(path)for path in [rust,helper]};result['fresh_rust_binaries']=dict(binaries)

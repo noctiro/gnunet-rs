@@ -6,6 +6,7 @@ use gnunet_service_runtime::{
     readiness::ReadySlots,
 };
 use gnunet_types::Error;
+use gnunet_wire::official::fs::Response;
 use std::{alloc::Layout, num::NonZeroU32, task::Waker};
 
 type Link = Option<NonZeroU32>;
@@ -244,11 +245,35 @@ impl<'id> Clients<'id> {
         client: ClientId<'id>,
         frame: OwnedFrame,
     ) -> Result<(), Error> {
+        self.publish(client, |framed| {
+            framed
+                .enqueue_owned(frame, client.value(), Class::Ordinary)
+                .map_err(|failure| failure.reason)
+        })
+    }
+
+    pub(super) fn encode_response(
+        &mut self,
+        client: ClientId<'id>,
+        response: Response<'_>,
+    ) -> Result<(), Error> {
+        let len = response.encoded_len()?;
+        self.publish(client, |framed| {
+            framed
+                .send_queue()
+                .enqueue_encoded(len, client.value(), Class::Ordinary, |out| {
+                    response.encode(out)
+                })
+        })
+    }
+
+    fn publish(
+        &mut self,
+        client: ClientId<'id>,
+        enqueue: impl FnOnce(&mut Framed<u64>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let row = self.find(client).ok_or(Error::Stale)?;
-        self.rows[row]
-            .framed
-            .enqueue_owned(frame, client.value(), Class::Ordinary)
-            .map_err(|failure| failure.reason)?;
+        enqueue(&mut self.rows[row].framed)?;
         let slot = client.slot_index();
         self.slots.unpark(slot);
         self.ready.schedule(slot);

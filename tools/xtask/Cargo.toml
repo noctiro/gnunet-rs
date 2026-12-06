@@ -10,6 +10,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-serde_json = { workspace = true, features = ["std"] }
-gnunet-crypto.workspace = true
 gnunet-native.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+sha2.workspace = true

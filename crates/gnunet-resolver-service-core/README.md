@@ -1,8 +1,8 @@
 # Bounded Resolver daemon core
 
 `no_std` Resolver cache and lookup state machines. Hosts supply storage, time,
-DNS effects and connection lifetimes. [Service criteria](api-status.json) are
-machine-readable.
+DNS effects and connection lifetimes. See the [official source profile](official-profile.json)
+for pinned behavior and the [service criteria](api-status.json) for coverage.
 
 The transactional lookup owner uses the official request4/response5 codec.
 Datagram mode handles machine files, hosts and dynamic cache, search names,
@@ -25,7 +25,7 @@ Those slots hold generational keys relative to the paired byte pool. A record
 returned by lookup carries the original pool identity and refuses access
 through a foreign pool or after its objects have been reclaimed.
 
-Datagram starts keep their exact encoded packets in `Buffers::questions`,
+Datagram starts encode directly into `Buffers::questions`,
 separate from cache and reply payloads. Use `QuestionBuffers::fixed` or supply
 bounded growable slot and byte backing. `QuestionBuffers::slots_for` allows for
 every queued start plus a held lease; `QUERY_BYTES` is the maximum per question.
@@ -38,8 +38,10 @@ same logical capacities and no service authority. Transitions that need rollback
 copy issued client, lookup, cache and pool slots, live payload bytes, and pending
 effects to scratch, then swap storage on success. On error the original owner
 is unchanged; scratch may be dirty. Caller clocks, entropy draws and text
-conversion are not rolled back. A cache miss that needs no expiry or recency
-change reserves its name, packet, lookup and queue slot before publication.
+conversion are not rolled back. A cache miss without expiry or alias work
+reserves its name, packet, lookup and queue slot before publication. An exact
+name with no matching record type still updates recency. The owner applies
+these updates in original name and search suffix order after admission.
 
 Lookup slots hold separate deadline and creation lists. `next_wakeup` reads
 the first deadline directly. Equal deadlines follow creation order even when
@@ -114,9 +116,17 @@ current cache, the Resolver reserves the reply or AAAA start before it
 publishes rows or detaches the selected oldest buckets. It releases only
 those buckets' cache pins; previously queued replies keep their own pins.
 Preparation failure leaves the original rows, pins and effects unchanged.
-Packets that need to reclaim room before preparation, prune expired rows,
-or traverse CNAMEs use transaction scratch. CNAME hops are bounded; stub
-detachment uses the original request generation.
+For an Any lookup, a first A response with any resource record starts AAAA
+under the same lookup and deadline. A response with no records in any
+section goes straight to the cache reply. If the final answer must prune
+expired rows or follow a CNAME, scratch takes the prepared rows without
+repeating conversion. Packet admission also uses scratch when it must
+reclaim space before inserting rows.
+
+CNAME targets that need DNS get a fresh deadline. One hop budget applies
+to the whole IPC request, including cache hits, A/AAAA exchanges and retries
+after an upstream change. A direct answer is valid with no hops left;
+following another alias sends END for that request and retires its query.
 
 ## Host integration
 
@@ -128,8 +138,7 @@ The daemon core uses DNSPARSER/DNSSTUB; public FQDN helpers and native name
 service calls belong to the client API.
 
 The workspace integration uses relative workspace dependencies and the default
-`gnunet::resolver_service` export. The verifier writes all targets and diagnostics
-under its fresh output, pins Rust1.100.0, verifies the six-package feature-free
-production tree, and checks exact45 requirement/source anchors against the
-normalized `official-profile.json`. No removed application module is a current
-dependency.
+`gnunet::resolver_service` export. The verifier uses the
+[repository toolchain](../../rust-toolchain.toml), writes targets and diagnostics
+under its output directory, and checks the feature-free production tree and
+source anchors in `official-profile.json`.

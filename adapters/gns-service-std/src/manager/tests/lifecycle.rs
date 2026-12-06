@@ -117,6 +117,18 @@ impl Provider for Dependencies {
     }
 }
 
+impl crate::RefreshProvider for Dependencies {
+    type RefreshOperation = Dependency;
+
+    fn start_refresh(
+        &mut self,
+        _: crate::RefreshEffect<'_>,
+        _: Bounds,
+    ) -> Result<Dependency, Error> {
+        Err(Error::Unavailable)
+    }
+}
+
 fn observe(
     manager: &mut Manager<'_, Dependencies>,
     now: AbsoluteTime,
@@ -151,10 +163,6 @@ fn bounds() -> Result<Bounds, Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check ownership through delayed close and out-of-order deadlines"
-)]
 fn query_slot_stays_leased_through_native_retirement() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -275,10 +283,6 @@ impl Wake for WakeCount {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check targeted native and canonical polling"
-)]
 fn guard_only_turn_retains_the_targeted_value_wake() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -339,10 +343,6 @@ fn guard_only_turn_retains_the_targeted_value_wake() -> Result<(), Box<dyn std::
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check clock-free close and stale child wake isolation"
-)]
 fn retirement_keeps_progress_and_invalidates_the_old_waker()
 -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -428,10 +428,6 @@ fn retirement_keeps_progress_and_invalidates_the_old_waker()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check that a rejected remote candidate leaves the same GET ready"
-)]
 fn rejected_candidate_repolls_the_original_remote_get() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()

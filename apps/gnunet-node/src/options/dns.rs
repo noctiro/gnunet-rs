@@ -1,16 +1,20 @@
 //! Resolve one DNS policy at the foreground command boundary.
 use crate::Result;
-use gnunet_node_host::{MachineInputs, ResolverInputs, SystemDns, Upstreams};
+#[cfg(feature = "system-dns")]
+use gnunet_node_host::SystemDns;
+use gnunet_node_host::{MachineInputs, ResolverInputs, Upstreams};
 use std::net::SocketAddr;
 
 pub(super) enum Selection {
     Default,
+    #[cfg(feature = "system-dns")]
     System,
     Explicit(Upstreams),
     Disabled,
 }
 
 impl Selection {
+    #[cfg(feature = "system-dns")]
     pub(super) fn use_system(&mut self) -> Result<()> {
         self.set(Self::System, "--system-dns")
     }
@@ -31,6 +35,7 @@ impl Selection {
         match self {
             Self::Default => *self = Self::Explicit(Upstreams::new([endpoint])?),
             Self::Explicit(upstreams) => upstreams.insert(endpoint)?,
+            #[cfg(feature = "system-dns")]
             Self::System => return Err("--dns-server excludes --system-dns".into()),
             Self::Disabled => return Err("--dns-server excludes --no-dns".into()),
         }
@@ -39,7 +44,9 @@ impl Selection {
 
     pub(super) fn into_inputs(self) -> Result<ResolverInputs> {
         let endpoints = match self {
+            #[cfg(feature = "system-dns")]
             Self::System => return Ok(ResolverInputs::System(system_resolver()?)),
+            #[cfg(feature = "system-dns")]
             Self::Default if SystemDns::SUPPORTED => {
                 return Ok(ResolverInputs::System(system_resolver()?));
             }
@@ -53,6 +60,7 @@ impl Selection {
     }
 }
 
+#[cfg(feature = "system-dns")]
 fn system_resolver() -> std::io::Result<SystemDns> {
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),

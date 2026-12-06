@@ -43,6 +43,11 @@ pub use engine::*;
 pub use epoch::members::EpochMemberCell;
 pub use gnunet_messenger::{SensitiveBuffer, carrier, crypto, wire};
 pub use graph::{CommittedServiceOriginal, History, HistoryCell, HistoryWorkspace, MessageRef};
+pub use ingest::{ClientSend, PeerReceive};
+#[cfg(feature = "alloc")]
+pub use key_controls::AnnouncementTiming;
+#[cfg(feature = "alloc")]
+pub use outgoing::SendComposer;
 pub use room_history::{
     HistoryMaintenanceCell, HistoryNodeCell, RetainedCursor, RetainedId, RetainedPosition,
     RoomHistoryStorage,
@@ -73,7 +78,7 @@ pub use service::{
 pub use service::{ServiceBootstrapOriginal, ServiceDetachedAnswer};
 mod service_admission;
 pub use service_admission::{
-    ClientSend, EntryRoute, EntryStep, EntryTarget, LocalEntry, LocalRequest, LocalRoomAdmission,
+    EntryRoute, EntryStep, EntryTarget, LocalEntry, LocalRequest, LocalRoomAdmission,
     LocalRoomCommand, LocalRoomRequest, LocalSend, PeerHandshake, RemoteDoor, RoomCapabilities,
     ScopedLocalRoomRequest,
 };

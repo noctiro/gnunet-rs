@@ -9,9 +9,12 @@ license.workspace = true
 gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }
 gnunet-service-startup.workspace = true
-gnunet-core-host = { path = "../../adapters/core-std" }
+gnunet-core-host.workspace = true
 gnunet-service-runtime.workspace = true
 tokio = { workspace = true, features = ["rt", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+gnunet-core-host = { workspace = true, features = ["program"] }
 
 [lints]
 workspace = true

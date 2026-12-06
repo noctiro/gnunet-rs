@@ -3,10 +3,13 @@ use super::*;
 
 #[test]
 fn snapshot_refresh_preserves_retry_bounds_and_unresolved_memberships() -> Result<(), Error> {
-    let mut state = State::new(Configuration {
-        interfaces: 2,
-        ..Configuration::default()
-    })?;
+    let mut state = State::new(
+        Configuration {
+            interfaces: 2,
+            ..Configuration::default()
+        },
+        2,
+    )?;
     let original = Interface {
         source: "[fd00::7]:0".parse().map_err(|_| Error::Malformed)?,
         index: 7,
@@ -99,7 +102,7 @@ fn producer_profiles_verify_without_changing_the_observed_address() -> Result<()
 
 #[test]
 fn native_state_uses_the_platform_sockaddr_profile_without_socket_io() -> Result<(), Error> {
-    let mut state = State::new(Configuration::default())?;
+    let mut state = State::new(Configuration::default(), 2)?;
     let source = "192.0.2.7:1234".parse().map_err(|_| Error::Malformed)?;
     state.update(
         &[Interface {

@@ -214,7 +214,7 @@ fn replay_resident<'a, 'id>(
         return Err(Error::AttributionConflict);
     }
     if expected.length() != original.bytes().len()
-        || expected.digest() != gnunet_crypto::hash256(original.bytes())
+        || expected.digest() != gnunet_hash::hash256(original.bytes())
     {
         return Err(Fault::Authentication.into());
     }
@@ -405,10 +405,6 @@ mod request_history_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert replay selection from independent finalized metadata"
-    )]
     fn selects_originals_from_finalized_history_without_work_nodes() -> Result<(), Error> {
         let original = AcceptedFacts {
             hash: [1; 64],
@@ -473,10 +469,6 @@ mod request_history_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert retained history follows current deletion and authorization"
-    )]
     fn resident_tombstone_shadows_committed_original_and_reaches_committed_parent()
     -> Result<(), Error> {
         let original = AcceptedFacts {
@@ -599,10 +591,6 @@ mod request_history_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert exact replay originals and silent history denial"
-    )]
     fn signed_request_replays_deletion_links_only_with_member_history() -> Result<(), Error> {
         let mut instance = Instance::new();
         let mut core = structural_core(&mut instance)?;
@@ -708,10 +696,6 @@ mod request_history_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert the exact signed root and provenance of each pending leaf"
-    )]
     fn signed_request_only_exposes_pending_hashes_proved_by_deletion_links() -> Result<(), Error> {
         let mut instance = Instance::new();
         let mut core = structural_core(&mut instance)?;

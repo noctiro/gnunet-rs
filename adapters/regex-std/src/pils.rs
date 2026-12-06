@@ -4,7 +4,7 @@
 //! is bound to the exact current announcement and its original REGEX job. A
 //! result remains held until the original copied frame is quiescent. Canceling
 //! a wait future preserves that operation, result and partial native cursor.
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_pils::{
     HelloLimits, Profile,
     client::{Completion, Failure, Inbound, Instance, KeyTarget, OperationId},

@@ -10,7 +10,7 @@ mod scratch;
 mod storage;
 #[cfg(feature = "alloc")]
 pub use scratch::{PacketDecodeError, PacketScratch};
-use storage::{Borrowed, Storage};
+use storage::{Borrowed, ExpansionBudget, Storage};
 
 // MINFO can materialize an owner, two RDATA names and both names together.
 const MAX_EXPANDED_NAMES_PER_RECORD: usize = 5;
@@ -26,6 +26,12 @@ pub struct Query<'a> {
     pub class: u16,
 }
 impl<'a> Query<'a> {
+    const TYPE_AND_CLASS_LEN: usize = 2 * core::mem::size_of::<u16>();
+    pub(crate) const MIN_ENCODED_LEN: usize = Name::ROOT.wire_len() + Self::TYPE_AND_CLASS_LEN;
+
+    /// Maximum encoded size of an uncompressed question, excluding the DNS header.
+    pub const MAX_ENCODED_LEN: usize = MAX_WIRE_NAME_LENGTH + Self::TYPE_AND_CLASS_LEN;
+
     /// Empty placeholder for caller-owned object slots.
     pub const EMPTY: Self = Self {
         name: Name::ROOT,
@@ -34,7 +40,7 @@ impl<'a> Query<'a> {
     };
     /// Compute checked encoded byte length before any output mutation.
     pub const fn encoded_len(self) -> usize {
-        self.name.wire_len() + 4
+        self.name.wire_len() + Self::TYPE_AND_CLASS_LEN
     }
     /// Preflight and encode the complete value; errors preserve the complete output slice.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
@@ -147,7 +153,7 @@ impl<'i> Reader<'i> {
         self.read_query(a)
     }
 
-    /// Read a question, borrowing its original name unless it uses compression.
+    /// Read a question, borrowing its name when stored in one contiguous span.
     ///
     /// # Errors
     /// Invalid input or exhausted work/expansion space leave the cursor at the
@@ -339,13 +345,12 @@ impl<'i> Reader<'i> {
     /// Invalid names, truncated record fields or exhausted work leave the cursor
     /// at the record start. Type-specific RDATA constraints are not checked.
     pub fn skip_opaque_record(&mut self) -> Result<(), Error> {
-        const RECORD_HEADER_LEN: usize = 10;
         let start = self.pos;
         let result = (|| {
             self.skip_name()?;
             let end = self
                 .pos
-                .checked_add(RECORD_HEADER_LEN)
+                .checked_add(Record::FIXED_FIELDS_LEN)
                 .ok_or(Error::Overflow)?;
             if end > self.end {
                 return Err(Error::Truncated);
@@ -354,7 +359,11 @@ impl<'i> Reader<'i> {
                 return Err(Error::Truncated);
             };
             let len = usize::from(u16::from_be_bytes([a, b]));
-            self.take(RECORD_HEADER_LEN.checked_add(len).ok_or(Error::Overflow)?)?;
+            self.take(
+                Record::FIXED_FIELDS_LEN
+                    .checked_add(len)
+                    .ok_or(Error::Overflow)?,
+            )?;
             Ok(())
         })();
         if result.is_err() {
@@ -422,6 +431,10 @@ impl Counts {
         authority: 0,
         additional: 0,
     };
+
+    pub(crate) fn validate_slots(self, queries: usize, records: usize) -> Result<(), Error> {
+        Sections::from_counts(self)?.validate_slots(queries, records)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -452,8 +465,12 @@ impl Sections {
         // Every object needs at least a one-octet root name and fixed fields.
         let minimum = self
             .queries
-            .checked_mul(5)
-            .and_then(|n| self.records.checked_mul(11).and_then(|r| n.checked_add(r)))
+            .checked_mul(Query::MIN_ENCODED_LEN)
+            .and_then(|n| {
+                self.records
+                    .checked_mul(Record::MIN_ENCODED_LEN)
+                    .and_then(|r| n.checked_add(r))
+            })
             .and_then(|n| n.checked_add(HEADER_LEN))
             .ok_or(Error::Overflow)?;
         if minimum > input_len {
@@ -644,8 +661,9 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
         Self::parse_slots(input, now, a, queries, records, limits, None)
     }
 
-    /// Decode a bounded view that borrows uncompressed names, raw payloads and
-    /// trailing bytes from the input. Only expanded fields consume arena space.
+    /// Decode a bounded view that borrows contiguous names, raw payloads and
+    /// trailing bytes from the input. Fields assembled from multiple spans
+    /// consume arena space.
     /// The view cannot outlive either source; use [`Self::parse`] for a result
     /// that is independent of the receive buffer.
     pub fn parse_borrowed(
@@ -674,7 +692,9 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
     }
 
     /// Borrow the packet as in [`Self::parse_borrowed`] and capture its original
-    /// OPT control fields. Option bytes also borrow the input.
+    /// OPT control fields. Option bytes also borrow the input. The expanded
+    /// limit counts all decompressed and assembled fields, even when a
+    /// compressed name can borrow its bytes directly from the input.
     pub fn parse_borrowed_with_edns(
         input: &'a [u8],
         now: AbsoluteTime,
@@ -682,8 +702,10 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
         queries: &'s mut [Query<'a>],
         records: &'s mut [Record<'a>],
         limits: Limits,
+        expanded_limit: usize,
     ) -> Result<ParsedPacket<'s, 'a>, Error> {
-        Self::parse_edns(input, now, &mut Borrowed(a), queries, records, limits)
+        let mut storage = ExpansionBudget::expanded_fields(Borrowed(a), expanded_limit);
+        Self::parse_edns(input, now, &mut storage, queries, records, limits)
     }
 
     fn parse_edns<'i>(
@@ -757,6 +779,14 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
         }
         Ok(self.pack(now, out, n as u16)?.written)
     }
+
+    pub(crate) const fn packed_flags(self, truncated: bool) -> u16 {
+        let flags = Flags::from_bits_preserve(self.flags);
+        flags
+            .with_message_truncated(flags.message_truncated() || truncated)
+            .bits()
+    }
+
     /// Native section-prefix packing with corrected actual counts and TC. All
     /// object validation occurs before output changes, even for truncated objects.
     /// Validate all objects, then encode section prefixes with actual counts and explicit truncation status.
@@ -800,7 +830,7 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
         }
         let mut w = Write::new(out);
         w.bytes(&self.id);
-        w.u16(self.flags | if truncated { 0x0200 } else { 0 });
+        w.u16(self.packed_flags(truncated));
         for n in [
             counts.queries,
             counts.answers,

@@ -1,11 +1,7 @@
 //! Public framing, inventory, and scheduling tests.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "State assertions fail the model while setup errors propagate"
-)]
 
 use crate::*;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_hello::{AbsoluteTime, HelloBuilder, SignatureProfile};
 
 #[test]

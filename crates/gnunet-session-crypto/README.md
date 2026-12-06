@@ -1,26 +1,59 @@
-# GNUnet v0.29.1 session primitives
+# GNUnet session cryptography
 
-This crate supplies CORE and TRANSPORT cryptographic primitives:
-raw X25519 and legacy SHA512(DH), EdDSA/PKEY conversion, plain DHKEM(X25519,
-HKDF-SHA256)0x0020, standard split HKDF, incremental SHA512, HMAC-SHA512,
-XChaCha20Poly1305, CAKE role/transcript/record/sequence derivation, and persistent
-TCP AES256CTR plus its separate HMAC key. HPKE contexts and UDP AES256-GCM payload
-operations extend these primitives with their explicit source contracts below. It has no protocol admission, hidden
-RNG, clock, network, allocator, unsafe code or libgnunet production FFI.
+This `no_std` crate implements the session primitives used by GNUnet v0.29.1.
+Callers provide entropy, keys and buffers. The protocol service owns peer
+admission, sequence allocation, replay checks and rekeying.
 
-The existing repository supplies GNUnet purpose signatures, GNS PKEY/EDKEY
-blinding/signatures, the different legacy GNUnet HKDF and XSalsa20 secretbox. Those algorithms are retained as distinct constructions. In particular current
-CORE uses CAKE, rather than the historical AES+Twofish session exchange.
+## Cargo features
 
-[UPSTREAM.md](UPSTREAM.md) records algorithm and source contracts. The header
-[discovery tool](tools/inventory.py) inventories reference declarations and lexical
-consumers; those mappings are separate from external protocol requirements.
+The default build has no algorithms or normal dependencies. Select the features
+your protocol uses; for example, PILS enables only `exchange`.
 
-## Reproduce against an unchanged normal C utility library
+| Feature | Public operations | Includes |
+| --- | --- | --- |
+| `kdf` | Standard HKDF-SHA256 extract/expand and erased PRK | [Shared hash and key derivation](../gnunet-hash/README.md) |
+| `exchange` | Raw and hashed X25519, Edwards conversion, DHKEM 0x0020 | `kdf` |
+| `elligator` | Elligator2 representative mapping and DHKEM 0x0022 | `exchange` |
+| `aead` | Detached ChaCha20-Poly1305 and XChaCha20-Poly1305 | |
+| `gcm` | AES-256-GCM with a 12-byte nonce and 16-byte tag | |
+| `transcript` | Incremental SHA-512 and HMAC-SHA512 | Shared hash primitives |
+| `hpke` | X25519 Base/PSK contexts and one-shot operations | `exchange`, `aead` |
+| `cake` | CORE traffic secrets, sequence protection and record keys | `kdf`, `transcript`, `aead` |
+| `tcp` | TCP communicator AES-CTR stream and HMAC ratchet | `kdf` |
+| `udp` | UDP communicator key schedule and authenticated datagrams | `kdf`, `gcm` |
 
-Python3.9+, cached Rust1.100.0 dependencies and the two installed Rust targets
-`thumbv6m-none-eabi` / `thumbv7em-none-eabi` are sufficient. Supply the actual
-normal Meson build receipt, its unchanged source and dependency prefix:
+Combining `hpke` with `elligator` adds the representative-based setup API.
+Both AEAD families use the same borrowed `aead::Payload` type. The
+[algorithm and label mapping](UPSTREAM.md), [HPKE context contract](HPKE.md)
+and [UDP/GCM contract](GCM.md) describe their wire formats.
+
+## Buffer and key ownership
+
+Secret keys, DH values, PRKs, MAC pads and stream states have erased owners.
+Private-key serialization transfers erasure responsibility to the caller.
+AEAD opens authenticate before releasing plaintext. Authentication failure erases
+the destination range; a capacity error leaves it unchanged. In-place and
+separate input/output layouts use the same interface. IETF ChaCha reserves
+counter zero for the authenticator, and HKDF-SHA256 limits output to 8,160 bytes.
+
+CAKE record methods use the official empty AAD; lower-level AEAD methods take
+explicit AAD. An authenticated sequence still requires replay admission by the
+[CORE engine](../gnunet-core/README.md). [Backend erasure](DEPENDENCIES.md)
+describes the boundary between explicit Rust owners and dependency internals.
+
+## Verification
+
+Run the RFC and protocol vectors with the same features as the caller:
+
+```sh
+cargo test --locked -p gnunet-session-crypto --features exchange
+cargo test --locked -p gnunet-session-crypto --all-features
+```
+
+The three ignored comparisons require a fresh official C build. From this
+crate directory, run the utility comparison with Python 3.9+, cached Cargo
+dependencies and the [pinned Rust toolchain](../../rust-toolchain.toml)
+with the `thumbv6m-none-eabi` and `thumbv7em-none-eabi` targets installed:
 
 ```sh
 python3 tools/compare.py \
@@ -31,86 +64,12 @@ python3 tools/compare.py \
   --output /absolute/fresh-proof-output
 ```
 
-The runner rejects overlapping/existing output, validates the pinned revision,
-clean tracked C tree and normal util hash, extracts the compiler flags
-from normal Meson `compile_commands.json`, then builds its own small caller with
-O0 and O2. Both callers use the same already normally compiled C library; this
-does not claim two independently optimized utility libraries. CAKE/TCP recipes
-call the public C KDF, MAC and cipher APIs. The UDP key/nonce comparison
-extracts the unchanged `get_iv_key` body and macros from the pinned communicator,
-including its 12-byte nonce. ChaCha12 and sequence masking call libsodium APIs
-used by those C implementations.
+[HPKE](tools/hpke_verify.py) and [UDP/GCM](tools/gcm_verify.py) use the same
+arguments. Each verifier builds a candidate with all features in the output directory,
+compares its declared dependencies/features with the production manifest, and
+checks the named Rust/C comparisons and their negative controls. The checks
+exercise official utility functions and communicator crypto routines; service
+lifecycle acceptance belongs to the owning service.
 
-All generated Cargo manifests, locks, binaries, fixtures and logs go under the
-fresh output. The template is `Cargo.toml.in`; path dependencies are constructed
-from `--repository`. Workspace registry identities are checked; the new
-pinned dependency `chacha20=0.10.2` is additionally pinned by checksum in
-`reference/dependency.json`. No root lockfile or source is rewritten. Inputs,
-generated Rust sources and normal libraries are hashed before/after.
-
-The finite differential contains generated prime-subgroup/torsion mixtures,
-noncanonical/raw-coordinate aliases, invalid/low-order points, both scalar key
-families, C-random EdDSA encapsulations, independent Rust encapsulations
-accepted by C, HKDF lengths through8160/8161, SHA/HMAC block boundaries,
-AEAD lengths through65535, every tampered authenticated field, CAKE roles,
-BE sequence/counter extremes and split TCP writes. Each C helper profile is
-checked independently; C-random encapsulations are expected to differ between
-runs. Deterministic rows must also agree across helper profiles. The external
-oracle Rust test is ignored by default and is counted only when the runner
-actually supplies fresh normal-C observations. Default tests do not silently
-skip an absent oracle. Four negative controls alter fresh C outputs
-(DH, AEAD tag, CAKE secret and a missing row); each must fail the named actual
-Rust comparator test. The selected normal dependency graph is also checked for
-absence of std/alloc features, excluding host build/proc-macro dependencies.
-
-## Ownership and resource contract
-
-Secret scalars, DH values, PRKs, HMAC pads/digests, HChaCha state/subkeys,
-Poly1305 one-time keys and stream state have explicit erased owners. Secret
-owner types expose neither Clone nor Debug nor a general borrowed byte view. The official HPKE private-key persistence codec explicitly writes caller-owned
-secret bytes; its caller must erase that output. Caller
-inputs are still caller-owned: passing a Copy array by value cannot erase other
-copies retained by the caller. AEAD key-slice and UDP key-buffer users must erase
-their own copies. Exact-code compile failures and positive controls enforce
-Clone/Debug refusal using the Cargo-reported library. Compile-fail examples also enforce the exposed scalar
-ownership boundary; failure-path tests exercise partial entropy erasure,
-authentication rejection erasure and atomic codec capacity refusal.
-
-No claim is made that every compiler register/spill or all private arithmetic
-intermediates inside third-party constant-time implementations are erased. `zeroize` applies to explicit owners and dependency Drop implementations. The
-manual HChaCha orchestration avoids the non-erased temporary subkey in the
-RustCrypto XChaCha wrapper. X25519 uses dalek's constant-time borrowed-bit ladder
-to avoid its separate Copy Scalar intermediate. Neither change introduces
-another curve or private protocol.
-
-AEAD authenticates before decrypting. Session payloads can transform in place
-or write directly from immutable input to an equally sized destination.
-Authentication failure erases the destination, and length refusal leaves it
-unchanged. ChaCha processes full batches using its selected backend and erases
-the explicit batch keystream. The IETF payload bound includes counters
-1 through 2^32−1. HKDF over8160 bytes is
-rejected and erased. Public-key serialization capacity failures are atomic. These safe output policies differ from unspecified/retained C failed-output
-contents, which are never treated as valid outputs in the differential.
-
-`record_material` and generic AEAD methods accept caller-provided AAD. `seal_record` / `open_record` specifically use current official CAKE empty AAD. They do not include an epoch/header field. Callers must enforce sequence
-uniqueness, replay windows, epoch ratchets, association ownership and rekeying;
-a primitive returning an authenticated sequence is not a replay-admission
-result. Protocol admission belongs to the
-[CORE](../gnunet-core/README.md) and communicator engines.
-
-The `hpke` module supplies official X25519 and distinct typed Elligator Base/PSK
-contexts, sequential seal/open, default-X25519 one-shot encapsulation and
-private-key codecs. [HPKE.md](HPKE.md)
-records exact source behavior, safe output/ownership decompositions and the
-normal-library verifier `tools/hpke_verify.py`. Auth modes retain the source's
-explicit refusal.
-
-The `gcm` module supplies AES256-GCM nonce12/tag16 with mature GHASH, explicit
-length bounds and authentication before decryption. `udp` uses exactly empty
-AAD and the official KID/enc32||tag16||ciphertext payload layouts, without
-granting identity, replay, ACK or rekey authority. [GCM.md](GCM.md) and
-[GCM_API.md](GCM_API.md) describe the boundary. `tools/gcm_verify.py` checks
-literal NIST vectors and unchanged original UDP crypto/layout functions linked
-to normal libraries, including C acceptance of independent Rust outputs. Context and GCM owners receive additional precise trait/lifetime controls.
-[DEPENDENCIES.md](DEPENDENCIES.md) records the two GHASH backend dependencies
-and their explicit memory-erasure limits.
+The utility comparison also writes `inventory/consumers.json`, listing the
+upstream C call sites for declarations in the pinned public crypto header.

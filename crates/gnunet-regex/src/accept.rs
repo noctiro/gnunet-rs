@@ -12,7 +12,7 @@
 //! original-operation correlation, peer reachability nor admission to a service.
 
 use crate::Hash;
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 
 /// Exact packed official accepting-block byte length.

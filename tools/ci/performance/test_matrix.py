@@ -1,0 +1,263 @@
+"""Verify that selecting an isolated suite retains the same comparison cases."""
+import unittest
+
+from local_ipc import NAT_REPORTS, NATIVE_REPORTS
+from matrix import ARM_WORKLOADS, GNS_WORKLOADS, WORKLOADS, freebsd_matrix, freebsd_plans, matrix as host_matrix
+from peer_cases import TRANSPORTS
+
+
+LINUX = "linux-x64"
+MACOS = "macos-arm64"
+NATIVE_HOSTS = tuple(
+    {"name": target, "target": target, "runner": runner, "system": system, "machine": target.split("-")[0]}
+    for runner, system, target in (
+        (LINUX, "Linux", "x86_64-unknown-linux-gnu"),
+        ("linux-arm64", "Linux", "aarch64-unknown-linux-gnu"),
+        (MACOS, "Darwin", "aarch64-apple-darwin"),
+        ("macos-intel", "Darwin", "x86_64-apple-darwin"),
+    )
+)
+DESKTOP = {"include": [*NATIVE_HOSTS, {"name": "windows", "system": "Windows"}]}
+
+
+def matrix(workload):
+    return host_matrix(workload, DESKTOP)
+
+
+def selections(workload):
+    return {(job["runner"], job["suite"], report)
+            for job in matrix(workload)["include"] for report in job["reports"].split()}
+
+
+class Workloads(unittest.TestCase):
+    def test_all_covers_every_individually_selectable_case(self):
+        all_cases = selections("all")
+        self.assertEqual(all_cases, set.union(*(selections(name) for name in WORKLOADS if name != "all")))
+        jobs = matrix("all")["include"]
+        self.assertEqual(len(jobs), len({(job["name"], job["suite"]) for job in jobs}))
+
+    def test_allocation_only_does_not_select_native_timing(self):
+        for name in ("ipc-allocations", "fs-allocations"):
+            with self.subTest(name=name):
+                [job] = matrix(name)["include"]
+                self.assertTrue(job["heap"])
+                self.assertFalse(job["native"])
+
+    def test_identity_runs_with_native_ipc_using_the_namestore_reference_scope(self):
+        jobs = matrix("ipc")["include"]
+        self.assertEqual({job["scope"] for job in jobs}, {"performance-ipc", "performance-local-ipc"})
+        self.assertTrue(all("identity" in job["reports"].split() for job in jobs))
+        self.assertTrue(all("identity" not in job["reports"].split()
+                            for job in matrix("ipc-allocations")["include"]))
+
+    def test_watch_and_cli_comparisons_are_selected_for_native_ipc_only(self):
+        for job in matrix("ipc")["include"]:
+            self.assertIn("statistics-watch", job["reports"].split())
+            self.assertTrue(job["hyperfine"])
+        for job in matrix("ipc-allocations")["include"]:
+            self.assertNotIn("statistics-watch", job["reports"].split())
+            self.assertFalse(job["hyperfine"])
+
+    def test_nat_uses_the_same_linux_cases_alone_and_with_native_ipc(self):
+        [nat] = matrix("nat")["include"]
+        self.assertEqual((nat["runner"], nat["suite"], nat["scope"]), (LINUX, "ipc", "nat"))
+        self.assertEqual(nat["reports"].split(), list(NAT_REPORTS))
+        self.assertEqual(nat["reference_options"], "--with-nat")
+        self.assertTrue(nat["nat"])
+        self.assertFalse(nat["native"] or nat["heap"] or nat["hyperfine"])
+        for workload in ("ipc", "all"):
+            jobs = [job for job in matrix(workload)["include"] if job["suite"] == "ipc"]
+            [full] = [job for job in jobs if job["scope"] == "performance-ipc"]
+            self.assertTrue(full["nat"])
+            self.assertTrue(full["resolver"])
+            self.assertTrue({"--with-nat", "--with-resolver"} <= set(full["reference_options"].split()))
+            self.assertTrue(set(NAT_REPORTS) <= set(full["reports"].split()))
+            for job in jobs:
+                if job is not full:
+                    self.assertTrue(set(NAT_REPORTS).isdisjoint(job["reports"].split()))
+        self.assertEqual(freebsd_plans("nat"), ())
+
+    def test_core_and_cadet_payload_sizes_run_on_each_native_ipc_runner(self):
+        cases = {f"{owner}-local-{size}" for owner in ("core", "cadet") for size in ("small", "large")}
+        jobs = matrix("ipc")["include"]
+        self.assertEqual({job["target"] for job in jobs}, {host["target"] for host in NATIVE_HOSTS})
+        for job in jobs:
+            self.assertTrue(cases <= set(job["reports"].split()))
+        for job in matrix("ipc-allocations")["include"]:
+            self.assertTrue(cases.isdisjoint(job["reports"].split()))
+
+    def test_command_cases_run_on_each_native_runner(self):
+        for selection, reports in (
+            ("base32", ["base32-encode-64", "base32-decode-64", "base32-encode-1048577", "base32-decode-1048577"]),
+            ("ecc", ["ecc-1", "ecc-1024"]),
+        ):
+            with self.subTest(selection=selection):
+                jobs = matrix(selection)["include"]
+                self.assertCountEqual([(job["name"], job["runner"], job["target"]) for job in jobs],
+                                      [(host["name"], host["runner"], host["target"]) for host in NATIVE_HOSTS])
+                for job in jobs:
+                    self.assertTrue(job["hyperfine"])
+                    self.assertEqual(job["suite"], "cli")
+                    self.assertEqual(job["scope"], selection)
+                    self.assertEqual(job["reports"].split(), reports)
+        combined = [job for job in matrix("all")["include"] if job["suite"] == "cli"]
+        self.assertEqual(len(combined), len(NATIVE_HOSTS))
+        self.assertTrue(all(job["scope"] == "performance-cli" for job in combined))
+
+    def test_secondary_architectures_run_only_portable_suites(self):
+        for target in ("aarch64-unknown-linux-gnu", "x86_64-apple-darwin"):
+            with self.subTest(target=target):
+                jobs = {job["suite"]: job for job in matrix("all")["include"] if job["target"] == target}
+                self.assertEqual(jobs.keys(), {"cli", "fs", "ipc"})
+                ipc = jobs["ipc"]
+                self.assertEqual(ipc["scope"], "performance-local-ipc")
+                self.assertEqual(ipc["reports"].split(), list(NATIVE_REPORTS))
+                self.assertTrue(ipc["native"] and ipc["hyperfine"])
+                self.assertFalse(ipc["heap"] or ipc.get("nat") or ipc.get("peer_transport"))
+
+    def test_arm_modes_share_one_reference_scope_and_install_only_required_tools(self):
+        for profile in ARM_WORKLOADS:
+            with self.subTest(profile=profile):
+                [job] = matrix(profile)["include"]
+                self.assertEqual((job["runner"], job["scope"], job["reports"]), (LINUX, "arm", profile))
+                self.assertEqual(job["hyperfine"], profile == "arm-lifecycle")
+                self.assertFalse(job["heap"])
+        [combined] = [job for job in matrix("all")["include"] if job["suite"] == "arm"]
+        self.assertEqual(combined["reports"].split(), list(ARM_WORKLOADS))
+
+    def test_fs_content_shares_the_reference_scope_without_selecting_scans(self):
+        jobs = matrix("fs-content")["include"]
+        self.assertCountEqual([job["target"] for job in jobs], [host["target"] for host in NATIVE_HOSTS])
+        for job in jobs:
+            self.assertEqual(job["scope"], "fs-scan")
+            self.assertTrue(job["hyperfine"])
+            self.assertFalse(job["heap"])
+            self.assertEqual(job["reports"].split(), ["fs-content-1024", "fs-content-4194305"])
+
+    def test_fs_publish_adds_datastore_without_selecting_other_fs_cases(self):
+        jobs = matrix("fs-publish")["include"]
+        self.assertCountEqual([job["target"] for job in jobs], [host["target"] for host in NATIVE_HOSTS])
+        for job in jobs:
+            self.assertEqual(job["scope"], "fs-publish")
+            self.assertEqual(job["reports"].split(), ["fs-publish-1024", "fs-publish-4194305"])
+            self.assertFalse(job["hyperfine"] or job["heap"])
+
+    def test_fs_download_uses_a_common_reference_scope_on_native_runners(self):
+        jobs = matrix("fs-download")["include"]
+        self.assertCountEqual([job["target"] for job in jobs], [host["target"] for host in NATIVE_HOSTS])
+        for job in jobs:
+            self.assertEqual(job["scope"], "fs-download")
+            self.assertEqual(job["reports"].split(), ["fs-download-1024", "fs-download-4194305"])
+            self.assertFalse(job["hyperfine"] or job["heap"])
+        self.assertTrue(all(job["scope"] == "fs-native" for job in matrix("all")["include"] if job["suite"] == "fs"))
+
+    def test_peer_suites_select_isolated_transports_and_loads(self):
+        for transport in TRANSPORTS:
+            with self.subTest(transport=transport):
+                [job] = matrix(f"{transport}-peers")["include"]
+                self.assertEqual(job["runner"], LINUX)
+                self.assertEqual(job["scope"], f"peer-{transport}")
+                self.assertEqual(job["reference_options"], f"--with-peer-{transport}")
+                self.assertEqual(job["peer_transport"], transport)
+                self.assertEqual(job["reports"].split(), [f"peer-{transport}-latency", f"peer-{transport}-throughput"])
+
+    def test_paced_traffic_reuses_each_transports_reference_build(self):
+        for transport in TRANSPORTS:
+            with self.subTest(transport=transport):
+                [job] = matrix(f"{transport}-paced")["include"]
+                self.assertEqual(job["scope"], f"peer-{transport}")
+                self.assertEqual(job["peer_transport"], transport)
+                self.assertEqual(job["reports"].split(), [f"peer-{transport}-paced-{rate}" for rate in (500, 2_000, 8_000)])
+                self.assertTrue(job["native"])
+                self.assertFalse(job["heap"])
+
+    def test_mixed_peer_traffic_reuses_the_native_transport_actors(self):
+        for transport in TRANSPORTS:
+            with self.subTest(transport=transport):
+                [job] = matrix(f"{transport}-mixed")["include"]
+                self.assertEqual((job["runner"], job["scope"], job["peer_transport"]),
+                                 (LINUX, f"peer-{transport}", transport))
+                self.assertEqual(job["reports"], f"peer-{transport}-mixed")
+                self.assertTrue(job["native"])
+                self.assertFalse(job["heap"])
+
+    def test_gns_requests_hyperfine_for_the_public_clients(self):
+        [job] = matrix("gns-local")["include"]
+        self.assertEqual((job["suite"], job["scope"], job["reports"]), ("gns", "gns", "gns-local"))
+        self.assertTrue(job["hyperfine"])
+
+    def test_dht_writes_use_the_same_build_but_their_own_report(self):
+        [reads] = matrix("dht-cache")["include"]
+        [writes] = matrix("dht-put-get")["include"]
+        self.assertEqual((writes["runner"], writes["scope"], writes["suite"]), (LINUX, "dht", "dht"))
+        self.assertEqual(writes["scope"], reads["scope"])
+        self.assertEqual(writes["reports"], "dht-put-get-heap")
+
+    def test_delegated_gns_uses_the_same_deployment_without_hyperfine(self):
+        [delegated] = matrix("gns-delegated")["include"]
+        self.assertEqual(delegated["runner"], LINUX)
+        self.assertEqual((delegated["suite"], delegated["scope"], delegated["reports"]),
+                         ("gns", "gns", "gns-delegated"))
+        self.assertFalse(delegated["hyperfine"])
+        [combined] = [job for job in matrix("all")["include"] if job["suite"] == "gns"]
+        self.assertEqual(combined["reports"].split(), list(GNS_WORKLOADS))
+        self.assertTrue(combined["hyperfine"])
+
+    def test_freebsd_and_each_portable_host_select_the_same_native_reports(self):
+        for workload in WORKLOADS:
+            with self.subTest(workload=workload):
+                guests = {plan.suite: plan for plan in freebsd_plans(workload)}
+                jobs = matrix(workload)["include"]
+                for host in NATIVE_HOSTS:
+                    if host["runner"] != LINUX:
+                        native = {job["suite"]: job for job in jobs if job["target"] == host["target"]}
+                        self.assertEqual(guests.keys(), native.keys())
+                        for suite, guest in guests.items():
+                            self.assertEqual(list(guest.reports), native[suite]["reports"].split())
+                            self.assertEqual(list(guest.reference_options), native[suite]["reference_options"].split())
+                            self.assertEqual("hyperfine" in guest.tools, native[suite]["hyperfine"])
+
+    def test_freebsd_builds_and_installs_only_the_selected_prerequisites(self):
+        cases = {
+            "base32": (("--with-base32",), {"hyperfine"}),
+            "ecc": (("--with-ecc",), {"hyperfine"}),
+            "fs-scan": (("--with-fs-scan-benchmark",), {"hyperfine"}),
+            "fs-content": (("--with-fs-scan-benchmark",), {"hyperfine"}),
+            "fs-publish": (("--with-fs-scan-benchmark", "--with-datastore"), {"psutil"}),
+            "fs-download": (("--with-fs-download-benchmark", "--with-datastore"), {"psutil"}),
+        }
+        for workload, (options, tools) in cases.items():
+            with self.subTest(workload=workload):
+                [guest] = freebsd_plans(workload)
+                self.assertEqual(guest.reference_options, options)
+                self.assertEqual(set(guest.tools), tools)
+        [ipc] = freebsd_plans("ipc")
+        self.assertIn("--with-cadet", ipc.reference_options)
+        self.assertNotIn("--with-resolver", ipc.reference_options)
+        self.assertEqual(set(ipc.tools), {"hyperfine", "psutil"})
+        [combined_ipc, combined_fs, combined_cli] = freebsd_plans("all")
+        self.assertEqual(combined_ipc, ipc)
+        fs_options = {option for name, (options, _) in cases.items() if name.startswith("fs-") for option in options}
+        self.assertCountEqual(combined_fs.reference_options, fs_options)
+        self.assertEqual(set(combined_fs.tools), {"hyperfine", "psutil"})
+        self.assertEqual(combined_cli.reference_options, ("--with-base32", "--with-ecc"))
+        self.assertEqual(combined_cli.reports, freebsd_plans("base32")[0].reports + freebsd_plans("ecc")[0].reports)
+
+    def test_each_selected_suite_gets_its_own_job_on_each_freebsd_release(self):
+        hosts = [{"name": "freebsd-1", "system": "FreeBSD"}, {"name": "freebsd-2", "system": "FreeBSD"}]
+        desktop = {"include": [*hosts, {"name": "linux", "system": "Linux"}]}
+        all_jobs = freebsd_matrix("all", desktop)["include"]
+        self.assertCountEqual(all_jobs, [{**host, "suite": suite} for host in hosts for suite in ("ipc", "fs", "cli")])
+        self.assertEqual(freebsd_matrix("fs-publish", desktop)["include"],
+                         [{**host, "suite": "fs"} for host in hosts])
+        self.assertEqual(freebsd_matrix("ipc-allocations", desktop)["include"], [])
+        with self.assertRaisesRegex(ValueError, "no FreeBSD guest"):
+            freebsd_matrix("all", {"include": []})
+
+    def test_peer_allocations_select_both_transports_without_native_timing(self):
+        jobs = matrix("peer-allocations")["include"]
+        self.assertEqual([job["peer_transport"] for job in jobs], ["tcp", "udp"])
+        for job in jobs:
+            self.assertTrue(job["heap"])
+            self.assertFalse(job["native"])
+            self.assertEqual(job["reports"], f"{job['scope']}-allocations")

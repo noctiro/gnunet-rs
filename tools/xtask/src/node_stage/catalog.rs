@@ -1,5 +1,6 @@
 //! Native packages and their destinations in the staged prefix.
 use super::{Platform, Target};
+use crate::{cargo_selection::Features, profiles::cli};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Location {
@@ -21,10 +22,17 @@ impl Location {
 pub(super) struct Package {
     pub directory: &'static str,
     location: Location,
-    names: &'static [&'static str],
+    names: Names,
     extra: &'static [(&'static str, Location, Availability)],
-    pub features: Option<&'static str>,
+    features: Features<'static>,
     platform: Availability,
+}
+
+#[derive(Clone, Copy)]
+enum Names {
+    Directory,
+    Listed(&'static [&'static str]),
+    CliCommands,
 }
 
 #[derive(Clone, Copy)]
@@ -53,20 +61,20 @@ impl Package {
         Self {
             directory,
             location,
-            names: &[],
+            names: Names::Directory,
             extra: &[],
-            features: None,
+            features: Features::Default,
             platform: Availability::All,
         }
     }
 
     const fn names(mut self, names: &'static [&'static str]) -> Self {
-        self.names = names;
+        self.names = Names::Listed(names);
         self
     }
 
-    const fn features(mut self, features: &'static str) -> Self {
-        self.features = Some(features);
+    const fn add_features(mut self, features: &'static str) -> Self {
+        self.features = Features::Add(features);
         self
     }
 
@@ -80,21 +88,51 @@ impl Package {
         self
     }
 
-    pub(super) fn artifacts(
-        &self,
-        target: &Target,
-    ) -> impl Iterator<Item = (&'static str, Location)> {
-        let package_dir = self.directory.rsplit('/').next();
-        let default = package_dir.filter(|_| self.names.is_empty());
-        let extra = self.extra.iter().filter_map(|&(name, location, platform)| {
-            platform.supports(target).then_some((name, location))
-        });
-        default
+    pub(super) fn builds(&self, target: &Target) -> Vec<Selection> {
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let default = self.features;
+        let mut add = |features, name, location| {
+            groups.entry(features).or_default().push((name, location));
+        };
+        match self.names {
+            Names::Directory => {
+                if let Some(name) = self.directory.rsplit('/').next() {
+                    add(default, name, self.location);
+                }
+            }
+            Names::Listed(names) => {
+                for &name in names {
+                    add(default, name, self.location);
+                }
+            }
+            Names::CliCommands => {
+                for (name, group) in cli::binaries() {
+                    // The dispatcher exposes all commands. Each standalone CLI
+                    // only needs the group that owns its binary.
+                    add(group.map_or(default, Features::Only), name, self.location);
+                }
+            }
+        }
+        for &(name, location, platform) in self.extra {
+            if platform.supports(target) {
+                add(default, name, location);
+            }
+        }
+        groups
             .into_iter()
-            .chain(self.names.iter().copied())
-            .map(|name| (name, self.location))
-            .chain(extra)
+            .map(|(features, artifacts)| Selection {
+                directory: self.directory,
+                features,
+                artifacts,
+            })
+            .collect()
     }
+}
+
+pub(super) struct Selection {
+    pub directory: &'static str,
+    pub features: Features<'static>,
+    pub artifacts: Vec<(&'static str, Location)>,
 }
 
 const fn bin(directory: &'static str) -> Package {
@@ -113,33 +151,16 @@ const PACKAGES: &[Package] = &[
     bin("apps/gnunet-auto-share"),
     bin("apps/gnunet-base32"),
     bin("apps/gnunet-cadet"),
-    bin("apps/gnunet-cli").names(&[
-        "gnunet-cli",
-        "gnunet-did",
-        "gnunet-download",
-        "gnunet-fs",
-        "gnunet-identity",
-        "gnunet-namestore",
-        "gnunet-namestore-zonefile",
-        "gnunet-publish",
-        "gnunet-reclaim",
-        "gnunet-regex",
-        "gnunet-revocation",
-        "gnunet-search",
-        "gnunet-statistics",
-        "gnunet-transport",
-        "gnunet-unindex",
-        "gnunet-vpn",
-    ]),
+    Package {
+        names: Names::CliCommands,
+        ..bin("apps/gnunet-cli")
+    },
     bin("apps/gnunet-conversation").names(&["gnunet-conversation", "gnunet-conversation-test"]),
     bin("apps/gnunet-core"),
     bin("apps/gnunet-datastore"),
-    bin("apps/gnunet-dht").names(&[
-        "gnunet-dht-get",
-        "gnunet-dht-hello",
-        "gnunet-dht-monitor",
-        "gnunet-dht-put",
-    ]),
+    bin("apps/gnunet-dht").names(&["gnunet-dht-monitor", "gnunet-dht-put"]),
+    bin("apps/gnunet-dht-get"),
+    bin("apps/gnunet-dht-hello"),
     bin("apps/gnunet-directory"),
     bin("apps/gnunet-dns-monitor"),
     bin("apps/gnunet-dns-redirector"),
@@ -170,13 +191,14 @@ const PACKAGES: &[Package] = &[
         ("gnunet-cmds-helper", Location::Libexec, Availability::Linux),
     ]),
     bin("apps/gnunet-timeout"),
+    bin("apps/gnunet-transport-certificate-creation"),
     bin("apps/gnunet-uri"),
     bin("apps/gnunet-zoneimport"),
     bin("adapters/wfp-dns-std")
         .names(&["gnunet-dns-wfp-control"])
-        .features("operator-cli")
+        .add_features("operator-cli")
         .on(Availability::Windows),
-    libexec("adapters/arm-std")
+    libexec("adapters/arm-client-std")
         .names(&["gnunet-arm-spawn-helper"])
         .on(Availability::Unix),
     libexec("apps/gnunet-bcd"),
@@ -196,10 +218,11 @@ const PACKAGES: &[Package] = &[
         .names(&["gnunet-helper-audio-playback", "gnunet-helper-audio-record"]),
     libexec("apps/gnunet-helper-dns").on(Availability::Unix),
     libexec("apps/gnunet-helper-exit").on(Availability::Linux),
+    libexec("apps/gnunet-helper-fs-publish"),
     libexec("apps/gnunet-helper-nat-client"),
     libexec("apps/gnunet-helper-nat-server"),
     libexec("apps/gnunet-helper-vpn").on(Availability::Linux),
-    libexec("apps/gnunet-rest-server").features("oidc"),
+    libexec("apps/gnunet-rest-server").add_features("oidc"),
     libexec("apps/gnunet-service-abd"),
     libexec("apps/gnunet-service-arm"),
     libexec("apps/gnunet-service-cadet"),

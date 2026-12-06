@@ -21,7 +21,7 @@ mod registration;
 #[cfg(all(test, unix))]
 mod tests;
 pub use registration::{
-    Notification, OwnedNotification, Progress, Registration, RegistrationRequest,
+    NativeRetirement, Notification, OwnedNotification, Progress, Registration, RegistrationRequest,
 };
 mod auto;
 pub use auto::{AutoProgress, AutoQuery, AutoResult};

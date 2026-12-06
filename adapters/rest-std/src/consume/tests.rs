@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check decoded public IPC words; decoder errors remain test errors"
-)]
 use super::{ConsumeFailure, ConsumeProfile, ConsumeStatus};
 use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
 use gnunet_reclaim::ipc;

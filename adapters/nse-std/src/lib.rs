@@ -4,7 +4,7 @@
 mod egress;
 mod histogram;
 /// Actual raw8 proof persistence, OS fencing and explicit unknown recovery.
-pub mod proof;
+pub use gnunet_nse_proof_host as proof;
 /// Foreground official configuration and shared process resources.
 pub mod startup;
 /// Injected source-independent statistics driver/factory ports.
@@ -15,7 +15,7 @@ mod test_support;
 use egress::Egress;
 use gnunet_client_host::EndpointSource;
 use gnunet_core_client_host::{self as core, Client as CoreClient};
-use gnunet_crypto::pow;
+use gnunet_nse::crypto::ProofBlock;
 /// Original NSE domain statistics snapshot and exact ordinary metric names.
 pub use gnunet_nse::metrics::{METRIC_NAMES, Metrics};
 use gnunet_nse::owner::{self as pure, Alarm, PersistRequest, Retirement, Service, SignRequest};
@@ -270,7 +270,7 @@ pub struct Host<'a, const P: usize = 64, const S: usize = 32> {
     backend_fault: bool,
     persist: Option<PersistRequest<'a>>,
     persist_at: u64,
-    memory: Vec<pow::Block>,
+    memory: Vec<ProofBlock>,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
@@ -348,15 +348,9 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             return Err(ProtocolError::Conflict.into());
         }
         let subscription = ports.clock.subscribe().map_err(Error::Clock)?;
-        let proof_blocks = if config.work_bits.get() == 0 {
-            0
-        } else {
-            pow::MEMORY_BLOCKS
-        };
+        let proof_blocks = config.work_bits.memory_blocks();
         let mut memory = reserve(proof_blocks)?;
-        for _ in 0..proof_blocks {
-            memory.push(pow::Block::default());
-        }
+        memory.resize_with(proof_blocks, ProofBlock::default);
         let mut service = Service::new(instances.nse, config)?;
         let barrier = Some(service.begin_identity_change()?);
         let core = CoreClient::new(
@@ -674,9 +668,9 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 }
                 _ => {}
             },
-            core::Progress::Finished {
-                send, completion, ..
-            } => {
+            core::Progress::Finished(finished) => {
+                let (payload, completion) = finished.into_parts();
+                let send = payload.send();
                 if self
                     .egress
                     .finish(&mut self.service, send, completion.outcome)?

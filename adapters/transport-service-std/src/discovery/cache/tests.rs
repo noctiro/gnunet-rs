@@ -1,40 +1,19 @@
 use super::*;
-use crate::discovery::{HELLO_KEY, HELLO_SUBSYSTEM, URL_KEY, URL_SUBSYSTEM, record::Held};
-use gnunet_crypto::EddsaPrivateKey;
+use crate::discovery::record::Held;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_hello::{AbsoluteTime, HelloBuilder, MESSAGE_FIXED_LEN, SignatureCoverage};
 use gnunet_peerstore_client_host::{
     Client, EndpointSource, Epoch, Filter, Instance, Limits, Progress, RecordPhase,
     clock::{RuntimeClock, SystemClock},
     ipc::{Envelope, Record, Response},
 };
-use std::{
-    os::unix::fs::DirBuilderExt,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime},
+use gnunet_wire::official::peerstore::{
+    HELLO_KEY, HELLO_SUBSYSTEM, TRANSPORT_URL_KEY, TRANSPORT_URL_SUBSYSTEM,
 };
+use std::{sync::Arc, time::Duration};
 use tokio::{io::AsyncWriteExt, net::UnixListener};
 
 type Failure = Box<dyn std::error::Error>;
-
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Result<Self, Failure> {
-        let stamp = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)?
-            .as_nanos();
-        let path = PathBuf::from(format!("/tmp/gdc-{}-{stamp}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 async fn connect<'id>(client: &mut Client<'id>) -> Result<Epoch<'id>, Failure> {
     loop {
@@ -45,7 +24,7 @@ async fn connect<'id>(client: &mut Client<'id>) -> Result<Epoch<'id>, Failure> {
 }
 
 #[test]
-fn candidacy_survives_expiry_compaction_without_aliasing_cursors() -> Result<(), Failure> {
+fn discovery_visits_are_bounded_and_resume_after_cache_updates() -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -69,8 +48,8 @@ async fn retained_hello(unordered: bool) -> Result<(), Failure> {
     use crate::discovery::Limits as DiscoveryLimits;
     use gnunet_hello::SignatureProfile;
 
-    let directory = Directory::new()?;
-    let path = directory.0.join("peerstore");
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let path = directory.path().join("peerstore");
     let listener = UnixListener::bind(&path)?;
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
     let deadline = clock.sample()?.now.as_micros() + 5_000_000;
@@ -147,6 +126,7 @@ async fn retained_hello(unordered: bool) -> Result<(), Failure> {
     cache.insert(
         PeerId([3; 32]),
         address(b"tcp-busy")?,
+        10,
         20,
         Provenance::Url { operation, epoch },
     )?;
@@ -183,9 +163,72 @@ fn address(bytes: &[u8]) -> Result<NativeAddress<'_>, Error> {
     NativeAddress::from_bytes(bytes, 64)
 }
 
+fn visit_hello_with_late_promotion<'id>(
+    peer: PeerId,
+    url: Provenance<'id>,
+    hello: Provenance<'id>,
+) -> Result<(), Failure> {
+    let mut cache = Candidates::new(4, 32)?;
+    cache.insert(peer, address(b"x-old")?, 10, 20, hello)?;
+    cache.insert(peer, address(b"x-url")?, 10, 60, url)?;
+    cache.insert(peer, address(b"x-hello")?, 10, 60, hello)?;
+    cache.insert(peer, address(b"x-last")?, 10, 60, url)?;
+
+    let quantum = NonZeroUsize::new(2).ok_or("invalid visit quantum")?;
+    let prefix = cache.visit_hello(peer, 20, DiscoveryCursor::START, quantum, &mut |_| {
+        Err(Error::Conflict)
+    })?;
+    assert!(!prefix.finished && prefix.cursor != DiscoveryCursor::START);
+    assert!(cache.expire(20));
+    cache.insert(peer, address(b"x-url")?, 20, 40, hello)?;
+
+    let paused = cache.visit_hello(peer, 20, prefix.cursor, quantum, &mut |hint| {
+        assert_eq!(hint.address, b"x-hello");
+        Ok(VisitControl::Pause)
+    })?;
+    assert_eq!(paused, prefix);
+
+    let mut count = 0;
+    let resumed = cache.visit_hello(peer, 20, paused.cursor, quantum, &mut |hint| {
+        assert_eq!(hint.address, b"x-hello");
+        count += 1;
+        Ok(VisitControl::Continue)
+    })?;
+    assert_eq!(count, 1);
+    assert!(!resumed.finished && resumed.cursor != paused.cursor);
+    let finished = cache.visit_hello(peer, 20, resumed.cursor, quantum, &mut |hint| {
+        assert_eq!(
+            (hint.address, hint.expires, hint.provenance),
+            (b"x-url".as_slice(), 40, hello)
+        );
+        count += 1;
+        Ok(VisitControl::Continue)
+    })?;
+    assert_eq!(count, 2);
+    assert!(finished.finished && finished.cursor != resumed.cursor);
+
+    // Renewing a live observation must not add another visit to this pass.
+    cache.insert(peer, address(b"x-hello")?, 20, 80, hello)?;
+    let renewed = cache.visit_hello(peer, 20, finished.cursor, quantum, &mut |_| {
+        Err(Error::Conflict)
+    })?;
+    assert_eq!(renewed, finished);
+
+    // This HELLO expires while the URL still owns the same cache row.
+    cache.insert(peer, address(b"x-url")?, 40, 50, hello)?;
+    let revived = cache.visit_hello(peer, 40, finished.cursor, quantum, &mut |hint| {
+        assert_eq!((hint.address, hint.expires), (b"x-url".as_slice(), 50));
+        count += 1;
+        Ok(VisitControl::Continue)
+    })?;
+    assert_eq!(count, 3);
+    assert!(revived.finished && revived.cursor != finished.cursor);
+    Ok(())
+}
+
 async fn exercise() -> Result<(), Failure> {
-    let directory = Directory::new()?;
-    let path = directory.0.join("peerstore");
+    let directory = gnunet_test_fixtures::private_directory()?;
+    let path = directory.path().join("peerstore");
     let listener = UnixListener::bind(&path)?;
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
     let source = || EndpointSource::unix_with_clock(path.clone(), clock.clone());
@@ -194,8 +237,8 @@ async fn exercise() -> Result<(), Failure> {
     let other = PeerId([2; 32]);
     let url_filter = Filter {
         peer: Some(first.0),
-        subsystem: Some(URL_SUBSYSTEM),
-        key: Some(URL_KEY),
+        subsystem: Some(TRANSPORT_URL_SUBSYSTEM),
+        key: Some(TRANSPORT_URL_KEY),
     };
     let hello_filter = Filter {
         subsystem: Some(HELLO_SUBSYSTEM),
@@ -219,50 +262,59 @@ async fn exercise() -> Result<(), Failure> {
     };
     let (_monitor_socket, _) = listener.accept().await?;
 
+    visit_hello_with_late_promotion(first, url, hello)?;
     let mut cache = Candidates::new(3, 10)?;
-    cache.insert(first, address(b"x-a")?, 60, url)?;
-    cache.insert(other, address(b"x-a")?, 40, url)?;
-    cache.insert(first, address(b"x-b")?, 70, url)?;
+    cache.insert(first, address(b"x-a")?, 20, 60, url)?;
+    cache.insert(first, address(b"x-a")?, 20, 30, hello)?;
+    cache.insert(first, address(b"x-a")?, 20, 90, url)?;
+    cache.insert(other, address(b"x-a")?, 20, 40, url)?;
+    cache.insert(first, address(b"x-b")?, 20, 70, url)?;
     assert_eq!(
-        cache.insert(other, address(b"x-x")?, 75, url),
+        cache.insert(other, address(b"x-x")?, 20, 75, url),
         Err(IngestError::CacheFull)
     );
-    cache.insert(first, address(b"x-a")?, 30, hello)?;
-    cache.insert(first, address(b"x-a")?, 90, url)?;
     let candidate = cache.find(first, b"x-a").ok_or("missing renewed address")?;
     assert_eq!((candidate.expires, candidate.provenance), (90, url));
 
     let quantum = NonZeroUsize::new(2).ok_or("invalid visit quantum")?;
-    let paused = cache.visit(first, 20, 0, quantum, &mut |address| {
+    assert_eq!(
+        cache.visit(
+            first,
+            20,
+            DiscoveryCursor::from_position(1, 1),
+            quantum,
+            &mut |_| Err(Error::Conflict)
+        ),
+        Err(Error::InvalidInput)
+    );
+    let paused = cache.visit(first, 20, DiscoveryCursor::START, quantum, &mut |address| {
         Ok(if address == b"x-a" {
             VisitControl::Continue
         } else {
             VisitControl::Pause
         })
     })?;
-    assert!(paused.cursor > 0 && !paused.finished);
+    assert!(paused.cursor != DiscoveryCursor::START && !paused.finished);
     let mut hints = Vec::new();
-    let hello_visit = cache.visit_hello(first, 20, 0, quantum, &mut |hint| {
-        hints.push((hint.address.to_vec(), hint.expires, hint.provenance));
-        Ok(VisitControl::Continue)
-    })?;
+    let hello_visit =
+        cache.visit_hello(first, 20, DiscoveryCursor::START, quantum, &mut |hint| {
+            hints.push((hint.address.to_vec(), hint.expires, hint.provenance));
+            Ok(VisitControl::Continue)
+        })?;
     assert_eq!(hints, [(b"x-a".to_vec(), 30, hello)]);
     assert!(hello_visit.finished);
-    let expired_hello = cache.visit_hello(first, 30, 0, quantum, &mut |_| Err(Error::Conflict))?;
-    assert_eq!(
-        expired_hello,
-        Visit {
-            cursor: 0,
-            finished: true
-        }
-    );
+    let expired_hello =
+        cache.visit_hello(first, 30, DiscoveryCursor::START, quantum, &mut |_| {
+            Err(Error::Conflict)
+        })?;
+    assert_eq!(expired_hello, hello_visit);
 
     assert!(cache.expire(40));
     assert_eq!(
-        cache.insert(other, address(b"x-big")?, 80, url),
+        cache.insert(other, address(b"x-big")?, 40, 80, url),
         Err(IngestError::CacheFull)
     );
-    cache.insert(other, address(b"x-xx")?, 80, url)?;
+    cache.insert(other, address(b"x-xx")?, 40, 80, url)?;
     cache.remove_peer(other);
     assert!(cache.find(other, b"x-xx").is_none());
     let mut next = Vec::new();
@@ -271,14 +323,14 @@ async fn exercise() -> Result<(), Failure> {
         Ok(VisitControl::Continue)
     })?;
     assert_eq!(next, [b"x-b".to_vec()]);
-    assert!(resumed.finished && resumed.cursor > paused.cursor);
+    assert!(resumed.cursor != paused.cursor && resumed.finished);
 
     assert!(cache.expire(90));
-    cache.insert(first, address(b"x-next")?, 95, url)?;
+    cache.insert(first, address(b"x-next")?, 90, 95, url)?;
     let latest = cache.visit(first, 90, resumed.cursor, quantum, &mut |address| {
         assert_eq!(address, b"x-next");
         Ok(VisitControl::Continue)
     })?;
-    assert!(latest.finished && latest.cursor > resumed.cursor);
+    assert!(latest.cursor != resumed.cursor && latest.finished);
     Ok(())
 }

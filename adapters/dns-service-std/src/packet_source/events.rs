@@ -1,12 +1,17 @@
 //! Native output observations and original source retirement receipts.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 use super::FlowRetirement;
 #[cfg(target_os = "linux")]
 use super::TransparentRetirement;
 use super::input::{InputRefusal, OriginalInput};
 #[cfg(windows)]
 use super::{CaptureRetirement, WfpRetirement};
-use crate::{Error, core, transport::HelperExit};
+#[cfg(dns_output_cancel)]
+use crate::Error;
+use crate::core;
+#[cfg(dns_helper_source)]
+use crate::transport::HelperExit;
+#[cfg(feature = "tun-device")]
 use gnunet_tun_host::{Loss, LossCause};
 use std::io;
 
@@ -14,6 +19,7 @@ use std::io;
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Write {
     /// Positive local pipe prefix; whole framing is separate from TUN delivery.
+    #[cfg(dns_helper_source)]
     Pipe {
         /// Positive bytes accepted by the original local pipe.
         bytes: usize,
@@ -21,6 +27,7 @@ pub(crate) enum Write {
         complete: bool,
     },
     /// The native boundary accepted one whole packet, including Wintun ring submission.
+    #[cfg(feature = "tun-device")]
     Device {
         /// Raw IP extent accepted by this original native device boundary.
         bytes: usize,
@@ -39,24 +46,29 @@ pub(crate) enum Write {
         authorized: bool,
     },
     /// Original application-flow write and its callback loans completed.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     Flow,
 }
 impl Write {
     pub(crate) fn exposed(self) -> bool {
         match self {
-            Self::Pipe { bytes, .. } | Self::Device { bytes } => bytes != 0,
+            #[cfg(dns_helper_source)]
+            Self::Pipe { bytes, .. } => bytes != 0,
+            #[cfg(feature = "tun-device")]
+            Self::Device { bytes } => bytes != 0,
             #[cfg(target_os = "linux")]
             Self::Datagram { bytes } => bytes != 0,
             #[cfg(windows)]
             Self::Injection { bytes } | Self::Wfp { bytes, .. } => bytes != 0,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Self::Flow => true,
         }
     }
     pub(crate) fn complete(self) -> bool {
         match self {
+            #[cfg(dns_helper_source)]
             Self::Pipe { complete, .. } => complete,
+            #[cfg(feature = "tun-device")]
             Self::Device { .. } => true,
             #[cfg(target_os = "linux")]
             Self::Datagram { .. } => true,
@@ -68,7 +80,7 @@ impl Write {
                 authorized,
                 ..
             } => native_status >= 0 && authorized,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Self::Flow => true,
         }
     }
@@ -78,8 +90,10 @@ impl Write {
 #[non_exhaustive]
 pub enum Retirement {
     /// Complete native process exit and independent stop/wait errors.
+    #[cfg(dns_helper_source)]
     Helper(HelperExit),
     /// Native source loss/close; a void provider close is not a removal ACK.
+    #[cfg(feature = "tun-device")]
     Device(Loss),
     /// Transparent sockets released and original bypass-mark restoration observed.
     #[cfg(target_os = "linux")]
@@ -94,13 +108,14 @@ pub enum Retirement {
     #[cfg(windows)]
     Wfp(WfpRetirement),
     /// Application close requested and original callback loans retired.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     Flows(FlowRetirement),
 }
 impl Retirement {
     /// Whether this receipt contains an observed stop, wait, exit or device fault.
     pub fn has_failure(&self) -> bool {
         match self {
+            #[cfg(dns_helper_source)]
             Self::Helper(exit) => {
                 !exit.status.success()
                     || exit.forced
@@ -111,8 +126,9 @@ impl Retirement {
             Self::Capture(report) => report.has_failure(),
             #[cfg(windows)]
             Self::Wfp(report) => report.has_failure(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Self::Flows(report) => report.has_failure(),
+            #[cfg(feature = "tun-device")]
             Self::Device(loss) => {
                 loss.close_error.is_some() || !matches!(loss.cause, LossCause::Closed)
             }
@@ -138,6 +154,7 @@ pub(crate) enum SourceEvent<'id> {
         observation: Write,
     },
     /// One packet's native operation retired without a timely success claim.
+    #[cfg(dns_output_cancel)]
     OutputStopped {
         effect: core::Effect<'id>,
         exposure: PacketExposure,
@@ -145,12 +162,12 @@ pub(crate) enum SourceEvent<'id> {
         reason: Error,
     },
     /// One query or return route was refused; the source remains usable.
-    #[cfg(any(windows, target_os = "macos", target_os = "ios", target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", apple_dns_proxy))]
     Refused(Error),
     /// Only this original application flow stopped; the source remains usable.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     FlowStopped {
-        flow: gnunet_native::dns_proxy::FlowId,
+        flow: gnunet_apple_dns_proxy::FlowId,
         reason: Error,
     },
     /// One or more original Linux ingress observations were revoked.
@@ -176,6 +193,7 @@ pub(crate) enum SourceEvent<'id> {
     /// Original transport failed; it must be retired without replay.
     Failed(io::Error),
     /// Original process/device retirement or application callback disposal.
+    #[cfg(dns_ip_sources)]
     Retired(Retirement),
 }
 /// Local exposure observed when the original output is abandoned.
@@ -205,10 +223,10 @@ pub enum PacketExposure {
         authorized: bool,
     },
     /// An application-flow write awaits its original completion.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     FlowWritePending,
     /// A flow write completed after cancellation or its original deadline.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     FlowWriteAccepted,
 }
 #[derive(Clone, Copy, Debug)]
@@ -218,6 +236,8 @@ pub(crate) struct PendingOutput<'id> {
     pub total: usize,
 }
 pub(crate) enum OutputStop {
+    #[cfg(dns_output_cancel)]
     Requested,
+    #[cfg(dns_helper_source)]
     SourceRequired,
 }

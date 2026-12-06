@@ -6,7 +6,7 @@ use gnunet::{
         ipc::EndpointSource,
         jobs::{
             self, Event, Execution, State, Worker,
-            catalog::{Catalog, Directory, Kind, Policy},
+            catalog::{Catalog, Directory, Kind, Limits as CatalogLimits, Policy},
         },
     },
     types::AbsoluteTime,
@@ -470,7 +470,8 @@ pub(super) fn run(
             .parse()?,
         None => 2,
     };
-    let catalog = Catalog::open(args[0].as_ref(), Default::default())?;
+    let catalog_limits = CatalogLimits::default();
+    let catalog = Catalog::open(args[0].as_ref(), catalog_limits)?;
     let fs = EndpointSource::unix(Path::new(args[1].as_ref()).to_path_buf());
     let clock = fs.clock();
     let until = AbsoluteTime::from_micros(
@@ -488,7 +489,7 @@ pub(super) fn run(
         catalog,
         sources,
         jobs::Options {
-            max_jobs: 1024,
+            max_jobs: catalog_limits.max_entries,
             max_running,
             until,
             storage: Default::default(),

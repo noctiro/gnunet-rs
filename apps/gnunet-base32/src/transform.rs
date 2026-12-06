@@ -1,5 +1,5 @@
 use crate::{Cause, Problem, descriptors::Descriptor, spool::Spool};
-use gnunet_gnsrecord::{decode_base32, encode_base32};
+use gnunet_types::base32::{decode as decode_base32, encode as encode_base32};
 use std::{fmt, future::poll_fn, io, task::Poll};
 mod signals;
 use signals::Signals;

@@ -253,7 +253,7 @@ impl Ingresses {
     /// Refuses mismatched or stale receipts and failed lookups. Confirmed
     /// link loss revokes earlier admissions.
     pub fn finish_reply<'a>(
-        &'a mut self,
+        &mut self,
         admitted: &'a AdmittedDatagram,
         receipt: ProbeReceipt,
     ) -> io::Result<ReplyQualification<'a>> {
@@ -339,7 +339,7 @@ fn foreign() -> io::Error {
     )
 }
 
-fn retired() -> io::Error {
+pub(super) fn retired() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
         "original configured ingress was retired",
@@ -348,8 +348,9 @@ fn retired() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::{ReplySocket, link::LinkEvent, reply_binding};
     use super::{super::tests::vrf_fixture, *};
-    use std::{net::SocketAddr, num::NonZeroU32};
+    use std::{fs::File, net::SocketAddr, num::NonZeroU32};
 
     fn capture(ingress: &Ingresses) -> io::Result<UnqualifiedDatagram> {
         Ok(UnqualifiedDatagram {
@@ -407,6 +408,43 @@ mod tests {
             return Err(io::Error::other("a superseded reply attempt remained live"));
         }
         let _qualified = ingress.finish_reply(&admitted, checked(earlier, Instant::now()))?;
+        Ok(())
+    }
+
+    #[test]
+    fn observed_retirement_invalidates_a_prepared_reply() -> io::Result<()> {
+        let mut original = vrf_fixture()?;
+        let datagram = capture(&original)?;
+        let receipt = checked(original.probe_input(&datagram)?, Instant::now());
+        let admitted = original.admit(datagram, receipt)?;
+        let receipt = checked(original.probe_reply(&admitted)?, Instant::now());
+        let qualification = original.finish_reply(&admitted, receipt)?;
+        let (local, binding) = reply_binding(&admitted);
+        let prepared = ReplySocket {
+            // A non-socket fd exposes any unexpected attempt as ENOTSOCK.
+            socket: File::open("/dev/null")?.into(),
+            local,
+            namespace: original.namespace(),
+            source: Arc::clone(admitted.source()),
+            bound_ingress: binding.clone(),
+        };
+        if !prepared.route_matches(&admitted) {
+            return Err(io::Error::other(
+                "the prepared reply did not match its ingress",
+            ));
+        }
+        let event = LinkEvent::Deleted {
+            ifindex: binding.index().get(),
+        };
+        if !matches!(original.observe(event), super::super::Observation::Retired)
+            || qualification.ensure_fresh().is_ok()
+            || !matches!(prepared.send(qualification, &[0]), Err(error) if error.kind() == io::ErrorKind::InvalidInput)
+            || vrf_fixture()?.probe_reply(&admitted).is_ok()
+        {
+            return Err(io::Error::other(
+                "a retired reply retained submission authority",
+            ));
+        }
         Ok(())
     }
 

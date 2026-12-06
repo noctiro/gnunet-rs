@@ -185,10 +185,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions check exact selector order and final sequence arithmetic"
-    )]
     fn final_refill_keeps_live_collision_members_and_expires_only_old_sequences()
     -> Result<(), Error> {
         let last_grant = u32::MAX;

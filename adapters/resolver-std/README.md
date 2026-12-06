@@ -3,10 +3,8 @@
 This workspace adapter executes the GNUnet request4/response5
 service over native TCP and Unix streams where available. It uses the borrowed
 Resolver core, UDP DNSSTUB, DNS parser and explicit native IDNA backend.
-Embedded hosts can select a system-policy DNS provider. Native callback code
-is confined to that provider. The foreground
-binary has explicit narrowly scoped activation capture and fresh-process daemon
-separation; neither operation is hidden in the generic async host. The package introduces no protocol fields or official configuration keys.
+The optional `system-dns` feature connects the same service engine to the
+[operating-system resolver](../system-dns-std/README.md).
 
 [`gnunet-service-resolver`](../../apps/gnunet-service-resolver/README.md) is the
 standalone application. `examples/fixture.rs` drives the same host with supplied
@@ -25,42 +23,26 @@ substituted local process identity.
 Applications can poll `startup::serve_embedded` on their own Tokio runtime.
 `EmbeddedSettings` supplies explicit configuration, one `EmbeddedDns` source
 and the application's shared `RuntimeClock`. Datagram inputs carry machine
-files, numeric endpoints and an optional snapshots receiver. The caller owns
-readiness and shutdown. A previously
-requested stop skips binding. A stop during bound startup closes the original
-listeners and cancels any pending readiness future.
+files, numeric endpoints, a snapshots receiver and the UDP socket policy.
+The caller owns readiness and shutdown. A previously requested stop skips
+binding. A stop during bound startup closes the original listeners and cancels
+any pending readiness future.
 
 For live DNS, pass the receiver from `startup::upstream_updates()` in
 `EmbeddedDns::Datagram::updates`. A snapshot replaces the ordered upstream
 list, retires the old DNS sockets and clears dynamic DNS cache entries. An
 empty snapshot disables upstream queries. Existing lookups retain their
 original deadlines and get fresh DNS transactions when upstreams are available.
+An embedding can obtain `UpstreamChanges::snapshot_reader()` before passing
+the receiver to Resolver. It shares the registered startup endpoints in actual
+DNSSTUB order, then the latest live snapshot, including an explicit empty list.
 
-`EmbeddedDns::System` uses DNS-SD on macOS, the DNS Client on Windows, and
-the system name service on Linux and FreeBSD. The system owns DNS policy. The
-adapter sends A, AAAA and PTR results over normal
-RESOLVER IPC and omits IPv6 addresses that require a scope. Each question
-admits up to 32 answers. System DNS requires an unprotected socket policy.
-On macOS, intermediate DNS-SD records can end a batch but do not settle a
-lookup before a requested record or a native negative answer arrives.
-[Apple DNS-SD](https://developer.apple.com/documentation/dnssd/dnsservicequeryrecord(_:_:_:_:_:_:_:_:)) ·
-[Windows DNS Client](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsqueryex) ·
-[Linux getaddrinfo](https://man7.org/linux/man-pages/man3/getaddrinfo.3.html) ·
-[FreeBSD getaddrinfo](https://man.freebsd.org/cgi/man.cgi?query=getaddrinfo&sektion=3)
-
-Linux and FreeBSD run each blocking name-service query in a child under the
-node's service identity. `SystemDns::for_worker` selects a trusted absolute executable.
-That executable dispatches `SYSTEM_DNS_WORKER_ARGUMENT` to
-`serve_system_dns_worker` before starting its runtime. `gnunet-node` supplies
-this entry itself. Private pipes carry one bounded RESOLVER request and its
-responses. The original parent-death signal covers process exit.
-
-Timeout, IPC disconnect and shutdown request cancellation. Native admission
-allows 16 concurrent Unix workers or 128 native operations on macOS and
-Windows. The backend holds capacity until the original child is reaped or
-the native callback owner retires. The host polls native queries on readiness.
-If IPC output is blocked, completed replies wait within their original
-lookup deadlines while other native queries can still finish.
+With `system-dns`, `EmbeddedDns::System` delegates queries and search policy
+to the [native backend](../system-dns-std/README.md). Applications that require
+control of each upstream socket use the datagram variant. The host assigns
+lookup generations and deadlines, cancels on timeout, IPC disconnect or
+shutdown, and retains completed replies during IPC backpressure. Datagram-only
+builds omit the native query owner and worker.
 
 Unix startup additionally supports activation. Windows uses the shared real
 AF_UNIX transport and native endpoint ACL/cleanup owner. Standard Windows
@@ -71,11 +53,11 @@ retain listener and parent-control ownership across startup. See the
 and [native release qualification](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
 
 `serve_standalone` uses live system DNS on macOS and Windows and the UDP pipeline
-with machine files elsewhere. The `foreground_listening_with_async_ready` and
-`foreground_listening_with_clock` entries use the caller's explicit datagram
-inputs. All three own the finished listeners and publish readiness after backend
-construction and before drive. Publication failure follows the same explicit
-host/listener cleanup and error retention path. Write submission and
+with machine files elsewhere. `serve_datagram` takes explicit `DatagramInputs`,
+including socket policy and optional upstream updates. Both take ownership of
+finished listeners through `ListeningSettings` and await readiness publication
+after backend construction. Publication failures retain host and listener
+cleanup errors. Write submission and
 parent-observed readiness are separate
 [bootstrap facts](../service-startup/README.md#windows-parent-bootstrap).
 
@@ -87,7 +69,8 @@ cache and reply storage grow on demand within `Geometry`. Datagram mode also
 grows a separate question pool, bounded by the number of queued starts and one
 held lease. `Host` takes a `Resolver` and its matching scratch, borrows the IDNA
 backend, and owns streams and the selected DNS source.
-The native connection limit is a ceiling; socket state grows on admission.
+The session table fixes frame, write and connection limits for its lifetime;
+socket state grows on admission. Packet parser limits apply to the datagram backend.
 Clients with no I/O are parked until socket readiness or newly queued output.
 Optional idle expiry uses the earliest deadline and renews only after bytes
 move on the stream.
@@ -194,13 +177,12 @@ listeners and initializes DNS as that account. Unix admission uses shared kernel
 UID-first/GID-or-group checks; absent flags are false. Generic async embedding
 verifies a configured account against real/effective IDs without changing them.
 
-`Host::set_runtime_clock` installs one RuntimeClock Arc and exclusive
-subscription immediately after Host::new, before machine data/endpoints/admission/drive. All UTC cache/receive evaluation uses this original source; native epoch,
-entropy functions and original scheduling deadlines are unchanged. Once data or
-lookup work starts the source cannot be replaced. Logical changes are polled in
-the drive waiter, alongside native I/O/timers. Clock errors and all other
-post-construction failures still take the same Immediate physical shutdown;
-subscription retirement and client/DNS cleanup require no new clock sample.
+`Host::new` creates matching live and staging state from `HostStorage` and
+installs the IPC policy and UTC source from `HostSettings` before admitting work.
+`Ports::with_clock` owns one change subscription for the host; logical changes
+share the drive waiter with native I/O. Scheduling deadlines keep their original
+monotonic origin. A failed subscription or initial sample closes the host, and
+cleanup requires no new clock sample.
 Original construction, drive or readiness errors and independent host/node
 cleanup failures are retained together; an actual
 physical report is present only after host construction. The foreground
@@ -221,7 +203,8 @@ a business commit.
 ## Development
 
 `cargo test -p gnunet-resolver-host` covers IPC, explicit UDP inputs, upstream
-replacement and cancellation. `tools/verify.py` also runs the official C client
+replacement and cancellation. Add `--features system-dns` for native-query
+scheduling. `tools/verify.py` also runs the official C client
 against the Rust UDP fixture and checks native localhost resolution and Unix
 listener ownership in the standalone app. The SDK feature `official-resolver`
 exports `gnunet::resolver_host`; builds without the host feature retain the pure

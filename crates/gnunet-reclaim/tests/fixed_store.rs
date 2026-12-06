@@ -19,10 +19,6 @@ const AUTHORITY: [u8; 36] = {
 };
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "asserts Store metadata and encoding"
-)]
 fn unset_attribute_id_uses_the_supplied_assignment() -> Result<(), Error> {
     let key = SecretKeyView::new(&AUTHORITY)?;
     let credential_id = Identifier::new([4; 32]);
@@ -77,7 +73,6 @@ fn unset_attribute_id_uses_the_supplied_assignment() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(clippy::panic_in_result_fn, reason = "asserts the original credential")]
 fn supplied_credential_id_and_expiration_are_preserved() -> Result<(), Error> {
     let id = Identifier::new([8; 32]);
     let credential = Credential::new(

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Normal unchanged C ARM FIFO progress with two owned legal-message clients."""
-import hashlib,json,os,re,signal,socket,struct,subprocess,sys,time
+import argparse,hashlib,json,os,re,signal,socket,struct,subprocess,sys,time
 from pathlib import Path
-import argparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/reference"))
+import arm_reference
 parser=argparse.ArgumentParser(description=__doc__)
 for name in ('repository','source','reference','output'):
     parser.add_argument('--'+name,type=Path,required=True)
 args=parser.parse_args()
 repo,source,reference_path,out=[getattr(args,name).resolve()for name in ('repository','source','reference','output')]
-sys.path.insert(0,str(repo/'adapters/arm-std/tools'));import reference
-ref,inputs=reference.load(reference_path,source,repo)
+ref,inputs=arm_reference.load(reference_path,source,repo)
 for protected in (repo,source,reference_path.parent,Path(ref['build']),Path(ref['prefix'])):
     if out==protected or out in protected.parents or protected in out.parents:
         raise ValueError('output overlaps source/reference')
@@ -66,7 +67,7 @@ try:
     raw=(out/'daemon.stderr').read_bytes()[marker:];types=[int(x)for x in re.findall(rb'util-service-\d+ DEBUG Received message of type (\d+) and size \d+ from client',raw)]
     assert types.count(15)==64 and types.count(12)==1 and types.count(9)==1,types
     assert types.index(12)<32,types
-    current,after=reference.load(reference_path,source,repo);assert ref==current and all(sha(p)==h for p,h in inputs.items())
+    current,after=arm_reference.load(reference_path,source,repo);assert ref==current and all(sha(p)==h for p,h in inputs.items())
     result={'status':'passed','scope':'actual unchanged official C daemon FIFO continuation observation; two admitted private Unix clients; finite64 legal TEST backlog versus one LIST; no application children/system service or Rust equivalence claim','source_policy':'service.c:2434 continuation queues one next receive; scheduler.c:545 FIFO ready tail and2081 existing-priority pass','argv':argv,'actual_initial_list_count':0,'actual_both_admitted_TEST_echoes':True,'actual_own_child_stop_and_continue_observed':True,'request_type_trace':types,'later_client_dispatch_index':types.index(12),'first_client_TEST_before_later_LIST':types[:types.index(12)].count(15),'daemon_exit':process.returncode,'inputs':inputs,'inputs_unchanged':True,'stderr_sha256':sha(out/'daemon.stderr'),'configuration_sha256':sha(cfg)}
     (out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({'status':'passed','later_LIST_index':types.index(12),'result':str(out/'result.json')}))
 finally:

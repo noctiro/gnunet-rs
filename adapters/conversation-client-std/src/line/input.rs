@@ -2,8 +2,14 @@ use super::*;
 use crate::Audio;
 use gnunet_service_runtime::clock::Alarm;
 use gnunet_service_runtime::framing::ReadStep;
+use std::task::ready;
 
 enum Input {
+    Notification(Notification),
+    Audio { slot: usize, frame_bytes: usize },
+}
+
+enum Notification {
     Ring {
         cid: [u8; 4],
         key: [u8; 36],
@@ -11,11 +17,6 @@ enum Input {
     Control {
         cid: [u8; 4],
         action: ipc::ClientControl,
-    },
-    Audio {
-        cid: [u8; 4],
-        frame: OwnedFrame,
-        lease: crate::audio::Lease,
     },
     Ignore([u8; 4]),
 }
@@ -63,13 +64,8 @@ impl Line {
         }
         Ok(())
     }
-    fn parsed(&self) -> Result<Input, Error> {
-        let frame = self
-            .channel
-            .framing()
-            .and_then(|f| f.frame())
-            .ok_or(Fault::NotReady)?;
-        match ipc::Message::decode(frame)? {
+    fn parsed(&self, frame: &[u8]) -> Result<Input, Error> {
+        let notification = match ipc::Message::decode(frame)? {
             ipc::Message::Ring { cid, public_key } => {
                 if self.mode != Mode::Register {
                     return Err(Fault::Malformed.into());
@@ -78,10 +74,10 @@ impl Line {
                 gnunet_wire::official::identity::KeyType::from_value(u32::from_be_bytes(
                     key[..4].try_into().map_err(|_| Fault::Malformed)?,
                 ))?;
-                Ok(Input::Ring {
+                Notification::Ring {
                     cid: cid.to_be_bytes(),
                     key,
-                })
+                }
             }
             ipc::Message::Control { cid, action } => {
                 if action == ipc::ClientControl::PickUp {
@@ -90,66 +86,46 @@ impl Line {
                 if action == ipc::ClientControl::PickedUp && self.mode != Mode::Call {
                     return Err(Fault::Malformed.into());
                 }
-                Ok(Input::Control {
+                Notification::Control {
                     cid: cid.to_be_bytes(),
                     action,
-                })
+                }
             }
             ipc::Message::Audio { cid, data } => {
                 let cid = cid.to_be_bytes();
                 if data.len() > self.limits.audio_bytes {
                     return Err(Fault::TooLarge.into());
                 }
-                let Some(at) = self.cid_row(cid) else {
-                    return Ok(Input::Ignore(cid));
+                let Some(slot) = self.cid_row(cid) else {
+                    return Ok(Input::Notification(Notification::Ignore(cid)));
                 };
-                let row = self.rows[at].as_ref().ok_or(Fault::StaleGeneration)?;
+                let row = self.rows[slot].as_ref().ok_or(Fault::StaleGeneration)?;
                 if matches!(row.info.phase, Phase::Ended | Phase::Ending)
                     || row.info.suspended_local
                     || row.info.suspended_remote
                 {
-                    return Ok(Input::Ignore(cid));
+                    return Ok(Input::Notification(Notification::Ignore(cid)));
                 }
                 if row.info.phase != Phase::Connected {
                     return Err(Fault::Malformed.into());
                 }
-                if self
-                    .storage_commitment_bytes()?
-                    .checked_add(frame.len())
-                    .ok_or(Fault::Overflow)?
-                    > self.limits.retained_bytes
-                {
-                    return Err(Fault::Capacity.into());
-                }
-                let copied = OwnedFrame::copy_from(frame)?;
-                if copied.retained_bytes() > self.limits.frame_bytes
-                    || self
-                        .storage_commitment_bytes()?
-                        .checked_add(copied.retained_bytes())
-                        .ok_or(Fault::Overflow)?
-                        > self.limits.retained_bytes
-                {
-                    return Err(Fault::Capacity.into());
-                }
-                let lease = self.audio.reserve(copied.retained_bytes())?;
-                Ok(Input::Audio {
-                    cid,
-                    frame: copied,
-                    lease,
-                })
+                return Ok(Input::Audio {
+                    slot,
+                    frame_bytes: frame.len(),
+                });
             }
-            _ => Err(Fault::Malformed.into()),
-        }
+            _ => return Err(Fault::Malformed.into()),
+        };
+        Ok(Input::Notification(notification))
     }
-    fn notification(&mut self) -> Result<Progress, Error> {
-        let parsed = self.parsed()?;
+    fn notification(&mut self, parsed: Notification) -> Result<Progress, Error> {
         let epoch = self.epoch.clone().ok_or(Fault::StaleGeneration)?;
         let mut ring_slot = None;
         let mut seen_at = None;
         let mut control_slot = None;
         let mut bind = false;
         match &parsed {
-            Input::Ring { cid, .. } => {
+            Notification::Ring { cid, .. } => {
                 seen_at = Some(self.seen.binary_search(cid).err().ok_or(Fault::Replay)?);
                 ring_slot = Some(
                     self.rows
@@ -160,7 +136,7 @@ impl Line {
                 self.next_call.checked_add(1).ok_or(Fault::Overflow)?;
                 self.remember_room()?;
             }
-            Input::Control { cid, action } => {
+            Notification::Control { cid, action } => {
                 control_slot = self.cid_row(*cid);
                 if control_slot.is_none() && self.mode == Mode::Call {
                     let slot = self.rows.iter().position(|r| {
@@ -199,7 +175,7 @@ impl Line {
                     }
                 }
             }
-            Input::Audio { .. } | Input::Ignore(_) => {}
+            Notification::Ignore(_) => {}
         }
         self.check()?;
         if !self
@@ -210,10 +186,9 @@ impl Line {
         {
             return Err(Fault::Conflict.into());
         }
-        self.input = None;
-        self.input_bytes = 0;
+        self.finish_input();
         match parsed {
-            Input::Ring { cid, key } => {
+            Notification::Ring { cid, key } => {
                 let at = ring_slot.ok_or(Fault::Conflict)?;
                 let call = Call {
                     domain: self.domain.clone(),
@@ -242,7 +217,7 @@ impl Line {
                 });
                 Ok(Progress::Ring { info })
             }
-            Input::Control { cid, action } => {
+            Notification::Control { cid, action } => {
                 let Some(at) = control_slot else {
                     return Ok(Progress::Ignored { epoch, cid });
                 };
@@ -301,37 +276,48 @@ impl Line {
                     _ => Err(Fault::Malformed.into()),
                 }
             }
-            Input::Audio { cid, frame, lease } => {
-                let at = self.cid_row(cid).ok_or(Fault::StaleGeneration)?;
-                let info = self.rows[at]
-                    .as_ref()
-                    .ok_or(Fault::StaleGeneration)?
-                    .info
-                    .clone();
-                Ok(Progress::Audio {
-                    info,
-                    audio: Audio {
-                        frame,
-                        _lease: lease,
-                    },
-                })
-            }
-            Input::Ignore(cid) => Ok(Progress::Ignored { epoch, cid }),
+            Notification::Ignore(cid) => Ok(Progress::Ignored { epoch, cid }),
         }
     }
+    fn finish_input(&mut self) {
+        self.input = None;
+        self.input_bytes = 0;
+    }
+    fn receive_audio(
+        &mut self,
+        cx: &mut Context<'_>,
+        slot: usize,
+        frame_bytes: usize,
+    ) -> Poll<Result<Progress, Error>> {
+        let line_room = self
+            .limits
+            .retained_bytes
+            .saturating_sub(self.non_audio_commitment_bytes()?);
+        let lease = ready!(self.audio.poll_reserve(cx, frame_bytes, line_room))?;
+        self.check()?;
+        let info = &self.rows[slot].as_ref().ok_or(Fault::StaleGeneration)?.info;
+        let frame = self
+            .channel
+            .framing_mut()
+            .ok_or(Fault::NotReady)?
+            .try_take_frame(frame_bytes)?
+            .ok_or(Fault::Conflict)?;
+        let info = info.clone();
+        self.finish_input();
+        Poll::Ready(Ok(Progress::Audio {
+            info,
+            audio: Audio {
+                frame,
+                _lease: lease,
+            },
+        }))
+    }
     pub(super) fn read(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
-        if self.channel.framing().and_then(|f| f.frame()).is_some() {
-            let frame = self
-                .channel
-                .framing()
-                .and_then(|f| f.frame())
-                .ok_or(Fault::Conflict)?;
-            if matches!(ipc::Message::decode(frame)?, ipc::Message::Audio { .. })
-                && !self.audio.ready(cx, self.limits.frame_bytes)?
-            {
-                return Poll::Pending;
-            }
-            return Poll::Ready(self.notification());
+        if let Some(frame) = self.channel.framing().and_then(|f| f.frame()) {
+            return match self.parsed(frame)? {
+                Input::Notification(notification) => Poll::Ready(self.notification(notification)),
+                Input::Audio { slot, frame_bytes } => self.receive_audio(cx, slot, frame_bytes),
+            };
         }
         match self
             .channel

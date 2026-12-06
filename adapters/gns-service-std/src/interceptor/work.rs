@@ -5,7 +5,7 @@ use super::{
     callbacks::{Delivery, Lane, State},
     dns,
 };
-use crate::{Manager, Provider};
+use crate::{Manager, RefreshProvider};
 use gnunet_gns::{Lookup, Policy, RecordType};
 use gnunet_types::{AbsoluteTime, Error as Fault};
 
@@ -27,7 +27,7 @@ impl Decision {
 }
 
 impl<'d, 'q> Interceptor<'d, 'q> {
-    fn cleanups<P: Provider>(
+    fn cleanups<P: RefreshProvider>(
         &mut self,
         manager: &mut Manager<'q, P>,
     ) -> Result<Option<Event<'d>>, Error> {
@@ -49,7 +49,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         Ok(None)
     }
 
-    fn starts<P: Provider>(
+    fn starts<P: RefreshProvider>(
         &mut self,
         manager: &mut Manager<'q, P>,
         now: AbsoluteTime,
@@ -102,7 +102,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         Ok(None)
     }
 
-    fn replies<P: Provider>(
+    fn replies<P: RefreshProvider>(
         &mut self,
         manager: &mut Manager<'q, P>,
         now: AbsoluteTime,
@@ -161,7 +161,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         Ok(None)
     }
 
-    pub(super) fn work<P: Provider>(
+    pub(super) fn work<P: RefreshProvider>(
         &mut self,
         manager: &mut Manager<'q, P>,
         now: Option<AbsoluteTime>,

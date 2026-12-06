@@ -264,6 +264,7 @@ pub(super) fn create(
         bytes: table.bytes.len(),
         language,
         work: b.steps,
+        largest_block: 0,
     };
     let view = table.view(layout);
     for index in 0..layout.records {
@@ -275,9 +276,10 @@ pub(super) fn create(
             .ok_or(BuildError::Overflow)?
             / 2;
         b.charge(cost)?;
-        record
+        let size = record
             .encoded_len()
             .map_err(|_| BuildError::Limit(Limit::BlockBytes))?;
+        layout.largest_block = layout.largest_block.max(size);
     }
     layout.work = b.steps;
     Ok(layout)

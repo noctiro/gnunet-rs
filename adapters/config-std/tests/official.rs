@@ -1,8 +1,4 @@
 //! Installed/default/tool public contracts beyond the component parser oracle.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare official host boundaries and actual filesystem effects."
-)]
 use gnunet_config::{
     BinaryPathCache, ConfigSettings, Configuration, Dirty, Environment, Error, Installation,
     InstallationOrigin, Limits, PathKind, ProjectData,
@@ -58,6 +54,10 @@ impl Drop for Directory {
         }
     }
 }
+
+#[path = "official/section_updates.rs"]
+mod section_updates;
+
 struct Env {
     vars: BTreeMap<Vec<u8>, Vec<u8>>,
     cwd: PathBuf,

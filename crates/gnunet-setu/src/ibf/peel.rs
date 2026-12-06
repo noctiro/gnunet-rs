@@ -152,10 +152,6 @@ mod tests {
     use std::vec;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compares ordered signed results and checks that residual cells stall"
-    )]
     fn indexed_peeling_preserves_order_and_stalled_residue() -> Result<(), Error> {
         let order = Order::Little;
         let mut cells = vec![Cell::EMPTY; 4097];

@@ -106,17 +106,17 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         match loss.cause() {
             StopCause::Native => matches!(
                 &loss.native().cause,
-                native::LossCause::Eof
-                    | native::LossCause::InputDeadline
-                    | native::LossCause::InitialDeadline
-                    | native::LossCause::Failure(native::Error::Io(_))
+                ipc::LossCause::Eof
+                    | ipc::LossCause::InputDeadline
+                    | ipc::LossCause::InitialDeadline
+                    | ipc::LossCause::Failure(ipc::Error::Io(_))
             ),
             StopCause::Deadline(_) => loss.subscription_deadline,
             StopCause::Initialization => {
                 self.restoring
                     && loss
                         .control()
-                        .is_some_and(|c| c.kind() == native::Kind::Create)
+                        .is_some_and(|c| c.kind() == ipc::Kind::Create)
             }
             _ => false,
         }

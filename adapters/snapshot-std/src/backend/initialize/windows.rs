@@ -1,6 +1,6 @@
 //! Snapshot publication across the native Windows directory rename.
 use super::*;
-use gnunet_native::filesystem::{DirectoryClaim, close};
+use gnunet_native::filesystem::{DirectoryClaim, FileIdentity, close};
 
 pub(super) fn claim<'a>(
     parent: &'a Directory,

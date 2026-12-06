@@ -1,10 +1,6 @@
 //! Pure candidate-state cases, not positive-WORKBITS authentication evidence.
 //! The receive cases explicitly use zero-work framing with a mock pending-proof
 //! local identity; no default signature/PoW correctness or native peer is proved.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite candidate-state cases assert original ownership and ranking"
-)]
 use super::*;
 
 fn frame(timestamp: u64, bits: u32, origin: [u8; 32]) -> Fields {

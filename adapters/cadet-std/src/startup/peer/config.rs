@@ -5,6 +5,7 @@ use gnunet_config::{Configuration, ProcessEnvironment};
 use gnunet_core_client_host::Limits as CoreLimits;
 use gnunet_service_runtime::framing::Budget;
 use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE;
 use std::{error::Error, path::PathBuf, time::Duration};
 
 pub(super) const CORE_PEERS: usize = 64;
@@ -20,6 +21,8 @@ pub(crate) struct Settings {
     pub channels: usize,
     pub routes: usize,
     pub discovery_replication: u32,
+    pub announce_interval: Duration,
+    pub discovery_write_timeout: Duration,
     pub origins: usize,
     pub frames: usize,
     pub skipped: usize,
@@ -37,9 +40,7 @@ pub(crate) struct Settings {
 }
 fn number(config: &Configuration, key: &[u8], default: usize) -> Result<usize, Box<dyn Error>> {
     config
-        .get(b"cadet-rust", key)
-        .map(|_| config.get_number(b"cadet-rust", key))
-        .transpose()?
+        .get_optional_number(b"cadet-rust", key)?
         .map(usize::try_from)
         .transpose()
         .map(|n| n.unwrap_or(default))
@@ -47,9 +48,7 @@ fn number(config: &Configuration, key: &[u8], default: usize) -> Result<usize, B
 }
 fn interval(config: &Configuration, key: &[u8], default: u64) -> Result<u64, Box<dyn Error>> {
     let micros = config
-        .get(b"cadet-rust", key)
-        .map(|_| config.get_time(b"cadet-rust", key))
-        .transpose()?
+        .get_optional_time(b"cadet-rust", key)?
         .unwrap_or(default);
     if micros == 0
         || micros == u64::MAX
@@ -69,20 +68,19 @@ impl Settings {
         monotime: Option<PathBuf>,
     ) -> Result<Self, Box<dyn Error>> {
         let enabled = config
-            .get(b"cadet-rust", b"PEER_CORE")
-            .map(|_| config.get_yesno(b"cadet-rust", b"PEER_CORE"))
-            .transpose()?
+            .get_optional_yesno(b"cadet-rust", b"PEER_CORE")?
             .unwrap_or(true);
         let tunnels = number(config, b"PEER_TUNNELS", 32)?;
         let channels = number(config, b"PEER_CHANNELS", 64)?;
         let routes = number(config, b"PEER_ROUTES", 128)?;
         let discovery_replication = config
-            .get(b"cadet", b"DHT_REPLICATION_LEVEL")
-            .map(|_| config.get_number(b"cadet", b"DHT_REPLICATION_LEVEL"))
-            .transpose()?
+            .get_optional_number(b"cadet", b"DHT_REPLICATION_LEVEL")?
             .map(u32::try_from)
             .transpose()?
             .unwrap_or(3);
+        let announce_interval = config
+            .get_optional_time(b"cadet", b"ID_ANNOUNCE_TIME")?
+            .map_or(Duration::from_hours(1), Duration::from_micros);
         let origins = number(config, b"PEER_ORIGINS", 128)?;
         let frames = number(config, b"PEER_FRAMES", SENDS)?;
         let skipped = number(config, b"PEER_SKIPPED_KEYS", 32)?;
@@ -125,7 +123,7 @@ impl Settings {
             || !(1..=4096).contains(&frames)
             || !(1..=256).contains(&skipped)
             || !(1..=4).contains(&window)
-            || !(4..=64348).contains(&payload)
+            || !(4..=MAX_APPLICATION_MESSAGE_SIZE).contains(&payload)
             || used < channels
             || used > 1_048_576
             || reserve == 0
@@ -167,6 +165,8 @@ impl Settings {
             channels,
             routes,
             discovery_replication,
+            announce_interval,
+            discovery_write_timeout: Duration::from_micros(send),
             origins,
             frames,
             skipped,

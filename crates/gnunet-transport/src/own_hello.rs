@@ -5,12 +5,13 @@ use crate::{
     own::{Authority, CommitOutcome, HELLO_TTL, PublicationBounds, REFRESH_CAP},
 };
 use alloc::{sync::Arc, vec::Vec};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_hello::{
     AbsoluteTime, BlockHeader, Limits, MESSAGE_FIXED_LEN, SIGNATURE_PURPOSE, SIGNED_PAYLOAD_LEN,
     SignatureProfile, replace_message_signature,
 };
 use gnunet_types::Error;
+use gnunet_wire::official::{MAX_MESSAGE_SIZE, peerstore::HELLO_RECORD_OVERHEAD};
 
 /// An original aggregate generation, distinct from another refresh of the same
 /// URI set. It is not a wire id and cannot be reconstructed from a disk cache.
@@ -61,7 +62,6 @@ impl HelloCandidate {
         authority: Authority,
         now: u64,
         bounds: PublicationBounds,
-        maximum_records: usize,
         profile: SignatureProfile,
     ) -> Result<Self, Error> {
         let expiry = AbsoluteTime::from_micros(
@@ -70,16 +70,17 @@ impl HelloCandidate {
                 .ok_or(Error::Overflow)?,
         );
         let addresses = set.addresses(Limits {
-            maximum_input_bytes: usize::from(u16::MAX),
-            maximum_address_bytes: bounds.address_bytes,
-            maximum_addresses: maximum_records,
+            maximum_input_bytes: MAX_MESSAGE_SIZE,
+            maximum_address_bytes: bounds.address_bytes(),
+            maximum_addresses: bounds.address_records(),
         })?;
         let length = MESSAGE_FIXED_LEN
             .checked_add(addresses.as_bytes().len())
             .ok_or(Error::Capacity)?;
-        // Public PS record is HELLO bytes plus60+10+25, not PILS's72B prefix.
-        let record_length = length.checked_add(95).ok_or(Error::Capacity)?;
-        if record_length > bounds.hello_record_bytes || record_length > usize::from(u16::MAX) {
+        let record_length = length
+            .checked_add(HELLO_RECORD_OVERHEAD)
+            .ok_or(Error::Capacity)?;
+        if record_length > bounds.hello_record_bytes() {
             return Err(Error::Capacity);
         }
         let hello = addresses.with_header(BlockHeader {
@@ -121,8 +122,8 @@ impl HelloCandidate {
         &self.id.set
     }
     /// Whether this immutable candidate still describes the desired URI set.
-    pub fn matches(&self, set: &Publication<'_>, authority: &Authority) -> bool {
-        self.live && self.id.set == *set.id() && self.id.authority == *authority
+    pub fn matches(&self, publication: &PublicationId, authority: &Authority) -> bool {
+        self.live && self.id.set == *publication && self.id.authority == *authority
     }
     /// Exact original 80-byte purpose-7 region shared by signing and verification.
     pub fn signed_region(&self) -> &[u8; SIGNED_PAYLOAD_LEN] {

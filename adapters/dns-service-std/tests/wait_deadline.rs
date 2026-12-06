@@ -1,8 +1,4 @@
 //! Caller wait budgets are independent of logical clock coherence.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the wait outcome without swallowing fixture setup errors"
-)]
 
 use gnunet_dns_service_host::{
     Error, Limits, Progress, Server,
@@ -123,7 +119,7 @@ fn server_wait_deadline_survives_clock_adjustments() -> Result<(), Box<dyn std::
         })
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 #[test]
 fn gateway_wait_deadline_survives_clock_adjustments() -> Result<(), Box<dyn std::error::Error>> {
     use gnunet_dns_service_host::{

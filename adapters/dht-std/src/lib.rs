@@ -1,9 +1,10 @@
 //! Native official DHT service over original CORE/PILS/NSE/HELLO sources.
-//! Callers retain the actual listeners, PROGRAM clock/Resolver and stop owner.
+//! Hosting modes share a DHT driver and retain their original lifecycle owners.
 #![forbid(unsafe_code)]
 mod types;
 pub use types::*;
 mod budget;
+mod cache;
 mod discovery;
 /// Bounded native direct-IP DHT underlay; UDP identity fields are claims only.
 pub mod ip;

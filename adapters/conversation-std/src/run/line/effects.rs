@@ -2,7 +2,7 @@ use super::{
     Action, ClientOrigin, Completion, EffectScanStep, Error, Fault, NativeKind, PendingClient,
     PendingNative, State, cadet,
 };
-use gnunet_service_runtime::framing::{Class, OwnedFrame};
+use gnunet_service_runtime::framing::Class;
 fn blocked(error: &cadet::Error) -> bool {
     matches!(
         error,
@@ -233,10 +233,15 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
                 if !self.io.capacity(frame.len(), Class::Ordinary) {
                     return Ok(true);
                 }
-                let copy = OwnedFrame::copy_from(frame)?;
-                self.io
-                    .enqueue_owned(copy, ClientOrigin(id.value()), Class::Ordinary)
-                    .map_err(|rejected| Error::from(rejected.reason))?;
+                let origin = ClientOrigin(id.value());
+                if let Some(shared) = frame.shared_backing() {
+                    self.io
+                        .enqueue_frame(shared.clone().into(), origin, Class::Ordinary)
+                        .map_err(|rejected| rejected.reason)?;
+                } else {
+                    self.io
+                        .enqueue_copy(frame.bytes(), origin, Class::Ordinary)?;
+                }
                 self.pending_client = Some(PendingClient {
                     effect: id,
                     written: 0,

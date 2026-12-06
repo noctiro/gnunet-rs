@@ -94,6 +94,114 @@ async fn fragmented_requests() -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(feature = "oidc")]
+#[test]
+fn oidc_issuer_path_dispatches_advertised_urls_and_scopes_the_login_cookie() -> Result<(), Failure>
+{
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), oidc_issuer_path()).await? })
+}
+
+#[cfg(feature = "oidc")]
+async fn oidc_issuer_path() -> Result<(), Failure> {
+    use crate::oidc::{Provider, Signer};
+
+    let setup = Setup::new()?;
+    let provider = Provider::new(
+        setup.clock.clone(),
+        Signer::Hs512(gnunet_oidc_signing_host::Hs512::new(
+            b"test signing key",
+            Default::default(),
+        )?),
+        b"https://issuer.test:9443/tenant%20name/",
+        b"https://login.test/ui",
+        None,
+        Default::default(),
+    )?;
+    let handlers = setup
+        .context(ConsumeProfile::Canonical, Duration::from_secs(10))?
+        .with_oidc(&provider)?;
+    let policy = Policy {
+        authorization: Authorization::disabled(),
+        cors: Cors::new(None, false, false, None)?,
+    };
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+    let mut server = Server::new(
+        &handlers,
+        &policy,
+        Limits::default(),
+        ServiceOptions::default(),
+        UnixAccess::default(),
+    )?;
+    let mut reports = Vec::new();
+
+    for (method, path, status, body) in [
+        (
+            "GET",
+            "/tenant%20name/.well-known/openid-configuration",
+            200,
+            Some(r#""issuer":"https://issuer.test:9443/tenant%20name/""#),
+        ),
+        (
+            "GET",
+            "/tenant%20name/jwks.json",
+            200,
+            Some(r#"{"keys":[]}"#),
+        ),
+        ("OPTIONS", "/tenant%20name/openid/token", 200, None),
+        ("GET", "/tenant%20names/jwks.json", 404, None),
+        ("GET", "/.well-known/openid-configuration", 404, None),
+        ("GET", "/copying", 200, None),
+    ] {
+        let mut client = accept(&mut server, &listener).await?;
+        client
+            .write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await?;
+        let mut output = String::new();
+        drive_io(
+            &mut server,
+            &mut reports,
+            client.read_to_string(&mut output),
+        )
+        .await?;
+        assert!(
+            output.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{method} {path}: {output}"
+        );
+        if let Some(body) = body {
+            assert!(output.contains(body), "{path}: {output}");
+        }
+        if path.ends_with("openid-configuration") && status == 200 {
+            for endpoint in [
+                "openid/authorize",
+                "openid/token",
+                "openid/userinfo",
+                "jwks.json",
+            ] {
+                assert!(output.contains(&format!(
+                    "\"https://issuer.test:9443/tenant%20name/{endpoint}\""
+                )));
+            }
+        }
+    }
+
+    let mut login = accept(&mut server, &listener).await?;
+    let body = b"{\"identity\":\"Denied\"}";
+    login.write_all(format!("POST /tenant%20name/openid/login HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).await?;
+    let mut interim = [0; 25];
+    drive_io(&mut server, &mut reports, login.read_exact(&mut interim)).await?;
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    login.write_all(body).await?;
+    let mut output = String::new();
+    drive_io(&mut server, &mut reports, login.read_to_string(&mut output)).await?;
+    assert!(output.starts_with("HTTP/1.1 200 "), "{output}");
+    assert!(output.contains("Set-Cookie: Identity=Denied;Max-Age=3;Path=/tenant%20name/openid;HttpOnly;SameSite=Lax;Secure\r\n"));
+    Ok(())
+}
+
 async fn accept(
     server: &mut Server<'_, '_, MissingIdna>,
     listener: &TcpListener,

@@ -2,34 +2,14 @@
 use super::{Failure, finish, foreground, lifecycle, settings};
 use gnunet_program_host::{
     logging::Logger,
-    program::Environment,
+    program::{Environment, PreparationIo},
     reporting::Reporter,
     service::{self, Preparation},
     shared_clock::SharedClock,
 };
 use gnunet_service_runtime::{Activation, BoundListeners};
 use gnunet_service_startup::{ParentRole, ReadyStatus};
-use std::{fmt, io, time::Duration};
-
-#[derive(Debug)]
-struct ReadinessFailure {
-    original: Failure,
-    notification: Failure,
-}
-impl fmt::Display for ReadinessFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "NAMECACHE startup: {}; independent failure notification: {}",
-            self.original, self.notification
-        )
-    }
-}
-impl std::error::Error for ReadinessFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.original.as_ref())
-    }
-}
+use std::io;
 
 pub(super) fn run() -> Result<(), Failure> {
     #[expect(
@@ -45,10 +25,7 @@ pub(super) fn run() -> Result<(), Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -144,39 +121,6 @@ pub(super) fn run() -> Result<(), Failure> {
         ))
     })();
     let result = service::retain_diagnostic(cleanup.finish(result), reports.take_error());
-    let result = match result {
-        Err(original) => {
-            if let Some(writer) = ready.as_mut().filter(|writer| writer.intent().is_none()) {
-                let notice = runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        writer
-                            .signal(ReadyStatus::InitializationFailed)
-                            .await
-                            .map(|_| ())
-                            .map_err(|error| Box::new(error) as Failure)
-                    })
-                    .await
-                });
-                let notification = match notice {
-                    Ok(result) => result,
-                    Err(_) => Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "NAMECACHE failure notification deadline",
-                    )
-                    .into()),
-                };
-                match notification {
-                    Ok(()) => Err(original),
-                    Err(notification) => Err(Box::new(ReadinessFailure {
-                        original,
-                        notification,
-                    }) as Failure),
-                }
-            } else {
-                Err(original)
-            }
-        }
-        Ok(()) => Ok(()),
-    };
+    let result = runtime.block_on(service::finish_startup(result, ready));
     finish(result, &reports)
 }

@@ -1,10 +1,5 @@
 //! Finite native Rust client to an actual PILS endpoint, with no C library backend.
-#![expect(
-    clippy::print_stdout,
-    reason = "Finite observer emits one exact machine-readable terminal record"
-)]
-use gnunet_crypto::hash512;
-use gnunet_hello::{Hello, HelloBuilder, SignatureCoverage};
+use gnunet_hello::{AddressSet, Hello, HelloBuilder, SignatureCoverage};
 use gnunet_pils::{
     HelloLimits, Profile,
     client::{
@@ -17,6 +12,7 @@ use gnunet_pils_host::{
 };
 use gnunet_session_crypto::exchange::{EcdhePublic, EcdheSecret, kem_encapsulate};
 use gnunet_wire::official::{AbsoluteTime, SignaturePurpose};
+use sha2::{Digest, Sha512};
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -24,6 +20,52 @@ use std::{
 };
 use tokio::time::Instant;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const FEED_URIS: [&str; 4] = [
+    "tcp://127.0.0.1:1234",
+    "tcp://[::1]:1234",
+    "udp://127.0.0.1:1235",
+    "udp://[::1]:1235",
+];
+
+#[derive(Clone, Copy)]
+enum Observation {
+    Empty,
+    Fed,
+}
+
+enum Mode {
+    Direct,
+    Recovery,
+    Reference,
+    Observe(Observation),
+}
+
+impl Observation {
+    fn addresses(self, storage: &mut [u8]) -> Result<HelloBuilder<'_>> {
+        let mut builder = HelloBuilder::new(storage, hello_limits());
+        if matches!(self, Self::Fed) {
+            for uri in FEED_URIS {
+                builder.add_address(uri.as_bytes())?;
+            }
+        }
+        Ok(builder)
+    }
+
+    fn write_addresses(self, out: &mut impl Write) -> io::Result<()> {
+        write!(out, " addresses=")?;
+        if matches!(self, Self::Empty) {
+            return write!(out, "empty");
+        }
+        for (index, uri) in FEED_URIS.into_iter().enumerate() {
+            if index != 0 {
+                write!(out, ",")?;
+            }
+            write!(out, "{uri}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     connected: usize,
@@ -52,6 +94,9 @@ fn hello_limits() -> HelloLimits {
         maximum_addresses: 128,
     }
 }
+fn empty_address_hash() -> [u8; 64] {
+    Sha512::digest([]).into()
+}
 async fn step<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<Progress<'a>> {
     let progress = client
         .drive(Some(Instant::now() + Duration::from_secs(5)))
@@ -62,7 +107,7 @@ async fn step<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<Progre
         Progress::Written(_) => counts.written += 1,
         Progress::Inbound(Inbound::Identity { identity, .. }) => {
             require(
-                identity.address_hash() == hash512(&[]),
+                identity.address_hash() == empty_address_hash(),
                 "not normal Reference029 empty address hash",
             )?;
             require(
@@ -126,7 +171,39 @@ fn region(len: usize) -> Result<Vec<u8>> {
     .encode(&mut bytes)?;
     Ok(bytes)
 }
-async fn direct<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<()> {
+
+fn require_addresses(client: &Client<'_>, expected: AddressSet<'_>) -> Result<()> {
+    let hello = client
+        .announcement()
+        .ok_or_else(|| io::Error::other("announcement absent"))?;
+    let mut scratch = [0; 1024];
+    let parsed = Hello::parse_block(hello.block(), &mut scratch, hello_limits())?;
+    require(
+        parsed.address_set() == expected,
+        "announced addresses differ from the expected set",
+    )
+}
+
+async fn observe<'a>(
+    client: &mut Client<'a>,
+    counts: &mut Counts,
+    expected: Observation,
+) -> Result<Identity<'a>> {
+    let peer = identity(client, counts).await?;
+    require(
+        client.local_key_status() == LocalKeyStatus::Matched,
+        "observed identity does not match the configured master",
+    )?;
+    let mut storage = [0; 1024];
+    require_addresses(client, expected.addresses(&mut storage)?.address_set())?;
+    Ok(peer)
+}
+
+async fn direct<'a>(
+    client: &mut Client<'a>,
+    counts: &mut Counts,
+    reference: bool,
+) -> Result<Identity<'a>> {
     let first = identity(client, counts).await?;
     require(
         client.local_key_status() == LocalKeyStatus::Matched,
@@ -172,9 +249,7 @@ async fn direct<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<()> 
         _ => return Err(io::Error::other("KEM result absent").into()),
     }
     let mut address_storage = [0; 1024];
-    let mut builder = HelloBuilder::new(&mut address_storage, hello_limits());
-    builder.add_address(b"tcp://127.0.0.1:1234")?;
-    builder.add_address(b"udp://127.0.0.1:1235")?;
+    let builder = Observation::Fed.addresses(&mut address_storage)?;
     let feed = client.feed_addresses(builder.address_set())?;
     let mut submitted = false;
     let updated = loop {
@@ -197,12 +272,10 @@ async fn direct<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<()> 
         updated.peer() == first.peer(),
         "normal feed changed peer unexpectedly",
     )?;
-    let hello = client
-        .announcement()
-        .ok_or_else(|| io::Error::other("announcement absent"))?;
-    let mut scratch = [0; 1024];
-    let parsed = Hello::parse_block(hello.block(), &mut scratch, hello_limits())?;
-    require(parsed.address_count() == 2, "fed addresses absent")?;
+    require_addresses(client, builder.address_set())?;
+    if reference {
+        return Ok(updated);
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
     let expiration = AbsoluteTime::from_micros(u64::try_from(now)?.saturating_add(60_000_000));
     let op = client.sign_hello(&builder, expiration, KeyTarget::Exact(updated))?;
@@ -286,6 +359,10 @@ async fn direct<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<()> 
             _ => return Err(io::Error::other("normal zero crypto failure not explicit").into()),
         }
     }
+    Ok(updated)
+}
+
+fn finish(client: &mut Client<'_>) -> Result<()> {
     require(client.pending() == 0, "pending operations at terminal")?;
     require(
         client.close().iter().all(Option::is_none),
@@ -298,6 +375,15 @@ async fn direct<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<()> 
     Ok(())
 }
 fn main() -> Result<()> {
+    let mut evidence = std::env::var_os("GNUNET_PILS_EVIDENCE_GATE")
+        .map(std::fs::File::open)
+        .transpose()?;
+    if evidence.is_some() {
+        let mut stderr = io::stderr().lock();
+        writeln!(stderr, "PILS evidence ready")?;
+        stderr.flush()?;
+        evidence_checkpoint(evidence.as_mut())?;
+    }
     let mut args = std::env::args_os().skip(1);
     let socket = PathBuf::from(
         args.next()
@@ -307,7 +393,14 @@ fn main() -> Result<()> {
         args.next()
             .ok_or_else(|| io::Error::other("IKM required"))?,
     );
-    let recovery = args.next().is_some_and(|s| s == "recovery");
+    let mode = match args.next().as_deref().map(std::ffi::OsStr::to_str) {
+        None | Some(Some("direct")) => Mode::Direct,
+        Some(Some("recovery")) => Mode::Recovery,
+        Some(Some("reference")) => Mode::Reference,
+        Some(Some("observe-empty")) => Mode::Observe(Observation::Empty),
+        Some(Some("observe-fed")) => Mode::Observe(Observation::Fed),
+        _ => return Err(io::Error::other("unknown PILS client mode").into()),
+    };
     require(args.next().is_none(), "unexpected arguments")?;
     let mut instance = Instance::new();
     let mut client = Client::new(
@@ -320,28 +413,89 @@ fn main() -> Result<()> {
         },
         hello_limits(),
     )?;
-    client.enable_local_key(load_existing(&ikm)?)?;
+    client.enable_local_key(load_existing(&ikm)?.into_master_key())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let mut counts = Counts::default();
-    if recovery {
-        recovery_profile(&runtime, &mut client, &mut counts, &ikm)?;
+    let (identity, addresses) = match mode {
+        Mode::Recovery => return recovery_profile(&runtime, &mut client, &mut counts, &ikm),
+        Mode::Observe(expected) => (
+            runtime.block_on(observe(&mut client, &mut counts, expected))?,
+            Some(expected),
+        ),
+        Mode::Reference => (
+            runtime.block_on(direct(&mut client, &mut counts, true))?,
+            Some(Observation::Fed),
+        ),
+        Mode::Direct => (
+            runtime.block_on(direct(&mut client, &mut counts, false))?,
+            None,
+        ),
+    };
+    finish(&mut client)?;
+    if let Some(addresses) = addresses {
+        let mut out = io::stdout().lock();
+        write!(out, "PILS peer=")?;
+        for byte in identity.peer().as_bytes() {
+            write!(out, "{byte:02x}")?;
+        }
+        if matches!(mode, Mode::Reference) {
+            write!(
+                out,
+                " signature=verified ecdh=matched kem=matched feed=matched"
+            )?;
+        }
+        addresses.write_addresses(&mut out)?;
+        writeln!(out)?;
+        out.flush()?;
+        evidence_checkpoint(evidence.as_mut())?;
         return Ok(());
     }
-    runtime.block_on(direct(&mut client, &mut counts))?;
-    println!(
-        "{}",
-        serde_json::json!({"kind":"rust-native-PILS-client-direct","status":"passed","profile":"Reference029","connected":counts.connected,"announcements":counts.announcements,"written":counts.written,"completed":counts.complete,"ignored_canceled_secret_results":counts.ignored,"signatures":counts.signatures,"ecdh":counts.ecdh,"kem":counts.kem,"expected_crypto_failures":counts.crypto_failures,"local_refusals":counts.local_refusals,"steps":counts.steps,"largest_sign_request":65535,"feed_local_submitted":1,"feed_remote_ack_claimed":false,"pending":client.pending(),"closed":true,"full_PILS_or_Node_verified":false})
-    );
+    emit_record(serde_json::json!({
+        "kind": "rust-native-PILS-client-direct",
+        "status": "passed",
+        "profile": "Reference029",
+        "connected": counts.connected,
+        "announcements": counts.announcements,
+        "written": counts.written,
+        "completed": counts.complete,
+        "ignored_canceled_secret_results": counts.ignored,
+        "signatures": counts.signatures,
+        "ecdh": counts.ecdh,
+        "kem": counts.kem,
+        "expected_crypto_failures": counts.crypto_failures,
+        "local_refusals": counts.local_refusals,
+        "steps": counts.steps,
+        "largest_sign_request": 65535,
+        "feed_local_submitted": 1,
+        "feed_remote_ack_claimed": false,
+        "pending": client.pending(),
+        "closed": true,
+        "full_PILS_or_Node_verified": false,
+    }))
+}
+
+fn evidence_checkpoint(gate: Option<&mut std::fs::File>) -> Result<()> {
+    if let Some(gate) = gate {
+        let mut release = [0];
+        io::Read::read_exact(gate, &mut release)?;
+        require(release == *b"G", "unexpected evidence checkpoint release")?;
+    }
     Ok(())
 }
 
 fn checkpoint(phase: &str) -> Result<()> {
-    println!("{}", serde_json::json!({"kind":"checkpoint","phase":phase}));
-    io::stdout().flush()?;
+    emit_record(serde_json::json!({"kind":"checkpoint","phase":phase}))
+}
+
+fn emit_record(record: serde_json::Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{record}")?;
+    out.flush()?;
     Ok(())
 }
+
 fn command(expected: &str) -> Result<()> {
     let mut line = String::new();
     let n = io::stdin().read_line(&mut line)?;
@@ -352,9 +506,7 @@ fn command(expected: &str) -> Result<()> {
 }
 async fn initial_feed<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<Identity<'a>> {
     let mut storage = [0; 512];
-    let mut builder = HelloBuilder::new(&mut storage, hello_limits());
-    builder.add_address(b"tcp://127.0.0.1:1234")?;
-    builder.add_address(b"udp://127.0.0.1:1235")?;
+    let builder = Observation::Fed.addresses(&mut storage)?;
     let operation = client.feed_addresses(builder.address_set())?;
     let mut written = false;
     loop {
@@ -428,7 +580,7 @@ async fn recovery_result<'a>(
                     "wrong resumed identity",
                 )?;
                 require(
-                    identity.address_hash() == hash512(&[]),
+                    identity.address_hash() == empty_address_hash(),
                     "wrong resumed normal profile",
                 )?;
                 counts.announcements += 1;
@@ -536,7 +688,7 @@ fn recovery_profile<'a>(
         "old IKM mismatch hidden",
     )?;
     require(
-        client.enable_local_key(load_existing(ikm)?)? == LocalKeyStatus::Matched,
+        client.enable_local_key(load_existing(ikm)?.into_master_key())? == LocalKeyStatus::Matched,
         "explicit new IKM did not match",
     )?;
     let payload = region(24)?;
@@ -562,9 +714,24 @@ fn recovery_profile<'a>(
         client.close().iter().all(Option::is_none),
         "close discarded recovery operations",
     )?;
-    println!(
-        "{}",
-        serde_json::json!({"kind":"rust-native-PILS-client-recovery","status":"passed","same_key_losses":same_losses,"changed_key_losses":changed_losses,"same_key_replay_completed":true,"changed_key_exact_failed":true,"old_master_mismatch_exposed":true,"new_master_explicitly_matched":true,"old_written_feed_not_assumed_applied":true,"desired_addresses_explicitly_refed":true,"connected":counts.connected,"announcements":counts.announcements,"written":counts.written,"completed":counts.complete,"steps":counts.steps,"pending":client.pending(),"closed":true,"full_PILS_or_Node_verified":false})
-    );
-    Ok(())
+    emit_record(serde_json::json!({
+        "kind": "rust-native-PILS-client-recovery",
+        "status": "passed",
+        "same_key_losses": same_losses,
+        "changed_key_losses": changed_losses,
+        "same_key_replay_completed": true,
+        "changed_key_exact_failed": true,
+        "old_master_mismatch_exposed": true,
+        "new_master_explicitly_matched": true,
+        "old_written_feed_not_assumed_applied": true,
+        "desired_addresses_explicitly_refed": true,
+        "connected": counts.connected,
+        "announcements": counts.announcements,
+        "written": counts.written,
+        "completed": counts.complete,
+        "steps": counts.steps,
+        "pending": client.pending(),
+        "closed": true,
+        "full_PILS_or_Node_verified": false,
+    }))
 }

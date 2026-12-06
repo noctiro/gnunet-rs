@@ -3,7 +3,10 @@
 import argparse,json,os,subprocess
 from pathlib import Path
 from _common import sha,require_disjoint_output
-from normal_reference import load,compile_probe
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/reference"))
+from arm_reference import load_with_builder_identity as load, compile_diagnostic_probe as compile_probe
 BASE=Path(__file__).resolve().parents[1]
 def save(path,value):path.write_text(json.dumps(value,indent=2)+'\n')
 def profiles():

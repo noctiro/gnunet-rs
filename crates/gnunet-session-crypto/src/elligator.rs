@@ -10,8 +10,7 @@ use curve25519_dalek::{
     edwards::{CompressedEdwardsY, EdwardsPoint},
     traits::Identity,
 };
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use subtle::ConditionallySelectable;
 use zeroize::{Zeroize, Zeroizing};
 #[path = "elligator_torsion.rs"]

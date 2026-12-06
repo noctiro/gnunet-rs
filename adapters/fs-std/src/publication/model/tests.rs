@@ -1,9 +1,5 @@
 //! Structural-history fixtures. Real publication receipt provenance is covered
 //! by native task integration; these tests do not claim a daemon or C execution.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible model fixtures assert immutable request and original receipt bindings"
-)]
 use super::super::plan::{Artifact, Payload, Plan, Position, Put};
 use super::*;
 use crate::durable::store::{self, Store};
@@ -65,15 +61,19 @@ fn file_plan() -> TestResult<Plan> {
     })
 }
 fn keyword_plan() -> TestResult<Plan> {
-    let terms = [Keyword::new(b"same", true)?, Keyword::new(b"same", false)?];
-    let query_uri = uri(Uri::Keywords(Keywords::new(&terms)?))?;
+    let label = b"+\"same\"";
+    let terms = [Keyword::new(label, true)?, Keyword::new(label, false)?];
+    let keywords = crate::OwnedKeywords::from_terms(
+        Keywords::new(&terms)?,
+        plan::Limits::default().keyword_limits(),
+    )?;
     let target = Uri::Content(Content {
         key: [3; 64],
         query: [4; 64],
         size: 123,
     });
     let target_uri = uri(target)?;
-    let publisher = ublock::Publisher::keyword(b"same", ublock::Limits::default())?;
+    let publisher = ublock::Publisher::keyword(label, ublock::Limits::default())?;
     let mut wire = vec![0; 65535];
     let sealed = publisher.seal(b"", target, None, &mut wire)?;
     let put = Put {
@@ -87,7 +87,7 @@ fn keyword_plan() -> TestResult<Plan> {
     };
     Ok(Plan {
         artifact: Artifact::Keywords {
-            query_uri,
+            keywords,
             target_uri,
             metadata: None,
         },
@@ -261,12 +261,12 @@ fn all_artifacts_roundtrip_and_actual_nonnegative_receipts_alone_advance_the_pre
             (Artifact::File(a), Artifact::File(b)) => assert_eq!(a, b),
             (
                 Artifact::Keywords {
-                    query_uri: a,
+                    keywords: a,
                     target_uri: b,
                     metadata: c,
                 },
                 Artifact::Keywords {
-                    query_uri: x,
+                    keywords: x,
                     target_uri: y,
                     metadata: z,
                 },

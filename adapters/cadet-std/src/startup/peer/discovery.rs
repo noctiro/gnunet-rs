@@ -1,40 +1,50 @@
-//! Destination-scoped DHT lookups for CADET route demand. A validated public path
-//! feeds the normal Book CREATE and authenticated tunnel path.
+//! Recorded DHT paths for CADET: publish the local HELLO and look up destinations.
 use crate::{
     node::{Discovery, DiscoveryStatus},
     time::Timebase,
 };
 use gnunet_client_host::EndpointSource;
+use gnunet_dht::routing::peer_key;
 use gnunet_dht_client_host::{self as dht, Action, Cancel, Event, GetId, Progress};
 use gnunet_hello::{AbsoluteTime, SignatureProfile, Workspace};
-use gnunet_types::{Error as Fault, MonoInstant};
+use gnunet_pils::client::Announcement;
+use gnunet_types::{BlockType, Error as Fault, MonoInstant};
+use gnunet_wire::official::dht::{Path as RecordedPath, RouteOptions};
 use std::{
     error::Error,
     future::Future,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::time::{Instant, Sleep};
 
-// Fixed C cadet_dht.c GCD_search: typed public HELLO and these public options.
-const HELLO: u32 = 13;
-const RECORD_ROUTE: u32 = 2;
-const DEMULTIPLEX: u32 = 1;
+// The DHT HELLO plugin derives the SHA-512 peer key. The zero-extended key
+// in C CADET is rejected by the official DHT P2P PUT key check.
+const HELLO: u32 = BlockType::DHT_HELLO.0;
+const RECORD_ROUTE: u32 = RouteOptions::RECORD_ROUTE.bits() as u32;
+const HELLO_OPTIONS: u32 = RECORD_ROUTE | RouteOptions::DEMULTIPLEX_EVERYWHERE.bits() as u32;
 const PATHS_PER_GET: usize = 3;
 const PATH_STEPS: usize = 2 * PATHS_PER_GET;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+mod freshness;
 #[cfg(test)]
 mod profile_tests;
+mod publication;
+use freshness::Freshness;
+
 pub(super) struct Policy {
     pub maximum: usize,
     pub path_peers: usize,
     pub replication: u32,
+    pub announce_interval: Duration,
+    pub write_timeout: Duration,
     pub signature_profile: SignatureProfile,
 }
 struct Candidate {
     path: Vec<[u8; 32]>,
-    expires: u64,
+    expires: AbsoluteTime,
     attempted: bool,
 }
 struct Paths<S> {
@@ -49,18 +59,26 @@ impl<S> Paths<S> {
         }
     }
 
-    fn insert(&mut self, mut path: Candidate, source: S, now: u64) {
+    fn insert(&mut self, path: Candidate, source: S, clock: &Freshness) -> bool {
         let first_hop = path.path.get(1);
-        if let Some(entry) = self.entries.iter_mut().find(|entry| {
-            entry
-                .as_ref()
-                .is_some_and(|(old, _)| old.path.get(1) == first_hop)
-        }) {
-            path.attempted = entry
-                .as_ref()
-                .is_some_and(|(old, _)| old.attempted && old.path == path.path);
-            *entry = Some((path, source));
-            return;
+        if let Some((old, old_source)) = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|(old, _)| old.path.get(1) == first_hop)
+        {
+            if old.path == path.path {
+                // A replay or a shorter proof cannot cut an existing lease.
+                // A renewal keeps the route storage and its attempt history.
+                if path.expires <= old.expires {
+                    return false;
+                }
+                old.expires = path.expires;
+            } else {
+                *old = path;
+            }
+            *old_source = source;
+            return true;
         }
         // Preserve alternate first hops independently. When all slots are live,
         // rotate the replacement so an old unreachable hop cannot reserve space.
@@ -69,34 +87,36 @@ impl<S> Paths<S> {
             .find(|index| {
                 self.entries[*index]
                     .as_ref()
-                    .is_none_or(|(old, _)| old.expires <= now)
+                    .is_none_or(|(old, _)| !clock.is_live(old.expires))
             })
             .unwrap_or(self.replace);
         self.entries[index] = Some((path, source));
         self.replace = (index + 1) % PATHS_PER_GET;
+        true
     }
 
     fn next_after(
         &mut self,
         first: usize,
-        now: u64,
+        clock: &Freshness,
+        limit: MonoInstant,
         expired: &mut u64,
-    ) -> Option<(usize, &Candidate)> {
+    ) -> Option<(usize, &Candidate, MonoInstant)> {
         // Try every fresh alternative before returning again to an exact
         // previously attempted path. A recovered first hop can still be useful.
-        let step = (first..PATH_STEPS).find(|&step| {
+        let (step, deadline) = (first..PATH_STEPS).find_map(|step| {
             let entry = &mut self.entries[step % PATHS_PER_GET];
-            if entry.as_ref().is_some_and(|(path, _)| now >= path.expires) {
+            let (path, _) = entry.as_ref()?;
+            let Some(deadline) = clock.deadline(path.expires, limit) else {
                 *entry = None;
                 *expired = expired.saturating_add(1);
-            }
-            entry
-                .as_ref()
-                .is_some_and(|(path, _)| path.attempted == (step >= PATHS_PER_GET))
+                return None;
+            };
+            (path.attempted == (step >= PATHS_PER_GET)).then_some((step, deadline))
         })?;
         self.entries[step % PATHS_PER_GET]
             .as_ref()
-            .map(|(path, _)| (step, path))
+            .map(|(path, _)| (step, path, deadline))
     }
 }
 struct Job<'dht, 'node, 'app> {
@@ -106,6 +126,7 @@ struct Job<'dht, 'node, 'app> {
     hard: Instant,
     attempt_micros: u64,
     phase: JobPhase,
+    clock: Freshness,
     paths: Paths<dht::Epoch<'dht>>,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -133,13 +154,13 @@ pub(super) struct Report<'dht> {
     pub last_rejection: Option<Fault>,
     pub last_candidate_source: Option<dht::Epoch<'dht>>,
     pub last_admitted_source: Option<dht::Epoch<'dht>>,
+    announcements: publication::Report,
     pub closed: bool,
 }
 pub(super) struct Path<'a, 'node, 'app> {
     pub original: Discovery<'node, 'app>,
     pub slot: usize,
     pub peers: &'a [[u8; 32]],
-    pub observed: MonoInstant,
     pub attempt_until: MonoInstant,
 }
 pub(super) struct Driver<'dht, 'node, 'app> {
@@ -148,6 +169,7 @@ pub(super) struct Driver<'dht, 'node, 'app> {
     local: [u8; 32],
     policy: Policy,
     jobs: Vec<Job<'dht, 'node, 'app>>,
+    publication: publication::Publisher<'dht>,
     hello: Workspace,
     timer: Option<(Instant, Pin<Box<Sleep>>)>,
     report: Report<'dht>,
@@ -172,9 +194,17 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
         limits.protocol.gets = maximum;
         limits.protocol.monitors = 0;
         limits.protocol.hellos = 0;
-        limits.protocol.operations = 0;
+        limits.protocol.operations = 1;
         limits.protocol.known_per_get = 0; // A new path for the same HELLO remains useful.
-        limits.protocol.source_bytes = maximum.checked_mul(256).ok_or(Fault::Overflow)?;
+        limits.protocol.source_bytes = maximum
+            .checked_mul(256)
+            .and_then(|bytes| bytes.checked_add(limits.protocol.frame_bytes))
+            .ok_or(Fault::Overflow)?;
+        let publication = publication::Publisher::new(
+            policy.announce_interval,
+            policy.write_timeout,
+            limits.protocol.frame_bytes - dht::ipc::PUT_FIXED_LEN,
+        );
         let client = dht::Client::new(instance, source, limits)?;
         let mut jobs = Vec::new();
         jobs.try_reserve_exact(maximum)?;
@@ -184,6 +214,7 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
             local,
             policy,
             jobs,
+            publication,
             hello: Workspace::default(),
             timer: None,
             report: Report::default(),
@@ -207,16 +238,16 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
             return Err(Fault::WouldBlock.into());
         }
         let hard = hard.min(self.timebase.native_bound(original.expires)?);
-        let now = self.timebase.sample()?.monotonic;
+        let sample = self.timebase.sample()?;
+        let now = sample.monotonic;
         if now >= original.expires || Instant::now() >= hard {
             return Err(Fault::Deadline.into());
         }
-        let mut key = [0; 64];
-        key[..32].copy_from_slice(&original.peer);
+        let key = peer_key(&original.peer);
         let get = self.client.get(dht::Get {
             key: &key,
             block_type: HELLO,
-            options: RECORD_ROUTE | DEMULTIPLEX,
+            options: HELLO_OPTIONS,
             replication: self.policy.replication,
             extended_query: &[],
         })?;
@@ -227,6 +258,7 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
             hard,
             attempt_micros: (original.expires.0 - now.0).div_ceil(PATHS_PER_GET as u64),
             phase: JobPhase::Searching,
+            clock: Freshness::new(sample),
             paths: Paths::new(),
         });
         self.report.started = self.report.started.saturating_add(1);
@@ -275,12 +307,21 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
                 .stopped_by_retirement
                 .saturating_add((before - self.jobs.len()) as u64);
         }
+        self.finish_publication()?;
+        Ok(())
+    }
+    fn finish_publication(&mut self) -> Result<()> {
+        if let Some(completion) = self.client.take_completion() {
+            self.publication
+                .complete(completion, &mut self.report.announcements)?;
+        }
         Ok(())
     }
     /// Run before discovery I/O. Expiry returns the original ticket for clock-free
     /// local cleanup. Live GETs retain their IDs and deadlines if the MQ retires.
     pub(super) fn maintain(
         &mut self,
+        announcement: Option<Announcement<'_, '_>>,
         mut status: impl FnMut(Discovery<'node, 'app>) -> DiscoveryStatus,
     ) -> Result<Option<Discovery<'node, 'app>>> {
         let native = Instant::now();
@@ -294,7 +335,20 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
                 return Ok(Some(original));
             }
         }
-        let now = self.timebase.sample()?.monotonic;
+        let sample = self.timebase.sample()?;
+        if self.publication.maintain(
+            &mut self.client,
+            announcement,
+            sample.absolute,
+            native,
+            self.policy.replication,
+            &mut self.report.announcements,
+        )? {
+            // Once issued, a stale PUT can only be prevented from continuing by
+            // physically retiring its original FIFO. Live GET intent survives.
+            self.retire()?;
+        }
+        let now = sample.monotonic;
         let mut index = 0;
         while index < self.jobs.len() {
             if self.jobs[index].phase == JobPhase::Stopping {
@@ -314,7 +368,9 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
                     continue;
                 }
             } else {
-                self.jobs[index].phase = if state == DiscoveryStatus::Opening {
+                let job = &mut self.jobs[index];
+                job.clock.observe(sample)?;
+                job.phase = if state == DiscoveryStatus::Opening {
                     JobPhase::Opening
                 } else {
                     JobPhase::Searching
@@ -335,7 +391,6 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
         }
         let sample = self.timebase.sample()?;
         let native = Instant::now();
-        let absolute = sample.absolute.as_micros();
         for (index, job) in self.jobs.iter_mut().enumerate().skip(first_job) {
             if job.phase != JobPhase::Searching
                 || native >= job.hard
@@ -348,20 +403,23 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
             } else {
                 0
             };
-            if let Some((step, path)) =
-                job.paths
-                    .next_after(first_slot, absolute, &mut self.report.rejected_paths)
-            {
+            job.clock.observe(sample)?;
+            let limit = job.original.expires.min(MonoInstant(
+                sample.monotonic.0.saturating_add(job.attempt_micros),
+            ));
+            if let Some((step, path, attempt_until)) = job.paths.next_after(
+                first_slot,
+                &job.clock,
+                limit,
+                &mut self.report.rejected_paths,
+            ) {
                 return Ok(Some((
                     index * PATH_STEPS + step + 1,
                     Path {
                         original: job.original,
                         slot: step % PATHS_PER_GET,
                         peers: &path.path,
-                        observed: sample.monotonic,
-                        attempt_until: job.original.expires.min(MonoInstant(
-                            sample.monotonic.0.saturating_add(job.attempt_micros),
-                        )),
+                        attempt_until,
                     },
                 )));
             }
@@ -397,11 +455,17 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
         self.report.last_rejection = Some(reason);
     }
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        if self.report.closed || self.jobs.is_empty() {
+        if self.report.closed {
             self.timer = None;
             return Poll::Pending;
         }
-        let target = self.jobs.iter().map(|job| job.hard).min();
+        let (publication_at, publishing) = self.publication.wake(self.client.epoch().is_some());
+        let target = self
+            .jobs
+            .iter()
+            .map(|job| job.hard)
+            .chain(publication_at)
+            .min();
         if let Some(target) = target {
             if self.timer.as_ref().is_none_or(|(old, _)| *old != target) {
                 self.timer = Some((target, Box::pin(tokio::time::sleep_until(target))));
@@ -413,6 +477,14 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
             }
         } else {
             self.timer = None;
+        }
+        if self.jobs.is_empty() && !publishing {
+            return Poll::Pending;
+        }
+        if let Some(expiration) = self.publication.pending_expiration()
+            && self.timebase.sample()?.absolute >= expiration
+        {
+            return Poll::Ready(Ok(()));
         }
         let progress = match self.client.poll_with_input(cx, target, true) {
             Poll::Pending => return Poll::Pending,
@@ -430,7 +502,7 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
                         .position(|job| job.get == *get && job.phase != JobPhase::Stopping)
                 {
                     let sample = self.timebase.sample()?;
-                    let job = &self.jobs[index];
+                    let job = &mut self.jobs[index];
                     if Instant::now() < job.hard && sample.monotonic < job.original.expires {
                         let result = received.result()?;
                         if result.key != &job.key
@@ -439,22 +511,20 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
                         {
                             return Poll::Ready(Err(Fault::Malformed.into()));
                         }
+                        job.clock.observe(sample)?;
                         match validate(
                             result,
                             job.original.peer,
                             self.local,
-                            sample.absolute.as_micros(),
+                            &job.clock,
                             self.policy.path_peers,
                             self.policy.signature_profile,
                             &mut self.hello,
                         ) {
                             Ok(path) => {
-                                self.jobs[index].paths.insert(
-                                    path,
-                                    received.epoch(),
-                                    sample.absolute.as_micros(),
-                                );
-                                self.report.last_candidate_source = Some(received.epoch());
+                                if job.paths.insert(path, received.epoch(), &job.clock) {
+                                    self.report.last_candidate_source = Some(received.epoch());
+                                }
                             }
                             Err(
                                 reason @ (Fault::Authentication
@@ -492,7 +562,7 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
             }
             Progress::Lost { epoch, cause, .. } => {
                 self.lost(epoch, cause);
-                Ok(())
+                self.finish_publication()
             }
             Progress::ConnectRetry { error, .. } => {
                 self.report.retry_attempts = self.report.retry_attempts.saturating_add(1);
@@ -502,7 +572,10 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
                 Ok(())
             }
             Progress::Capacity(_) => Err(Fault::Capacity.into()),
-            Progress::Completed(_) => Err(Fault::Conflict.into()),
+            Progress::Completed(completion) => self
+                .publication
+                .complete(completion, &mut self.report.announcements)
+                .map_err(Into::into),
             Progress::Unavailable(error) => Err(error.into()),
             Progress::Closed => Err(Fault::Closed.into()),
             _ => Ok(()),
@@ -529,6 +602,9 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
         if let Some(Progress::Lost { epoch, cause, .. }) = self.client.close() {
             self.lost(epoch, cause);
         }
+        if let Err(error) = self.finish_publication() {
+            first.get_or_insert(error);
+        }
         self.report.stopped_by_retirement = self
             .report
             .stopped_by_retirement
@@ -543,12 +619,12 @@ fn validate(
     result: dht::ipc::ResultMessage<'_>,
     expected: [u8; 32],
     local: [u8; 32],
-    now: u64,
+    clock: &Freshness,
     maximum: usize,
     signature_profile: SignatureProfile,
     workspace: &mut Workspace,
 ) -> std::result::Result<Candidate, Fault> {
-    if result.options & RECORD_ROUTE == 0 || result.expiration.as_micros() < now {
+    if result.options & RECORD_ROUTE == 0 || !clock.is_live(result.expiration) {
         return Err(Fault::Stale);
     }
     let hello = workspace.parse_block(
@@ -559,8 +635,12 @@ fn validate(
             maximum_addresses: 128,
         },
     )?;
-    hello.verify_at(signature_profile, AbsoluteTime::from_micros(now))?;
-    if hello.peer().as_bytes() != &expected || hello.expiration().as_micros() <= now {
+    let expires = result.expiration.min(hello.expiration());
+    if !clock.is_live(expires) {
+        return Err(Fault::Stale);
+    }
+    hello.verify_at(signature_profile, clock.absolute())?;
+    if hello.peer().as_bytes() != &expected {
         return Err(Fault::Authentication);
     }
     gnunet_dht::path::verify(
@@ -572,52 +652,49 @@ fn validate(
         &local,
     )
     .map_err(|failure| failure.reason)?;
+    Ok(Candidate {
+        path: recorded_route(local, expected, maximum, result.get_path, result.put_path)?,
+        attempted: false,
+        expires,
+    })
+}
+
+fn recorded_route(
+    local: [u8; 32],
+    expected: [u8; 32],
+    maximum: usize,
+    get_path: RecordedPath<'_>,
+    put_path: RecordedPath<'_>,
+) -> std::result::Result<Vec<[u8; 32]>, Fault> {
     // Fixed GCPP_try_path_from_dht: reverse GET then PUT, erase a cycle at the
     // last occurrence. No absent endpoint or first-hop neighbor is fabricated.
-    let count = result
-        .get_path
+    let count = get_path
         .len()
-        .checked_add(result.put_path.len())
+        .checked_add(put_path.len())
         .and_then(|n| n.checked_add(1))
         .ok_or(Fault::Overflow)?;
     let mut path = Vec::new();
     path.try_reserve_exact(count).map_err(|_| Fault::Capacity)?;
     path.push(local);
-    for element in result
-        .get_path
-        .elements()
-        .rev()
-        .chain(result.put_path.elements().rev())
-    {
-        let peer: [u8; 32] = element
-            .predecessor()
-            .try_into()
-            .map_err(|_| Fault::Malformed)?;
-        if let Some(index) = path.iter().position(|p| *p == peer) {
+    for element in get_path.elements().rev().chain(put_path.elements().rev()) {
+        let peer = element.signer();
+        if let Some(index) = path.iter().position(|p| p == peer) {
             path.truncate(index + 1);
         } else {
-            path.push(peer);
+            path.push(*peer);
         }
     }
-    if path.len() < 2
-        || path.len() > maximum
-        || path.first() != Some(&local)
-        || path.last() != Some(&expected)
-    {
+    if !(2..=maximum).contains(&path.len()) || path.last() != Some(&expected) {
         return Err(Fault::Authentication);
     }
-    // Do not retain the capacity of a long cyclic input as a tiny accepted path.
+    if path.capacity() == path.len() {
+        return Ok(path);
+    }
+    // A shortened route must not keep the backing of its discarded hops.
     let mut retained = Vec::new();
     retained
         .try_reserve_exact(path.len())
         .map_err(|_| Fault::Capacity)?;
     retained.extend_from_slice(&path);
-    Ok(Candidate {
-        path: retained,
-        attempted: false,
-        expires: result
-            .expiration
-            .as_micros()
-            .min(hello.expiration().as_micros()),
-    })
+    Ok(retained)
 }

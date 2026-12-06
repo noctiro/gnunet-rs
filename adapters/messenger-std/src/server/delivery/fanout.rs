@@ -77,10 +77,6 @@ mod tests {
     };
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible setup verifies committed delivery relations and refusal atomicity"
-    )]
     fn a_full_batch_does_not_spend_sequences_and_reuses_existing_deliveries()
     -> Result<(), core::Error> {
         let mut instance = Instance::new();

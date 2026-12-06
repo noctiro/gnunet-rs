@@ -1,6 +1,6 @@
 //! Bounded independent original Resolver/statistics emergency cleanup causes.
 use crate::Failure;
-use gnunet_ipc_unix::producer;
+use gnunet_statistics_host::producer;
 use std::{cell::RefCell, fmt, rc::Rc};
 #[derive(Clone, Default)]
 pub(super) struct Cleanup(Rc<RefCell<Deferred>>);

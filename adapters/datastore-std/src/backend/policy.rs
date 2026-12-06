@@ -1,15 +1,18 @@
 //! Plan reclamation over committed expiry and retention order.
 //!
 //! The plan merges in at most one proposed row without changing either index.
-//! The committed indexes change only after the enclosing WAL succeeds.
+//! The committed indexes change only when the enclosing transaction succeeds.
 
 mod ordered;
 
-use super::{Error, Index, Stored, index::Published, rows::Rows};
-use gnunet_datastore::backend::{ENTRY_OVERHEAD, Maintenance, MaintenancePolicy};
+use super::{Error, Index, Mutation, Stored, index::Published, rows::Rows};
+use gnunet_datastore::backend::{
+    ENTRY_OVERHEAD, Maintenance, MaintenancePolicy, Meta, Put, PutPolicy, PutReport,
+};
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::AbsoluteTime;
+use gnunet_wire::official::{AbsoluteTime, datastore::MAX_VALUE_BYTES};
 use ordered::{Change, Ordered};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct Expiry {
@@ -48,12 +51,109 @@ pub(super) struct Reclamation {
     retention: Ordered<Retention>,
 }
 
+pub(super) struct PutPlan {
+    row: Stored,
+    deletes: Vec<u64>,
+    pub(super) highwater: u64,
+    pub(super) report: PutReport,
+}
+
+impl PutPlan {
+    pub(super) fn mutation(&self) -> Mutation<'_> {
+        Mutation::Batch {
+            upsert: Some(&self.row),
+            deletes: &self.deletes,
+        }
+    }
+}
+
 impl Reclamation {
     pub(super) fn new(rows: &Rows) -> Result<Self, Error> {
         Ok(Self {
             expiry: Ordered::from_keys(keys(rows, Expiry::of)?)?,
             retention: Ordered::from_keys(keys(rows, Retention::of)?)?,
         })
+    }
+
+    pub(super) fn put<E: From<Error>>(
+        &self,
+        index: &Index,
+        max_records: usize,
+        max_transaction_ops: usize,
+        value: Put<'_>,
+        policy: PutPolicy,
+        matches: impl FnMut(&Stored) -> Result<bool, E>,
+    ) -> Result<PutPlan, E> {
+        if value.value.len() > MAX_VALUE_BYTES || policy.target_bytes > policy.ceiling_bytes {
+            return Err(Error::protocol("put-policy", ProtocolError::InvalidInput).into());
+        }
+        let len = value.value.len();
+        let digest = Sha256::digest(value.value).into();
+        let old = index.duplicate_with_digest(value.key, len, &digest, matches)?;
+        let inserted = old.is_none();
+        let (row, highwater) = if let Some(mut row) = old {
+            row.meta.priority = row.meta.priority.saturating_add(value.priority);
+            row.meta.replication = row.meta.replication.saturating_add(value.replication);
+            row.meta.expiration = row.meta.expiration.max(value.expiration);
+            (row, index.highwater)
+        } else {
+            let uid = index
+                .highwater
+                .checked_add(1)
+                .ok_or_else(|| Error::protocol("uid-exhausted", ProtocolError::Overflow))?;
+            (
+                Stored {
+                    meta: Meta {
+                        uid,
+                        key: *value.key,
+                        kind: value.kind,
+                        priority: value.priority,
+                        anonymity: value.anonymity,
+                        replication: value.replication,
+                        expiration: value.expiration,
+                    },
+                    len: len as u64,
+                    digest,
+                },
+                uid,
+            )
+        };
+        let (mut deletes, maintenance) = self.plan(
+            index,
+            Some(&row),
+            max_records,
+            MaintenancePolicy {
+                now: policy.now,
+                ceiling_bytes: policy.ceiling_bytes,
+                target_bytes: policy.target_bytes,
+                max_evictions: policy
+                    .max_evictions
+                    .min(max_transaction_ops.saturating_sub(1)),
+            },
+        )?;
+        deletes.sort_unstable();
+        Ok(PutPlan {
+            row,
+            deletes,
+            highwater,
+            report: PutReport {
+                inserted,
+                maintenance,
+            },
+        })
+    }
+
+    pub(super) fn maintenance(
+        &self,
+        index: &Index,
+        max_records: usize,
+        max_transaction_ops: usize,
+        mut policy: MaintenancePolicy,
+    ) -> Result<(Vec<u64>, Maintenance), Error> {
+        policy.max_evictions = policy.max_evictions.min(max_transaction_ops);
+        let (mut deletes, maintenance) = self.plan(index, None, max_records, policy)?;
+        deletes.sort_unstable();
+        Ok((deletes, maintenance))
     }
 
     /// Reserve both order changes while the row directory is still committed.

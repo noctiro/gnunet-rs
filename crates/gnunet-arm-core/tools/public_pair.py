@@ -7,8 +7,8 @@ CORE=HERE.parent
 ROOT=CORE.parents[1]
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(ROOT/"tools"))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import CargoArtifacts
+from rust_build.toolchain import rust_channel
 REF=None
 UPSTREAM=None
 import importlib.util

@@ -2,11 +2,10 @@
 use gnunet::{
     fs::{Limits as UriLimits, directory as dir, metadata as md},
     fs_codec::{Compressor, Inflate},
-    fs_host::{ArtifactReport, CommitStage, OutputDir, search::ResultRecord},
+    fs_host::{ArtifactReport, ArtifactUpdate, CommitStage, search::ResultRecord},
 };
 use std::{
     error::Error,
-    ffi::OsString,
     fmt,
     io::{self, Read},
     path::Path,
@@ -119,31 +118,17 @@ struct Entry<'a> {
     source: &'a ResultRecord,
     metadata: Vec<u8>,
 }
-/// An existing descriptor-anchored destination directory. No target is exposed
-/// before the complete directory plan is written and synced without replacement.
-pub(super) struct Target {
-    directory: OutputDir,
-    name: OsString,
-}
-impl Target {
-    pub(super) fn open(path: &Path) -> Result<Self, Cause> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let name = path
-            .file_name()
-            .ok_or("search output requires a new file name")?
-            .to_os_string();
-        Ok(Self {
-            directory: OutputDir::open(parent)?,
-            name,
-        })
+/// The search's original artifact selection, held until it exports once.
+pub(super) struct Target<'a>(ArtifactUpdate<'a>);
+impl<'a> Target<'a> {
+    pub(super) fn open(path: &'a Path) -> Result<Self, Cause> {
+        let (directory, name) = super::open_output_destination(path)?;
+        Ok(Self(directory.plan_artifact_update(name)?))
     }
     /// Called only after the original Session has been canceled. The same
     /// session's final visible URI/metadata unions are copied; unsatisfied AND
     /// matches are not exported. Search failure/Stop does not erase real results.
-    pub(super) fn write(&mut self, results: &[ResultRecord]) -> Result<Report, Failure> {
+    pub(super) fn write(self, results: &[ResultRecord]) -> Result<Report, Failure> {
         let mut report = Report {
             visible_results: results.iter().filter(|r| r.visible()).count(),
             entries: 0,
@@ -257,10 +242,7 @@ impl Target {
                 plan: &plan,
                 offset: 0,
             };
-            match self
-                .directory
-                .write_artifact(&self.name, &mut input, plan.report().wire_bytes)
-            {
+            match self.0.write(&mut input, plan.report().wire_bytes) {
                 Ok(write) => {
                     report.write = write;
                     Ok(())
@@ -275,5 +257,74 @@ impl Target {
             Ok(()) => Ok(report),
             Err(cause) => Err(Failure { report, cause }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::test_support::Directory;
+    use std::fs;
+
+    #[test]
+    fn search_export_creates_and_replaces_only_the_selected_file() -> Result<(), Cause> {
+        let scratch = Directory::create()?;
+        let path = scratch
+            .path()
+            .join("new")
+            .join("output")
+            .join("results.gnd");
+        let first = Target::open(&path)?.write(&[])?;
+        let bytes = fs::read(&path)?;
+        if first.entries != 0 || !bytes.starts_with(dir::MAGIC) {
+            return Err("the empty search did not publish an official directory".into());
+        }
+
+        fs::write(&path, b"previous artifact")?;
+        let mut previous = fs::File::open(&path)?;
+        let repeated = Target::open(&path)?.write(&[])?;
+        let mut previous_bytes = Vec::new();
+        previous.read_to_end(&mut previous_bytes)?;
+        if !repeated.write.stage.is_committed()
+            || fs::read(&path)? != bytes
+            || previous_bytes != b"previous artifact"
+        {
+            return Err("a repeated export did not replace the original name atomically".into());
+        }
+
+        let captured = Target::open(&path)?;
+        fs::rename(&path, path.with_file_name("moved.gnd"))?;
+        fs::write(&path, b"another file")?;
+        let failure = captured.write(&[]).err().ok_or("changed target accepted")?;
+        if failure.report.write.stage != CommitStage::NotLinked
+            || fs::read(&path)? != b"another file"
+        {
+            return Err("an export acted on a different file than it selected".into());
+        }
+
+        let alias = path.with_file_name("hard-link.gnd");
+        fs::hard_link(&path, &alias)?;
+        let directory = path.with_file_name("directory.gnd");
+        fs::create_dir(&directory)?;
+        let child = directory.join("existing");
+        fs::write(&child, b"keep")?;
+        if Target::open(&alias).is_ok()
+            || Target::open(&directory).is_ok()
+            || fs::read(&alias)? != b"another file"
+            || fs::read(&child)? != b"keep"
+        {
+            return Err("export admitted an aliased file or directory as its target".into());
+        }
+
+        #[cfg(unix)]
+        {
+            let link = path.with_file_name("symbolic-link.gnd");
+            std::os::unix::fs::symlink(&path, &link)?;
+            if Target::open(&link).is_ok() || fs::read_link(link)? != path {
+                return Err("export admitted a symbolic link as its target".into());
+            }
+        }
+
+        Ok(())
     }
 }

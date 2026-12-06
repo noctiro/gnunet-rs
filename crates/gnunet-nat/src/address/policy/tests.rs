@@ -2,10 +2,6 @@ use super::*;
 use crate::Error;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert reachability class and per-binding port projection"
-)]
 fn local_observations_follow_each_registration_and_binding() -> Result<(), Error> {
     let loopback = SocketAddress::V4 {
         ip: [127, 0, 0, 2],
@@ -29,7 +25,6 @@ fn local_observations_follow_each_registration_and_binding() -> Result<(), Error
 
     let local = AddressPolicy {
         return_local_addresses: true,
-        ..default
     };
     for port in [3_210, 7_654] {
         assert_eq!(
@@ -44,10 +39,6 @@ fn local_observations_follow_each_registration_and_binding() -> Result<(), Error
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert IPv6 scope and advertised endpoint fields"
-)]
 fn an_explicit_ipv6_zone_cannot_select_another_interface() -> Result<(), Error> {
     let ip = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe, 0, 0, 1];
     let scoped = |port, scope, flow| SocketAddress::V6 {
@@ -74,11 +65,23 @@ fn an_explicit_ipv6_zone_cannot_select_another_interface() -> Result<(), Error> 
         flow: 0,
     };
     assert_eq!(policy.select(wildcard, observation), None);
-    let v4_only = AddressPolicy {
+    let local = AddressPolicy {
         return_local_addresses: true,
-        disable_v6: true,
     };
-    assert_eq!(v4_only.select(wildcard, observation), None);
+    assert_eq!(
+        local.select(wildcard, observation),
+        policy.select(scoped(2_086, 7, 0), observation)
+    );
+    assert_eq!(
+        local.select(
+            SocketAddress::V4 {
+                ip: [0; 4],
+                port: 2_086
+            },
+            observation
+        ),
+        None
+    );
     Ok(())
 }
 

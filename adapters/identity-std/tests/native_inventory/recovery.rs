@@ -7,10 +7,6 @@ use gnunet_types::Error as Fault;
 use zeroize::Zeroizing;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the distinct recovery failures while propagating fixture creation errors"
-)]
 fn refuses_missing_and_malformed_images_in_existing_stores() -> Result<(), Failure> {
     let temporary = Temporary::new()?;
     let storage = backend::Limits { body_bytes: 1024 };

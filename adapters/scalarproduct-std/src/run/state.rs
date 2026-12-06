@@ -3,6 +3,7 @@ use super::{Control, NativeEntropy};
 use crate::backend::{
     Action, Completion, Computation, EffectId, InputId, IntersectionId, PeerKind, PeerSource,
 };
+use crate::input::OperationBounds;
 use crate::{Error, Limits, Role, SessionReport, buffer};
 use gnunet_cadet_host as cadet;
 use gnunet_client_host::EndpointSource;
@@ -12,7 +13,7 @@ use gnunet_service_runtime::{
 };
 use gnunet_seti_client_host as seti;
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::{scalarproduct::PeerMessage, seti::Response as SetResponse};
+use gnunet_wire::official::scalarproduct::PeerMessage;
 use std::{
     future::Future,
     pin::Pin,
@@ -44,16 +45,51 @@ struct Packet<'i> {
     at: usize,
     processing: Option<(InputId<'i>, u64, usize)>,
 }
+
+struct UnopenedSeti<'i> {
+    instance: &'i mut seti::Instance,
+    source: EndpointSource,
+}
+
+pub(super) struct SetiPorts<'i> {
+    set: Option<UnopenedSeti<'i>>,
+    listener: Option<UnopenedSeti<'i>>,
+}
+
+impl<'i> SetiPorts<'i> {
+    pub(super) fn new(
+        source: EndpointSource,
+        set_instance: &'i mut seti::Instance,
+        listener_instance: &'i mut seti::Instance,
+    ) -> Result<Self, Error> {
+        let listener_source = source.duplicate()?;
+        Ok(Self {
+            set: Some(UnopenedSeti {
+                instance: set_instance,
+                source,
+            }),
+            listener: Some(UnopenedSeti {
+                instance: listener_instance,
+                source: listener_source,
+            }),
+        })
+    }
+}
+
+pub(super) struct Operation {
+    pub(super) bounds: OperationBounds,
+    pub(super) limits: Limits,
+    pub(super) control: Rc<Control>,
+    pub(super) role: Role,
+}
+
 pub(super) struct State<'i, 'slots> {
     core: Computation<'i>,
     cadet: cadet::Client<'i, 'slots>,
     io: Framed<u64>,
     set: Option<seti::Client<'i>>,
     listener: Option<seti::Client<'i>>,
-    set_brand: Option<&'i mut seti::Instance>,
-    listener_brand: Option<&'i mut seti::Instance>,
-    set_source: Option<EndpointSource>,
-    listener_source: Option<EndpointSource>,
+    seti_ports: SetiPorts<'i>,
     setup: Option<Setup<'i>>,
     intersection: Option<IntersectionId<'i>>,
     operation: Option<seti::Operation<'i>>,
@@ -73,8 +109,7 @@ pub(super) struct State<'i, 'slots> {
     partial: Option<Instant>,
     entropy: NativeEntropy,
     limits: Limits,
-    canonical_until: u64,
-    native_until: Instant,
+    bounds: OperationBounds,
     deadline: Deadline,
     timer: Pin<Box<Sleep>>,
     control: Rc<Control>,
@@ -107,39 +142,28 @@ fn transient(error: &cadet::Error) -> bool {
     )
 }
 impl<'i, 'slots> State<'i, 'slots> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "all original native brands, sources and immutable bounds are explicit"
-    )]
     pub fn new(
         core: Computation<'i>,
         cadet: cadet::Client<'i, 'slots>,
         io: Framed<u64>,
-        set_source: EndpointSource,
-        listener_source: EndpointSource,
-        set_brand: &'i mut seti::Instance,
-        listener_brand: &'i mut seti::Instance,
+        seti_ports: SetiPorts<'i>,
         entropy: NativeEntropy,
-        limits: Limits,
-        canonical_until: u64,
-        native_until: Instant,
-        control: Rc<Control>,
-        role: Role,
+        operation: Operation,
     ) -> Result<Self, Error> {
-        let deadline = Deadline::at(
-            cadet.clock(),
-            gnunet_types::AbsoluteTime::from_micros(canonical_until),
-        )?;
+        let Operation {
+            bounds,
+            limits,
+            control,
+            role,
+        } = operation;
+        let deadline = Deadline::at(cadet.clock(), bounds.canonical())?;
         Ok(Self {
             core,
             cadet,
             io,
             set: None,
             listener: None,
-            set_brand: Some(set_brand),
-            listener_brand: Some(listener_brand),
-            set_source: Some(set_source),
-            listener_source: Some(listener_source),
+            seti_ports,
             setup: None,
             intersection: None,
             operation: None,
@@ -159,10 +183,9 @@ impl<'i, 'slots> State<'i, 'slots> {
             partial: None,
             entropy,
             limits,
-            canonical_until,
-            native_until,
+            bounds,
             deadline,
-            timer: Box::pin(tokio::time::sleep_until(native_until)),
+            timer: Box::pin(tokio::time::sleep_until(bounds.native())),
             control,
             cadet_active: false,
             closed_peer: None,
@@ -195,7 +218,7 @@ impl<'i, 'slots> State<'i, 'slots> {
         Ok(now
             .checked_add(grace)
             .ok_or(Fault::Overflow)?
-            .min(self.canonical_until))
+            .min(self.bounds.canonical().as_micros()))
     }
     fn source(&self, channel: cadet::Channel<'i>) -> Result<PeerSource, Error> {
         let info = self.cadet.channel_info(channel)?;
@@ -247,20 +270,22 @@ impl<'i, 'slots> State<'i, 'slots> {
         self.set_created_written = false;
         self.listen_written = false;
         let until = self.until()?;
+        let set = self.seti_ports.set.take().ok_or(Fault::Stale)?;
         self.set = Some(seti::Client::new_set(
-            self.set_brand.take().ok_or(Fault::Stale)?,
-            self.set_source.take().ok_or(Fault::Stale)?,
+            set.instance,
+            set.source,
             self.limits.seti,
             until,
         )?);
         self.set_hard = Some(self.hard()?);
         if listener {
+            let listener = self.seti_ports.listener.take().ok_or(Fault::Stale)?;
             self.listener = Some(seti::Client::new_listener(
-                self.listener_brand.take().ok_or(Fault::Stale)?,
-                self.listener_source.take().ok_or(Fault::Stale)?,
+                listener.instance,
+                listener.source,
                 self.limits.seti,
                 app,
-                self.canonical_until,
+                self.bounds.canonical().as_micros(),
             )?);
             self.listener_hard = Some(self.hard()?);
         }
@@ -320,7 +345,7 @@ impl<'i, 'slots> State<'i, 'slots> {
                 app,
                 false,
                 None,
-                self.canonical_until,
+                self.bounds.canonical().as_micros(),
             )?;
             self.operation = Some(operation);
             self.setup.as_mut().ok_or(Fault::Stale)?.started = true;
@@ -338,10 +363,7 @@ impl<'i, 'slots> State<'i, 'slots> {
             return Ok(false);
         }
         let incoming = self.incoming.as_mut().ok_or(Fault::Stale)?;
-        let peer = match incoming.request()? {
-            SetResponse::Request { peer, .. } => peer,
-            _ => return Err(Fault::Malformed.into()),
-        };
+        let peer = incoming.peer();
         if self
             .core
             .peer_source()
@@ -349,11 +371,11 @@ impl<'i, 'slots> State<'i, 'slots> {
         {
             return Err(Fault::Authentication.into());
         }
-        let operation =
-            self.set
-                .as_mut()
-                .ok_or(Fault::Stale)?
-                .accept(incoming, false, self.canonical_until)?;
+        let operation = self.set.as_mut().ok_or(Fault::Stale)?.accept(
+            incoming,
+            false,
+            self.bounds.canonical().as_micros(),
+        )?;
         self.operation = Some(operation);
         self.incoming = None;
         self.set_hard = Some(self.hard()?);
@@ -800,7 +822,7 @@ impl<'i, 'slots> State<'i, 'slots> {
         }
     }
     fn arm(&mut self, cx: &mut Context<'_>) {
-        let at = Some(self.native_until)
+        let at = Some(self.bounds.native())
             .into_iter()
             .chain(self.write.as_ref().map(|write| write.hard))
             .chain(self.output.as_ref().map(|output| output.2))
@@ -824,7 +846,7 @@ impl<'i, 'slots> State<'i, 'slots> {
             return Err(cause.into());
         }
         let now = Instant::now();
-        let expired = now >= self.native_until
+        let expired = now >= self.bounds.native()
             || self.write.as_ref().is_some_and(|write| now >= write.hard)
             || self.output.as_ref().is_some_and(|output| now >= output.2)
             || [
@@ -846,7 +868,7 @@ impl<'i, 'slots> State<'i, 'slots> {
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
         // Cancellation/native bounds precede every canonical sample and old IO.
         self.native_guard()?;
-        if self.cadet.clock().sample()?.now.as_micros() >= self.canonical_until {
+        if self.cadet.clock().sample()?.now >= self.bounds.canonical() {
             return Err(Fault::Deadline.into());
         }
         self.native_guard()?;
@@ -1141,10 +1163,7 @@ impl<'i, 'slots> State<'i, 'slots> {
                     drop(incoming);
                     return Ok(true);
                 }
-                let peer = match incoming.request()? {
-                    SetResponse::Request { peer, .. } => peer,
-                    _ => return Err(Fault::Malformed.into()),
-                };
+                let peer = incoming.peer();
                 let expected = self
                     .core
                     .peer_source()
@@ -1169,16 +1188,14 @@ impl<'i, 'slots> State<'i, 'slots> {
                 }
                 let id = self.intersection.ok_or(Fault::Stale)?;
                 let peer = self.core.peer_source().ok_or(Fault::Stale)?.peer;
-                match record.response()? {
-                    SetResponse::Result {
-                        status: seti::ipc::DEL_LOCAL,
-                        data,
-                        ..
-                    } => {
-                        if record.element_type()? != Some(0) {
+                match record.status() {
+                    seti::ipc::Status::DelLocal => {
+                        let element = record.element().ok_or(Fault::Malformed)?;
+                        if element.element_type != 0 {
                             return Err(Fault::Malformed.into());
                         }
-                        let key: &[u8; 64] = data.try_into().map_err(|_| Fault::Malformed)?;
+                        let key: &[u8; 64] =
+                            element.data.try_into().map_err(|_| Fault::Malformed)?;
                         self.core
                             .intersection_removed(
                                 id,
@@ -1189,12 +1206,8 @@ impl<'i, 'slots> State<'i, 'slots> {
                             .map_err(|cause| self.core_error(cause))?;
                         self.matched = self.matched.checked_sub(1).ok_or(Fault::Malformed)?;
                     }
-                    SetResponse::Result {
-                        status: seti::ipc::DONE,
-                        data,
-                        ..
-                    } => {
-                        if !data.is_empty() {
+                    seti::ipc::Status::Done => {
+                        if !record.payload().is_empty() {
                             return Err(Fault::Malformed.into());
                         }
                         self.operation = None;
@@ -1209,10 +1222,7 @@ impl<'i, 'slots> State<'i, 'slots> {
                             && self.core.outcome().failure.is_none();
                         self.close_seti();
                     }
-                    SetResponse::Result {
-                        status: seti::ipc::FAILURE,
-                        ..
-                    } => {
+                    seti::ipc::Status::Failure => {
                         self.operation = None;
                         self.core
                             .intersection_failed(id, Fault::Unavailable)
@@ -1223,7 +1233,7 @@ impl<'i, 'slots> State<'i, 'slots> {
                             .get_or_insert(Error::Protocol(Fault::Unavailable));
                         self.close_seti();
                     }
-                    _ => return Err(Fault::Malformed.into()),
+                    seti::ipc::Status::AddLocal => return Err(Fault::Malformed.into()),
                 }
                 Ok(true)
             }

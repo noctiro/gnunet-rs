@@ -1,13 +1,14 @@
 //! One bounded replacement, exact readback and sticky first-cause ownership.
 use super::*;
 use gnunet_native::filesystem::{private_data_file_info, publication};
-use std::ffi::OsStr;
+use std::{ffi::OsStr, num::NonZeroU64};
 
 impl Store {
     /// Atomically publish the bounded owned core snapshot. Success requires the
     /// original file flush and exact readback; directory barrier availability is
-    /// explicit in the receipt. Publication ambiguity permanently fences this
-    /// writer. Reopen under a new exclusive lease to recover actual disk bytes.
+    /// explicit in the receipt. A durable open also requires a directory barrier
+    /// for success. Publication ambiguity permanently fences this writer. Reopen
+    /// under a new exclusive lease to recover actual disk bytes.
     pub fn commit(
         &mut self,
         expected: u64,
@@ -20,12 +21,31 @@ impl Store {
         &mut self,
         expected: u64,
         body: Body,
-        require_directory_sync: bool,
+        selection_barrier: DirectoryBarrier,
+    ) -> Result<Committed, Arc<Failure>> {
+        self.commit_image_with_sync(
+            expected,
+            body,
+            selection_barrier,
+            publication::synchronize_published,
+        )
+    }
+
+    pub(super) fn commit_image_with_sync(
+        &mut self,
+        expected: u64,
+        body: Body,
+        selection_barrier: DirectoryBarrier,
+        synchronize: impl FnOnce(
+            &Directory,
+            &OsStr,
+            &File,
+        ) -> Result<DirectorySync, publication::Failure>,
     ) -> Result<Committed, Arc<Failure>> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        if expected != self.generation || body.len() > self.limits.body_bytes {
+        if expected != self.generation() || body.len() > self.image_body_limit {
             return Err(Arc::new(failure(
                 "commit-precondition",
                 Error::InvalidInput,
@@ -34,7 +54,9 @@ impl Store {
         }
         let next = expected
             .checked_add(1)
+            .and_then(NonZeroU64::new)
             .ok_or_else(|| Arc::new(failure("generation", Error::Overflow, None)))?;
+        let barrier = self.barrier.combine(selection_barrier);
         let name = format!("{}{next:016x}", self.namespace.temporary());
         let name = OsStr::new(&name);
         let mut exposed = false;
@@ -53,7 +75,7 @@ impl Store {
                 .pending
                 .as_mut()
                 .ok_or_else(|| failure("pending-owner", Error::Storage, None))?;
-            let header = image::write(&mut pending.file, self.namespace, next, &body)?;
+            let header = image::write(&mut pending.file, self.namespace, next.get(), &body)?;
             let image_bytes = (header.len() + body.len()) as u64;
             let prepared =
                 publication::seal_retained(&self.dir, name, &mut pending.file, image_bytes)
@@ -91,12 +113,9 @@ impl Store {
                 .image
                 .as_ref()
                 .ok_or_else(|| failure("published-owner", Error::OutcomeUnknown, None))?;
-            let directory_sync =
-                publication::synchronize_published(&self.dir, target, &published.file)
-                    .map_err(|error| os(error.stage, error.cause))?;
-            if require_directory_sync && directory_sync != DirectorySync::Synchronized {
-                return Err(failure("root-directory-sync", Error::OutcomeUnknown, None));
-            }
+            let directory_sync = synchronize(&self.dir, target, &published.file)
+                .map_err(|error| os(error.stage, error.cause))?;
+            barrier.check(directory_sync, "root-directory-sync", Error::OutcomeUnknown)?;
             self.fence()?;
             let published = self
                 .image
@@ -111,14 +130,14 @@ impl Store {
                 |out| body.write(out),
             )?;
             self.fence()?;
-            Ok(directory_sync)
+            Ok((directory_sync, image::Stamp::new(next, &header)))
         })();
         match result {
-            Ok(directory_sync) => {
-                self.generation = next;
+            Ok((directory_sync, stamp)) => {
+                self.image_stamp = Some(stamp);
                 Ok(Committed {
                     namespace: self.namespace,
-                    generation: next,
+                    generation: next.get(),
                     directory_sync,
                 })
             }

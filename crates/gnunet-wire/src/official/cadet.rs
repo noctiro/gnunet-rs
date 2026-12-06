@@ -36,8 +36,30 @@ pub const CHANNEL_INFO_PREFIX: usize = 68;
 /// Refuses a short prefix, an invalid nested message sequence or a frame wider
 /// than the wire size field, without modifying `output`.
 pub fn encode_data_in_place(channel: u32, priority: u32, output: &mut [u8]) -> Result<(), Error> {
+    encode_data_header(channel, priority, output, true)
+}
+
+/// Write the service's LOCAL_DATA prefix around an existing nonempty message sequence.
+/// The suffix starts at [`DATA_PREFIX`] and stays unchanged.
+///
+/// # Errors
+/// A short prefix, invalid nested message sequence or oversized frame leaves `output` intact.
+pub fn encode_data_response_in_place(
+    channel: u32,
+    priority: u32,
+    output: &mut [u8],
+) -> Result<(), Error> {
+    encode_data_header(channel, priority, output, false)
+}
+
+fn encode_data_header(
+    channel: u32,
+    priority: u32,
+    output: &mut [u8],
+    empty_allowed: bool,
+) -> Result<(), Error> {
     let messages = output.get(DATA_PREFIX..).ok_or(Error::Capacity)?;
-    message_sequence(messages, true)?;
+    message_sequence(messages, empty_allowed)?;
     let size = output.len();
     let bytes = prepare(output, mt::CADET_LOCAL_DATA, size)?;
     put_data_fields(bytes, channel, priority);

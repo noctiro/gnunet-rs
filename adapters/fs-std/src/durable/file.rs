@@ -5,14 +5,15 @@ use super::{
     model::{EntryBinding, Event, TempFact},
     task::{Session, lock},
 };
+use crate::output::StagedTarget;
 use crate::{
     Buffers, CommitStage, Control, Error, OutputDir, Progress, Repository,
     network::{
-        DownloadOptions,
-        range::{Completion, ReadRange, Report},
+        DownloadOptions, DownloadRequest,
+        range::{Completion, ReadRange, Report, Request},
         tree_download::{TreeDownloadProgress, driver, paths::root_id},
     },
-    output::OutputObservation,
+    output::{OutputBinding, OutputObservation, RevalidationWork},
 };
 use gnunet_client_host::EndpointSource;
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
@@ -92,14 +93,20 @@ impl Settlement<'_> {
                                 }
                             };
                             let result = self.output.revalidate_range(
-                                &binding.path,
-                                binding.content,
-                                selection.clone(),
-                                identity,
-                                Some(parent),
-                                buffers,
-                                cache,
-                                self.manifest.options.transfer.limits,
+                                OutputBinding {
+                                    relative: &binding.path,
+                                    identity,
+                                    parent: Some(parent),
+                                },
+                                &Request::new(
+                                    self.manifest.download_content(binding.content),
+                                    selection.clone(),
+                                ),
+                                RevalidationWork {
+                                    buffers,
+                                    cache,
+                                    limits: self.manifest.options.transfer.limits,
+                                },
                                 &mut guarded,
                             );
                             let verified = match (result, control_error) {
@@ -367,7 +374,7 @@ fn record(
                 ));
             }
             session.new_files += 1;
-            session.file = Some(FileProgress::read(&receipt));
+            session.file = Some(FileProgress::read(receipt));
             session.append(Event::FileCommitted {
                 id: binding.id,
                 identity,
@@ -412,6 +419,10 @@ impl Run<'_> {
             let RootMode::File { selection } = &self.manifest.mode else {
                 return Err(Cause::State("file runner requires file root"));
             };
+            let request = Request::new(
+                self.manifest.download_content(binding.content),
+                selection.clone(),
+            );
             let clock = self.source.clock();
             let hard = self.native_deadline;
             checkpoint(clock.as_ref(), self.deadline, hard)?;
@@ -468,14 +479,17 @@ impl Run<'_> {
                 let verified = self
                     .output
                     .revalidate_range(
-                        &binding.path,
-                        binding.content,
-                        selection.clone(),
-                        identity,
-                        Some(parent),
-                        buffers,
-                        cache,
-                        self.manifest.options.transfer.limits,
+                        OutputBinding {
+                            relative: &binding.path,
+                            identity,
+                            parent: Some(parent),
+                        },
+                        &request,
+                        RevalidationWork {
+                            buffers,
+                            cache,
+                            limits: self.manifest.options.transfer.limits,
+                        },
                         &mut guarded,
                     )
                     .map_err(Cause::RangeRevalidate)?;
@@ -493,14 +507,17 @@ impl Run<'_> {
                         let verified = self
                             .output
                             .revalidate_range(
-                                &binding.path,
-                                binding.content,
-                                selection.clone(),
-                                identity,
-                                Some(parent),
-                                buffers,
-                                cache,
-                                self.manifest.options.transfer.limits,
+                                OutputBinding {
+                                    relative: &binding.path,
+                                    identity,
+                                    parent: Some(parent),
+                                },
+                                &request,
+                                RevalidationWork {
+                                    buffers,
+                                    cache,
+                                    limits: self.manifest.options.transfer.limits,
+                                },
                                 &mut guarded,
                             )
                             .map_err(Cause::RangeRevalidate)?;
@@ -547,20 +564,24 @@ impl Run<'_> {
                 let result = self
                     .output
                     .download_range_observed(
-                        &binding.path,
-                        self.staging,
-                        self.source
-                            .duplicate()
-                            .map_err(crate::network::Error::from)
-                            .map_err(Error::from)?,
-                        binding.content,
-                        selection.clone(),
+                        StagedTarget {
+                            path: &binding.path,
+                            directory: self.staging,
+                        },
+                        DownloadRequest::new(
+                            self
+                                .source
+                                .duplicate()
+                                .map_err(crate::network::Error::from)
+                                .map_err(Error::from)?,
+                            &request,
+                            crate::network::range::Options {
+                                download: options,
+                                native_deadline: hard,
+                            },
+                        ),
                         buffers,
                         Some(cache),
-                        crate::network::range::Options {
-                            download: options,
-                            native_deadline: hard,
-                        },
                         &mut guarded,
                         |event| record(state, &binding, event),
                     )

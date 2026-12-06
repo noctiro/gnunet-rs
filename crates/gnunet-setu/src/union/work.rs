@@ -4,10 +4,11 @@ use crate::{
     Codec,
     ibf::Key,
     strata::{self, Strata},
-    wire::{Peer, Status},
+    wire::{Peer, STRATA_PREFIX, Status},
 };
 use alloc::{rc::Rc, vec::Vec};
 use gnunet_types::Error;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 
 pub use crate::mode::{Choice, choose};
 
@@ -110,17 +111,7 @@ impl Union {
                         }
                     }
                 }
-                self.reserve_output(
-                    offers.len(),
-                    offers.len().checked_mul(68).ok_or(Error::Capacity)?,
-                )?;
-                self.offered
-                    .try_reserve(offers.len())
-                    .map_err(|_| Error::Capacity)?;
-                for hash in offers {
-                    self.queue(Peer::Offer(&hash))?;
-                    insert_hash(&mut self.offered, hash, self.limits.elements)?;
-                }
+                self.queue_offers(offers)?;
             }
             Peer::Offer(hashes) => {
                 if !matches!(self.phase, Phase::Active | Phase::Passive) {
@@ -137,9 +128,13 @@ impl Union {
                         requests.push(hash)
                     }
                 }
+                let frame_len = Peer::Demand(&[0; 64]).encoded_len()?;
                 self.reserve_output(
                     requests.len(),
-                    requests.len().checked_mul(68).ok_or(Error::Capacity)?,
+                    requests
+                        .len()
+                        .checked_mul(frame_len)
+                        .ok_or(Error::Capacity)?,
                 )?;
                 self.demands
                     .try_reserve(requests.len())
@@ -325,7 +320,7 @@ impl Union {
                 } else {
                     let mut raw = super::bytes(Strata::wire_len(1)?)?;
                     Strata::view(storage, 1, self.order)?.write_raw(1, &mut raw)?;
-                    let mut compressed = super::bytes(65535 - 13)?;
+                    let mut compressed = super::bytes(MAX_MESSAGE_SIZE - STRATA_PREFIX)?;
                     let len = codec.compress(&raw, &mut compressed)?;
                     compressed.truncate(len);
                     self.queue(Peer::Strata {

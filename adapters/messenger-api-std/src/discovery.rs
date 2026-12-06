@@ -62,10 +62,10 @@ impl<'a> RoomAnswer<'a> {
         &self.original
     }
     /// Borrow every actual entry. Bad payloads are reported, not invented doors.
-    pub fn entries(&self) -> Result<impl Iterator<Item = Result<RoomEntry, Fault>> + '_, Fault> {
-        let records = self.original.result()?.records();
+    pub fn entries(&self) -> impl Iterator<Item = Result<RoomEntry, Fault>> + '_ {
+        let records = self.original.records();
         let profile = self.profile;
-        Ok(records.iter().filter_map(move |record| match record {
+        records.iter().filter_map(move |record| match record {
             Err(error) => Some(Err(error)),
             Ok(record) if record.record_type == gns::RecordType::MESSENGER_ROOM_ENTRY => Some(
                 wire::records::Record::decode(record.record_type, record.data, profile).and_then(
@@ -79,21 +79,19 @@ impl<'a> RoomAnswer<'a> {
                 ),
             ),
             Ok(_) => None,
-        }))
+        })
     }
     /// Borrow original details data through the shared exact payload codec.
-    pub fn details(
-        &self,
-    ) -> Result<impl Iterator<Item = Result<wire::records::Record<'_>, Fault>> + '_, Fault> {
-        let records = self.original.result()?.records();
+    pub fn details(&self) -> impl Iterator<Item = Result<wire::records::Record<'_>, Fault>> + '_ {
+        let records = self.original.records();
         let profile = self.profile;
-        Ok(records.iter().filter_map(move |record| match record {
+        records.iter().filter_map(move |record| match record {
             Err(error) => Some(Err(error)),
             Ok(record) if record.record_type == gns::RecordType::MESSENGER_ROOM_DETAILS => Some(
                 wire::records::Record::decode(record.record_type, record.data, profile),
             ),
             Ok(_) => None,
-        }))
+        })
     }
 }
 impl std::fmt::Debug for RoomAnswer<'_> {

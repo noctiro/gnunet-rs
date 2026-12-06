@@ -1,7 +1,7 @@
 use crate::{AbsoluteTime, Epoch, Error, Operation, OwnedSignedFrame, ipc};
 use gnunet_service_runtime::framing::{Accounting, Budget, Limits as Framing};
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::MAX_MESSAGE_SIZE;
+use gnunet_wire::official::{FrameInput, MAX_MESSAGE_SIZE};
 use std::{fmt, io, time::Duration};
 /// Explicit retained resources and finite physical retirement policy.
 #[derive(Clone, Copy, Debug)]
@@ -110,19 +110,31 @@ pub enum LocalReason {
 /// Actual lookup ciphertext validated against its original query, carried-key
 /// signature and inner/outer expiry. This is not decryption or zone ownership.
 pub struct Block {
-    pub(crate) signed: OwnedSignedFrame,
-    pub(crate) query: [u8; 64],
+    signed: OwnedSignedFrame,
 }
 impl Block {
+    pub(crate) fn verify_lookup(
+        query: &[u8; 64],
+        expiration: AbsoluteTime,
+        input: &mut FrameInput<'_>,
+        capacity: usize,
+    ) -> Result<Option<Self>, Fault> {
+        gnunet_namecache::verify_lookup_input(query, expiration, input, capacity)
+            .map(|signed| signed.map(|signed| Self { signed }))
+    }
+
     /// Exact signed encrypted block bytes, never decrypted by this client.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         self.signed.bytes()
     }
-    /// Exact original lookup query authenticated by the carried block key.
-    #[must_use]
-    pub const fn query(&self) -> &[u8; 64] {
-        &self.query
+    /// Derive the original lookup query from the authenticated carried key.
+    ///
+    /// # Errors
+    /// Returns an error if the block key cannot be decoded. Construction
+    /// already checks its shape and matches this hash against the request.
+    pub fn query(&self) -> Result<[u8; 64], Fault> {
+        self.signed.block().query()
     }
     /// Expiration from the actual response, equal to the verified signed block.
     #[must_use]

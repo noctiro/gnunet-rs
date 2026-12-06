@@ -1,8 +1,4 @@
 //! NSE flooding structural boundaries, opaque proof bytes and exact signed span.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Test assertions report contract violations"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{AbsoluteTime, nse::flood};
 

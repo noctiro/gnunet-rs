@@ -6,7 +6,7 @@ The ordinary installed name and endpoint are gnunet-service-consensus/[consensus
 
 Configured SERVICE startup, inherited listeners, explicit username before Unix
 listener completion, shared selected Logger/Clock/Resolver,
-parent control, signals and independent shutdown follow the normal facilities. READY means IPC admission/listeners; it does not claim a live PILS or peer.
+parent control, signals and independent shutdown follow the normal facilities. READY means IPC admission/listeners; it does not require a remote peer.
 
 The shared [Unix entry](../../adapters/program-std/src/service/native/unix.rs)
 owns privilege changes and fork detachment. The shared
@@ -24,25 +24,16 @@ Run `gnunet-service-consensus -c service.conf`; `-d` selects native detachment.
 
 ## Session ownership
 
-Each original IPC session must own its true PILS Instance/Client, core Instance,
-SET Factory and Bridge on its own pinned local future. Actual verified PILS
-identity is the local source; no configuration/first peer guesses it. SETI/SETU
-are not substituted for old generic SET. Only whole output receipts may
-complete original523/525; known source loss fences new IO while original partial
-frames retain dispositions. Core first causes and independent physical
-retirement remain separate. There is no normal Consensus CLI in active C Meson.
+The service loads the public identity of `[PEER] PRIVATE_KEY` at startup,
+creating the key if absent. Only the public key remains in the running service.
+JOIN normalizes its participant list with that same identity, including when
+the caller omits the local peer. Each client owns its core session and generic
+SET operations. Client disconnect cancels that session and closes its SET
+connections. A result counts as delivered only after the full IPC write.
 
 ## Resource policy
 
-[consensus-service-rust] selects finite client/session/aggregate reservations,
-original first/partial/operation/retirement/shutdown bounds, core pool/phase task/
-set/offer/work limits and SET/PILS/HELLO/Resolver resources. SET_BYTE_ORDER
-and SET_ALIGN64 explicitly select the SET source profile. Node-wide
-`[PILS] PROFILE` selects identity derivation. Optional local PILS_PROFILE
-must agree with an explicit node choice. `reference029` is the default;
-`deterministic` (also `reference-deterministic`) selects the official conditional
-build. Explicit `lsd0014-text` selects the separate published contextual-label
-text and does not grant official C build interoperability. No verification
-fallback is used. Unknown application labels remain opaque; only their app owner
-may claim successful validation. No key, data source or computed result is faked. The process shares4096 bounded clock subscription slots; resource refusal is an
-error. Reservations and finite memory profiles are not measured RSS.
+`[consensus-service-rust]` bounds clients, sessions, task and set counts, frame
+sizes, retained bytes and admission and retirement times. `SET_BYTE_ORDER` and
+`SET_ALIGN64` select the source ABI for generic SET. Application labels stay
+opaque unless the caller supplies a validator.

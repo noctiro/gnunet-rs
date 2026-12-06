@@ -2,36 +2,30 @@
 //! two-byte challenge is an unauthenticated network-path observation, not peer
 //! identity or a cryptographic proof. No test-server ACK/cancel message exists.
 #![forbid(unsafe_code)]
+mod running;
 mod sockets;
 mod submissions;
 pub use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution};
 /// Actual native-client PROGRAM command-line implementations.
-#[cfg(feature = "program")]
+#[cfg(any(feature = "auto-command", feature = "monitor-command"))]
 pub mod cli;
+pub use gnunet_nat::PortProtocol;
 use gnunet_nat_client_host::{
-    self as client, Deadlines, End as NatEnd, Progress as NatProgress, Registration,
-    RegistrationRequest,
+    self as client, Deadlines, End as NatEnd, Registration, RegistrationRequest,
 };
 pub use gnunet_nat_client_host::{AddressId, Epoch, Instance, Profiles, Session};
-use gnunet_nat_host::deadline::{Bounds, Gate};
-use gnunet_native::network::isolated_datagram_receive_error;
-use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_service_runtime::clock::{Bounds, BoundsError, DeadlineGuard, RuntimeClock};
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::nat::{self, Address, AddressWriter};
+use running::{Listener, Running};
 use std::{
-    future::{Future, poll_fn},
+    future::poll_fn,
     net::SocketAddr,
-    pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
-use submissions::Targets;
-use tokio::{
-    io::{AsyncRead, ReadBuf},
-    net::{TcpListener, TcpStream, UdpSocket},
-    time::{Instant, Sleep},
-};
+use tokio::time::Instant;
 /// Actual failure without fabricated NAT status or network success.
 pub type Failure = Box<dyn std::error::Error>;
 /// Which actual standardized test path is requested.
@@ -44,14 +38,15 @@ pub enum Transport {
     /// Official dummy-ICMP reversal technique; original protocol still explicit.
     Reversal {
         /// Original TCP6/UDP17 selector used in registration/test.
-        protocol: u8,
+        protocol: PortProtocol,
     },
 }
 impl Transport {
-    fn protocol(self) -> u8 {
+    /// Protocol of the bound port and the NAT registration.
+    pub const fn protocol(self) -> PortProtocol {
         match self {
-            Self::Tcp => 6,
-            Self::Udp => 17,
+            Self::Tcp => PortProtocol::Tcp,
+            Self::Udp => PortProtocol::Udp,
             Self::Reversal { protocol } => protocol,
         }
     }
@@ -208,72 +203,29 @@ pub enum Progress<'id> {
     /// Terminal result already delivered.
     Closed,
 }
-#[derive(Clone, Copy)]
-enum Turn {
-    Registration,
-    Receive,
-    Submit,
-}
-impl Turn {
-    const fn next(self) -> Self {
-        match self {
-            Self::Registration => Self::Submit,
-            Self::Submit => Self::Receive,
-            Self::Receive => Self::Registration,
-        }
-    }
-}
-struct Incoming {
-    stream: TcpStream,
-    peer: SocketAddr,
-    bytes: [u8; 2],
-    used: usize,
-    until: Instant,
-}
-enum Listener {
-    Tcp(TcpListener),
-    Udp(UdpSocket),
-}
 /// Retained original registration, real challenge listener, target MQ cursors,
 /// accepted streams and hard timers. No task or implicit Resolver is created.
 pub struct Test<'id> {
     registration: Registration<'id>,
-    server: EndpointSource,
-    clock: Arc<dyn RuntimeClock>,
-    gate: Gate,
-    transport: Transport,
     profiles: Profiles,
     port: u16,
-    listener: Option<Listener>,
-    targets: Targets<'id>,
-    incoming: Vec<Incoming>,
-    limits: Limits,
-    network_events: usize,
-    wait: Pin<Box<Sleep>>,
-    turn: Turn,
-    ended: bool,
-    yield_due: bool,
+    running: Option<Running<'id>>,
 }
+
 impl<'id> Test<'id> {
     /// Bind a real listener/socket before registering its actual local endpoint.
-    /// Reversal mode also owns a real binding of the requested TCP/UDP protocol, avoiding the pinned
-    /// C test's empty registration/no-NAT-flag and zero-challenge bugs.
+    /// Reversal mode uses the same bound TCP/UDP endpoint and sends a nonzero
+    /// challenge, which is interpreted as a port by the reversal sender.
     pub async fn start(
         instance: &'id Instance,
         sources: Sources,
         request: Request<'_>,
         limits: Limits,
     ) -> Result<Self, Failure> {
-        if !matches!(request.transport.protocol(), 6 | 17)
-            || request.section.contains(&0)
-            || limits.targets == 0
-            || limits.targets > Targets::LIMIT
-            || limits.incoming == 0
-            || limits.network_events == 0
-            || limits.incoming_lifetime.is_zero()
-        {
+        if request.section.contains(&0) {
             return Err(Fault::InvalidInput.into());
         }
+        Running::validate(limits)?;
         let register_len = 27usize
             .checked_add(request.section.len())
             .ok_or(Fault::Overflow)?;
@@ -283,7 +235,6 @@ impl<'id> Test<'id> {
         {
             return Err(Fault::TooLarge.into());
         }
-        gnunet_resources::validate_array_capacity::<Incoming>(limits.incoming)?;
         let [nat_source, server_source] =
             EndpointSource::snapshot_all([&sources.nat, &sources.test_server])?;
         let clock = nat_source.clock();
@@ -291,16 +242,18 @@ impl<'id> Test<'id> {
             return Err(Fault::InvalidInput.into());
         }
         let server = server_source.fixed_endpoint()?;
-        let mut gate = Gate::new(clock.clone(), request.bounds)?;
+        let mut deadline = DeadlineGuard::new(clock, request.bounds)?;
         let local = SocketAddr::from(([0, 0, 0, 0], request.port));
-        let (listener, port) = if request.transport.protocol() == 6 {
-            let listener = gate.run(async { sockets::tcp(local) }).await?;
-            let port = listener.local_addr()?.port();
-            (Listener::Tcp(listener), port)
-        } else {
-            let socket = gate.run(async { sockets::udp(local) }).await?;
-            let port = socket.local_addr()?.port();
-            (Listener::Udp(socket), port)
+        poll_fn(|cx| deadline.poll(cx)).await?;
+        let bound = match request.transport.protocol() {
+            PortProtocol::Tcp => sockets::tcp(local).map(Listener::Tcp),
+            PortProtocol::Udp => sockets::udp(local).map(Listener::Udp),
+        };
+        poll_fn(|cx| deadline.poll(cx)).await?;
+        let listener = bound?;
+        let port = match &listener {
+            Listener::Tcp(socket) => socket.local_addr()?.port(),
+            Listener::Udp(socket) => socket.local_addr()?.port(),
         };
         let mut storage = [0; 16];
         let mut addresses = AddressWriter::new(&mut storage, request.profiles.request);
@@ -316,7 +269,7 @@ impl<'id> Test<'id> {
             nat_source,
             RegistrationRequest {
                 flags,
-                protocol: request.transport.protocol(),
+                protocol: request.transport.protocol().number(),
                 addresses: addresses.addresses(),
                 section: request.section,
             },
@@ -329,24 +282,19 @@ impl<'id> Test<'id> {
             limits.registration,
         )?;
         let mut seed = [0; 2];
-        getrandom::fill(&mut seed)?;
+        gnunet_native::entropy::fill_native(&mut seed)?;
         Ok(Self {
             registration,
-            server,
-            clock,
-            gate,
-            transport: request.transport,
             profiles: request.profiles,
             port,
-            listener: Some(listener),
-            targets: Targets::new(u16::from_be_bytes(seed), limits.targets),
-            incoming: Vec::new(),
-            limits,
-            network_events: 0,
-            wait: Box::pin(tokio::time::sleep_until(request.bounds.hard())),
-            turn: Turn::Registration,
-            ended: false,
-            yield_due: false,
+            running: Some(Running::new(
+                server,
+                deadline,
+                request.transport,
+                listener,
+                u16::from_be_bytes(seed),
+                limits,
+            )),
         })
     }
     /// Original actual binding port; it is not asserted to be the mapped port.
@@ -359,7 +307,7 @@ impl<'id> Test<'id> {
     }
     /// Exact original shared clock source, with no new waiter or native IO.
     pub fn clock(&self) -> Arc<dyn RuntimeClock> {
-        self.clock.clone()
+        self.registration.clock()
     }
     /// Original explicit native sockaddr producer/consumer profiles.
     pub const fn profiles(&self) -> Profiles {
@@ -372,13 +320,10 @@ impl<'id> Test<'id> {
         configuration: &gnunet_config::Configuration,
         resolution: client::resolution::SharedResolution,
         section: &[u8],
-        protocol: u8,
+        protocol: PortProtocol,
         timeout: Duration,
         limits: Limits,
     ) -> Result<Self, Failure> {
-        if !matches!(protocol, 6 | 17) {
-            return Err(Fault::Unsupported.into());
-        }
         let port = u16::try_from(configuration.get_number(section, b"PORT")?)
             .map_err(|_| Fault::InvalidInput)?;
         let clock = resolution.clock();
@@ -391,7 +336,7 @@ impl<'id> Test<'id> {
         let profile = client::native_profile()?;
         let transport = if port == 0 {
             Transport::Reversal { protocol }
-        } else if protocol == 6 {
+        } else if protocol == PortProtocol::Tcp {
             Transport::Tcp
         } else {
             Transport::Udp
@@ -410,289 +355,14 @@ impl<'id> Test<'id> {
         )
         .await
     }
-    fn add(
-        &mut self,
-        address: AddressId<'id>,
-        epoch: Epoch<'id>,
-        ip: [u8; 4],
-        port: u16,
-    ) -> Result<Progress<'id>, Failure> {
-        self.gate.check()?;
-        let port = if matches!(self.transport, Transport::Reversal { .. }) {
-            0
-        } else if port == 0 {
-            self.port
-        } else {
-            port
-        };
-        Ok(self.targets.add(
-            address,
-            epoch,
-            &self.server,
-            nat::TestRequest {
-                destination: ip,
-                port,
-                data: [0; 2],
-                is_tcp: i32::from(self.transport.protocol() == 6),
-            },
-        )?)
-    }
-
-    fn matched(&self, challenge: [u8; 2], remote: SocketAddr) -> Option<Observation<'id>> {
-        let target = self.targets.matched(challenge)?;
-        // Target retirement follows registration notifications on this owner.
-        self.registration
-            .is_current(target.epoch)
-            .then(|| Observation {
-                session: self.registration.session(),
-                epoch: target.epoch,
-                address: target.address,
-                target: target.target,
-                transport: self.transport,
-                remote,
-            })
-    }
-
-    fn finish(&mut self, outcome: Outcome<'id>) -> End<'id> {
-        self.ended = true;
-        self.listener = None;
-        self.incoming = Vec::new();
-        let targets = self.targets.finish();
-        End {
-            outcome,
-            registration: self.registration.close(),
-            targets,
-        }
-    }
-    /// Physically cancel actual original sockets/MQs. No CANCEL packet or
-    /// impossible remote rollback is implied by this local terminal outcome.
+    /// Cancel the registration and release all listeners, submissions and timers.
+    /// A locally submitted request cannot be retracted on the wire.
     pub fn cancel(&mut self) -> Option<End<'id>> {
-        if self.ended {
-            None
-        } else {
-            Some(self.finish(Outcome::Cancelled))
-        }
-    }
-    fn native(&mut self, cx: &mut Context<'_>, until: Option<Instant>) -> Result<(), Failure> {
-        let now = Instant::now();
-        let hard = self.gate.bounds().hard();
-        if now >= hard {
-            return Err(Fault::Deadline.into());
-        }
-        let mut due = until.filter(|until| *until < hard);
-        self.incoming.retain(|r| {
-            if now >= r.until {
-                return false;
-            }
-            due = Some(due.map_or(r.until, |due| due.min(r.until)));
-            true
-        });
-        if let Some(due) = due {
-            if self.wait.deadline() != due {
-                self.wait.as_mut().reset(due);
-            }
-            let _alarm = self.wait.as_mut().poll(cx);
-        }
-        Ok(())
-    }
-    fn nat(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress<'id>, Failure>> {
-        match self.registration.poll(cx, None) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
-            Poll::Ready(Ok(NatProgress::Ended(end))) => {
-                let outcome = if matches!(
-                    &end.source.cause,
-                    client::Cause::Deadline
-                        | client::Cause::WriteDeadline
-                        | client::Cause::FirstInputDeadline
-                ) {
-                    Outcome::Timeout
-                } else {
-                    Outcome::Failed("original NAT registration source ended; actual cause retained in terminal owner".into())
-                };
-                let mut finished = self.finish(outcome);
-                finished.registration = Some(end);
-                Poll::Ready(Ok(Progress::Ended(finished)))
-            }
-            Poll::Ready(Ok(NatProgress::Notification { epoch, .. })) => {
-                enum Change<'id> {
-                    Add(AddressId<'id>, [u8; 4], u16),
-                    Remove(AddressId<'id>),
-                    Reverse([u8; 4], u16),
-                    None,
-                }
-                let change = {
-                    let notice = self.registration.notification()?.ok_or(Fault::Stale)?;
-                    if notice.epoch != epoch || notice.session != self.registration.session() {
-                        return Poll::Ready(Err(Fault::StaleGeneration.into()));
-                    }
-                    match notice.response {
-                        nat::Response::AddressChange {
-                            add_remove: 1,
-                            address,
-                            ..
-                        } => match (notice.address_id, address.address()) {
-                            (Some(id), Address::V4 { ip, port }) => Change::Add(id, ip, port),
-                            _ => Change::None,
-                        },
-                        nat::Response::AddressChange { .. } => {
-                            notice.address_id.map_or(Change::None, Change::Remove)
-                        }
-                        nat::Response::Reverse { remote } => match remote.address() {
-                            Address::V4 { ip, port } => Change::Reverse(ip, port),
-                            _ => Change::None,
-                        },
-                    }
-                };
-                self.registration.release_notification()?;
-                match change {
-                    Change::Add(id, ip, port) => {
-                        return Poll::Ready(self.add(id, epoch, ip, port));
-                    }
-                    Change::Remove(id) => self.targets.retire(id, epoch),
-                    Change::Reverse(ip, port) => {
-                        if matches!(self.transport, Transport::Reversal { .. })
-                            && let Some(o) =
-                                self.matched(port.to_be_bytes(), SocketAddr::from((ip, port)))
-                        {
-                            return Poll::Ready(Ok(Progress::Ended(
-                                self.finish(Outcome::Received(o)),
-                            )));
-                        }
-                    }
-                    Change::None => {}
-                }
-                Poll::Ready(Ok(Progress::Activity))
-            }
-            Poll::Ready(Ok(NatProgress::Closed)) => Poll::Ready(Err(Fault::Closed.into())),
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(Progress::Activity)),
-        }
-    }
-    fn record_network_event(&mut self) -> Result<(), Fault> {
-        if self.network_events >= self.limits.network_events {
-            return Err(Fault::Capacity);
-        }
-        self.network_events += 1;
-        Ok(())
-    }
-
-    fn receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress<'id>, Failure>> {
-        if matches!(self.transport, Transport::Reversal { .. }) {
-            return Poll::Pending;
-        }
-        if let Some(Listener::Udp(socket)) = &self.listener {
-            let mut bytes = [0; 3];
-            let mut buf = ReadBuf::new(&mut bytes);
-            match socket.poll_recv_from(cx, &mut buf) {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) if isolated_datagram_receive_error(&error) => {
-                    self.record_network_event()?;
-                    return Poll::Ready(Ok(Progress::Activity));
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
-                Poll::Ready(Ok(peer)) => {
-                    self.record_network_event()?;
-                    if buf.filled().len() == 2
-                        && let Some(o) = self.matched([buf.filled()[0], buf.filled()[1]], peer)
-                    {
-                        let end = self.finish(Outcome::Received(o));
-                        return Poll::Ready(Ok(Progress::Ended(end)));
-                    }
-                    return Poll::Ready(Ok(Progress::Activity));
-                }
-            }
-        }
-        for i in 0..self.incoming.len() {
-            let r = &mut self.incoming[i];
-            let mut buf = ReadBuf::new(&mut r.bytes[r.used..]);
-            match Pin::new(&mut r.stream).poll_read(cx, &mut buf) {
-                Poll::Pending => {}
-                Poll::Ready(Err(_)) => {
-                    self.incoming.swap_remove(i);
-                    return Poll::Ready(Ok(Progress::Activity));
-                }
-                Poll::Ready(Ok(())) => {
-                    let n = buf.filled().len();
-                    if n == 0 {
-                        self.incoming.swap_remove(i);
-                        return Poll::Ready(Ok(Progress::Activity));
-                    }
-                    r.used += n;
-                    if r.used == 2 {
-                        let r = self.incoming.swap_remove(i);
-                        if let Some(o) = self.matched(r.bytes, r.peer) {
-                            let end = self.finish(Outcome::Received(o));
-                            return Poll::Ready(Ok(Progress::Ended(end)));
-                        }
-                    }
-                    return Poll::Ready(Ok(Progress::Activity));
-                }
-            }
-        }
-        if self.incoming.len() < self.limits.incoming
-            && let Some(Listener::Tcp(listener)) = &self.listener
-        {
-            match listener.poll_accept(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
-                Poll::Ready(Ok((stream, peer))) => {
-                    self.record_network_event()?;
-                    gnunet_resources::try_reserve_bounded(
-                        &mut self.incoming,
-                        self.limits.incoming,
-                        1,
-                    )?;
-                    let until = Instant::now()
-                        .checked_add(self.limits.incoming_lifetime)
-                        .ok_or(Fault::Overflow)?
-                        .min(self.gate.bounds().hard());
-                    self.incoming.push(Incoming {
-                        stream,
-                        peer,
-                        bytes: [0; 2],
-                        used: 0,
-                        until,
-                    });
-                    return Poll::Ready(Ok(Progress::Activity));
-                }
-            }
-        }
-        Poll::Pending
-    }
-    fn poll_inner(
-        &mut self,
-        cx: &mut Context<'_>,
-        until: Option<Instant>,
-    ) -> Poll<Result<Progress<'id>, Failure>> {
-        if self.ended {
-            return Poll::Ready(Ok(Progress::Closed));
-        }
-        self.native(cx, until)?;
-        if until.is_some_and(|t| Instant::now() >= t) {
-            return Poll::Ready(Ok(Progress::WaitDeadline));
-        }
-        let _now = match self.gate.poll(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
-            Poll::Ready(Ok(now)) => now,
-        };
-        if until.is_some_and(|t| Instant::now() >= t) {
-            return Poll::Ready(Ok(Progress::WaitDeadline));
-        }
-        let mut turn = self.turn;
-        for _ in 0..3 {
-            let step = match turn {
-                Turn::Registration => self.nat(cx),
-                Turn::Receive => self.receive(cx),
-                Turn::Submit => self.targets.poll(cx).map(Ok),
-            };
-            turn = turn.next();
-            if let Poll::Ready(result) = step {
-                self.turn = turn;
-                return Poll::Ready(result);
-            }
-        }
-        Poll::Pending
+        Some(
+            self.running
+                .take()?
+                .finish(Outcome::Cancelled, self.registration.cancel()),
+        )
     }
     /// One cancellation-safe original test turn; independent native timeout is
     /// checked/armed before any canonical clock wait and physically closes all
@@ -702,34 +372,25 @@ impl<'id> Test<'id> {
         cx: &mut Context<'_>,
         until: Option<Instant>,
     ) -> Poll<Result<Progress<'id>, Failure>> {
-        if self.yield_due {
-            self.yield_due = false;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        let result = self.poll_inner(cx, until);
-        match result {
+        let Some(running) = &mut self.running else {
+            return Poll::Ready(Ok(Progress::Closed));
+        };
+        let progress = match running.poll(&mut self.registration, self.port, cx, until) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(progress)) => progress,
             Poll::Ready(Err(error)) => {
-                let deadline = gnunet_nat_host::deadline::is_expired(error.as_ref());
-                let outcome = if deadline {
+                let outcome = if error.downcast_ref() == Some(&BoundsError::Deadline) {
                     Outcome::Timeout
                 } else {
                     Outcome::Failed(error)
                 };
-                Poll::Ready(Ok(Progress::Ended(self.finish(outcome))))
+                Progress::Ended(running.finish(outcome, self.registration.close()))
             }
-            other => {
-                if matches!(
-                    other,
-                    Poll::Ready(Ok(Progress::Activity
-                        | Progress::RequestWritten { .. }
-                        | Progress::TargetFailed { .. }))
-                ) {
-                    self.yield_due = true;
-                }
-                other
-            }
+        };
+        if matches!(progress, Progress::Ended(_)) {
+            self.running = None;
         }
+        Poll::Ready(Ok(progress))
     }
     /// Dropping the wait future retains all actual original partial cursors.
     pub async fn drive(&mut self, until: Option<Instant>) -> Result<Progress<'id>, Failure> {

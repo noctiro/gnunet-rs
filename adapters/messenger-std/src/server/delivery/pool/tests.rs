@@ -7,10 +7,6 @@ use crate::{
 use std::time::Duration;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "verify deadline ordering and stale completion across slot reuse"
-)]
 fn deadlines_and_completions_do_not_reorder_connection_queues() -> Result<(), core::Error> {
     let mut instance = Instance::new();
     let mut core = Core::new(
@@ -84,5 +80,26 @@ fn deadlines_and_completions_do_not_reorder_connection_queues() -> Result<(), co
     tasks.discard(first);
     assert!(tasks.is_empty());
     assert!(tasks.deadline().is_none());
+
+    assert!(tasks.reserve(1)?);
+    tasks.push_reserved(task(0, a, 6, 40))?;
+    tasks.clear();
+    assert!(tasks.is_empty());
+    assert!(tasks.reserve(3)?);
+    let first_slot = tasks.push_reserved(task(0, a, 7, 40))?;
+    tasks.push_reserved(task(0, a, 8, 40))?;
+    tasks.push_reserved(task(1, b, 9, 40))?;
+    tasks.discard(first_slot);
+    // The first cell still holds the rank entry for sequence 8 while vacant.
+    assert!(tasks.reserve(1)?);
+    let reused = tasks.push_reserved(task(0, a, 10, 40))?;
+    assert!(reused.slot == first_slot.slot);
+    for sequence in [8, 9, 10] {
+        assert_eq!(
+            tasks.pop_expired(due(40)).ok_or(Fault::NotFound)?.sequence,
+            sequence
+        );
+    }
+    assert!(tasks.is_empty());
     Ok(())
 }

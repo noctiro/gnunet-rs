@@ -113,10 +113,6 @@ mod tests {
     use gnunet_wire::official::cadet::{CLIENT_CHANNEL_BOUNDARY, Request};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert selection across word and capacity boundaries"
-    )]
     fn scans_only_occupied_rows_across_word_boundaries() -> Result<(), Error> {
         let capacity = WORD_BITS + 2;
         let mut domain = Instance::new();

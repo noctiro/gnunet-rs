@@ -57,10 +57,6 @@ impl AsyncWrite for Spy {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Regression assertions retain fallible fixture setup"
-)]
 fn sample_crossing_the_native_bound_cannot_reach_read_write_or_flush() -> Result<(), BoundsError> {
     for operation in 0..3 {
         let clock = Arc::new(Clock {
@@ -103,10 +99,6 @@ fn sample_crossing_the_native_bound_cannot_reach_read_write_or_flush() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Regression assertions retain fallible fixture setup"
-)]
 fn a_clock_source_deadline_is_not_an_operation_timeout() -> Result<(), BoundsError> {
     let bounds = Bounds::from_targets(
         AbsoluteTime::from_micros(1_000_000),
@@ -128,10 +120,6 @@ fn a_clock_source_deadline_is_not_an_operation_timeout() -> Result<(), BoundsErr
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Regression assertions retain fallible fixture setup"
-)]
 fn later_publication_cannot_extend_limits_or_lower_the_observation_floor() -> Result<(), BoundsError>
 {
     let bounds = Bounds::from_targets(

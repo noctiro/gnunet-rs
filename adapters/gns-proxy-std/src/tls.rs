@@ -23,22 +23,26 @@ use gnunet_dns::{
     Error as DnsError,
     tlsa::{Association, Matching, Selector, Usage},
 };
-use gnunet_tls_crypto_host::certificate::{IssuanceError, P256Key, ServerIssuer};
+use gnunet_rustls_provider::certificate::{
+    IssuanceError, P256Key, ServerIssuer, into_tls_signing_key,
+};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{
-    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, TrustAnchor, UnixTime,
-};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig};
 use rustls::{Error as RustlsError, SignatureScheme};
 use time::OffsetDateTime;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use zeroize::Zeroizing;
+
+mod roots;
+
+pub use roots::{TrustRootLimits, TrustRoots};
 
 const MAX_CA_PEM_BYTES: usize = 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
@@ -53,9 +57,6 @@ const MAX_CHAIN_BYTES: usize = 512 * 1024;
 const MAX_OCSP_BYTES: usize = 64 * 1024;
 const MAX_SIGNATURE_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
-const MAX_PUBLIC_ROOT_PEM_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PUBLIC_ROOT_CERTIFICATES: usize = 512;
-const MAX_MOZILLA_ROOTS: usize = 1024;
 
 /// Capture the original session deadline, stop flag and runtime clock in this
 /// closure. Do not create a new relative deadline when making a TLS configuration.
@@ -432,7 +433,7 @@ impl Authority {
         })?;
         let now = wall_now(guard)?;
         let ca_validity = ca_validity(ca.as_ref(), now, guard)?.validity;
-        let provider = guarded(guard, || Ok(gnunet_tls_crypto_host::provider()))?;
+        let provider = guarded(guard, || Ok(gnunet_rustls_provider::provider()))?;
         let issuer = guarded(guard, || {
             let empty = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(&[][..]));
             let key = std::mem::replace(&mut *key, empty);
@@ -540,7 +541,7 @@ impl Authority {
                 let key = guarded(guard, || {
                     let certified = CertifiedKey::new(
                         vec![leaf, self.ca.clone()],
-                        leaf_key.into_tls_signing_key(),
+                        into_tls_signing_key(leaf_key),
                     );
                     certified
                         .keys_match()
@@ -623,223 +624,6 @@ impl ResolvesServerCert for LocalCertificate {
         })
         .ok()
     }
-}
-
-/// Public root-file limits. Configured values must also fit the hard caps of
-/// 8 MiB PEM, 512 certificates and 128 KiB for each decoded DER certificate.
-#[derive(Clone, Copy, Debug)]
-pub struct TrustRootLimits {
-    /// Maximum input PEM bytes, bounded above by the module's 8 MiB hard limit.
-    pub max_pem_bytes: usize,
-    /// Maximum explicit root certificates, bounded above by the hard limit of 512.
-    pub max_certificates: usize,
-}
-
-impl Default for TrustRootLimits {
-    fn default() -> Self {
-        Self {
-            max_pem_bytes: 4 * 1024 * 1024,
-            max_certificates: 256,
-        }
-    }
-}
-
-struct FullDerRoot {
-    certificate: CertificateDer<'static>,
-    anchor: TrustAnchor<'static>,
-}
-
-/// Shared PKIX roots. Mozilla provides complete default PKIX trust anchors; its
-/// compact data does not retain the full certificate DER. Configuring a public
-/// root PEM adds actual PKIX roots and retains their full DER for TLSA usage 0.
-/// Thus a certificate-hash association for an omitted root requires that root's
-/// full DER in the configured public PEM. This never changes OS trust settings.
-pub struct TrustRoots {
-    store: Arc<RootCertStore>,
-    full_der: Vec<FullDerRoot>,
-}
-
-impl fmt::Debug for TrustRoots {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TrustRoots")
-            .field("anchors", &self.store.len())
-            .field("full_der_certificates", &self.full_der.len())
-            .finish()
-    }
-}
-
-impl TrustRoots {
-    /// Use the bundled Mozilla PKIX trust anchors without loading any root file.
-    /// Full root-certificate DER is unavailable in this compact default store.
-    pub fn mozilla(guard: &Guard) -> Result<Arc<Self>, TlsError> {
-        guarded(guard, || {
-            if webpki_roots::TLS_SERVER_ROOTS.len() > MAX_MOZILLA_ROOTS {
-                return Err(TlsError::Limit("Mozilla PKIX root count"));
-            }
-            Ok(Arc::new(Self {
-                store: Arc::new(RootCertStore {
-                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                }),
-                full_der: Vec::new(),
-            }))
-        })
-    }
-
-    /// Load once under the host's startup guard, then share the returned Arc.
-    /// The explicit file must consist solely of CERTIFICATE PEM sections and
-    /// ASCII whitespace. Private keys, unknown sections, preambles, nested or
-    /// unmatched sections and duplicate DER certificates are rejected. Supplied
-    /// roots must be currently valid CAs permitted to sign TLS server chains;
-    /// no private-key parser or signing operation is used by this method.
-    pub fn from_pem(
-        public_roots_pem: &Path,
-        limits: TrustRootLimits,
-        guard: &Guard,
-    ) -> Result<Arc<Self>, TlsError> {
-        guard()?;
-        if public_roots_pem.as_os_str().as_encoded_bytes().len() > 4096 {
-            return Err(TlsError::Limit("public root PEM path"));
-        }
-        if limits.max_pem_bytes == 0
-            || limits.max_pem_bytes > MAX_PUBLIC_ROOT_PEM_BYTES
-            || limits.max_certificates == 0
-            || limits.max_certificates > MAX_PUBLIC_ROOT_CERTIFICATES
-        {
-            return Err(TlsError::Configuration("invalid public root PEM limits"));
-        }
-        let mut file = guarded(guard, || {
-            File::open(public_roots_pem).map_err(|error| TlsError::Io(Arc::new(error)))
-        })?;
-        let metadata = guarded(guard, || {
-            file.metadata()
-                .map_err(|error| TlsError::Io(Arc::new(error)))
-        })?;
-        if !metadata.is_file() || metadata.len() > limits.max_pem_bytes as u64 {
-            return Err(TlsError::Limit(
-                "public root PEM must be a bounded regular file",
-            ));
-        }
-        // Also erase the input if a misconfigured file unexpectedly contains a key.
-        let mut pem = Zeroizing::new(Vec::new());
-        let mut chunk = Zeroizing::new([0_u8; 8192]);
-        loop {
-            let count = guarded(guard, || {
-                file.read(&mut chunk[..])
-                    .map_err(|error| TlsError::Io(Arc::new(error)))
-            })?;
-            if count == 0 {
-                break;
-            }
-            if pem
-                .len()
-                .checked_add(count)
-                .ok_or(TlsError::Limit("public root PEM bytes"))?
-                > limits.max_pem_bytes
-            {
-                return Err(TlsError::Limit("public root PEM bytes"));
-            }
-            pem.extend_from_slice(&chunk[..count]);
-        }
-        // PemObject's standard decoder intentionally ignores unrelated section
-        // labels. First constrain framing so keys/unknown blocks cannot be ignored.
-        let expected_count = guarded(guard, || {
-            certificate_only_pem(&pem, limits.max_certificates)
-        })?;
-        let mozilla = Self::mozilla(guard)?;
-        let mut store = (*mozilla.store).clone();
-        let mut full_der: Vec<FullDerRoot> = Vec::new();
-        let now = wall_now(guard)?;
-        let mut sections = CertificateDer::pem_slice_iter(&pem);
-        while let Some(section) = guarded(guard, || Ok(sections.next()))? {
-            let certificate =
-                section.map_err(|_| TlsError::Certificate("public root PEM encoding"))?;
-            if certificate.is_empty() || certificate.len() > MAX_CERT_BYTES {
-                return Err(TlsError::Limit("public root DER bytes"));
-            }
-            if full_der.len() >= limits.max_certificates {
-                return Err(TlsError::Limit("public root certificate count"));
-            }
-            if full_der
-                .iter()
-                .any(|root| root.certificate.as_ref() == certificate.as_ref())
-            {
-                return Err(TlsError::InvalidInput("duplicate public root certificate"));
-            }
-            ca_validity(certificate.as_ref(), now, guard)?;
-            let anchor = guarded(guard, || {
-                webpki::anchor_from_trusted_cert(&certificate)
-                    .map(|anchor| anchor.to_owned())
-                    .map_err(|_| TlsError::Certificate("public root anchor"))
-            })?;
-            // RootCertStore::add performs real webpki trust-anchor extraction.
-            // This same store is passed to the ordinary PKIX server verifier.
-            guarded(guard, || {
-                store
-                    .add(certificate.clone())
-                    .map_err(|_| TlsError::Certificate("public PKIX root import"))
-            })?;
-            full_der.push(FullDerRoot {
-                certificate,
-                anchor,
-            });
-        }
-        if full_der.len() != expected_count {
-            return Err(TlsError::Certificate(
-                "public root PEM section count mismatch",
-            ));
-        }
-        guard()?;
-        Ok(Arc::new(Self {
-            store: Arc::new(store),
-            full_der,
-        }))
-    }
-}
-
-/// Strict framing only; base64/DER decoding is performed by rustls' PemObject.
-fn certificate_only_pem(pem: &[u8], max_certificates: usize) -> Result<usize, TlsError> {
-    if !pem.is_ascii() {
-        return Err(TlsError::InvalidInput("public root PEM must be ASCII"));
-    }
-    let text =
-        std::str::from_utf8(pem).map_err(|_| TlsError::InvalidInput("public root PEM encoding"))?;
-    let mut inside = false;
-    let mut certificates = 0_usize;
-    for line in text.lines() {
-        let line = line.trim_matches(|character: char| character.is_ascii_whitespace());
-        if !inside {
-            if line.is_empty() {
-                continue;
-            }
-            if line != "-----BEGIN CERTIFICATE-----" {
-                return Err(TlsError::InvalidInput(
-                    "only public CERTIFICATE PEM sections are accepted",
-                ));
-            }
-            inside = true;
-        } else if line == "-----END CERTIFICATE-----" {
-            inside = false;
-            certificates = certificates
-                .checked_add(1)
-                .ok_or(TlsError::Limit("public root certificate count"))?;
-            if certificates > max_certificates {
-                return Err(TlsError::Limit("public root certificate count"));
-            }
-        } else if !line
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
-        {
-            return Err(TlsError::InvalidInput(
-                "invalid or ambiguous public root PEM section",
-            ));
-        }
-    }
-    if inside || certificates == 0 {
-        return Err(TlsError::InvalidInput(
-            "missing or unterminated public root certificate",
-        ));
-    }
-    Ok(certificates)
 }
 
 /// Raw TLSA fields from an authenticated GNS answer, after exact TCP/port BOX selection.
@@ -1100,9 +884,9 @@ pub fn upstream_config(
         }
     }
     let (config, proof) = guarded(&guard, || {
-        let provider = guarded(&guard, || Ok(gnunet_tls_crypto_host::provider()))?;
+        let provider = guarded(&guard, || Ok(gnunet_rustls_provider::provider()))?;
         let pkix = guarded(&guard, || {
-            WebPkiServerVerifier::builder_with_provider(roots.store.clone(), provider.clone())
+            WebPkiServerVerifier::builder_with_provider(roots.store().clone(), provider.clone())
                 .build()
                 .map_err(|_| TlsError::Configuration("PKIX roots"))
         })?;
@@ -1248,98 +1032,57 @@ impl UpstreamVerifier {
         chain: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<bool, TlsError> {
-        let mut matched_certificates = Vec::new();
-        let mut matched_anchors = Vec::new();
-        for root in &self.roots.full_der {
-            if matches_certificate(association, &root.certificate, &self.guard)? {
-                // Imported into this exact PKIX store; the callback below also
-                // requires this retained certificate's actual selected anchor.
-                matched_anchors.push(root.anchor.clone());
-            }
-        }
-        if let (Selector::Certificate, Matching::Exact(original)) =
-            (association.selector(), association.matching())
-        {
-            // An exact full-DER association itself supplies the root certificate
-            // omitted by many peers. It still has to identify the anchor of a
-            // PKIX-valid path to this configured store; it establishes no new trust.
-            let der = CertificateDer::from(original);
-            let candidate = guarded(&self.guard, || {
-                webpki::anchor_from_trusted_cert(&der)
-                    .map(|anchor| anchor.to_owned())
-                    .map_err(|_| TlsError::Certificate("TLSA exact CA certificate"))
-            });
-            match candidate {
-                Ok(anchor) => matched_anchors.push(anchor),
-                Err(TlsError::Certificate(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        for certificate in chain {
-            if matches_certificate(association, certificate, &self.guard)? {
-                matched_certificates.push(certificate.as_ref());
-                let anchor = guarded(&self.guard, || {
-                    webpki::anchor_from_trusted_cert(certificate)
-                        .map(|anchor| anchor.to_owned())
-                        .map_err(|_| TlsError::Certificate("presented CA anchor"))
-                });
-                match anchor {
-                    Ok(anchor) => matched_anchors.push(anchor),
-                    Err(TlsError::Certificate(_)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
-        if association.selector() == Selector::SubjectPublicKeyInfo {
-            // Mozilla roots retain the SPKI SEQUENCE contents, rather than full
-            // certificate DER. A standard DER encoder restores the SPKI wrapper.
-            // Omitted root certificate hashes need retained configured full DER;
-            // all anchors additionally support SPKI associations here.
-            for anchor in &self.roots.store.roots {
-                let spki = guarded(&self.guard, || {
-                    Ok(yasna::construct_der(|writer| {
-                        writer.write_sequence(|sequence| {
-                            sequence
-                                .next()
-                                .write_der(anchor.subject_public_key_info.as_ref())
-                        });
-                    }))
-                })?;
-                if matches_bytes(association, &spki, &self.guard)? {
-                    matched_anchors.push(anchor.clone());
-                }
-            }
-        }
-        if matched_certificates.is_empty() && matched_anchors.is_empty() {
-            return Ok(false);
-        }
         guarded(&self.guard, || {
             let cert = webpki::EndEntityCert::try_from(leaf)
                 .map_err(|_| TlsError::Certificate("upstream leaf"))?;
+            if cert
+                .verify_is_valid_for_subject_name(&self.server_name)
+                .is_err()
+            {
+                return Ok(false);
+            }
+            let candidates = self.roots.path_candidates(chain);
+            let callback_error = RefCell::new(None);
             let require_association = |path: &webpki::VerifiedPath<'_>| {
-                if matched_anchors.iter().any(|anchor| anchor == path.anchor())
-                    || path.intermediate_certificates().any(|cert| {
-                        matched_certificates
-                            .iter()
-                            .any(|der| *der == cert.der().as_ref())
-                    })
-                {
-                    Ok(())
-                } else {
-                    Err(webpki::Error::UnknownIssuer)
+                let matched = guarded(&self.guard, || {
+                    if self
+                        .roots
+                        .matches_anchor(association, path.anchor(), &self.guard)?
+                    {
+                        return Ok(true);
+                    }
+                    Ok(path
+                        .intermediate_certificates()
+                        .any(|cert| match association.selector() {
+                            Selector::Certificate => {
+                                association.matches_selected(cert.der().as_ref())
+                            }
+                            Selector::SubjectPublicKeyInfo => association
+                                .matches_selected(cert.subject_public_key_info().as_ref()),
+                        }))
+                });
+                match matched {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(webpki::Error::UnknownIssuer),
+                    Err(error) => {
+                        callback_error.borrow_mut().get_or_insert(error);
+                        Err(webpki::Error::UnknownIssuer)
+                    }
                 }
             };
-            Ok(cert
-                .verify_for_usage(
-                    self.provider.signature_verification_algorithms.all,
-                    &self.roots.store.roots,
-                    chain,
-                    now,
-                    webpki::KeyUsage::server_auth(),
-                    None,
-                    Some(&require_association),
-                )
-                .is_ok())
+            let verified = cert.verify_for_usage(
+                self.provider.signature_verification_algorithms.all,
+                &self.roots.store().roots,
+                &candidates,
+                now,
+                webpki::KeyUsage::server_auth(),
+                None,
+                Some(&require_association),
+            );
+            if let Some(error) = callback_error.into_inner() {
+                return Err(error);
+            }
+            Ok(verified.is_ok())
         })
     }
 
@@ -1454,45 +1197,37 @@ impl UpstreamVerifier {
         }
         // RFC 6698 section 4.1: with zero usable associations perform ordinary
         // TLS/PKIX. Once any association is usable, failure to match aborts TLS.
-        let pkix_needed = self.usable_tlsa.is_empty()
-            || self.tlsa.as_ref().is_some_and(|set| {
-                self.usable_tlsa.iter().any(|&index| {
-                    set.records
-                        .get(index)
-                        .and_then(|record| record.association().ok())
-                        .is_some_and(|association| {
-                            matches!(
-                                association.usage(),
-                                Usage::PkixTrustAnchor | Usage::PkixEndEntity
-                            )
-                        })
-                })
-            });
-        let pkix_valid = if pkix_needed {
+        let verify_pkix = || {
             guarded(&self.guard, || {
                 Ok(self
                     .pkix
                     .verify_server_cert(leaf, chain, name, ocsp, now)
                     .is_ok())
-            })?
-        } else {
-            false
+            })
         };
         let method = if let Some(set) = self.tlsa.as_ref().filter(|_| !self.usable_tlsa.is_empty())
         {
             let mut method = None;
+            let mut pkix_end_entity_valid = None;
             for &record_index in &self.usable_tlsa {
                 (self.guard)()?;
                 let record = set.records.get(record_index).ok_or(TlsError::Binding)?;
                 let association = record.checked_association()?;
                 let accepted = match association.usage() {
-                    Usage::PkixTrustAnchor if pkix_valid => {
+                    Usage::PkixTrustAnchor => {
                         self.pkix_ca_association(association, leaf, chain, now)?
                     }
-                    Usage::PkixEndEntity if pkix_valid => {
-                        matches_certificate(association, leaf, &self.guard)?
+                    Usage::PkixEndEntity => {
+                        if !matches_certificate(association, leaf, &self.guard)? {
+                            false
+                        } else if let Some(valid) = pkix_end_entity_valid {
+                            valid
+                        } else {
+                            let valid = verify_pkix()?;
+                            pkix_end_entity_valid = Some(valid);
+                            valid
+                        }
                     }
-                    Usage::PkixTrustAnchor | Usage::PkixEndEntity => false,
                     Usage::DaneTrustAnchor => {
                         self.dane_trust_anchor(association, leaf, chain, now)?
                     }
@@ -1524,7 +1259,7 @@ impl UpstreamVerifier {
             }
             method.ok_or(TlsError::Dane)?
         } else {
-            if !pkix_valid {
+            if !verify_pkix()? {
                 return Err(TlsError::Pkix);
             }
             AuthenticationMethod::Pkix
@@ -1660,6 +1395,242 @@ impl ServerCertVerifier for UpstreamVerifier {
 #[cfg(test)]
 mod tlsa_tests {
     use super::*;
+
+    const HOSTNAME: &str = "service.example";
+    const PORT: u16 = 443;
+    const VERIFY_AT: Duration = Duration::from_secs(1_700_000_000);
+    const TRUSTED_PEM: &[u8] = include_bytes!("tls/fixtures/pkix-roots.pem");
+    const PEER_PEM: &[u8] = include_bytes!("tls/fixtures/pkix-peer.pem");
+
+    // Digests of the complete fixture certificates, independently computed
+    // from their DER, including the serial, validity and signature.
+    const ROOT_SHA256: &[u8; 32] =
+        b"\xe2\xe5\xbb\x95\x4e\x7b\x2c\xe4\x83\xe2\x1c\xd5\x2b\x09\x8e\xf5\
+        \xbc\x62\x02\xcc\xc9\x66\xb0\xf6\x3f\x4c\x85\x5e\x7f\xf0\xed\x2a";
+    const ROOT_SHA512: &[u8; 64] =
+        b"\x9b\x7c\x4e\x7d\x5b\x53\xa3\xa2\x1e\x9e\xa1\x41\x64\x0e\xbe\xa2\
+        \x5f\xd6\x59\x70\xd5\xc4\xb0\x1e\x09\xaf\xc5\xcb\x9c\x30\x9b\x08\
+        \xc7\xaa\x60\xc0\xae\xa1\xb6\xfa\xe6\xf0\x50\x20\x21\x0d\x03\x1a\
+        \xc9\xb3\xb7\x2b\xbc\xdf\x6d\xf7\xe3\xa7\xa3\xf6\xd2\xba\x47\xaf";
+    const ALTERNATE_SHA256: &[u8; 32] =
+        b"\x5a\x91\x44\x1a\xce\x81\xd7\x20\xfd\xb8\xb6\x95\x24\x40\xae\x80\
+        \x90\x51\xe6\x1c\x27\x53\x98\xf2\x32\x11\xa2\x7c\xa1\x20\x64\x4e";
+    const ALTERNATE_SHA512: &[u8; 64] =
+        b"\x4e\xfe\x5d\x80\x61\x89\x28\xf4\x3d\xe0\xed\xaa\x46\x66\x34\x2f\
+        \xbd\xdc\x22\x8a\xa7\xd7\x5c\x6e\xf7\x0f\x4a\x48\x92\x38\xa9\xd6\
+        \xbd\x6b\x96\xae\x61\x91\x0e\x61\xfa\xee\x01\x46\x23\x67\x54\x7c\
+        \xfd\x09\x7c\xdb\x9f\x5e\x19\x84\x60\xf5\x17\x72\xc6\x8b\x13\x4d";
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    struct ChainFixture {
+        roots: Arc<TrustRoots>,
+        root: CertificateDer<'static>,
+        intermediate: CertificateDer<'static>,
+        leaf: CertificateDer<'static>,
+        alternate: CertificateDer<'static>,
+    }
+
+    impl ChainFixture {
+        fn load() -> TestResult<Self> {
+            fn pair(pem: &[u8]) -> TestResult<[CertificateDer<'static>; 2]> {
+                CertificateDer::pem_slice_iter(pem)
+                    .collect::<Result<Vec<_>, _>>()?
+                    .try_into()
+                    .map_err(|_| "fixture must have exactly two certificates".into())
+            }
+
+            let [intermediate, root] = pair(TRUSTED_PEM)?;
+            let [leaf, alternate] = pair(PEER_PEM)?;
+            let path =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tls/fixtures/pkix-roots.pem");
+            let guard: Guard = Arc::new(|| Ok(()));
+            let roots = TrustRoots::from_pem(&path, TrustRootLimits::default(), &guard)?;
+            Ok(Self {
+                roots,
+                root,
+                intermediate,
+                leaf,
+                alternate,
+            })
+        }
+
+        fn verify(
+            &self,
+            chain: &[CertificateDer<'_>],
+            record: Option<TlsaRecord>,
+        ) -> Result<AuthenticationMethod, TlsError> {
+            self.verify_for_host(HOSTNAME, chain, record)
+        }
+
+        fn verify_for_host(
+            &self,
+            hostname: &str,
+            chain: &[CertificateDer<'_>],
+            record: Option<TlsaRecord>,
+        ) -> Result<AuthenticationMethod, TlsError> {
+            let provider = gnunet_rustls_provider::provider();
+            let pkix = WebPkiServerVerifier::builder_with_provider(
+                self.roots.store().clone(),
+                provider.clone(),
+            )
+            .build()
+            .map_err(|_| TlsError::Configuration("test PKIX roots"))?;
+            let usable_tlsa: Vec<_> = record.iter().map(|_| 0).collect();
+            let tlsa = record.map(|record| AuthenticatedTlsa {
+                hostname: hostname.to_owned(),
+                port: PORT,
+                expires_at: UNIX_EPOCH + VERIFY_AT + Duration::from_secs(60),
+                records: vec![record],
+            });
+            let guard: Guard = Arc::new(|| Ok(()));
+            let verifier = UpstreamVerifier {
+                hostname: hostname.to_owned(),
+                port: PORT,
+                server_name: host_name(hostname, &guard)?,
+                tlsa,
+                usable_tlsa,
+                skipped_tlsa_records: Vec::new(),
+                roots: self.roots.clone(),
+                pkix,
+                provider,
+                guard,
+                proof: Arc::new(Mutex::new(None)),
+            };
+            verifier
+                .verify_policy(
+                    &self.leaf,
+                    chain,
+                    &verifier.server_name,
+                    &[],
+                    UnixTime::since_unix_epoch(VERIFY_AT),
+                )
+                .map(|authentication| authentication.method)
+        }
+    }
+
+    fn pkix_ta(selector: Selector, matching: u8, bytes: &[u8]) -> TlsaRecord {
+        TlsaRecord {
+            usage: Usage::PkixTrustAnchor as u8,
+            selector: selector as u8,
+            matching,
+            association: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn pkix_ta_matches_full_der_of_trusted_root_omitted_by_peer() -> TestResult {
+        let fixture = ChainFixture::load()?;
+        let chain = std::slice::from_ref(&fixture.intermediate);
+        for (matching, data) in [
+            (0, fixture.root.as_ref()),
+            (1, ROOT_SHA256.as_slice()),
+            (2, ROOT_SHA512.as_slice()),
+        ] {
+            let association = pkix_ta(Selector::Certificate, matching, data);
+            let method = fixture.verify(chain, Some(association))?;
+            assert_eq!(
+                method,
+                AuthenticationMethod::PkixTlsa {
+                    record_index: 0,
+                    usage: 0,
+                    selector: 0,
+                    matching,
+                },
+                "the omitted trust root must match its own DER (matching type {matching})",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pkix_ta_distinguishes_full_certificate_even_when_spki_matches() -> TestResult {
+        let fixture = ChainFixture::load()?;
+        assert_ne!(fixture.alternate, fixture.root);
+        assert_eq!(
+            webpki::anchor_from_trusted_cert(&fixture.alternate)?,
+            webpki::anchor_from_trusted_cert(&fixture.root)?,
+            "the fixture must exercise a collision in the compact trust anchor",
+        );
+        // The alternate is expired at VERIFY_AT, so it cannot participate in
+        // a PKIX path as an intermediate even when presented by the peer.
+        let chain_with_alternate = [fixture.intermediate.clone(), fixture.alternate.clone()];
+        for chain in [
+            std::slice::from_ref(&fixture.intermediate),
+            chain_with_alternate.as_slice(),
+        ] {
+            for (matching, data) in [
+                (0, fixture.alternate.as_ref()),
+                (1, ALTERNATE_SHA256.as_slice()),
+                (2, ALTERNATE_SHA512.as_slice()),
+            ] {
+                let association = pkix_ta(Selector::Certificate, matching, data);
+                assert!(
+                    matches!(
+                        fixture.verify(chain, Some(association)),
+                        Err(TlsError::Dane)
+                    ),
+                    "different DER must fail (matching type {matching}, chain length {})",
+                    chain.len(),
+                );
+            }
+            let alternate = parse_certificate(fixture.alternate.as_ref())?;
+            let association = pkix_ta(
+                Selector::SubjectPublicKeyInfo,
+                0,
+                alternate.public_key().raw,
+            );
+            assert_eq!(
+                fixture.verify(chain, Some(association))?,
+                AuthenticationMethod::PkixTlsa {
+                    record_index: 0,
+                    usage: 0,
+                    selector: 1,
+                    matching: 0,
+                },
+                "the same key must still match a SubjectPublicKeyInfo association",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pkix_ta_extends_path_beyond_omitted_locally_trusted_intermediate() -> TestResult {
+        let fixture = ChainFixture::load()?;
+        assert_eq!(
+            fixture.verify(&[], None)?,
+            AuthenticationMethod::Pkix,
+            "ordinary PKIX can stop at the configured intermediate",
+        );
+        let association = pkix_ta(Selector::Certificate, 1, ROOT_SHA256);
+        assert_eq!(
+            fixture.verify(&[], Some(association))?,
+            AuthenticationMethod::PkixTlsa {
+                record_index: 0,
+                usage: 0,
+                selector: 0,
+                matching: 1,
+            },
+            "a root pin must search beyond the locally trusted intermediate",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pkix_ta_rejects_hostname_mismatch_even_with_matching_ca() -> TestResult {
+        let fixture = ChainFixture::load()?;
+        let chain = std::slice::from_ref(&fixture.intermediate);
+        let association = pkix_ta(Selector::Certificate, 1, ROOT_SHA256);
+        assert!(matches!(
+            fixture.verify(chain, Some(association.clone())),
+            Ok(AuthenticationMethod::PkixTlsa { usage: 0, .. })
+        ));
+        assert!(matches!(
+            fixture.verify_for_host("other.example", chain, Some(association)),
+            Err(TlsError::Dane)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn shared_association_preserves_host_der_and_cancellation_checks() -> Result<(), &'static str> {

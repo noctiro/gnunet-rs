@@ -6,12 +6,14 @@
 #![forbid(unsafe_code)]
 use gnunet_gnsrecord::{RecordFlags, ZoneKey, ZoneKeyType};
 use gnunet_reclaim::{
-    business::{Action, Completion, Effect, End, Factory, Job, Limits, Provider, Source},
-    ipc::{Request, Response},
+    business::{Action, Completion, Effect, End, Factory, Incoming, Job, Limits, Provider, Source},
+    ipc::{Iteration, Request, Response},
     *,
 };
-use gnunet_types::Error;
-use gnunet_wire::official::{RelativeTime, identity::SecretKeyView, namestore::Records};
+use gnunet_types::{Error, Rejected};
+use gnunet_wire::official::{
+    FrameBuffer, RelativeTime, identity::SecretKeyView, namestore::Records,
+};
 const MOCK_KEY: [u8; 36] = {
     let mut b = [0x42; 36];
     b[0] = 0;
@@ -65,19 +67,180 @@ fn scan(job: &mut Job, source: &Source, rows: &[&Row]) -> Result<(), Error> {
     job.complete(&token, source, Completion::ScanEnd, 10)
 }
 fn output_written(job: &mut Job) -> Result<(), Error> {
-    let view = job.response().ok_or(Error::NotReady)?;
-    let token = view.output.clone();
-    let size = view.bytes.len();
-    job.output_queued(&token)?;
-    job.output_exposed(&token, size)?;
-    job.output_written(&token)
+    let size = job.response().ok_or(Error::NotReady)?.bytes().len();
+    let token = job.enqueue_output(|_| Ok(()))?;
+    job.output_progress(&token, size, true)
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "asserts the modeled provider inputs"
-)]
+fn store_writes_canonical_records_without_a_temporary_payload() -> Result<(), Error> {
+    let factory = Factory::new(Limits {
+        bytes: 28 * 1024,
+        ..Limits::default()
+    })?;
+    let value = [0x42; 8 * 1024];
+    let mut attribute = Attribute::new(
+        Identifier::new([7; 32]),
+        Identifier::ZERO,
+        AttributeType::STRING,
+        Name::new(b"store")?,
+        Sensitive::new(&value),
+    );
+    attribute.reserved = [0x1234, 0x4321];
+    let expiration = RelativeTime::from_micros(12345);
+    let job = factory.start(
+        Request::StoreAttribute {
+            rid: 5,
+            expiration,
+            key: key()?,
+            attribute,
+        },
+        10,
+        1000,
+    )?;
+    let row = prepared_row(&job)?;
+    let mut payload = vec![0; attribute.encoded_len()?];
+    attribute.encode(&mut payload)?;
+    let records = [gnunet_gnsrecord::RecordData {
+        expiration_time: expiration.as_micros(),
+        record_type: gnunet_gnsrecord::RecordType::RECLAIM_ATTRIBUTE,
+        flags: RecordFlags::RELATIVE_EXPIRATION,
+        data: &payload,
+    }];
+    let mut canonical = vec![0; gnunet_gnsrecord::serialized_len(records)?];
+    gnunet_gnsrecord::serialize(&records, &mut canonical)?;
+    assert_eq!(row.count, 1);
+    assert_eq!(row.data, canonical);
+    Ok(())
+}
+
+#[test]
+fn input_refusal_preserves_backing_and_admission_charges_full_capacity() -> Result<(), Error> {
+    let issue = Request::IssueTicket {
+        rid: 0,
+        key: key()?,
+        uri: Uri::new(b"https://fixture.invalid/")?,
+        attributes: AttributeList::empty(),
+        reserved: 0x4567,
+    };
+    let len = issue.encoded_len()?;
+    let mut frame = FrameBuffer::with_capacity(len + 4096)?;
+    frame.try_set_extent(len, 0)?;
+    assert_eq!(issue.encode(frame.bytes_mut())?, len);
+    let capacity = frame.retained_bytes();
+    let Request::IssueTicket { key: original, .. } = Request::decode(frame.bytes())? else {
+        return Err(Error::Conflict);
+    };
+    let original = original.expose_serialized().as_ptr();
+
+    // The same wire bytes can start an operation when borrowed. Adopting the
+    // original backing must also account for its unused allocation.
+    let constrained = Factory::new(Limits {
+        bytes: 4096,
+        ..Limits::default()
+    })?;
+    let baseline = constrained.retained_bytes();
+    let Incoming::Start(start) = Incoming::decode(frame.bytes().into())? else {
+        return Err(Error::Conflict);
+    };
+    drop(constrained.start_frame(start, 10, 1000)?);
+    let Incoming::Start(start) = Incoming::decode(frame.input())? else {
+        return Err(Error::Conflict);
+    };
+    assert!(matches!(
+        constrained.start_frame(start, 10, 1000),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(constrained.retained_bytes(), baseline);
+    assert_eq!(frame.retained_bytes(), capacity);
+
+    let factory = Factory::new(Limits::default())?;
+    let baseline = factory.retained_bytes();
+    let Incoming::Start(start) = Incoming::decode(frame.input())? else {
+        return Err(Error::Conflict);
+    };
+    let job = factory.start_frame(start, 10, 1000)?;
+    assert!(frame.is_empty());
+    assert_eq!(job.request_id(), 0);
+    let Action::PublicKey { key } = job.prepared()?.ok_or(Error::NotReady)?.action else {
+        return Err(Error::Conflict);
+    };
+    assert_eq!(key.expose_serialized().as_ptr(), original);
+    assert!(factory.retained_bytes() >= baseline + capacity);
+    drop(job);
+    assert_eq!(factory.retained_bytes(), baseline);
+    Ok(())
+}
+
+#[test]
+fn response_refusal_preserves_backing_and_partial_write_keeps_lease() -> Result<(), Error> {
+    let factory = Factory::new(Limits::default())?;
+    let identity = factory.bind(Provider::Identity)?;
+    let namestore = factory.bind(Provider::Namestore)?;
+    let mut job = factory.start(
+        Request::IterateStart {
+            kind: Iteration::Attributes,
+            rid: 23,
+            reserved: 0,
+            key: key()?,
+        },
+        10,
+        1000,
+    )?;
+    let public = ZoneKey::new(ZoneKeyType::Edkey, [0x11; 32]);
+    complete(&mut job, &identity, Completion::PublicKey(public))?;
+    scan(&mut job, &namestore, &[])?;
+    let charge = factory.retained_bytes();
+    let view = job.response().ok_or(Error::NotReady)?;
+    let token = view.output.clone();
+    let bytes = view.bytes();
+    let original = bytes.as_ptr();
+    let length = bytes.len();
+    assert_eq!(
+        job.enqueue_output(|frame| {
+            assert_eq!(frame.bytes().as_ptr(), original);
+            Err(Rejected {
+                value: frame,
+                reason: Error::WouldBlock,
+            })
+        }),
+        Err(Error::WouldBlock)
+    );
+    let retry = job.response().ok_or(Error::NotReady)?;
+    assert_eq!(retry.output, &token);
+    assert_eq!(retry.bytes().as_ptr(), original);
+    assert_eq!(factory.retained_bytes(), charge);
+
+    let mut native = None;
+    assert_eq!(
+        job.enqueue_output(|frame| {
+            assert_eq!(frame.bytes().as_ptr(), original);
+            native = Some(frame);
+            Ok(())
+        })?,
+        token
+    );
+    assert!(job.response().is_none());
+    assert!(job.status().output_debt);
+    assert_eq!(job.output_progress(&token, 1, true), Err(Error::Conflict));
+    job.output_progress(&token, 1, false)?;
+    job.expire(1000);
+    assert_eq!(job.status().end, Some(End::Deadline));
+    assert_eq!(
+        job.output_progress(&token, length - 1, false),
+        Err(Error::Conflict)
+    );
+    assert_eq!(factory.retained_bytes(), charge);
+    assert!(!job.quiescent());
+    drop(native);
+    job.output_progress(&token, length - 1, true)?;
+    assert!(factory.retained_bytes() < charge);
+    assert_eq!(job.status().end, Some(End::Deadline));
+    assert!(job.quiescent());
+    Ok(())
+}
+
+#[test]
 fn ticket_presents_each_credential_with_only_its_selected_attributes() -> Result<(), Error> {
     let factory = Factory::new(Limits::default())?;
     let namestore = factory.bind(Provider::Namestore)?;
@@ -156,10 +319,6 @@ fn ticket_presents_each_credential_with_only_its_selected_attributes() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "One pure model asserts actual plan ordering and original token retirement using only public fixed mocks"
-)]
 fn mutable_name_capability_issue_consume_and_partial_revoke_keep_original_receipts()
 -> Result<(), Error> {
     let factory = Factory::new(Limits::default())?;

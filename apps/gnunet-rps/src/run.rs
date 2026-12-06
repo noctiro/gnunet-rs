@@ -359,10 +359,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
                     if record.ordinal() != next {
                         break Err("RPS record ordinal mismatch".into());
                     }
-                    let response = match record.response() {
-                        Ok(r) => r,
-                        Err(e) => break Err(Box::new(e) as Failure),
-                    };
+                    let response = record.response();
                     let biased = match (selection, response) {
                         (
                             Selection::View(_),

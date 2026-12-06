@@ -5,10 +5,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod gns_lookup;
+
+pub use gns_lookup::exercise_gns;
 use gnunet::{
+    block::pow,
     clients::{resolver, resolver_handle, statistics},
-    crypto, gnscrypto, gnsrecord, hello, messenger_core,
-    types::{AbsoluteTime, Duration, Error, MonoInstant},
+    crypto, gnsrecord, hello, messenger_core,
+    types::{AbsoluteTime, Duration, Entropy, Error, MonoInstant},
     wire,
 };
 
@@ -47,7 +51,7 @@ where
 pub fn poll_direct_validation(
     link: &mut gnunet::transport::direct_validation::DirectValidation,
     now: MonoInstant,
-    entropy: &mut impl crypto::Entropy,
+    entropy: &mut impl Entropy,
 ) -> Result<Option<[u8; 48]>, Error> {
     Ok(link
         .poll_challenge(now, entropy)?
@@ -67,10 +71,10 @@ pub fn release_direct_payload(
 }
 
 /// Compile actual shared packet parsing/checksums without alloc or platform IO.
-pub fn exercise_vpn_packet(raw: &[u8]) -> Result<u16, Error> {
-    let packet = gnunet::vpn::packet::Packet::parse(raw)?;
+pub fn exercise_ip_packet(raw: &[u8]) -> Result<u16, Error> {
+    let packet = gnunet::wire::ip::Packet::parse(raw)?;
     packet.validate_checksums()?;
-    Ok(gnunet::vpn::packet::checksum(packet.segment()))
+    Ok(gnunet::wire::ip::checksum(packet.segment()))
 }
 
 /// Compile actual EXIT prefix policy with borrowed fixed-width address storage.
@@ -302,7 +306,7 @@ pub fn exercise_pils_client(public: [u8; 32], output: &mut [u8; 128]) -> Result<
 pub fn exercise_core(
     seed: [u8; 32],
     peer: [u8; 32],
-    entropy: &mut impl crypto::Entropy,
+    entropy: &mut impl Entropy,
     output: &mut [u8; 256],
 ) -> Result<usize, Error> {
     let identity = gnunet::core::session::Identity::from_seed(seed);
@@ -390,31 +394,6 @@ pub fn exercise(seed: [u8; 32], output: &mut [u8; 128]) -> Result<[u8; 32], Erro
     )?;
     statistics.disconnect(client)?;
     Ok(crypto::hash256(&output[..len]))
-}
-
-/// Normalize a GNS label and seal, verify and open an EDKEY record block using
-/// caller and stack storage. This includes the actual GNS cryptographic graph.
-pub fn exercise_gns(seed: [u8; 32], output: &mut [u8; 512]) -> Result<[u8; 64], Error> {
-    let mut scalars = ['\0'; 16];
-    let mut text = [0; 32];
-    let label = gnscrypto::Label::normalize("e\u{301}", &mut scalars, &mut text)?;
-    let zone = gnscrypto::ZoneSecret::Edkey(crypto::gns::EdkeySecret::from_seed(seed));
-    let records = [gnsrecord::RecordData {
-        expiration_time: 1_000_000,
-        record_type: gnsrecord::RecordType::A,
-        flags: gnsrecord::RecordFlags::from_bits_preserve(0),
-        data: &[192, 0, 2, 1],
-    }];
-    let mut serialized = [0; 64];
-    let length = gnsrecord::serialize(&records, &mut serialized)?;
-    let block = zone.seal(label, 1_000_000, &serialized[..length], output)?;
-    let verified = block.verify_for(zone.public_key(), label)?;
-    let mut plaintext = [0; 64];
-    let opened = verified.open_at(0, &mut plaintext)?;
-    if opened.iter().next().ok_or(Error::NotFound)??.data != records[0].data {
-        return Err(Error::Malformed);
-    }
-    gnscrypto::query(zone.public_key(), label)
 }
 
 /// Build, encode and verify an official HELLO without an allocator. The normal
@@ -549,9 +528,7 @@ pub fn exercise_native_pack(output: &mut [u8; 128]) -> Result<usize, Error> {
         dns::AbsoluteTime::UNIX_EPOCH,
         &backend,
         &mut scratch,
-        &mut arena,
-        &mut queries,
-        &mut records,
+        dns::NativePacketStorage::new(&mut arena, &mut queries, &mut records),
         output,
         128,
     )?;
@@ -767,6 +744,16 @@ pub fn exercise_block(storage: &mut [u8; 8], output: &mut [u8; 12]) -> Result<us
     gnunet::block::group_serialize(group.as_ref(), output)?.ok_or(Error::NotReady)
 }
 
+/// Hash a BLOCK proof of work with caller-provided Argon2 storage.
+pub fn exercise_block_pow(
+    salt: &[u8; 16],
+    input: &[u8],
+    output: &mut [u8; 64],
+    memory: &mut [pow::Block],
+) -> Result<(), Error> {
+    pow::hash(salt, input, output, memory)
+}
+
 /// Exercise the public allocation-free NSE client and binary64 wire values.
 pub fn exercise_nse_client() -> Result<(), gnunet::types::Error> {
     use gnunet::clients::nse::{Client, Double, Estimate, Instance};
@@ -805,16 +792,6 @@ pub fn exercise_nse_flood(output: &mut [u8; 132]) -> Result<(), gnunet::types::E
     Ok(())
 }
 
-/// Instantiate shared PoW without owning a large buffer or selecting a host.
-pub fn exercise_crypto_pow(
-    salt: &[u8; 16],
-    input: &[u8],
-    output: &mut [u8; 64],
-    memory: &mut [gnunet::crypto::pow::Block],
-) -> Result<(), Error> {
-    gnunet::crypto::pow::hash(salt, input, output, memory)
-}
-
 /// Instantiate pure NSE ownership with caller-provided storage and no native service.
 pub fn exercise_nse_service(instance: &mut gnunet::nse::owner::Instance) -> Result<(), Error> {
     let mut owner =
@@ -843,16 +820,6 @@ pub fn exercise_udp(output: &mut [u8; 72]) -> Result<[u8; 112], Error> {
     Ok(gnunet::udp::wire::handshake_region(
         [1; 32], [2; 32], &[3; 32], 1,
     ))
-}
-
-/// Discover a configured GNS Start Zone without an allocator or native runtime.
-pub fn exercise_gns_start_zone(zone: gnunet::gnsrecord::ZoneKey) -> Result<bool, Error> {
-    let mappings = [gnunet::gns::Mapping {
-        suffix: "gns.alt",
-        zone,
-    }];
-    let found = gnunet::gns::select_start_zone("host.gns.alt", &mappings)?;
-    Ok(found.zone == zone && found.name == "host")
 }
 
 /// Compile actual SETU IBF caller storage without enabling alloc/zlib/service.

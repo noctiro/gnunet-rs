@@ -1,9 +1,5 @@
 //! Connection generation and request retirement for both storage backings.
 
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the same connection ownership contract for both storage backings"
-)]
 
 use gnunet_types::{AbsoluteTime, Error};
 use gnunet_vpn::{

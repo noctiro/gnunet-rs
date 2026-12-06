@@ -4,7 +4,7 @@
 extern crate self as gnunet_client_host;
 extern crate self as gnunet_service_runtime;
 pub use client_host_real::{LiveConfiguration, resolution};
-pub use gnunet_ipc_unix::IpcError;
+pub use gnunet_statistics_host::IpcError;
 pub use ports::{ConnectionAttempt, Endpoint, EndpointSource};
 pub use runtime_real::clock;
 pub mod connection;

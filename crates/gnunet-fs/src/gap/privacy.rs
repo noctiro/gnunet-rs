@@ -3,7 +3,9 @@
 //! Only exact completed relayed CORE application writes earn equivalent credits.
 //! Permissions are local admission evidence, never peer processing, end-to-end
 //! statistical anonymity, generated dummy traffic or an extra wire field.
-use super::{Entropy, Neighbor, Path, Route, SendKind, SendRetired, Transmit};
+use super::{
+    Entropy, Neighbor, Path, ResultInfo, ResultSource, Route, SendKind, SendRetired, Transmit,
+};
 use core::{cell::Cell, fmt, num::NonZeroU16, ptr};
 use gnunet_types::Error;
 use gnunet_wire::official::{MessageType, fs::BlockType, message_type as mt};
@@ -74,17 +76,27 @@ impl Class {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplySource {
+    Unspecified,
+    Local { anonymity: u32 },
+    Peer { relayed: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Key<'id> {
     Query {
         route: Route<'id>,
         neighbor: Neighbor<'id>,
         previous_attempts: Option<NonZeroU16>,
+        level: u32,
+        relayed: bool,
     },
     Reply {
         route: Route<'id>,
         path: Path<'id>,
         result: u64,
         neighbor: Neighbor<'id>,
+        source: ReplySource,
     },
 }
 /// Immutable original policy facts minted by the GAP route/result owner.
@@ -93,10 +105,6 @@ enum Key<'id> {
 pub struct Requirement<'id> {
     key: Key<'id>,
     class: Class,
-    level: Option<u32>,
-    relay: bool,
-    known: bool,
-    delayed: bool,
 }
 impl<'id> Requirement<'id> {
     pub(super) fn query(
@@ -105,49 +113,45 @@ impl<'id> Requirement<'id> {
         previous_attempts: Option<NonZeroU16>,
         class: Class,
         level: u32,
-        relay: bool,
+        relayed: bool,
     ) -> Self {
         Self {
             key: Key::Query {
                 route,
                 neighbor,
                 previous_attempts,
+                level,
+                relayed,
             },
             class,
-            level: Some(level),
-            relay,
-            known: true,
-            delayed: true,
         }
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original route/path/result, source policy and exact egress class are independent immutable facts"
-    )]
     pub(super) fn reply(
         route: Route<'id>,
         path: Path<'id>,
-        result: u64,
         neighbor: Neighbor<'id>,
-        class: Class,
-        level: Option<u32>,
-        relay: bool,
-        known: bool,
-        delayed: bool,
-    ) -> Self {
-        Self {
+        result: ResultInfo<'id>,
+    ) -> Result<Self, Error> {
+        let source = match result.source {
+            ResultSource::Unspecified => ReplySource::Unspecified,
+            ResultSource::Local { anonymity } => ReplySource::Local { anonymity },
+            ResultSource::Peer {
+                neighbor: ingress,
+                is_local,
+            } => ReplySource::Peer {
+                relayed: !is_local && ingress != neighbor,
+            },
+        };
+        Ok(Self {
             key: Key::Reply {
                 route,
                 path,
-                result,
+                result: result.serial,
                 neighbor,
+                source,
             },
-            class,
-            level,
-            relay,
-            known,
-            delayed,
-        }
+            class: Class::new(mt::FS_PUT, result.block_type, result.bytes)?,
+        })
     }
     /// Original actual egress neighbor allocation, never raw-peer rebinding.
     #[must_use]
@@ -187,12 +191,19 @@ impl<'id> Requirement<'id> {
     /// Original requested/locally stored numeric level; peer unknown is separate.
     #[must_use]
     pub const fn level(self) -> Option<u32> {
-        self.level
+        match self.key {
+            Key::Query { level, .. }
+            | Key::Reply {
+                source: ReplySource::Local { anonymity: level },
+                ..
+            } => Some(level),
+            Key::Reply { .. } => None,
+        }
     }
     /// Real equivalent writes required in this local accounting policy.
     #[must_use]
     pub const fn needed(self) -> u32 {
-        match self.level {
+        match self.level() {
             Some(level) => level.saturating_sub(1),
             None => 0,
         }
@@ -201,12 +212,36 @@ impl<'id> Requirement<'id> {
     /// have unknown anonymity (level None); omitted source policy is different.
     #[must_use]
     pub const fn source_policy_supplied(self) -> bool {
-        self.known
+        !matches!(
+            self.key,
+            Key::Reply {
+                source: ReplySource::Unspecified,
+                ..
+            }
+        )
     }
     /// Whether successful handoff may earn genuinely relayed cover.
     #[must_use]
     pub const fn relayed(self) -> bool {
-        self.relay
+        match self.key {
+            Key::Query { relayed, .. }
+            | Key::Reply {
+                source: ReplySource::Peer { relayed },
+                ..
+            } => relayed,
+            Key::Reply { .. } => false,
+        }
+    }
+
+    const fn delay_eligible(self) -> bool {
+        match self.key {
+            Key::Query { .. } => true,
+            Key::Reply { source, .. } => match source {
+                ReplySource::Unspecified => false,
+                ReplySource::Local { anonymity } => anonymity != 0,
+                ReplySource::Peer { .. } => true,
+            },
+        }
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -577,7 +612,7 @@ impl<'id, 'slots> Policy<'id, 'slots> {
         if self.claim.is_some() {
             return Ok(self.wait(r, WaitReason::OriginalSend, have, None));
         }
-        if !r.known {
+        if !r.source_policy_supplied() {
             return Ok(self.wait(r, WaitReason::SourcePolicy, have, None));
         }
         let old = self
@@ -588,14 +623,14 @@ impl<'id, 'slots> Policy<'id, 'slots> {
         if have < r.needed() {
             return Ok(self.wait(r, WaitReason::Cover, have, old_target));
         }
-        if self.limits.randomized_delays && r.delayed {
+        if self.limits.randomized_delays && r.delay_eligible() {
             let target = if let Some(target) = old_target {
                 target
             } else {
                 // Keep the last row available to genuine relays even when
                 // originated intents lose their cover while waiting. Relays
                 // prefer that row and may also use spare general rows.
-                let free = if r.relay {
+                let free = if r.relayed() {
                     self.intents.iter().rposition(|s| s.record.is_none())
                 } else {
                     self.intents[..self.intents.len() - 1]
@@ -700,7 +735,7 @@ impl<'id, 'slots> Policy<'id, 'slots> {
         }
         let changed = !claim.exposed;
         claim.exposed = true;
-        if changed && !p.requirement.relay {
+        if changed && !p.requirement.relayed() {
             self.report.other_exposed = self.report.other_exposed.saturating_add(1);
         }
         Ok(())
@@ -821,7 +856,7 @@ impl<'id, 'slots> Policy<'id, 'slots> {
         }
         if fact.exposed && !c.exposed {
             c.exposed = true;
-            if !r.relay {
+            if !r.relayed() {
                 self.report.other_exposed = self.report.other_exposed.saturating_add(1);
             }
         }
@@ -831,7 +866,7 @@ impl<'id, 'slots> Policy<'id, 'slots> {
         }
         self.restore(c, target_live);
         if fact.written {
-            if r.relay {
+            if r.relayed() {
                 if r.class.message_type == mt::FS_GET {
                     self.report.relayed_queries_written =
                         self.report.relayed_queries_written.saturating_add(1);
@@ -919,12 +954,14 @@ impl<'id, 'slots> Policy<'id, 'slots> {
     /// Normal no-delay level1 delivery retains the existing consumer semantics.
     #[must_use]
     pub fn holds_output(&self, r: Requirement<'id>) -> bool {
-        !r.known || r.needed() != 0 || self.limits.randomized_delays && r.delayed
+        !r.source_policy_supplied()
+            || r.needed() != 0
+            || self.limits.randomized_delays && r.delay_eligible()
     }
     /// Observe a current restriction without admitting work or drawing entropy.
     #[must_use]
     pub fn restriction(&self, r: Requirement<'id>, now: u64) -> WaitReason {
-        if !r.known {
+        if !r.source_policy_supplied() {
             WaitReason::SourcePolicy
         } else if self.balance(r.into()) < r.needed() {
             WaitReason::Cover

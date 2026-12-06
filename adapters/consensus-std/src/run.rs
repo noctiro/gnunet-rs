@@ -1,17 +1,17 @@
 //! Pinned local futures keep every actual borrowed brand on its original stack.
 use crate::{Bounds, Bridge, Error, ServerLimits, SessionReport, Sources, core};
-use gnunet_pils_host::client as pils;
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
-    framing::{Framed, OwnedFrame, ReadStep},
+    framing::{Framed, ReadStep},
 };
 use gnunet_types::{AbsoluteTime, Error as Fault};
-use gnunet_wire::official::consensus::ClientRequest;
+use gnunet_wire::official::consensus::{ClientRequest, Join};
 use std::{
     cell::{Cell, RefCell},
     future::{Future, poll_fn},
-    pin::{Pin, pin},
+    pin::Pin,
     rc::Rc,
+    sync::Arc,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -170,7 +170,7 @@ struct Wait {
     native: Pin<Box<tokio::time::Sleep>>,
 }
 impl Wait {
-    fn new(clock: std::sync::Arc<dyn RuntimeClock>, bounds: Bounds) -> Result<Self, Error> {
+    fn new(clock: Arc<dyn RuntimeClock>, bounds: Bounds) -> Result<Self, Error> {
         Ok(Self {
             bounds,
             canonical: Box::pin(Deadline::at(
@@ -191,53 +191,28 @@ impl Wait {
         }
     }
 }
-pub(super) fn poll_pils<'a>(
-    client: &mut pils::Client<'a, 1>,
-    cx: &mut Context<'_>,
-    deadline: Instant,
-) -> Poll<Result<pils::Progress<'a, 1>, gnunet_client_host::ConnectError>> {
-    // drive's wait is cancellation-safe; the native client retains every cursor.
-    let future = client.drive(Some(tokio::time::Instant::from_std(deadline)));
-    let mut future = pin!(future);
-    future.as_mut().poll(cx)
-}
-fn pils_cause(cause: &pils::LossCause) -> Fault {
-    match cause {
-        pils::LossCause::Eof => Fault::Closed,
-        pils::LossCause::Io(_) => Fault::Io,
-        pils::LossCause::Protocol(e) | pils::LossCause::Resource(e) => *e,
-        pils::LossCause::Setup(_) => Fault::Unavailable,
-        pils::LossCause::Requested => Fault::Cancelled,
-    }
-}
-async fn read_join(
-    io: &mut Framed<()>,
-    sources: &Sources,
-    limits: ServerLimits,
-    origin: Origin,
+async fn read_join<'io>(
+    io: &'io mut Framed<()>,
+    clock: &Arc<dyn RuntimeClock>,
+    first_bounds: Bounds,
+    partial_timeout: Duration,
     control: &Control,
     report: &mut SessionReport,
-) -> Result<OwnedFrame, Error> {
-    let mut first = Wait::new(sources.clock(), origin.first)?;
+) -> Result<Join<'io>, Error> {
+    let mut first = Wait::new(clock.clone(), first_bounds)?;
     let mut partial = None;
     let mut bytes_read = 0usize;
-    let result = poll_fn(|cx| -> Poll<Result<OwnedFrame, Error>> {
-        check(sources.clock.as_ref(), origin.first, control)?;
+    let readiness = poll_fn(|cx| -> Poll<Result<(), Error>> {
+        check(clock.as_ref(), first_bounds, control)?;
         first.poll(cx)?;
         if let Some(wait) = &mut partial {
             Wait::poll(wait, cx)?;
         }
-        if let Some(bytes) = io.frame() {
-            if !matches!(ClientRequest::decode(bytes)?, ClientRequest::Join(_)) {
-                return Poll::Ready(Err(Fault::Malformed.into()));
-            }
-            let frame = OwnedFrame::copy_from(bytes)?;
-            check(sources.clock.as_ref(), origin.first, control)?;
-            io.release_frame();
-            return Poll::Ready(Ok(frame));
+        if io.frame().is_some() {
+            return Poll::Ready(Ok(()));
         }
         // A fallible shared provider above may have consumed the native hard.
-        if Instant::now() >= origin.first.hard {
+        if Instant::now() >= first_bounds.hard {
             return Poll::Ready(Err(Fault::Deadline.into()));
         }
         let before_read = Instant::now();
@@ -248,14 +223,14 @@ async fn read_join(
             Poll::Ready(Ok(ReadStep::Progress { bytes, .. })) => {
                 bytes_read = bytes_read.checked_add(bytes).ok_or(Fault::Overflow)?;
                 if bytes != 0 && partial.is_none() {
-                    let mut bounds = Bounds::new(sources.clock.as_ref(), limits.partial_input)?;
-                    bounds.expires = bounds.expires.min(origin.first.expires);
-                    bounds.hard = bounds.hard.min(origin.first.hard).min(
+                    let mut bounds = Bounds::new(clock.as_ref(), partial_timeout)?;
+                    bounds.expires = bounds.expires.min(first_bounds.expires);
+                    bounds.hard = bounds.hard.min(first_bounds.hard).min(
                         before_read
-                            .checked_add(limits.partial_input)
+                            .checked_add(partial_timeout)
                             .ok_or(Fault::Overflow)?,
                     );
-                    partial = Some(Wait::new(sources.clock(), bounds)?);
+                    partial = Some(Wait::new(clock.clone(), bounds)?);
                 }
                 cx.waker().wake_by_ref();
                 Poll::Pending
@@ -263,88 +238,20 @@ async fn read_join(
         }
     })
     .await;
+    let result = readiness.and_then(|()| {
+        let bytes = io.frame().ok_or(Fault::NotReady)?;
+        let ClientRequest::Join(join) = ClientRequest::decode(bytes)? else {
+            return Err(Fault::Malformed.into());
+        };
+        check(clock.as_ref(), first_bounds, control)?;
+        Ok(join)
+    });
     if result.is_err() {
         report.retired_input_bytes = report.retired_input_bytes.saturating_add(bytes_read);
     }
     result
 }
-async fn identity<'a>(
-    client: &mut pils::Client<'a, 1>,
-    sources: &Sources,
-    origin: Bounds,
-    control: &Control,
-    input: &mut Input,
-    partial_lifetime: Duration,
-    report: &mut SessionReport,
-) -> Result<gnunet_pils::client::Identity<'a>, Error> {
-    let mut wait = Wait::new(sources.clock(), origin)?;
-    poll_fn(
-        |cx| -> Poll<Result<gnunet_pils::client::Identity<'a>, Error>> {
-            check(sources.clock.as_ref(), origin, control)?;
-            wait.poll(cx)?;
-            input.poll_deadline(cx)?;
-            if let Some(identity) = client.identity() {
-                return Poll::Ready(Ok(identity));
-            }
-            // Preserve at most the next original frame while waiting for PILS.
-            // Reading an available EOF here prevents a vanished client from
-            // keeping its admission slot until the original session deadline.
-            if input.framed.frame().is_none() {
-                match input.poll_read(cx, &sources.clock, origin, partial_lifetime) {
-                    Poll::Ready(Ok(ReadStep::Eof)) => {
-                        return Poll::Ready(Err(Fault::Closed.into()));
-                    }
-                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                    Poll::Ready(Ok(ReadStep::Progress { complete, .. })) => {
-                        if complete {
-                            input.poll_deadline(cx)?;
-                            input.partial = None;
-                        }
-                        cx.waker().wake_by_ref();
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            check(sources.clock.as_ref(), origin, control)?;
-            match poll_pils(client, cx, origin.hard) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
-                Poll::Ready(Ok(pils::Progress::Inbound(
-                    gnunet_pils::client::Inbound::Identity { identity, .. },
-                ))) => Poll::Ready(Ok(identity)),
-                Poll::Ready(Ok(pils::Progress::ConnectRetry { error, .. })) => {
-                    report.connect_retries = report.connect_retries.saturating_add(1);
-                    report.last_retry = Some(error);
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Poll::Ready(Ok(pils::Progress::Unavailable(e))) => Poll::Ready(Err(e.into())),
-                Poll::Ready(Ok(pils::Progress::Lost {
-                    cause,
-                    report: lost,
-                    ..
-                })) => {
-                    let why = pils_cause(&cause);
-                    report.pils_loss_retained = lost.retained();
-                    report.pils_loss_feeds = lost.feeds().count();
-                    report.pils_loss = Some(cause);
-                    Poll::Ready(Err(why.into()))
-                }
-                Poll::Ready(Ok(pils::Progress::WaitDeadline)) => {
-                    Poll::Ready(Err(Fault::Deadline.into()))
-                }
-                Poll::Ready(Ok(pils::Progress::Closed)) => Poll::Ready(Err(Fault::Closed.into())),
-                Poll::Ready(Ok(_)) => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }
-        },
-    )
-    .await
-}
-/// Each future owns its actual socket and keeps PILS/core domains on this pinned
-/// stack. There is no self-referential stored SDK or spawned task.
+/// The JOIN and subsequent SET operations are bound to the configured local peer.
 pub(crate) async fn session(
     id: u64,
     mut io: Framed<()>,
@@ -373,107 +280,45 @@ pub(crate) async fn session(
         report.physical_closed = true;
         return report;
     }
-    let frame = match read_join(&mut io, &sources, limits, origin, &control, &mut report).await {
-        Ok(frame) => frame,
-        Err(error) => {
-            io.retire();
-            report.primary = Some(error);
-            report.physical_closed = true;
-            return report;
-        }
-    };
-    let join = match ClientRequest::decode(frame.bytes()) {
-        Ok(ClientRequest::Join(join)) => join,
-        Ok(_) => {
-            io.retire();
-            report.primary = Some(Fault::Malformed.into());
-            report.physical_closed = true;
-            return report;
-        }
-        Err(error) => {
-            io.retire();
-            report.primary = Some(error.into());
-            report.physical_closed = true;
-            return report;
-        }
-    };
-    let native_before_sample = Instant::now();
-    let now = match check(sources.clock.as_ref(), origin.overall, &control) {
-        Ok(now) => now,
-        Err(error) => {
-            io.retire();
-            report.primary = Some(error);
-            report.physical_closed = true;
-            return report;
-        }
-    };
-    if now >= join.deadline {
-        io.retire();
-        report.primary = Some(Fault::Deadline.into());
-        report.physical_closed = true;
-        return report;
-    }
-    let remaining = join.deadline.saturating_sub(now);
-    let until = origin.overall.hard.min(
-        native_before_sample
-            .checked_add(Duration::from_micros(remaining))
-            .unwrap_or(origin.overall.hard),
-    );
-    let original = Bounds {
-        expires: origin.overall.expires.min(join.deadline),
-        hard: until,
-    };
-    let mut pils_domain = gnunet_pils::client::Instance::new();
-    let core_domain = core::Instance::new();
-    let mut pils = match sources
-        .pils
-        .duplicate()
-        .map_err(Error::from)
-        .and_then(|source| {
-            pils::Client::<1>::new(
-                &mut pils_domain,
-                source,
-                limits.profile,
-                limits.pils,
-                limits.hello,
-            )
-            .map_err(Error::from)
-        }) {
-        Ok(client) => client,
-        Err(error) => {
-            io.retire();
-            report.primary = Some(error);
-            report.physical_closed = true;
-            return report;
-        }
-    };
-    let mut input = Input::new(io);
-    let local = match identity(
-        &mut pils,
-        &sources,
-        original,
-        &control,
-        &mut input,
+    let clock = sources.clock();
+    let join = match read_join(
+        &mut io,
+        &clock,
+        origin.first,
         limits.partial_input,
+        &control,
         &mut report,
     )
     .await
     {
-        Ok(identity) => identity,
+        Ok(join) => join,
         Err(error) => {
-            input.framed.retire();
-            report.retired_input_bytes = report.retired_input_bytes.saturating_add(input.bytes);
-            report.pils_pending = pils.close().iter().flatten().count();
+            io.retire();
             report.primary = Some(error);
             report.physical_closed = true;
             return report;
         }
     };
-    report.local_peer = Some(*local.peer().as_bytes());
-    let result = (|| -> Result<Bridge<'_, '_>, Error> {
-        let now = check(sources.clock.as_ref(), original, &control)?;
-        let factory = crate::Factory::new(sources.set.duplicate()?)?;
-        Bridge::new(
+    let core_domain = core::Instance::new();
+    let local = sources.local;
+    let result = (|| -> Result<(Bridge<'_>, Bounds), Error> {
+        let native_before_sample = Instant::now();
+        let now = check(clock.as_ref(), origin.overall, &control)?;
+        let remaining = join
+            .deadline
+            .checked_sub(now)
+            .filter(|&remaining| remaining != 0)
+            .ok_or(Fault::Deadline)?;
+        let original = Bounds {
+            expires: origin.overall.expires.min(join.deadline),
+            hard: native_before_sample
+                .checked_add(Duration::from_micros(remaining))
+                .unwrap_or(origin.overall.hard)
+                .min(origin.overall.hard),
+        };
+        let now = check(clock.as_ref(), original, &control)?;
+        let factory = crate::Factory::new(sources.set)?;
+        let bridge = Bridge::new(
             &core_domain,
             local,
             join,
@@ -481,19 +326,21 @@ pub(crate) async fn session(
             limits.bridge,
             original,
             now,
-        )
+        )?;
+        Ok((bridge, original))
     })();
-    let mut bridge = match result {
-        Ok(bridge) => bridge,
+    io.release_frame();
+    let (mut bridge, original) = match result {
+        Ok(admitted) => admitted,
         Err(error) => {
-            input.framed.retire();
-            report.retired_input_bytes = report.retired_input_bytes.saturating_add(input.bytes);
-            report.pils_pending = pils.close().iter().flatten().count();
+            io.retire();
             report.primary = Some(error);
             report.physical_closed = true;
             return report;
         }
     };
+    let input = Input::new(io);
+    report.local_peer = Some(local);
     let mut lease = match Lease::claim(registry, id, bridge.session().global_id()) {
         Ok(lease) => Some(lease),
         Err(error) => {
@@ -507,13 +354,11 @@ pub(crate) async fn session(
     let mut state = state::State::new(
         input,
         bridge,
-        &mut pils,
         state::Admission {
-            clock: sources.clock(),
+            clock,
             limits,
             original,
             control: &control,
-            identity: local,
         },
         report,
     );

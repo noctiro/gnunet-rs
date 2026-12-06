@@ -1,8 +1,4 @@
 //! High-level owner semantics, independent literals and original C action ordering.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible tests assert original queue/callback ownership and independently specified official frames"
-)]
 use gnunet_client::{
     statistics::Selector,
     statistics_handle::{
@@ -214,6 +210,47 @@ fn watch_cancelled_registration_still_consumes_wid_on_existing_connection() -> R
 }
 
 #[test]
+fn frame_budget_rejects_unencodable_actions_before_reserving_a_slot() -> Result<(), Error> {
+    let mut instance = gnunet_client::statistics_handle::Instance::new();
+    let mut handle =
+        Handle::with_frame_limit(&mut instance, b"s", true, 8)?.ok_or(Error::Unavailable)?;
+    assert_eq!(handle.set(b"a", 1, false), Err(Error::Capacity));
+    assert_eq!(handle.get(selector(b"ab")), Err(Error::Capacity));
+    assert_eq!(handle.watch(selector(b"ab")), Err(Error::Capacity));
+    assert!(handle.is_idle());
+    assert_eq!(handle.pending_actions(), 0);
+    let get = handle.get(selector(b"a"))?;
+    let epoch = handle.begin_connection(AbsoluteTime::from_micros(0))?;
+    let (outbound, bytes) = sent(&mut handle, epoch)?;
+    assert_eq!(outbound.kind, OutboundKind::Get(get));
+    assert_eq!(bytes, b"\0\x08\0\xa9s\0a\0");
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn retained_watch_names_remain_original_after_reusing_the_logical_slot() -> Result<(), Error> {
+    use gnunet_client::statistics_handle::{HeapNames, Instance};
+    let mut instance = Instance::new();
+    let mut handle = StatisticsHandle::<4, 64, 1, 4, 2, HeapNames>::new(&mut instance, b"s", true)?
+        .ok_or(Error::Unavailable)?;
+    let original = handle.watch(selector(b"old"))?;
+    let names = handle.retain_watch_names(original)?;
+    let shared = handle.retain_watch_names(original)?;
+    assert!(core::ptr::eq(names.selector().name, shared.selector().name));
+    handle.watch_cancel(original)?;
+    let next = handle.watch(selector(b"new"))?;
+    assert_ne!(original, next);
+    assert!(handle.retain_watch_names(original).is_err());
+    assert_eq!(
+        handle.retain_watch_names(next)?.selector(),
+        selector(b"new")
+    );
+    assert_eq!(names.selector(), selector(b"old"));
+    Ok(())
+}
+
+#[test]
 fn reconnect_compacts_wire_ids_without_reassigning_cancelled_logical_ids() -> Result<(), Error> {
     let mut statistics_instance_9 = gnunet_client::statistics_handle::Instance::new();
     let mut h = new(&mut statistics_instance_9)?;
@@ -376,6 +413,7 @@ fn deferred_destroy_requires_fully_written_barrier_and_exact_confirmation() -> R
     h.watch(selector(b"drop"))?;
     h.set(b"b", 2, false)?;
     h.begin_destroy(true, AbsoluteTime::from_micros(10))?;
+    assert_eq!(h.discard(), Err(Error::Closed));
     assert!(h.is_destroying());
     assert_eq!(h.next_wakeup(), Some(AbsoluteTime::from_micros(5010)));
     assert_eq!(h.pending_actions(), 1);

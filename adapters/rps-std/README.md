@@ -60,11 +60,9 @@ source issues fresh probes/effect IDs. Old payloads are never replayed.
 `forget_seed` accept foreground observations. An identity/source change
 requiring a different local peer must retire this original Server and Service.
 
-`ports::NativeRandom` uses getrandom, zeroes a failed output and retains the
-first original provider error. `HmacRank` uses HMAC-SHA512. `main_group_hash`
-is SHA512(b"rps"); `subgroup_hash` uses the GNUnet compatibility HKDF with
-salt b"rps", the shared C-string prefix and no context. The reply-count ABI
-is selected explicitly.
+`ports::NativeRandom` uses the [native entropy provider](../native-std/API.md#entropy).
+The [RPS core](../../crates/gnunet-rps/README.md) supplies `HmacRank`,
+`main_group_hash` and `subgroup_hash`. The caller selects the reply-count ABI.
 
 ## Retirement and shutdown
 

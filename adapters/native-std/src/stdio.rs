@@ -52,3 +52,33 @@ pub fn stdout_file() -> std::io::Result<std::fs::File> {
         ))
     }
 }
+
+/// Route stdout and stderr to the platform null device for this process.
+/// Capture any original route needed afterward before calling this function.
+/// On Windows this replaces both the Win32 and the process UCRT routes.
+///
+/// # Errors
+/// Returns the original opening or installation failure. An installation can
+/// fail after changing a route; the caller must retire the process or recover
+/// under the same stream exclusion.
+///
+/// # Safety
+/// Call during exclusive startup, before other standard-stream users, native
+/// libraries or child launches. Flush buffered output first. No borrowed
+/// standard handle or owning wrapper of the installed slot may span this
+/// operation. An independent duplicate of the original route can stay open.
+#[expect(
+    unsafe_code,
+    reason = "The caller establishes exclusive access to the native standard routes before loading foreign code"
+)]
+pub unsafe fn suppress_output() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        output::suppress_output()
+    }
+    #[cfg(windows)]
+    {
+        // SAFETY: the caller establishes exclusive startup access to the routes.
+        unsafe { windows::suppress_output() }
+    }
+}

@@ -61,7 +61,7 @@ validated carrier. The embedding owns DV verification, replay, and forwarding.
 `Application::reachability` reports the current TRANSPORT validation lease
 independently of CORE confirmation. `routing_offer` supplies an original DV
 frame and can request a native write receipt for its final span. Keep the frame
-in `gnunet_crypto::fingerprint::Original` or `Buffer` and lend a view on every
+in `gnunet_hash::fingerprint::Original` or `Buffer` and lend a view on every
 retry until `routing_admitted` settles it.
 Backchannels and NAT burst belong to the TRANSPORT engine.
 [TRANSPORT](../gnunet-transport/README.md) · [CORE profile](../gnunet-core/README.md#version-and-profile)

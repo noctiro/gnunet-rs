@@ -1,5 +1,27 @@
 use super::*;
+use namestore::ipc::Filter;
+
+const PUBLICATION_FILTER: u16 = Filter::INCLUDE_MAINTENANCE.bits();
+
 impl<'id, 'port> Owner<'id, 'port> {
+    fn source_endpoint(
+        &self,
+        selector: &EndpointSource,
+    ) -> Result<(EndpointSource, Option<authority::Verifier<'id>>), Failure> {
+        if self.cache.is_none() {
+            return Ok((selector.duplicate()?, None));
+        }
+        // Both connections must use the endpoint selected for this stream
+        // generation even if live configuration changes between the requests.
+        let endpoint = selector.fixed_endpoint()?;
+        let verifier = authority::Verifier::new(
+            self.ids.namestore,
+            endpoint.duplicate()?,
+            self.limits.namestore,
+        );
+        Ok((endpoint, Some(verifier)))
+    }
+
     pub(super) fn sources(&mut self, now: u64) -> Result<Option<Event>, Failure> {
         // A bounded monitor fence can fill under continuous mutations. Really
         // retire the older snapshot before freeing its fence, never silently
@@ -10,12 +32,13 @@ impl<'id, 'port> Owner<'id, 'port> {
         }
         if self.monitor.is_none() && self.monitor_retry.is_none() {
             let bounds = Bound::after(now, self.limits.source_lifetime)?;
+            let (endpoint, verifier) = self.source_endpoint(&self.monitor_source)?;
             let native = namestore::Monitor::new(
                 self.ids.namestore,
-                self.monitor_source.duplicate()?,
+                endpoint,
                 None,
                 false,
-                0,
+                PUBLICATION_FILTER,
                 bounds.expires,
                 self.limits.namestore,
             )?;
@@ -46,9 +69,9 @@ impl<'id, 'port> Owner<'id, 'port> {
                 control: None,
                 intent: None,
                 pending: None,
+                verifier,
                 terminal: None,
                 started: false,
-                synchronized: false,
                 seen: 0,
                 started_at: now,
             });
@@ -56,18 +79,16 @@ impl<'id, 'port> Owner<'id, 'port> {
         }
         if self.inventory.is_none()
             && self.inventory_retry.is_none()
-            && now >= self.core.inventory_at()
-            && self
-                .monitor_state
-                .as_ref()
-                .is_some_and(|s| s.synchronized && s.terminal.is_none())
+            && self.reconciliation.ready(Instant::now())
+            && self.core.inventory_at(now).is_some_and(|at| at <= now)
         {
             let bounds = Bound::after(now, self.limits.source_lifetime)?;
+            let (endpoint, verifier) = self.source_endpoint(&self.inventory_source)?;
             let native = namestore::ZoneIterator::new(
                 self.ids.namestore,
-                self.inventory_source.duplicate()?,
+                endpoint,
                 None,
-                0,
+                PUBLICATION_FILTER,
                 bounds.expires,
                 self.limits.namestore,
             )?;
@@ -81,6 +102,8 @@ impl<'id, 'port> Owner<'id, 'port> {
                 }
                 Err(error) => return Err(error.into()),
             };
+            self.reconciliation
+                .inventory_started(Instant::now(), self.limits)?;
             self.inventory = Some(native);
             self.metrics.bump(Counter::Iterations);
             self.inventory_state = Some(Stream {
@@ -99,9 +122,9 @@ impl<'id, 'port> Owner<'id, 'port> {
                 control: None,
                 intent: None,
                 pending: None,
+                verifier,
                 terminal: None,
                 started: false,
-                synchronized: false,
                 seen: 0,
                 started_at: now,
             });
@@ -259,9 +282,10 @@ impl<'id, 'port> Owner<'id, 'port> {
                 {
                     return Err(Fault::Stale.into());
                 }
-                state.synchronized = true;
                 state.initial = None;
                 state.partial = None;
+                let source = state.source;
+                self.core.monitor_synchronized(source)?;
                 Ok(Event::Activity)
             }
             namestore::Progress::Record {
@@ -288,6 +312,7 @@ impl<'id, 'port> Owner<'id, 'port> {
                     reply,
                     received: now,
                     bounds,
+                    authority: authority::State::Unchecked,
                 });
                 Ok(Event::Record)
             }
@@ -315,10 +340,10 @@ impl<'id, 'port> Owner<'id, 'port> {
                 }
                 let amount = state.control.as_ref().map_or(0, |(_, _, n)| *n);
                 state.control = None;
-                if kind == Kind::Inventory && !self.first_inventory {
-                    let delay = self
-                        .core
-                        .publication_delay()
+                if kind == Kind::Inventory
+                    && let Some(per_record) = self.core.inventory_credit_delay()
+                {
+                    let delay = per_record
                         .saturating_mul(amount)
                         .min(900_000_000)
                         .min(self.core.publication_window());
@@ -393,12 +418,12 @@ impl<'id, 'port> Owner<'id, 'port> {
             if complete {
                 self.metrics
                     .set(Counter::Public, self.core.last_inventory_count());
-                self.core.source_finished(source, true, now)?;
-                self.first_inventory = false;
+                self.core.inventory_finished(source, now)?;
                 if let Some(mut native) = self.inventory.take() {
                     let _actual = native.close();
                 }
                 self.inventory_state = None;
+                self.credit_at = None;
             } else {
                 if kind == Kind::Monitor {
                     self.metrics.bump(Counter::MonitorErrors);
@@ -417,9 +442,15 @@ impl<'id, 'port> Owner<'id, 'port> {
             if self.core.capacity() == 0 {
                 continue;
             }
-            let Some((source, pending)) = self
+            let Some((source, opened_at, pending)) = self
                 .state_mut(kind)
-                .and_then(|s| s.pending.take().map(|p| (s.source, p)))
+                .filter(|state| {
+                    !matches!(
+                        state.pending.as_ref().map(|p| &p.authority),
+                        Some(authority::State::Checking(_))
+                    )
+                })
+                .and_then(|s| s.pending.take().map(|p| (s.source, s.started_at, p)))
             else {
                 continue;
             };
@@ -442,17 +473,70 @@ impl<'id, 'port> Owner<'id, 'port> {
                 self.stop_stream(kind)?;
                 return Ok(Some(Event::Failure(Fault::Malformed.into())));
             }
+            // NAMESTORE's apex is "@"; its public LOOKUP rejects an empty
+            // label. Do not allow an unaddressable row to stall the stream.
+            if label.bytes().is_empty() {
+                return Ok(Some(Event::Failure(Fault::InvalidInput.into())));
+            }
             let key = gnunet_identity::SecretKey::from_serialized(zone.expose_serialized())?;
             let count = records.count();
             let bounds = pending.bounds;
-            let prepared = match material::prepare(
+            if matches!(pending.authority, authority::State::Approved) && now < pending.received {
+                self.stop_stream(kind)?;
+                return Ok(Some(Event::Failure(Fault::TimeUncertain.into())));
+            }
+            if matches!(pending.authority, authority::State::Unchecked)
+                && self.cache.is_some()
+                && authority::required(records)
+            {
+                if kind == Kind::Monitor {
+                    // Fence older work using the actual monitor observation.
+                    // Admit its data only after confirmation.
+                    match self.core.submit(
+                        schedule::Submission {
+                            source,
+                            key: &key,
+                            label: label.bytes(),
+                            prepared: None,
+                            expires: bounds.expires,
+                        },
+                        now,
+                    ) {
+                        Ok(None) => {}
+                        Ok(Some(_)) => return Err(Fault::Conflict.into()),
+                        Err(Fault::Capacity) => {
+                            self.state_mut(kind).ok_or(Fault::Stale)?.pending = Some(pending);
+                            self.delay()?;
+                            return Ok(Some(Event::Backpressure));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let verifier = self
+                    .state_mut(kind)
+                    .and_then(|s| s.verifier.as_mut())
+                    .ok_or(Fault::Conflict)?;
+                let state = match verifier.start(&key, label.bytes(), bounds) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        self.stop_stream(kind)?;
+                        return Ok(Some(Event::Failure(error)));
+                    }
+                };
+                self.state_mut(kind).ok_or(Fault::Stale)?.pending = Some(Pending {
+                    authority: state,
+                    ..pending
+                });
+                return Ok(Some(Event::Admitted));
+            }
+            let prepared = match material::prepare_from_stream(
                 material::Input {
                     zone,
                     label: label.bytes(),
                     records: records.records(),
                     source_expiry: expires.as_micros(),
                 },
-                pending.received,
+                material::StreamObservation::new(opened_at, pending.received, bounds.expires)?,
                 self.limits.material,
                 gnunet_gnsrecord_text::is_critical,
                 if self.cache.is_some() {
@@ -521,5 +605,52 @@ impl<'id, 'port> Owner<'id, 'port> {
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn poll_stream(
+        &mut self,
+        kind: Kind,
+        cx: &mut Context<'_>,
+    ) -> Result<Option<Event>, Failure> {
+        let Some(state) = self
+            .state_mut(kind)
+            .filter(|state| state.terminal.is_none())
+        else {
+            return Ok(None);
+        };
+        if let Some(pending) = &mut state.pending {
+            if !matches!(pending.authority, authority::State::Checking(_)) {
+                return Ok(None);
+            }
+            let verifier = state.verifier.as_mut().ok_or(Fault::Conflict)?;
+            return match verifier.poll(cx, pending) {
+                Poll::Pending => Ok(None),
+                Poll::Ready(Ok(authority::Confirmation::Activity)) => Ok(Some(Event::Activity)),
+                Poll::Ready(Ok(authority::Confirmation::Changed)) => {
+                    // A LOOKUP is not a stream event. Keep the scheduler's
+                    // revision order and wait for the actual replacement row.
+                    state.pending = None;
+                    Ok(Some(Event::Activity))
+                }
+                Poll::Ready(Ok(authority::Confirmation::Current)) => {
+                    pending.authority = authority::State::Approved;
+                    Ok(Some(Event::Activity))
+                }
+                Poll::Ready(Err(error)) => {
+                    self.stop_stream(kind)?;
+                    Ok(Some(Event::Failure(error)))
+                }
+            };
+        }
+        let progress = match kind {
+            Kind::Monitor => self.monitor.as_mut().ok_or(Fault::Stale)?.poll(cx, None),
+            Kind::Inventory => self.inventory.as_mut().ok_or(Fault::Stale)?.poll(cx, None),
+        };
+        match progress {
+            Poll::Pending => Ok(None),
+            Poll::Ready(progress) => self
+                .stream_progress(kind, progress?, self.clock.sample()?.now.as_micros())
+                .map(Some),
+        }
     }
 }

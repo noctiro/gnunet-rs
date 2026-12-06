@@ -10,29 +10,28 @@ default-run = "gnunet-conversation"
 gnunet-conversation-audio-host.workspace = true
 gnunet-conversation-client-host.workspace = true
 gnunet-identity-client-host.workspace = true
-gnunet-identity.workspace = true
 gnunet-pils-host = { workspace = true, features = ["client"] }
-gnunet-pils = { workspace = true, features = ["alloc"] }
-gnunet-gns-host.workspace = true
+gnunet-pils.workspace = true
+gnunet-gns-api-host.workspace = true
 gnunet-gns-client-host.workspace = true
 gnunet-gnsrecord.workspace = true
 gnunet-gnsrecord-text.workspace = true
 gnunet-idna.workspace = true
-gnunet-crypto.workspace = true
+gnunet-hash.workspace = true
 gnunet-wire.workspace = true
 gnunet-types.workspace = true
 gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["runtime", "resolver-broker", "binary-io"] }
 gnunet-client-host.workspace = true
 gnunet-resolver-broker.workspace = true
-gnunet-service-runtime.workspace = true
+gnunet-service-runtime = { workspace = true, features = ["process", "signals"] }
 gnunet-service-startup.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "net", "signal", "io-util", "macros"] }
 gnunet-native.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["fs"] }
 tokio = { workspace = true, features = ["process"] }
 
 [[bin]]

@@ -130,10 +130,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check a real queued byte before the reactor driver has run"
-    )]
     fn guard_read_checks_the_original_descriptor_before_a_reactor_hint() -> io::Result<()> {
         use std::{io::Write, os::unix::net::UnixStream, task::Waker};
 
@@ -166,10 +162,6 @@ mod tests {
     /// Compile-only here: a real nonblocking pair supplies the cached Ready and
     /// actual EAGAIN, rather than injecting either result into the wrapper.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert original cached readiness consumption, one cooperative rearm wake and the subsequent idle Pending without executing a second callback"
-    )]
     fn cached_readiness_would_block_schedules_next_guarded_turn() -> io::Result<()> {
         use std::{
             future::poll_fn,

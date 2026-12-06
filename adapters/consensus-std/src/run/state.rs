@@ -1,10 +1,9 @@
-//! Actual original IPC/PILS/SET cooperative state; no spawned task or private RPC.
-use super::{Control, Wait, check, input::Input, pils_cause, poll_pils};
+//! Drive one IPC client and its SET operations on the caller's task.
+use super::{Control, Wait, check, input::Input};
 use crate::{
     Bounds, Bridge, Error, Progress, ServerLimits, SessionReport,
     core::{self, Completion, EffectId, PayloadValidation, Validator},
 };
-use gnunet_pils_host::client as pils;
 use gnunet_service_runtime::{
     clock::RuntimeClock,
     framing::{Class, OwnedFrame, ReadStep},
@@ -31,38 +30,33 @@ struct Output<'id> {
     queued: bool,
     whole: bool,
 }
-pub(super) struct Admission<'pils, 'a> {
+pub(super) struct Admission<'a> {
     pub clock: Arc<dyn RuntimeClock>,
     pub limits: ServerLimits,
     pub original: Bounds,
     pub control: &'a Control,
-    pub identity: gnunet_pils::client::Identity<'pils>,
 }
-pub(super) struct State<'id, 'pils, 'a> {
+pub(super) struct State<'id, 'a> {
     io: Input,
-    bridge: Bridge<'id, 'pils>,
-    pils: &'a mut pils::Client<'pils, 1>,
+    bridge: Bridge<'id>,
     clock: Arc<dyn RuntimeClock>,
     limits: ServerLimits,
     original: Bounds,
     control: &'a Control,
-    identity: gnunet_pils::client::Identity<'pils>,
     report: SessionReport,
     wait: Option<Wait>,
     held_now: Option<u64>,
     output: Option<Output<'id>>,
     class: usize,
     ipc_closed: bool,
-    pils_closed: bool,
     cleanup_until: Option<Instant>,
     policy: PublicOpaque,
 }
-impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
+impl<'id, 'a> State<'id, 'a> {
     pub fn new(
         io: Input,
-        bridge: Bridge<'id, 'pils>,
-        pils: &'a mut pils::Client<'pils, 1>,
-        admission: Admission<'pils, 'a>,
+        bridge: Bridge<'id>,
+        admission: Admission<'a>,
         mut report: SessionReport,
     ) -> Self {
         let Admission {
@@ -70,7 +64,6 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
             limits,
             original,
             control,
-            identity,
         } = admission;
         let wait = match Wait::new(clock.clone(), original) {
             Ok(wait) => Some(wait),
@@ -82,19 +75,16 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
         Self {
             io,
             bridge,
-            pils,
             clock,
             limits,
             original,
             control,
-            identity,
             report,
             wait,
             held_now: None,
             output: None,
             class: 0,
             ipc_closed: false,
-            pils_closed: false,
             cleanup_until: None,
             policy: PublicOpaque,
         }
@@ -122,17 +112,6 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
             .as_ref()
             .is_some_and(|wait| Instant::now() >= wait.bounds.hard || now >= wait.bounds.expires)
         {
-            return Err(Fault::Deadline.into());
-        }
-        let original = self.report.local_peer.ok_or(Fault::NotReady)?;
-        let current = self.pils.identity().ok_or(Fault::Unavailable)?;
-        if current.epoch() != self.identity.epoch()
-            || *current.peer().as_bytes() != original
-            || current.expiration().as_micros() <= now
-        {
-            return Err(Fault::Unavailable.into());
-        }
-        if Instant::now() >= self.original.hard {
             return Err(Fault::Deadline.into());
         }
         Ok(now)
@@ -257,41 +236,6 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
             }
         }
         Ok(())
-    }
-    fn poll_identity(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
-        if self.pils_closed {
-            return Ok(false);
-        }
-        // Native/control first: a fallible PILS provider may not start after the
-        // original hard. It is then checked again before any IPC/SET turn.
-        check(self.clock.as_ref(), self.original, self.control)?;
-        if Instant::now() >= self.original.hard {
-            return Err(Fault::Deadline.into());
-        }
-        let progress = match poll_pils(self.pils, cx, self.original.hard) {
-            Poll::Pending => return Ok(false),
-            Poll::Ready(Err(error)) => return Err(error.into()),
-            Poll::Ready(Ok(progress)) => progress,
-        };
-        match progress {
-            pils::Progress::Lost { cause, report, .. } => {
-                let why = pils_cause(&cause);
-                self.report.pils_loss_retained = report.retained();
-                self.report.pils_loss_feeds = report.feeds().count();
-                self.report.pils_loss = Some(cause);
-                return Err(why.into());
-            }
-            pils::Progress::Unavailable(error) => return Err(error.into()),
-            pils::Progress::ConnectRetry { error, .. } => {
-                self.report.connect_retries = self.report.connect_retries.saturating_add(1);
-                self.report.last_retry = Some(error);
-            }
-            pils::Progress::WaitDeadline => return Err(Fault::Deadline.into()),
-            pils::Progress::Closed => return Err(Fault::Closed.into()),
-            _ => {}
-        }
-        self.guard()?;
-        Ok(true)
     }
     fn input(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
         if self.ipc_closed {
@@ -465,10 +409,6 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
         if let Err(error) = self.bridge.retire_sources() {
             self.report.cleanup.get_or_insert(error);
         }
-        if !self.pils_closed {
-            self.report.pils_pending = self.pils.close().iter().flatten().count();
-            self.pils_closed = true;
-        }
     }
     fn close_poll(&mut self, cx: &mut Context<'_>) -> Poll<SessionReport> {
         if self.cleanup_until.is_none() {
@@ -530,8 +470,7 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
             .retired_input_bytes
             .saturating_add(self.io.bytes);
         self.io.bytes = 0;
-        self.report.physical_closed =
-            self.ipc_closed && self.pils_closed && self.bridge.physical_retired();
+        self.report.physical_closed = self.ipc_closed && self.bridge.physical_retired();
         std::mem::take(&mut self.report)
     }
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<SessionReport> {
@@ -555,19 +494,6 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
             self.fail(error);
             return self.close_poll(cx);
         }
-        let pils_progress = match self.poll_identity(cx) {
-            Ok(progress) => progress,
-            Err(error) => {
-                self.fail(error);
-                return self.close_poll(cx);
-            }
-        };
-        // A real PILS provider above may consume the old hard; key/source changes
-        // and cancellation are observed before every subsequent new IO class.
-        if let Err(error) = self.guard() {
-            self.fail(error);
-            return self.close_poll(cx);
-        }
         for _ in 0..3 {
             if let Err(error) = self.guard() {
                 self.fail(error);
@@ -578,14 +504,11 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
             let result = match class {
                 0 => self.output(cx),
                 1 => self.input(cx),
-                _ => {
-                    let current = self.pils.identity();
-                    match self.bridge.poll_progress(cx, current, &mut self.policy) {
-                        Poll::Pending => Ok(false),
-                        Poll::Ready(Err(error)) => Err(error),
-                        Poll::Ready(Ok(progress)) => self.observe(progress).map(|()| true),
-                    }
-                }
+                _ => match self.bridge.poll_progress(cx, &mut self.policy) {
+                    Poll::Pending => Ok(false),
+                    Poll::Ready(Err(error)) => Err(error),
+                    Poll::Ready(Ok(progress)) => self.observe(progress).map(|()| true),
+                },
             };
             match result {
                 Err(error) => {
@@ -607,9 +530,6 @@ impl<'id, 'pils, 'a> State<'id, 'pils, 'a> {
                 }
                 Ok(false) => {}
             }
-        }
-        if pils_progress {
-            cx.waker().wake_by_ref();
         }
         Poll::Pending
     }

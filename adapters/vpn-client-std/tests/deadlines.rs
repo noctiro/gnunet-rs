@@ -1,8 +1,4 @@
 //! Actual loopback prefix exposure with a frozen/failing canonical clock.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Original bytes, clock-free cancellation and native retirement are asserted"
-)]
 use gnunet_client_host::resolution::{AddressLookup, ResolutionContext, ResolutionTimer};
 use gnunet_service_runtime::{
     clock::{ClockSample, ClockSubscription, Deadline, RuntimeClock},

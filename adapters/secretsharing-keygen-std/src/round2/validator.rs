@@ -96,27 +96,18 @@ impl Work {
     }
 }
 /// Local input has actual signing provenance, without a fabricated523.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Actual signing facts remain inline without another fallible allocation"
-)]
-pub(super) enum Input<'id> {
+pub(super) enum Input {
     Remote(consensus::Observation),
     Own {
         bytes: Vec<u8>,
-        signing: OwnSignature<'id>,
+        signing: OwnSignature,
     },
 }
-impl<'id> Input<'id> {
-    fn data(&self) -> Result<(u16, &[u8]), Fault> {
+impl Input {
+    fn element(&self) -> (u16, &[u8]) {
         match self {
-            Self::Remote(observation) => match observation.response()? {
-                consensus::ClientResponse::Element { element_type, data } => {
-                    Ok((element_type, data))
-                }
-                _ => Err(Fault::Malformed),
-            },
-            Self::Own { bytes, .. } => Ok((0, bytes)),
+            Self::Remote(observation) => observation.element(),
+            Self::Own { bytes, .. } => (0, bytes),
         }
     }
     fn retained_bytes(&self) -> usize {
@@ -134,7 +125,7 @@ impl<'id> Input<'id> {
     fn into_evidence(
         self,
         insertion: Option<consensus::Receipt>,
-    ) -> Result<ContributionEvidence<'id>, Error> {
+    ) -> Result<ContributionEvidence, Error> {
         match (self, insertion) {
             (Self::Remote(observation), None) => Ok(ContributionEvidence::Remote(observation)),
             (Self::Own { bytes, signing }, Some(insertion)) => {
@@ -153,8 +144,8 @@ impl<'id> Input<'id> {
         }
     }
 }
-pub(super) struct Job<'id> {
-    input: Input<'id>,
+pub(super) struct Job {
+    input: Input,
     dealer: usize,
     recipient: usize,
     work: Work,
@@ -166,8 +157,8 @@ pub(super) struct Job<'id> {
     clippy::large_enum_variant,
     reason = "Keep the actual bounded job inline without a terminal allocation"
 )]
-pub(super) enum Start<'id> {
-    Job(Job<'id>),
+pub(super) enum Start {
+    Job(Job),
     Rejected {
         peer: Option<[u8; 32]>,
         reason: Rejection,
@@ -204,10 +195,10 @@ fn paillier_refusal(error: paillier::Error) -> Result<Rejection, Error> {
     }
 }
 fn reveal<'a>(
-    input: &'a Input<'_>,
+    input: &'a Input,
     round1: &ValidationContext<'_>,
 ) -> Result<SignedElement<'a>, Fault> {
-    let (_, data) = input.data()?;
+    let (_, data) = input.element();
     SignedElement::reveal(data, round1.roster.len(), round1.threshold)
 }
 enum StatementAdmission<'a> {
@@ -255,8 +246,8 @@ fn admit_statement<'a>(
             });
         }
     };
-    let key = gnunet_crypto::EddsaPublicKey::from_bytes(peer);
-    let signature = gnunet_crypto::EddsaSignature::from_bytes(*element.signature()?);
+    let key = gnunet_eddsa::EddsaPublicKey::from_bytes(peer);
+    let signature = gnunet_eddsa::EddsaSignature::from_bytes(*element.signature()?);
     if let Err(error) = key.verify(ipc::DKG2_PURPOSE, element.signed_bytes(), &signature) {
         return Ok(StatementAdmission::Rejected {
             peer: Some(peer),
@@ -331,15 +322,15 @@ fn checked_horner(
     }
     Ok((coefficients, sigma))
 }
-impl<'id> Job<'id> {
+impl Job {
     pub(super) fn prepare(
-        input: Input<'id>,
+        input: Input,
         round1: &ValidationContext<'_>,
-        candidates: &[Option<LocalContribution<'id>>],
+        candidates: &[Option<LocalContribution>],
         limits: Limits,
         available: usize,
-    ) -> Result<Start<'id>, Error> {
-        let (element_type, data) = input.data()?;
+    ) -> Result<Start, Error> {
+        let (element_type, data) = input.element();
         let (dealer, element) =
             match admit_statement(element_type, data, round1.roster, round1.threshold, limits)? {
                 StatementAdmission::First { dealer, element } => (dealer, element),
@@ -357,11 +348,8 @@ impl<'id> Job<'id> {
             }
             Input::Own { signing, .. } => {
                 if peer != round1.roster[round1.local]
-                    || signing.identity.peer().as_bytes() != &peer
-                    || signing.written.operation != signing.operation
-                    || signing.written.kind != gnunet_pils::client::OperationKind::Sign
-                    || signing.written.canceled
-                    || element.signature()? != signing.signature.as_bytes()
+                    || signing.identity().as_bytes() != &peer
+                    || element.signature()? != signing.signature().as_bytes()
                 {
                     return Err(Fault::Authentication.into());
                 }
@@ -391,7 +379,7 @@ impl<'id> Job<'id> {
         };
         let constant = element.coefficient(0)?.ok_or(Fault::Malformed)?;
         let original = SignedElement::commitment(&commit.bytes)?;
-        if gnunet_crypto::hash512(constant) != *original.commitment_hash()? {
+        if math::presecret_hash(constant) != *original.commitment_hash()? {
             return Ok(Start::Rejected {
                 peer: Some(peer),
                 reason: Rejection::Commitment,
@@ -683,15 +671,15 @@ impl<'id> Job<'id> {
     pub(super) fn input_retained_bytes(&self) -> usize {
         self.input.retained_bytes()
     }
-    pub(super) fn reveal_bytes(&self) -> Result<&[u8], Fault> {
-        self.input.data().map(|(_, data)| data)
+    pub(super) fn reveal_bytes(&self) -> &[u8] {
+        self.input.element().1
     }
     pub(super) fn take_result(
         self,
         local: usize,
         recipients: usize,
         insertion: Option<consensus::Receipt>,
-    ) -> Result<LocalContribution<'id>, Error> {
+    ) -> Result<LocalContribution, Error> {
         let (coefficients, share) = self.work.into_ready()?;
         if recipients != self.recipient
             || self.equation_checks.checked_add(self.missing.len()) != Some(recipients)
@@ -718,7 +706,7 @@ impl<'id> Job<'id> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
-    fn signed(key: &gnunet_crypto::EddsaPrivateKey, marker: u8) -> Result<Vec<u8>, Error> {
+    fn signed(key: &gnunet_eddsa::EddsaPrivateKey, marker: u8) -> Result<Vec<u8>, Error> {
         let proofs = [[0; ipc::FAIR_ENCRYPTION_BYTES]];
         let coefficients = [[marker; ipc::FIELD_BYTES]];
         let mut out = vec![0; ipc::REVEAL_PREFIX + ipc::FAIR_ENCRYPTION_BYTES + ipc::FIELD_BYTES];
@@ -729,8 +717,9 @@ mod admission_tests {
             coefficients: &coefficients,
         }
         .encode(&mut out)?;
-        let signature = key.sign(ipc::DKG2_PURPOSE, &out[64..])?;
-        out[..64].copy_from_slice(signature.as_bytes());
+        let evidence = OwnSignature::sign(key, &out[64..])?;
+        check(evidence.identity() == key.public_key())?;
+        out[..64].copy_from_slice(evidence.signature().as_bytes());
         Ok(out)
     }
     fn check(value: bool) -> Result<(), Error> {
@@ -742,7 +731,7 @@ mod admission_tests {
     }
     #[test]
     fn authentication_observes_replays_without_creating_candidate_authority() -> Result<(), Error> {
-        let key = gnunet_crypto::EddsaPrivateKey::from_seed([9; 32]);
+        let key = gnunet_eddsa::EddsaPrivateKey::from_seed([9; 32]);
         let roster = [*key.public_key().as_bytes()];
         let a = signed(&key, 1)?;
         let b = signed(&key, 2)?;

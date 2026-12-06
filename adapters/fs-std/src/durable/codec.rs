@@ -1,6 +1,7 @@
 //! Strict local event bytes. The original TaskStore owns checksums and WAL ordering.
 use super::model::{
-    EntryBinding, Event, Manifest, ModelError, Phase, RootMode, TempFact, validate_path,
+    EntryBinding, Event, Manifest, ModelError, Phase, RootMode, SearchOrigin, SearchRoot, TempFact,
+    validate_path,
 };
 use crate::{
     network::{DownloadOptions, tree_download::TreeDownloadOptions},
@@ -14,7 +15,8 @@ pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 /// Bounded official root/LOC URI bytes, independent of encoded proof size.
 pub const MAX_URI_BYTES: usize = 16_384;
 const VERSION: u16 = 3;
-const MANIFEST_VERSION: u16 = 4;
+const MANIFEST_VERSION: u16 = 5;
+mod metadata;
 #[cfg(test)]
 mod tests;
 const MANIFEST: u16 = 1;
@@ -70,6 +72,12 @@ pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
                 &gnunet_native::os_bytes::encode(m.relative.as_os_str()),
                 4096,
             )?;
+            w.u8(u8::from(m.search_root.is_some()))?;
+            if let Some(root) = &m.search_root {
+                w.raw(&root.origin.search)?;
+                w.raw(&root.origin.result)?;
+                metadata::put(&mut w, &root.metadata)?;
+            }
             MANIFEST
         }
         Event::RootAttached(id) => {
@@ -158,7 +166,12 @@ pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
     }
     let mut r = Reader(bytes);
     let version = r.u16()?;
-    if version != VERSION && (version != MANIFEST_VERSION || kind != MANIFEST) {
+    let expected = if kind == MANIFEST {
+        MANIFEST_VERSION
+    } else {
+        VERSION
+    };
+    if version != expected {
         return Err(ModelError::Version);
     }
     let event = match kind {
@@ -170,14 +183,27 @@ pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
                 },
                 _ => return Err(ModelError::Format),
             };
-            let options = get_options(&mut r, version)?;
+            let options = get_options(&mut r)?;
             let root_uri = copy(r.blob(MAX_URI_BYTES)?)?;
             let relative = path(r.blob(4096)?)?;
+            let search_root = if r.boolean()? {
+                let origin = SearchOrigin {
+                    search: r.array()?,
+                    result: r.array()?,
+                };
+                Some(SearchRoot {
+                    origin,
+                    metadata: metadata::get(&mut r)?,
+                })
+            } else {
+                None
+            };
             let m = Manifest {
                 root_uri,
                 relative,
                 mode,
                 options,
+                search_root,
             };
             m.validate()?;
             Event::Manifest(m)
@@ -353,40 +379,40 @@ fn put_options(w: &mut Writer, o: TreeDownloadOptions) -> Result<(), ModelError>
     w.u32(o.transfer.queries_per_connection)?;
     w.u32(o.transfer.request_parallelism.get())?;
     w.usize(o.transfer.io_slice_bytes)?;
-    w.u64(o.directory.max_extent)?;
-    w.usize(o.directory.max_entries)?;
-    w.u64(o.directory.max_work)?;
-    w.usize(o.directory.max_record_bytes)?;
+    w.u64(o.limits.directory.max_extent)?;
+    w.usize(o.limits.directory.max_entries)?;
+    w.u64(o.limits.directory.max_work)?;
+    w.usize(o.limits.directory.max_record_bytes)?;
     for n in [
-        o.directory.uri.max_input_bytes,
-        o.directory.uri.max_keywords,
-        o.directory.uri.max_keyword_bytes,
-        o.directory.uri.max_identifier_bytes,
-        o.directory.metadata.max_coded_bytes,
-        o.directory.metadata.max_plain_bytes,
-        o.directory.metadata.max_entries,
+        o.limits.directory.uri.max_input_bytes,
+        o.limits.directory.uri.max_keywords,
+        o.limits.directory.uri.max_keyword_bytes,
+        o.limits.directory.uri.max_identifier_bytes,
+        o.limits.directory.metadata.max_coded_bytes,
+        o.limits.directory.metadata.max_plain_bytes,
+        o.limits.directory.metadata.max_entries,
     ] {
         w.usize(n)?;
     }
-    w.usize(o.max_depth)?;
-    w.usize(o.max_entries)?;
-    w.u128(o.max_total_bytes)?;
+    w.usize(o.limits.max_depth)?;
+    w.usize(o.limits.max_entries)?;
+    w.u128(o.limits.max_total_bytes)?;
     for n in [
-        o.max_path_bytes,
-        o.max_namespace_bytes,
-        o.max_inline_bytes,
-        o.max_total_inline_bytes,
-        o.namespace.queries,
-        o.namespace.results,
-        o.namespace.retained_bytes,
-        o.namespace.metadata_entries,
-        o.namespace.metadata_bytes,
+        o.limits.max_path_bytes,
+        o.limits.max_namespace_bytes,
+        o.limits.max_inline_bytes,
+        o.limits.max_total_inline_bytes,
+        o.limits.namespace.queries,
+        o.limits.namespace.results,
+        o.limits.namespace.retained_bytes,
+        o.limits.namespace.metadata_entries,
+        o.limits.namespace.metadata_bytes,
     ] {
         w.usize(n)?;
     }
     Ok(())
 }
-fn get_options(r: &mut Reader<'_>, version: u16) -> Result<TreeDownloadOptions, ModelError> {
+fn get_options(r: &mut Reader<'_>) -> Result<TreeDownloadOptions, ModelError> {
     let mut o = TreeDownloadOptions::new(DownloadOptions::new(AbsoluteTime::from_micros(0)));
     o.transfer.limits.max_file_bytes = r.u64()?;
     o.transfer.limits.max_encoded_bytes = r.u128()?;
@@ -394,33 +420,31 @@ fn get_options(r: &mut Reader<'_>, version: u16) -> Result<TreeDownloadOptions, 
     o.transfer.target = r.array()?;
     o.transfer.local_only = r.boolean()?;
     o.transfer.queries_per_connection = r.u32()?;
-    if version == MANIFEST_VERSION {
-        o.transfer.request_parallelism = NonZeroU32::new(r.u32()?).ok_or(ModelError::Format)?;
-    }
+    o.transfer.request_parallelism = NonZeroU32::new(r.u32()?).ok_or(ModelError::Format)?;
     o.transfer.io_slice_bytes = r.usize()?;
-    o.directory.max_extent = r.u64()?;
-    o.directory.max_entries = r.usize()?;
-    o.directory.max_work = r.u64()?;
-    o.directory.max_record_bytes = r.usize()?;
-    o.directory.uri.max_input_bytes = r.usize()?;
-    o.directory.uri.max_keywords = r.usize()?;
-    o.directory.uri.max_keyword_bytes = r.usize()?;
-    o.directory.uri.max_identifier_bytes = r.usize()?;
-    o.directory.metadata.max_coded_bytes = r.usize()?;
-    o.directory.metadata.max_plain_bytes = r.usize()?;
-    o.directory.metadata.max_entries = r.usize()?;
-    o.max_depth = r.usize()?;
-    o.max_entries = r.usize()?;
-    o.max_total_bytes = r.u128()?;
-    o.max_path_bytes = r.usize()?;
-    o.max_namespace_bytes = r.usize()?;
-    o.max_inline_bytes = r.usize()?;
-    o.max_total_inline_bytes = r.usize()?;
-    o.namespace.queries = r.usize()?;
-    o.namespace.results = r.usize()?;
-    o.namespace.retained_bytes = r.usize()?;
-    o.namespace.metadata_entries = r.usize()?;
-    o.namespace.metadata_bytes = r.usize()?;
+    o.limits.directory.max_extent = r.u64()?;
+    o.limits.directory.max_entries = r.usize()?;
+    o.limits.directory.max_work = r.u64()?;
+    o.limits.directory.max_record_bytes = r.usize()?;
+    o.limits.directory.uri.max_input_bytes = r.usize()?;
+    o.limits.directory.uri.max_keywords = r.usize()?;
+    o.limits.directory.uri.max_keyword_bytes = r.usize()?;
+    o.limits.directory.uri.max_identifier_bytes = r.usize()?;
+    o.limits.directory.metadata.max_coded_bytes = r.usize()?;
+    o.limits.directory.metadata.max_plain_bytes = r.usize()?;
+    o.limits.directory.metadata.max_entries = r.usize()?;
+    o.limits.max_depth = r.usize()?;
+    o.limits.max_entries = r.usize()?;
+    o.limits.max_total_bytes = r.u128()?;
+    o.limits.max_path_bytes = r.usize()?;
+    o.limits.max_namespace_bytes = r.usize()?;
+    o.limits.max_inline_bytes = r.usize()?;
+    o.limits.max_total_inline_bytes = r.usize()?;
+    o.limits.namespace.queries = r.usize()?;
+    o.limits.namespace.results = r.usize()?;
+    o.limits.namespace.retained_bytes = r.usize()?;
+    o.limits.namespace.metadata_entries = r.usize()?;
+    o.limits.namespace.metadata_bytes = r.usize()?;
     Ok(o)
 }
 fn phase_tag(phase: Phase) -> u8 {

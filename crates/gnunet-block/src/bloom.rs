@@ -1,7 +1,7 @@
 //! Exact native nonce and GNUnet container Bloom bit selection.
 use crate::{BlockType, GroupState, Hash, ReturnValue};
-use gnunet_crypto::{hash512, hash512_parts};
 use gnunet_types::Error;
+use sha2::{Digest, Sha512};
 
 #[cfg(feature = "alloc")]
 mod owned;
@@ -44,7 +44,9 @@ impl NativeEndian {
 /// SHA512(original64 || native packed uint32), exactly68 input bytes.
 #[must_use]
 pub fn mingle_hash(hash: &Hash, mingle: u32, profile: NativeEndian) -> Hash {
-    hash512_parts(&[hash, &profile.encode(mingle)])
+    let mut hasher = Sha512::new_with_prefix(hash);
+    hasher.update(profile.encode(mingle));
+    hasher.finalize().into()
 }
 /// Source unsigned32 multiplication wraps before division; minimum8/max32768.
 #[must_use]
@@ -245,7 +247,7 @@ fn each_bit(bit_bytes: usize, rounds: u32, key: &Hash, mut visit: impl FnMut(usi
     let mut slot = 0;
     for _ in 0..rounds as i32 {
         if slot == 16 {
-            hash = hash512(&hash);
+            hash = Sha512::digest(hash).into();
             slot = 0;
         }
         let start = slot * 4;

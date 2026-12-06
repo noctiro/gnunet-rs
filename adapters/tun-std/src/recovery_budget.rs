@@ -62,10 +62,6 @@ impl RecoveryBudget {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Injected monotonic targets independently assert retry and short-lived admission never renew an outage"
-    )]
     fn repeated_admission_keeps_the_original_outage_target() -> io::Result<()> {
         let now = Instant::now();
         let timeout = Duration::from_secs(10);
@@ -91,10 +87,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "A quiet stable source starts a distinct later outage without requiring invented packet traffic"
-    )]
     fn stable_quiet_source_starts_a_new_outage() -> io::Result<()> {
         let now = Instant::now();
         let mut budget = RecoveryBudget::default();

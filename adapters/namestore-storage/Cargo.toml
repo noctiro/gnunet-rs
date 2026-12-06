@@ -1,0 +1,28 @@
+[package]
+name = "gnunet-namestore-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+postgres = ["dep:gnunet-postgres-host", "dep:tokio-postgres"]
+sqlite = ["dep:gnunet-sqlite-host", "dep:rusqlite"]
+
+[dependencies]
+gnunet-config.workspace = true
+gnunet-namestore = { workspace = true, features = ["alloc"] }
+gnunet-native.workspace = true
+gnunet-snapshot-host.workspace = true
+gnunet-types.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
+gnunet-postgres-host = { workspace = true, optional = true }
+gnunet-sqlite-host = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+tokio-postgres = { workspace = true, optional = true }
+
+[dev-dependencies]
+gnunet-wire.workspace = true
+
+[lints]
+workspace = true

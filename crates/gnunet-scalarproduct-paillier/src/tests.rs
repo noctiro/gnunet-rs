@@ -22,10 +22,6 @@ fn column(value: i128) -> [u8; 256] {
     bytes
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare independent arithmetic, transcript and lifecycle expectations; original API errors propagate"
-)]
 fn independent_columns_produce_the_real_signed_product() -> Result<(), Error> {
     // a=[-2,3], b=[5,-7], r=[4,-3], p=[1,0], q=[0,1].
     let mut math = AliceMath::new(2)?;
@@ -42,10 +38,6 @@ fn independent_columns_produce_the_real_signed_product() -> Result<(), Error> {
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare independent arithmetic, transcript and lifecycle expectations; original API errors propagate"
-)]
 fn exact_division_and_full_i64_min_product_are_checked() -> Result<(), Error> {
     let mut odd = AliceMath::new(1)?;
     odd.sum(&plain(1))?;
@@ -74,10 +66,6 @@ fn exact_division_and_full_i64_min_product_are_checked() -> Result<(), Error> {
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare independent arithmetic, transcript and lifecycle expectations; original API errors propagate"
-)]
 fn missing_or_out_of_profile_values_cannot_become_a_product() -> Result<(), Error> {
     let mut math = AliceMath::new(1)?;
     assert!(matches!(math.finish(), Err(Error::Phase)));
@@ -99,10 +87,6 @@ fn missing_or_out_of_profile_values_cannot_become_a_product() -> Result<(), Erro
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare independent arithmetic, transcript and lifecycle expectations; original API errors propagate"
-)]
 fn original_intersection_snapshot_is_stable_and_errors_are_atomic() -> Result<(), Error> {
     let mut other = [0; 64];
     other[0] = 1;
@@ -128,10 +112,6 @@ fn original_intersection_snapshot_is_stable_and_errors_are_atomic() -> Result<()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare independent arithmetic, transcript and lifecycle expectations; original API errors propagate"
-)]
 fn original_frame_generation_and_admitted_debt_survive_local_cancel() -> Result<(), Error> {
     use crate::support::{Instance, Kind, Outbox};
     use gnunet_wire::official::scalarproduct::PeerMessage;
@@ -169,10 +149,6 @@ fn original_frame_generation_and_admitted_debt_survive_local_cancel() -> Result<
 // Only metadata/cancellation/deadline transitions are exercised; the test helper
 // deliberately has no key and produces no decrypted value or synthetic result.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare original retirement causes and deadlines; setup errors propagate"
-)]
 fn complete_reply_local_retirement_keeps_cause_and_original_deadline() -> Result<(), Error> {
     let instance = crate::Instance::new();
     let mut partial = crate::alice::local_retirement_metadata_case(&instance, 1)?;

@@ -48,10 +48,6 @@ impl Engine {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check exact Engine and ledger state after each refusal"
-)]
 fn partial_refusals_keep_each_committed_path_in_order() -> Result<(), Protocol> {
     let mut ledger = Ledger::new();
     let mut engine = Engine::default();

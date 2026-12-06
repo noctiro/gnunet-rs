@@ -1,5 +1,5 @@
 //! Exact five official positional arguments, with one explicit Rust MTU extension.
-use crate::{Profile, failure::Failure};
+use crate::{Profile, failure::Cause};
 use std::{
     ffi::{OsStr, OsString},
     net::{Ipv4Addr, Ipv6Addr},
@@ -13,24 +13,24 @@ pub(super) struct Options {
     pub v4: Option<(Ipv4Addr, Ipv4Addr)>,
     pub mtu: Option<u32>,
 }
-fn text(value: &OsStr, maximum: usize) -> Result<&str, Failure> {
+fn text(value: &OsStr, maximum: usize) -> Result<&str, Cause> {
     if value.as_bytes().len() > maximum {
-        return Err(Failure::invalid("arguments", "numeric argument too long"));
+        return Err(Cause::invalid("arguments", "numeric argument too long"));
     }
     value
         .to_str()
-        .ok_or_else(|| Failure::invalid("arguments", "numeric IP arguments must be ASCII"))
+        .ok_or_else(|| Cause::invalid("arguments", "numeric IP arguments must be ASCII"))
 }
-fn next(args: &mut impl Iterator<Item = OsString>) -> Result<OsString, Failure> {
+fn next(args: &mut impl Iterator<Item = OsString>) -> Result<OsString, Cause> {
     args.next().ok_or_else(|| {
-        Failure::invalid(
+        Cause::invalid(
             "arguments",
             "must supply exactly the selected helper positional arguments",
         )
     })
 }
 impl Options {
-    pub fn parse(profile: Profile) -> Result<Self, Failure> {
+    pub fn parse(profile: Profile) -> Result<Self, Cause> {
         let mut args = std::env::args_os();
         drop(args.next());
         let name = next(&mut args)?;
@@ -44,14 +44,14 @@ impl Options {
         let v4 = next(&mut args)?;
         let mask = next(&mut args)?;
         if args.next().is_some() {
-            return Err(Failure::invalid(
+            return Err(Cause::invalid(
                 "arguments",
                 "must supply exactly the selected helper positional arguments",
             ));
         }
         let name = name.as_bytes();
         if name.len() >= libc::IFNAMSIZ || name.contains(&0) {
-            return Err(Failure::invalid(
+            return Err(Cause::invalid(
                 "arguments",
                 "interface name exceeds IFNAMSIZ or contains NUL",
             ));
@@ -61,16 +61,16 @@ impl Options {
         } else {
             let address = text(&v6, 45)?
                 .parse::<Ipv6Addr>()
-                .map_err(|_| Failure::invalid("arguments", "invalid numeric IPv6 address"))?;
+                .map_err(|_| Cause::invalid("arguments", "invalid numeric IPv6 address"))?;
             let raw = text(&prefix, 3)?;
             if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(Failure::invalid("arguments", "invalid IPv6 prefix"));
+                return Err(Cause::invalid("arguments", "invalid IPv6 prefix"));
             }
             let prefix = raw
                 .parse::<u8>()
-                .map_err(|_| Failure::invalid("arguments", "invalid IPv6 prefix"))?;
+                .map_err(|_| Cause::invalid("arguments", "invalid IPv6 prefix"))?;
             if !(1..=127).contains(&prefix) {
-                return Err(Failure::invalid("arguments", "IPv6 prefix must be 1..127"));
+                return Err(Cause::invalid("arguments", "IPv6 prefix must be 1..127"));
             }
             Some((address, prefix))
         };
@@ -79,10 +79,10 @@ impl Options {
         } else {
             let address = text(&v4, 15)?
                 .parse::<Ipv4Addr>()
-                .map_err(|_| Failure::invalid("arguments", "invalid numeric IPv4 address"))?;
+                .map_err(|_| Cause::invalid("arguments", "invalid numeric IPv4 address"))?;
             let mask = text(&mask, 15)?
                 .parse::<Ipv4Addr>()
-                .map_err(|_| Failure::invalid("arguments", "invalid numeric IPv4 mask"))?;
+                .map_err(|_| Cause::invalid("arguments", "invalid numeric IPv4 mask"))?;
             Some((address, mask))
         };
         // Presence, not provenance, selects the explicit Rust-only extension.
@@ -91,23 +91,20 @@ impl Options {
             .map(|value| {
                 let value = text(&value, 5)?;
                 if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(Failure::invalid("MTU", "MTU must be decimal"));
+                    return Err(Cause::invalid("MTU", "MTU must be decimal"));
                 }
                 let value = value
                     .parse::<u32>()
-                    .map_err(|_| Failure::invalid("MTU", "invalid MTU"))?;
+                    .map_err(|_| Cause::invalid("MTU", "invalid MTU"))?;
                 let minimum = if v6.is_some() { 1280 } else { 68 };
                 if value < minimum || value > MAX_PACKET as u32 {
-                    return Err(Failure::invalid(
-                        "MTU",
-                        "MTU outside IP/helper-frame bounds",
-                    ));
+                    return Err(Cause::invalid("MTU", "MTU outside IP/helper-frame bounds"));
                 }
                 Ok(value)
             })
             .transpose()?;
         if matches!(profile, Profile::Exit) && v4.is_none() && v6.is_none() {
-            return Err(Failure::invalid(
+            return Err(Cause::invalid(
                 "EXIT arguments",
                 "both IP families disabled",
             ));
@@ -127,14 +124,14 @@ impl Options {
                     || bytes.contains(&b'/')
                     || bytes.iter().any(u8::is_ascii_whitespace)
                 {
-                    return Err(Failure::invalid(
+                    return Err(Cause::invalid(
                         "EXIT egress",
                         "expected one literal interface name or '-'",
                     ));
                 }
                 let mut owned = Vec::new();
                 owned.try_reserve_exact(bytes.len()).map_err(|_| {
-                    Failure::invalid("EXIT egress", "bounded interface allocation failed")
+                    Cause::invalid("EXIT egress", "bounded interface allocation failed")
                 })?;
                 owned.extend_from_slice(bytes);
                 Ok(Some(owned))
@@ -144,7 +141,7 @@ impl Options {
         let mut owned = Vec::new();
         owned
             .try_reserve_exact(name.len())
-            .map_err(|_| Failure::invalid("arguments", "interface-name allocation failed"))?;
+            .map_err(|_| Cause::invalid("arguments", "interface-name allocation failed"))?;
         owned.extend_from_slice(name);
         Ok(Self {
             name: owned,

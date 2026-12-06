@@ -1,16 +1,15 @@
 //! Unix capture, daemonization and credential transition around the shared host.
 use super::{Failure, aggregate, complete, foreground, reporting, settings};
-use std::{io, process::ExitCode};
+use std::process::ExitCode;
 pub(super) fn run() -> Result<ExitCode, Failure> {
-    use gnunet_datastore_host::backend::Store;
     use gnunet_program_host::{
         logging::Logger,
         policy::Level,
-        program::Environment,
+        program::{Environment, PreparationIo},
         service::{self, Preparation},
         shared_clock::SharedClock,
     };
-    use gnunet_service_runtime::{BoundListeners, private_parents};
+    use gnunet_service_runtime::BoundListeners;
     use gnunet_service_startup::{
         GroupsProfile, InheritedMode, InheritedResources, apply_privileges, configured_user,
         daemon::{self, Branch},
@@ -40,10 +39,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -115,16 +111,14 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             }
             // Target credentials own new Unix sockets and the durable store.
             // The filesystem access policy matches the independent kernel checks.
-            let bound = runtime.block_on(listeners.finish_with_access(settings.access.into()))?;
+            let bound =
+                runtime.block_on(listeners.finish_with_access(settings.service.access.into()))?;
             for error in bound.failures() {
                 reports.warning(
                     "datastore.listener.alternate",
                     format_args!("datastore alternate listener: {error}"),
                 )
             }
-            reports.startup_check()?;
-            private_parents(&settings.directory)?;
-            let backend = Store::open(&settings.directory, settings.backend)?;
             reports.startup_check()?;
             let parent = {
                 let _entered = runtime.enter();
@@ -136,8 +130,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 foreground::Inputs {
                     bound: &bound,
                     parent,
-                    backend,
-                    settings: &settings,
+                    settings,
                     clock: Arc::new(clock.clone()),
                     reports: &reports,
                 },

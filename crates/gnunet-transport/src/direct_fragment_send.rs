@@ -1,11 +1,12 @@
 //! Send one borrowed original as official fragments on a reliable carrier.
 use crate::p2p::{FRAGMENT_HEADER_LEN, Fragment};
-use core::{fmt, num::NonZeroU16};
-use gnunet_crypto::{
-    Entropy,
-    fingerprint::{Digest, View},
-    symmetric::aes256ctr,
+use aes::{
+    Aes256,
+    cipher::{BlockCipherEncrypt, KeyInit},
 };
+use core::{fmt, num::NonZeroU16};
+use gnunet_hash::fingerprint::{Digest, View};
+use gnunet_types::Entropy;
 use gnunet_types::{Duration, Error, MonoInstant, RelativeTime};
 use gnunet_wire::official::{Frame, FrameParts};
 use zeroize::Zeroizing;
@@ -38,11 +39,12 @@ impl Ids {
     fn new(entropy: &mut impl Entropy) -> Result<Self, Error> {
         let mut key = Zeroizing::new([0; 32]);
         entropy.fill(&mut *key)?;
-        let mut base = [0; 8];
-        aes256ctr(&key, b"GNUNET Fragment\0", &mut base)?;
+        let base = Self::block(&key, *b"GNUNET Fragment\0");
+        let mut prefix = [0; 8];
+        prefix.copy_from_slice(&base[..8]);
         Ok(Self {
             key,
-            original_base: u64::from_be_bytes(base),
+            original_base: u64::from_be_bytes(prefix),
         })
     }
 
@@ -50,14 +52,16 @@ impl Ids {
         self.original_base.wrapping_add(first_attempt).to_be_bytes()
     }
 
-    fn attempt(&self, serial: u64) -> Result<[u8; 16], Error> {
-        // An AES block is a permutation of these non-reused counter inputs.
+    fn block(key: &[u8; 32], mut input: [u8; 16]) -> [u8; 16] {
+        Aes256::new(key.into()).encrypt_block((&mut input).into());
+        input
+    }
+
+    fn attempt(&self, serial: u64) -> [u8; 16] {
         let mut iv = [0; 16];
         iv[..8].copy_from_slice(b"FRAGACK\0");
         iv[8..].copy_from_slice(&serial.to_be_bytes());
-        let mut id = [0; 16];
-        aes256ctr(&self.key, &iv, &mut id)?;
-        Ok(id)
+        Self::block(&self.key, iv)
     }
 }
 
@@ -181,7 +185,7 @@ impl Sender {
         let prefix = Fragment {
             offset,
             total,
-            ack: ids.attempt(serial)?,
+            ack: ids.attempt(serial),
             message_id: original.id,
             body,
         }

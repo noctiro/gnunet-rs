@@ -42,10 +42,6 @@ fn room_port_uses_the_listeners_native_word_order() {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The carrier contract asserts byte preservation and fallible output boundaries"
-)]
 fn repacking_preserves_the_original_signature_with_a_smaller_carrier()
 -> Result<(), gnunet_messenger::crypto::Error> {
     const CARRIER_BYTES: usize = 256;

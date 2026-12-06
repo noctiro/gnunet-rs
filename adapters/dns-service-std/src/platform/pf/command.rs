@@ -538,10 +538,6 @@ mod tests {
             })
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The private cat child must retain the real flock after all parent duplicates close; no PF command runs"
-    )]
     fn command_keeps_the_original_lease_after_parent_descriptors_close() -> io::Result<()> {
         use std::{
             fs::{DirBuilder, OpenOptions, TryLockError},
@@ -618,10 +614,6 @@ mod tests {
             })
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Private-pipe fixture checks original-child retention and actual binary I/O; it never invokes pfctl"
-    )]
     fn canceled_command_keeps_its_child_until_explicit_retirement() -> io::Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

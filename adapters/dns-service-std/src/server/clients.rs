@@ -59,8 +59,7 @@ impl<'id> Clients<'id> {
             try_reserve_bounded(&mut self.rows, self.limit, 1)?;
             let additional = (index + 1).saturating_sub(self.slots.len());
             try_reserve_bounded(&mut self.slots, self.limit, additional)?;
-            self.ready.reserve(index)?;
-            self.ready.install(index)
+            self.ready.register(index)
         })?;
         let index = client.slot_index();
         if index >= self.slots.len() {

@@ -138,23 +138,23 @@ async fn whole(client: &mut Client) -> Result<Receipt, Failure> {
 
 fn client(
     directory: &Directory,
-    large: bool,
+    generation_peers: Option<usize>,
     io_slice_bytes: usize,
 ) -> Result<(Client, UnixListener), Failure> {
     let path = directory.0.join("s");
     let listener = UnixListener::bind(&path)?;
     let source = EndpointSource::unix(path);
     let bounds = Bounds::after(source.clock().as_ref(), Duration::from_secs(30))?;
-    let peers = vec![3; 2045 * 32];
+    let generation_roster = generation_peers.map(|count| vec![3; count * 32]);
     let serialized = [0; ipc::SHARE_PREFIX];
     let ciphertext = [0; ipc::CIPHERTEXT_BYTES];
-    let request = if large {
+    let request = if let Some(peers) = &generation_roster {
         ipc::Request::Generate(ipc::Generate {
             session: &[7; 64],
             start: bounds.expires() - 1_000_000,
             deadline: bounds.expires(),
             threshold: 1,
-            peers: &peers,
+            peers,
         })
     } else {
         // Only transport shape is relevant; no share mathematics is run.
@@ -178,9 +178,9 @@ fn client(
         listener,
     ))
 }
-fn response() -> Result<Vec<u8>, Failure> {
+fn response(success: u32) -> Result<Vec<u8>, Failure> {
     let response = ipc::Response::DecryptDone {
-        success: 1,
+        success,
         plaintext: &[23; ipc::FIELD_BYTES],
     };
     let mut bytes = vec![0; response.encoded_len()?];
@@ -192,7 +192,7 @@ fn response() -> Result<Vec<u8>, Failure> {
 fn native_partial_request_pending_still_observes_original_read_half_eof() -> Result<(), Failure> {
     runtime()?.block_on(async {
         let directory = Directory::new()?;
-        let (mut client, listener) = client(&directory, true, 31)?;
+        let (mut client, listener) = client(&directory, Some(2045), 31)?;
         let (mut peer, epoch) = attached(&mut client, &listener).await?;
         // No peer read drains request bytes: reach an actual native Pending.
         pressure(&mut client).await?;
@@ -229,9 +229,9 @@ fn native_partial_request_pending_still_observes_original_read_half_eof() -> Res
 fn complete_expected_reply_before_whole_request_is_a_refusal() -> Result<(), Failure> {
     runtime()?.block_on(async {
         let directory = Directory::new()?;
-        let (mut client, listener) = client(&directory, false, 1)?;
+        let (mut client, listener) = client(&directory, None, 1)?;
         let (mut peer, epoch) = attached(&mut client, &listener).await?;
-        let response = response()?;
+        let response = response(1)?;
         peer.write_all(&response).await?;
         let (loss, _) = lost(&mut client).await?;
         if !matches!(
@@ -251,7 +251,7 @@ fn complete_expected_reply_before_whole_request_is_a_refusal() -> Result<(), Fai
 fn malformed_first_header_retains_actual_four_bytes_before_retirement() -> Result<(), Failure> {
     runtime()?.block_on(async {
         let directory = Directory::new()?;
-        let (mut client, listener) = client(&directory, false, 31)?;
+        let (mut client, listener) = client(&directory, None, 31)?;
         let (mut peer, _) = attached(&mut client, &listener).await?;
         peer.write_all(&[0, 3, 0, 0]).await?;
         let (loss, _) = lost(&mut client).await?;
@@ -267,9 +267,16 @@ fn malformed_first_header_retains_actual_four_bytes_before_retirement() -> Resul
 
 #[test]
 fn whole_original_request_still_accepts_exact_expected_response() -> Result<(), Failure> {
+    for success in [0, 1, 2] {
+        assert_decrypt_response(success)?;
+    }
+    Ok(())
+}
+
+fn assert_decrypt_response(success: u32) -> Result<(), Failure> {
     runtime()?.block_on(async {
         let directory = Directory::new()?;
-        let (mut client, listener) = client(&directory, false, 65535)?;
+        let (mut client, listener) = client(&directory, None, 65535)?;
         let (mut peer, epoch) = attached(&mut client, &listener).await?;
         let written = whole(&mut client).await?;
         if !written.request_written || written.written_bytes != written.request_bytes {
@@ -281,14 +288,16 @@ fn whole_original_request_still_accepts_exact_expected_response() -> Result<(), 
         ) {
             return Err("actual original decrypt request missing".into());
         }
-        let response = response()?;
+        let response = response(success)?;
         peer.write_all(&response).await?;
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 match client.drive().await? {
                     Progress::Decrypted { result, receipt } => {
-                        if result.success() != 1
-                            || result.plaintext()? != &[23; ipc::FIELD_BYTES]
+                        if result.success() != success
+                            || result.plaintext()
+                                != (success != 0).then_some(&[23; ipc::FIELD_BYTES])
+                            || result.bytes() != response
                             || receipt.epoch.as_ref() != Some(&epoch)
                             || !receipt.request_written
                             || receipt.response_bytes != response.len()
@@ -308,6 +317,67 @@ fn whole_original_request_still_accepts_exact_expected_response() -> Result<(), 
         if tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte)).await?? != 0 {
             return Err("terminal result left old MQ open".into());
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn large_generated_share_keeps_original_receive_allocation() -> Result<(), Failure> {
+    runtime()?.block_on(async {
+        let directory = Directory::new()?;
+        let (mut client, listener) = client(&directory, Some(0), 127)?;
+        let (mut peer, epoch) = attached(&mut client, &listener).await?;
+        whole(&mut client).await?;
+        if !matches!(
+            ipc::Request::decode(Frame::decode(&frame(&mut peer).await?)?)?,
+            ipc::Request::Generate(_)
+        ) {
+            return Err("original generate request missing".into());
+        }
+        // Large enough for the shared reader's transferable body policy.
+        const PEERS: usize = 32;
+        let fields = ipc::ShareFields {
+            threshold: 1,
+            my_peer: 0,
+            public_key: &[2; ipc::FIELD_BYTES],
+            secret: &[3; ipc::FIELD_BYTES],
+            peers: &[[4; 32]; PEERS],
+            sigmas: &[[5; ipc::FIELD_BYTES]; PEERS],
+            original_indices: &[0; PEERS],
+            order: ipc::IndexOrder::native(),
+        };
+        let mut serialized = Zeroizing::new(vec![0; fields.encoded_len()?]);
+        fields.encode(&mut serialized)?;
+        let response = ipc::Response::SecretReady(ipc::Share::decode(&serialized)?);
+        let mut wire = Zeroizing::new(vec![0; response.encoded_len()?]);
+        response.encode(&mut wire)?;
+        peer.write_all(&wire).await?;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let original_share = loop {
+                if let Some(frame) = client.channel.framing().and_then(|io| io.frame()) {
+                    break frame[HEADER_LEN..].as_ptr();
+                }
+                if !matches!(client.drive().await?, Progress::Activity { .. }) {
+                    return Err("complete original reply was not retained".into());
+                }
+            };
+            let Progress::Generated { share, receipt } = client.drive().await? else {
+                return Err("expected generated share".into());
+            };
+            if share.bytes().as_ptr() != original_share
+                || share.bytes() != serialized.as_slice()
+                || receipt.epoch.as_ref() != Some(&epoch)
+                || receipt.response_bytes != wire.len()
+                || client.channel.framing().is_some()
+            {
+                return Err(
+                    "share transfer changed the allocation, bytes or original ownership".into(),
+                );
+            }
+            Ok::<(), Failure>(())
+        })
+        .await??;
         Ok(())
     })
 }

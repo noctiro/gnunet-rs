@@ -1,4 +1,4 @@
-//! Standard installed REGEX SERVICE using the actual native DHT Factory.
+//! Standard installed REGEX SERVICE using the standard DHT IPC factory.
 use std::{
     io::{self, Write},
     process::ExitCode,
@@ -11,7 +11,7 @@ fn main() -> ExitCode {
     // SAFETY: this is the fresh single-threaded exec entry. No task, runtime,
     // provider, global application lock or independently adopted FD exists.
     let result =
-        unsafe { gnunet_regex_program_host::run::<gnunet_regex_program_host::NativeFactory>() };
+        unsafe { gnunet_regex_program_host::run::<gnunet_regex_program_host::IpcFactory>() };
     match result {
         Ok(code) => code,
         Err(error) => {

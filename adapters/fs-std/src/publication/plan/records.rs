@@ -1,6 +1,6 @@
 //! Original-context UBLOCK preparation and strict selected-field reauthentication.
 use super::{Artifact, Error, Limits, Payload, Plan, Put, owned, selected_metadata, uri_bytes};
-use crate::{Control, Progress, Repository, namespace::key::KeyFile};
+use crate::{Control, OwnedKeywords, Progress, Repository, namespace::key::KeyFile};
 use gnunet_fs::{
     Keywords, Uri, metadata as md,
     ublock::{self, Context, Publisher},
@@ -136,28 +136,20 @@ pub fn prepare_keywords(
     metadata: Option<md::Encoding<'_>>,
     limits: Limits,
 ) -> Result<Plan, Error> {
-    if keywords.is_empty()
-        || keywords.len() > limits.max_puts
-        || keywords.len() > limits.ublock.uri.max_keywords
-    {
-        return Err(Error::Limit);
-    }
-    for term in keywords.iter() {
-        if term.len() > limits.ublock.max_label_bytes {
-            return Err(Error::Limit);
-        }
-    }
-    let query_uri = uri_bytes(Uri::Keywords(keywords), limits)?;
+    let keywords = OwnedKeywords::from_terms(keywords, limits.keyword_limits())?;
     let target_uri = uri_bytes(target, limits)?;
     let selected = selected_metadata(metadata, limits)?;
     let bytes = exact_wire(b"", &target_uri, selected.as_deref(), limits)?;
     let mut plan = Plan {
         artifact: Artifact::Keywords {
-            query_uri,
+            keywords,
             target_uri,
             metadata: selected,
         },
         puts: Vec::new(),
+    };
+    let Artifact::Keywords { keywords, .. } = &plan.artifact else {
+        return Err(Error::Binding);
     };
     budget(&plan, keywords.len(), bytes, limits)?;
     plan.puts
@@ -167,13 +159,7 @@ pub fn prepare_keywords(
     wire.try_reserve_exact(bytes).map_err(|_| Error::Limit)?;
     wire.resize(bytes, 0);
     for term in keywords.iter() {
-        let mut label = Vec::new();
-        label
-            .try_reserve_exact(term.len())
-            .map_err(|_| Error::Limit)?;
-        label.resize(term.len(), 0);
-        term.write(&mut label)?;
-        let publisher = Publisher::keyword(&label, wire_limits(limits))?;
+        let publisher = Publisher::keyword(term.label, wire_limits(limits))?;
         plan.puts
             .push(write(repo, &publisher, b"", target, metadata, &mut wire)?);
     }
@@ -228,33 +214,21 @@ pub fn prepare_namespace(
 pub(super) fn validate(plan: &Plan, limits: Limits) -> Result<(), Error> {
     match &plan.artifact {
         Artifact::Keywords {
-            query_uri,
+            keywords,
             target_uri,
             metadata,
         } => {
-            canonical(query_uri, limits)?;
+            keywords.validate(limits.keyword_limits())?;
             canonical(target_uri, limits)?;
             let _scratch = scratch(metadata.as_deref(), limits)?;
-            let Uri::Keywords(keywords) = Uri::parse(query_uri, limits.ublock.uri)? else {
-                return Err(Error::Binding);
-            };
             if keywords.len() != plan.puts.len() {
                 return Err(Error::Binding);
             }
             let bytes = exact_wire(b"", target_uri, metadata.as_deref(), limits)?;
             for (term, put) in keywords.iter().zip(&plan.puts) {
-                if term.len() > limits.ublock.max_label_bytes {
-                    return Err(Error::Limit);
-                }
-                let mut label = Vec::new();
-                label
-                    .try_reserve_exact(term.len())
-                    .map_err(|_| Error::Limit)?;
-                label.resize(term.len(), 0);
-                term.write(&mut label)?;
                 row(
                     put,
-                    Context::keyword(&label, wire_limits(limits))?.query(),
+                    Context::keyword(term.label, wire_limits(limits))?.query(),
                     bytes,
                 )?;
             }
@@ -342,28 +316,19 @@ pub(super) fn verify(
     let mut progress = Progress::default();
     match &plan.artifact {
         Artifact::Keywords {
-            query_uri,
+            keywords,
             target_uri,
             metadata,
         } => {
-            let Uri::Keywords(keywords) = Uri::parse(query_uri, limits.ublock.uri)? else {
-                return Err(Error::Binding);
-            };
             let mut verifier = Verifier::new(metadata.as_deref(), limits)?;
             for (term, put) in keywords.iter().zip(&plan.puts) {
                 if control(progress) == Control::Cancel {
                     return Err(crate::Error::Cancelled.into());
                 }
-                let mut label = Vec::new();
-                label
-                    .try_reserve_exact(term.len())
-                    .map_err(|_| Error::Limit)?;
-                label.resize(term.len(), 0);
-                term.write(&mut label)?;
                 verifier.check(
                     repo,
                     put,
-                    &Context::keyword(&label, wire_limits(limits))?,
+                    &Context::keyword(term.label, wire_limits(limits))?,
                     b"",
                     target_uri,
                     metadata.as_deref(),

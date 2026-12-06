@@ -2,12 +2,14 @@
 //! No GNS service, background task, Resolver broker or cryptographic backend is
 //! created. The selected service interprets names and authenticates zone records.
 #![forbid(unsafe_code)]
+mod answer;
+pub use answer::{Answer, AnswerRecords, Reply};
 /// Ordinary user-name routing through zTLD/configuration/ego suffixes.
 pub use gnunet_client::gns::{
-    AttemptId, Epoch, Instance, LocalOptions, Lookup, LookupResult, MAX_NAME_BYTES, Parameters,
-    QueryId, WireId,
+    AttemptId, DEFAULT_RECURSION_DEPTH, Epoch, Instance, LocalOptions, Lookup, LookupResult,
+    MAX_NAME_BYTES, Parameters, QueryId, WireId,
 };
-use gnunet_client::gns::{Client as Core, Received};
+use gnunet_client::gns::{Client as Core, LOOKUP_MIN_LEN, Outbound, RESULT_HEADER_LEN};
 use gnunet_client_host::channel::{Channel, ConnectionStep};
 pub use gnunet_client_host::{
     ConnectError as Error, EndpointSource, LiveConfiguration, resolution,
@@ -16,7 +18,7 @@ pub use gnunet_gnsrecord::{RecordData, RecordFlags, RecordSet, RecordType, ZoneK
 /// Canonical process time and independent waiter traits.
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::framing::{
-    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep,
+    Accounting, Budget, Class, Limits as FrameLimits, MAX_MESSAGE_SIZE, ReadStep, ReceiveStorage,
 };
 use gnunet_types::Error as ProtocolError;
 use std::{
@@ -30,7 +32,7 @@ use tokio::time::Instant;
 /// Explicit native resource policy, independent of protocol field values.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Maximum single incoming reply, from 12 through 65535 bytes.
+    /// Maximum single incoming reply, within the official frame bounds.
     pub frame_bytes: usize,
     /// Maximum records accepted as an observation. A larger valid reply locally
     /// refuses only its original query; no record table is allocated.
@@ -43,32 +45,43 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             records: 2048,
             output: Budget {
                 frames: 64,
-                bytes: 65535,
+                bytes: MAX_MESSAGE_SIZE,
             },
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
 impl Limits {
-    fn framing(self) -> FrameLimits {
-        FrameLimits {
+    /// Check that the native channel can hold replies and send a lookup with
+    /// the configured maximum name length. No connection or allocation is needed.
+    pub fn validate_for_name_bytes(self, maximum_name_bytes: usize) -> Result<(), ProtocolError> {
+        self.framing_for_name_bytes(maximum_name_bytes)?.validate()
+    }
+
+    fn framing_for_name_bytes(
+        self,
+        maximum_name_bytes: usize,
+    ) -> Result<FrameLimits, ProtocolError> {
+        if maximum_name_bytes > MAX_NAME_BYTES {
+            return Err(ProtocolError::InvalidInput);
+        }
+        let maximum_request = LOOKUP_MIN_LEN + maximum_name_bytes;
+        if self.frame_bytes < maximum_request.max(RESULT_HEADER_LEN)
+            || self.output.bytes < maximum_request
+        {
+            return Err(ProtocolError::Capacity);
+        }
+        Ok(FrameLimits {
             frame_bytes: self.frame_bytes,
             ordinary: self.output,
             reserved: Budget::default(),
             accounting: Accounting::Retained,
             io_slice_bytes: self.io_slice_bytes,
-        }
-    }
-    fn validate(self) -> Result<(), ProtocolError> {
-        self.framing().validate()?;
-        if self.frame_bytes < 12 {
-            return Err(ProtocolError::Capacity);
-        }
-        Ok(())
+        })
     }
 }
 /// Actual cause for retiring the original physical service connection.
@@ -86,36 +99,6 @@ pub enum LossCause {
     Requested,
     /// Permanent close retired this original connection.
     Closed,
-}
-/// Retained structural service observation. Public records remain readable after
-/// MQ loss without granting an old query or epoch authority over a replacement.
-pub struct Answer<'a> {
-    epoch: Epoch<'a>,
-    query: QueryId<'a>,
-    frame: OwnedFrame,
-    maximum_records: usize,
-}
-impl<'a> Answer<'a> {
-    /// Original physical connection on which the reply arrived.
-    #[must_use]
-    pub const fn epoch(&self) -> Epoch<'a> {
-        self.epoch
-    }
-    /// Original query, already retired before this observation was returned.
-    #[must_use]
-    pub const fn query(&self) -> QueryId<'a> {
-        self.query
-    }
-    /// The exact immutable official response bytes.
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
-        self.frame.bytes()
-    }
-    /// Borrow the already structurally validated reply. No allocation, lookup,
-    /// block authentication or record normalization occurs here.
-    pub fn result(&self) -> Result<LookupResult<'_>, ProtocolError> {
-        LookupResult::decode(self.frame.bytes(), self.maximum_records)
-    }
 }
 /// One bounded original observation. Full writing is not name resolution.
 pub enum Progress<'a> {
@@ -177,18 +160,12 @@ pub enum Progress<'a> {
     /// Permanently closed, with its clock subscription released.
     Closed,
 }
-#[derive(Clone, Copy)]
-struct Origin<'a> {
-    epoch: Epoch<'a>,
-    query: QueryId<'a>,
-    attempt: AttemptId<'a>,
-}
 /// Standard native GNS client: 64 pending logical/debt slots, full 252-byte names.
 pub type Client<'a> = BoundedClient<'a, 64, MAX_NAME_BYTES>;
 /// Caller-driven client with explicit independent logical/name capacities.
 pub struct BoundedClient<'a, const R: usize, const N: usize> {
     core: Core<'a, R, N>,
-    channel: Channel<Origin<'a>>,
+    channel: Channel<Outbound<'a>>,
     limits: Limits,
     read_first: bool,
     yield_due: bool,
@@ -202,14 +179,9 @@ impl<'a, const R: usize, const N: usize> BoundedClient<'a, R, N> {
         source: EndpointSource,
         limits: Limits,
     ) -> Result<Self, Error> {
-        limits.validate()?;
+        let frame_limits = limits.framing_for_name_bytes(N)?;
         let core = Core::new(instance)?;
-        let maximum_request =
-            gnunet_client::gns::LOOKUP_HEADER_LEN + gnunet_gnsrecord::ZONE_WIRE_LEN + N + 1;
-        if limits.frame_bytes < maximum_request || limits.output.bytes < maximum_request {
-            return Err(ProtocolError::Capacity.into());
-        }
-        let channel = Channel::new(source, limits.framing())?;
+        let channel = Channel::new(source, frame_limits)?;
         Ok(Self {
             core,
             channel,
@@ -285,73 +257,24 @@ impl<'a, const R: usize, const N: usize> BoundedClient<'a, R, N> {
         self.channel.recover_ports()
     }
     fn prepare(&mut self, epoch: Epoch<'a>) -> Result<Option<Progress<'a>>, Error> {
-        let Some(size) = self.core.next_size() else {
+        let Some(outbound) = self.core.prepare_outbound(epoch)? else {
             return Ok(None);
         };
-        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
-        if !framed.capacity(size, Class::Ordinary) {
-            return Ok(None);
-        }
-        framed.reserve(size, Class::Ordinary)?;
-        // All fallible backing allocation precedes the pure original lease.
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|_| ProtocolError::Capacity)?;
-        let original = self.core.outbound(epoch)?.ok_or(ProtocolError::Stale)?;
-        bytes.extend_from_slice(original.bytes());
-        let origin = Origin {
-            epoch,
-            query: original.query(),
-            attempt: original.attempt(),
-        };
-        if let Err(rejected) = framed.enqueue_owned(OwnedFrame::new(bytes), origin, Class::Ordinary)
-        {
-            return self.retire(LossCause::Resource(rejected.reason)).map(Some);
-        }
-        Ok(None)
-    }
-    fn dispatch(&mut self, epoch: Epoch<'a>) -> Result<Progress<'a>, Error> {
-        let input = self
-            .channel
-            .framing()
-            .and_then(|f| f.frame())
-            .ok_or(ProtocolError::NotReady)?;
-        let frame = match OwnedFrame::copy_from(input) {
-            Ok(frame) => frame,
-            Err(ProtocolError::Capacity) => return Ok(Progress::Capacity(epoch)),
-            Err(error) => return Err(error.into()),
-        };
-        // A type 501 frame can contain at most 4095 complete 16-byte headers. Full
-        // structural validation stays bounded by the official 65535-byte frame;
-        // the caller's delivery policy cannot retire unrelated queries.
-        let received = match self.core.receive(epoch, frame.bytes(), (65535 - 12) / 16) {
-            Ok(Received::Answer { query, result }) => Some((query, result.records().len())),
-            Ok(Received::Unmatched) => None,
-            Err(error) => return self.retire(LossCause::Protocol(error)),
-        };
-        if !self
+        let mut queue = self
             .channel
             .framing_mut()
             .ok_or(ProtocolError::NotReady)?
-            .release_frame()
-        {
-            return Err(ProtocolError::Stale.into());
+            .send_queue();
+        let len = outbound.encoded_len();
+        if !queue.capacity(len, Class::Ordinary) {
+            return Ok(None);
         }
-        Ok(match received {
-            Some((query, count)) if count > self.limits.records => Progress::Refused {
-                epoch,
-                query,
-                reason: ProtocolError::Capacity,
-            },
-            Some((query, _)) => Progress::Answer(Answer {
-                epoch,
-                query,
-                frame,
-                maximum_records: self.limits.records,
-            }),
-            None => Progress::Ignored(epoch),
-        })
+        if let Err(reason) = outbound.admit(|origin, lookup| {
+            queue.enqueue_encoded(len, origin, Class::Ordinary, |output| lookup.encode(output))
+        }) {
+            return self.retire(LossCause::Resource(reason)).map(Some);
+        }
+        Ok(None)
     }
     fn write(
         &mut self,
@@ -369,13 +292,13 @@ impl<'a, const R: usize, const N: usize> BoundedClient<'a, R, N> {
             Poll::Ready(Ok(progress)) => {
                 self.read_first = true;
                 if progress.complete {
-                    if progress.origin.epoch != epoch {
+                    if progress.origin.epoch() != epoch {
                         return Poll::Ready(Err(ProtocolError::Stale.into()));
                     }
-                    self.core.written(progress.origin.attempt)?;
+                    self.core.written(progress.origin.attempt())?;
                     Poll::Ready(Ok(Progress::Written {
                         epoch,
-                        query: progress.origin.query,
+                        query: progress.origin.query(),
                     }))
                 } else {
                     Poll::Ready(Ok(Progress::Activity {
@@ -438,7 +361,11 @@ impl<'a, const R: usize, const N: usize> BoundedClient<'a, R, N> {
             Poll::Ready(result) => result?,
         }
         if self.channel.framing().is_none() {
-            match self.channel.poll_connect(cx) {
+            // GNS lookup results are the only inbound message on this channel.
+            match self
+                .channel
+                .poll_connect_with_receive_storage(cx, ReceiveStorage::TransferLarge)
+            {
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {
                     let epoch = match self.core.begin_connection() {
                         Ok(epoch) => epoch,

@@ -1,25 +1,27 @@
 //! Bounded atomic private catalog under the existing anchored FS owned-store lock.
 //! Publication task WALs retain authority for individual original mutations.
 use super::{
-    Error, Limits, STATE, component, relative,
-    scan::{Entry, EntryKind},
+    Error, ExternalState, Limits, Location, component,
+    location::{Access, Placement},
+    relative, require_naming_barrier,
+    scan::{Entry, EntryKind, Watch},
 };
-use crate::{
-    durable::store::Store,
-    input_tree::{InputDir, stamp},
-};
+use crate::durable::store::{ManifestBinding, Store};
+use gnunet_native::{DirectorySync, filesystem::Directory};
 use std::{
     ffi::OsStr,
+    num::NonZeroU64,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 mod codec;
 mod image;
 use image::Image;
 const MARK: u16 = 0x4153;
-const MAGIC: &[u8; 8] = b"FSASHR03";
+const MAGIC: &[u8; 8] = b"FSASHR06";
 const IMAGE: &str = "catalog.image";
 const NEXT: &str = "catalog.next";
-const MAX_IMAGE: usize = 8 * 1024 * 1024;
+pub(super) const MAX_IMAGE: usize = 8 * 1024 * 1024;
 const MANIFEST_HEADER: usize = 48;
 const MAX_MANIFEST_PATH: usize = 4096;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,9 +35,9 @@ pub(super) enum Phase {
 #[derive(Clone, Debug)]
 pub(super) struct TaskRef {
     pub name: Vec<u8>,
-    pub id: [u8; 32],
-    pub uri: Vec<u8>,
-    pub target: Vec<u8>,
+    pub manifest: ManifestBinding,
+    /// WAL bytes charged to this task when the group was prepared.
+    pub wal_capacity: NonZeroU64,
 }
 #[derive(Clone, Debug)]
 pub(super) struct MetadataRef {
@@ -68,24 +70,56 @@ pub(super) struct Version {
     pub charged: u64,
     pub replies: Vec<Reply>,
 }
+
+/// The exact group selected by the held catalog directory.
+#[derive(Clone)]
+pub(super) struct VersionDirectory {
+    id: u64,
+    directory: Arc<Directory>,
+}
+impl VersionDirectory {
+    fn new(id: u64, directory: Directory) -> Self {
+        Self {
+            id,
+            directory: Arc::new(directory),
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn directory(&self) -> &Directory {
+        &self.directory
+    }
+}
 pub(super) struct Catalog {
     store: Store,
     image: Image,
-    root: PathBuf,
-    pub directory: PathBuf,
-    pub root_id: crate::FileIdentity,
+    placement: Placement,
+    state_id: crate::FileIdentity,
     pub versions: Vec<Version>,
     limits: Limits,
     generation: u64,
     next: u64,
     fenced: bool,
 }
+
 fn copy(b: &[u8]) -> Result<Vec<u8>, Error> {
     let mut v = Vec::new();
     v.try_reserve_exact(b.len())
         .map_err(|_| Error::Binding("catalog allocation bound"))?;
     v.extend_from_slice(b);
     Ok(v)
+}
+
+fn check_wal_reservation(tasks: &[TaskRef], mut charged: u64) -> Result<(), Error> {
+    for task in tasks {
+        charged = charged
+            .checked_sub(task.wal_capacity.get())
+            .ok_or(Error::Binding("task WAL capacity exceeds version charge"))?;
+    }
+    Ok(())
 }
 
 fn io(
@@ -102,60 +136,62 @@ fn io(
     }
 }
 impl Catalog {
-    pub fn open(root: &Path, limits: Limits) -> Result<Self, Error> {
-        let root = std::fs::canonicalize(root)?;
-        let input = InputDir::open(&root).map_err(super::ScanError::from)?;
-        let stamp = stamp(input.descriptor()).map_err(super::ScanError::from)?;
-        let directory = root.join(component(STATE)?);
-        let root_bytes = gnunet_native::os_bytes::encode(root.as_os_str());
+    pub fn open(location: Location<'_>, limits: Limits) -> Result<Self, Error> {
+        Self::open_selected(Placement::open(location, limits)?, limits)
+    }
+
+    pub fn initialize(source: &Path, state: &ExternalState, limits: Limits) -> Result<(), Error> {
+        Self::open_selected(Placement::initialize(source, state, limits)?, limits).map(drop)
+    }
+
+    fn open_selected(placement: Placement, limits: Limits) -> Result<Self, Error> {
+        let root_bytes = gnunet_native::os_bytes::encode(placement.source.as_os_str());
         if root_bytes.len() > MAX_MANIFEST_PATH {
             return Err(Error::Binding("auto-share root path bound"));
         }
         let mut prefix = [0; MANIFEST_HEADER];
         prefix[..8].copy_from_slice(MAGIC);
-        prefix[8..40].copy_from_slice(stamp.identity.as_bytes());
+        prefix[8..40].copy_from_slice(placement.source_id.as_bytes());
         prefix[40..].copy_from_slice(&(root_bytes.len() as u64).to_be_bytes());
-        let (mut store, created) = match std::fs::symlink_metadata(&directory) {
-            Ok(_) => (Store::open(&directory, limits.catalog)?, false),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut s = Store::create_at(
-                    input.descriptor(),
-                    component(STATE)?.as_ref(),
-                    limits.catalog,
-                )?;
-                let mut header = Vec::new();
-                header
-                    .try_reserve_exact(prefix.len() + root_bytes.len())
-                    .map_err(|_| Error::Binding("catalog manifest allocation"))?;
-                header.extend_from_slice(&prefix);
-                header.extend_from_slice(&root_bytes);
-                s.append(MARK, &header)?;
-                (s, true)
+        let mut marker = Vec::new();
+        marker
+            .try_reserve_exact(prefix.len() + root_bytes.len())
+            .map_err(|_| Error::Binding("catalog manifest allocation"))?;
+        marker.extend_from_slice(&prefix);
+        marker.extend_from_slice(&root_bytes);
+        placement.verify_parent()?;
+        let parent = placement.parent();
+        let name = placement.name();
+        let (store, created) = match placement.access()? {
+            Access::Create => {
+                require_naming_barrier(Some(parent.sync()?), "state parent")?;
+                let mut store = Store::create_at(parent.as_file(), name, limits.catalog)?;
+                require_naming_barrier(store.directory_sync(), "catalog")?;
+                store.append(MARK, &marker)?;
+                (store, true)
             }
-            Err(e) => return Err(e.into()),
+            Access::Reopen(expected) => (
+                Store::open_marked_at(
+                    parent.as_file(),
+                    name,
+                    limits.catalog,
+                    expected,
+                    MARK,
+                    &marker,
+                )?,
+                false,
+            ),
         };
-        let record_count = store.record_count();
-        let first = store
-            .read_record(0)?
-            .ok_or(Error::Binding("marked auto-share root lost its manifest"))?;
-        if first.kind != MARK || record_count != 1 {
-            return Err(Error::Binding(
-                "foreign FS store is not an auto-share catalog",
-            ));
-        }
-        if first.bytes.strip_prefix(prefix.as_slice()) != Some(root_bytes.as_ref()) {
-            return Err(Error::Binding("auto-share root/manifest mismatch"));
-        }
-        drop(root_bytes);
+        require_naming_barrier(store.directory_sync(), "catalog")?;
+        let state_id = crate::FileIdentity::of(store.directory())?;
         let mut image = Image::new(store.directory())?;
         let recovered =
             image.read(|reader, bytes| codec::decode(reader, bytes, store.task_id(), limits))?;
         let mut this = Self {
             store,
             image,
-            root,
-            directory,
-            root_id: stamp.identity,
+            placement,
+            state_id,
             versions: Vec::new(),
             limits,
             generation: 0,
@@ -193,30 +229,29 @@ impl Catalog {
                 this.commit()?;
             }
         }
+        this.image
+            .verify_version_names(this.limits.versions, |id| {
+                this.versions.binary_search_by_key(&id, |v| v.id).is_ok()
+            })?;
+        this.check_live()?;
         this.image.recover_temp()?;
+        this.require_durable_names()?;
         Ok(this)
     }
-    fn check_root(&self) -> Result<(), Error> {
+    fn check_ownership(&self) -> Result<(), Error> {
         if self.fenced {
             return Err(Error::Binding("auto-share catalog is fenced"));
         }
-        let root = InputDir::open(&self.root).map_err(super::ScanError::from)?;
-        let a = stamp(root.descriptor()).map_err(super::ScanError::from)?;
-        let named = InputDir::open(&self.directory).map_err(super::ScanError::from)?;
-        let x = stamp(named.descriptor()).map_err(super::ScanError::from)?;
-        let y = stamp(self.store.directory()).map_err(super::ScanError::from)?;
-        if a.identity != self.root_id || x.identity != y.identity {
-            return Err(Error::Binding("auto-share original directory changed"));
-        }
+        self.placement.verify_parent()?;
+        self.store.verify()?;
         Ok(())
     }
     pub(super) fn check_live(&mut self) -> Result<(), Error> {
-        self.check_root()
+        self.check_ownership()
             .and_then(|()| self.image.selected())
             .inspect_err(|_| self.fenced = true)
     }
     pub fn directory_sync(&self) -> Option<gnunet_native::DirectorySync> {
-        use gnunet_native::DirectorySync;
         if self.fenced {
             return None;
         }
@@ -229,8 +264,21 @@ impl Catalog {
             },
         )
     }
-    pub fn root(&self) -> &Path {
-        &self.root
+    pub fn require_durable_names(&self) -> Result<(), Error> {
+        // Opening the locked Store synchronizes its directory and parent before
+        // reading the recovered image. Any subsequent replacement has its own
+        // naming receipt and cannot rely on the opening barrier.
+        require_naming_barrier(
+            self.image.directory_sync().or(self.store.directory_sync()),
+            "catalog",
+        )
+    }
+    pub fn watch(&self) -> Watch {
+        Watch {
+            root: self.placement.source.clone(),
+            root_id: self.placement.source_id,
+            state_id: self.state_id,
+        }
     }
     pub fn last(&self, name: &[u8]) -> Option<&Version> {
         self.versions.iter().rev().find(|v| v.name == name)
@@ -242,10 +290,31 @@ impl Catalog {
             .ok_or(Error::Binding("unknown original version"))
     }
     pub fn path(&self, id: u64) -> PathBuf {
-        self.directory.join(relative(id))
+        self.placement.state_path.join(relative(id))
     }
-    pub fn reserve(&mut self, entry: &Entry) -> Result<u64, Error> {
+    pub fn open_version(&self, id: u64) -> Result<Option<VersionDirectory>, Error> {
+        self.version(id)?;
+        match self.image.open_version(relative(id).as_os_str()) {
+            Ok(directory) => Ok(Some(VersionDirectory::new(id, directory))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn check_version(&mut self, version: &VersionDirectory) -> Result<(), Error> {
         self.check_live()?;
+        if !self
+            .image
+            .selects_version(relative(version.id).as_os_str(), version.directory())?
+        {
+            return Err(Error::Binding("original version directory changed"));
+        }
+        Ok(())
+    }
+
+    pub fn reserve(&mut self, entry: &Entry) -> Result<VersionDirectory, Error> {
+        self.check_live()?;
+        self.require_durable_names()?;
         if self.versions.len() == self.limits.versions {
             return Err(Error::Binding("auto-share version bound exhausted"));
         }
@@ -299,25 +368,29 @@ impl Catalog {
         self.commit()?;
         // Actual original intent is durable before this fresh path is made. A crash
         // here burns the id; this path is never renamed/reused for another version.
-        self.image.create_version(relative(id).as_os_str())?;
-        Ok(id)
+        self.require_durable_names()?;
+        let directory = self.image.create_version(relative(id).as_os_str())?;
+        self.require_durable_names()?;
+        Ok(VersionDirectory::new(id, directory))
     }
     pub fn prepared(
         &mut self,
-        id: u64,
+        version: &VersionDirectory,
         tasks: Vec<TaskRef>,
         metadata: Vec<MetadataRef>,
         uri: Vec<u8>,
         bytes: u64,
     ) -> Result<(), Error> {
+        self.check_version(version)?;
         let v = self
             .versions
             .iter_mut()
-            .find(|v| v.id == id)
+            .find(|v| v.id == version.id)
             .ok_or(Error::Binding("prepared unknown version"))?;
         if v.phase != Phase::Preparing || tasks.is_empty() || bytes > v.charged {
             return Err(Error::Binding("prepared version/budget mismatch"));
         }
+        check_wal_reservation(&tasks, bytes)?;
         for t in &tasks {
             component(&t.name)?;
         }
@@ -326,7 +399,8 @@ impl Catalog {
         v.uri = uri;
         v.charged = bytes;
         v.phase = Phase::Ready;
-        self.commit()
+        self.commit()?;
+        self.require_durable_names()
     }
     pub fn phase(&mut self, id: u64, phase: Phase, replies: Vec<Reply>) -> Result<(), Error> {
         let v = self
@@ -358,8 +432,17 @@ impl Catalog {
         v.charged = bytes;
         self.commit()
     }
+
+    pub fn account_directory(
+        &mut self,
+        version: &VersionDirectory,
+        bytes: u64,
+    ) -> Result<(), Error> {
+        self.check_version(version)?;
+        self.account(version.id, bytes)
+    }
     fn commit(&mut self) -> Result<(), Error> {
-        self.check_root().inspect_err(|_| self.fenced = true)?;
+        self.check_ownership().inspect_err(|_| self.fenced = true)?;
         let generation = self
             .generation
             .checked_add(1)
@@ -375,6 +458,8 @@ impl Catalog {
             self.fenced = true;
             return Err(error);
         }
+        self.require_durable_names()
+            .inspect_err(|_| self.fenced = true)?;
         self.generation = generation;
         Ok(())
     }

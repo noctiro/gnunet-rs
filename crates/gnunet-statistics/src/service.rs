@@ -1,4 +1,3 @@
-use crate::protocol::{names_len, raw_uid};
 use crate::storage::{Growth, Names, Table};
 mod notifications;
 mod rows;
@@ -6,14 +5,18 @@ mod slots;
 #[cfg(feature = "alloc")]
 mod snapshot;
 mod watches;
-use crate::{Reply, Request, SET_PERSISTENT, SET_RELATIVE, Selector, Set, Statistic};
+use crate::{PERSIST_BIT, Reply, Request, SET_PERSISTENT, SET_RELATIVE, Selector, Set, Statistic};
 use gnunet_types::{Error, GenerationalId};
-use gnunet_wire::official::{MessageHeader, message_type};
+pub use notifications::Notification;
 use notifications::{Notifications, Queue, Queued};
 use slots::{MAX_SLOTS, Slot, Slots};
 #[cfg(feature = "alloc")]
 pub use snapshot::{PersistentSnapshot, SnapshotId};
 use watches::{MetricWatches, Watch};
+
+const fn raw_uid(uid: u32, persistent: bool) -> u32 {
+    uid | if persistent { PERSIST_BIT } else { 0 }
+}
 
 /// A local service connection, protected against slot reuse after disconnection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -408,20 +411,10 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
     }
 
     fn check_row_names(&self, selector: Selector<'_>) -> Result<(), Error> {
-        let storage = selector
-            .subsystem
-            .len()
-            .checked_add(selector.name.len())
-            .and_then(|len| len.checked_add(2))
-            .ok_or(Error::Overflow)?;
-        if storage > self.limits.max_name_bytes {
+        if selector.encoded_names_len()? > self.limits.max_name_bytes {
             return Err(Error::Capacity);
         }
-        let bytes = names_len(selector)?;
-        MessageHeader::new(
-            message_type::STATISTICS_SET,
-            12usize.checked_add(bytes).ok_or(Error::Overflow)?,
-        )?;
+        Set::encoded_len_for(selector)?;
         Ok(())
     }
 
@@ -534,7 +527,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         selector: Selector<'a>,
     ) -> Result<Get<'a, N>, Error> {
         self.client_index(client)?;
-        MessageHeader::new(message_type::STATISTICS_GET, names_len(selector)?)?;
+        selector.encoded_len()?;
         Ok(Get {
             rows: &self.rows,
             selector,

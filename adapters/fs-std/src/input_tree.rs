@@ -1,14 +1,18 @@
 //! Original-handle input roots and bounded native source enumeration.
 //! Local names remain native strings. Protocol text encoding belongs to the
 //! publication/metadata boundary, never the directory cursor.
-#[cfg(feature = "extraction")]
+#[cfg(any(feature = "network", feature = "extraction"))]
 mod frame;
 #[cfg(feature = "network")]
-pub(crate) use frame::Stamp;
+pub(crate) use frame::TreeFingerprint;
+#[cfg(any(feature = "network", feature = "extraction"))]
+pub(crate) use frame::{FrameSource, Kind, Stamp, stamp};
 #[cfg(feature = "extraction")]
-pub(crate) use frame::{FrameSource, Kind, Name, stamp};
+pub(crate) use frame::{Name, is_unavailable, open_observed};
 use gnunet_native::filesystem::{Directory, EntryInfo};
 use gnunet_types::Error as ProtocolError;
+#[cfg(feature = "extraction")]
+use std::path::PathBuf;
 use std::{
     ffi::{OsStr, OsString},
     fmt,
@@ -111,8 +115,11 @@ impl InputDir {
     }
     /// Take an owned directory file and retain an original-object directory owner.
     pub fn from_file(root: File) -> Result<Self, SourceError> {
+        Self::from_descriptor(&root)
+    }
+    pub(crate) fn from_descriptor(root: &File) -> Result<Self, SourceError> {
         Ok(Self {
-            root: Directory::from_source_file(&root)?,
+            root: Directory::from_source_file(root)?,
         })
     }
     /// Borrow the actual selected root independently of its original pathname.
@@ -126,6 +133,57 @@ impl InputDir {
         observe(&self.root, name).map(|(file, _)| file)
     }
 }
+
+/// A selected source whose path identifies it for reporting and later indexing.
+/// Metadata inspection and encoding use the original descriptor and stamp.
+#[cfg(feature = "extraction")]
+pub(crate) struct Selected {
+    path: PathBuf,
+    file: File,
+    stamp: Stamp,
+}
+
+#[cfg(feature = "extraction")]
+impl Selected {
+    pub(crate) fn open(path: &Path) -> Result<Self, SourceError> {
+        let file = if path.file_name().is_some() {
+            open_source(path)?
+        } else {
+            Directory::open_source(path)?.into_file()
+        };
+        Self::from_file(path.to_path_buf(), file)
+    }
+
+    pub(crate) fn from_file(path: PathBuf, file: File) -> Result<Self, SourceError> {
+        let stamp = stamp(&file)?;
+        Ok(Self { path, file, stamp })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn descriptor(&self) -> &File {
+        &self.file
+    }
+
+    pub(crate) fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), SourceError> {
+        if stamp(&self.file)? != self.stamp {
+            return Err(SourceError::Changed);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "network")]
+    pub(crate) fn encoding_input(&mut self) -> (&Path, &mut File) {
+        (&self.path, &mut self.file)
+    }
+}
+
 /// Actual native source refusal, with the original I/O failure retained.
 #[derive(Debug)]
 pub enum SourceError {
@@ -182,7 +240,7 @@ impl From<io::Error> for SourceError {
 
 /// Encode a source basename only at the protocol metadata boundary. Windows
 /// requires Unicode; internal WTF-8/local path bytes must never enter metadata.
-#[cfg(feature = "extraction")]
+#[cfg(any(feature = "network", feature = "extraction"))]
 pub(crate) fn protocol_name(name: &OsStr) -> Result<&[u8], SourceError> {
     #[cfg(unix)]
     {

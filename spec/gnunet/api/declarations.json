@@ -148522,11 +148522,11 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_arm_host::ClientHost::connect",
-            "gnunet_arm_host::ClientHost::connect_unix"
+            "gnunet_arm_client_host::ClientHost::connect",
+            "gnunet_arm_client_host::ClientHost::connect_unix"
           ],
           "source_files": [
-            "adapters/arm-std/src/control.rs",
+            "adapters/arm-client-std/src/control.rs",
             "crates/gnunet-arm-core/src/client.rs"
           ],
           "reason": "Owned configuration/launcher plus caller-borrowed bounded core; real shared Unix/TCP/Resolver connection attempts retain partial state. The caller explicitly drives the reactor; TEST alone establishes currently_up. Explicit safe Rust operation/ownership mapping; no C ABI or whole function/owner verification is claimed."
@@ -148540,7 +148540,7 @@
           "cargo",
           "test",
           "-p",
-          "gnunet-arm-host",
+          "gnunet-arm-client-host",
           "--locked",
           "--offline"
         ]
@@ -148568,11 +148568,11 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_arm_host::ClientHost::disconnect",
-            "gnunet_arm_host::CallbackContext::disconnect"
+            "gnunet_arm_client_host::ClientHost::disconnect",
+            "gnunet_arm_client_host::CallbackContext::disconnect"
           ],
           "source_files": [
-            "adapters/arm-std/src/control.rs",
+            "adapters/arm-client-std/src/control.rs",
             "crates/gnunet-arm-core/src/client.rs"
           ],
           "reason": "Immediate original MQ/readiness closure and synchronous callback draining with no recursive callback entry; caller ChildRegistry retains natural original-PID wait authority, no implicit child kill. Explicit safe Rust operation/ownership mapping; no C ABI or whole function/owner verification is claimed."
@@ -148586,7 +148586,7 @@
           "cargo",
           "test",
           "-p",
-          "gnunet-arm-host",
+          "gnunet-arm-client-host",
           "--locked",
           "--offline"
         ]
@@ -148614,11 +148614,11 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_arm_host::MonitorHost::start",
-            "gnunet_arm_host::MonitorHost::start_unix"
+            "gnunet_arm_client_host::MonitorHost::start",
+            "gnunet_arm_client_host::MonitorHost::start_unix"
           ],
           "source_files": [
-            "adapters/arm-std/src/monitor_host.rs",
+            "adapters/arm-client-std/src/monitor_host.rs",
             "crates/gnunet-arm-core/src/monitor.rs"
           ],
           "reason": "Independent monitor MQ, original escalating retry, no fabricated initial service snapshot or timeout; STATUS bytes borrow the original checked RX range only through callback. Explicit safe Rust operation/ownership mapping; no C ABI or whole function/owner verification is claimed."
@@ -148632,7 +148632,7 @@
           "cargo",
           "test",
           "-p",
-          "gnunet-arm-host",
+          "gnunet-arm-client-host",
           "--locked",
           "--offline"
         ]
@@ -148660,11 +148660,11 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_arm_host::MonitorHost::stop",
-            "gnunet_arm_host::MonitorContext::stop"
+            "gnunet_arm_client_host::MonitorHost::stop",
+            "gnunet_arm_client_host::MonitorContext::stop"
           ],
           "source_files": [
-            "adapters/arm-std/src/monitor_host.rs",
+            "adapters/arm-client-std/src/monitor_host.rs",
             "crates/gnunet-arm-core/src/monitor.rs"
           ],
           "reason": "Immediate original monitor physical close and retry/token revocation, including callback-time stop without leaking borrowed status bytes. Explicit safe Rust operation/ownership mapping; no C ABI or whole function/owner verification is claimed."
@@ -148678,7 +148678,7 @@
           "cargo",
           "test",
           "-p",
-          "gnunet-arm-host",
+          "gnunet-arm-client-host",
           "--locked",
           "--offline"
         ]
@@ -148706,11 +148706,11 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_arm_host::ClientHost::operation_cancel",
-            "gnunet_arm_host::CallbackContext::operation_cancel"
+            "gnunet_arm_client_host::ClientHost::operation_cancel",
+            "gnunet_arm_client_host::CallbackContext::operation_cancel"
           ],
           "source_files": [
-            "adapters/arm-std/src/control.rs",
+            "adapters/arm-client-std/src/control.rs",
             "crates/gnunet-arm-core/src/client.rs"
           ],
           "reason": "Suppress only original operation callback and close its startup signal; already queued remote frames remain source-visible. Cancellation never invents child termination. Explicit safe Rust operation/ownership mapping; no C ABI or whole function/owner verification is claimed."
@@ -148724,7 +148724,7 @@
           "cargo",
           "test",
           "-p",
-          "gnunet-arm-host",
+          "gnunet-arm-client-host",
           "--locked",
           "--offline"
         ]
@@ -148752,11 +148752,11 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_arm_host::ClientHost::request_service_list",
-            "gnunet_arm_host::CallbackContext::request_service_list"
+            "gnunet_arm_client_host::ClientHost::request_service_list",
+            "gnunet_arm_client_host::CallbackContext::request_service_list"
           ],
           "source_files": [
-            "adapters/arm-std/src/control.rs",
+            "adapters/arm-client-std/src/control.rs",
             "crates/gnunet-arm-core/src/client.rs"
           ],
           "reason": "Real LIST queue and borrowed checked reply callback; ordinary remote operations have no invented deadline and disconnected result validity remains explicit. Explicit safe Rust operation/ownership mapping; no C ABI or whole function/owner verification is claimed."
@@ -148770,7 +148770,7 @@
           "cargo",
           "test",
           "-p",
-          "gnunet-arm-host",
+          "gnunet-arm-client-host",
           "--locked",
           "--offline"
         ]
@@ -148798,11 +148798,11 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_arm_host::ClientHost::request_service_start",
-            "gnunet_arm_host::CallbackContext::request_service_start"
+            "gnunet_arm_client_host::ClientHost::request_service_start",
+            "gnunet_arm_client_host::CallbackContext::request_service_start"
           ],
           "source_files": [
-            "adapters/arm-std/src/control.rs",
+            "adapters/arm-client-std/src/control.rs",
             "crates/gnunet-arm-core/src/client.rs"
           ],
           "reason": "Remote START or retained local ARM setup intent with actual command/pipe/helper admission and unchanged stored source result on readiness/EOF/original60s. Explicit drive/resource-credit decomposition delays only unperformed setup, never fabricates business failure. Checked native helper preserves fork-admission versus late exec failure; known normal C low-FD corruption is an explicit safe native difference. Explicit safe Rust operation/ownership mapping; no C ABI or whole function/owner verification is claimed."
@@ -148816,7 +148816,7 @@
           "cargo",
           "test",
           "-p",
-          "gnunet-arm-host",
+          "gnunet-arm-client-host",
           "--locked",
           "--offline"
         ]
@@ -148844,11 +148844,11 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_arm_host::ClientHost::request_service_stop",
-            "gnunet_arm_host::CallbackContext::request_service_stop"
+            "gnunet_arm_client_host::ClientHost::request_service_stop",
+            "gnunet_arm_client_host::CallbackContext::request_service_stop"
           ],
           "source_files": [
-            "adapters/arm-std/src/control.rs",
+            "adapters/arm-client-std/src/control.rs",
             "crates/gnunet-arm-core/src/client.rs"
           ],
           "reason": "Real STOP keeps exact ARM-self RESULT_STOPPING then EOF completion; EOF while ordinary pending remains Disconnected with undefined result, never inferred Stopped. Explicit safe Rust operation/ownership mapping; no C ABI or whole function/owner verification is claimed."
@@ -148862,7 +148862,7 @@
           "cargo",
           "test",
           "-p",
-          "gnunet-arm-host",
+          "gnunet-arm-client-host",
           "--locked",
           "--offline"
         ]
@@ -151403,15 +151403,15 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::presence::test",
-            "gnunet_ipc_unix::presence::ServicePresence"
+            "gnunet_client_host::presence::test",
+            "gnunet_client_host::presence::ServicePresence"
           ],
           "source_files": [
-            "adapters/ipc-unix/src/presence.rs"
+            "adapters/client-std/src/presence.rs"
           ],
           "reason": "The actual synchronous weak presence operation, separate from CLIENT_connect or ARM TEST authority. ARM-bound Unix paths are existence-only, stale Unix endpoints are actually connected and immediately closed; loopback TCP uses bind, while other configured hostnames are assumed up without DNS. Source native errors/remote assumptions remain observable, including regular files and empty UNIXPATH filename expansion to cwd. 32 normal public C/Rust profiles executed 64 real calls with actual Unix connection-count/non-wakeup checks. Full util/platform/operation evidence remains pending.",
           "reviewed_signatures": [
-            "presence::test(config: &Configuration, service: &[u8]) -> Result<ServicePresence, IpcError>"
+            "presence::test(config: &Configuration, service: &[u8]) -> Result<ServicePresence, ConnectError>"
           ]
         }
       ],
@@ -151423,7 +151423,7 @@
           "cargo",
           "build",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-client-host",
           "--example",
           "client_presence",
           "--locked",
@@ -151432,7 +151432,7 @@
         [
           "python3",
           "-B",
-          "adapters/ipc-unix/tests/client_presence_reference.py",
+          "adapters/client-std/tests/client_presence_reference.py",
           "--reference",
           "<normal-official-reference-receipt>",
           "--rust",
@@ -167706,7 +167706,7 @@
           ],
           "source_files": [
             "crates/gnunet-dnsstub/src/lib.rs",
-            "adapters/dns-std/src/lib.rs"
+            "adapters/dnsstub-std/src/lib.rs"
           ],
           "reason": "Pure bounded owner uses explicit host open/send effects, copied request bytes, caller RNG and monotonic time. Runtime slots, head insertion, 256 random probes, retained dual-family sockets, independent retry, cancellation and stop are implemented. Admission.evicted explicitly carries the replaced original failure; SocketId identifies a cache rather than DNS content authority. Responses remain unverified, repeated results do not cancel retry, and no transaction ID/QR check is invented. Caller-driven Tokio host owns actual dual-family nonblocking UDP sockets, unbiased OS entropy, max+1 receive storage, fair read/retry scheduling and immediate stop/drop closure. Actual C-linked host acceptance and whole DNS service remain separate obligations."
         }
@@ -167754,7 +167754,7 @@
           ],
           "source_files": [
             "crates/gnunet-dnsstub/src/lib.rs",
-            "adapters/dns-std/src/lib.rs"
+            "adapters/dnsstub-std/src/lib.rs"
           ],
           "reason": "Pure bounded owner uses explicit host open/send effects, copied request bytes, caller RNG and monotonic time. Runtime slots, head insertion, 256 random probes, retained dual-family sockets, independent retry, cancellation and stop are implemented. Admission.evicted explicitly carries the replaced original failure; SocketId identifies a cache rather than DNS content authority. Responses remain unverified, repeated results do not cancel retry, and no transaction ID/QR check is invented. Caller-driven Tokio host owns actual dual-family nonblocking UDP sockets, unbiased OS entropy, max+1 receive storage, fair read/retry scheduling and immediate stop/drop closure. Actual C-linked host acceptance and whole DNS service remain separate obligations."
         }
@@ -167802,7 +167802,7 @@
           ],
           "source_files": [
             "crates/gnunet-dnsstub/src/lib.rs",
-            "adapters/dns-std/src/lib.rs"
+            "adapters/dnsstub-std/src/lib.rs"
           ],
           "reason": "Pure bounded owner uses explicit host open/send effects, copied request bytes, caller RNG and monotonic time. Runtime slots, head insertion, 256 random probes, retained dual-family sockets, independent retry, cancellation and stop are implemented. Admission.evicted explicitly carries the replaced original failure; SocketId identifies a cache rather than DNS content authority. Responses remain unverified, repeated results do not cancel retry, and no transaction ID/QR check is invented. Caller-driven Tokio host owns actual dual-family nonblocking UDP sockets, unbiased OS entropy, max+1 receive storage, fair read/retry scheduling and immediate stop/drop closure. Actual C-linked host acceptance and whole DNS service remain separate obligations."
         }
@@ -167850,7 +167850,7 @@
           ],
           "source_files": [
             "crates/gnunet-dnsstub/src/lib.rs",
-            "adapters/dns-std/src/lib.rs"
+            "adapters/dnsstub-std/src/lib.rs"
           ],
           "reason": "Pure bounded owner uses explicit host open/send effects, copied request bytes, caller RNG and monotonic time. Runtime slots, head insertion, 256 random probes, retained dual-family sockets, independent retry, cancellation and stop are implemented. Admission.evicted explicitly carries the replaced original failure; SocketId identifies a cache rather than DNS content authority. Responses remain unverified, repeated results do not cancel retry, and no transaction ID/QR check is invented. Caller-driven Tokio host owns actual dual-family nonblocking UDP sockets, unbiased OS entropy, max+1 receive storage, fair read/retry scheduling and immediate stop/drop closure. Actual C-linked host acceptance and whole DNS service remain separate obligations."
         }
@@ -167898,7 +167898,7 @@
           ],
           "source_files": [
             "crates/gnunet-dnsstub/src/lib.rs",
-            "adapters/dns-std/src/lib.rs"
+            "adapters/dnsstub-std/src/lib.rs"
           ],
           "reason": "Pure bounded owner uses explicit host open/send effects, copied request bytes, caller RNG and monotonic time. Runtime slots, head insertion, 256 random probes, retained dual-family sockets, independent retry, cancellation and stop are implemented. Admission.evicted explicitly carries the replaced original failure; SocketId identifies a cache rather than DNS content authority. Responses remain unverified, repeated results do not cancel retry, and no transaction ID/QR check is invented. Caller-driven Tokio host owns actual dual-family nonblocking UDP sockets, unbiased OS entropy, max+1 receive storage, fair read/retry scheduling and immediate stop/drop closure. Actual C-linked host acceptance and whole DNS service remain separate obligations."
         }
@@ -167946,7 +167946,7 @@
           ],
           "source_files": [
             "crates/gnunet-dnsstub/src/lib.rs",
-            "adapters/dns-std/src/lib.rs"
+            "adapters/dnsstub-std/src/lib.rs"
           ],
           "reason": "Pure bounded owner uses explicit host open/send effects, copied request bytes, caller RNG and monotonic time. Runtime slots, head insertion, 256 random probes, retained dual-family sockets, independent retry, cancellation and stop are implemented. Admission.evicted explicitly carries the replaced original failure; SocketId identifies a cache rather than DNS content authority. Responses remain unverified, repeated results do not cancel retry, and no transaction ID/QR check is invented. Caller-driven Tokio host owns actual dual-family nonblocking UDP sockets, unbiased OS entropy, max+1 receive storage, fair read/retry scheduling and immediate stop/drop closure. Actual C-linked host acceptance and whole DNS service remain separate obligations."
         }
@@ -167994,7 +167994,7 @@
           ],
           "source_files": [
             "crates/gnunet-dnsstub/src/lib.rs",
-            "adapters/dns-std/src/lib.rs"
+            "adapters/dnsstub-std/src/lib.rs"
           ],
           "reason": "Pure bounded owner uses explicit host open/send effects, copied request bytes, caller RNG and monotonic time. Runtime slots, head insertion, 256 random probes, retained dual-family sockets, independent retry, cancellation and stop are implemented. Admission.evicted explicitly carries the replaced original failure; SocketId identifies a cache rather than DNS content authority. Responses remain unverified, repeated results do not cancel retry, and no transaction ID/QR check is invented. Caller-driven Tokio host owns actual dual-family nonblocking UDP sockets, unbiased OS entropy, max+1 receive storage, fair read/retry scheduling and immediate stop/drop closure. Actual C-linked host acceptance and whole DNS service remain separate obligations."
         }
@@ -186309,10 +186309,10 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::resolver::Resolver::connect"
+            "gnunet_resolver_broker::Context::connect"
           ],
           "source_files": [
-            "adapters/ipc-unix/src/resolver.rs",
+            "adapters/resolver-broker-std/src/shared.rs",
             "crates/gnunet-client/src/resolver.rs",
             "crates/gnunet-client/src/resolver_handle.rs"
           ],
@@ -186329,7 +186329,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-resolver-broker",
           "-p",
           "gnunet-native",
           "--locked"
@@ -186358,10 +186358,10 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::resolver::Resolver::disconnect"
+            "gnunet_resolver_broker::Driver::disconnect"
           ],
           "source_files": [
-            "adapters/ipc-unix/src/resolver.rs",
+            "adapters/resolver-broker-std/src/driver.rs",
             "crates/gnunet-client/src/resolver.rs",
             "crates/gnunet-client/src/resolver_handle.rs"
           ],
@@ -186378,7 +186378,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-resolver-broker",
           "-p",
           "gnunet-native",
           "--locked"
@@ -186407,10 +186407,10 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::resolver::Resolver::hostname_get"
+            "gnunet_resolver_broker::Context::hostname_get"
           ],
           "source_files": [
-            "adapters/ipc-unix/src/resolver.rs",
+            "adapters/resolver-broker-std/src/shared.rs",
             "crates/gnunet-client/src/resolver.rs",
             "crates/gnunet-client/src/resolver_handle.rs"
           ],
@@ -186427,7 +186427,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-resolver-broker",
           "-p",
           "gnunet-native",
           "--locked"
@@ -186456,10 +186456,10 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::resolver::Resolver::hostname_resolve"
+            "gnunet_resolver_broker::Context::hostname_resolve"
           ],
           "source_files": [
-            "adapters/ipc-unix/src/resolver.rs",
+            "adapters/resolver-broker-std/src/shared.rs",
             "crates/gnunet-client/src/resolver.rs",
             "crates/gnunet-client/src/resolver_handle.rs",
             "adapters/native-std/src/lib.rs"
@@ -186477,7 +186477,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-resolver-broker",
           "-p",
           "gnunet-native",
           "--locked"
@@ -186506,10 +186506,10 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::resolver::Resolver::ip_get"
+            "gnunet_resolver_broker::Context::ip_get"
           ],
           "source_files": [
-            "adapters/ipc-unix/src/resolver.rs",
+            "adapters/resolver-broker-std/src/shared.rs",
             "crates/gnunet-client/src/resolver.rs",
             "crates/gnunet-client/src/resolver_handle.rs"
           ],
@@ -186526,7 +186526,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-resolver-broker",
           "-p",
           "gnunet-native",
           "--locked"
@@ -186555,10 +186555,10 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::resolver::local_fqdn_get"
+            "gnunet_resolver_broker::local_fqdn_get"
           ],
           "source_files": [
-            "adapters/ipc-unix/src/resolver.rs",
+            "adapters/resolver-broker-std/src/lib.rs",
             "crates/gnunet-client/src/resolver.rs",
             "crates/gnunet-client/src/resolver_handle.rs",
             "adapters/native-std/src/lib.rs"
@@ -186576,7 +186576,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-resolver-broker",
           "-p",
           "gnunet-native",
           "--locked"
@@ -186605,10 +186605,10 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::resolver::Resolver::request_cancel"
+            "gnunet_resolver_broker::Context::request_cancel"
           ],
           "source_files": [
-            "adapters/ipc-unix/src/resolver.rs",
+            "adapters/resolver-broker-std/src/shared.rs",
             "crates/gnunet-client/src/resolver.rs",
             "crates/gnunet-client/src/resolver_handle.rs"
           ],
@@ -186625,7 +186625,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-resolver-broker",
           "-p",
           "gnunet-native",
           "--locked"
@@ -190233,17 +190233,17 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::from_config"
+            "gnunet_statistics_host::handle::StatisticsHandle::from_config"
           ],
           "source_files": [
             "crates/gnunet-client/src/statistics_handle.rs",
-            "adapters/ipc-unix/src/handle.rs",
-            "adapters/ipc-unix/src/client_transport.rs"
+            "adapters/statistics-std/src/handle.rs",
+            "adapters/client-std/src/client_transport.rs"
           ],
           "reason": "Owned bounded core + caller-owned persistent driver; DISABLE returns None; config snapshot replaces borrowed cfg lifetime. Lazy official Unix/TCP endpoint, general resolver closure still pending; C missing HOSTNAME crash safely not copied. Remaining: Use 51-case coverage and real paired traces; exact clock/MQ/inflight, Rust capacity/generation, resolver/activation profiles and API lifetime proof remain independent.",
           "reviewed_signatures": [
             "gnunet_client::statistics_handle::StatisticsHandle::new(subsystem: &[u8], enabled: bool) -> Result<Option<Self>, gnunet_types::Error>",
-            "gnunet_ipc_unix::handle::StatisticsHandle::from_config(config: &Configuration, subsystem: &[u8], limits: Limits) -> Result<Option<Self>, IpcError>"
+            "gnunet_statistics_host::handle::StatisticsHandle::from_config(config: &Configuration, subsystem: &[u8], limits: Limits) -> Result<Option<Self>, IpcError>"
           ]
         }
       ],
@@ -190257,7 +190257,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-statistics-host",
           "--locked"
         ]
       ],
@@ -190284,17 +190284,17 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::destroy"
+            "gnunet_statistics_host::handle::StatisticsHandle::destroy"
           ],
           "source_files": [
             "crates/gnunet-client/src/statistics_handle.rs",
-            "adapters/ipc-unix/src/handle.rs",
-            "adapters/ipc-unix/src/client_transport.rs"
+            "adapters/statistics-std/src/handle.rs",
+            "adapters/client-std/src/client_transport.rs"
           ],
           "reason": "Explicit consuming authority transition with subsequent drive until completion/report; Rust Drop closes resources but is not a C continuation/flush substitute. C void API has no final callback; no invented ACK, durability or automatic relative replay. Eligible current GET completion dispatches next drive rather than synchronously inside destroy(false). Remaining: Use 51-case coverage and real paired traces; exact clock/MQ/inflight, Rust capacity/generation, resolver/activation profiles and API lifetime proof remain independent.",
           "reviewed_signatures": [
             "gnunet_client::statistics_handle::StatisticsHandle::begin_destroy(sync_first: bool, now: MonoInstant) -> Result<(), Error>",
-            "gnunet_ipc_unix::handle::StatisticsHandle::destroy(&mut self, sync_first: bool) -> Result<(), IpcError>; drive(...) -> Event::Destroyed(DestroyReport)"
+            "gnunet_statistics_host::handle::StatisticsHandle::destroy(&mut self, sync_first: bool) -> Result<(), IpcError>; drive(...) -> Event::Destroyed(DestroyReport)"
           ]
         }
       ],
@@ -190308,7 +190308,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-statistics-host",
           "--locked"
         ]
       ],
@@ -190335,16 +190335,16 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::get"
+            "gnunet_statistics_host::handle::StatisticsHandle::get"
           ],
           "source_files": [
             "crates/gnunet-client/src/statistics_handle.rs",
-            "adapters/ipc-unix/src/handle.rs",
-            "adapters/ipc-unix/src/client_transport.rs"
+            "adapters/statistics-std/src/handle.rs",
+            "adapters/client-std/src/client_transport.rs"
           ],
           "reason": "Generational original identity replaces raw GetHandle; per-operation callbacks/cls are a consumer registry keyed by GetId. Selector empty bytes represent independent NULL/empty C wildcards; borrowed row lifetime callback-only. AbortIteration drains END and retains success continuation. CallbackContext forbids destroy reentry. Remaining: Use 51-case coverage and real paired traces; exact clock/MQ/inflight, Rust capacity/generation, resolver/activation profiles and API lifetime proof remain independent.",
           "reviewed_signatures": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::get(&mut self, Selector) -> Result<GetId, IpcError>",
+            "gnunet_statistics_host::handle::StatisticsHandle::get(&mut self, Selector) -> Result<GetId, IpcError>",
             "Event::GetValue{get, statistic}; Event::GetComplete(GetCompletion); drive callback returns GetFlow"
           ]
         }
@@ -190359,7 +190359,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-statistics-host",
           "--locked"
         ]
       ],
@@ -190386,12 +190386,12 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::get_cancel"
+            "gnunet_statistics_host::handle::StatisticsHandle::get_cancel"
           ],
           "source_files": [
             "crates/gnunet-client/src/statistics_handle.rs",
-            "adapters/ipc-unix/src/handle.rs",
-            "adapters/ipc-unix/src/client_transport.rs"
+            "adapters/statistics-std/src/handle.rs",
+            "adapters/client-std/src/client_transport.rs"
           ],
           "reason": "Queued cancel removes work; current cancel suppresses callbacks/continuation while untagged tombstone drains. Typed stale IDs safely error; do not call C freed raw pointers as an oracle. Consumer retires per-ID closures when authority disabled. Remaining: Use 51-case coverage and real paired traces; exact clock/MQ/inflight, Rust capacity/generation, resolver/activation profiles and API lifetime proof remain independent.",
           "reviewed_signatures": [
@@ -190410,7 +190410,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-statistics-host",
           "--locked"
         ]
       ],
@@ -190437,12 +190437,12 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::set"
+            "gnunet_statistics_host::handle::StatisticsHandle::set"
           ],
           "source_files": [
             "crates/gnunet-client/src/statistics_handle.rs",
-            "adapters/ipc-unix/src/handle.rs",
-            "adapters/ipc-unix/src/client_transport.rs"
+            "adapters/statistics-std/src/handle.rs",
+            "adapters/client-std/src/client_transport.rs"
           ],
           "reason": "Bounded admission/Noop/Queued/Coalesced report replaces C void; names copied. Absolute owner-subsystem SET; submitted envelope immutable; pending setters coalesce across GET. Local write is not remote acknowledgment; unknown mutation counts explicit on loss/destroy. Remaining: Use 51-case coverage and real paired traces; exact clock/MQ/inflight, Rust capacity/generation, resolver/activation profiles and API lifetime proof remain independent.",
           "reviewed_signatures": [
@@ -190461,7 +190461,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-statistics-host",
           "--locked"
         ]
       ],
@@ -190488,12 +190488,12 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::update"
+            "gnunet_statistics_host::handle::StatisticsHandle::update"
           ],
           "source_files": [
             "crates/gnunet-client/src/statistics_handle.rs",
-            "adapters/ipc-unix/src/handle.rs",
-            "adapters/ipc-unix/src/client_transport.rs"
+            "adapters/statistics-std/src/handle.rs",
+            "adapters/client-std/src/client_transport.rs"
           ],
           "reason": "Signed relative official SET; newzero is no-op, queued relative sum zero remains work; exact clamp/wrap/persistence. Rust defines INT64_MIN magnitude safely where C negation may be undefined. No invented two-second action expiration. Remaining: Use 51-case coverage and real paired traces; exact clock/MQ/inflight, Rust capacity/generation, resolver/activation profiles and API lifetime proof remain independent.",
           "reviewed_signatures": [
@@ -190512,7 +190512,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-statistics-host",
           "--locked"
         ]
       ],
@@ -190539,12 +190539,12 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::watch"
+            "gnunet_statistics_host::handle::StatisticsHandle::watch"
           ],
           "source_files": [
             "crates/gnunet-client/src/statistics_handle.rs",
-            "adapters/ipc-unix/src/handle.rs",
-            "adapters/ipc-unix/src/client_transport.rs"
+            "adapters/statistics-std/src/handle.rs",
+            "adapters/client-std/src/client_transport.rs"
           ],
           "reason": "Stable logical token replaces proc/cls identity; duplicates separately owned; empty selectors literal. Consumer stores per-watch closure, names borrowed from original registration, return flow ignored. Correct server flag2 and raw reserved preserved, fresh-wire mapping fixes actual C canceled-hole bug. Remaining: Use 51-case coverage and real paired traces; exact clock/MQ/inflight, Rust capacity/generation, resolver/activation profiles and API lifetime proof remain independent.",
           "reviewed_signatures": [
@@ -190563,7 +190563,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-statistics-host",
           "--locked"
         ]
       ],
@@ -190590,12 +190590,12 @@
       "rust_equivalence": [
         {
           "items": [
-            "gnunet_ipc_unix::handle::StatisticsHandle::watch_cancel"
+            "gnunet_statistics_host::handle::StatisticsHandle::watch_cancel"
           ],
           "source_files": [
             "crates/gnunet-client/src/statistics_handle.rs",
-            "adapters/ipc-unix/src/handle.rs",
-            "adapters/ipc-unix/src/client_transport.rs"
+            "adapters/statistics-std/src/handle.rs",
+            "adapters/client-std/src/client_transport.rs"
           ],
           "reason": "Typed original subscription explicitly selected; C same-selector/proc/cls cancel-first can be adapted by preserving ordered tokens, demonstrated in observer. Local only, no wire UNWATCH; queued wire copy consumes tombstone WID; logical generation prevents reused-slot authority. Remaining: Use 51-case coverage and real paired traces; exact clock/MQ/inflight, Rust capacity/generation, resolver/activation profiles and API lifetime proof remain independent.",
           "reviewed_signatures": [
@@ -190614,7 +190614,7 @@
           "-p",
           "gnunet-client",
           "-p",
-          "gnunet-ipc-unix",
+          "gnunet-statistics-host",
           "--locked"
         ]
       ],

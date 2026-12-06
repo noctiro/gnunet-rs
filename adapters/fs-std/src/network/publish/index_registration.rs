@@ -1,10 +1,11 @@
 //! One actual INDEX_START owner, shared by immediate and durable publication.
 use super::{Error, IndexRegistration, RegistrationFailure, TimeLimit, registration_failure};
 use crate::ipc;
+use crate::time_limit::control::{Observation, Priority, observe};
 use gnunet_client_host::{ConnectError, EndpointSource};
 use gnunet_fs::client::Event;
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
-use std::{future::Future, path::Path, time::Duration};
+use std::path::Path;
 
 /// Original actual INDEX_STARTED receipt and independent retirement trouble.
 pub(crate) struct IndexAnswer {
@@ -20,39 +21,6 @@ fn before_submit(cause: Error) -> Box<RegistrationFailure> {
         response: None,
         retirement_error: None,
     })
-}
-enum Observation<T> {
-    Step(T),
-    Cancel,
-}
-async fn observe<F: Future>(
-    future: F,
-    control: &mut impl FnMut() -> bool,
-    enabled: bool,
-) -> Observation<F::Output> {
-    let mut future = std::pin::pin!(future);
-    if !enabled {
-        return Observation::Step(future.await);
-    }
-    loop {
-        let mut tick = std::pin::pin!(tokio::time::sleep(Duration::from_millis(50)));
-        let result = std::future::poll_fn(|cx| {
-            if let std::task::Poll::Ready(step) = future.as_mut().poll(cx) {
-                return std::task::Poll::Ready(Some(step));
-            }
-            if tick.as_mut().poll(cx).is_ready() {
-                return std::task::Poll::Ready(None);
-            }
-            std::task::Poll::Pending
-        })
-        .await;
-        if let Some(step) = result {
-            return Observation::Step(step);
-        }
-        if !control() {
-            return Observation::Cancel;
-        }
-    }
 }
 /// Plain immediate operation has no periodic control-observation wakeups.
 pub(super) async fn immediate(
@@ -113,10 +81,15 @@ async fn execute(
     loop {
         // An observation tick retains this exact pending future. It never
         // restarts deadline, submits another request or discards partial I/O.
-        let observation = observe(time.during(client.drive(None)), &mut control, controlled).await;
+        let observation = observe(
+            time.during(client.drive(None)),
+            controlled.then_some(Priority::Operation),
+            || !control(),
+        )
+        .await;
         let cause = match observation {
-            Observation::Cancel => ProtocolError::Cancelled.into(),
-            Observation::Step(step) => match step {
+            Observation::Cancelled => ProtocolError::Cancelled.into(),
+            Observation::Completed(step) => match step {
                 Ok(Ok(ipc::Step::Event(response))) => match response.event() {
                     Event::IndexStarted => {
                         let retirement_error =
@@ -140,23 +113,28 @@ async fn execute(
                     }
                     _ => ProtocolError::Malformed.into(),
                 },
-                Ok(Ok(ipc::Step::Connected)) => {
-                    preceding = None;
-                    continue;
-                }
-                Ok(Ok(ipc::Step::Retry { cause, .. })) => {
-                    if client.failure().is_some() {
-                        Error::Client(cause)
-                    } else {
-                        if preceding.is_none() {
-                            preceding = Some(cause.into());
-                        }
+                Ok(Ok(ipc::Step::Progress(progress))) => match progress {
+                    ipc::Progress::Connected => {
+                        preceding = None;
                         continue;
                     }
-                }
-                Ok(Ok(ipc::Step::Unavailable(cause))) => cause.into(),
-                Ok(Ok(ipc::Step::Finished)) => ProtocolError::NotReady.into(),
-                Ok(Ok(_)) => continue,
+                    ipc::Progress::Retry { cause, .. } => {
+                        if client.failure().is_some() {
+                            Error::Client(cause)
+                        } else {
+                            if preceding.is_none() {
+                                preceding = Some(cause.into());
+                            }
+                            continue;
+                        }
+                    }
+                    ipc::Progress::Unavailable(cause) => cause.into(),
+                    ipc::Progress::Finished => ProtocolError::NotReady.into(),
+                    ipc::Progress::Read { .. }
+                    | ipc::Progress::Written { .. }
+                    | ipc::Progress::Ignored
+                    | ipc::Progress::WaitDeadline => continue,
+                },
                 Ok(Err(cause)) => cause.into(),
                 Err(cause) => cause,
             },

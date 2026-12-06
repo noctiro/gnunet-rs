@@ -1,0 +1,24 @@
+[package]
+name = "gnunet-dht-get"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gnunet-service-startup.workspace = true
+gnunet-config.workspace = true
+gnunet-dht.workspace = true
+gnunet-dht-client-host.workspace = true
+gnunet-dht-command-host = { workspace = true, features = ["query"] }
+gnunet-eddsa.workspace = true
+gnunet-pils-host = { workspace = true, features = ["identity-read"] }
+gnunet-program-host.workspace = true
+
+[dev-dependencies]
+gnunet-hash.workspace = true
+gnunet-types.workspace = true
+gnunet-wire.workspace = true
+
+[lints]
+workspace = true

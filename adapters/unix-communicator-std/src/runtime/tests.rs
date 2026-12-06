@@ -392,7 +392,7 @@ fn conditional_update(
     address: &[u8],
     now: u64,
 ) -> Result<(), Failure> {
-    use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+    use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
     use gnunet_hello::{HelloBuilder, Limits as HelloLimits};
     let limits = HelloLimits {
         maximum_input_bytes: 4096,

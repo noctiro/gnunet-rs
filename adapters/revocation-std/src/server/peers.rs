@@ -82,8 +82,6 @@ impl Peers {
                 },
             })
         })?;
-        self.native.attach(slot);
-        self.logical.attach(slot);
         self.native
             .update(self.sockets.rows(), slot, Peer::native_due);
         self.logical

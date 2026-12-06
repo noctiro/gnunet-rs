@@ -52,10 +52,6 @@ mod tests {
         delay.ok_or(Error::NotReady)
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Due-at-registration ready admission must survive a rollback before first poll"
-    )]
     fn exact_and_past_absolute_registered_ready_tasks_remain_ready_after_rollback()
     -> Result<(), Error> {
         let rt = runtime()?;
@@ -79,10 +75,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Relative zero is queued ready when registered, without changing the original absolute target"
-    )]
     fn relative_zero_registration_is_ready_across_backwards_adjustment() -> Result<(), Error> {
         let rt = runtime()?;
         let _entered = rt.enter();
@@ -137,10 +129,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "A future deadline not ready at registration must retain its original logical target"
-    )]
     fn not_yet_due_at_registration_is_not_promoted_to_ready_by_rollback() -> Result<(), Error> {
         let rt = runtime()?;
         let _entered = rt.enter();
@@ -162,10 +150,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Explicit never target remains pending when sampled logical now equals MAX"
-    )]
     fn never_is_not_queued_ready_at_max_and_finite_max_minus_one_can_be_ready() -> Result<(), Error>
     {
         let rt = runtime()?;
@@ -191,10 +175,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Failed registration clock sample atomically drops the just-reserved timer slot"
-    )]
     fn finite_registration_sample_failure_returns_exact_error_without_listener_leak()
     -> Result<(), Error> {
         let rt = runtime()?;

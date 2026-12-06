@@ -35,24 +35,14 @@ pub(super) async fn run_native<F: StatisticsFactory>(
         }
         let mut statistics_storage = F::storage();
         let configured = settings.configured;
-        let profile = configured.profile;
+        let profile = configured.profile();
         let source =
             |name: &'static [u8]| EndpointSource::live(live.clone(), name, resolution.clone());
-        let mut section = Vec::new();
-        section.try_reserve_exact(profile.section().len())?;
-        section.extend_from_slice(profile.section());
-        let sources = Sources {
+        let sources = configured.native_sources(Sources {
             transport: source(b"transport"),
             pils: source(b"pils"),
-            nat: Some(crate::Nat {
-                source: source(b"nat"),
-                profiles: gnunet_nat_client_host::Profiles::same(
-                    gnunet_nat_client_host::native_profile()?,
-                ),
-                section,
-                addresses: configured.nat_addresses,
-            }),
-        };
+            nat: Some(source(b"nat")),
+        })?;
         let statistics_clock = sources.transport.clock();
         let pool = FramePool::new(profile, configured.limits, configured.frame_pool_bytes)?;
         let (tls, directory_sync) = configured.prepare_tls()?;
@@ -67,7 +57,7 @@ pub(super) async fn run_native<F: StatisticsFactory>(
         if let Poll::Ready(stopped) = poll_fn(|cx| Poll::Ready(signals.poll_stop(cx))).await {
             return stopped.map_err(|error| Box::new(error) as Failure);
         }
-        let bind = configured.bind.socket()?;
+        let bind = configured.bind;
         pool.run(sources, bind, tls, Default::default(), async |runtime| {
             let statistics_config = statistics::Configuration {
                 profile,

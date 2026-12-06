@@ -1,6 +1,7 @@
 //! Explicit NAMESTORE maintenance over the original IDENTITY inventory and
 //! credited NAMESTORE sources. No cross-service transaction or replay exists.
 use super::{DirectEndpoints, Result, records_json, row, string_json, text};
+use crate::key_output;
 use gnunet::{
     clients::{identity, namestore as ns},
     types::Error as Fault,
@@ -609,7 +610,7 @@ async fn execute(
                         } else {
                             let public = json!({"event":"namestore_orphan_records","ordinal":facts.selected,
                                 "label":string_json(label.bytes()),"expires_us":expires.as_micros(),"records":records_json(records).map_err(Cause::Output)?});
-                            crate::identity::private_key_row(out, &public, &key).map_err(Cause::Output)?;
+                            key_output::json_row(out, &public, &key).map_err(Cause::Output)?;
                         }
                     }
                     // Even the last allowed record gets one further read credit:

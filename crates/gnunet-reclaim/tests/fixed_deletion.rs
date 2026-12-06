@@ -81,10 +81,6 @@ fn retained<'a>(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "asserts exact removal and surviving records"
-)]
 fn both_delete_opcodes_close_dependencies_across_the_whole_zone() -> Result<(), Error> {
     let [a, b, c, d, e, h, missing] = [2, 3, 4, 5, 6, 9, 10].map(|id| Identifier::new([id; 32]));
     let [a_label, b_label, c_label, d_label, e_label, h_label] = [
@@ -241,10 +237,6 @@ fn both_delete_opcodes_close_dependencies_across_the_whole_zone() -> Result<(), 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "asserts no plan from invalid snapshot"
-)]
 fn deletion_requires_a_present_target_and_both_complete_scans() -> Result<(), Error> {
     let id = Identifier::new([3; 32]);
     let target_label = label(id)?;

@@ -1,9 +1,17 @@
 //! Explicit source, bounded resource and actual local observation types.
 use gnunet_client_host::EndpointSource;
-use gnunet_transport_quic::frame;
+use gnunet_transport_quic::{Profile, frame};
 use gnunet_types::Error as Protocol;
-use gnunet_wire::official::communicator::DEFAULT_PEER_IDLE_TIMEOUT;
+use gnunet_wire::official::{
+    MAX_MESSAGE_SIZE,
+    communicator::{DEFAULT_PEER_IDLE_TIMEOUT, MAX_INCOMING},
+};
 use std::{cell::Cell, fmt, net::SocketAddr, time::Duration};
+
+/// Original local send identity, minted by the communicator's MQ owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SendId(pub(crate) u64);
+
 /// Stable caller-owned allocation domains. No task, global state or native IO.
 #[derive(Default)]
 pub struct Instance {
@@ -35,14 +43,16 @@ impl fmt::Debug for Epoch<'_> {
         f.debug_tuple("QuicSource").field(&self.allocation).finish()
     }
 }
-/// Fixed actual selectors. Their clock and Resolver remain caller-owned.
-pub struct Sources {
+/// Fixed actual selectors. Configured startup derives a native NAT policy from
+/// its endpoint; explicit startup supplies the full [`Nat`] policy.
+pub struct Sources<NatSource = Nat> {
     /// Standard TRANSPORT communicator MQ, not a custom transport protocol.
     pub transport: EndpointSource,
     /// Public local PILS observation, with explicit metadata-only default profile.
     pub pils: EndpointSource,
-    /// Optional actual NAT service. None is an explicit local-only profile.
-    pub nat: Option<Nat>,
+    /// Optional NAT service for portable listeners. None publishes eligible
+    /// bound endpoints directly; scoped listeners always stay local.
+    pub nat: Option<NatSource>,
 }
 /// Explicit original NAT source/profile; no native sockaddr ABI is inferred.
 pub struct Nat {
@@ -50,8 +60,6 @@ pub struct Nat {
     pub source: EndpointSource,
     /// Exact client/service producer ABIs.
     pub profiles: gnunet_nat_client_host::Profiles,
-    /// Official configuration section without a terminal NUL.
-    pub section: Vec<u8>,
     /// Maximum live original address callbacks/advertisements.
     pub addresses: usize,
 }
@@ -65,7 +73,7 @@ pub struct Limits {
     pub interfaces: gnunet_native::interfaces::Limits,
     /// Actual read-only local-prefix classification refresh interval.
     pub interface_refresh: Duration,
-    /// Raw incoming complete frame bound; independent of advertised TX1000.
+    /// Raw incoming complete frame bound.
     pub raw_body: usize,
     /// H3 per-stream body bound, matching C internal1452 by default.
     pub h3_body: usize,
@@ -77,9 +85,9 @@ pub struct Limits {
     pub h3_request_timeout: Duration,
     /// Maximum total request intents per original H3 source.
     pub h3_requests: u64,
-    /// Retained original communicator FIFO frame cap, at least4.
+    /// Retained communicator FIFO frame cap.
     pub output_frames: usize,
-    /// Retained actual FIFO bytes, at least131070.
+    /// Retained communicator FIFO bytes.
     pub output_bytes: usize,
     /// Finite native read/write slice.
     pub io_slice: usize,
@@ -98,6 +106,7 @@ pub struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
+        const OUTPUT_FRAMES: usize = 16;
         Self {
             backend: crate::endpoint::Limits::default(),
             interfaces: gnunet_native::interfaces::Limits::default(),
@@ -108,9 +117,9 @@ impl Default for Limits {
             h3_polls: 16,
             h3_request_timeout: Duration::from_secs(30),
             h3_requests: 65536,
-            output_frames: 16,
-            output_bytes: 1048560,
-            io_slice: 65535,
+            output_frames: OUTPUT_FRAMES,
+            output_bytes: OUTPUT_FRAMES * MAX_MESSAGE_SIZE,
+            io_slice: MAX_MESSAGE_SIZE,
             startup: Duration::from_secs(30),
             operation: Duration::from_secs(30),
             idle: DEFAULT_PEER_IDLE_TIMEOUT,
@@ -122,14 +131,12 @@ impl Default for Limits {
 }
 impl Limits {
     pub(crate) fn validate(self) -> Result<(), Fault> {
+        crate::ipc::output_budget(self.output_frames, self.output_bytes)?;
         if self.backend.connections == 0
             || self.backend.connections > 65535
-            || self.output_frames < 4
-            || self.output_frames > 65535
-            || self.output_bytes < 131070
             || self.io_slice == 0
-            || !(1000..=gnunet_wire::official::communicator::MAX_INCOMING).contains(&self.raw_body)
-            || !(1080..=gnunet_wire::official::communicator::MAX_INCOMING).contains(&self.h3_body)
+            || !(Profile::Raw.advertised_mtu()..=MAX_INCOMING).contains(&self.raw_body)
+            || !(Profile::Http3.advertised_mtu()..=MAX_INCOMING).contains(&self.h3_body)
             || self.h3_headers < 128
             || self.h3_headers > 65535
             || !(1..=16).contains(&self.h3_polls)

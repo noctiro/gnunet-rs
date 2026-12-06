@@ -1,9 +1,6 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible disk tests assert durable state and native commit boundaries"
-)]
 use super::*;
 use gnunet_wire::official::AbsoluteTime;
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     fs,
@@ -66,6 +63,51 @@ fn get(key: &[u8; 64], kind: u32, uid: u64) -> Selection<'_> {
         next_uid: uid,
         random: false,
     }
+}
+
+#[test]
+fn full_size_value_round_trips_and_a_corrupt_read_clears_the_destination() -> TestResult {
+    use gnunet_wire::official::datastore::MAX_VALUE_BYTES;
+
+    let directory = Directory::new()?;
+    let key = [3; 64];
+    let value = vec![0xa7; MAX_VALUE_BYTES];
+    let mut output = vec![0; value.len()];
+    let mut store = Store::open(&directory.0, Limits::default())?;
+    store.put(input(&key, &value, 1, 0, 0, 2, 100), policy())?;
+    store
+        .select(get(&key, 1, 0), 0)?
+        .ok_or(ProtocolError::NotFound)?
+        .read(&mut output)?;
+    assert_eq!(output, value);
+
+    let path = fs::read_dir(directory.0.join("values"))?
+        .next()
+        .transpose()?
+        .ok_or(ProtocolError::NotFound)?
+        .path();
+    {
+        let mut file = fs::OpenOptions::new().write(true).open(path)?;
+        file.seek(io::SeekFrom::End(-1))?;
+        file.write_all(&[0])?;
+    }
+    let got = store
+        .select(Selection::Replication, 0)?
+        .ok_or(ProtocolError::NotFound)?
+        .read(&mut output);
+    assert!(matches!(
+        got,
+        Err(Error {
+            stage: "value-checksum",
+            ..
+        })
+    ));
+    assert!(output.iter().all(|&byte| byte == 0));
+    let row = store
+        .select(get(&key, 1, 0), 0)?
+        .ok_or(ProtocolError::NotFound)?;
+    assert_eq!(row.metadata().replication, 2);
+    Ok(())
 }
 
 #[test]
@@ -530,7 +572,7 @@ fn replay_checks_operation_shape_only_for_sealed_transactions_after_the_checkpoi
         let slot = codec::HEADER_BYTES..clear.len() - codec::TRAILER_BYTES;
         batch[slot.clone()].copy_from_slice(&clear[slot]);
         let seal = batch.len() - codec::TRAILER_BYTES;
-        let digest = hash256(&batch[..seal]);
+        let digest = Sha256::digest(&batch[..seal]);
         batch[seal..seal + digest.len()].copy_from_slice(&digest);
         Ok(batch)
     };

@@ -1,18 +1,15 @@
 //! Actual Rust standard-profile PILS socket/signatures. Book/CORE transmission
 //! receipts are deliberately modeled; this does not prove C peer interoperability.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible native signer model asserts exact source/book/job, real signature, original partial cancellation and no reissue"
-)]
 use gnunet_cadet::connection::{
-    self, Authentication, Book, Frame, FrameSlot, NeighborSlot, OriginSlot, RouteSlot, RouteStorage,
+    self, Authentication, Book, BookStorage, Frame, FrameSlot, NeighborSlot, OriginSlot, RouteSlot,
+    RouteStorage,
 };
 use gnunet_cadet_host::{
     signing::{Completion, Connecting, JobSlot, Limits, Step},
     time::Timebase,
 };
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_pils::{
     Action, HelloLimits, MasterKey, Profile, Service,
     client::{self as pc, Instance},
@@ -173,15 +170,17 @@ fn actual_signer_retains_capacity_result_and_drains_original_partial_cancel_on_o
         let mut book = Book::new(
             &mut book_instance,
             local,
-            &mut neighbors,
-            RouteStorage::new(
-                &mut routes,
-                &mut cid_order,
-                &mut endpoint_order,
-                &mut route_work,
-            )?,
-            &mut origins,
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut cid_order,
+                    &mut endpoint_order,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             now,
             connection::Limits::default(),
         )?;

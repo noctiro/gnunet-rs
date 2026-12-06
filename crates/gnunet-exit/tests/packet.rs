@@ -6,7 +6,7 @@ use gnunet_exit::{
     policy::{Endpoint, Protocol, Tuple},
 };
 use gnunet_types::Error;
-use gnunet_vpn::packet::{Packet, Quoted, build_parts, quote};
+use gnunet_wire::ip::{Packet, Quoted, build_parts, quote};
 use gnunet_wire::official::vpn::PeerMessage;
 
 const TCP: Tuple = Tuple {
@@ -22,10 +22,6 @@ const TCP: Tuple = Tuple {
 };
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert TCP packet and wire contracts"
-)]
 fn tcp_uses_physical_ports_and_preserves_options_and_data() -> Result<(), Error> {
     let mut header = [0; 20];
     header[2..4].copy_from_slice(&TCP.remote.port.to_be_bytes());
@@ -100,10 +96,6 @@ fn tcp_uses_physical_ports_and_preserves_options_and_data() -> Result<(), Error>
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert ICMP quote direction and omission"
-)]
 fn router_return_matches_embedded_transport_and_omits_quote() -> Result<(), Error> {
     let router = Address::V4([192, 0, 2, 254]);
     let header = [3, 1, 0, 0, 0, 0, 0, 0];

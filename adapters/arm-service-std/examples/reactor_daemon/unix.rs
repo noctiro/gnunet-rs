@@ -6,7 +6,7 @@ use gnunet_arm_service_core::{
 };
 use gnunet_arm_service_host::{
     listeners::ManagedListeners,
-    reactor::{Activity, Driver, Limits, State, SystemClock},
+    reactor::{Activity, ControlAccess, Driver, Limits, State, SystemClock},
     registry::{self, Registry},
 };
 use gnunet_config::{BinaryPathCache, Configuration, ProjectData};
@@ -112,7 +112,12 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
                 b"arm",
                 gnunet_service_runtime::service::ShutdownMode::Immediate,
             )?;
-            let mut state = State::new(control, Limits::default())?;
+            let mut state = State::new(
+                control,
+                Limits::default(),
+                &registry,
+                ControlAccess::new(options.access, None),
+            )?;
             let row = ServiceInfo {
                 name: b"",
                 binary: b"",
@@ -125,7 +130,6 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             let mut clock = SystemClock;
             let mut driver = Driver::new(
                 &mut owner,
-                &registry,
                 &mut managed,
                 &mut children.0,
                 &mut state,
@@ -134,7 +138,6 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
                     helper: &helper,
                     environment: &environment,
                 },
-                &options,
                 &mut rows,
                 &mut clock,
             )?;

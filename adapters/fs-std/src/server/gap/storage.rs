@@ -1,11 +1,16 @@
 //! Explicit native DATASTORE cache/replication/advertisement port and shared resolver.
 //! No Index/WAL, worker, resolver service, task, retry mutation or private wire.
-use super::super::{IndexResolver, Resolution, cadet_server::source};
-use gnunet_datastore_host::{self as ds, Client, Interruption, Operation, Outcome, Step};
+use super::super::{
+    IndexResolver, Resolution,
+    cadet_server::source,
+    ports::maintenance_store::{Command, Failure, Port, Progress, Terminal, ready_on},
+};
+use crate::index::OnDemand;
+use gnunet_datastore_host::Outcome;
 use gnunet_fs::gap::{self as gap, storage as pure};
 use gnunet_service_runtime::{clock::RuntimeClock, framing::OwnedFrame};
-use gnunet_types::{AbsoluteTime, Duration as Timeout, Error, MonoInstant};
-use gnunet_wire::official::datastore::{Request, Response};
+use gnunet_types::{AbsoluteTime, Error, MonoInstant};
+use gnunet_wire::official::datastore::Response;
 use std::{
     error::Error as StdError,
     fmt,
@@ -13,7 +18,6 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::time::Instant;
 
 // This driver schedules against its qualified logical runtime clock.
 fn logical_time(now: u64) -> pure::Time {
@@ -22,300 +26,6 @@ fn logical_time(now: u64) -> pure::Time {
         elapsed: MonoInstant(now),
     }
 }
-/// Original actual port/source failure, retaining native certainty and cause.
-pub type Failure = Box<dyn StdError + Send + Sync>;
-/// Original native terminal, including a real late reply and interrupted outcome.
-pub struct Terminal {
-    /// Original local operation label supplied at admission, never wire data.
-    pub token: u64,
-    /// Actual original DATASTORE completion certainty, never inferred from code0.
-    pub outcome: Outcome,
-    /// Original caller interruption, independent of any actual late reply.
-    pub interruption: Option<Interruption>,
-    /// Original actual DATA/STATUS/END, absent for local/lost completions.
-    pub frame: Option<OwnedFrame>,
-    /// Original MQ/setup failure, if observed before this completion.
-    pub cause: Option<Failure>,
-    /// Independent physical close/drain failure, preserving the original cause.
-    pub cleanup: Option<Failure>,
-}
-impl fmt::Debug for Terminal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FsStorageTerminal")
-            .field("token", &self.token)
-            .field("outcome", &self.outcome)
-            .field("interruption", &self.interruption)
-            .field("frame_bytes", &self.frame.as_ref().map(OwnedFrame::len))
-            .field("cause", &self.cause)
-            .field("cleanup", &self.cleanup)
-            .finish()
-    }
-}
-impl fmt::Display for Terminal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "original FS storage completion: {self:?}")
-    }
-}
-impl StdError for Terminal {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.cause
-            .as_ref()
-            .or(self.cleanup.as_ref())
-            .map(|e| e.as_ref() as &(dyn StdError + 'static))
-    }
-}
-/// One bounded native storage progress action; idle is Pending, never fake END.
-pub enum Progress {
-    /// Actual native IO/connection/timeout progress.
-    Activity,
-    /// Original actual terminal, retained independently of later work.
-    Complete(Terminal),
-}
-/// Dedicated explicit serialized DATASTORE connection. Mutation/selection tokens
-/// are retained until their original actual completion or physical retirement.
-pub trait Port {
-    /// Same source-clock identity; the driver rejects a different clock.
-    fn clock(&self) -> Arc<dyn RuntimeClock>;
-    /// Explicit permanent original-owner retirement, not a row-level failure.
-    fn closed(&self) -> bool;
-    /// Admit one copied original official request. Conflict preserves prior work.
-    fn start(&mut self, token: u64, request: Request<'_>) -> Result<(), Failure>;
-    /// Drive and settle original work without side-effect replay.
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Failure>>;
-    /// Poll under an original absolute native bound. A port without that
-    /// capability refuses explicitly; ordinary GAP polling remains unchanged.
-    fn poll_until(
-        &mut self,
-        _cx: &mut Context<'_>,
-        _hard: Instant,
-    ) -> Poll<Result<Progress, Failure>> {
-        Poll::Ready(Err(Error::Unsupported.into()))
-    }
-    /// Cancel the exact active caller token, physically retire its original
-    /// native source if needed and transfer its actual terminal. No clock sample
-    /// or fabricated completion is allowed at this cleanup boundary.
-    fn cancel_retained(&mut self, _token: u64) -> Result<Terminal, Failure> {
-        Err(Error::Unsupported.into())
-    }
-    /// Stop future admission; already admitted operations drain their original
-    /// finite deadline/receipt without inventing a cancellation or completion.
-    fn request_retire(&mut self) -> Result<(), Failure>;
-    /// Physical close must return the original terminal separately from cleanup.
-    fn close(&mut self) -> Result<Option<Terminal>, Failure>;
-}
-struct Active<'id> {
-    token: u64,
-    operation: Operation<'id>,
-    cause: Option<Failure>,
-}
-/// Actual unmodified Rust native DATASTORE client, with one original request.
-pub struct Datastore<'id, 'slots> {
-    client: Client<'id, 'slots>,
-    timeout: Timeout,
-    active: Option<Active<'id>>,
-    closed: bool,
-    retiring: bool,
-}
-impl<'id, 'slots> Datastore<'id, 'slots> {
-    /// Consume one explicit idle native client, without opening an extra worker.
-    pub fn new(client: Client<'id, 'slots>, timeout: Timeout) -> Result<Self, Failure> {
-        if client.pending() != 0
-            || client.retained_replies() != (0, 0)
-            || timeout.0 == 0
-            || timeout.0 > client.protocol_limits().max_lifetime.0
-        {
-            return Err(Error::InvalidInput.into());
-        }
-        Ok(Self {
-            client,
-            timeout,
-            active: None,
-            closed: false,
-            retiring: false,
-        })
-    }
-    fn completed(&mut self) -> Result<Option<Terminal>, Failure> {
-        let Some(active) = self.active.as_ref() else {
-            return Ok(None);
-        };
-        let taken = match self.client.take(active.operation) {
-            Ok(t) => t,
-            Err(ds::Error::Protocol(Error::NotReady)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let active = self.active.take().ok_or(Error::StaleGeneration)?;
-        Ok(Some(Terminal {
-            token: active.token,
-            outcome: taken.completion.outcome,
-            interruption: taken.completion.interruption,
-            frame: taken.into_frame(),
-            cause: active.cause,
-            cleanup: None,
-        }))
-    }
-    fn failed(&mut self, cause: Failure) -> Result<Progress, Failure> {
-        self.closed = true;
-        if let Some(a) = &mut self.active
-            && a.cause.is_none()
-        {
-            a.cause = Some(cause)
-        }
-        let physical = self.client.close().map_err(|e| Box::new(e) as Failure);
-        let terminal = self.completed()?;
-        match (physical, terminal) {
-            (Ok(()), Some(t)) => Ok(Progress::Complete(t)),
-            (Err(e), Some(mut t)) => {
-                t.cleanup = Some(e);
-                Err(Box::new(t))
-            }
-            (Err(e), None) => Err(e),
-            (Ok(()), None) => Err(Error::Closed.into()),
-        }
-    }
-}
-impl Datastore<'_, '_> {
-    fn poll_original(
-        &mut self,
-        cx: &mut Context<'_>,
-        hard: Option<Instant>,
-    ) -> Poll<Result<Progress, Failure>> {
-        if self.active.is_none() {
-            return Poll::Pending;
-        }
-        match self.completed() {
-            Ok(Some(t)) => return Poll::Ready(Ok(Progress::Complete(t))),
-            Ok(None) => {}
-            Err(e) => return Poll::Ready(Err(e)),
-        }
-        let step = {
-            let mut wait = std::pin::pin!(self.client.drive(hard));
-            wait.as_mut().poll(cx)
-        };
-        match step {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(self.failed(e.into())),
-            Poll::Ready(Ok(Step::Unavailable(e))) => Poll::Ready(self.failed(e.into())),
-            Poll::Ready(Ok(Step::Closed)) => {
-                self.closed = true;
-                match self.completed() {
-                    Ok(Some(t)) => Poll::Ready(Ok(Progress::Complete(t))),
-                    Ok(None) => Poll::Ready(Err(Error::Closed.into())),
-                    Err(e) => Poll::Ready(Err(e)),
-                }
-            }
-            Poll::Ready(Ok(Step::Lost { cause, .. })) => {
-                if let Some(a) = &mut self.active {
-                    a.cause = Some(Box::new(NativeLoss(cause)))
-                }
-                match self.completed() {
-                    Ok(Some(t)) => Poll::Ready(Ok(Progress::Complete(t))),
-                    Ok(None) => Poll::Ready(Ok(Progress::Activity)),
-                    Err(e) => Poll::Ready(Err(e)),
-                }
-            }
-            Poll::Ready(Ok(Step::ConnectRetry { error, .. })) => {
-                if let Some(a) = &mut self.active
-                    && a.cause.is_none()
-                {
-                    a.cause = Some(error.into())
-                }
-                Poll::Ready(Ok(Progress::Activity))
-            }
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(Progress::Activity)),
-        }
-    }
-}
-impl Port for Datastore<'_, '_> {
-    fn clock(&self) -> Arc<dyn RuntimeClock> {
-        self.client.clock()
-    }
-    fn closed(&self) -> bool {
-        self.closed
-    }
-    fn start(&mut self, token: u64, request: Request<'_>) -> Result<(), Failure> {
-        if self.closed || self.retiring {
-            return Err(Error::Closed.into());
-        }
-        if self.active.is_some() {
-            return Err(Error::Conflict.into());
-        }
-        if !matches!(
-            request,
-            Request::Put(_) | Request::Replication | Request::ZeroAnonymity { .. }
-        ) {
-            return Err(Error::Unsupported.into());
-        }
-        let operation = self.client.submit(request, None, self.timeout)?;
-        self.active = Some(Active {
-            token,
-            operation,
-            cause: None,
-        });
-        Ok(())
-    }
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Failure>> {
-        self.poll_original(cx, None)
-    }
-    fn poll_until(
-        &mut self,
-        cx: &mut Context<'_>,
-        hard: Instant,
-    ) -> Poll<Result<Progress, Failure>> {
-        self.poll_original(cx, Some(hard))
-    }
-    fn cancel_retained(&mut self, token: u64) -> Result<Terminal, Failure> {
-        if self
-            .active
-            .as_ref()
-            .is_none_or(|active| active.token != token)
-        {
-            return Err(Error::StaleGeneration.into());
-        }
-        if let Some(terminal) = self.completed()? {
-            return Ok(terminal);
-        }
-        let operation = self
-            .active
-            .as_ref()
-            .ok_or(Error::StaleGeneration)?
-            .operation;
-        if let Some(Step::Lost { cause, .. }) = self.client.cancel_and_retire(operation)?
-            && let Some(active) = &mut self.active
-            && active.cause.is_none()
-        {
-            active.cause = Some(Box::new(NativeLoss(cause)));
-        }
-        self.completed()?.ok_or_else(|| Error::NotReady.into())
-    }
-    fn request_retire(&mut self) -> Result<(), Failure> {
-        self.retiring = true;
-        Ok(())
-    }
-    fn close(&mut self) -> Result<Option<Terminal>, Failure> {
-        self.closed = true;
-        let physical = self.client.close();
-        let terminal = self.completed()?;
-        match physical {
-            Ok(()) => Ok(terminal),
-            Err(e) => {
-                if let Some(mut t) = terminal {
-                    t.cleanup = Some(e.into());
-                    Err(Box::new(t))
-                } else {
-                    Err(e.into())
-                }
-            }
-        }
-    }
-}
-#[derive(Debug)]
-struct NativeLoss(ds::Loss);
-impl fmt::Display for NativeLoss {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "original DATASTORE MQ loss: {:?}", self.0)
-    }
-}
-impl StdError for NativeLoss {}
 /// Exact rejected selected DATA/peer PUT, preserving its actual cause/provenance.
 pub struct Rejected {
     /// Actual original complete frame, without a fabricated UID or source policy.
@@ -375,44 +85,69 @@ struct Resolving<'id> {
     record: OwnedFrame,
     job: Resolution,
 }
+/// Backing and native capabilities for a fresh GAP storage driver.
+pub struct Setup<'id, 'slots, 'bytes> {
+    /// Exclusive storage-token brand.
+    pub instance: &'id mut pure::Instance,
+    /// Replication peer rows.
+    pub peers: &'slots mut [pure::PeerSlot<'id>],
+    /// Cache write rows.
+    pub cache: &'slots mut [pure::CacheSlot<'id, 'bytes>],
+    /// Migration block rows.
+    pub migration: &'slots mut [pure::MigrationSlot<'id, 'bytes>],
+    /// Cache and migration policy.
+    pub limits: pure::Limits,
+    /// Dedicated idle DATASTORE port when caching or pushing is enabled.
+    pub port: Option<Box<dyn Port + 'slots>>,
+    /// Weak access to the original index worker for on-demand blocks.
+    pub resolver: Option<IndexResolver>,
+}
+
 /// Production composition of fixed pure ownership and an explicit native store
 /// port. The resolver is the weak port of the original single index worker.
 pub struct Driver<'id, 'slots, 'bytes> {
     owner: pure::Owner<'id, 'slots, 'bytes>,
-    port: Box<dyn Port + 'slots>,
+    port: Option<Box<dyn Port + 'slots>>,
     resolver: Option<IndexResolver>,
-    clock: Arc<dyn RuntimeClock>,
     resolving: Option<Resolving<'id>>,
     stopping: bool,
     closed: bool,
     report: Report,
 }
 impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
-    /// Connect explicit ports before polling. A distinct clock is rejected.
+    /// Construct fresh storage state before polling.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid backing, a non-idle port or a mismatched clock.
     pub fn new(
-        owner: pure::Owner<'id, 'slots, 'bytes>,
-        port: Box<dyn Port + 'slots>,
-        resolver: Option<IndexResolver>,
-        clock: Arc<dyn RuntimeClock>,
-    ) -> Result<Self, Failure> {
-        if !Arc::ptr_eq(&clock, &port.clock()) || owner.active().is_some() {
-            return Err(Error::Conflict.into());
+        setup: Setup<'id, 'slots, 'bytes>,
+        clock: &Arc<dyn RuntimeClock>,
+    ) -> Result<Self, Error> {
+        if setup.port.is_some() != setup.limits.uses_datastore()
+            || setup
+                .port
+                .as_deref()
+                .is_some_and(|port| !ready_on(port, clock))
+        {
+            return Err(Error::Conflict);
         }
+        let owner = pure::Owner::new(
+            setup.instance,
+            setup.peers,
+            setup.cache,
+            setup.migration,
+            setup.limits,
+        )?;
         Ok(Self {
             owner,
-            port,
-            resolver,
-            clock,
+            port: setup.port,
+            resolver: setup.resolver,
             resolving: None,
             stopping: false,
             closed: false,
             report: Report::default(),
         })
-    }
-    /// Same source-clock identity, without another clock listener.
-    #[must_use]
-    pub fn clock(&self) -> Arc<dyn RuntimeClock> {
-        self.clock.clone()
     }
     /// Exact pure source/peer/receipt state.
     #[must_use]
@@ -471,18 +206,17 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
             interest.requested,
             logical_time(now),
         )? {
+            let cause = match reason {
+                pure::Declined::Capacity => Error::Capacity,
+                // The owner still schedules pressure for unsolicited PUTs,
+                // but disabled caching isn't a failed storage operation.
+                pure::Declined::Disabled => return Ok(()),
+                pure::Declined::Expired => Error::Timeout,
+                pure::Declined::TooLarge => Error::TooLarge,
+            };
             if self.report.first_rejected.is_none() {
                 let original = Self::copy(checked.bytes())?;
-                self.rejected(
-                    original,
-                    match reason {
-                        pure::Declined::Capacity => Error::Capacity,
-                        pure::Declined::Disabled => Error::PermissionDenied,
-                        pure::Declined::Expired => Error::Timeout,
-                        pure::Declined::TooLarge => Error::TooLarge,
-                    }
-                    .into(),
-                );
+                self.rejected(original, cause.into());
             } else {
                 self.report.rejected = self.report.rejected.saturating_add(1);
             }
@@ -498,8 +232,8 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
         let Response::Data(data) = Response::decode(record.bytes())? else {
             return Err(Error::Malformed.into());
         };
-        if data.kind == 6 {
-            let descriptor = match <[u8; 72]>::try_from(data.value) {
+        if data.kind == OnDemand::KIND {
+            let descriptor = match OnDemand::decode(data.value) {
                 Ok(v) => v,
                 Err(_) => {
                     self.owner.failed(token, false, now)?;
@@ -512,7 +246,7 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
                 self.rejected(record, Error::Unsupported.into());
                 return Ok(());
             };
-            match resolver.resolve(*data.key, descriptor) {
+            match resolver.resolve_with_headroom(*data.key, descriptor, 0) {
                 Ok(job) => self.resolving = Some(Resolving { token, record, job }),
                 Err(e) => {
                     self.owner.failed(token, false, now)?;
@@ -540,6 +274,7 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
     fn terminal(
         &mut self,
         terminal: Terminal,
+        port_closed: bool,
         now: u64,
         entropy: &mut impl gap::Entropy,
     ) -> Result<(), Failure> {
@@ -549,7 +284,7 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
             .active()
             .filter(|t| t.value() == terminal.token)
             .ok_or(Error::StaleGeneration)?;
-        if self.port.closed()
+        if port_closed
             || terminal.interruption.is_some()
             || matches!(terminal.outcome, Outcome::Unknown)
         {
@@ -662,15 +397,19 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
                 }
             }
         }
-        match self.port.poll(cx) {
+        let Some(port) = &mut self.port else {
+            return Poll::Pending;
+        };
+        match port.poll(cx) {
             Poll::Ready(Ok(Progress::Activity)) => return Poll::Ready(Ok(true)),
             Poll::Ready(Ok(Progress::Complete(t))) => {
-                return Poll::Ready(self.terminal(t, now, entropy).map(|()| true));
+                let closed = port.closed();
+                return Poll::Ready(self.terminal(t, closed, now, entropy).map(|()| true));
             }
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => {}
         }
-        if self.port.closed() {
+        if port.closed() {
             return Poll::Ready(Err(Error::Closed.into()));
         }
         let admitted = {
@@ -678,11 +417,11 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
                 return Poll::Pending;
             };
             match command {
-                pure::Command::Put(write) => self
-                    .port
-                    .start(write.token.value(), Request::Put(write.data)),
+                pure::Command::Put(write) => {
+                    port.start(write.token.value(), Command::Put(write.data))
+                }
                 pure::Command::Replication(token) => {
-                    self.port.start(token.value(), Request::Replication)
+                    port.start(token.value(), Command::Replication)
                 }
             }
         };
@@ -792,7 +531,9 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
         if !self.stopping {
             self.stopping = true;
             self.owner.request_shutdown();
-            self.port.request_retire()?
+            if let Some(port) = &mut self.port {
+                port.request_retire()?
+            }
         }
         Ok(())
     }
@@ -806,7 +547,11 @@ impl<'id, 'slots, 'bytes> Driver<'id, 'slots, 'bytes> {
     pub fn close(&mut self, now: u64) -> Result<(), Failure> {
         self.stopping = true;
         self.owner.request_shutdown();
-        let terminal = self.port.close()?;
+        let terminal = if let Some(port) = &mut self.port {
+            port.close()?
+        } else {
+            None
+        };
         self.closed = true;
         if let Some(t) = terminal {
             if let Some(token) = self.owner.active() {
@@ -859,24 +604,7 @@ impl<
     const N: usize,
 > Router<'c, 'g, 'slots, 'bytes, S, E, P, N>
 {
-    /// Install explicit optional storage ports before the first CORE poll. The
-    /// same clock/weak resolver are supplied by the foreground's sole worker.
-    pub fn install_storage(
-        &mut self,
-        driver: Driver<'g, 'slots, 'bytes>,
-    ) -> Result<(), RouterError> {
-        if self.storage.is_some()
-            || self.epoch.is_some()
-            || !self.peers.is_empty()
-            || self.send.is_some()
-            || !Arc::ptr_eq(&self.clock, &driver.clock())
-        {
-            return Err(Error::Conflict.into());
-        }
-        self.storage = Some(driver);
-        Ok(())
-    }
-    /// Actual optional storage ownership/receipts; absence means no cache backend.
+    /// Optional migration control and DATASTORE work, with local receipts.
     #[must_use]
     pub const fn storage(&self) -> Option<&Driver<'g, 'slots, 'bytes>> {
         self.storage.as_ref()

@@ -1,16 +1,21 @@
 //! Typed replay of bounded durable download facts. This is not source authentication.
 use super::{codec, store::Store};
 use crate::{
-    network::tree_download::{TreeDownloadOptions, paths::root_id},
+    network::{
+        DownloadContent,
+        tree_download::{TreeDownloadOptions, paths::root_id},
+    },
     output::{CommitStage, FileIdentity},
+    search::{ManagedLimits, MetadataItem},
 };
-use gnunet_fs::{Content, Location, Uri, directory::walk::Kind};
+use gnunet_fs::{Content, Location, Uri, directory::walk::Kind, metadata};
 use std::ops::Range;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Strict typed replay refusal, independent of native output/storage certainty.
@@ -30,6 +35,8 @@ pub enum ModelError {
     Transition,
     /// Official URI parser or LOC signature verification refused.
     Protocol(gnunet_types::Error),
+    /// The original search metadata could not be represented as a complete container.
+    Metadata(metadata::Error),
 }
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -40,6 +47,7 @@ impl std::error::Error for ModelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Protocol(error) => Some(error),
+            Self::Metadata(error) => Some(error),
             _ => None,
         }
     }
@@ -47,6 +55,11 @@ impl std::error::Error for ModelError {
 impl From<gnunet_types::Error> for ModelError {
     fn from(e: gnunet_types::Error) -> Self {
         Self::Protocol(e)
+    }
+}
+impl From<metadata::Error> for ModelError {
+    fn from(error: metadata::Error) -> Self {
+        Self::Metadata(error)
     }
 }
 /// Explicit interpretation of the original root. A CHK alone carries no file
@@ -70,6 +83,34 @@ impl RootMode {
         }
     }
 }
+/// Original durable search and its scope-bound result identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SearchOrigin {
+    pub(crate) search: [u8; 32],
+    pub(crate) result: [u8; 64],
+}
+
+#[derive(Clone)]
+pub(crate) struct SearchRoot {
+    pub(super) origin: SearchOrigin,
+    pub(super) metadata: Arc<[MetadataItem]>,
+}
+
+impl SearchRoot {
+    pub(crate) fn new(origin: SearchOrigin, metadata: Arc<[MetadataItem]>) -> Self {
+        Self { origin, metadata }
+    }
+}
+
+impl fmt::Debug for SearchRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchRoot")
+            .field("origin", &self.origin)
+            .field("metadata_entries", &self.metadata.len())
+            .finish()
+    }
+}
+
 /// Immutable persisted download inputs; run deadline is deliberately omitted by codec.
 #[derive(Clone, Debug)]
 pub struct Manifest {
@@ -81,15 +122,30 @@ pub struct Manifest {
     pub mode: RootMode,
     /// Persisted policy; deadline is zero and the process-local native bound is absent.
     pub options: TreeDownloadOptions,
+    pub(super) search_root: Option<SearchRoot>,
 }
 impl Manifest {
     /// Reparse original official content identity under persisted URI limits.
     pub fn root_content(&self) -> Result<Content, ModelError> {
-        match Uri::parse(&self.root_uri, self.options.directory.uri)? {
+        match Uri::parse(&self.root_uri, self.options.limits.directory.uri)? {
             Uri::Content(c) => Ok(c),
             Uri::Location(loc) => Ok(loc.content()),
             _ => Err(ModelError::Format),
         }
+    }
+    /// Original selected metadata, present only for a download created from a search.
+    /// The metadata cannot authorize a path or authenticate the downloaded bytes.
+    #[must_use]
+    pub fn search_metadata(&self) -> Option<&[MetadataItem]> {
+        self.search_root.as_ref().map(|root| root.metadata.as_ref())
+    }
+    pub(super) fn download_content(&self, content: Content) -> DownloadContent<'_> {
+        self.search_metadata().map_or_else(
+            || content.into(),
+            |metadata| {
+                DownloadContent::from_metadata(content, metadata.iter().map(MetadataItem::item))
+            },
+        )
     }
     /// Check immutable inputs without creating paths or runtime sources.
     pub fn validate(&self) -> Result<(), ModelError> {
@@ -98,11 +154,7 @@ impl Manifest {
         }
         validate_path(&self.relative, false)?;
         if matches!(self.mode, RootMode::File { .. }) {
-            if crate::output::components(&self.relative)
-                .map_err(|_| ModelError::Format)?
-                .len()
-                != 1
-            {
+            if self.relative.components().nth(1).is_some() {
                 return Err(ModelError::Format);
             }
             if self.relative.file_name() == Some(std::ffi::OsStr::new(crate::OWNER_MARKER_NAME)) {
@@ -113,23 +165,31 @@ impl Manifest {
         if o.transfer.io_slice_bytes == 0
             || o.transfer.queries_per_connection == 0
             || (matches!(self.mode, RootMode::Directory)
-                && (o.namespace.queries == 0
-                    || o.namespace.queries > 64
-                    || o.namespace.results == 0
-                    || o.max_entries.checked_add(1).is_none()))
+                && (ManagedLimits::new(o.limits.namespace).is_none()
+                    || o.limits.max_entries.checked_add(1).is_none()))
         {
             return Err(ModelError::Limit);
         }
-        let root = self.root_content()?;
-        if let Uri::Location(location) = Uri::parse(&self.root_uri, self.options.directory.uri)?
-            && o.transfer.target != *location.peer().as_bytes()
-        {
-            return Err(ModelError::Binding);
-        }
+        let root = match Uri::parse(&self.root_uri, o.limits.directory.uri)? {
+            Uri::Content(content) => {
+                if self.search_root.is_some() && o.transfer.target != [0; 32] {
+                    return Err(ModelError::Binding);
+                }
+                content
+            }
+            Uri::Location(location) => {
+                if o.transfer.target != *location.peer().as_bytes() {
+                    return Err(ModelError::Binding);
+                }
+                location.content()
+            }
+            _ => return Err(ModelError::Format),
+        };
         if root.size > o.transfer.limits.max_file_bytes
-            || (matches!(self.mode, RootMode::Directory) && root.size > o.directory.max_extent)
             || (matches!(self.mode, RootMode::Directory)
-                && u128::from(root.size) > o.max_total_bytes)
+                && root.size > o.limits.directory.max_extent)
+            || (matches!(self.mode, RootMode::Directory)
+                && u128::from(root.size) > o.limits.max_total_bytes)
         {
             return Err(ModelError::Limit);
         }
@@ -692,19 +752,19 @@ impl State {
         {
             return Err(ModelError::Binding);
         }
-        if self.entries.len() > self.manifest.options.max_entries
-            || b.path.components().count() > self.manifest.options.max_depth
+        if self.entries.len() > self.manifest.options.limits.max_entries
+            || b.path.components().count() > self.manifest.options.limits.max_depth
             || b.content.size > self.manifest.options.transfer.limits.max_file_bytes
             || (b.kind == Kind::Directory
-                && b.content.size > self.manifest.options.directory.max_extent)
+                && b.content.size > self.manifest.options.limits.directory.max_extent)
             || self
                 .scheduled_bytes
                 .checked_add(u128::from(b.content.size))
-                .is_none_or(|n| n > self.manifest.options.max_total_bytes)
+                .is_none_or(|n| n > self.manifest.options.limits.max_total_bytes)
             || self
                 .path_bytes
                 .checked_add(gnunet_native::os_bytes::encode(b.path.as_os_str()).len())
-                .is_none_or(|n| n > self.manifest.options.max_path_bytes)
+                .is_none_or(|n| n > self.manifest.options.limits.max_path_bytes)
         {
             return Err(ModelError::Limit);
         }

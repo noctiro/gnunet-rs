@@ -1,10 +1,9 @@
 //! Bounded real BLOCK groups or unchanged opaque peer filter bytes.
-use super::super::{Blocks, BuiltinBlocks, ValidatedReply};
+use super::super::{Blocks, ValidatedReply};
 use alloc::{boxed::Box, vec::Vec};
 use gnunet_block::{
-    BlockType, GroupState, ReplyEvaluation, ReturnValue,
+    GroupState, ReplyEvaluation,
     bloom::{BloomGroup, OwnedBloomGroup},
-    plugins::GroupSizing,
 };
 use gnunet_types::Error;
 
@@ -25,6 +24,21 @@ enum FilterBody {
     Opaque(Box<[u8]>),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ReplyMatch {
+    More,
+    Last,
+}
+
+impl ReplyMatch {
+    pub(super) fn continuation(self, filter: Filter) -> Option<Filter> {
+        match self {
+            Self::More => Some(filter),
+            Self::Last => None,
+        }
+    }
+}
+
 impl Filter {
     fn new(body: FilterBody) -> Self {
         Self {
@@ -43,7 +57,7 @@ impl Filter {
         Ok(Self::from_owned_group(group))
     }
 
-    fn from_owned_group(group: Option<OwnedBloomGroup>) -> Self {
+    pub(in crate::service) fn from_owned_group(group: Option<OwnedBloomGroup>) -> Self {
         Self::new(group.map_or(FilterBody::Absent, FilterBody::Bloom))
     }
 
@@ -55,23 +69,34 @@ impl Filter {
     pub(super) fn set_seen_limit(&mut self, limit: usize) {
         self.seen_limit = limit;
     }
-    pub(super) fn is_opaque(&self) -> bool {
+    fn is_opaque(&self) -> bool {
         matches!(self.body, FilterBody::Opaque(_))
     }
-    pub(super) fn has_seen(&self, hash: &[u8; 64]) -> bool {
+    fn has_seen(&self, hash: &[u8; 64]) -> bool {
         self.seen.contains(hash)
     }
-    pub(super) fn mark_exact(&mut self, hash: &[u8; 64]) -> Result<(), Error> {
+    pub(super) fn should_record_seen(&self, hash: &[u8; 64]) -> Result<bool, Error> {
         if self.has_seen(hash) {
-            return Ok(());
+            Ok(false)
+        } else if self.seen.len() == self.seen_limit {
+            Err(Error::Capacity)
+        } else {
+            Ok(true)
         }
-        if self.seen.len() >= self.seen_limit {
-            return Err(Error::Capacity);
+    }
+    pub(super) fn reserve_seen(&mut self) -> Result<(), Error> {
+        let needed = self.seen.len().checked_add(1).ok_or(Error::Capacity)?;
+        super::super::reserve_rows(&mut self.seen, needed, self.seen_limit)
+    }
+    pub(super) fn record_seen(&mut self, hash: [u8; 64]) {
+        debug_assert!(self.seen.len() < self.seen_limit && self.seen.len() < self.seen.capacity());
+        self.seen.push(hash);
+    }
+    fn mark_exact(&mut self, hash: &[u8; 64]) -> Result<(), Error> {
+        if self.should_record_seen(hash)? {
+            self.reserve_seen()?;
+            self.record_seen(*hash);
         }
-        self.seen
-            .try_reserve_exact(1)
-            .map_err(|_| Error::Capacity)?;
-        self.seen.push(*hash);
         Ok(())
     }
     pub(super) fn duplicate(&self) -> Result<Self, Error> {
@@ -85,6 +110,55 @@ impl Filter {
             seen: super::copy_hashes(&self.seen)?,
             seen_limit: self.seen_limit,
         })
+    }
+    /// Keep the original until a matching result has been admitted for output.
+    pub(super) fn stage_reply(
+        &self,
+        blocks: &mut impl NetworkBlocks,
+        requested: u32,
+        candidate: ValidatedReply<'_>,
+        hash: &[u8; 64],
+    ) -> Result<Option<(ReplyMatch, Self)>, Error> {
+        if self.has_seen(hash) {
+            return Ok(None);
+        }
+        let mut filter = self.duplicate()?;
+        Ok(filter
+            .evaluate_unseen(blocks, requested, candidate, hash)?
+            .map(|found| (found, filter)))
+    }
+
+    /// Reuse an already staged filter across a batch of cache replies.
+    pub(super) fn evaluate_reply(
+        &mut self,
+        blocks: &mut impl NetworkBlocks,
+        requested: u32,
+        candidate: ValidatedReply<'_>,
+        hash: &[u8; 64],
+    ) -> Result<Option<ReplyMatch>, Error> {
+        if self.has_seen(hash) {
+            return Ok(None);
+        }
+        self.evaluate_unseen(blocks, requested, candidate, hash)
+    }
+
+    fn evaluate_unseen(
+        &mut self,
+        blocks: &mut impl NetworkBlocks,
+        requested: u32,
+        candidate: ValidatedReply<'_>,
+        hash: &[u8; 64],
+    ) -> Result<Option<ReplyMatch>, Error> {
+        let evaluation = match blocks.filtered_reply(requested, candidate, self)? {
+            ReplyEvaluation::Unsupported => return Err(Error::Unsupported),
+            ReplyEvaluation::Last if requested != 0 => ReplyMatch::Last,
+            ReplyEvaluation::More | ReplyEvaluation::Last => ReplyMatch::More,
+            _ => return Ok(None),
+        };
+        if self.is_opaque() {
+            self.mark_exact(hash)?;
+        }
+        Ok(Some(evaluation))
     }
     /// Borrow the current BLOCK group with its original configuration.
     pub fn bloom(&mut self) -> Option<BloomGroup<'_>> {
@@ -160,71 +234,4 @@ pub trait NetworkBlocks: Blocks {
         candidate: ValidatedReply<'_>,
         filter: &mut Filter,
     ) -> Result<ReplyEvaluation, Error>;
-}
-impl NetworkBlocks for BuiltinBlocks<'_, '_> {
-    fn validate_derived(
-        &mut self,
-        kind: u32,
-        payload: &[u8],
-        fallback: Option<&[u8; 64]>,
-        now: u64,
-    ) -> Result<KeyedValidity, Error> {
-        let kind = BlockType(kind);
-        let mut clock = || now;
-        if kind == BlockType::DHT_HELLO {
-            return Ok(self
-                .context
-                .check_hello(payload, &mut self.work, &mut clock)?
-                .map_or(KeyedValidity::Invalid, KeyedValidity::Valid));
-        }
-        let result = self
-            .context
-            .get_key(kind, payload, &mut self.work, &mut clock)?;
-        let key = match result.status {
-            ReturnValue::Yes => result.key.ok_or(Error::Authentication)?,
-            ReturnValue::No => match fallback {
-                Some(key) => *key,
-                None => return Ok(KeyedValidity::Invalid),
-            },
-            ReturnValue::SysErr => return Err(Error::Unsupported),
-        };
-        Ok(
-            match self
-                .context
-                .check_block(kind, payload, &mut self.work, &mut clock)?
-            {
-                ReturnValue::Yes => KeyedValidity::Valid(key),
-                ReturnValue::No => KeyedValidity::Invalid,
-                ReturnValue::SysErr => KeyedValidity::Unsupported,
-            },
-        )
-    }
-    fn filter(
-        &mut self,
-        kind: u32,
-        raw: Option<&[u8]>,
-        storage_bytes: usize,
-        nonce: u32,
-    ) -> Result<Filter, Error> {
-        let size = u32::try_from(storage_bytes).map_err(|_| Error::Capacity)?;
-        let group = self.context.create_owned_group(
-            BlockType(kind),
-            GroupSizing::FilterBytes(size),
-            raw,
-            nonce,
-        )?;
-        Ok(Filter::from_owned_group(group))
-    }
-    fn filtered_reply(
-        &mut self,
-        requested: u32,
-        candidate: ValidatedReply<'_>,
-        filter: &mut Filter,
-    ) -> Result<ReplyEvaluation, Error> {
-        match self.classify_reply(requested, candidate, filter.bloom().as_mut())? {
-            // A real installed handler's unsupported operation is not absence.
-            ReplyEvaluation::Unsupported => Err(Error::Unsupported),
-            other => Ok(other),
-        }
-    }
 }

@@ -4,6 +4,8 @@
 //! retry timers. It must preserve frame order, call `written` after full writes,
 //! and retire an MQ after protocol/announcement validation errors. Output is
 //! never a processing/durability acknowledgement. No local token enters the wire.
+#[cfg(feature = "local-key")]
+mod local_key;
 mod owner;
 use crate::EncodedStorage;
 #[cfg(feature = "alloc")]
@@ -18,8 +20,9 @@ pub type HeapClient<'a, const O: usize = 32> =
 #[cfg(feature = "shared-frame")]
 pub type SharedClient<'a, const O: usize = 32> =
     Client<'a, O, MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE, SharedFrame, HeapBytes>;
-use crate::{ActiveIdentity, HelloLimits, MasterKey, Profile};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, hash512};
+use crate::{HelloLimits, Profile};
+use core::num::NonZeroU64;
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_hello::{
     AddressSet, BlockHeader, HelloBuilder, Scratch, SignatureCoverage, SignatureProfile,
 };
@@ -296,13 +299,25 @@ pub struct LostFeed<'a> {
 }
 /// Bounded loss report; pure crypto requests remain retained for reconnect.
 pub struct LossReport<'a, const O: usize> {
-    feeds: [Option<LostFeed<'a>>; O],
+    brand: Brand<'a>,
+    feeds: [Option<NonZeroU64>; O],
+    submitted: Option<NonZeroU64>,
     retained: usize,
 }
 impl<'a, const O: usize> LossReport<'a, O> {
     /// Only original, uncanceled FEED operations retired on this MQ.
     pub fn feeds(&self) -> impl Iterator<Item = LostFeed<'a>> + '_ {
-        self.feeds.iter().flatten().copied()
+        self.feeds.iter().flatten().map(|&serial| LostFeed {
+            operation: OperationId {
+                serial,
+                brand: self.brand,
+            },
+            disposition: if self.submitted == Some(serial) {
+                FeedDisposition::SubmissionUnknown
+            } else {
+                FeedDisposition::NotSubmitted
+            },
+        })
     }
     /// Crypto operations retained with their exact original request bytes/rids.
     #[must_use]
@@ -367,9 +382,8 @@ pub struct Client<
     identity: Option<Identity<'a>>,
     last_peer: Option<EddsaPublicKey>,
     announcement: A,
-    master: Option<MasterKey>,
-    local: Option<ActiveIdentity>,
-    local_status: LocalKeyStatus,
+    #[cfg(feature = "local-key")]
+    keys: Option<local_key::LocalKeys>,
 }
 impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: ByteStorage>
     Client<'a, O, F, H, R, A>
@@ -401,9 +415,8 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: B
             identity: None,
             last_peer: None,
             announcement: A::zeroed(0)?,
-            master: None,
-            local: None,
-            local_status: LocalKeyStatus::Disabled,
+            #[cfg(feature = "local-key")]
+            keys: None,
         })
     }
     fn open(&self) -> Result<(), Error> {
@@ -525,38 +538,36 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: B
         epoch: Epoch<'a>,
     ) -> Result<LossReport<'a, O>, Error> {
         self.check_epoch(epoch)?;
-        let mut feeds = [None; O];
-        let mut retained = 0;
-        for (i, slot) in self.operations.iter_mut().enumerate() {
+        let mut report = LossReport {
+            brand: self.brand,
+            feeds: [None; O],
+            submitted: None,
+            retained: 0,
+        };
+        for (lost, slot) in report.feeds.iter_mut().zip(&mut self.operations) {
             if let Some(op) = slot {
                 if op.kind == OperationKind::Feed {
-                    let submitted = self.lease.is_some_and(|lease| lease.operation == op.id);
-                    feeds[i] = Some(LostFeed {
-                        operation: op.id,
-                        disposition: if submitted {
-                            FeedDisposition::SubmissionUnknown
-                        } else {
-                            FeedDisposition::NotSubmitted
-                        },
-                    });
+                    let serial = Some(op.id.serial);
+                    if self.lease.is_some_and(|lease| lease.operation == op.id) {
+                        report.submitted = serial;
+                    }
+                    *lost = serial;
                     *slot = None;
                 } else {
                     op.written = None;
-                    retained += 1;
+                    report.retained += 1;
                 }
             }
         }
         self.epoch = None;
         self.lease = None;
         self.identity = None;
-        self.local = None;
-        self.local_status = if self.master.is_some() {
-            LocalKeyStatus::Waiting
-        } else {
-            LocalKeyStatus::Disabled
-        };
+        #[cfg(feature = "local-key")]
+        if let Some(keys) = self.keys.as_mut() {
+            keys.lost();
+        }
         self.retry = Retry::Registration;
-        Ok(LossReport { feeds, retained })
+        Ok(report)
     }
     fn expected(&self, target: KeyTarget<'a>) -> Result<Option<EddsaPublicKey>, Error> {
         match target {
@@ -584,7 +595,11 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: B
             .iter()
             .position(Option::is_none)
             .ok_or(Error::Capacity)?;
-        let serial = self.next_operation.checked_add(1).ok_or(Error::Overflow)?;
+        let serial = self
+            .next_operation
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Overflow)?;
         let wire = if kind == OperationKind::Feed {
             None
         } else {
@@ -606,7 +621,7 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: B
             expected,
             written: None,
         });
-        self.next_operation = serial;
+        self.next_operation = serial.get();
         if wire.is_some() {
             self.next_wire += 1;
         }
@@ -871,66 +886,11 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: B
     /// Actual local-key status, published atomically with identity updates.
     #[must_use]
     pub const fn local_key_status(&self) -> LocalKeyStatus {
-        self.local_status
-    }
-    /// Borrow a matched current local key. Rust prevents rotation/loss while the
-    /// borrow is live; no secret key is exposed for a mismatched master.
-    ///
-    /// ```compile_fail
-    /// use gnunet_pils::client::Client;
-    /// fn close_while_borrowed(owner: &mut Client<'_>) {
-    ///     let key = owner.local_key();
-    ///     owner.close();
-    ///     if let Some(key) = key { let _peer = key.public_key(); }
-    /// }
-    /// ```
-    #[must_use]
-    pub fn local_key(&self) -> Option<&ActiveIdentity> {
-        self.local.as_ref()
-    }
-    /// Enable local key access from caller-owned persisted IKM, without file I/O.
-    /// Mismatch retains service access but publishes no wrong private key.
-    pub fn enable_local_key(&mut self, master: MasterKey) -> Result<LocalKeyStatus, Error> {
-        self.open()?;
-        let (local, status) = self.derive_local(&master, self.identity)?;
-        self.master = Some(master);
-        self.local = local;
-        self.local_status = status;
-        Ok(status)
-    }
-    /// Construct another explicit key owner only from a locally matched current
-    /// announcement. Temporary active seed bytes are erased after the callback;
-    /// deliberate copies returned by the constructor belong to that caller.
-    pub fn with_active_seed<T>(&self, construct: impl FnOnce(&[u8; 32]) -> T) -> Result<T, Error> {
-        if self.local_status != LocalKeyStatus::Matched {
-            return Err(Error::NotReady);
+        #[cfg(feature = "local-key")]
+        if let Some(keys) = &self.keys {
+            return keys.status();
         }
-        let identity = self.identity.ok_or(Error::NotReady)?;
-        self.master
-            .as_ref()
-            .ok_or(Error::NotReady)?
-            .with_active_seed(&identity.address_hash, self.profile, construct)
-    }
-    fn derive_local(
-        &self,
-        master: &MasterKey,
-        identity: Option<Identity<'a>>,
-    ) -> Result<(Option<ActiveIdentity>, LocalKeyStatus), Error> {
-        let Some(identity) = identity else {
-            return Ok((None, LocalKeyStatus::Waiting));
-        };
-        let local = master.derive(&identity.address_hash, self.profile)?;
-        if local.public_key() == identity.peer {
-            Ok((Some(local), LocalKeyStatus::Matched))
-        } else {
-            Ok((None, LocalKeyStatus::Mismatch))
-        }
-    }
-    /// Retire optional local IKM/private-key ownership. Public identity is kept.
-    pub fn disable_local_key(&mut self) {
-        self.local = None;
-        self.master = None;
-        self.local_status = LocalKeyStatus::Disabled;
+        LocalKeyStatus::Disabled
     }
     fn update(
         &mut self,
@@ -951,30 +911,27 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: B
             epoch,
             revision,
             peer: hello.peer(),
-            peer_hash: hash512(hello.peer().as_bytes()),
+            peer_hash: gnunet_hash::hash512(hello.peer().as_bytes()),
             address_hash: update.hash,
             expiration: hello.expiration(),
             coverage: verified.coverage(),
         };
-        let (local, status) = if let Some(master) = &self.master {
-            self.derive_local(master, Some(identity))?
-        } else {
-            (None, LocalKeyStatus::Disabled)
-        };
         let identity_changed = self.last_peer != Some(identity.peer);
         let mut announcement = A::zeroed(bytes.len())?;
         announcement.copy_from_slice(bytes);
+        #[cfg(feature = "local-key")]
+        if let Some(keys) = self.keys.as_mut() {
+            keys.observe(identity, self.profile)?;
+        }
         self.identity = Some(identity);
         self.last_peer = Some(identity.peer);
         self.next_revision = revision;
-        self.local = local;
-        self.local_status = status;
         self.announcement = announcement;
         self.backoff = 0;
         Ok(Inbound::Identity {
             identity,
             identity_changed,
-            local_key: status,
+            local_key: self.local_key_status(),
         })
     }
     /// Consume an original complete response and erase its entire input frame on
@@ -1119,6 +1076,7 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: B
         self.epoch = None;
         self.lease = None;
         self.identity = None;
+        #[cfg(feature = "local-key")]
         self.disable_local_key();
         self.retry = Retry::Closed;
         retired
@@ -1149,10 +1107,6 @@ impl<'a, const O: usize, const F: usize, const H: usize, A: ByteStorage>
 
 #[cfg(test)]
 mod exhaustion {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Exercise otherwise unreachable numeric exhaustion without billions of operations"
-    )]
     use super::*;
     fn limits() -> HelloLimits {
         HelloLimits {

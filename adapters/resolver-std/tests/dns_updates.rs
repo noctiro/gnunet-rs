@@ -1,16 +1,13 @@
 //! DNS network changes through the embedded Resolver and its normal IPC.
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact DNS questions and Resolver output over loopback"
-)]
 
 use gnunet_client::resolver::{Family, Request, Response, WireId};
 use gnunet_config::Configuration;
 use gnunet_resolver_host::{
     MachineInputs,
     startup::{
-        EmbeddedDns, EmbeddedSettings, Upstreams, native_family, serve_embedded, upstream_updates,
+        DatagramInputs, EmbeddedDns, EmbeddedSettings, Upstreams, native_family, serve_embedded,
+        upstream_updates,
     },
 };
 use gnunet_service_runtime::clock::SystemClock;
@@ -23,7 +20,7 @@ use std::{
     error::Error,
     future::ready,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::Arc,
     time::Duration,
 };
@@ -85,6 +82,60 @@ async fn answer(
 }
 
 #[test]
+fn readiness_exposes_the_dnsstub_order_for_all_startup_sources() -> Result {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listen.local_addr()?.port();
+    drop(listen);
+    let mut config = Configuration::default();
+    config.set_value(b"resolver", b"BINDTO", Some(b"127.0.0.1"))?;
+    config.set_number(b"resolver", b"PORT", u64::from(port))?;
+
+    let scoped = SocketAddrV6::new("fe80::1234".parse()?, 5353, 0, 7).into();
+    let explicit = [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 5300)),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 5301)),
+    ];
+    let expected = [
+        explicit[1],
+        explicit[0],
+        scoped,
+        explicit[0],
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 53)),
+        "127.0.0.9:53".parse()?,
+    ];
+    let mut dns = DatagramInputs::new(
+        MachineInputs {
+            dns_endpoints: vec![scoped, explicit[0]],
+            resolv: b"nameserver 127.0.0.9\nnameserver invalid\nnameserver ::1\n".to_vec(),
+            ..MachineInputs::default()
+        },
+        &explicit,
+    );
+    let reader = dns.updates.snapshot_reader();
+    let (stop, stopping) = oneshot::channel();
+    let _report = runtime.block_on(serve_embedded(
+        EmbeddedSettings {
+            config: &config,
+            dns: EmbeddedDns::Datagram(dns),
+            clock: Arc::new(SystemClock),
+        },
+        |_| {
+            assert_eq!(&*reader.snapshot(), &expected);
+            ready(
+                stop.send(())
+                    .map_err(|()| io::Error::other("shutdown closed")),
+            )
+        },
+        async move { stopping.await.map_err(io::Error::other) },
+        |_| {},
+    ))?;
+    Ok(())
+}
+
+#[test]
 fn changing_dns_retries_pending_queries_and_drops_dynamic_cache_on_the_same_connection() -> Result {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -124,7 +175,7 @@ fn changing_dns_retries_pending_queries_and_drops_dynamic_cache_on_the_same_conn
                 serve_embedded(
                     EmbeddedSettings {
                         config: &config,
-                        dns: EmbeddedDns::Datagram {
+                        dns: EmbeddedDns::Datagram(DatagramInputs {
                             inputs: MachineInputs {
                                 hosts: b"192.0.2.55 static.example\n".to_vec(),
                                 dns_endpoints: vec![first],
@@ -132,8 +183,8 @@ fn changing_dns_retries_pending_queries_and_drops_dynamic_cache_on_the_same_conn
                             },
                             endpoints: &[],
                             updates: upstream_updates,
-                        },
-                        socket_policy,
+                            socket_policy,
+                        }),
                         clock: Arc::new(SystemClock),
                     },
                     |_| {

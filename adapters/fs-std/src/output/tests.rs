@@ -1,8 +1,6 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check actual authenticated output and filesystem safety boundaries"
-)]
 use super::*;
+#[cfg(feature = "service")]
+use crate::network::DownloadRequest;
 use crate::{BlockSink, Insert};
 use gnunet_fs::content::{BLOCK_BYTES, EncodedNode, NodeRef};
 use std::{
@@ -101,14 +99,19 @@ fn revalidation_restarts_ctime_only_but_bounds_continuous_metadata_changes() -> 
         .content;
     let mut changed = false;
     let mut mutation_error = None;
-    let verified = output.revalidate_file(
-        "plain",
-        content,
+    let binding = OutputBinding {
+        relative: Path::new("plain"),
         identity,
-        None,
-        &mut buffers,
-        &mut cache,
-        Limits::default(),
+        parent: None,
+    };
+    let verified = output.revalidate_file(
+        binding,
+        content,
+        RevalidationWork {
+            buffers: &mut buffers,
+            cache: &mut cache,
+            limits: Limits::default(),
+        },
         |_| {
             if !changed {
                 changed = true;
@@ -131,13 +134,13 @@ fn revalidation_restarts_ctime_only_but_bounds_continuous_metadata_changes() -> 
 
     let mut mode = 0o600;
     let refused = output.revalidate_file(
-        "plain",
+        binding,
         content,
-        identity,
-        None,
-        &mut buffers,
-        &mut cache,
-        Limits::default(),
+        RevalidationWork {
+            buffers: &mut buffers,
+            cache: &mut cache,
+            limits: Limits::default(),
+        },
         |_| {
             if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(mode)) {
                 mutation_error = Some(error);
@@ -331,11 +334,13 @@ async fn network_download_cache_uses_the_same_owned_no_clobber_commit() -> Resul
     let read = output
         .download_file(
             "a/b/download.bin",
-            gnunet_client_host::EndpointSource::unix(root.0.join("not-running.sock")),
-            content,
+            DownloadRequest::new(
+                gnunet_client_host::EndpointSource::unix(root.0.join("not-running.sock")),
+                content,
+                options,
+            ),
             &mut buffers,
             Some(&mut repository),
-            options,
             |_| Control::Continue,
         )
         .await?;
@@ -347,11 +352,9 @@ async fn network_download_cache_uses_the_same_owned_no_clobber_commit() -> Resul
         output
             .download_file(
                 "a/b/download.bin",
-                gnunet_client_host::EndpointSource::unix(root.0.join("not-running.sock")),
-                content,
+                DownloadRequest::new(gnunet_client_host::EndpointSource::unix(root.0.join("not-running.sock")), content, options),
                 &mut buffers,
                 Some(&mut repository),
-                options,
                 |_| Control::Continue,
             )
             .await,
@@ -379,11 +382,13 @@ async fn network_failure_and_dropped_pending_download_remove_only_the_owned_temp
     let refused = output
         .download_file(
             "refused",
-            gnunet_client_host::EndpointSource::unix(root.0.join("not-running.sock")),
-            content,
+            DownloadRequest::new(
+                gnunet_client_host::EndpointSource::unix(root.0.join("not-running.sock")),
+                content,
+                options,
+            ),
             &mut buffers,
             None,
-            options,
             |_| Control::Continue,
         )
         .await;
@@ -397,11 +402,13 @@ async fn network_failure_and_dropped_pending_download_remove_only_the_owned_temp
     options.io_slice_bytes = 1;
     let mut waiting = Box::pin(output.download_file(
         "pending",
-        gnunet_client_host::EndpointSource::unix(root.0.join("not-running.sock")),
-        content,
+        DownloadRequest::new(
+            gnunet_client_host::EndpointSource::unix(root.0.join("not-running.sock")),
+            content,
+            options,
+        ),
         &mut buffers,
         None,
-        options,
         |_| Control::Continue,
     ));
     std::future::poll_fn(|cx| {
@@ -418,19 +425,55 @@ async fn network_failure_and_dropped_pending_download_remove_only_the_owned_temp
     Ok(())
 }
 #[test]
+fn temporary_observer_refusal_skips_transfer_and_removes_the_temporary() -> Result<()> {
+    let directory = Cleanup::new()?;
+    let mut output = OutputDir::open(&directory.0)?;
+    let (content, mut source) = published(b"authenticated")?;
+    let mut observations = 0;
+    let result = output.write_file_observed(
+        FileTarget::CreateParents(Path::new("refused")),
+        LocalFile {
+            source: &mut source,
+            content,
+            limits: Limits::default(),
+        },
+        &mut Buffers::new(),
+        |_| Control::Continue,
+        |event| {
+            assert!(matches!(event, OutputObservation::TempOwned(_)));
+            observations += 1;
+            Err("temporary ownership record failed")
+        },
+    );
+    let Err(error) = result else {
+        return Err(Error::Corrupt);
+    };
+    assert_eq!(error.stage, CommitStage::NotLinked);
+    assert!(error.operation.is_none());
+    assert_eq!(error.observer, Some("temporary ownership record failed"));
+    assert!(error.cleanup.is_none());
+    assert!(error.receipt.is_none());
+    assert_eq!(observations, 1);
+    assert_eq!(source.data_reads, 0);
+    assert_eq!(fs::read_dir(&directory.0)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn commit_intent_observer_failure_vetoes_link_and_retains_real_read_receipt() -> Result<()> {
     let directory = Cleanup::new()?;
     let mut output = OutputDir::open(&directory.0)?;
     let (content, mut source) = published(b"authenticated")?;
     let mut events = Vec::new();
     let result = output.write_file_observed(
-        "veto",
-        &mut source,
-        content,
+        FileTarget::CreateParents(Path::new("veto")),
+        LocalFile {
+            source: &mut source,
+            content,
+            limits: Limits::default(),
+        },
         &mut Buffers::new(),
-        Limits::default(),
         |_| Control::Continue,
-        None,
         |event| {
             let code = match event {
                 OutputObservation::TempOwned(_) => 0,
@@ -463,19 +506,113 @@ fn commit_intent_observer_failure_vetoes_link_and_retains_real_read_receipt() ->
     assert_eq!(fs::read_dir(&directory.0)?.count(), 0);
     Ok(())
 }
+
+#[cfg(feature = "service")]
+#[tokio::test(flavor = "current_thread")]
+async fn transfer_deadline_fences_output_creation_and_link_after_commit_intent() -> Result<()> {
+    use crate::network::{DownloadOptions, Error as TransferError};
+    use gnunet_client_host::EndpointSource;
+    use gnunet_service_runtime::clock::{
+        ClockSample, ClockSubscription, RuntimeClock, SystemClock,
+    };
+    use gnunet_types::{AbsoluteTime, Error as ProtocolError};
+    use std::{convert::Infallible, sync::Arc};
+
+    struct Clock(AtomicU64);
+    impl RuntimeClock for Clock {
+        fn sample(&self) -> std::result::Result<ClockSample, ProtocolError> {
+            Ok(ClockSample {
+                now: AbsoluteTime::from_micros(self.0.load(Ordering::Relaxed)),
+                revision: 0,
+            })
+        }
+
+        fn subscribe(&self) -> std::result::Result<Box<dyn ClockSubscription>, ProtocolError> {
+            SystemClock.subscribe()
+        }
+    }
+
+    let root = Cleanup::new()?;
+    let destination = root.0.join("output");
+    fs::create_dir(&destination)?;
+    let mut output = OutputDir::open(&destination)?;
+    let mut cache = crate::Repository::open(root.0.join("cache"))?;
+    let mut buffers = Buffers::new();
+    let bytes = b"authenticated";
+    let content = buffers
+        .publish(
+            &mut bytes.as_slice(),
+            bytes.len() as u64,
+            &mut cache,
+            Limits::default(),
+            |_| Control::Continue,
+        )?
+        .content;
+    let deadline = AbsoluteTime::from_micros(31_000_000);
+    let options = DownloadOptions::new(deadline);
+    let clock = Arc::new(Clock(AtomicU64::new(deadline.as_micros())));
+    let source = || EndpointSource::unix_with_clock(root.0.join("unused.sock"), clock.clone());
+
+    let expired = output
+        .download_file(
+            "uncreated/file",
+            DownloadRequest::new(source(), content, options),
+            &mut buffers,
+            None,
+            |_| Control::Continue,
+        )
+        .await;
+    assert!(
+        matches!(expired, Err(Error::Transfer(cause)) if matches!(*cause, TransferError::Deadline { first_io: None }))
+    );
+    assert!(!destination.join("uncreated").exists());
+
+    clock.0.store(1_000_000, Ordering::Relaxed);
+    let expired = output
+        .download_file_observed(
+            FileTarget::CreateParents(Path::new("unlinked")),
+            DownloadRequest::new(source(), content, options),
+            &mut buffers,
+            Some(&mut cache),
+            |_| Control::Continue,
+            |event| {
+                if matches!(event, OutputObservation::CommitIntent { .. }) {
+                    clock.0.store(deadline.as_micros(), Ordering::Relaxed);
+                }
+                Ok::<(), Infallible>(())
+            },
+        )
+        .await;
+    let Err(failure) = expired else {
+        return Err(Error::Corrupt);
+    };
+    assert!(
+        matches!(failure.operation, Some(Error::Transfer(cause)) if matches!(*cause, TransferError::Deadline { first_io: None }))
+    );
+    assert_eq!(failure.stage, CommitStage::NotLinked);
+    assert_eq!(
+        failure.receipt.map(|read| read.verified.content()),
+        Some(content)
+    );
+    assert!(failure.cleanup.is_none());
+    assert_eq!(fs::read_dir(&destination)?.count(), 0);
+    Ok(())
+}
+
 #[test]
 fn committed_observer_failure_preserves_durable_output_and_exact_cleanup() -> Result<()> {
     let directory = Cleanup::new()?;
     let mut output = OutputDir::open(&directory.0)?;
     let (content, mut source) = published(b"authenticated")?;
     let result = output.write_file_observed(
-        "committed",
-        &mut source,
-        content,
+        FileTarget::CreateParents(Path::new("committed")),
+        LocalFile {
+            source: &mut source,
+            content,
+            limits: Limits::default(),
+        },
         &mut Buffers::new(),
-        Limits::default(),
         |_| Control::Continue,
-        None,
         |event| {
             if matches!(event, OutputObservation::FileCommitted { .. }) {
                 Err("commit record failed")
@@ -504,7 +641,7 @@ fn committed_observer_failure_preserves_durable_output_and_exact_cleanup() -> Re
 #[cfg(feature = "service")]
 #[tokio::test(flavor = "current_thread")]
 async fn staged_range_retains_absolute_offsets_and_revalidates_only_selected_bytes() -> Result<()> {
-    use crate::network::range::{Completion, Options};
+    use crate::network::range::{Completion, Options, Request};
     use std::{
         convert::Infallible,
         io::{Seek, SeekFrom, Write},
@@ -540,17 +677,49 @@ async fn staged_range_retains_absolute_offsets_and_revalidates_only_selected_byt
         download: crate::network::DownloadOptions::new(gnunet_types::AbsoluteTime::NEVER),
         native_deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
     };
+    let mut observed = false;
+    let rejected = output
+        .download_range_observed(
+            StagedTarget {
+                path: Path::new("invalid.bin"),
+                directory: &mut staging,
+            },
+            DownloadRequest::new(
+                gnunet_client_host::EndpointSource::unix(root.0.join("absent.sock")),
+                &Request::new(content, 0..content.size + 1),
+                options,
+            ),
+            &mut buffers,
+            Some(&mut cache),
+            |_| Control::Continue,
+            |_| {
+                observed = true;
+                Ok::<_, Infallible>(())
+            },
+        )
+        .await;
+    assert!(
+        matches!(rejected, Err(error) if error.stage == CommitStage::NotLinked && error.receipt.is_none())
+    );
+    assert!(!observed);
+    assert!(!moved.join("invalid.bin").exists());
+    assert_eq!(fs::read_dir(moved.join("stage"))?.count(), 1);
+
+    let request = Request::new(content, selection.clone());
     let mut committed = false;
     let read = output
         .download_range_observed(
-            "range.bin",
-            &mut staging,
-            gnunet_client_host::EndpointSource::unix(root.0.join("absent.sock")),
-            content,
-            selection.clone(),
+            StagedTarget {
+                path: Path::new("range.bin"),
+                directory: &mut staging,
+            },
+            DownloadRequest::new(
+                gnunet_client_host::EndpointSource::unix(root.0.join("absent.sock")),
+                &request,
+                options,
+            ),
             &mut buffers,
             Some(&mut cache),
-            options,
             |_| Control::Continue,
             |event| {
                 if let OutputObservation::FileCommitted {
@@ -602,16 +771,20 @@ async fn staged_range_retains_absolute_offsets_and_revalidates_only_selected_byt
     let mut mutation = &held;
     mutation.seek(SeekFrom::Start(0))?;
     mutation.write_all(b"X")?;
+    let binding = OutputBinding {
+        relative: Path::new("range.bin"),
+        identity,
+        parent: Some(parent_id),
+    };
     let reread = output
         .revalidate_range(
-            "range.bin",
-            content,
-            selection.clone(),
-            identity,
-            Some(parent_id),
-            &mut buffers,
-            &mut cache,
-            Limits::default(),
+            binding,
+            &request,
+            RevalidationWork {
+                buffers: &mut buffers,
+                cache: &mut cache,
+                limits: Limits::default(),
+            },
             |_| Control::Continue,
         )
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -623,14 +796,13 @@ async fn staged_range_retains_absolute_offsets_and_revalidates_only_selected_byt
     mutation.seek(SeekFrom::Start(selection.start))?;
     mutation.write_all(b"!")?;
     let refused = output.revalidate_range(
-        "range.bin",
-        content,
-        selection,
-        identity,
-        Some(parent_id),
-        &mut buffers,
-        &mut cache,
-        Limits::default(),
+        binding,
+        &request,
+        RevalidationWork {
+            buffers: &mut buffers,
+            cache: &mut cache,
+            limits: Limits::default(),
+        },
         |_| Control::Continue,
     );
     assert!(

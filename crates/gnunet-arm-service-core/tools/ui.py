@@ -4,7 +4,7 @@ import argparse,hashlib,json,pathlib,subprocess,sys
 BASE=pathlib.Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(BASE.parents[1]/'tools'))
-from cargo_artifacts import CargoArtifacts
+from rust_build.artifacts import CargoArtifacts
 
 def main():
  p=argparse.ArgumentParser()

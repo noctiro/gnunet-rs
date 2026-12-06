@@ -77,22 +77,26 @@ impl PacketScratch {
     }
 
     /// Lend a borrowed packet and its EDNS fields using the caller's arena.
-    /// Only object slots above the inline capacity allocate. The arena holds
-    /// expanded fields only and lives alongside the borrowed input. This
-    /// method decodes once; the caller decides whether to retry arena exhaustion.
+    /// Only object slots above the inline capacity allocate. The expanded
+    /// limit counts decompressed names and reconstructed fields, including
+    /// compressed names that still borrow from the input. Only fields that
+    /// need assembly occupy the arena. To retry arena exhaustion, provide a
+    /// larger arena with the same expanded limit.
     pub fn with_borrowed_edns_in<'a, T>(
         input: &'a [u8],
         now: AbsoluteTime,
         arena: &mut Arena<'a>,
         limits: Limits,
+        expanded_limit: usize,
         consume: impl FnOnce(ParsedPacket<'_, '_>) -> T,
     ) -> Result<T, PacketDecodeError> {
         let input = PacketInput::admit(input, limits).map_err(PacketDecodeError::Protocol)?;
         input
             .with_slots(|queries, records| {
                 let mut edns = Observation::Absent;
+                let mut storage = ExpansionBudget::expanded_fields(Borrowed(arena), expanded_limit);
                 let packet = input
-                    .parse(now, &mut Borrowed(arena), queries, records, Some(&mut edns))
+                    .parse(now, &mut storage, queries, records, Some(&mut edns))
                     .map_err(PacketDecodeError::Protocol)?;
                 Ok(consume(ParsedPacket { packet, edns }))
             })
@@ -174,7 +178,7 @@ impl<'i> PacketInput<'i> {
     ) -> Result<T, Attempt<F>> {
         self.with_slots(|queries, records| {
             let mut arena = Arena::new(bytes);
-            let mut storage = ExpansionBudget::new(Borrowed(&mut arena), expanded_limit);
+            let mut storage = ExpansionBudget::all_fields(Borrowed(&mut arena), expanded_limit);
             match self.parse(now, &mut storage, queries, records, None) {
                 Ok(packet) => Ok(consume(packet)),
                 Err(Error::Capacity) if arena.capacity_exceeded() => Err(Attempt::Arena(consume)),
@@ -240,27 +244,25 @@ mod tests {
     use crate::HEADER_LEN;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Checks that the callback borrows the original payload and leaves no retained arena"
-    )]
     fn ordinary_response_borrows_payload_without_retaining_an_arena() -> Result<(), Error> {
         let wire = b"\x12\x34\x81\x80\0\x01\0\x01\0\0\0\0\x01x\0\0\x01\0\x01\xc0\x0c\0\x01\0\x01\0\0\0\x1e\0\x04\xc0\0\x02\x01";
-        let mut scratch = PacketScratch::new(Limits::DNS, 10)?;
+        let expanded = 2 * b"\x01x\0".len() + 4;
+        let mut scratch = PacketScratch::new(Limits::DNS, expanded)?;
         scratch.with_packet(wire, AbsoluteTime::UNIX_EPOCH, |packet| {
             let answer = packet.answers[0];
-            assert_eq!(answer.name.wire(), b"\x01x\0");
+            assert!(core::ptr::eq(answer.name.wire(), packet.queries[0].name.wire()));
             assert!(matches!(answer.data, crate::RData::Raw(data) if core::ptr::eq(data, &wire[wire.len() - 4..])));
         })?;
         assert!(scratch.resident.is_empty());
+        let mut scratch = PacketScratch::new(Limits::DNS, expanded - 1)?;
+        assert_eq!(
+            scratch.with_packet(wire, AbsoluteTime::UNIX_EPOCH, |_| ()),
+            Err(Error::Capacity),
+        );
         Ok(())
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Checks the exact accepted expansion and retained scratch limit"
-    )]
     fn compressed_expansion_uses_temporary_storage_with_the_original_byte_limit()
     -> Result<(), Error> {
         let mut name = Vec::new();
@@ -321,10 +323,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Checks refusal classes before any callback or allocation"
-    )]
     fn impossible_wire_counts_and_header_work_refuse_before_allocating() -> Result<(), Error> {
         let mut scratch = PacketScratch::new(
             Limits {

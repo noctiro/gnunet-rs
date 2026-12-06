@@ -5,7 +5,7 @@ use super::{
     encode_stored, get32, get64, hashed_write, put64, read_full, total,
 };
 use crate::backend::{Limits, Mutation, Stored};
-use gnunet_crypto::Hash256State;
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 const WAL_MAGIC: [u8; 8] = *b"GDWAL001";
@@ -125,7 +125,7 @@ fn write_blocked<W: Write>(
 
 struct BlockWriter<'a, W> {
     target: W,
-    hash: Hash256State,
+    hash: Sha256,
     raw: &'a mut [u8],
     used: usize,
 }
@@ -135,7 +135,7 @@ impl<'a, W: Write> BlockWriter<'a, W> {
         raw[..HEADER_BYTES].copy_from_slice(header);
         Self {
             target,
-            hash: Hash256State::new(),
+            hash: Sha256::new(),
             raw,
             used: HEADER_BYTES,
         }
@@ -157,7 +157,7 @@ impl<'a, W: Write> BlockWriter<'a, W> {
     fn finish(mut self) -> Result<(), CodecError> {
         self.hash.update(&self.raw[..self.used]);
         let seal = &mut self.raw[self.used..self.used + TRAILER_BYTES];
-        seal[..DIGEST_BYTES].copy_from_slice(&self.hash.finish());
+        seal[..DIGEST_BYTES].copy_from_slice(&self.hash.finalize());
         seal[DIGEST_BYTES..].copy_from_slice(&WAL_FOOTER);
         self.target
             .write_all(&self.raw[..self.used + TRAILER_BYTES])?;
@@ -200,8 +200,7 @@ pub(in crate::backend) fn read_tx<'scratch, R: Read>(
 
     scratch.upsert = None;
     scratch.deletes.clear();
-    let mut hash = Hash256State::new();
-    hash.update(&header);
+    let mut hash = Sha256::new_with_prefix(header);
     let mut position = 0;
     let mut clear = false;
     let mut fits_mutation = true;
@@ -252,7 +251,7 @@ pub(in crate::backend) fn read_tx<'scratch, R: Read>(
             bytes_read: consumed,
         });
     }
-    if seal[..DIGEST_BYTES] != hash.finish()
+    if &seal[..DIGEST_BYTES] != hash.finalize().as_slice()
         || seal[DIGEST_BYTES..] != WAL_FOOTER
         || consumed != bytes
     {

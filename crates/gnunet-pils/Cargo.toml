@@ -7,16 +7,40 @@ license.workspace = true
 
 [features]
 default = []
+derivation = ["dep:gnunet-session-crypto", "gnunet-session-crypto/kdf"]
+active-identity = ["derivation", "gnunet-session-crypto/exchange"]
+local-key = ["active-identity"]
+service = ["active-identity"]
 alloc = ["gnunet-hello/alloc", "zeroize/alloc"]
 shared-frame = ["alloc", "gnunet-wire/shared-frame"]
 
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
-gnunet-session-crypto.workspace = true
+gnunet-eddsa.workspace = true
+gnunet-session-crypto = { workspace = true, optional = true }
 gnunet-hello.workspace = true
+gnunet-hash.workspace = true
 zeroize.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[[test]]
+name = "client"
+required-features = ["service"]
+
+[[test]]
+name = "service"
+required-features = ["service"]
+
+[[test]]
+name = "client_storage"
+required-features = ["alloc"]
+
+[[test]]
+name = "shared_client"
+required-features = ["shared-frame"]

@@ -51,7 +51,7 @@ pub use gnunet_wire::official::AbsoluteTime;
 pub use header::{Flags, Header, class, opcode, return_code};
 pub use hex::{decode_hex_native, encode_hex_lower};
 pub use name::{Idna, MAX_NATIVE_NAME_BYTES, Name, check_label, check_name};
-pub use native::{NativePackReport, NativeScratch};
+pub use native::{NativePackReport, NativePacketStorage, NativeScratch};
 pub use packet::{Counts, PackReport, Packet, ParsedPacket, Query, Reader};
 #[cfg(feature = "alloc")]
 pub use packet::{PacketDecodeError, PacketScratch};
@@ -84,14 +84,19 @@ pub struct Limits {
     pub maximum_text_input_bytes: usize,
 }
 impl Limits {
-    /// Finite native DNS-width limits with bounded parsing work.
-    pub const DNS: Self = Self {
-        maximum_packet_bytes: 65535,
-        maximum_queries: 65535,
-        maximum_records: 196605,
-        maximum_compression_hops: 33,
-        maximum_work: 8388608,
-        maximum_text_input_bytes: 65535,
+    /// Default DNS message bounds and finite parsing work. Section ceilings
+    /// count only questions or records that could fit within the wire size.
+    pub const DNS: Self = {
+        let message_bytes = u16::MAX as usize;
+        let sections_bytes = message_bytes - HEADER_LEN;
+        Self {
+            maximum_packet_bytes: message_bytes,
+            maximum_queries: sections_bytes / Query::MIN_ENCODED_LEN,
+            maximum_records: sections_bytes / Record::MIN_ENCODED_LEN,
+            maximum_compression_hops: MAX_COMPRESSION_HOPS,
+            maximum_work: 8 * 1024 * 1024,
+            maximum_text_input_bytes: message_bytes,
+        }
     };
 }
 /// Safe bump arena: future allocations are disjoint from every previous borrow.
@@ -118,23 +123,29 @@ impl<'a> Arena<'a> {
     pub fn remaining(&self) -> usize {
         self.free.len()
     }
-    /// Whether a copy was refused for insufficient space since construction.
+    /// Whether an allocation was refused for insufficient space since construction.
     /// This distinguishes arena exhaustion from other parser capacity errors.
     pub const fn capacity_exceeded(&self) -> bool {
         self.capacity_exceeded
     }
-    /// Copy into disjoint arena storage. Insufficient capacity leaves storage
-    /// and the allocation cursor unchanged.
-    pub fn copy(&mut self, bytes: &[u8]) -> Result<&'a [u8], Error> {
-        if bytes.len() > self.free.len() {
+    /// Reserve writable storage disjoint from all previous allocations.
+    /// Insufficient capacity leaves the storage and allocation cursor unchanged.
+    pub fn allocate(&mut self, len: usize) -> Result<&'a mut [u8], Error> {
+        if len > self.free.len() {
             self.capacity_exceeded = true;
             return Err(Error::Capacity);
         }
         let free = core::mem::take(&mut self.free);
-        let (part, tail) = free.split_at_mut(bytes.len());
-        part.copy_from_slice(bytes);
+        let (part, tail) = free.split_at_mut(len);
         self.free = tail;
-        self.used += bytes.len();
+        self.used += len;
+        Ok(part)
+    }
+    /// Copy into disjoint arena storage. Insufficient capacity leaves storage
+    /// and the allocation cursor unchanged.
+    pub fn copy(&mut self, bytes: &[u8]) -> Result<&'a [u8], Error> {
+        let part = self.allocate(bytes.len())?;
+        part.copy_from_slice(bytes);
         Ok(part)
     }
 }

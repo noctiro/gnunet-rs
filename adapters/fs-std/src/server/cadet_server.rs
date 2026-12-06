@@ -3,7 +3,9 @@
 //! Source jobs retain their original channel/query generation through native
 //! loss. Missing or refused lookups grant processing credit without inventing an
 //! FS negative or END. Type6 descriptors require the real shared index resolver.
+mod channels;
 pub mod source;
+use channels::{Channels, Idle};
 use gnunet_cadet_host::{
     Channel, Client, Direction, Epoch, Error as NativeError, Loss, LossCause, Port, Received,
     Step as NativeStep, Transmit, TransmitKind,
@@ -17,7 +19,7 @@ use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 use gnunet_wire::official::{
     Frame,
     cadet::MAX_APPLICATION_MESSAGE_SIZE,
-    fs_cadet::{PORT_LABEL, Query, REPLY_PREFIX, Reply},
+    fs_cadet::{PORT_LABEL, Query, REPLY_PREFIX},
 };
 pub use source::{BlockSource, Selection};
 use std::{
@@ -249,30 +251,6 @@ enum Write {
     Receipt,
     Destroy,
 }
-struct Entry<'id> {
-    channel: Channel<'id>,
-    packet: Option<Packet<'id>>,
-    working: bool,
-    reply: Option<OwnedFrame>,
-    write: Option<(Transmit<'id>, Write)>,
-    idle: Option<Deadline>,
-    /// Original native idle target while live; exactly one cleanup target after
-    /// first closing. Neither provider progress nor repeated cancellation renews it.
-    hard: Instant,
-    closing: bool,
-}
-impl Entry<'_> {
-    fn retire(&mut self, now: Instant, timeout: Duration) {
-        if !self.closing {
-            // A late cancel/poll cannot move an already elapsed native idle
-            // cycle forward and thereby buy another full cleanup interval.
-            let start = now.min(self.hard);
-            self.hard = start.checked_add(timeout).unwrap_or(start);
-        }
-        self.closing = true;
-        self.idle = None;
-    }
-}
 struct Job<'id> {
     serial: u64,
     channel: Channel<'id>,
@@ -290,7 +268,7 @@ pub struct Server<'id, 'slots, S: BlockSource> {
     clock: Arc<dyn RuntimeClock>,
     limits: Limits,
     port: Option<Port<'id>>,
-    entries: Vec<Entry<'id>>,
+    entries: Channels<'id>,
     rejected: Option<(Channel<'id>, Option<Transmit<'id>>)>,
     job: Option<Job<'id>>,
     next_query: u64,
@@ -300,6 +278,7 @@ pub struct Server<'id, 'slots, S: BlockSource> {
     write_bound: Option<WriteBound<'id>>,
     cleanup: Option<Instant>,
     alarm: Option<Pin<Box<Sleep>>>,
+    logical_alarm: Option<(AbsoluteTime, Deadline)>,
     native_stopped: bool,
     closed: bool,
     report: Report,
@@ -322,10 +301,7 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         }
         let clock = client.clock();
         Self::idle_target(clock.as_ref(), limits.idle_timeout)?;
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(limits.channels)
-            .map_err(|_| ProtocolError::Capacity)?;
+        let entries = Channels::new(limits.channels)?;
         let write_bound = client.pending_transmit().map(|transmit| WriteBound {
             transmit,
             hard: Self::target(limits.write_timeout),
@@ -346,6 +322,7 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             write_bound,
             cleanup: None,
             alarm: None,
+            logical_alarm: None,
             native_stopped: false,
             closed: false,
             report: Report::default(),
@@ -371,9 +348,9 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             self.cleanup = Some(Self::target(self.limits.drain_timeout));
         }
         self.stopping = true;
-        for entry in &mut self.entries {
-            entry.retire(Instant::now(), self.limits.drain_timeout);
-        }
+        self.entries
+            .retire_all(Instant::now(), self.limits.drain_timeout);
+        self.logical_alarm = None;
     }
     /// Original source jobs and native cleanup have drained; no source terminal
     /// was invented. The physical MQ remains owned until explicit close.
@@ -392,12 +369,13 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
     /// finishes or that frame's original bound physically retires the MQ.
     /// An active readonly source job continues to its original completion.
     pub fn cancel(&mut self, channel: Channel<'id>) -> Result<(), ProtocolError> {
-        let entry = self
+        let (slot, _) = self
             .entries
-            .iter_mut()
-            .find(|entry| entry.channel == channel)
+            .find(channel)
             .ok_or(ProtocolError::StaleGeneration)?;
-        entry.retire(Instant::now(), self.limits.drain_timeout);
+        self.entries
+            .retire(slot, Instant::now(), self.limits.drain_timeout);
+        self.release_idle_alarm();
         Ok(())
     }
     fn idle_target(
@@ -417,9 +395,12 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             .ok_or(ProtocolError::Overflow)?;
         Ok(AbsoluteTime::from_micros(target))
     }
-    fn idle(clock: Arc<dyn RuntimeClock>, timeout: Duration) -> Result<Deadline, ProtocolError> {
-        let target = Self::idle_target(clock.as_ref(), timeout)?;
-        Deadline::at(clock, target)
+    fn idle(&self) -> Result<Idle, ProtocolError> {
+        let timeout = self.limits.idle_timeout;
+        Ok(Idle {
+            hard: Self::target(timeout),
+            logical: Self::idle_target(self.clock.as_ref(), timeout)?,
+        })
     }
     fn target(timeout: Duration) -> Instant {
         let now = Instant::now();
@@ -437,7 +418,7 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             .map(|bound| bound.hard)
             .into_iter()
             .chain(self.cleanup)
-            .chain(self.entries.iter().map(|entry| entry.hard))
+            .chain(self.entries.native_target())
             .min()
     }
     fn watch_pending(&mut self, original: Instant) -> Result<(), Error> {
@@ -461,20 +442,20 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             self.alarm = None;
             return;
         };
-        if let Some(alarm) = &mut self.alarm {
+        let alarm = self
+            .alarm
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(target)));
+        if alarm.deadline() != target {
             alarm.as_mut().reset(target);
-        } else {
-            self.alarm = Some(Box::pin(tokio::time::sleep_until(target)));
         }
-        if let Some(alarm) = &mut self.alarm {
-            let _ready = alarm.as_mut().poll(cx);
-        }
+        let _ready = alarm.as_mut().poll(cx);
     }
     fn retire_channels(&mut self) {
         self.entries.clear();
         self.rejected = None;
         self.write_bound = None;
         self.alarm = None;
+        self.logical_alarm = None;
         if self.withdrawal.is_some() || self.native_stopped {
             self.withdrawal = None;
             self.port = None;
@@ -495,25 +476,19 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             return Ok(None);
         }
         let now = Instant::now();
-        let mut idle_expired = false;
-        for entry in &mut self.entries {
-            if !entry.closing && now >= entry.hard {
-                entry.retire(now, self.limits.drain_timeout);
-                self.report.idle_expirations = self.report.idle_expirations.saturating_add(1);
-                idle_expired = true;
-            }
-        }
+        let idle_expired = self.entries.expire_native(now, self.limits.drain_timeout);
+        self.report.idle_expirations = self.report.idle_expirations.saturating_add(idle_expired);
         let drain_due = self.cleanup.is_some_and(|target| now >= target)
             || self
                 .entries
-                .iter()
-                .any(|entry| entry.closing && now >= entry.hard);
+                .drain_target()
+                .is_some_and(|target| now >= target);
         let write_due = self
             .write_bound
             .as_ref()
             .is_some_and(|bound| now >= bound.hard);
         if !drain_due && !write_due {
-            return Ok(idle_expired.then_some(Step::Activity));
+            return Ok((idle_expired != 0).then_some(Step::Activity));
         }
         if drain_due {
             self.report.drain_timeouts = self.report.drain_timeouts.saturating_add(1);
@@ -540,36 +515,6 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         let step = self.client.reconnect()?;
         self.native(step).map(Some)
     }
-    fn prepare(&self, job: &Job<'id>, block: &source::Block) -> Result<OwnedFrame, ProtocolError> {
-        let data = block.data()?;
-        if *data.key != job.selection.query
-            || data.kind == 0
-            || data.kind == 6
-            || (job.selection.block_type.value() != 0
-                && job.selection.block_type.value() != data.kind)
-        {
-            return Err(ProtocolError::Authentication);
-        }
-        if data.value.len() > self.limits.block_bytes {
-            return Err(ProtocolError::TooLarge);
-        }
-        if matches!(data.kind, 1 | 2) && hash512(data.value) != job.selection.query {
-            return Err(ProtocolError::Authentication);
-        }
-        let reply = Reply {
-            block_type: gnunet_wire::official::fs::BlockType::new(data.kind),
-            expiration: data.expiration,
-            block: data.value,
-        };
-        let length = reply.encoded_len()?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| ProtocolError::Capacity)?;
-        bytes.resize(length, 0);
-        reply.encode(&mut bytes)?;
-        Ok(OwnedFrame::new(bytes))
-    }
     fn poll_source(&mut self, cx: &mut Context<'_>) -> Poll<Result<Step<'id>, Error>> {
         let Some(job) = self.job.as_ref() else {
             return Poll::Pending;
@@ -580,8 +525,8 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         if self.stopping
             || !self
                 .entries
-                .iter()
-                .any(|entry| entry.channel == job.channel && !entry.closing)
+                .find(job.channel)
+                .is_some_and(|(_, entry)| !entry.closing())
         {
             self.source.request_retire();
         }
@@ -603,21 +548,15 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             Poll::Ready(result) => result,
         };
         let job = self.job.take().ok_or(ProtocolError::StaleGeneration)?;
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| entry.channel == job.channel && !entry.closing);
-        if index.is_none() {
-            self.report.retired_completions = self.report.retired_completions.saturating_add(1);
-        }
-        // Only this original channel owner may receive the completion. Clear
-        // its busy marker even if it is closing, without handing it another job.
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.channel == job.channel)
-        {
+        // The slot locates this receipt only after matching its original channel.
+        let mut live = None;
+        if let Some((slot, _)) = self.entries.find(job.channel) {
+            let entry = self.entries.entry_mut(slot)?;
             entry.working = false;
+            live = (!entry.closing()).then_some(slot);
+        }
+        if live.is_none() {
+            self.report.retired_completions = self.report.retired_completions.saturating_add(1);
         }
         let result = match result {
             Ok(source::Progress::Retired(retired)) => {
@@ -644,8 +583,9 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
                 }));
             }
             Ok(source::Progress::Found(block)) => {
-                if index.is_some() {
-                    self.prepare(&job, &block)
+                if live.is_some() {
+                    block
+                        .into_reply(job.selection, self.limits.block_bytes)
                         .map(Some)
                         .map_err(source::Failure::operation)
                 } else {
@@ -668,8 +608,8 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         };
         match result {
             Ok(reply) => {
-                if let Some(index) = index {
-                    self.entries[index].reply = reply;
+                if let Some(slot) = live {
+                    self.entries.entry_mut(slot)?.reply = reply;
                 }
                 Poll::Ready(Ok(Step::Activity))
             }
@@ -683,19 +623,42 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             }
         }
     }
-    fn expire(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
-        let mut changed = false;
-        for entry in &mut self.entries {
-            if let Some(idle) = &mut entry.idle
-                && let Poll::Ready(result) = Pin::new(idle).poll(cx)
-            {
-                result?;
-                entry.retire(Instant::now(), self.limits.drain_timeout);
-                self.report.idle_expirations = self.report.idle_expirations.saturating_add(1);
-                changed = true;
-            }
+    fn release_idle_alarm(&mut self) {
+        if self.logical_alarm.is_some() && self.entries.logical_target().is_none() {
+            self.logical_alarm = None;
         }
-        Ok(changed)
+    }
+    fn expire(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
+        let Some(target) = self.entries.logical_target() else {
+            self.logical_alarm = None;
+            return Ok(false);
+        };
+        let (_, alarm) = match &mut self.logical_alarm {
+            Some(entry) if entry.0 == target => entry,
+            slot => {
+                // Drop the old subscription before reserving a new one.
+                *slot = None;
+                slot.insert((target, Deadline::at(self.clock.clone(), target)?))
+            }
+        };
+        let Poll::Ready(result) = Pin::new(alarm).poll(cx) else {
+            return Ok(false);
+        };
+        self.logical_alarm = None;
+        result?;
+        // The alarm already observed maturity. Rollback before the second
+        // sample cannot restore the minimum target it just released.
+        let until = self.clock.sample().map(|sample| target.max(sample.now));
+        let expired = self.entries.expire_logical(
+            until.unwrap_or(target),
+            Instant::now(),
+            self.limits.drain_timeout,
+        );
+        self.report.idle_expirations = self.report.idle_expirations.saturating_add(expired);
+        // The caller will drive again after Activity; no later target needs
+        // another subscription in this dispatch turn.
+        until?;
+        Ok(expired != 0)
     }
     fn advance(&mut self) -> Result<Option<Step<'id>>, Error> {
         if self.client.pending_transmit().is_some() {
@@ -726,21 +689,31 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         }
         for offset in 0..self.entries.len() {
             let index = (self.cursor + offset) % self.entries.len();
-            let entry = &mut self.entries[index];
+            let (_, entry) = self
+                .entries
+                .at_mut(index)
+                .ok_or(ProtocolError::StaleGeneration)?;
             if entry.write.is_some() {
                 continue;
             }
-            if entry.closing {
+            if entry.closing() {
                 entry.packet = None;
                 entry.reply = None;
                 entry.write = Some((self.client.destroy(entry.channel)?, Write::Destroy));
                 self.cursor = (index + 1) % self.entries.len();
                 return Ok(Some(Step::Activity));
             }
-            if let Some(reply) = &entry.reply {
-                if self.client.channel_info(entry.channel)?.send_credit != 0 {
-                    let transmit = self.client.send(entry.channel, 0, reply.bytes())?;
-                    entry.reply = None;
+            if entry.reply.is_some() {
+                if self.client.channel_info(entry.channel)?.send_credit != 0
+                    && let Some(reply) = entry.reply.take()
+                {
+                    let transmit = self
+                        .client
+                        .send_owned(entry.channel, 0, reply.into_buffer())
+                        .map_err(|rejected| {
+                            entry.reply = Some(rejected.value.freeze());
+                            NativeError::from(rejected.reason)
+                        })?;
                     entry.write = Some((transmit, Write::Reply));
                     self.cursor = (index + 1) % self.entries.len();
                     return Ok(Some(Step::Activity));
@@ -766,8 +739,11 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         }
         for offset in 0..self.entries.len() {
             let index = (self.cursor + offset) % self.entries.len();
-            let entry = &mut self.entries[index];
-            if entry.closing || entry.working || entry.reply.is_some() || entry.write.is_some() {
+            let (slot, entry) = self
+                .entries
+                .at_mut(index)
+                .ok_or(ProtocolError::StaleGeneration)?;
+            if entry.closing() || entry.working || entry.reply.is_some() || entry.write.is_some() {
                 continue;
             }
             let Some(packet) = &mut entry.packet else {
@@ -788,12 +764,11 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
             let (selection, length) = match parsed {
                 Ok(parsed) => parsed,
                 Err(reason) => {
-                    entry.retire(Instant::now(), self.limits.drain_timeout);
+                    let channel = entry.channel;
+                    self.entries
+                        .retire(slot, Instant::now(), self.limits.drain_timeout);
                     self.report.refused = self.report.refused.saturating_add(1);
-                    return Ok(Some(Step::Rejected {
-                        channel: entry.channel,
-                        reason,
-                    }));
+                    return Ok(Some(Step::Rejected { channel, reason }));
                 }
             };
             let serial = self
@@ -862,29 +837,22 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         {
             self.rejected = None;
         }
-        if let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.write.is_some_and(|(pending, _)| pending == transmit))
-        {
-            let (_, kind) = self.entries[index]
-                .write
-                .take()
-                .ok_or(ProtocolError::StaleGeneration)?;
+        if let Some(slot) = self.entries.written(transmit) {
+            let entry = self.entries.entry_mut(slot)?;
+            let (_, kind) = entry.write.take().ok_or(ProtocolError::StaleGeneration)?;
             match kind {
                 Write::Reply => {
                     self.report.replies_written = self.report.replies_written.saturating_add(1);
                 }
                 Write::Receipt => {
                     self.report.receipts_written = self.report.receipts_written.saturating_add(1);
-                    if !self.entries[index].closing {
-                        self.entries[index].idle =
-                            Some(Self::idle(self.clock.clone(), self.limits.idle_timeout)?);
-                        self.entries[index].hard = Self::target(self.limits.idle_timeout);
+                    if !entry.closing() {
+                        let idle = self.idle()?;
+                        self.entries.refresh(slot, idle)?;
                     }
                 }
                 Write::Destroy => {
-                    self.entries.swap_remove(index);
+                    self.entries.remove(slot);
                 }
             }
         }
@@ -899,6 +867,18 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         }
         Ok(Step::Activity)
     }
+    fn reject_incoming(
+        &mut self,
+        channel: Channel<'id>,
+        reason: ProtocolError,
+    ) -> Result<Step<'id>, Error> {
+        if self.rejected.is_some() {
+            return Err(ProtocolError::Capacity.into());
+        }
+        self.rejected = Some((channel, None));
+        self.report.refused = self.report.refused.saturating_add(1);
+        Ok(Step::Rejected { channel, reason })
+    }
     fn native(&mut self, step: NativeStep<'id>) -> Result<Step<'id>, Error> {
         match step {
             NativeStep::Written(written) => self.written(written.transmit),
@@ -907,35 +887,25 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
                 let wrong_port = Some(port) != self.port
                     || info.port != hash512(PORT_LABEL)
                     || info.direction != Direction::Incoming;
-                if self.stopping || wrong_port || self.entries.len() == self.limits.channels {
-                    if self.rejected.is_some() {
-                        return Err(ProtocolError::Capacity.into());
-                    }
-                    self.rejected = Some((channel, None));
-                    self.report.refused = self.report.refused.saturating_add(1);
-                    return Ok(Step::Rejected {
-                        channel,
-                        reason: if self.stopping {
-                            ProtocolError::Cancelled
-                        } else if wrong_port {
-                            ProtocolError::Authentication
-                        } else {
-                            ProtocolError::Capacity
-                        },
-                    });
+                if self.stopping {
+                    return self.reject_incoming(channel, ProtocolError::Cancelled);
                 }
-                let hard = Self::target(self.limits.idle_timeout);
-                let idle = Self::idle(self.clock.clone(), self.limits.idle_timeout)?;
-                self.entries.push(Entry {
-                    channel,
-                    packet: None,
-                    working: false,
-                    reply: None,
-                    write: None,
-                    idle: Some(idle),
-                    hard,
-                    closing: false,
-                });
+                if wrong_port {
+                    return self.reject_incoming(channel, ProtocolError::Authentication);
+                }
+                if self.entries.is_full() {
+                    return self.reject_incoming(channel, ProtocolError::Capacity);
+                }
+                let idle = self.idle()?;
+                match self.entries.insert(channel, idle) {
+                    Ok(()) => {}
+                    // CADET already owns this channel. Keep its ordered destroy
+                    // even when lazy serving storage cannot admit the row.
+                    Err(ProtocolError::Capacity) => {
+                        return self.reject_incoming(channel, ProtocolError::Capacity);
+                    }
+                    Err(reason) => return Err(reason.into()),
+                }
                 self.report.accepted = self.report.accepted.saturating_add(1);
                 Ok(Step::Activity)
             }
@@ -948,12 +918,11 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
                     // ordered destruction, without granting receive_done.
                     return Ok(Step::Activity);
                 }
-                let entry = self
+                let (slot, entry) = self
                     .entries
-                    .iter_mut()
-                    .find(|entry| entry.channel == original.channel())
+                    .find(original.channel())
                     .ok_or(ProtocolError::StaleGeneration)?;
-                if entry.closing {
+                if entry.closing() {
                     // Idle/caller shutdown can race actual input while another
                     // channel still owns TX. Keep its destruction scheduled;
                     // this packet must not terminate the other serving owners.
@@ -962,23 +931,17 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
                 if entry.packet.is_some() {
                     return Err(ProtocolError::Conflict.into());
                 }
-                let hard = Self::target(self.limits.idle_timeout);
-                let idle = Self::idle(self.clock.clone(), self.limits.idle_timeout)?;
-                entry.packet = Some(Packet {
+                let idle = self.idle()?;
+                self.entries.refresh(slot, idle)?;
+                self.entries.entry_mut(slot)?.packet = Some(Packet {
                     original,
                     cursor: 0,
                 });
-                entry.idle = Some(idle);
-                entry.hard = hard;
                 Ok(Step::Activity)
             }
             NativeStep::Destroyed(channel) => {
-                if let Some(index) = self
-                    .entries
-                    .iter()
-                    .position(|entry| entry.channel == channel)
-                {
-                    self.entries.swap_remove(index);
+                if let Some((slot, _)) = self.entries.find(channel) {
+                    self.entries.remove(slot);
                 }
                 if self
                     .rejected
@@ -1006,6 +969,15 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
     /// Drive actual source/native work. Dropping a wait retains original lookup,
     /// index job, input receipt, output frame and native exposure cursor.
     pub fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        deadline: Option<Instant>,
+    ) -> Poll<Result<Step<'id>, Error>> {
+        let step = self.poll_step(cx, deadline);
+        self.release_idle_alarm();
+        step
+    }
+    fn poll_step(
         &mut self,
         cx: &mut Context<'_>,
         deadline: Option<Instant>,
@@ -1132,6 +1104,7 @@ impl<'id, 'slots, S: BlockSource> Server<'id, 'slots, S> {
         self.write_bound = None;
         self.cleanup = None;
         self.alarm = None;
+        self.logical_alarm = None;
         self.native_stopped = true;
         self.job = None;
         self.closed = true;

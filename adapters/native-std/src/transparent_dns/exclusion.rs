@@ -485,8 +485,9 @@ impl Observation {
 }
 
 /// The result of checking the admitted original ingress before one send.
-/// The borrow ties the result to its source. Linux can still replace the
-/// native interface between userspace validation and kernel route lookup.
+/// The borrow ties the result to the admitted datagram. Observed retirement
+/// invalidates it, but Linux can still replace the native interface between
+/// userspace validation and kernel route lookup.
 pub struct ReplyQualification<'a> {
     admitted: &'a AdmittedDatagram,
     started: std::time::Instant,
@@ -498,6 +499,9 @@ impl ReplyQualification<'_> {
     }
 
     pub(super) fn ensure_fresh(&self) -> io::Result<()> {
+        if !self.admitted.ingress().active() {
+            return Err(probe::retired());
+        }
         probe::check_probe_age(self.started)
     }
 }

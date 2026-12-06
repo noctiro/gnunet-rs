@@ -1,9 +1,5 @@
 //! Actual local descriptor/probe/sink boundaries; no provider or publication is
 //! replaced with a success receipt and no service connection is constructed.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions identify actual local descriptor fixture failures; filesystem and host errors remain returned to the test harness."
-)]
 use super::*;
 use std::fs::{self, OpenOptions};
 use std::{
@@ -11,6 +7,8 @@ use std::{
     io::{Seek, Write},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+mod merge;
 
 struct Directory(PathBuf);
 impl Directory {
@@ -33,6 +31,33 @@ impl Drop for Directory {
     fn drop(&mut self) {
         let _cleanup = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn publish_helper_refuses_a_file_changed_after_counting() -> Result<(), Box<dyn StdError>> {
+    let directory = Directory::new()?;
+    let file = directory.0.join("source.txt");
+    fs::write(&file, "counted version")?;
+    let mut counted = false;
+    let result = scan_publish_helper(&directory.0, MetadataSettings::default(), |event| {
+        match event {
+            PublishHelperEvent::CountingDone => {
+                counted = true;
+                fs::write(&file, "modified after counting, with a different size")?;
+            }
+            PublishHelperEvent::Metadata { .. } | PublishHelperEvent::Finished => {
+                return Err(std::io::Error::other("changed source escaped the count"));
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    assert!(counted);
+    assert!(matches!(
+        result,
+        Err(Error::Source(source::SourceError::Changed))
+    ));
+    Ok(())
 }
 
 #[test]
@@ -83,15 +108,22 @@ fn trimmed_preview_copies_metadata_but_moves_majority_keywords() -> Result<(), B
     }
     let mut manual = ManualMetadata::default();
     manual.push(b"title:Explicit root")?;
+    manual.push(b"publication date:A longer date supplied by the publisher")?;
+    manual.push(b"publication date:Archive date")?;
     let settings = MetadataSettings::default().with_manual(manual);
     let mut rows = Vec::new();
-    let policy = Policy::default();
+    let mut sizes = Vec::new();
+    let time = gnunet_types::AbsoluteTime::from_micros(1_700_000_000_000_000);
+    let date = gnunet_native::time_text::absolute_time(time)?;
+    let policy = Policy {
+        creation_time: Some(time),
+        ..Default::default()
+    };
     let report = inspect_trimmed(
         &directory.0,
         Limits::default(),
         policy,
-        settings,
-        Some(b"Publication date fixture"),
+        settings.clone(),
         |_| Control::Continue,
         |object| {
             let metadata = decoded(&object.metadata, policy)?;
@@ -100,11 +132,24 @@ fn trimmed_preview_copies_metadata_but_moves_majority_keywords() -> Result<(), B
                     .items()
                     .any(|item| item.kind == kind && item.text() == Some(value))
             };
+            assert!(!contains(24, b"A longer date supplied by the publisher"));
+            assert_eq!(
+                contains(24, b"Archive date"),
+                object.relative.as_os_str().is_empty()
+            );
+            assert!(!object.keywords.contains(&date));
+            let generated = metadata
+                .items()
+                .find(|item| item.kind == 24 && item.text() == Some(date.as_slice()));
+            assert!(generated.is_some_and(|item| item.format == md::Format::Utf8
+                && item.plugin == Some(b"<gnunet>\0")
+                && item.mime == Some(b"text/plain\0")));
+            sizes.push(object.metadata.len() as u64);
             rows.push((
                 object.relative.clone(),
                 contains(4, b"Common phrase"),
                 contains(4, b"Explicit root"),
-                contains(24, b"Publication date fixture"),
+                contains(24, &date),
                 object.keywords,
             ));
             Ok(())
@@ -112,6 +157,11 @@ fn trimmed_preview_copies_metadata_but_moves_majority_keywords() -> Result<(), B
         |_| Ok(()),
     )?;
     assert_eq!(report.objects, 4);
+    assert_eq!(report.metadata_bytes, sizes.iter().sum::<u64>());
+    assert_eq!(
+        report.keywords,
+        rows.iter().map(|row| row.4.len() as u64).sum::<u64>()
+    );
     let [root, a, b, c] = rows.as_slice() else {
         return Err("unexpected trimmed object order".into());
     };
@@ -124,6 +174,143 @@ fn trimmed_preview_copies_metadata_but_moves_majority_keywords() -> Result<(), B
     }
     assert!(!c.1 && !c.2 && c.3);
     assert!(c.4.iter().any(|term| term == b"individual text"));
+    let mut emitted = 0;
+    let failure = inspect_trimmed(
+        &directory.0,
+        Limits {
+            max_total_metadata_bytes: report.metadata_bytes - 1,
+            ..Default::default()
+        },
+        policy,
+        settings,
+        |_| Control::Continue,
+        |_| {
+            emitted += 1;
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .err()
+    .ok_or("annotated tree unexpectedly fit the aggregate budget")?;
+    assert!(matches!(failure.cause, Error::Policy));
+    assert_eq!((emitted, failure.report.objects), (3, 3));
+    assert_eq!(
+        failure.report.metadata_bytes,
+        sizes[..3].iter().sum::<u64>()
+    );
+    Ok(())
+}
+
+#[test]
+fn trimmed_annotations_use_the_final_container_limits() -> Result<(), Box<dyn StdError>> {
+    let directory = Directory::new()?;
+    let file = directory.0.join("empty");
+    fs::write(&file, [])?;
+    let mut manual = ManualMetadata::default();
+    manual.push(b"title:explicit")?;
+    let settings = MetadataSettings::new(false, Some(b"-"), None)?.with_manual(manual);
+    let policy = Policy {
+        max_metadata_items: 2,
+        creation_time: Some(gnunet_types::AbsoluteTime::from_micros(
+            1_700_000_000_000_000,
+        )),
+        ..Default::default()
+    };
+    let limits = Limits {
+        metadata: md::Limits {
+            max_entries: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ok = inspect_trimmed(
+        &file,
+        limits,
+        policy,
+        settings.clone(),
+        |_| Control::Continue,
+        |object| {
+            let metadata = decoded(&object.metadata, limits.publication_metadata(policy))?;
+            assert_eq!(metadata.items().count(), 3);
+            Ok(())
+        },
+        |_| Ok(()),
+    )?;
+    let bytes = usize::try_from(ok.metadata_bytes)?;
+    for limit in [
+        Limits {
+            metadata: md::Limits {
+                max_entries: 2,
+                ..limits.metadata
+            },
+            ..limits
+        },
+        Limits {
+            max_metadata_bytes: bytes - 1,
+            ..limits
+        },
+        Limits {
+            max_retained_metadata_bytes: bytes - 1,
+            ..limits
+        },
+        Limits {
+            metadata: md::Limits {
+                max_plain_bytes: bytes - md::HEADER_BYTES - 1,
+                ..limits.metadata
+            },
+            ..limits
+        },
+    ] {
+        let failure = inspect_trimmed(
+            &file,
+            limit,
+            policy,
+            settings.clone(),
+            |_| Control::Continue,
+            |_| Err(Error::Binding),
+            |_| Ok(()),
+        )
+        .err()
+        .ok_or("annotated object unexpectedly fit the per-object budget")?;
+        assert!(matches!(
+            failure.cause,
+            Error::Limit | Error::Metadata(md::Error::Limit | md::Error::Capacity)
+        ));
+        assert_eq!(failure.report.objects, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn trimmed_inspection_observes_cancellation_from_the_last_visitor() -> Result<(), Box<dyn StdError>>
+{
+    let directory = Directory::new()?;
+    let input = directory.0.join("one");
+    fs::write(&input, [])?;
+    let seen = Cell::new(None);
+    let failure = inspect_trimmed(
+        &input,
+        Limits::default(),
+        Policy::default(),
+        MetadataSettings::default(),
+        |_| {
+            if seen.get().is_some() {
+                Control::Cancel
+            } else {
+                Control::Continue
+            }
+        },
+        |object| {
+            seen.set(Some(object.metadata.len() as u64));
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .err()
+    .ok_or("final visitor cancellation was ignored")?;
+    assert!(matches!(failure.cause, Error::Cancelled));
+    assert_eq!(failure.report.objects, 1);
+    assert_eq!(Some(failure.report.metadata_bytes), seen.get());
     Ok(())
 }
 
@@ -629,9 +816,13 @@ fn jpeg_xmp_reassembles_only_the_matching_extension_before_publication()
                 );
                 assert_eq!(object.keywords, keywords);
                 assert_eq!(
-                    object.keywords.iter().any(|term| term == b"market"),
+                    object
+                        .keywords
+                        .iter()
+                        .any(|term| term == "cafe\u{301}, market".as_bytes()),
                     !tampered
                 );
+                assert!(!object.keywords.iter().any(|term| term == b"market"));
                 Ok(())
             },
         )?;

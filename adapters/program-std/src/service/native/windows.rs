@@ -2,9 +2,7 @@
 use super::*;
 use gnunet_service_runtime::Activation;
 use gnunet_service_startup::{CapturedStartup, ParentRole, ReadyStatus, ReadyWriter};
-use std::time::Duration;
 
-const READY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) type Ready<'a> = &'a mut Option<ReadyWriter>;
 
 pub(super) async fn ready(original: Ready<'_>) -> Result<(), Failure> {
@@ -13,26 +11,6 @@ pub(super) async fn ready(original: Ready<'_>) -> Result<(), Failure> {
     }
     drop(original.take());
     Ok(())
-}
-
-#[derive(Debug)]
-struct NotificationFailure {
-    original: Failure,
-    notification: Failure,
-}
-impl fmt::Display for NotificationFailure {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            out,
-            "{}; independent parent notification: {}",
-            self.original, self.notification
-        )
-    }
-}
-impl Error for NotificationFailure {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.original.as_ref())
-    }
 }
 
 #[expect(
@@ -141,38 +119,6 @@ pub(super) fn run<A: Application>(
         }))
     })();
     let result = super::super::retain_diagnostic(result, reports.take_error());
-    finish::<A>(notify_failure(&runtime, &mut readiness, result), &reports)
-}
-
-fn notify_failure(
-    runtime: &tokio::runtime::Runtime,
-    readiness: Ready<'_>,
-    result: Result<(), Failure>,
-) -> Result<(), Failure> {
-    let Err(original) = result else {
-        return result;
-    };
-    // Never replace an admitted READY, including after canceled/failed waits.
-    let Some(writer) = readiness
-        .as_mut()
-        .filter(|writer| writer.intent().is_none())
-    else {
-        return Err(original);
-    };
-    let notification = runtime.block_on(async {
-        tokio::time::timeout(
-            READY_TIMEOUT,
-            writer.signal(ReadyStatus::InitializationFailed),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "failure notification deadline"))??;
-        Ok::<_, Failure>(())
-    });
-    match notification {
-        Ok(()) => Err(original),
-        Err(notification) => Err(Box::new(NotificationFailure {
-            original,
-            notification,
-        })),
-    }
+    let result = runtime.block_on(super::super::finish_startup(result, readiness));
+    finish::<A>(result, &reports)
 }

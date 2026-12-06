@@ -20,25 +20,61 @@ worker, stdout and selected-log errors remain independent failure facts.
 
 ## Configuration
 
-The storage directory is an internal Rust backend choice; no old layout or CLI
-migration is required. Configure it explicitly or use the normal data home:
+The installed configuration uses the official SQLite selector and filename:
 
 ```ini
 [datastore]
-UNIXPATH = /private/tmp/example-datastore/socket
-PORT = 0
+DATABASE = sqlite
 QUOTA = 32 MB
-UNIX_MATCH_UID = YES
 
-[datastore-rust]
-DIRECTORY = /private/tmp/example-datastore/rust
+[datastore-sqlite]
+FILENAME = $GNUNET_DATA_HOME/datastore/sqlite.db
 ```
 
-Without DIRECTORY, `${GNUNET_DATA_HOME}/datastore/rust` is selected; an unresolved
-home is an error. QUOTA defaults to the official 5,000,000,000 bytes. Existing
-MAX_RECORDS, MAX_WAL_BYTES, CHECKPOINT_BYTES, MAX_TRANSACTION_OPS, GARBAGE_ENTRIES,
-MAX_VALUE_BYTES, eviction/client/reservation/worker/IO budgets and finite
-MAINTENANCE_INTERVAL retain their backend/service meanings.
+If omitted, `FILENAME` uses the path above. Use a separate database from the C
+service; the Rust schema is private to this implementation. The parent must be
+private to the service account.
+
+`QUOTA` defaults to 5,000,000,000 bytes. `[datastore-rust]` sets
+`MAX_RECORDS`, `MAX_TRANSACTION_OPS`, `MAX_VALUE_BYTES`, eviction and
+connection limits, and `MAINTENANCE_INTERVAL`. The quota accounts for live
+records; freed SQLite pages can be reused without shrinking the file.
+
+Set `DATABASE = rust` for the native file store. In a standalone minimal
+configuration with no loaded selector, this is also the fallback.
+`[datastore-rust] DIRECTORY` defaults to `${GNUNET_DATA_HOME}/datastore/rust`.
+`MAX_WAL_BYTES`, `CHECKPOINT_BYTES` and `GARBAGE_ENTRIES` apply to this store.
+
+Set `[datastore] DATABASE = heap` for volatile storage. It does not resolve
+a database directory or open any storage files, and its records disappear
+when the worker exits. QUOTA, MAX_RECORDS and MAX_TRANSACTION_OPS still apply.
+
+### PostgreSQL
+
+Set the official selector to use a persistent PostgreSQL database:
+
+```ini
+[datastore]
+DATABASE = postgres
+
+[datastore-postgres]
+CONFIG = dbname=gnunet host=/var/run/postgresql
+```
+
+This profile requires PostgreSQL 12 or later. The service opens one
+connection under the service account, verifies writer ownership and finishes
+schema initialization before reporting readiness. Use a direct connection or
+a pool in session mode. The service stores records in its own
+`gnunet_rust_datastore_v1` schema; it neither reads nor modifies the C plugin
+schema. The initial role needs CREATE on the database. An existing schema
+can use a separate runtime role with schema and sequence USAGE, and SELECT,
+INSERT, UPDATE, DELETE and TRUNCATE on the table.
+
+QUOTA, MAX_RECORDS and MAX_TRANSACTION_OPS also apply here; local directory,
+WAL and checkpoint settings do not. See [connection settings](../../adapters/postgres-std/README.md)
+for endpoints, TLS and timeouts. The standalone service enables SQLite and
+PostgreSQL by default. Use `--no-default-features --features sqlite` or
+`--no-default-features --features postgres` to select just one SQL backend.
 
 ## Access and persistence
 
@@ -49,5 +85,5 @@ kernel UID/GID checks are independent; the server applies both. Database parent
 directories remain private. Windows applies the corresponding native local
 listener ACL and peer identity policy.
 
-The backend synchronizes file data and exposes directory naming availability
-separately; see the [storage contract](../../adapters/datastore-std/README.md#storage-and-recovery).
+See the [storage contract](../../adapters/datastore-std/README.md#storage-and-recovery)
+for transaction settlement and recovery.

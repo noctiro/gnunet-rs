@@ -3,20 +3,36 @@ pub(crate) mod input;
 
 use crate::manager::{Connect, HandshakeBounds, PendingSend, Send};
 use crate::{Activity, HostError};
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::connection::Connection;
 use gnunet_tcp_communicator_core::session::{Phase, Session, Time, WriteResult};
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use std::{
     collections::VecDeque,
     io,
     task::{Context, Poll},
 };
 
+pub(crate) enum Carrier<'a> {
+    Connecting(Connect<'a>),
+    Connected(Connection),
+    Closed,
+}
+
+impl<'a> From<Connect<'a>> for Carrier<'a> {
+    fn from(attempt: Connect<'a>) -> Self {
+        Self::Connecting(attempt)
+    }
+}
+
+impl From<Connection> for Carrier<'_> {
+    fn from(connection: Connection) -> Self {
+        Self::Connected(connection)
+    }
+}
+
 pub(crate) struct Peer<'a> {
     pub core: Box<Session<'a>>,
-    pub peer: Option<Connection>,
-    pub connecting: Option<Connect<'a>>,
+    pub carrier: Carrier<'a>,
     pub address: Vec<u8>,
     pub network: u32,
     pub qid: u32,
@@ -48,34 +64,34 @@ impl Peer<'_> {
     pub(crate) fn expire_proto(&mut self) -> HostError {
         // Actual original socket/future drops before reporting failure. Core
         // native_lost still leaves its ordinary service/credit cleanup to drive.
-        self.peer = None;
-        self.connecting = None;
-        self.input = None;
+        self.close_carrier();
         self.initial = None;
         self.core.native_lost();
         Error::Deadline.into()
     }
+
+    pub(crate) fn close_carrier(&mut self) {
+        self.carrier = Carrier::Closed;
+        self.input = None;
+    }
+
     pub(crate) fn poll_connect(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Activity, HostError>> {
-        let Some(connect) = self.connecting.as_mut() else {
+        let Carrier::Connecting(connect) = &mut self.carrier else {
             return Poll::Pending;
         };
-        match connect.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(result) => {
-                self.connecting = None;
-                match result {
-                    Ok(connection) => {
-                        self.peer = Some(connection);
-                        Poll::Ready(Ok(Activity::Io))
-                    }
-                    Err(error) => {
-                        self.core.native_lost();
-                        Poll::Ready(Err(HostError::Peer(error)))
-                    }
-                }
+        let result = std::task::ready!(connect.as_mut().poll(cx));
+        match result {
+            Ok(connection) => {
+                self.carrier = Carrier::Connected(connection);
+                Poll::Ready(Ok(Activity::Io))
+            }
+            Err(error) => {
+                self.close_carrier();
+                self.core.native_lost();
+                Poll::Ready(Err(HostError::Peer(error)))
             }
         }
     }
@@ -112,7 +128,7 @@ impl Peer<'_> {
         }
         if self.core.read_interest()
             && self.input.is_none()
-            && let Some(peer) = self.peer.as_mut()
+            && let Carrier::Connected(peer) = &mut self.carrier
         {
             match scratch.poll_read(cx, peer) {
                 Poll::Ready(Ok(input)) => {
@@ -143,7 +159,7 @@ impl Peer<'_> {
         entropy: &mut impl Entropy,
     ) -> Poll<Result<Activity, HostError>> {
         if self.core.write_interest()
-            && let Some(peer) = self.peer.as_ref()
+            && let Carrier::Connected(peer) = &self.carrier
         {
             match peer.poll_write_ready(cx) {
                 Poll::Ready(Ok(())) => {

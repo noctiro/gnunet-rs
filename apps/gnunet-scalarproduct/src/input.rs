@@ -1,6 +1,7 @@
 //! Actual ordinary -e/-p/-k vector/role selection and finite configuration.
 use crate::run::Failure;
 use gnunet_scalarproduct_client_host::{ELEMENT_BYTES, Element, Limits, Role};
+use sha2::{Digest, Sha512};
 use std::time::{Duration, Instant};
 pub(super) struct Selection {
     pub role: Role,
@@ -16,9 +17,7 @@ pub(super) struct Settings {
     pub resolver: gnunet_resolver_broker::Limits,
 }
 fn size(c: &gnunet_config::Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(b"scalarproduct-client-rust", key)
-        .map(|_| c.get_size(b"scalarproduct-client-rust", key))
-        .transpose()?
+    Ok(c.get_optional_size(b"scalarproduct-client-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
@@ -29,9 +28,7 @@ fn time(
     default: Duration,
 ) -> Result<Duration, Failure> {
     let d = c
-        .get(b"scalarproduct-client-rust", key)
-        .map(|_| c.get_time(b"scalarproduct-client-rust", key))
-        .transpose()?
+        .get_optional_time(b"scalarproduct-client-rust", key)?
         .map(Duration::from_micros)
         .unwrap_or(default);
     if d.is_zero()
@@ -98,7 +95,7 @@ impl Selection {
                 "SCALARPRODUCT transaction identifier exceeds limits or contains NUL".into(),
             );
         }
-        let session = gnunet_crypto::hash512(&key);
+        let session = Sha512::digest(key).into();
         let role = if let Some(peer) = peer {
             if peer.len() != 52 {
                 return Err("SCALARPRODUCT peer needs the full52-character public identity".into());
@@ -147,7 +144,7 @@ impl Selection {
                 return Err("SCALARPRODUCT tuple has an empty key/value".into());
             }
             let value = std::str::from_utf8(value[1..].trim_ascii())?.parse::<i64>()?;
-            let hash = gnunet_crypto::hash512(name);
+            let hash = Sha512::digest(name).into();
             values.push(Element { key: &hash, value }.encode());
         }
         Ok(Self {

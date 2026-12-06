@@ -1,10 +1,6 @@
 //! Production grant publication, purpose27 signing/verification, PKCE and token
 //! exchange with actual Unix consume clients. The signed grant/ticket and peer
 //! replies are explicit fixtures, not native ticket-issuance or C interop facts.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Bounded actual handler and native-source regressions assert public result classifications"
-)]
 use super::*;
 use crate::{
     ConsumeFailure, ConsumeProfile, OAuthChallenge,
@@ -18,7 +14,7 @@ const CHALLENGE: &[u8] = b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 fn provider(setup: &Setup, ttl: Duration) -> Result<Provider, Error> {
     Provider::new(
         setup.clock.clone(),
-        Signer::Hs512(gnunet_oidc_crypto_host::Hs512::new(
+        Signer::Hs512(gnunet_oidc_signing_host::Hs512::new(
             b"explicit nonsecret test signing key",
             Default::default(),
         )?),

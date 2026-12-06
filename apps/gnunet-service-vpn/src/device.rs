@@ -15,7 +15,7 @@ pub(super) async fn open(
     #[cfg(unix)] inherited: Option<OwnedFd>,
     cleanup: &Cleanup,
 ) -> Result<Device, Failure> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let _ = cleanup;
     let limits = tun::Limits {
         packet_bytes: settings.service.core.packet_bytes,
@@ -113,7 +113,7 @@ pub(super) async fn open(
         let loss = io
             .close_native()
             .ok_or("VPN system service lost its native device")?;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(report) = io.reap_helper().await {
             cleanup.helper(report);
         }

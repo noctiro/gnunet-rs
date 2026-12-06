@@ -297,7 +297,6 @@ mod tests {
     };
 
     #[test]
-    #[expect(clippy::panic_in_result_fn, reason = "assert completed session bounds")]
     fn completion_resumes_through_a_tombstone_and_excludes_pending_parents() -> Result<(), Error> {
         let mut instance = Instance::new();
         let mut core = structural_core(&mut instance)?;
@@ -336,10 +335,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert a parked walk resumes through a late parent"
-    )]
     fn graph_publication_resumes_a_parked_closing_session() -> Result<(), Error> {
         let mut instance = Instance::new();
         let mut core = structural_core(&mut instance)?;
@@ -409,10 +404,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert exact progress across a moved graph"
-    )]
     fn relocation_restarts_from_the_closing_hash() -> Result<(), Error> {
         let mut work = Completion::owned(1)?;
         let mut charged = 0;

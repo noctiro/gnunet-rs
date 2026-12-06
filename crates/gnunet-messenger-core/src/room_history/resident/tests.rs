@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The fallible history fixture asserts slot and byte accounting invariants"
-)]
 
 use super::*;
 use crate::{Brand, Instance, MessagePhase, model::node, wire::envelope::Kind};

@@ -1,11 +1,11 @@
 //! Checkpointed replacement after independent interface and FIB absence.
 use super::{
-    AsyncTun, Epoch, FreeBsdRecovery, FreeBsdUnconfirmedClose, OwnedTun, platform, register,
-    registration_refusal, reopen::defer_cleanup,
+    AsyncTun, Epoch, FreeBsdRecovery, FreeBsdUnconfirmedClose, PacketClose, ParkedTun, platform,
+    register, registration_refusal,
 };
 use crate::{
-    RouteQuery, RouteQueryCompletion, RouteQueryEvidence, RouteQueryOutcome, RouteQueryProgress,
-    RouteQuerySubmission,
+    Info, RouteQuery, RouteQueryCompletion, RouteQueryEvidence, RouteQueryOutcome,
+    RouteQueryProgress, RouteQuerySubmission, platform::InterfaceLease,
 };
 use std::{
     io,
@@ -13,6 +13,8 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::Instant;
+
+const MAX_RECREATE_ROUTE_KEYS: usize = 256;
 
 /// One exact route key from the original owned FreeBSD plan.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,7 +49,7 @@ pub enum FreeBsdRecreateStartError<S> {
 }
 
 struct Original {
-    tun: OwnedTun,
+    parked: ParkedTun,
     epoch: Epoch,
     fib: u32,
     until: Instant,
@@ -55,14 +57,11 @@ struct Original {
 
 impl Original {
     fn check(&mut self) -> io::Result<()> {
-        check_deadline(self.until)?;
-        let handle = self
-            .tun
-            .handle
-            .as_mut()
-            .ok_or(io::ErrorKind::NotConnected)?;
-        platform::recovery::fence_missing(handle, &self.tun.info)?;
-        check_deadline(self.until)
+        check_missing(
+            &mut self.parked.interface.lease,
+            &self.parked.info,
+            self.until,
+        )
     }
 }
 
@@ -108,61 +107,97 @@ impl FreeBsdRecovery {
         keys: Vec<FreeBsdRouteKey>,
         until: Instant,
     ) -> Result<FreeBsdRecreate, FreeBsdRecreateStartError<Self>> {
-        let Self { tun, original } = self;
-        begin(tun, original, keys, until, |tun, original| Self {
-            tun,
-            original,
-        })
+        begin(self, keys, until)
     }
 }
 
-pub(super) fn begin<S>(
-    tun: OwnedTun,
-    epoch: Epoch,
+pub(super) trait RecreateSource {
+    fn parts(&mut self) -> (&Info, Option<&mut InterfaceLease>, &Epoch);
+
+    fn close_packet(self) -> Result<(PacketClose, Epoch), Self>
+    where
+        Self: Sized;
+}
+
+impl RecreateSource for FreeBsdRecovery {
+    fn parts(&mut self) -> (&Info, Option<&mut InterfaceLease>, &Epoch) {
+        (
+            &self.tun.info,
+            self.tun.handle.interface_mut(),
+            &self.original,
+        )
+    }
+
+    fn close_packet(self) -> Result<(PacketClose, Epoch), Self> {
+        let Self { tun, original } = self;
+        match tun.close_for_recovery() {
+            Ok(closed) => Ok((closed, original)),
+            Err(tun) => Err(Self { tun, original }),
+        }
+    }
+}
+
+pub(super) fn begin<S: RecreateSource>(
+    mut owner: S,
     keys: Vec<FreeBsdRouteKey>,
     until: Instant,
-    restore: impl FnOnce(OwnedTun, Epoch) -> S,
 ) -> Result<FreeBsdRecreate, FreeBsdRecreateStartError<S>> {
-    let Some(fib) = epoch.route_table().filter(|_| !epoch.current()) else {
-        return Err(FreeBsdRecreateStartError::Refused {
-            owner: Box::new(restore(tun, epoch)),
-            error: io::ErrorKind::InvalidInput.into(),
-        });
+    let checked = (|| {
+        let (info, lease, epoch) = owner.parts();
+        let fib = epoch
+            .route_table()
+            .filter(|_| !epoch.current())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if keys.len() > MAX_RECREATE_ROUTE_KEYS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many original FreeBSD route keys",
+            ));
+        }
+        check_missing(lease.ok_or(io::ErrorKind::NotConnected)?, info, until)?;
+        Ok(fib)
+    })();
+    let fib = match checked {
+        Ok(fib) => fib,
+        Err(error) => {
+            return Err(FreeBsdRecreateStartError::Refused {
+                owner: Box::new(owner),
+                error,
+            });
+        }
     };
-    let mut original = Original {
-        tun,
-        epoch,
-        fib,
-        until,
+    let (PacketClose { parked, result }, epoch) = match owner.close_packet() {
+        Ok(closed) => closed,
+        Err(owner) => {
+            return Err(FreeBsdRecreateStartError::Refused {
+                owner: Box::new(owner),
+                error: io::ErrorKind::NotConnected.into(),
+            });
+        }
     };
-    let checked = if keys.len() > 256 {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "too many original FreeBSD route keys",
-        ))
-    } else {
-        original.check()
-    };
-    if let Err(error) = checked {
-        return Err(FreeBsdRecreateStartError::Refused {
-            owner: Box::new(restore(original.tun, original.epoch)),
-            error,
-        });
-    }
-    if let Some(handle) = original.tun.handle.as_mut()
-        && let Err(error) = handle.close_packet_fd()
-    {
+    if let Err(error) = result {
         return Err(FreeBsdRecreateStartError::CloseUnconfirmed(Box::new(
-            FreeBsdUnconfirmedClose::new(original.tun, original.epoch, error),
+            FreeBsdUnconfirmedClose::new(parked, epoch, error),
         )));
     }
     Ok(FreeBsdRecreate {
-        original: Some(original),
+        original: Some(Original {
+            parked,
+            epoch,
+            fib,
+            until,
+        }),
         keys,
         cursor: 0,
         route: None,
         failed: false,
     })
+}
+
+fn check_missing(lease: &mut InterfaceLease, info: &Info, until: Instant) -> io::Result<()> {
+    check_deadline(until)?;
+    platform::recovery::fence_missing(lease, info)?;
+    check_deadline(until)
 }
 
 fn check_deadline(until: Instant) -> io::Result<()> {
@@ -208,7 +243,7 @@ impl FreeBsdRecreate {
         if let Some(key) = self.keys.get(self.cursor) {
             self.route = Some(Box::new(crate::routes::query_vacant(
                 original.epoch.clone(),
-                original.tun.info.clone(),
+                original.parked.info.clone(),
                 key.destination,
                 key.prefix,
                 original.until,
@@ -236,7 +271,7 @@ impl FreeBsdRecreate {
         let deferred = self
             .original
             .take()
-            .map_or(Ok(()), |original| defer_cleanup(original.tun));
+            .map_or(Ok(()), |original| original.parked.defer_cleanup());
         match (close, deferred) {
             (None, deferred) => deferred,
             (Some(error), deferred) => Err(with_cleanup(error, deferred)),
@@ -280,25 +315,25 @@ impl FreeBsdVacancy {
     /// in the original FIB with a new allocation intent and marker.
     pub fn create(self) -> io::Result<FreeBsdRecreated> {
         let Original {
-            mut tun,
+            mut parked,
             epoch,
             fib,
             until,
         } = self.0;
         check_deadline(until)?;
-        let handle = tun.handle.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        let journal = platform::recovery::retire_missing(handle, &tun.info)?;
+        let journal =
+            platform::recovery::retire_missing(&mut parked.interface.lease, &parked.info)?;
         check_deadline(until)?;
         let mut candidate = crate::recovery::managed::create(
             journal,
-            Some(&tun.info.name),
-            tun.limits,
+            Some(&parked.info.name),
+            parked.limits,
             crate::recovery::managed::Scope::Recreation { fib, until },
         )
         .map_err(io::Error::other)?;
         let invalid = if Instant::now() >= until {
             Some(io::Error::from(io::ErrorKind::TimedOut))
-        } else if candidate.epoch().route_table() != Some(fib) {
+        } else if candidate.epoch_ref().route_table() != Some(fib) {
             Some(io::Error::other(
                 "new FreeBSD TUN is outside the original FIB",
             ))
@@ -309,7 +344,7 @@ impl FreeBsdVacancy {
             candidate.defer_interface_cleanup();
             return Err(with_cleanup(error, candidate.close()));
         }
-        let source = match register(candidate, &epoch) {
+        let source = match register(candidate) {
             Ok(source) => source,
             Err(failure) => {
                 let (mut candidate, error) = registration_refusal(*failure);

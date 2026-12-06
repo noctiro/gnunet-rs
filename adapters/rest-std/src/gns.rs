@@ -1,16 +1,17 @@
 //! Actual GNS native queries; no GNS service/resolver/recovery backend is created.
-use crate::{
-    Context, Error, OwnedRequest, Response,
-    output::{Json, copy},
-};
+use crate::{Context, Error, OwnedRequest, Response, output::Json};
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
-use gnunet_gns_client_host::{BoundedClient, Instance, LocalOptions, Parameters, Progress};
-use gnunet_gnsrecord::{RecordType, ZoneKey};
+use gnunet_gns_api_host::lookup::route::{Failure as RouteFailure, Route};
+use gnunet_gns_client_host::{
+    BoundedClient, Instance, LocalOptions, MAX_NAME_BYTES, Parameters, Progress,
+};
+use gnunet_gnsrecord::RecordType;
+#[cfg(feature = "oidc")]
+use gnunet_gnsrecord::ZoneKey;
 use gnunet_identity_client_host::{Lookup, LookupOutcome, LookupProgress};
 use gnunet_types::Error as Fault;
 use std::future::poll_fn;
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 /// Explicit existing GNS query endpoint/configuration, with independent native
 /// capacity. Construction opens no socket and owns no hidden Resolver.
 pub struct Gns {
@@ -88,21 +89,16 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                     .and_then(gnunet_gnsrecord_text::typename_to_number)
             })
             .unwrap_or(RecordType::ANY);
-        let config = &port.configuration;
-        let (zone, relative, options) = if let Some(at) = name
-            .iter()
-            .rposition(|b| *b == b'.')
-            .map(|p| p + 1)
-            .or(Some(0))
-            .filter(|at| {
-                ZoneKey::from_ztld(std::str::from_utf8(&name[*at..]).unwrap_or("")).is_ok()
-            }) {
-            let zone = ZoneKey::from_ztld(
-                std::str::from_utf8(&name[at..]).map_err(|_| Fault::Malformed)?,
-            )?;
-            (zone, eat(name, at)?, LocalOptions::DEFAULT)
-        } else if let Some((zone, at)) = configured(config, name)? {
-            (zone, eat(name, at)?, LocalOptions::DEFAULT)
+        let selected = Route::select(&port.configuration, name, LocalOptions::DEFAULT, Some(hard))
+            .map_err(|failure| match failure {
+                RouteFailure::Configuration(error) | RouteFailure::Protocol(error) => error.into(),
+                RouteFailure::Deadline => Error::Deadline,
+            })?;
+        if Instant::now() >= hard {
+            return Err(Error::Deadline);
+        }
+        let route = if let Some(selected) = selected {
+            selected
         } else {
             // This is the actual official IDENTITY suffix lookup, not a fabricated
             // default zone and not a replay of an old monitor or lost provider source.
@@ -159,57 +155,32 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                     _ => {}
                 }
             };
-            let suffix = identity.name();
-            if !name.ends_with(suffix)
-                || (name.len() > suffix.len() && name[name.len() - suffix.len() - 1] != b'.')
-            {
-                return Err(Fault::Malformed.into());
-            }
-            let at = name.len() - suffix.len();
-            let relative = eat(name, at)?;
-            let options = if relative.contains(&b'.') {
-                LocalOptions::LOCAL_MASTER
-            } else {
-                LocalOptions::NO_DHT
-            };
-            (
-                ZoneKey::from_wire(&identity.public_key()?)?,
-                relative,
-                options,
-            )
+            Route::from_ego(name, &identity)?
         };
+        if Instant::now() >= hard {
+            return Err(Error::Deadline);
+        }
+        let (zone, relative, options) = route.into_parts();
         // The instance and MQ stay inside this one consuming request future. None of
         // their tokens escapes or can be rebound to a later HTTP slot/source.
         let mut instance = Instance::new();
-        let mut client =
-            BoundedClient::<1, 252>::new(&mut instance, port.source.duplicate()?, port.limits)?;
-        let query = client.lookup(
-            Parameters {
-                zone,
-                options,
-                recursion_depth: 128,
-                record_type: kind,
-            },
-            &relative,
+        let mut client = BoundedClient::<1, MAX_NAME_BYTES>::new(
+            &mut instance,
+            port.source.duplicate()?,
+            port.limits,
         )?;
+        let query = client.lookup(Parameters::new(zone, kind, options), relative)?;
         loop {
             match client.drive(Some(hard)).await? {
                 Progress::Answer(answer) if answer.query() == query => {
-                    let records = answer.result()?.records();
+                    let records = answer.records();
                     let mut json = Json::new(self.limits.output_bytes)?;
                     if records.is_empty() {
                         json.raw(b"{\"record_name\":")?;
                         json.string(name)?;
                         json.raw(b",\"data\":[]}")?;
-                    } else {
-                        let count = u16::try_from(records.len()).map_err(|_| Fault::TooLarge)?;
-                        let records = gnunet_namestore_client_host::ipc::Records::new(
-                            records.record_bytes(),
-                            count,
-                        )?;
-                        if !self.record_json(&mut json, name, records, None)? {
-                            return Err(Fault::Malformed.into());
-                        }
+                    } else if !self.record_json(&mut json, name, records.iter(), None)? {
+                        return Err(Fault::Malformed.into());
                     }
                     let _physical_close = client.close();
                     return Ok(Response::json(json.bytes));
@@ -229,39 +200,6 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
         }
     }
 }
-fn eat(name: &[u8], suffix_at: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if suffix_at == 0 {
-        copy(b"@")
-    } else {
-        let end = suffix_at.checked_sub(1).ok_or(Fault::Malformed)?;
-        if name.get(end) != Some(&b'.') {
-            return Err(Fault::Malformed.into());
-        }
-        copy(&name[..end])
-    }
-}
-fn configured(
-    config: &gnunet_config::Configuration,
-    name: &[u8],
-) -> Result<Option<(ZoneKey, usize)>, Error> {
-    for at in std::iter::once(0).chain(
-        name.iter()
-            .enumerate()
-            .filter_map(|(i, b)| (*b == b'.').then_some(i + 1)),
-    ) {
-        let mut key = Vec::new();
-        key.try_reserve_exact(1 + name.len() - at)
-            .map_err(|_| Fault::Capacity)?;
-        key.push(b'.');
-        key.extend_from_slice(&name[at..]);
-        if let Some(text) = config.get(b"gns", &key) {
-            let zone =
-                ZoneKey::from_ztld(std::str::from_utf8(text).map_err(|_| Fault::Malformed)?)?;
-            return Ok(Some((zone, at)));
-        }
-    }
-    Ok(None)
-}
 #[cfg(feature = "oidc")]
 impl Frozen {
     /// Actual native direct-zone query for the official redirect record. The
@@ -273,22 +211,23 @@ impl Frozen {
         hard: Instant,
     ) -> Result<bool, Error> {
         let mut instance = Instance::new();
-        let mut client =
-            BoundedClient::<1, 252>::new(&mut instance, self.source.duplicate()?, self.limits)?;
+        let mut client = BoundedClient::<1, MAX_NAME_BYTES>::new(
+            &mut instance,
+            self.source.duplicate()?,
+            self.limits,
+        )?;
         let query = client.lookup(
-            Parameters {
+            Parameters::new(
                 zone,
-                options: LocalOptions::DEFAULT,
-                recursion_depth: 128,
-                record_type: RecordType::RECLAIM_OIDC_REDIRECT,
-            },
+                RecordType::RECLAIM_OIDC_REDIRECT,
+                LocalOptions::DEFAULT,
+            ),
             b"@",
         )?;
         loop {
             match client.drive(Some(hard)).await? {
                 Progress::Answer(answer) if answer.query() == query => {
-                    let result = answer.result()?;
-                    for record in result.records().iter() {
+                    for record in answer.records().iter() {
                         let record = record?;
                         if record.record_type == RecordType::RECLAIM_OIDC_REDIRECT {
                             let data = record.data.strip_suffix(&[0]).unwrap_or(record.data);

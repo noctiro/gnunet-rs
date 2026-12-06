@@ -216,6 +216,11 @@ impl<'storage, 'id> OriginalPool<'storage, 'id> {
         Ok(&self.bytes[self.span(id)?.range()])
     }
 
+    pub(crate) fn expose_mut(&mut self, id: OriginalId<'_>) -> Result<&mut [u8], Error> {
+        let range = self.span(id)?.range();
+        Ok(&mut self.bytes[range])
+    }
+
     /// Make one copy into the pool. The caller retains custody of its input.
     ///
     /// # Errors

@@ -1,0 +1,17 @@
+[package]
+name = "gnunet-eddsa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+gnunet-types.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true

@@ -29,7 +29,6 @@ impl Material {
     reason = "Mutually exclusive bounded jobs share inline storage without a new heap allocation"
 )]
 pub(super) enum Work {
-    Identity,
     Keygen(paillier::Keygen),
     Polynomial {
         keypair: paillier::KeyPair,
@@ -40,14 +39,9 @@ pub(super) enum Work {
         job: CommitmentJob<'static>,
     },
     Unsigned(Material),
-    Signing {
-        material: Material,
-        bytes: [u8; ipc::COMMIT_BYTES],
-    },
     Insert {
         material: Material,
         bytes: [u8; ipc::COMMIT_BYTES],
-        own_validated: bool,
     },
     Receive(Material),
     Closed,
@@ -57,13 +51,12 @@ impl Work {
     /// material are already included by the owner's size_of reservation.
     pub(super) fn retained_bytes(&self) -> Result<usize, Error> {
         match self {
-            Self::Identity | Self::Keygen(_) | Self::Closed => Ok(0),
+            Self::Keygen(_) | Self::Closed => Ok(0),
             Self::Polynomial { job, .. } => Ok(job.retained_bytes()?),
             Self::Commitments { job, .. } => Ok(job.retained_bytes()?),
-            Self::Unsigned(material)
-            | Self::Signing { material, .. }
-            | Self::Insert { material, .. }
-            | Self::Receive(material) => material.retained_bytes(),
+            Self::Unsigned(material) | Self::Insert { material, .. } | Self::Receive(material) => {
+                material.retained_bytes()
+            }
         }
     }
     /// Erase the current real cursor before dropping its unique secret owners.

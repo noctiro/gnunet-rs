@@ -1,79 +1,98 @@
-//! The cache and its file lease move together during a blocking commit.
+//! Owns the cache and separates immediate changes from transactional work.
 
-use super::PendingMutation;
-use crate::files::Files;
-use gnunet_namecache::{Cache, Change, Stats};
+use super::{LocalStorage, PendingMutation};
+use gnunet_namecache::{Cache, Change, Limits, Stats};
 use gnunet_types::Error;
-use gnunet_wire::official::{AbsoluteTime, namecache::QUERY_LEN};
-use std::{
-    future::Future,
-    io, mem,
-    pin::Pin,
-    task::{Context, Poll, ready},
-};
-use tokio::task::JoinHandle;
+use gnunet_wire::official::AbsoluteTime;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+use std::task::{Context, Poll, ready};
+use std::{io, mem};
 
+mod flat;
+#[cfg(feature = "postgres")]
+mod postgres;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 #[cfg(test)]
 mod tests;
-
-// Bound the file work between opportunities to service the sockets.
-const EXPIRY_BATCH: usize = 32;
-
-pub(super) enum Work {
-    Request {
-        change: Change,
-        pending: PendingMutation,
-    },
-    Expiry {
-        cutoff: AbsoluteTime,
-    },
-}
-
-pub(super) enum CompletedWork {
-    Request(PendingMutation),
-    Expiry {
-        cutoff: AbsoluteTime,
-        removed: usize,
-    },
-}
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+mod transaction;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+pub(super) use transaction::CompletedWork;
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+use transaction::{Commit, Transactional, Work};
 
 pub(super) struct Ready {
     pub(super) cache: Cache,
-    files: Option<Files>,
+    backend: Backend,
 }
 
-impl Ready {
-    pub(super) fn persistent(&self) -> bool {
-        self.files.is_some()
-    }
-}
-
-struct Completion {
-    cache: Cache,
-    files: Files,
-    outcome: io::Result<CompletedWork>,
+enum Backend {
+    Memory,
+    Flat(Box<flat::Flat>),
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    Transactional(Transactional),
 }
 
 enum Phase {
     Ready(Ready),
-    Committing {
-        task: JoinHandle<Completion>,
-        stats: Stats,
-    },
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    Committing(Commit),
     Failed(Stats),
 }
 
 pub(super) struct Storage(Phase);
 
 impl Storage {
-    pub(super) fn new(cache: Cache, files: Option<Files>) -> Self {
-        Self(Phase::Ready(Ready { cache, files }))
+    pub(super) fn memory(cache: Cache) -> Self {
+        Self::ready(cache, Backend::Memory)
+    }
+
+    fn ready(cache: Cache, backend: Backend) -> Self {
+        Self(Phase::Ready(Ready { cache, backend }))
+    }
+
+    pub(super) async fn open_local(
+        backend: LocalStorage,
+        limits: Limits,
+        now: AbsoluteTime,
+    ) -> io::Result<Self> {
+        tokio::task::spawn_blocking(move || match backend {
+            LocalStorage::Flat(path) => flat::Flat::open(&path, limits, now)
+                .map(|(owner, cache)| Self::ready(cache, Backend::Flat(Box::new(owner)))),
+            #[cfg(feature = "sqlite")]
+            LocalStorage::Sqlite(path) => {
+                sqlite::Sqlite::open(&path, limits, now).map(|(owner, cache)| {
+                    Self::ready(
+                        cache,
+                        Backend::Transactional(Transactional::Sqlite(Box::new(owner))),
+                    )
+                })
+            }
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(super) async fn open_postgres(
+        settings: &gnunet_postgres_host::Settings,
+        limits: gnunet_namecache::Limits,
+        now: AbsoluteTime,
+    ) -> io::Result<Self> {
+        let (backend, cache) = postgres::Postgres::open(settings, limits, now).await?;
+        Ok(Self::ready(
+            cache,
+            Backend::Transactional(Transactional::Postgres(Box::new(backend))),
+        ))
     }
 
     pub(super) fn stats(&self) -> Stats {
         match &self.0 {
             Phase::Ready(ready) => ready.cache.stats(),
-            Phase::Committing { stats, .. } | Phase::Failed(stats) => *stats,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Phase::Committing(commit) => commit.stats(),
+            Phase::Failed(stats) => *stats,
         }
     }
 
@@ -81,65 +100,102 @@ impl Storage {
         matches!(self.0, Phase::Ready(_))
     }
 
+    pub(super) async fn close(&mut self) -> io::Result<()> {
+        let stats = self.stats();
+        let Ready { cache, backend } = match mem::replace(&mut self.0, Phase::Failed(stats)) {
+            Phase::Ready(ready) => ready,
+            Phase::Failed(_) => return Ok(()),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            turn @ Phase::Committing(_) => {
+                self.0 = turn;
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        };
+        match backend {
+            Backend::Memory => Ok(()),
+            Backend::Flat(backend) => tokio::task::spawn_blocking(move || backend.close(&cache))
+                .await
+                .map_err(io::Error::other)?,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Transactional(backend) => backend.close().await,
+        }
+    }
+
     pub(super) fn ready_mut(&mut self) -> Result<Option<&mut Ready>, Error> {
         match &mut self.0 {
             Phase::Ready(ready) => Ok(Some(ready)),
-            Phase::Committing { .. } => Ok(None),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Phase::Committing(_) => Ok(None),
             Phase::Failed(_) => Err(Error::Closed),
         }
     }
 
-    pub(super) fn submit(&mut self, work: Work) -> Result<(), Error> {
+    /// Return an immediate receipt or retain it with the submitted transaction.
+    pub(super) fn record(
+        &mut self,
+        change: Change,
+        pending: PendingMutation,
+    ) -> Result<Option<PendingMutation>, Error> {
+        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+        let _ = change;
+        let ready = self.ready_mut()?.ok_or(Error::NotReady)?;
+        match &mut ready.backend {
+            Backend::Memory => {}
+            Backend::Flat(owner) => owner.mark_dirty(),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Transactional(_) => {
+                self.submit(Work::Request { change, pending })?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(pending))
+    }
+
+    /// Return the inline removal count or report that a database batch is in flight.
+    pub(super) fn expire(&mut self, cutoff: AbsoluteTime) -> Result<Option<usize>, Error> {
+        let ready = self.ready_mut()?.ok_or(Error::NotReady)?;
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        if matches!(ready.backend, Backend::Transactional(_)) {
+            self.submit(Work::Expiry { cutoff })?;
+            return Ok(None);
+        }
+        let count = ready.cache.expire_before(cutoff);
+        if count != 0
+            && let Backend::Flat(owner) = &mut ready.backend
+        {
+            owner.mark_dirty();
+        }
+        Ok(Some(count))
+    }
+
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    fn submit(&mut self, work: Work) -> Result<(), Error> {
         let stats = self.stats();
         let original = mem::replace(&mut self.0, Phase::Failed(stats));
         let Phase::Ready(Ready {
-            mut cache,
-            files: Some(files),
+            cache,
+            backend: Backend::Transactional(backend),
         }) = original
         else {
             self.0 = original;
             return Err(Error::Stale);
         };
-        let task = tokio::task::spawn_blocking(move || {
-            let outcome = match work {
-                Work::Request { change, pending } => files
-                    .commit(&cache, change)
-                    .map(|()| CompletedWork::Request(pending)),
-                Work::Expiry { cutoff } => {
-                    let mut queries = [[0; QUERY_LEN]; EXPIRY_BATCH];
-                    cache
-                        .expire_batch(cutoff, &mut queries, |queries| {
-                            files.remove_queries(queries)
-                        })
-                        .map(|removed| CompletedWork::Expiry { cutoff, removed })
-                }
-            };
-            Completion {
-                cache,
-                files,
-                outcome,
-            }
-        });
-        self.0 = Phase::Committing { task, stats };
+        self.0 = Phase::Committing(backend.submit(cache, work, stats));
         Ok(())
     }
 
     /// Restore the only cache owner before releasing work for acknowledgement.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<CompletedWork>>> {
-        let Phase::Committing { task, stats } = &mut self.0 else {
+        let Phase::Committing(commit) = &mut self.0 else {
             return Poll::Ready(Ok(None));
         };
-        let completion = ready!(Pin::new(task).poll(cx));
-        self.0 = Phase::Failed(*stats);
-        let Completion {
-            cache,
-            files,
-            outcome,
-        } = completion.map_err(io::Error::other)?;
-        let work = outcome?;
+        let completion = ready!(commit.poll(cx));
+        self.0 = Phase::Failed(commit.stats());
+        let (cache, backend, work) = completion?;
         self.0 = Phase::Ready(Ready {
             cache,
-            files: Some(files),
+            backend: Backend::Transactional(backend),
         });
         Poll::Ready(Ok(Some(work)))
     }

@@ -10,6 +10,9 @@ Inbound `receive_one` fairly handles complete native frames and Engine-reassembl
 
 Only the actor's private `Granted` enters `deliver`. Engine admission can take the original backing for CORE. During backpressure a reliable message keeps its body in the actor and its dispatch state in the Engine, so retrying does not record the ACK again. A completed fragment assembly keeps its reassembled body in the Engine until it is admitted or the original ingress ends.
 
+The bridge settles the original ingress flow control and forwards the actor's
+completion unchanged. The actor's provider drains any admitted disk work.
+
 That grant authorizes authenticated dispatch, not a return route. Incoming FLOW,
 ACK and signed1304 responses can precede a usable reverse path. A1304 still has
 to match the original peer, signature, nonce, origin window and live challenge
@@ -19,15 +22,23 @@ validation or the same source's unexpired virtual path, including bodies complet
 by reliability or fragmentation. Server never derives a route lifetime from an
 incoming packet's remaining deadline.
 
-Outbound CORE Jobs select an actually send-eligible virtual path through the existing `transmit_job`. The selected policy travels with the original path and immutable VirtualIntent into `SendOptions`; final Actor admission rechecks the same RouteId, target, first hop, policy and original proof generation rather than choosing a replacement route. The original Job, UUID/span, coverage, Flow budget, ACK and retry records remain the single owners. Bounded virtual staging supplies one original inner frame to Actor boxing. The production `transport-service-std::dv_transmit::Transmit` consumes the shared Scheduler's private persisted DV Stamp, then calls `send_virtual` with that exact budget and path. A true inner remote-ACK retry makes a fresh crypto attempt/nonce. WouldBlock/partial native IO retains the original already-sealed bytes. Control bypass comes only from the original Engine Job policy.
+Outbound CORE Jobs select a send-eligible virtual path through the existing
+`transmit_job`. The original Job retains its UUID/span, coverage, flow budget,
+ACK and retry state. `session::transmit::Transmit` retains one virtual intent
+while its host waits for a durably reserved DV stamp. It passes the original
+path, policy and budget to `send_virtual`, which checks the route, target, first
+hop and proof generation before Actor admission. A remote ACK retry starts a
+new BOX attempt with a fresh nonce. Native output blocked on a partial write
+retains the already sealed bytes. Only the original Job policy can bypass flow
+control.
 
 `queue_output` stages an Actor packet as a direct Engine job, moving its original allocation if the communicator prefix and retained capacity fit. Otherwise the job keeps a compact copy. Successful staging releases the Actor's packet storage; the job owns any fragmentation, reliability and retry. The observer calls `queued` only after actual SEND (1209) MQ admission and `exposed` only after a positive write. `settle_send` aggregates SEND_ACK (1210) over the original spans before reporting `written`. The job can still await a remote ACK after local completion.
 
 The synchronous native observer has one result handoff for normal IO, scheduled
-ticks and retained retries. It consumes the same original-parent retirement
-request and preserves actor failure plus independent cleanup under the same
-precedence at all three entrances. A native protocol failure retains its
-independent physical-close error even when no Actor failure supplied the cause. No observer borrow, task or packet queue survives that handoff.
+ticks and retained retries through `poll_native`. Parent retirement reports
+cleanup progress and leaves an interrupted maintenance turn pending. Actor
+failure and an independent physical-close failure remain separate. No observer
+borrow, task or packet queue survives that handoff.
 
 `queue_output` and `deliver` return `TaskFailure` with Deferred, Task or Source
 scope selected at their boundary. Shared source/time checks precede the
@@ -61,7 +72,12 @@ the same Runtime slot, including outputs that never had a staged native Send. On
 
 On closure: `begin_close`, fairly enumerate Actor input/output states, settle/retire original physical transfers, release original FC, call clock-free `drain_unadmitted`/`discard_inbox`, await Actor `shutdown`/Provider join, then `close` when quiescent and source debt is zero. `dv_source_active` remains the retirement gate; `dv_source_accepting` separately rejects new work. No fresh clock sample is required to discharge old source ownership. Independent cleanup errors remain visible.
 
-All added pools are bounded by caller limits and existing Engine bytes. No new registry dependency is required. Existing ordinary Framed vectored IO is retained. The standard [TRANSPORT service](../transport-service-std/README.md) constructs this bridge and the DV actor in `dv_program`, drives them through `dv_driver` and supplies durable scheduler reservations through `dv_transmit`. The normal executable enters that composition through `foreground::service` and `session::run`. Existing live replay and persisted sender watermark scopes remain unchanged; no cross-restart exact-nonce disk protocol is added.
+`session::resources::Pools` allocates bounded metadata and lends it once to the
+actor. The pool budget includes allowance for route paths, which allocate as
+routes arrive. The standard
+[TRANSPORT service](../transport-service-std/README.md#clock-and-dv-ownership)
+adopts the bridge and actor together in one source epoch. It drives native I/O
+through the same bridge until retirement releases the original Engine gate.
 
 `sync_paths` uses one validated route observation. A completed reconciliation
 is reused until route metadata, first-hop availability or the source deadline

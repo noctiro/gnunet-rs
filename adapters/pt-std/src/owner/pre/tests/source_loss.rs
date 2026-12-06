@@ -73,10 +73,6 @@ async fn during<T>(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert actual original TCP EOF and independent successor DNS/CADET epochs"
-)]
 fn pre_source_loss_physically_retires_the_original_cadet_epoch() -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

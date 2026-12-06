@@ -6,7 +6,7 @@ use crate::{
 };
 use gnunet_client::statistics_handle::{DestroyOutcome, DestroyReport, GetFlow};
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
-use gnunet_ipc_unix::handle::{self, StatisticsHandle};
+use gnunet_statistics_host::handle::{self, StatisticsHandle};
 use std::{
     future::Future,
     task::{Context, Poll},

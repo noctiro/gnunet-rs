@@ -2,6 +2,7 @@
 //! Service codecs, business state and IPC stay outside this adapter.
 mod body;
 mod commit;
+mod continuity;
 mod failure;
 mod image;
 mod initialize;
@@ -12,6 +13,7 @@ mod selection;
 mod tests;
 
 pub use body::Body;
+pub use continuity::{Continuity, Update};
 pub use failure::{Exposure, Failure};
 use failure::{failure, os};
 pub use gnunet_native::DirectorySync;
@@ -26,11 +28,42 @@ use std::{fs::File, io, mem::DropGuard, path::PathBuf, sync::Arc};
 use zeroize::Zeroizing;
 
 const HEADER: usize = 88;
-/// Maximum opaque canonical core snapshot body. No unbounded secret cache exists.
+
+#[derive(Clone, Copy)]
+enum DirectoryBarrier {
+    Observe,
+    Require,
+}
+
+impl DirectoryBarrier {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Observe, Self::Observe) => Self::Observe,
+            _ => Self::Require,
+        }
+    }
+
+    fn check(
+        self,
+        observed: DirectorySync,
+        stage: &'static str,
+        reason: Error,
+    ) -> Result<(), Failure> {
+        match (self, observed) {
+            (Self::Require, DirectorySync::Unavailable) => Err(failure(stage, reason, None)),
+            _ => Ok(()),
+        }
+    }
+}
+/// Limits for the supplied checkpoint, before adding backend envelope metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Maximum serialized body, including all names/key bytes and core metadata.
     pub body_bytes: usize,
+}
+impl Limits {
+    /// Largest configurable checkpoint body, excluding backend metadata.
+    pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -164,9 +197,10 @@ pub struct Store {
     lock_id: FileIdentity,
     image: Option<HeldFile>,
     pending: Option<HeldFile>,
-    generation: u64,
-    limits: Limits,
+    image_stamp: Option<image::Stamp>,
+    image_body_limit: usize,
     selection: Option<selection::Selection>,
+    barrier: DirectoryBarrier,
     failure: Option<Arc<Failure>>,
 }
 impl Store {
@@ -178,7 +212,10 @@ impl Store {
     /// Actual committed generation, never an admitted-write count.
     #[must_use]
     pub const fn generation(&self) -> u64 {
-        self.generation
+        match self.image_stamp {
+            Some(stamp) => stamp.generation.get(),
+            None => 0,
+        }
     }
     /// Exact retained first failure, shared with the completion owner.
     #[must_use]

@@ -190,7 +190,6 @@ fn matching_callback_reopens_native_admission_during_another_partial_write() -> 
         let mut f = Fixture::connect(&instance, &mut pils_instance).await?;
         let remote = f.dir.0.join("remote");
         let peer = UnixDatagram::bind(&remote)?;
-        f.add_queue(&remote).await?;
         let messages = [[0, 5, 0, 0, 1], [0, 5, 0, 0, 2], [0, 5, 0, 0, 3]];
         let packet = |message: &[u8]| -> Result<Vec<u8>, Failure> {
             let mtu = f.runtime.mtu();
@@ -198,17 +197,35 @@ fn matching_callback_reopens_native_admission_during_another_partial_write() -> 
             gnunet_unix_communicator::encode(PEER, message, mtu, &mut bytes)?;
             Ok(bytes)
         };
-        let packets = [
+        let mut packets = [
             packet(&messages[0])?,
             packet(&messages[1])?,
             packet(&messages[2])?,
         ];
+        packets[0].extend_from_slice(b"ignored trailing bytes");
 
         peer.send_to(&packets[0], &f.native).await?;
         f.read_datagram().await?;
+        peer.send_to(&packets[1], &f.native).await?;
+        let now = f.runtime.clock.sample()?.now.as_micros();
+        check(
+            !f.runtime.incoming(now, &mut |_| {})?
+                && f.runtime
+                    .poll_network(
+                        &mut Context::from_waker(std::task::Waker::noop()),
+                        now,
+                        &mut |_| {},
+                    )
+                    .is_pending(),
+        )?;
+        flush(&mut f.runtime, &mut f.trace).await?;
+        check(matches!(
+            Request::decode(&read_frame(&mut f.service).await?)?,
+            Request::QueueSetup(queue, _) if queue.peer == PEER && queue.status == 1
+        ))?;
+        check(f.runtime.incoming(now, &mut |_| {})?)?;
         flush(&mut f.runtime, &mut f.trace).await?;
         let first = f.read_flow(&messages[0]).await?;
-        peer.send_to(&packets[1], &f.native).await?;
         f.read_datagram().await?;
         poll_fn(|cx| f.runtime.poll_write(cx, &mut |_| {})).await?;
         peer.send_to(&packets[2], &f.native).await?;

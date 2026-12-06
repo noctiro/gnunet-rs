@@ -1,7 +1,7 @@
 //! PRE admission, same-channel reply correlation and bounded buffer reuse.
 use super::*;
 use crate::exit;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 
 const PACKET: usize = 128;
 
@@ -38,13 +38,38 @@ fn advertise_peer<'a>(
     let region = exit::Advertisement::signed_region(peer, UNTIL);
     let signature = key.sign(exit::PURPOSE, &region)?;
     let block = exit::Advertisement::encode_signed(peer, UNTIL, signature.as_bytes(), NOW)?;
-    core.advertisement(
-        discovery,
-        &exit::discovery_key(),
-        exit::BLOCK_TYPE,
-        &block,
-        NOW,
-    )
+    let result = discovery.result(&exit::discovery_key(), exit::BLOCK_TYPE, &block)?;
+    core.advertisement(&result, NOW)
+}
+
+#[test]
+fn discovery_result_stays_with_its_lookup_and_requires_a_future_expiry() -> Result<(), Error> {
+    let instance = Instance::new();
+    let mut core = Core::new(&instance, limits(PACKET, PACKET), FAMILIES)?;
+    let first = core.begin_discovery(UNTIL, NOW)?;
+    let key = EddsaPrivateKey::from_seed([0x26; 32]);
+    let peer = *key.public_key().as_bytes();
+    let expires = NOW + 1;
+    let sig = key.sign(
+        exit::PURPOSE,
+        &exit::Advertisement::signed_region(peer, expires),
+    )?;
+    let block = exit::Advertisement::encode_signed(peer, expires, sig.as_bytes(), NOW)?;
+    let route = exit::discovery_key();
+    assert!(matches!(
+        first.result(&[0; 64], exit::BLOCK_TYPE, &block),
+        Err(Error::Authentication)
+    ));
+    assert!(matches!(
+        first.result(&route, 0, &block),
+        Err(Error::Authentication)
+    ));
+    let result = first.result(&route, exit::BLOCK_TYPE, &block)?;
+    assert_eq!(core.advertisement(&result, expires), Err(Error::Deadline));
+    core.discovery_stopped(first)?;
+    let _current = core.begin_discovery(UNTIL, NOW)?;
+    assert_eq!(core.advertisement(&result, NOW), Err(Error::Stale));
+    Ok(())
 }
 
 fn open<'a>(core: &mut Core<'a>, now: u64) -> Result<Tunnel<'a>, Error> {
@@ -70,10 +95,6 @@ fn send(core: &mut Core<'_>, now: u64) -> Result<[u8; 2], Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Admission must refuse before remote DNS work without storage for a full permitted reply"
-)]
 fn admission_reserves_reply_capacity_before_exposing_a_query() -> Result<(), Error> {
     let packet = query([0x12, 0x34]);
     let instance = Instance::new();
@@ -90,10 +111,6 @@ fn admission_reserves_reply_capacity_before_exposing_a_query() -> Result<(), Err
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Forwarding consumes a callback slot, but no retained DNS payload capacity"
-)]
 fn post_forward_needs_no_payload_budget() -> Result<(), Error> {
     let instance = Instance::new();
     let mut core = Core::new(&instance, limits(PACKET, PACKET), FAMILIES)?;
@@ -132,10 +149,6 @@ fn pre_reply_exceeding_source_capacity_drains_as_a_drop() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Coalesced maximum replies must fit their original reservations and retain exact callback identities"
-)]
 fn maximum_replies_fit_concurrently_and_reservations_survive_channel_replacement()
 -> Result<(), Error> {
     let instance = Instance::new();
@@ -222,10 +235,6 @@ fn maximum_replies_fit_concurrently_and_reservations_survive_channel_replacement
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Ready DNS decisions must drain before exposing additional remote allocation work"
-)]
 fn a_ready_reply_precedes_new_vpn_allocation_work() -> Result<(), Error> {
     let instance = Instance::new();
     let mut post = query([0xab, 0xcd]);
@@ -252,10 +261,6 @@ fn a_ready_reply_precedes_new_vpn_allocation_work() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Retiring an original unsent query must not consume real CADET send credit"
-)]
 fn unsent_preparation_keeps_credit_after_cancel_expiry_or_source_replacement() -> Result<(), Error>
 {
     for retirement in 0..3 {
@@ -302,10 +307,6 @@ fn unsent_preparation_keeps_credit_after_cancel_expiry_or_source_replacement() -
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check retry accounting at actual admission across tunnel replacement"
-)]
 fn only_an_admitted_send_spends_the_original_request_attempt() -> Result<(), Error> {
     let instance = Instance::new();
     let mut limits = limits(PACKET, 2 * PACKET);
@@ -350,10 +351,6 @@ fn only_an_admitted_send_spends_the_original_request_attempt() -> Result<(), Err
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Prepared queries must retain identity and obey the original native send window"
-)]
 fn preparation_preserves_packet_identity_and_cannot_restore_revoked_credit() -> Result<(), Error> {
     let instance = Instance::new();
     let mut core = Core::new(&instance, limits(PACKET, 4 * PACKET), FAMILIES)?;
@@ -418,10 +415,6 @@ fn preparation_preserves_packet_identity_and_cannot_restore_revoked_credit() -> 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "A parked original query must not block another exit"
-)]
 fn zero_credit_parks_only_the_original_tunnel() -> Result<(), Error> {
     let instance = Instance::new();
     let mut core = Core::new(&instance, limits(PACKET, 4 * PACKET), FAMILIES)?;
@@ -462,10 +455,6 @@ fn zero_credit_parks_only_the_original_tunnel() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The final distinct channel-local DNS ID must keep its real credit until queue admission"
-)]
 fn the_final_prepared_wire_id_remains_admissible() -> Result<(), Error> {
     let instance = Instance::new();
     let mut core = Core::new(&instance, limits(PACKET, 2 * PACKET), FAMILIES)?;

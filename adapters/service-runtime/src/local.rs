@@ -45,7 +45,7 @@ pub fn qualify_private_endpoints<'a>(
             || os_bytes::encode(path.as_os_str())
                 .iter()
                 .any(|byte| matches!(byte, 0 | b'$'))
-            || crate::network::shorten_unixpath(path)? != path
+            || crate::network::shorten_unixpath(path.into())?.as_ref() != path
         {
             return Err(invalid());
         }

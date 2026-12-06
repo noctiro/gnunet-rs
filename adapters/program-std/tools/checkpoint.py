@@ -6,12 +6,15 @@ All selected source inputs and executable participants are retained proof-locall
 import argparse,json,os,re,shutil,subprocess,sys
 from pathlib import Path
 from _common import sha,require_disjoint_output,local_snapshot,require_lint_contract
-from normal_reference import load
-from validation import validate_inventory,cargo_artifacts,validate_configuration_locale
+
+from validation import validate_inventory,validate_configuration_locale
 BASE=Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode=True
-sys.path.insert(0,str(BASE.parents[1]/"tools"))
-from rust_toolchain import rust_channel
+TOOLS = BASE.parents[1] / "tools"
+sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
+from arm_reference import load_with_builder_identity as load
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 BINS={'program-observer','logging-observer','getopt-observer','helpers-observer','configuration-edge','process-logging-observer','file-logging-observer','native-gettext-observer','program-nls-observer','program-broker-observer','diagnostic-helpers-observer','program-daemon-observer','program-monolith-observer','configuration-locale-observer'}
 COUNTS={'program-lifecycle':('profiles',8),'logging':('profiles',19),'getopt':('cases',63),'helpers':('profiles',65),'file-logging':('profiles',21),'native-gettext':('profiles',6),'nls0-program':('profiles',20),'nls1-program':('profiles',20),'program-broker':('profiles',3),'daemon':('profiles',8),'monolith':('profiles',4),'config-diagnostics':('profiles',30),'ownership':('negative_controls',8),'configuration-locale':('profiles',134)}
 def save(path,value):path.write_text(json.dumps(value,indent=2)+'\n')
@@ -27,15 +30,16 @@ def main():
  cargo=['cargo','+'+a.toolchain];common=['--manifest-path',str(a.manifest),'--offline','--locked'];cfgcommon=['--manifest-path',str(a.config_manifest),'--offline','--locked']
  def metadata(manifest,features):return json.loads(subprocess.check_output(cargo+['metadata','--manifest-path',str(manifest),'--offline','--locked',*features,'--format-version','1'],env=env))
  def snapshot():
-  md=metadata(a.manifest,['--all-features']);cmd=metadata(a.config_manifest,[]);selected,inputs=local_snapshot(md,BASE,BASE/'tools');_,cfg=local_snapshot(cmd,config,config/'tools');inputs.update(cfg)
+  md=metadata(a.manifest,['--all-features']);cmd=metadata(a.config_manifest,[]);selected,inputs=local_snapshot(md,BASE,BASE/'tools');cfg_package,cfg=local_snapshot(cmd,config,config/'tools');inputs.update(cfg)
+  inputs.update({str(path):sha(path) for path in (ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE,a.repo.resolve()/'rust-toolchain.toml')})
   # The executable uses exactly the diagnostic clone under test, with a single
   # Configuration type identity. Stale overlay/source-only declarations fail.
   configs=[row for row in md['packages']if row['name']=='gnunet-config'and row['source']is None]
   if len(configs)!=1:raise ValueError('config dependency identity is not unique')
   source=Path(configs[0]['manifest_path']).parent/'src';left={v.relative_to(config/'src').as_posix():sha(v)for v in (config/'src').rglob('*')if v.is_file()};right={v.relative_to(source).as_posix():sha(v)for v in source.rglob('*')if v.is_file()}
   if left!=right:raise ValueError('actual PROGRAM config differs from tested CONFIG candidate')
-  return md,cmd,selected,inputs
- r,normal=load(a.reference,a.source,a.repo);md,cmd,selected,inputs=snapshot();policy=require_lint_contract(BASE,a.repo,md);cfgpolicy=require_lint_contract(config,a.repo,cmd);inventory=validate_inventory(json.loads((BASE/'inventory.json').read_text()),a.source,BASE);roots=[Path(row['manifest_path']).parent for row in [*md['packages'],*cmd['packages']]if row['source']is None];out=require_disjoint_output(a.output,[BASE,config,a.repo,a.source,a.reference.resolve().parent,Path(r['build']),Path(r['prefix']),target,*roots]);out.mkdir(parents=True);save(out/'inputs-before.json',inputs);commands=[];result={'status':'not-run'};receipts={};names=[];confignames=[]
+  return md,cmd,selected,cfg_package,inputs
+ r,normal=load(a.reference,a.source,a.repo);md,cmd,selected,cfg_package,inputs=snapshot();policy=require_lint_contract(BASE,a.repo,md);cfgpolicy=require_lint_contract(config,a.repo,cmd);inventory=validate_inventory(json.loads((BASE/'inventory.json').read_text()),a.source,BASE);roots=[Path(row['manifest_path']).parent for row in [*md['packages'],*cmd['packages']]if row['source']is None];out=require_disjoint_output(a.output,[BASE,config,a.repo,a.source,a.reference.resolve().parent,Path(r['build']),Path(r['prefix']),target,*roots]);out.mkdir(parents=True);save(out/'inputs-before.json',inputs);commands=[];result={'status':'not-run'};receipts={};names=[];confignames=[]
  def run(name,argv,timeout=150):
   child=subprocess.run(argv,env=env,capture_output=True,timeout=timeout);(out/(name+'.stdout')).write_bytes(child.stdout);(out/(name+'.stderr')).write_bytes(child.stderr);commands.append({'name':name,'argv':list(map(str,argv)),'exit':child.returncode,'stdout_sha256':sha(out/(name+'.stdout')),'stderr_sha256':sha(out/(name+'.stderr'))})
   if child.returncode:raise ValueError('actual command failed '+name)
@@ -62,21 +66,16 @@ def main():
   if not required.issubset(set(names)):raise ValueError('actual required lifecycle test names missing: '+repr(required-set(names)))
   run('clippy',cargo+['clippy',*common,'--target-dir',str(target),'--all-targets','--all-features','--','-D','warnings'])
   run('tool-controls',[sys.executable,str(BASE/'tools/test_tools.py')])
-  build=run('build',cargo+['build',*common,'--target-dir',str(target),'--all-features','--examples','--message-format=json']);actors=out/'actors';actors.mkdir();built=cargo_artifacts(build,selected['id'],'example')
-  if set(built)!=BINS:raise ValueError(('actual package example set mismatch',set(built)))
+  build=run('build',cargo+['build',*common,'--target-dir',str(target),'--all-features','--examples','--message-format=json'])
+  built=CargoArtifacts(build).exact_examples(BINS,selected['manifest_path'],package_id=selected['id'])
+  actors=out/'actors';actors.mkdir()
   bins={name:retain(source,actors,name)for name,source in built.items()}
   cfgtests=run('config-rust-tests',cargo+['test',*cfgcommon,'--target-dir',str(target/'config')]);confignames=re.findall(rb'^test ([^\r\n]+) \.\.\. ok$',cfgtests,re.M)
   if b'native_load_marks_attempt_and_main_before_default_discovery_failure'not in confignames or b'local_nonsend_observer_overrides_persistent_through_nested_secret_and_is_not_retained'not in confignames:raise ValueError('actual CONFIG lifecycle tests missing')
   run('config-clippy',cargo+['clippy',*cfgcommon,'--target-dir',str(target/'config'),'--all-targets','--','-D','warnings'])
-  cfgbuild=run('config-build',cargo+['build',*cfgcommon,'--target-dir',str(target/'config'),'--example','diagnostic_trace','--message-format=json']);cfgpackage=next(row['id']for row in cmd['packages']if Path(row['manifest_path']).resolve()==a.config_manifest.resolve())
-  # Example artifacts use executable, not an rlib; select actual Cargo JSON.
-  candidates=[]
-  for line in cfgbuild.splitlines():
-   try:row=json.loads(line)
-   except ValueError:continue
-   if row.get('reason')=='compiler-artifact'and row.get('package_id')==cfgpackage and row.get('target',{}).get('name')=='diagnostic_trace'and row.get('target',{}).get('kind')==['example']and row.get('executable'):candidates.append(Path(row['executable']))
-  if len(set(candidates))!=1:raise ValueError('actual CONFIG example artifact missing/ambiguous')
-  cfgactor=retain(candidates[0],actors,'config-diagnostic-trace')
+  cfgbuild=run('config-build',cargo+['build',*cfgcommon,'--target-dir',str(target/'config'),'--example','diagnostic_trace','--message-format=json'])
+  cfg_examples=CargoArtifacts(cfgbuild).exact_examples({'diagnostic_trace'},cfg_package['manifest_path'],package_id=cfg_package['id'])
+  cfgactor=retain(cfg_examples['diagnostic_trace'],actors,'config-diagnostic-trace')
   for name,tool,actor in [('program-lifecycle','program_compare.py','program-observer'),('logging','logging_compare.py','logging-observer'),('getopt','getopt_compare.py','getopt-observer'),('helpers','helpers_compare.py','helpers-observer'),('missing-home','default_filename_check.py','configuration-edge'),('file-logging','file_logging_compare.py','file-logging-observer'),('diagnostic-helpers','diagnostic_helpers_compare.py','diagnostic-helpers-observer'),('daemon','program_daemon_compare.py','program-daemon-observer'),('monolith','program_monolith_compare.py','program-monolith-observer'),('program-broker','program_broker_compare.py','program-broker-observer')]:component(name,tool,actor)
   component('configuration-locale','configuration_locale_compare.py','configuration-locale-observer',['--library',a.library])
   native=['--repo',str(a.repo),'--library',str(a.library),'--include',str(a.include),'--msgfmt',a.msgfmt]
@@ -105,7 +104,7 @@ def main():
    file=out/('closed-stderr.log'if closed else'open-stderr.log');file.write_bytes(b'PREFIX\n');child=subprocess.run([bins['process-logging-observer']['path'],str(file)]+(['closed']if closed else[]),env=env,capture_output=True,timeout=4);expected=b'PREFIX\n* logger\nDIRECT before drop\nDIRECT after drop\n';passed=child.returncode==0 and not child.stdout and not child.stderr and file.read_bytes()==expected;stderrrows.append({'initial_fd2_closed':closed,'exit':child.returncode,'stdout_hex':child.stdout.hex(),'stderr_hex':child.stderr.hex(),'actual_file_hex':file.read_bytes().hex(),'passed':passed})
    if not passed:raise ValueError('actual process stderr witness failed')
   save(out/'native-stderr.json',stderrrows)
-  _,after_normal=load(a.reference,a.source,a.repo);_,_,_,after_inputs=snapshot()
+  _,after_normal=load(a.reference,a.source,a.repo);*_,after_inputs=snapshot()
   allactors=[*bins.values(),cfgactor]
   if inputs!=after_inputs or normal!=after_normal or any(sha(Path(v['path']))!=v['sha256']for v in allactors):raise ValueError('source closure, normal inputs or actor changed')
   blobs=out/'source-blobs';blobs.mkdir();retained={}
@@ -116,7 +115,7 @@ def main():
    if not dst.exists():dst.write_bytes(data)
    if sha(dst)!=digest:raise ValueError('retained input differs '+path)
    retained[path]={'sha256':digest,'blob':str(dst)}
-  _,_,_,final=snapshot()
+  *_,final=snapshot()
   if inputs!=final:raise ValueError('input set changed after retention')
 
   result={'status':'passed','owner_complete':False,'scope':'actual current-source ordinary PROGRAM/GETOPT/logging/native-NLS/CONFIG/caller-polled clock/DAEMON/owned service composition; no all-platform/all-SCHEDULER or ARM CLI replacement promotion','actual_rust_tests':len(names),'actual_rust_test_names':[v.decode()for v in names],'actual_config_rust_tests':len(confignames),'actual_config_test_names':[v.decode()for v in confignames],'commands':commands,'actors':bins,'config_actor':cfgactor,'receipts':receipts,'inventory':inventory,'retained_inputs':retained,'inputs_unchanged':True,'normal_inputs':normal,'root_lint_policy':policy,'config_lint_policy':cfgpolicy,'pending_required':'DESIGN.md / API.md explicitly retain native non-host profiles, full SCHEDULER/service owners, undefined C classifications and downstream CLI migration'}

@@ -6,8 +6,10 @@
 //! The C share serializer copies original indices in native byte order; callers
 //! select that source ABI explicitly. Its two padding bytes remain opaque on
 //! read and are zeroed on new encoding. No C pointer layout is reproduced.
-use super::{Frame, MessageHeader, MessageType, message_type as mt};
+use super::{Frame, HEADER_LEN, MAX_MESSAGE_SIZE, MessageHeader, MessageType, message_type as mt};
 use gnunet_types::Error;
+
+const PEER_BYTES: usize = 32;
 
 /// Official1024-bit fixed-width unsigned group element extent.
 pub const FIELD_BYTES: usize = 128;
@@ -45,6 +47,22 @@ pub const DKG2_PURPOSE: u32 = 22;
 /// Official partial-decryption signature purpose.
 pub const DECRYPTION_PURPOSE: u32 = 23;
 
+const GENERATE_PREFIX: usize = HEADER_LEN + 84;
+const DECRYPT_PREFIX: usize = HEADER_LEN + 16 + CIPHERTEXT_BYTES;
+/// Smallest wire-shaped decryption request, including an empty share.
+pub const MIN_DECRYPT_FRAME_SIZE: usize = DECRYPT_PREFIX + SHARE_PREFIX;
+/// Complete size of the smallest usable decryption request, with one share row.
+pub const SINGLETON_DECRYPT_FRAME_SIZE: usize = MIN_DECRYPT_FRAME_SIZE + SHARE_ROW_BYTES;
+/// Complete share response for a single participant.
+pub const SINGLETON_SECRET_READY_FRAME_SIZE: usize = HEADER_LEN + SHARE_PREFIX + SHARE_ROW_BYTES;
+/// Maximum roster size in a complete generation request.
+pub const MAX_GENERATE_PARTICIPANTS: usize = (MAX_MESSAGE_SIZE - GENERATE_PREFIX) / PEER_BYTES;
+/// Maximum roster size in a complete decryption request.
+pub const MAX_DECRYPT_PARTICIPANTS: usize =
+    (MAX_MESSAGE_SIZE - MIN_DECRYPT_FRAME_SIZE) / SHARE_ROW_BYTES;
+/// Complete decryption response size, including its status word and plaintext slot.
+pub const DECRYPT_DONE_LEN: usize = HEADER_LEN + 4 + FIELD_BYTES;
+
 fn array<const N: usize>(bytes: &[u8], at: usize) -> Result<&[u8; N], Error> {
     bytes
         .get(at..at.checked_add(N).ok_or(Error::Overflow)?)
@@ -71,6 +89,11 @@ fn exact(bytes: &[u8], length: usize) -> Result<(), Error> {
         return Err(Error::Malformed);
     }
     Ok(())
+}
+fn frame_len(kind: MessageType, prefix: usize, payload: usize) -> Result<usize, Error> {
+    let length = prefix.checked_add(payload).ok_or(Error::Overflow)?;
+    MessageHeader::from_total_size(kind, length)?;
+    Ok(length)
 }
 fn begin(out: &mut [u8], kind: MessageType, length: usize) -> Result<(), Error> {
     let header = MessageHeader::from_total_size(kind, length)?;
@@ -123,12 +146,20 @@ impl<'a> Share<'a> {
     /// Borrow an exactly sized share. Empty/insufficient-peer shares remain
     /// representable: the official producer can emit them on an unsuccessful DKG.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() < SHARE_PREFIX {
-            return Err(Error::Truncated);
+        let (share, remainder) = Self::decode_prefix(bytes)?;
+        if !remainder.is_empty() {
+            return Err(Error::Malformed);
         }
+        Ok(share)
+    }
+    /// Read one standalone serialized share, as in `GNUNET_SECRETSHARING_share_read`,
+    /// returning the remaining input rather than a consumed byte count. An
+    /// incomplete share returns [`Error::Truncated`]. For IPC use [`Self::decode`].
+    pub fn decode_prefix(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
         let peers = usize::from(u16be(bytes, 2)?);
-        exact(bytes, extent(SHARE_PREFIX, peers, SHARE_ROW_BYTES)?)?;
-        Ok(Self { bytes, peers })
+        let len = extent(SHARE_PREFIX, peers, SHARE_ROW_BYTES)?;
+        let (bytes, remainder) = bytes.split_at_checked(len).ok_or(Error::Truncated)?;
+        Ok((Self { bytes, peers }, remainder))
     }
     /// Original complete private representation; owners must erase their storage.
     #[must_use]
@@ -310,9 +341,12 @@ impl ShareEncoder<'_> {
         out: &mut [u8],
         row: impl FnMut(usize) -> ShareRow,
     ) -> Result<usize, Error> {
-        let n = self.encoded_len()?.checked_add(4).ok_or(Error::Overflow)?;
+        let n = self
+            .encoded_len()?
+            .checked_add(HEADER_LEN)
+            .ok_or(Error::Overflow)?;
         begin(out, mt::SECRETSHARING_CLIENT_SECRET_READY, n)?;
-        self.encode(&mut out[4..n], row)?;
+        self.encode(&mut out[HEADER_LEN..n], row)?;
         Ok(n)
     }
 }
@@ -332,25 +366,35 @@ pub struct Generate<'a> {
     pub peers: &'a [u8],
 }
 impl Generate<'_> {
-    /// Complete normal780 extent, after checking exact peer column shape.
-    pub fn encoded_len(&self) -> Result<usize, Error> {
-        if !self.peers.len().is_multiple_of(32) {
+    /// Borrow the original participant entries without copying or reordering them.
+    pub fn participants(&self) -> Result<&[[u8; PEER_BYTES]], Error> {
+        let (peers, remainder) = self.peers.as_chunks();
+        if !remainder.is_empty() {
             return Err(Error::InvalidInput);
         }
-        u16::try_from(self.peers.len() / 32).map_err(|_| Error::TooLarge)?;
-        extent(88, self.peers.len(), 1)
+        Ok(peers)
+    }
+
+    /// Complete normal780 extent, after checking exact peer column shape.
+    pub fn encoded_len(&self) -> Result<usize, Error> {
+        self.participants()?;
+        frame_len(
+            mt::SECRETSHARING_CLIENT_GENERATE,
+            GENERATE_PREFIX,
+            self.peers.len(),
+        )
     }
     /// Encode the original780 request after complete shape/output preflight.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         let n = self.encoded_len()?;
-        let count = u16::try_from(self.peers.len() / 32).map_err(|_| Error::TooLarge)?;
+        let count = u16::try_from(self.peers.len() / PEER_BYTES).map_err(|_| Error::TooLarge)?;
         begin(out, mt::SECRETSHARING_CLIENT_GENERATE, n)?;
         out[4..68].copy_from_slice(self.session);
         out[68..76].copy_from_slice(&self.start.to_be_bytes());
         out[76..84].copy_from_slice(&self.deadline.to_be_bytes());
         out[84..86].copy_from_slice(&self.threshold.to_be_bytes());
         out[86..88].copy_from_slice(&count.to_be_bytes());
-        out[88..n].copy_from_slice(self.peers);
+        out[GENERATE_PREFIX..n].copy_from_slice(self.peers);
         Ok(n)
     }
 }
@@ -377,28 +421,30 @@ impl<'a> Request<'a> {
         let bytes = frame.payload();
         match frame.header().message_type() {
             mt::SECRETSHARING_CLIENT_GENERATE => {
-                if bytes.len() < 84 {
+                let prefix = GENERATE_PREFIX - HEADER_LEN;
+                if bytes.len() < prefix {
                     return Err(Error::Truncated);
                 }
                 let peers = usize::from(u16be(bytes, 82)?);
-                exact(bytes, extent(84, peers, 32)?)?;
+                exact(bytes, extent(prefix, peers, PEER_BYTES)?)?;
                 Ok(Self::Generate(Generate {
                     session: array(bytes, 0)?,
                     start: u64be(bytes, 64)?,
                     deadline: u64be(bytes, 72)?,
                     threshold: u16be(bytes, 80)?,
-                    peers: &bytes[84..],
+                    peers: &bytes[prefix..],
                 }))
             }
             mt::SECRETSHARING_CLIENT_DECRYPT => {
-                if bytes.len() < 272 {
+                let prefix = DECRYPT_PREFIX - HEADER_LEN;
+                if bytes.len() < prefix {
                     return Err(Error::Truncated);
                 }
                 Ok(Self::Decrypt {
                     start: u64be(bytes, 0)?,
                     deadline: u64be(bytes, 8)?,
                     ciphertext: array(bytes, 16)?,
-                    share: Share::decode(&bytes[272..])?,
+                    share: Share::decode(&bytes[prefix..])?,
                 })
             }
             _ => Err(Error::Unsupported),
@@ -408,7 +454,11 @@ impl<'a> Request<'a> {
     pub fn encoded_len(&self) -> Result<usize, Error> {
         match self {
             Self::Generate(value) => value.encoded_len(),
-            Self::Decrypt { share, .. } => extent(276, share.bytes.len(), 1),
+            Self::Decrypt { share, .. } => frame_len(
+                mt::SECRETSHARING_CLIENT_DECRYPT,
+                DECRYPT_PREFIX,
+                share.bytes.len(),
+            ),
         }
     }
     /// Encode the same original request. No hash, proof or secret is invented.
@@ -425,8 +475,8 @@ impl<'a> Request<'a> {
                 begin(out, mt::SECRETSHARING_CLIENT_DECRYPT, n)?;
                 out[4..12].copy_from_slice(&start.to_be_bytes());
                 out[12..20].copy_from_slice(&deadline.to_be_bytes());
-                out[20..276].copy_from_slice(*ciphertext);
-                out[276..n].copy_from_slice(share.bytes);
+                out[20..DECRYPT_PREFIX].copy_from_slice(*ciphertext);
+                out[DECRYPT_PREFIX..n].copy_from_slice(share.bytes);
                 Ok(n)
             }
         }
@@ -452,7 +502,7 @@ impl<'a> Response<'a> {
         match frame.header().message_type() {
             mt::SECRETSHARING_CLIENT_SECRET_READY => Ok(Self::SecretReady(Share::decode(bytes)?)),
             mt::SECRETSHARING_CLIENT_DECRYPT_DONE => {
-                exact(bytes, 132)?;
+                exact(bytes, DECRYPT_DONE_LEN - HEADER_LEN)?;
                 Ok(Self::DecryptDone {
                     success: u32be(bytes, 0)?,
                     plaintext: array(bytes, 4)?,
@@ -464,8 +514,12 @@ impl<'a> Response<'a> {
     /// Complete response size before output admission.
     pub fn encoded_len(&self) -> Result<usize, Error> {
         match self {
-            Self::SecretReady(share) => extent(4, share.bytes.len(), 1),
-            Self::DecryptDone { .. } => Ok(136),
+            Self::SecretReady(share) => frame_len(
+                mt::SECRETSHARING_CLIENT_SECRET_READY,
+                HEADER_LEN,
+                share.bytes.len(),
+            ),
+            Self::DecryptDone { .. } => Ok(DECRYPT_DONE_LEN),
         }
     }
     /// Encode the actual supplied response, without validating its mathematics.
@@ -474,12 +528,12 @@ impl<'a> Response<'a> {
         match self {
             Self::SecretReady(share) => {
                 begin(out, mt::SECRETSHARING_CLIENT_SECRET_READY, n)?;
-                out[4..n].copy_from_slice(share.bytes);
+                out[HEADER_LEN..n].copy_from_slice(share.bytes);
             }
             Self::DecryptDone { success, plaintext } => {
                 begin(out, mt::SECRETSHARING_CLIENT_DECRYPT_DONE, n)?;
                 out[4..8].copy_from_slice(&success.to_be_bytes());
-                out[8..136].copy_from_slice(*plaintext);
+                out[8..DECRYPT_DONE_LEN].copy_from_slice(*plaintext);
             }
         }
         Ok(n)
@@ -675,11 +729,23 @@ impl<'a> FairEncryption<'a> {
     pub fn w(self) -> Result<&'a [u8; 256], Error> {
         array(self.bytes, 1412)
     }
+    /// Borrow the same six fields used by the encoder, in their original wire widths.
+    pub fn fields(self) -> Result<FairEncryptionFields<'a>, Error> {
+        Ok(FairEncryptionFields {
+            commitments: FairCommitments {
+                ciphertext: self.ciphertext()?,
+                h: self.h()?,
+                t1: self.t1()?,
+                t2: self.t2()?,
+            },
+            z: self.z()?,
+            w: self.w()?,
+        })
+    }
 }
 
-/// Original fixed fair-encryption fields. Encoding preserves their exact
-/// widths without granting equation, knowledge or range-proof validity.
-pub struct FairEncryptionFields<'a> {
+/// The FAIR statement and commitments that precede both responses.
+pub struct FairCommitments<'a> {
     /// Complete ciphertext, including its original signed operation counter.
     pub ciphertext: &'a [u8; 516],
     /// Group statement.
@@ -688,6 +754,19 @@ pub struct FairEncryptionFields<'a> {
     pub t1: &'a [u8; 128],
     /// Paillier-group commitment.
     pub t2: &'a [u8; 512],
+}
+impl<'a> FairCommitments<'a> {
+    /// Challenge inputs, in GNUnet wire order.
+    #[must_use]
+    pub const fn wire_parts(&self) -> [&'a [u8]; 4] {
+        [self.ciphertext, self.h, self.t1, self.t2]
+    }
+}
+
+/// A complete wire transcript. Mathematical validity is checked by its consumer.
+pub struct FairEncryptionFields<'a> {
+    /// Public inputs to the challenge.
+    pub commitments: FairCommitments<'a>,
     /// Original1024-bit response, never silently truncated.
     pub z: &'a [u8; 128],
     /// Original2048-bit response.
@@ -699,12 +778,17 @@ impl FairEncryptionFields<'_> {
         if out.len() < FAIR_ENCRYPTION_BYTES {
             return Err(Error::Capacity);
         }
-        out[..516].copy_from_slice(self.ciphertext);
-        out[516..644].copy_from_slice(self.h);
-        out[644..772].copy_from_slice(self.t1);
-        out[772..1284].copy_from_slice(self.t2);
-        out[1284..1412].copy_from_slice(self.z);
-        out[1412..1668].copy_from_slice(self.w);
+        let mut remaining = out;
+        for part in self
+            .commitments
+            .wire_parts()
+            .into_iter()
+            .chain([self.z.as_slice(), self.w.as_slice()])
+        {
+            let (field, rest) = remaining.split_at_mut(part.len());
+            field.copy_from_slice(part);
+            remaining = rest;
+        }
         Ok(FAIR_ENCRYPTION_BYTES)
     }
 }

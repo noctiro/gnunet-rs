@@ -18,10 +18,6 @@ mod tests {
     use std::{path::PathBuf, sync::Arc, time::Duration};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual SDK operation identities must preserve unrelated control ownership and its fixed deadline"
-    )]
     fn another_operation_cannot_retire_an_admitted_or_waiting_control()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread()

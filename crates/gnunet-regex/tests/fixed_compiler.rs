@@ -1,7 +1,7 @@
 //! Public compiler and artifact interfaces with default features.
 
 use gnunet_block::{ReturnValue, regex::State as BlockState};
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_regex::{
     ArtifactMemory, BuildError, Compiler, GraphMemory, Limit, Limits, ProofMemory, RecordMemory,
     accept::{ACCEPT_BLOCK_BYTES, AcceptBlock, AcceptMaterial},
@@ -12,10 +12,6 @@ const EXPRESSION: &[u8] = b"(a|b)cdefghijklmnopqrstuvwxyz0123456789";
 const INPUT: &[u8] = b"acdefghijklmnopqrstuvwxyz0123456789";
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The test asserts semantic and wire properties and propagates setup errors"
-)]
 fn fixed_compiler_preserves_full_artifacts_and_reuses_storage() -> Result<(), &'static str> {
     let mut graph = GraphMemory::<128, 192, 96, 48, 96, 192, 2>::new();
     let mut proof = ProofMemory::<1600, 4096, 128, 40, 8192>::new();

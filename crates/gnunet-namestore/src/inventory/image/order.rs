@@ -111,10 +111,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Both widths must preserve serial order at the largest compact row number."
-    )]
     fn both_position_widths_keep_separate_label_and_serial_orders() -> Result<(), Error> {
         for highest in [usize::from(u16::MAX), usize::from(u16::MAX) + 1] {
             let mut order = Order::new(highest + 1, true)?;

@@ -137,10 +137,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert reference estimates and ready times under fixed entropy"
-    )]
     fn recent_charges_rank_delayed_attempts_without_affecting_the_first_send() -> Result<(), Error>
     {
         let mut history = History::new();

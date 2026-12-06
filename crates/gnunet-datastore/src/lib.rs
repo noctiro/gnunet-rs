@@ -23,17 +23,50 @@ pub use work::{Command, Completion, Dispatch, ReplyBuffer, WorkId};
 pub const STATUS_BUFFER_BYTES: usize = 128;
 /// Caller buffer large enough for any query result.
 pub const QUERY_BUFFER_BYTES: usize = MAX_MESSAGE_SIZE;
+
+/// The storage a request needs before it can affect the service or backend.
+#[derive(Clone, Copy)]
+pub enum ReplyKind {
+    /// DROP defers its effect to shutdown and produces no reply.
+    None,
+    /// A fixed STATUS, potentially followed by a diagnostic.
+    Status,
+    /// DATA_END or one DATA reply sized after row selection.
+    Query,
+}
+
+impl ReplyKind {
+    /// Classify a decoded official request.
+    #[must_use]
+    pub const fn for_request(request: Request<'_>) -> Self {
+        match request {
+            Request::Drop => Self::None,
+            Request::Get { .. } | Request::ZeroAnonymity { .. } | Request::Replication => {
+                Self::Query
+            }
+            Request::Reserve { .. }
+            | Request::Release { .. }
+            | Request::Put(_)
+            | Request::Remove { .. } => Self::Status,
+        }
+    }
+
+    /// Initial buffer requirement, before selecting a DATA result.
+    #[must_use]
+    pub const fn buffer_bytes(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Status => STATUS_BUFFER_BYTES,
+            Self::Query => gnunet_wire::official::HEADER_LEN,
+        }
+    }
+}
+
 /// Initial reply space needed at admission. An actual DATA requires its full
 /// encoded size before the backend reads its value or decrements its score.
 #[must_use]
 pub const fn required_output(request: Request<'_>) -> usize {
-    match request {
-        Request::Drop => 0,
-        Request::Get { .. } | Request::ZeroAnonymity { .. } | Request::Replication => {
-            gnunet_wire::official::HEADER_LEN
-        }
-        _ => STATUS_BUFFER_BYTES,
-    }
+    ReplyKind::for_request(request).buffer_bytes()
 }
 /// Exclusive nonzero-sized identity storage for one service owner lifetime.
 #[derive(Debug, Default)]

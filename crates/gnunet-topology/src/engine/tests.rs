@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Policy assertions with fallible bounded setup"
-)]
 
 use super::*;
 use alloc::vec;

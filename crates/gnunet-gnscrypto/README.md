@@ -1,35 +1,47 @@
-# gnunet-gnscrypto
+# GNS signed and encrypted record blocks
 
-Official GNUnet v0.29.1 PKEY and EDKEY GNS encrypted record blocks in safe
-`no_std` Rust. The default interface is allocation-free. It covers Unicode 18 NFC labels, public/private
-label blinding, signature-bound DHT queries, AES256CTR and XSalsa20Poly1305
-sealing, authenticated zone/name-bound opening, publication preparation and
-record expiry/shadow selection.
+This `no_std` crate implements GNUnet PKEY and EDKEY record blocks. The default
+API decodes signed ciphertext, normalizes labels, derives DHT queries and
+verifies signatures with public keys. [NAMECACHE](../gnunet-namecache/README.md)
+uses this API to cache opaque blocks. Resolvers and publishers select `payload`
+to open or seal records. See the [reference profile](UPSTREAM.md) for the wire
+algorithms, Unicode data and C interoperability oracle.
 
-Block buffers and UTC values are explicit caller inputs. `Label::normalize`
-uses caller storage; `LabelArray` stores a normalized label inline, and
-`LabelBuf` owns it on the heap with `alloc`. An `Authority` derives the expected
-signer once for query generation and later block verification.
-With `shared-frame`, `OwnedSignedFrame` and `SignedFrame` retain the
-exact ciphertext that passed a signature check in owned or shared storage.
-Before opening records, the receiver binds the carried key to its zone and
-label. See [UPSTREAM.md](UPSTREAM.md)
-for the versioned algorithms, C interoperability oracle, Unicode sources and
-boundary differences. A successful block verification proves the selected
-zone/name signature; application authorization and trusted UTC remain owner
-responsibilities.
+## Verification and ownership
+
+`Block::decode` checks the framing. `Block::verify_signature` checks the
+signature against the key carried in the block. `Authority` takes the original
+zone and normalized label; `prepare` derives the expected signer once for both
+`query` and `verify_signature`. This last check binds the signature to the
+requested name without deriving decryption keys.
+
+`Label::normalize` uses caller storage; `LabelArray` stores the result inline.
+The `alloc` feature adds an owned `LabelBuf`. Independently, `shared-frame`
+adds `OwnedSignedFrame` and `SignedFrame` to retain the exact bytes that passed
+a signature check, including across IPC boundaries.
+
+## Opening and publication
+
+With `payload`, `verify_for` and `PreparedAuthority::verify` return a
+`VerifiedBlock` bound to the expected zone and label. `open_at` checks expiry
+against the caller's UTC, decrypts into caller storage and validates the
+record encoding before exposing records. `ZoneSecret` seals public record
+blocks for DHT or complete authoritative sets for the local NAMECACHE.
+
+`OpenedRecords::iter` filters in wire order without allocation. With `alloc`, a
+resolver can reuse `SelectionScratch` to build an exact primary-type index when
+the compact lookup is ambiguous. It indexes only type numbers and clears them
+after the selection callback returns.
+
+`prepare_publication_at` applies the NAMESTORE record-set constraints. The
+block lifetime is the maximum expiry for each type, then the minimum across
+types (RFC 9498 §6.3). Before sealing, the publisher must durably reserve an
+expiry that preserves nonce uniqueness for that zone and label.
+
+## Checks
 
 ```sh
-cargo test -p gnunet-crypto -p gnunet-gnscrypto --locked --offline
-cargo check -p gnunet-gnscrypto --target thumbv6m-none-eabi --no-default-features --locked --offline
+cargo test --locked -p gnunet-gnscrypto --no-default-features --test verification
+cargo test --locked -p gnunet-gnscrypto --all-features
+cargo check --locked -p gnunet-gnscrypto --features payload --target thumbv6m-none-eabi
 ```
-
-Authoritative publication preparation shares GNS record-set constraints with
-NAMESTORE: supplemental metadata does not invalidate a primary delegation or
-redirection, same-type inactive SHADOW values are admitted beside one active
-value, and GNS2DNS may carry supported DNS connection-security records. Base
-block lifetime uses the maximum expiration for each type, then the minimum
-across types as specified by LSD0001/RFC9498 section6.3. This is intentionally
-distinct from the fixed C helper's older minimum-ordinary/same-type-shadow rule. The returned record-derived expiry does not reserve an encryption nonce or prove
-strict monotonicity across earlier blocks; the publishing owner must durably
-establish that authority before `seal`/`seal_for_namecache`.

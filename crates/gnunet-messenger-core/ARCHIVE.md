@@ -142,7 +142,8 @@ image does not carry client group, confirmation or nonce state; the two reserved
 counts must be zero.
 
 With `alloc`, `recover_archive_with_frame_pool` borrows the signed-frame pool
-and frame workspace; `recover_archive_with_fixed_history` also uses
+and frame workspace; `recover_archive_with_fixed_history` takes
+`FixedHistoryBuffers` with
 [caller-owned room partitions](README.md#state-and-ownership) for the message
 table, index and ready queue. Each archived room index selects its original
 partition, including when earlier slots are vacant.

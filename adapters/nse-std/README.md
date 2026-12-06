@@ -17,6 +17,9 @@ listeners. `foreground_listening_with_clock` consumes completed listeners and
 accepts a separate original readiness future. Unix callers may use the
 `foreground_prepared*` APIs around an explicit identity transition. Embeddings
 must already have the configured account; these APIs never change identity.
+The configurable entry points take `ForegroundHooks` for readiness, shutdown,
+socket events and admission diagnostics. The driver's diagnostic port reports
+admission failures and monitors the destination while NSE runs and closes.
 
 `startup::serve_embedded` selects the node's original private IPC sources and
 absolute raw8 proof path. Its callback follows matching CORE/PILS activation
@@ -43,22 +46,10 @@ missing-as-zero; the pure owner verifies them for the exact activated identity.
 
 ## Native proof storage
 
-`proof::Store` holds the original directory and a persistent native
-`File::try_lock` guard. Paths are anchored relative to that directory, file
-identities retain the full native representation, and symlink/special objects
-cannot become proofs. The caller excludes hostile namespace administration.
-
-A commit writes a private stage, synchronizes the file, publishes that original
-object and checks exact raw8 readback through its held handle. Interrupted writes
-are not retried. Before publication, cleanup targets only that owned stage and
-retains its failure separately. `loaded` distinguishes absence from eight zero
-bytes. Synchronous bounded filesystem operations remain outside detached tasks.
-
-Publication errors or failed readback retain the original file and expected
-bytes, fence further writes and require `recover_backend`. Recovery never writes
-a newer value or accepts a different object with equal bytes. The host retires
-its identity and physical outputs before recovery and then requires fresh
-CORE/PILS agreement.
+The host uses the shared [proof store](../nse-proof-std/README.md), exposed
+as `proof::Store`. After uncertain publication the host retires its identity
+and physical outputs. `recover_backend` must settle that original publication
+before fresh CORE/PILS agreement can reactivate the identity.
 
 `Report::commits` and `Progress::Committed` report file-sync/publication/readback
 completion. `Report::directory_sync` and `Store::directory_sync` separately report

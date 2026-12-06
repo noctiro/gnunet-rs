@@ -32,10 +32,6 @@ fn jwt(json: &[u8]) -> Vec<u8> {
     out
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "observations of this one public nonsecret aggregate model"
-)]
 fn public_claims_presentation_capacities_and_erasure() -> Result<(), Box<dyn std::error::Error>> {
     let body=br#"{"iss":"issuer.example","exp":9,"iat":1,"aud":"mock","Name":"A\n\u00e9","sub":"42","roles":["a",1],"address":{"Street":"Main","nested":{"x":[true,null,2,1.0]}},"\u00c9\u03a3":"z"}"#;
     let raw = jwt(body);
@@ -200,10 +196,6 @@ fn public_claims_presentation_capacities_and_erasure() -> Result<(), Box<dyn std
 /// Source-only expected bytes from the active Jansson dump contract. This does
 /// not claim execution or an independently run C oracle.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "observations of this source-only public attribute rendering contract"
-)]
 fn public_real_and_control_attribute_text() -> Result<(), Box<dyn std::error::Error>> {
     let body = br#"{"numbers":[0.1,1.0,-0.0,1e17,1e16,1e-4,1e-5,5e-324,1.7976931348623157e308],"escaped":"\u001b/\u000b"}"#;
     let raw = jwt(body);

@@ -1,9 +1,9 @@
-//! Prepare incoming rows and their local result without touching existing pins or LRU.
+//! Prepare incoming rows before choosing whether to continue DNS or answer IPC.
 
 use super::{
-    Cache, CacheRecord, NameRef, PacketAdmission, RecordMeta, bounded_text,
-    index::{BucketId, LookupProbe, PacketIndex, PacketTarget},
-    lookup::{record_matches, type_matches},
+    Cache, CacheRecord, HostSlot, NameRef, PacketAdmission, RecordMeta, bounded_text,
+    index::{BucketId, LookupProbe, PacketIndex},
+    lookup::{host_record, record_matches, type_matches},
 };
 use crate::{
     pool::{Append, BlobId, BytePool},
@@ -64,13 +64,6 @@ pub(super) fn project(
     })
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct PacketLookup {
-    pub(crate) name: BlobId,
-    pub(crate) desired: u16,
-    pub(crate) now: AbsoluteTime,
-}
-
 enum Answer {
     Host(CacheRecord),
     Appended,
@@ -81,55 +74,90 @@ enum Answer {
 pub(crate) struct PacketDelta<'cache, 'storage> {
     pool: Append<'cache, 'storage>,
     index: PacketIndex<'cache, 'storage>,
-    lookup: PacketLookup,
+    hosts: &'cache [HostSlot],
+    name: BlobId,
+}
+
+pub(crate) enum PacketFinish<'cache, 'storage> {
+    Reply(PacketReply<'cache, 'storage>),
+    Lookup(PacketDelta<'cache, 'storage>),
+}
+
+pub(crate) struct PacketReply<'cache, 'storage> {
+    delta: PacketDelta<'cache, 'storage>,
+    desired: u16,
     answer: Answer,
 }
 
-impl PacketDelta<'_, '_> {
+impl<'cache, 'storage> PacketDelta<'cache, 'storage> {
     pub(crate) fn name(&self) -> Result<&[u8], Error> {
-        self.pool.view().get(self.lookup.name)
+        self.pool.view().get(self.name)
     }
 
-    pub(crate) fn rows(
-        &self,
-        mut emit: impl FnMut(RecordMeta, &BytePool<'_>) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    pub(crate) fn finish(
+        self,
+        desired: u16,
+        now: AbsoluteTime,
+    ) -> Result<PacketFinish<'cache, 'storage>, Error> {
         let pool = self.pool.view();
-        let records = match self.answer {
-            Answer::Host(row) => {
-                if type_matches(row.kind, self.lookup.desired) {
-                    emit(row.scoped(pool), pool)?;
+        let name = NameRef::Stored(self.name);
+        let answer = if let Some(row) = host_record(self.hosts, pool, name)? {
+            Answer::Host(row)
+        } else {
+            let now = now.as_micros();
+            if self.index.appended_chain_needs_expiry(now) {
+                return Ok(PacketFinish::Lookup(self));
+            }
+            let (answer, records) = if self.index.new_bucket() {
+                (Answer::Appended, Some(self.index.appended()))
+            } else {
+                match self.index.probe(pool, pool.scope().key(self.name)?, now)? {
+                    LookupProbe::Found(id) => (Answer::Existing(id), Some(self.index.records(id)?)),
+                    LookupProbe::Miss => (Answer::Miss, None),
+                    LookupProbe::ExpiryDue => return Ok(PacketFinish::Lookup(self)),
                 }
-                return Ok(());
+            };
+            if desired != Type::CNAME.0
+                && let Some(records) = records
+            {
+                for record in records {
+                    let row = record?;
+                    // Like the live lookup, follow an alias only before any
+                    // matching row has been found.
+                    if row.kind == Type::CNAME.0 {
+                        return Ok(PacketFinish::Lookup(self));
+                    }
+                    if record_matches(row, name, desired, pool)? {
+                        break;
+                    }
+                }
             }
-            Answer::Miss => return Ok(()),
-            Answer::Appended => self.index.appended(),
-            Answer::Existing(bucket) => self.index.records(bucket)?,
+            answer
         };
-        let name = NameRef::Stored(self.lookup.name);
-        for record in records {
-            let row = record?;
-            if record_matches(row, name, self.lookup.desired, pool)? {
-                emit(row.scoped(pool), pool)?;
-            }
-        }
-        Ok(())
+        Ok(PacketFinish::Reply(PacketReply {
+            delta: self,
+            desired,
+            answer,
+        }))
     }
 
-    pub(crate) fn continue_query(self) -> Result<(), Error> {
+    pub(crate) fn publish_insert(self) -> Result<(), Error> {
         self.publish(None, core::iter::empty(), [])
     }
 
-    pub(crate) fn complete(
-        self,
-        replies: impl Iterator<Item = BlobId> + Clone,
-        names: [Option<BlobId>; 2],
-    ) -> Result<(), Error> {
-        let promote = match self.answer {
-            Answer::Existing(id) => Some(id),
-            _ => None,
-        };
-        self.publish(promote, replies, names)
+    /// Finish in separate storage when expiry or alias traversal can fail
+    /// after insertion. The original append still rolls back on drop.
+    pub(crate) fn stage(self, dest: &mut Cache<'storage>) -> Result<(), Error> {
+        dest.copy_hosts(self.hosts)?;
+        dest.pool.copy_from(self.pool.view())?;
+        let index = self.index.copy_into(&mut dest.dynamic)?;
+        PacketDelta {
+            pool: dest.pool.append(),
+            index,
+            hosts: self.hosts,
+            name: self.name,
+        }
+        .publish_insert()
     }
 
     fn publish<const N: usize>(
@@ -147,17 +175,58 @@ impl PacketDelta<'_, '_> {
     }
 }
 
+impl PacketReply<'_, '_> {
+    pub(crate) fn rows(
+        &self,
+        mut emit: impl FnMut(RecordMeta, &BytePool<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let delta = &self.delta;
+        let pool = delta.pool.view();
+        let records = match self.answer {
+            Answer::Host(row) => {
+                if type_matches(row.kind, self.desired) {
+                    emit(row.scoped(pool), pool)?;
+                }
+                return Ok(());
+            }
+            Answer::Miss => return Ok(()),
+            Answer::Appended => delta.index.appended(),
+            Answer::Existing(bucket) => delta.index.records(bucket)?,
+        };
+        let name = NameRef::Stored(delta.name);
+        for record in records {
+            let row = record?;
+            if record_matches(row, name, self.desired, pool)? {
+                emit(row.scoped(pool), pool)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete(
+        self,
+        replies: impl Iterator<Item = BlobId> + Clone,
+        names: [Option<BlobId>; 2],
+    ) -> Result<(), Error> {
+        let promote = match self.answer {
+            Answer::Existing(id) => Some(id),
+            _ => None,
+        };
+        self.delta.publish(promote, replies, names)
+    }
+}
+
 impl<'storage> Cache<'storage> {
     pub(crate) fn prepare_packet(
         &mut self,
         packet: Packet<'_, '_>,
         admission: PacketAdmission,
-        lookup: PacketLookup,
+        name: BlobId,
         idna: &impl Idna,
         work: &mut [u8],
     ) -> Result<Option<PacketDelta<'_, 'storage>>, Error> {
         let count = packet.answers.len() + packet.authority.len() + packet.additional.len();
-        let key = self.pool.scope().key(lookup.name)?;
+        let key = self.pool.scope().key(name)?;
         let Some(plan) = self
             .dynamic
             .plan_packet(&self.pool, key, count, admission)?
@@ -180,47 +249,6 @@ impl<'storage> Cache<'storage> {
                 return Ok(None);
             }
         }
-        let target = plan.target;
-        let answer = if let Some(row) = self.host(NameRef::Stored(lookup.name))? {
-            Answer::Host(row)
-        } else {
-            if incoming.clone().any(|row| row.expiration < lookup.now) {
-                return Ok(None);
-            }
-            let answer = match target {
-                PacketTarget::New(_) => Answer::Appended,
-                _ => match self.dynamic.probe_packet(
-                    &self.pool,
-                    self.pool.get_key(key)?,
-                    lookup.now.as_micros(),
-                    plan,
-                )? {
-                    LookupProbe::Found(id) => Answer::Existing(id),
-                    LookupProbe::Miss => Answer::Miss,
-                    LookupProbe::ExpiryDue => return Ok(None),
-                },
-            };
-            // A possible alias continuation requires a wider transaction. Decide
-            // this before consulting IDNA or drawing the next question ID.
-            if lookup.desired != Type::CNAME.0 {
-                let appends_to_answer = match (&answer, target) {
-                    (Answer::Appended, _) => true,
-                    (Answer::Existing(id), PacketTarget::Existing(target)) => *id == target,
-                    _ => false,
-                };
-                if appends_to_answer && incoming.clone().any(|row| row.kind == Type::CNAME) {
-                    return Ok(None);
-                }
-                if let Answer::Existing(id) = answer {
-                    for row in self.dynamic.records(id)? {
-                        if row?.kind == Type::CNAME.0 {
-                            return Ok(None);
-                        }
-                    }
-                }
-            }
-            answer
-        };
         self.dynamic.check_victims(&self.pool, plan)?;
         let mut index = self.dynamic.append_packet(plan, count)?;
         let mut pool = self.pool.append();
@@ -230,8 +258,8 @@ impl<'storage> Cache<'storage> {
         Ok(Some(PacketDelta {
             pool,
             index,
-            lookup,
-            answer,
+            hosts: &self.hosts.as_slice()[..self.host_count],
+            name,
         }))
     }
 }

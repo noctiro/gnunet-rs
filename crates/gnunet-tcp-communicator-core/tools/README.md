@@ -20,10 +20,12 @@ Both reference receipts bind GNUnet v0.29.1 at
 
 ## Workspace and artifact checks
 
-The verifier copies the complete workspace with its settings, architecture roles,
-features and both lockfiles. It compares dependency declarations and resolved
-profiles, selects artifacts from Cargo JSON and runs the configured tests,
-Clippy, Rustdoc and embedded checks. It does not generate a subset workspace.
+Preparation compares the copied workspace's Cargo declarations, resolved
+features, registry checksums and xtask sources. The full run executes the
+workspace architecture checks and identifies test binaries from Cargo JSON.
+It tests and documents the entire session-crypto suite alongside TCP, EdDSA
+and the hash primitives. The production TCP core selects only Elligator and
+TCP stream cryptography.
 
 Reference checks bind clean tracked C source, Meson configuration, compiler
 inputs, libraries and dynamic providers. Source and artifact sets are rechecked

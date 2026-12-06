@@ -67,7 +67,7 @@ pub(super) fn row(out: &mut Vec<u8>, response: Response<'_>) -> Result<(), Cause
 
 fn write_peer(out: &mut Vec<u8>, peer: &[u8; 32], prefix: usize) -> Result<(), Cause> {
     let mut encoded = [0; 52];
-    let length = gnunet_gnsrecord::encode_base32(peer, &mut encoded)?;
+    let length = gnunet_types::base32::encode(peer, &mut encoded)?;
     out.extend_from_slice(&encoded[..prefix.min(length)]);
     Ok(())
 }
@@ -78,10 +78,6 @@ mod tests {
     use gnunet_wire::official::cadet::PeerIdentities;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Checks exact official display bytes"
-    )]
     fn renders_official_peer_tunnel_and_path_lines() -> Result<(), Cause> {
         let peer = [0; 32];
         let label = "0".repeat(52);

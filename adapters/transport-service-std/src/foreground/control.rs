@@ -1,4 +1,4 @@
-//! Original stop subscriptions, one readiness future and native entropy.
+//! Stop subscriptions and the original readiness notification.
 use super::Reports;
 use crate::Failure;
 use gnunet_service_startup::StopSignals;
@@ -12,23 +12,24 @@ use std::{
 use tokio::time::{Instant, Sleep};
 /// One caller-owned asynchronous parent notification. Polling begins only after
 /// real service readiness; waiting does not create another status submission.
-pub struct Readiness(Pin<Box<dyn Future<Output = Result<(), Failure>>>>);
-impl Readiness {
-    /// Transfer the original notification future and its exclusively owned ports.
-    pub fn new(future: impl Future<Output = Result<(), Failure>> + 'static) -> Self {
+pub struct Readiness<'a>(Pin<Box<dyn Future<Output = Result<(), Failure>> + 'a>>);
+impl<'a> Readiness<'a> {
+    /// Keep the original notification future. It may borrow the caller's
+    /// startup port, which remains with the caller when the wait ends.
+    pub fn new(future: impl Future<Output = Result<(), Failure>> + 'a) -> Self {
         Self(Box::pin(future))
     }
 }
-pub(crate) struct Signals {
+pub(crate) struct Signals<'a> {
     reports: Reports,
     reporting_stop: bool,
     native: StopSignals,
-    ready: Option<Readiness>,
+    ready: Option<Readiness<'a>>,
     deadline: Option<Pin<Box<Sleep>>>,
     ready_failed: bool,
 }
-impl Signals {
-    pub(crate) fn new(native: StopSignals, ready: Option<Readiness>, reports: Reports) -> Self {
+impl<'a> Signals<'a> {
+    pub(crate) fn new(native: StopSignals, ready: Option<Readiness<'a>>, reports: Reports) -> Self {
         Self {
             reports,
             reporting_stop: false,
@@ -113,27 +114,11 @@ impl Signals {
         result
     }
 }
-pub(crate) struct Entropy;
-impl Entropy {
-    pub(crate) fn new() -> Self {
-        Self
-    }
-}
-impl gnunet_crypto::Entropy for Entropy {
-    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), gnunet_types::Error> {
-        gnunet_native::entropy::fill(bytes).map_err(|_| gnunet_types::Error::EntropyUnavailable)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, rc::Rc};
+    use std::cell::Cell;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Original readiness must be gated, polled once and retain failure without replay"
-    )]
     fn original_notification_waits_for_business_ready_and_failure_cannot_restart_it()
     -> Result<(), Failure> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -141,10 +126,9 @@ mod tests {
             .build()?;
         runtime.block_on(async {
             let reports = Reports::new(|_| Ok(()));
-            let polls = Rc::new(Cell::new(0));
-            let count = polls.clone();
-            let ready = Readiness::new(std::future::poll_fn(move |_| {
-                count.set(count.get() + 1);
+            let polls = Cell::new(0);
+            let ready = Readiness::new(std::future::poll_fn(|_| {
+                polls.set(polls.get() + 1);
                 Poll::Ready(Err(Box::new(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "original ready refusal",

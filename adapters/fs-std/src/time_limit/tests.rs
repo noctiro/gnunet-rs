@@ -33,10 +33,6 @@ fn target() -> AbsoluteTime {
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Virtual-time assertions preserve the one original native allowance across progress"
-)]
 async fn frozen_clock_and_progress_cannot_renew_a_finite_operation() -> Result<(), Error> {
     let clock = Arc::new(Frozen::new());
     let started = Instant::now();
@@ -64,10 +60,6 @@ async fn frozen_clock_and_progress_cannot_renew_a_finite_operation() -> Result<(
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent caller/native bounds must select the earlier target"
-)]
 async fn an_outer_bound_can_tighten_but_never_extend_the_original_allowance() -> Result<(), Error> {
     for outer in [Duration::from_millis(500), Duration::from_secs(2)] {
         let started = Instant::now();
@@ -87,10 +79,6 @@ async fn an_outer_bound_can_tighten_but_never_extend_the_original_allowance() ->
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Elapsed setup must be refused before reserving another provider listener"
-)]
 async fn elapsed_admission_origin_is_not_replaced_after_provider_setup() -> Result<(), Error> {
     let clock = Arc::new(Frozen::new());
     let origin = Instant::now();
@@ -109,10 +97,6 @@ async fn elapsed_admission_origin_is_not_replaced_after_provider_setup() -> Resu
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "FOREVER, rollback and an explicit outer stop remain distinct policies"
-)]
 async fn forever_keeps_its_policy_while_rollback_and_explicit_outer_limits_still_apply()
 -> Result<(), Error> {
     let clock = Arc::new(Frozen::new());
@@ -142,10 +126,6 @@ async fn forever_keeps_its_policy_while_rollback_and_explicit_outer_limits_still
 }
 
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Sequential children must inherit the enclosing operation's original stop target"
-)]
 async fn sequential_children_cannot_renew_their_tree_allowance() -> Result<(), Error> {
     let clock = Arc::new(Frozen::new());
     let started = Instant::now();

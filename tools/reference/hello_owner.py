@@ -8,7 +8,6 @@ map after a normative change requires a separate operation-by-operation review.
 import argparse
 import datetime
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import re
@@ -16,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import unittest
+
+from source_fingerprint import fingerprints
 
 ROOT = Path(__file__).resolve().parents[2]
 MAP = ROOT / "tools/reference/hello_acceptance.json"
@@ -49,13 +50,6 @@ def save(path, value):
     Path(path).write_text(json.dumps(value, indent=2) + "\n")
 
 
-def inputs():
-    spec = importlib.util.spec_from_file_location("owner_inputs", ROOT / "tools/interop/run_reference.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.fingerprints(ROOT)
-
-
 def validate_bindings(rows, expected, checks, tests):
     """Every adjudicated obligation must have present, actually passed witnesses."""
     identifiers = [row["id"] for row in rows]
@@ -76,7 +70,7 @@ def run(args):
     output = local(args.output)
     output.mkdir(parents=True, exist_ok=False)
     args.created_output = output
-    before = inputs()
+    before = fingerprints(ROOT, require_tracked=True)
     save(output / "inputs-before.json", before)
     reviewed = json.loads(MAP.read_text())
     ledger_path = ROOT / "spec/gnunet/conformance.json"
@@ -98,7 +92,9 @@ def run(args):
 
     identity, _ = execute("evidence-inputs", ["cargo", "xtask", "evidence-inputs"])
     identity = json.loads(identity.stdout)
-    if identity["source_sha256"] != before["source_sha256"] or identity["spec_sha256"] != before["spec_sha256"]:
+    if (identity["source_fingerprint_algorithm"] != before["algorithm"]
+            or identity["source_sha256"] != before["source_sha256"]
+            or identity["spec_sha256"] != before["spec_sha256"]):
         raise ValueError("input identities differ")
     requirement = identity["requirements_sha256"]["hello"]
     if reviewed["owner"] != "hello" or reviewed["reviewed_requirements_sha256"] != requirement:
@@ -179,13 +175,14 @@ def run(args):
     oracle_command["executed_checks"] = len(checks)
     commands = [oracle_command, {"argv": rust["argv"], "exit_code": 0,
         "executed_checks": test_count, "output_path": relative(rust_log), "output_sha256": sha(rust_log)}]
-    after = inputs()
+    after = fingerprints(ROOT, require_tracked=True)
     save(output / "inputs-after.json", after)
     if before != after:
         raise ValueError("implementation or specification changed during the owner proof")
     report = {
         "schema": 1, "subsystem": "hello", "profile": "gnunet-0.29.1",
         "upstream_commit": REVISION, "source_sha256": before["source_sha256"],
+        "source_fingerprint_algorithm": before["algorithm"],
         "source_unchanged": True, "requirements_sha256": requirement, "passed": True,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "implementations": ["gnunet-c", "gnunet-rs"], "kinds": ["official-c-differential"],

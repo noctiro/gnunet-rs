@@ -1,10 +1,6 @@
 //! Actual native advertisement staging and source-bound offline search replay.
 //! Local Rust peers and historical observations, not original-C/P2P acceptance.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible search tests assert original native frames and immutable source bindings"
-)]
 use gnunet_crypto::{EddsaPublicKey, gns::EdkeySecret, hash512};
 use gnunet_fs::{Content, Keyword, Keywords, Namespace, Uri, client::Instance, ublock};
 use gnunet_fs_host::{
@@ -157,10 +153,7 @@ async fn closed(stream: &mut (impl AsyncRead + Unpin)) -> TestResult {
     assert_eq!(stream.read(&mut end).await?, 0);
     Ok(())
 }
-async fn stage<F, const N: usize>(session: &mut Session<'_, F, N>) -> Result<(), Error>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+async fn stage<const N: usize>(session: &mut Session<'_, N>) -> Result<(), Error> {
     loop {
         match session.drive_staged(None).await? {
             Staged::Advertisement => return Ok(()),
@@ -252,10 +245,10 @@ fn mandatory_search_recovers_after_repeated_service_disconnects() -> TestResult 
             closed(&mut right).await
         };
         let mut identities = [Instance::new(), Instance::new()];
-        let mut session = Session::<_, 4>::new(
+        let mut session = Session::<4>::new(
             Uri::Keywords(Keywords::new(&terms)?),
             &mut identities,
-            || source.duplicate(),
+            source.duplicate()?,
             policy,
         )?;
         let search = async {
@@ -265,7 +258,7 @@ fn mandatory_search_recovers_after_repeated_service_disconnects() -> TestResult 
                 match session.drive(None).await? {
                     Step::Native {
                         query,
-                        step: ipc::Step::Retry { retry_after, .. },
+                        progress: ipc::Progress::Retry { retry_after, .. },
                     } => delays[query.index()].push(retry_after),
                     Step::Pending { result } => {
                         assert!(pending.replace(result).is_none());
@@ -409,7 +402,7 @@ fn restored_journal_seeds_each_first_search_with_only_its_own_signed_block() -> 
                         step:
                             Step::Native {
                                 query,
-                                step: ipc::Step::Ignored,
+                                progress: ipc::Progress::Ignored,
                             },
                         record: None,
                         ..
@@ -500,10 +493,10 @@ fn staged_native_update_cycle_replays_its_actual_historical_bindings_without_net
         };
         let search = async {
             let mut identities = [Instance::new(), Instance::new()];
-            let mut session = Session::<_, 4>::new(
+            let mut session = Session::<4>::new(
                 Uri::Namespace(namespace),
                 &mut identities,
-                || source.duplicate(),
+                source.duplicate()?,
                 policy,
             )?;
             stage(&mut session).await?;
@@ -552,10 +545,10 @@ fn staged_native_update_cycle_replays_its_actual_historical_bindings_without_net
         assert!(absent.clock().sample()?.now.as_micros() > expiry.as_micros());
         let fresh = options(&absent)?;
         let mut identities = [Instance::new(), Instance::new()];
-        let mut replay = Session::<_, 4>::new(
+        let mut replay = Session::<4>::new(
             Uri::Namespace(namespace),
             &mut identities,
-            || absent.duplicate(),
+            absent.duplicate()?,
             fresh,
         )?;
         assert!(matches!(replay.replay(first.view())?, Step::Result { .. }));
@@ -640,10 +633,10 @@ fn aggregate_refusal_retains_the_original_staged_frame_without_another_service_h
         };
         let search = async {
             let mut identities = [Instance::new(), Instance::new()];
-            let mut session = Session::<_, 4>::new(
+            let mut session = Session::<4>::new(
                 Uri::Namespace(namespace),
                 &mut identities,
-                || source.duplicate(),
+                source.duplicate()?,
                 policy,
             )?;
             stage(&mut session).await?;
@@ -710,10 +703,10 @@ fn a_valid_observation_with_a_refused_continuation_replays_as_the_same_rejection
         };
         let search = async {
             let mut identities = [Instance::new(), Instance::new()];
-            let mut session = Session::<_, 4>::new(
+            let mut session = Session::<4>::new(
                 Uri::Namespace(namespace),
                 &mut identities,
-                || source.duplicate(),
+                source.duplicate()?,
                 policy,
             )?;
             stage(&mut session).await?;
@@ -734,10 +727,10 @@ fn a_valid_observation_with_a_refused_continuation_replays_as_the_same_rejection
         let absent = ipc::EndpointSource::unix(socket.0.with_extension("absent"));
         let fresh = options(&absent)?;
         let mut identities = [Instance::new(), Instance::new()];
-        let mut restored = Session::<_, 4>::new(
+        let mut restored = Session::<4>::new(
             Uri::Namespace(namespace),
             &mut identities,
-            || absent.duplicate(),
+            absent.duplicate()?,
             fresh,
         )?;
         assert!(matches!(

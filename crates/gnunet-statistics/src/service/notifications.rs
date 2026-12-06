@@ -1,12 +1,42 @@
 //! A global FIFO and per-client queues over the same pending notifications.
 
 use super::{
-    Statistics,
+    ClientId, Statistics,
     slots::{Cell, FLAG_BIT, Slot, Slots},
     watches::Watch,
 };
-use crate::Notification;
 use core::num::NonZeroU32;
+use gnunet_types::Error;
+use gnunet_wire::official::statistics::{SET_PERSISTENT, WatchValue};
+
+/// An owned, queued WATCH_VALUE effect, addressed to a live connection generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Notification {
+    /// Connection that owns this watch. This is never a wire peer identity.
+    pub client: ClientId,
+    /// Connection-local watch number, starting at zero.
+    pub wid: u32,
+    /// Current unsigned value.
+    pub value: u64,
+    /// Persistence marker when this notification was generated.
+    pub persistent: bool,
+}
+
+impl Notification {
+    /// Complete official WATCH_VALUE wire size.
+    pub const ENCODED_LEN: usize = WatchValue::ENCODED_LEN;
+
+    /// Encode the official WATCH_VALUE with a zero reserved field.
+    pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
+        WatchValue {
+            flags: if self.persistent { SET_PERSISTENT } else { 0 },
+            wid: self.wid,
+            reserved: 0,
+            value: self.value,
+        }
+        .encode(output)
+    }
+}
 
 // A live event pins its original watch. The high bit records persistence at
 // enqueue time; the watch supplies the client generation and WID.

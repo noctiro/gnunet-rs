@@ -1,10 +1,6 @@
 //! Path construction and cache authority only; no returned program is executed.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The tests assert lazy installation/caching and native path bytes."
-)]
 use super::*;
-use std::cell::Cell;
+use std::{cell::Cell, sync::atomic::Ordering};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Directory(PathBuf);

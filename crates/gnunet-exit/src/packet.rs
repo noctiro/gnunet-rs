@@ -6,8 +6,10 @@ use crate::{
     policy::{Endpoint, Protocol, Tuple},
 };
 use gnunet_types::Error;
-use gnunet_vpn::packet::{self, Packet, Quoted};
-use gnunet_wire::official::vpn::PeerMessage;
+use gnunet_wire::{
+    ip::{self as packet, Packet, Quoted},
+    official::vpn::{PeerMessage, icmp},
+};
 
 #[derive(Debug)]
 enum ForwardSegment<'a> {
@@ -102,8 +104,8 @@ impl<'a> Forward<'a> {
         header: [u8; 8],
         payload: &'a [u8],
     ) -> Result<ForwardSegment<'a>, Error> {
-        let header = packet::translate_icmp_header(from, to, header)?;
-        if packet::icmp_error(to, header[0]) {
+        let header = icmp::translate_icmp_header(from, to, header)?;
+        if icmp::icmp_error(to, header[0]) {
             if !payload.is_empty() {
                 return Err(Error::Malformed);
             }
@@ -243,8 +245,8 @@ impl<'a> Returned<'a> {
             Protocol::Udp => Reply::Udp(&segment[8..]),
             Protocol::Icmp | Protocol::Icmp6 => {
                 let (header, payload) = fixed_header::<8>(segment)?;
-                let header = packet::translate_icmp_header(family, family, header)?;
-                let payload = if packet::icmp_error(family, header[0]) {
+                let header = icmp::translate_icmp_header(family, family, header)?;
+                let payload = if icmp::icmp_error(family, header[0]) {
                     let (quoted, echo) = Quoted::parse_with_echo_id(payload)?;
                     quoted_echo = echo;
                     if quoted.source.family() != family || quoted.destination.family() != family {

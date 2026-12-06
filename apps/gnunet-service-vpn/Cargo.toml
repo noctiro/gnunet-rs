@@ -21,5 +21,8 @@ gnunet-vpn-host.workspace = true
 libc = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "signal"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gnunet-vpn-host = { workspace = true, features = ["helper-process"] }
+
 [lints]
 workspace = true

@@ -43,6 +43,7 @@ impl<'a> Reply<'a> {
         self.payload_hash
     }
 
+    #[cfg(feature = "plugins")]
     pub(crate) const fn nested(self, block: &'a [u8]) -> Self {
         // A wrapper's digest cannot be used for the nested bytes.
         Self::new(self.query, self.xquery, block)

@@ -20,7 +20,7 @@ struct FixedEntropy;
 const PROFILE: Profile = Profile::LITTLE_255;
 const LAYOUT: OriginalLayout = OriginalLayout::same(PROFILE);
 
-impl gnunet_crypto::Entropy for FixedEntropy {
+impl gnunet_types::Entropy for FixedEntropy {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), Fault> {
         out.fill(9);
         Ok(())
@@ -78,10 +78,6 @@ fn signed(
 
 #[cfg(feature = "std")]
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert a signed REQUEST keeps its original generation's history rights"
-)]
 fn requests_keep_original_scope_after_the_signing_session_leaves_working_storage()
 -> Result<(), Error> {
     const MAXIMUM: usize = 8192;
@@ -188,8 +184,8 @@ fn requests_keep_original_scope_after_the_signing_session_leaves_working_storage
         .attribution();
     assert!(attribution.member.is_none());
     assert_eq!(attribution.source, Some(source));
-    assert_eq!(attribution.sender, gnunet_crypto::hash512(&public));
-    let digest = gnunet_crypto::hash512(&successor_id);
+    assert_eq!(attribution.sender, gnunet_hash::hash512(&public));
+    let digest = gnunet_hash::hash512(&successor_id);
     assert_eq!(
         attribution.context,
         core::array::from_fn(|i| ROOM[i] ^ digest[i])
@@ -226,10 +222,6 @@ fn requests_keep_original_scope_after_the_signing_session_leaves_working_storage
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert signed ancestry and archive delivery scope"
-)]
 fn sealed_originals_and_same_signer_key_rotation_cross_a_selected_page() -> Result<(), Error> {
     const MAXIMUM: usize = 8192;
     let mut instance = Instance::new();
@@ -306,7 +298,6 @@ fn sealed_originals_and_same_signer_key_rotation_cross_a_selected_page() -> Resu
         &crypto::AeadKey::from_bytes([52; 32]),
         text,
         PROFILE,
-        &mut SensitiveBuffer::<512>::new(),
         &mut FixedEntropy,
     )?;
     let secret_frame = signed(
@@ -411,10 +402,6 @@ fn sealed_originals_and_same_signer_key_rotation_cross_a_selected_page() -> Resu
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert retired graph anchors across an actual detachment and recovery"
-)]
 fn retired_discourse_releases_slots_without_losing_ancestry_or_deduplication() -> Result<(), Error>
 {
     const MAXIMUM: usize = 8192;

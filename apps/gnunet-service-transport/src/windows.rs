@@ -2,7 +2,7 @@
 use super::{Failure, configuration, finish, reporting};
 use gnunet_program_host::{
     logging::Logger,
-    program::Environment,
+    program::{Environment, PreparationIo},
     reporting::Reporter,
     service::{self, Preparation},
     shared_clock::SharedClock,
@@ -11,27 +11,7 @@ use gnunet_service_runtime::{Activation, BoundListeners};
 use gnunet_service_startup::StopSignals;
 use gnunet_service_startup::{ParentRole, ReadyStatus};
 use gnunet_transport_service_host::{foreground, generation::Reservations, settings::Settings};
-use std::{fmt, io, time::Duration};
-
-#[derive(Debug)]
-struct ReadinessFailure {
-    original: Failure,
-    notification: Failure,
-}
-impl fmt::Display for ReadinessFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "TRANSPORT startup: {}; independent failure notification: {}",
-            self.original, self.notification
-        )
-    }
-}
-impl std::error::Error for ReadinessFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.original.as_ref())
-    }
-}
+use std::io;
 
 pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
     #[expect(
@@ -47,10 +27,7 @@ pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -82,7 +59,8 @@ pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
         .build()?;
     if selected.daemonize_requested() && role.is_none() {
         return finish(
-            service::detach(&runtime, activation).map_err(|error| error as Failure),
+            gnunet_windows_service_supervisor::detach(&runtime, activation)
+                .map_err(|error| error as Failure),
             &Reporter::new(logger, clock),
         );
     }
@@ -93,11 +71,10 @@ pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
             .map(|parent| parent.register())
             .transpose()?
     };
-    let (parent, ready) = match connected {
+    let (parent, mut ready) = match connected {
         Some(parent) => (Some(parent.control), Some(parent.ready)),
         None => (None, None),
     };
-    let ready = std::rc::Rc::new(std::cell::RefCell::new(ready));
     let reports = Reporter::new(logger, clock.clone());
     let result = (|| -> Result<(), Failure> {
         if reports.failed() {
@@ -128,11 +105,14 @@ pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
             StopSignals::new(parent)?
         };
         let observations = reporting::notices(reports.clone(), || Ok(()));
-        let notification = if ready.borrow().is_some() {
-            Some(foreground::Readiness::new(signal_ready(
-                ready.clone(),
-                ReadyStatus::AcceptRegistered,
-            )))
+        let notification = if ready.is_some() {
+            Some(foreground::Readiness::new(async {
+                if let Some(writer) = ready.as_mut() {
+                    writer.signal(ReadyStatus::AcceptRegistered).await?;
+                }
+                drop(ready.take());
+                Ok(())
+            }))
         } else {
             None
         };
@@ -153,61 +133,6 @@ pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
         ))
     })();
     let result = service::retain_diagnostic(result, reports.take_error());
-    let result = match result {
-        Err(original) => {
-            let unstarted = ready
-                .borrow()
-                .as_ref()
-                .is_some_and(|writer| writer.intent().is_none());
-            if unstarted {
-                let notice = runtime.block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(5),
-                        signal_ready(ready.clone(), ReadyStatus::InitializationFailed),
-                    )
-                    .await
-                });
-                let notification = match notice {
-                    Ok(result) => result,
-                    Err(_) => Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "TRANSPORT failure notification deadline",
-                    )
-                    .into()),
-                };
-                match notification {
-                    Ok(()) => Err(original),
-                    Err(notification) => Err(Box::new(ReadinessFailure {
-                        original,
-                        notification,
-                    }) as Failure),
-                }
-            } else {
-                Err(original)
-            }
-        }
-        Ok(()) => Ok(()),
-    };
+    let result = runtime.block_on(service::finish_startup(result, ready));
     finish(result, &reports)
-}
-
-type Ready = std::rc::Rc<std::cell::RefCell<Option<gnunet_service_startup::ReadyWriter>>>;
-async fn signal_ready(original: Ready, status: ReadyStatus) -> Result<(), Failure> {
-    std::future::poll_fn(move |cx| -> std::task::Poll<Result<(), Failure>> {
-        let mut state = original.borrow_mut();
-        let Some(writer) = state.as_mut() else {
-            return std::task::Poll::Ready(Err("TRANSPORT original ready owner consumed".into()));
-        };
-        writer.begin(status)?;
-        let result = writer.poll_signal(cx).map(|result| {
-            result
-                .map(|_| ())
-                .map_err(|cause| Box::new(cause) as Failure)
-        });
-        if matches!(result, std::task::Poll::Ready(Ok(()))) {
-            drop(state.take());
-        }
-        result
-    })
-    .await
 }

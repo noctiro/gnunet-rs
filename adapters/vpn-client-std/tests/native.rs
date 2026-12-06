@@ -1,10 +1,6 @@
 //! Controlled real Unix IPC model, not an official VPN service or TUN profile.
 //! The actor returns only allocation failure; no successful lease is fabricated.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact original native bytes, epochs, cancellation and no-replay outcomes are asserted"
-)]
 use gnunet_vpn_client_host::{
     Address, AfProfile, Cancel, Client, EndpointSource, Family, Instance, Limits, Outcome,
     Progress, Protocol, Reason, Service, Submission,
@@ -12,29 +8,13 @@ use gnunet_vpn_client_host::{
     ipc::{Request, Response},
 };
 use gnunet_wire::official::MessageHeader;
-use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
+use std::{error::Error, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     time::Instant,
 };
 type Failure = Box<dyn Error + Send + Sync>;
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, Failure> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gvpc-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
@@ -112,8 +92,8 @@ fn original_allocation_cancel_partial_drain_loss_and_no_replay() -> Result<(), F
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let scratch = Scratch::new()?;
-        let path = scratch.0.join("v");
+        let scratch = gnunet_test_fixtures::private_directory()?;
+        let path = scratch.path().join("v");
         let listener = UnixListener::bind(&path)?;
         let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
         let expires = clock.sample()?.now.as_micros().checked_add(15_000_000).ok_or("deadline overflow")?;

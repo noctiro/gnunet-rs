@@ -1,10 +1,6 @@
 //! Actual native FS sockets/index worker with explicitly controlled dependencies.
 //! These peers are Rust test fixtures, never unchanged-C or P2P acceptance.
 #![cfg(all(any(unix, windows), feature = "server"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible native service tests assert original owner retirement, actual output bytes and durable index state"
-)]
 #[path = "server/client_readiness.rs"]
 mod client_readiness;
 #[path = "server/retained_peer_reply.rs"]
@@ -456,7 +452,7 @@ fn dht_publication_sends_the_original_datastore_value_as_a_put() -> TestResult {
     use gnunet_fs_host::server::{
         PeerRouter,
         dht::{Limits as RouterLimits, Router, publication},
-        gap::storage::Datastore,
+        ports::maintenance_store::Datastore,
     };
     use gnunet_service_runtime::clock::RuntimeClock;
     use gnunet_types::Duration as DatastoreTimeout;

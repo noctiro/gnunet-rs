@@ -1,4 +1,4 @@
-use crate::Peer;
+use crate::{Peer, Random, Rank};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use gnunet_types::Error;
@@ -6,17 +6,6 @@ use zeroize::Zeroize;
 
 mod batch;
 mod resize;
-
-/// Fresh cryptographic randomness supplied by the actual host.
-pub trait Random {
-    /// Fill all bytes, or return the original entropy failure.
-    fn fill(&mut self, output: &mut [u8]) -> Result<(), Error>;
-}
-/// Independent keyed min-wise ranking; the required algorithm is HMAC-SHA512.
-pub trait Rank {
-    /// Return HMAC-SHA512(key, peer). A failure grants no sampler update.
-    fn rank(&mut self, key: &[u8; 64], peer: &Peer) -> Result<[u8; 64], Error>;
-}
 
 pub(crate) fn reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<(), Error> {
     values

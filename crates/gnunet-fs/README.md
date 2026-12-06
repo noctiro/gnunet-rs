@@ -7,21 +7,21 @@ default profile is allocation-free and uses no OS or native runtime.
 
 ## URI types
 
-`Content` retains both64-byte hashes and a u64 file size. `Namespace` retains the
+`Content` retains both 64-byte hashes and a `u64` file size. `Namespace` retains the
 32-byte namespace key and the literal remainder, including empty identifiers,
-slashes and literal percent characters. `Keywords` preserves order, duplicates
-and mandatory flags. Literal constructors reject data that cannot round-trip
-through the keyword URI grammar: NUL, quotes, an optional leading plus or empty
-optional text. A mandatory term may have an empty payload: it counts as one term
-and encodes as `%2B`, matching a stable artifact emitted by official constructors. `Keywords::from_user_text` adds a borrowed user-input view with balanced double
-quotes and ASCII whitespace grouping. `from_user_args` instead preserves each
-argument boundary and removes quotes without requiring balance, as the official
-argument constructor does. Both retain literal percent/non-ASCII bytes, duplicate
-terms and the initial-plus mandatory flag, with explicit aggregate/term/count
-limits and no allocation. Neither performs locale or Unicode normalization. Optional empty terms and quoted optional leading-plus terms retain their actual
-search meaning. The official KSK URI grammar cannot faithfully represent those
-two states, so URI encoding explicitly refuses them; native searches can consume
-the view directly without rewriting the query. Raw NUL input is explicitly refused. URI parsing is a separate choice and does not reinterpret keyword input.
+slashes and literal percent characters.
+
+`Keyword::new` borrows an exact lookup label without NUL and keeps the mandatory
+flag separate. `Keywords` preserves order and duplicates. A KSK URI cannot
+represent literal quotes, optional labels starting with `+`, or empty optional
+labels; URI encoding rejects these terms without changing the output. An empty
+mandatory term encodes as `%2B` and counts as one term.
+
+`Keywords::from_user_text` groups ASCII whitespace with balanced double quotes.
+`from_user_args` takes each argument as one term and allows unbalanced quotes.
+Both strip quote syntax, treat an initial `+` as the mandatory marker and
+preserve percent and non-ASCII bytes. The input, count and decoded term bounds
+are checked without allocating. URI parsing is a separate operation.
 
 Parsing safely preserves the reference's percent-decoded NUL truncation and
 encoded quote syntax. Optional empty decoded terms (including `%00`) and raw
@@ -66,10 +66,17 @@ groups within a shared byte budget. Joining an existing route does not allocate
 a filter. Retiring groups remain charged until released. Normal outgoing peer
 hints are empty for compatibility with the pinned C checker.
 
+`gap::LocalQuery` binds the checked selection to the original return tag,
+anonymity, priority and TTL. `Router::start_with_seen` borrows seen hashes and
+entropy to initialize the local reply group for ANY and UBLOCK requests.
+`Router::start` admits basic-anonymous data and index requests without entropy.
+
 `gap::RouteSlot::new` borrows a fixed result buffer. With `alloc`,
-`gap::RouteSlot::with_result_limit` allocates the actual PUT size on admission.
-The slot retains the result until its return paths settle or the route retires.
-A failed allocation leaves the result and duplicate filter uncommitted.
+`gap::RouteSlot::with_result_limit` allocates the PUT on admission and reserves
+room to replace its prefix with a local reply header if the limit allows.
+The last local return path can take the allocation; earlier paths copy while
+other recipients still need it. A failed allocation leaves the result and
+duplicate filter uncommitted.
 The optional cache and migration owners also accept borrowed buffers or
 `with_frame_limit` slots. The latter allocate only when a cache PUT is queued
 or a selected block is retained for pushing.
@@ -136,14 +143,6 @@ consumes those chunks directly with the streaming directory parser and returns
 cannot manufacture that source binding. Neither reader buffers or re-encodes
 the complete file; the host supplies block retrieval and retains output as needed.
 
-## Checks
-
-Rust tests distinguish file encoding and byte recovery through8MiB+1
-from synthetic full-u64 geometry and selected authenticated paths with fake,
-unvisited sibling references. Synthetic cases do not prove complete enormous
-files or full file-sharing interoperability. Official C artifact comparisons
-cover their recorded sizes and protocol paths.
-
 These APIs provide no content repository, distributed lookup,
 publication, persistence or streaming transfer service. Existing pure AEAD
 primitives are reused from `gnunet-session-crypto` without selecting a session
@@ -159,12 +158,5 @@ The `ublock` module constructs and verifies official keyword/namespace results,
 including raw-byte labels, derived EdDSA signatures, query derivation, AEAD and
 optional typed metadata. Contexts cache derivation work and keep their secrets in
 zeroizing owners. Search/update scheduling, datastore operations and namespace
-freshness belong to their service owners. Native local storage, streaming file
-I/O and no-clobber authenticated output are in `gnunet-fs-host`; complete network
-publication/search/download remains required work.
-
-The normative format sources are the unmodified official `gnunet_fs_service.h`,
-`src/service/fs/fs_uri.c`, `fs_tree.c`, `fs_tree.h` and `fs_api.h` at revision
-`346358e26d4dcc2dc4f51bef5d52dca29c7d8165`. Observed C-internal hash-map/equality
-helper behavior does not prescribe Rust data layout or APIs. The offline
-`artifact_oracle` example is test tooling only; it does not download or publish.
+freshness belong to their service owners. The [FS host](../../adapters/fs-std/README.md) owns native storage,
+streaming I/O, publication, search and downloads.

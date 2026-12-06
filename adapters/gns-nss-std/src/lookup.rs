@@ -1,13 +1,12 @@
 //! Actual per-call official GNS/IDENTITY clients and shared Resolver retirement.
 use crate::{Completion, Error, Family, Limits, Outcome, Report};
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
+use gnunet_gns_api_host::lookup;
 use gnunet_gns_client_host as gns;
-use gnunet_gns_host::tld;
 use gnunet_identity_client_host as identity;
-use gnunet_program_host::shared_clock::SharedClock;
 use gnunet_resolver_broker::{BrokerError, Driver, DriverEvent};
-use gnunet_service_runtime::clock::RuntimeClock;
-use gnunet_types::Error as Fault;
+use gnunet_service_runtime::clock::{Bounds, RuntimeClock, SystemClock};
+use gnunet_types::{AbsoluteTime, Error as Fault};
 use std::{
     cell::Cell,
     future::{Future, poll_fn},
@@ -119,8 +118,7 @@ async fn run(
     };
     let setup = (|| {
         gate(hard)?;
-        let shared = SharedClock::native(32).map_err(Error::Clock)?;
-        let clock: Arc<dyn RuntimeClock> = Arc::new(shared);
+        let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
         gate(hard)?;
         let now = clock.sample().map_err(Error::Clock)?.now.as_micros();
         gate(hard)?;
@@ -129,10 +127,9 @@ async fn run(
                 .as_micros(),
         )
         .map_err(|_| Fault::Overflow)?;
-        let until = now
-            .checked_add(remaining)
-            .filter(|v| *v != u64::MAX)
-            .ok_or(Fault::Overflow)?;
+        let until = AbsoluteTime::from_micros(now.checked_add(remaining).ok_or(Fault::Overflow)?);
+        let bounds =
+            Bounds::from_targets(until, Instant::from_std(hard)).map_err(|_| Fault::Overflow)?;
         let live = LiveConfiguration::new(configuration.duplicate().map_err(Error::Configuration)?);
         let (context, driver) = gnunet_resolver_broker::broker::<8, 64>(
             live.clone(),
@@ -141,9 +138,9 @@ async fn run(
             clock,
         )
         .map_err(Error::Resolver)?;
-        Ok::<_, Error>((until, live, context, driver))
+        Ok::<_, Error>((bounds, live, context, driver))
     })();
-    let (until, live, context, mut driver) = match setup {
+    let (bounds, live, context, mut driver) = match setup {
         Ok(v) => v,
         Err(e) => return Completion::failed(e),
     };
@@ -151,13 +148,13 @@ async fn run(
         gate(hard)?;
         let resolution =
             crate::bootstrap::context(&configuration, context.resolution_context(), hard)?;
-        let sources = tld::Sources {
+        let sources = lookup::Sources {
             gns: EndpointSource::live(live.clone(), b"gns", resolution.clone()),
             identity: EndpointSource::live(live, b"identity", resolution),
         };
         let mut gns_instance = gns::Instance::new();
         let identity_instance = identity::Instance::new();
-        let policy = tld::Limits {
+        let policy = lookup::Limits {
             name_bytes: 1024,
             gns: gns::Limits {
                 output: gnunet_service_runtime::framing::Budget {
@@ -175,21 +172,20 @@ async fn run(
             },
         };
         gate(hard)?;
-        let mut owner = tld::Lookup::new(
+        let mut owner = lookup::Lookup::new(
             &mut gns_instance,
             &identity_instance,
             sources,
             &configuration,
-            tld::Request {
-                name: &name,
-                record_type: match family {
+            lookup::Request::new(
+                &name,
+                match family {
                     Family::V4 => gns::RecordType::A,
                     Family::V6 => gns::RecordType::AAAA,
                 },
-                options: gns::LocalOptions::DEFAULT,
-                recursion_depth: 128,
-            },
-            tld::Bounds::bounded(until, Instant::from_std(hard)),
+                gns::LocalOptions::DEFAULT,
+            ),
+            lookup::Bounds::Bounded(bounds),
             policy,
         )
         .map_err(Error::Lookup)?;
@@ -234,12 +230,12 @@ async fn run(
     reason = "A turn transfers the original inline terminal reports without boxing for lint shape"
 )]
 enum Turn<'g, 'i> {
-    Query(Result<tld::Progress<'g, 'i>, tld::Failure<'g, 'i>>),
+    Query(Result<lookup::Progress<'g, 'i>, lookup::Failure<'g, 'i>>),
     Resolver(Result<gnunet_resolver_broker::Progress, BrokerError>),
     Deadline,
 }
 async fn query(
-    owner: &mut tld::Lookup<'_, '_>,
+    owner: &mut lookup::Lookup<'_, '_>,
     driver: &mut Driver<8, 64>,
     report: &mut Report,
     family: Family,
@@ -302,22 +298,24 @@ async fn query(
                 report.lookup = Some(diagnostics);
                 return Err(Error::Lookup(cause));
             }
-            Turn::Query(Ok(tld::Progress::Finished(tld::Outcome::NotGns { report: facts }))) => {
+            Turn::Query(Ok(lookup::Progress::Finished(lookup::Outcome::NotGns {
+                report: facts,
+            }))) => {
                 report.lookup = Some(facts.into_diagnostics());
                 gate(hard)?;
                 return Ok(Outcome::NotGns);
             }
-            Turn::Query(Ok(tld::Progress::Finished(tld::Outcome::Answer {
+            Turn::Query(Ok(lookup::Progress::Finished(lookup::Outcome::Answer {
                 answer,
                 report: facts,
             }))) => {
                 report.lookup = Some(facts.into_diagnostics());
-                let decoded = answer.result()?;
+                let records = answer.records();
                 let mut addresses = Vec::new();
                 addresses
-                    .try_reserve_exact(maximum)
+                    .try_reserve_exact(maximum.min(records.len()))
                     .map_err(|_| Fault::Capacity)?;
-                for record in decoded.records().iter() {
+                for record in records.iter() {
                     gate(hard)?;
                     let record = record?;
                     let address = match family {
@@ -346,12 +344,14 @@ async fn query(
                     Outcome::Addresses(addresses)
                 });
             }
-            Turn::Query(Ok(tld::Progress::Gns(gns::Progress::ConnectRetry { error, .. })))
-            | Turn::Query(Ok(tld::Progress::Identity(identity::Progress::ConnectRetry {
+            Turn::Query(Ok(lookup::Progress::Gns(gns::Progress::ConnectRetry {
+                error, ..
+            })))
+            | Turn::Query(Ok(lookup::Progress::Identity(identity::Progress::ConnectRetry {
                 error,
                 ..
             }))) => retain(&mut report.connect_error, error, &mut report.omitted_errors),
-            Turn::Query(Ok(tld::Progress::Closed)) => return Err(Fault::Closed.into()),
+            Turn::Query(Ok(lookup::Progress::Closed)) => return Err(Fault::Closed.into()),
             Turn::Query(Ok(_)) => {}
         }
     }

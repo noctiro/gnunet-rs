@@ -4,7 +4,6 @@
     clippy::print_stdout,
     reason = "Finite observer emits only actual public identities and protocol/cleanup counters."
 )]
-use gnunet_crypto::Entropy;
 use gnunet_pils::{
     HelloLimits, Profile,
     client::{Inbound, Instance},
@@ -14,7 +13,7 @@ use gnunet_pils_host::{
     identity::load_existing,
 };
 use gnunet_service_runtime::local::Stream;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{PeerId, send::Mode};
 use gnunet_udp_communicator_host::{
     driver::{Activity, Capacity, Configuration, Driver, Time},
@@ -86,7 +85,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             maximum_addresses: 128,
         },
     )?;
-    pils.enable_local_key(load_existing(&PathBuf::from(&args[2]))?)?;
+    pils.enable_local_key(load_existing(&PathBuf::from(&args[2]))?.into_master_key())?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while pils.identity().is_none() {
         match pils.drive(Some(deadline)).await? {
@@ -115,7 +114,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         target,
         network: 1,
         capacity: Capacity::default(),
-        transmit: socket.profile().sender_policy(),
+        transmit: Default::default(),
     };
     let state = PathBuf::from(&args[3]);
     gnunet_service_runtime::private_parents(&state.join(".gnunet-udp-state"))?;
@@ -170,9 +169,13 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 now: sample.now.as_micros(),
                 utc: sample.now,
             };
-            if let Poll::Ready(result) =
-                driver.poll_bound(cx, &binding, &pils, &mut journal, time, &mut random)
-            {
+            if let Poll::Ready(result) = driver.poll_bound(
+                cx,
+                binding.native_source(&pils),
+                &mut journal,
+                time,
+                &mut random,
+            ) {
                 match result? {
                     Activity::NativeSent {
                         mode: Mode::Initial,

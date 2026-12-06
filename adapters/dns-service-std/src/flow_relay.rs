@@ -1,12 +1,11 @@
 //! Bounded TCP pass-through on original native flows and caller-owned upstreams.
-use gnunet_native::dns_proxy::{FlowId, MAX_TCP_CHUNK_BYTES, TcpFlow, TcpRetirement};
+use gnunet_apple_dns_proxy::{FlowId, SiteLocalTcpRoute, TcpFlow, TcpRetirement};
 use std::{
     future::{Future, poll_fn},
     io,
     num::NonZeroUsize,
     pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
+    task::{Context, Poll, ready},
 };
 use tokio::time::{Instant, Sleep};
 use zeroize::Zeroizing;
@@ -16,44 +15,7 @@ mod upstream;
 pub use pool::{RelayPool, RelayPoolProgress};
 pub use upstream::TcpUpstream;
 
-/// Per-flow memory and absolute operation bounds; reads share the idle bound.
-#[derive(Clone, Copy, Debug)]
-pub struct RelayLimits {
-    /// Maximum bytes per chunk in either direction.
-    pub buffer_bytes: usize,
-    /// Fixed original flow-open and upstream-readiness deadline.
-    pub open_timeout: Duration,
-    /// Fixed write/half-close deadline; partial progress does not renew it.
-    pub write_timeout: Duration,
-    /// Maximum interval without observed byte or EOF activity.
-    pub idle_timeout: Duration,
-}
-impl Default for RelayLimits {
-    fn default() -> Self {
-        Self {
-            buffer_bytes: 64 * 1024,
-            open_timeout: Duration::from_secs(5),
-            write_timeout: Duration::from_secs(30),
-            idle_timeout: Duration::from_secs(300),
-        }
-    }
-}
-impl RelayLimits {
-    fn validate(self, now: Instant) -> io::Result<Self> {
-        if !(1..=MAX_TCP_CHUNK_BYTES).contains(&self.buffer_bytes) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        for duration in [self.open_timeout, self.write_timeout, self.idle_timeout] {
-            if duration.is_zero() || now.checked_add(duration).is_none() {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-        }
-        self.buffer_bytes
-            .checked_mul(2)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        Ok(self)
-    }
-}
+pub use gnunet_dns_config::flows::RelayLimits;
 /// Refused relay creation retains both original resources for explicit cleanup.
 #[derive(Debug)]
 pub struct RejectedRelay {
@@ -64,6 +26,15 @@ pub struct RejectedRelay {
     /// Original supplied connected upstream.
     pub upstream: TcpUpstream,
 }
+/// Whether a site-local relay reached its one native upstream submission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SiteLocalTcpRelay {
+    /// The flow ended before submitting an upstream.
+    NotStarted,
+    /// The submitted upstream required this interface, whether or not it connected.
+    Started(SiteLocalTcpRoute),
+}
+
 /// Local byte observations and independent native callback retirement.
 #[derive(Debug, Default)]
 pub struct RelayReport {
@@ -83,10 +54,12 @@ pub struct RelayReport {
     pub upstream_eof: bool,
     /// First I/O/deadline error, retained through callback retirement.
     pub first_error: Option<io::Error>,
+    /// Site-local route disposition, captured when consuming the relay.
+    pub site_local_tcp: Option<SiteLocalTcpRelay>,
     /// Original native callback loans actually retired; SDK close returns void.
     pub retirement: Option<TcpRetirement>,
     /// Original native upstream cancellation and callback loans actually retired.
-    pub upstream_retirement: Option<gnunet_native::dns_proxy::ConnectionRetirement>,
+    pub upstream_retirement: Option<gnunet_apple_dns_proxy::ConnectionRetirement>,
 }
 /// A caller wait ending leaves all original operations unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,16 +71,64 @@ pub enum RelayProgress {
     /// Both flow directions closed and original callback loans retired.
     Stopped,
 }
-struct Chunk {
+struct ApplicationDelivery {
     bytes: Zeroizing<Vec<u8>>,
     written: usize,
     until: Instant,
+}
+impl ApplicationDelivery {
+    fn poll_write(
+        &mut self,
+        maximum: usize,
+        write: impl FnOnce(&[u8]) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let remaining = &self.bytes[self.written..];
+        let window = &remaining[..remaining.len().min(maximum)];
+        let count = ready!(write(window))?;
+        if count == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        if count > window.len() {
+            return Poll::Ready(Err(io::Error::other("TCP write exceeded offered bytes")));
+        }
+        self.written += count;
+        Poll::Ready(Ok(count))
+    }
+
+    fn is_drained(&self) -> bool {
+        self.written == self.bytes.len()
+    }
 }
 
 #[derive(Clone, Copy)]
 struct ApplicationWrite {
     bytes: NonZeroUsize,
     until: Instant,
+}
+#[derive(Clone, Copy, Debug)]
+enum Opening {
+    Application,
+    Upstream,
+}
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Opening(Opening, Instant),
+    Transferring { idle_until: Instant },
+}
+impl Phase {
+    fn opening(now: Instant, limits: RelayLimits) -> Self {
+        Self::Opening(Opening::Application, now + limits.open_timeout)
+    }
+    fn transferring(now: Instant, limits: RelayLimits) -> Self {
+        Self::Transferring {
+            idle_until: now + limits.idle_timeout,
+        }
+    }
+    fn deadline(self) -> Instant {
+        match self {
+            Self::Opening(_, until) | Self::Transferring { idle_until: until } => until,
+        }
+    }
 }
 /// One native application TCP flow bridged without parsing or rewriting bytes.
 /// The supplied upstream must target the original remote endpoint and be
@@ -118,11 +139,8 @@ pub struct TcpRelay {
     flow: TcpFlow,
     upstream: TcpUpstream,
     limits: RelayLimits,
-    opening: bool,
-    flow_opened: bool,
-    open_until: Instant,
-    idle_until: Instant,
-    from_flow: Option<Chunk>,
+    phase: Phase,
+    from_flow: Option<ApplicationDelivery>,
     reading_flow: bool,
     application_write: Option<ApplicationWrite>,
     upstream_half_closed: bool,
@@ -139,7 +157,7 @@ impl std::fmt::Debug for TcpRelay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TcpRelay")
             .field("flow", &self.flow.id())
-            .field("opening", &self.opening)
+            .field("phase", &self.phase)
             .field("closing", &self.closing)
             .field("stopped", &self.stopped)
             .finish_non_exhaustive()
@@ -164,7 +182,7 @@ impl TcpRelay {
     ) -> Result<Self, RejectedRelay> {
         let now = Instant::now();
         let prepared = (|| {
-            let limits = limits.validate(now)?;
+            let limits = limits.validate(now.into_std())?;
             if !upstream.matches_flow(&flow)? {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -188,10 +206,7 @@ impl TcpRelay {
             flow,
             upstream,
             limits,
-            opening: true,
-            flow_opened: false,
-            open_until: now + limits.open_timeout,
-            idle_until: now + limits.idle_timeout,
+            phase: Phase::opening(now, limits),
             from_flow: None,
             reading_flow: false,
             application_write: None,
@@ -230,16 +245,22 @@ impl TcpRelay {
     /// Retain current observations without waiting or certifying native close.
     pub fn into_report(mut self) -> RelayReport {
         self.close();
+        self.report.site_local_tcp = self.flow.is_site_local().then(|| {
+            self.upstream
+                .site_local_tcp_route()
+                .map_or(SiteLocalTcpRelay::NotStarted, SiteLocalTcpRelay::Started)
+        });
         std::mem::take(&mut self.report)
     }
     fn fail(&mut self, error: io::Error) {
         if self.report.first_error.is_none() {
+            self.flow.abort(&error);
             self.report.first_error = Some(error);
         }
         self.close();
     }
     fn activity(&mut self) {
-        self.idle_until = Instant::now() + self.limits.idle_timeout;
+        self.phase = Phase::transferring(Instant::now(), self.limits);
     }
     /// Drive the same operations after canceled waits; no task is spawned.
     pub async fn drive(&mut self, until: Option<Instant>) -> RelayProgress {
@@ -269,8 +290,8 @@ impl TcpRelay {
             until
         } else {
             [
-                Some(self.idle_until),
-                self.opening.then_some(self.open_until),
+                Some(self.phase.deadline()),
+                self.upstream.next_binding_check(),
                 self.application_write.map(|write| write.until),
                 self.shutdown_until,
                 self.from_flow.as_ref().map(|chunk| chunk.until),

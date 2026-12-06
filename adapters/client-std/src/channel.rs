@@ -33,10 +33,16 @@ pub enum ConnectionStep {
     /// Current configuration could not select an endpoint; not service absence.
     Unavailable(Error),
 }
+
+struct PendingConnection {
+    connector: ConnectionAttempt,
+    receive: ReceiveStorage,
+}
+
 /// Generic physical CLIENT and retained framed cursors, with opaque domain tags.
 /// No background task, Resolver broker, domain ID or protocol reply is created.
 pub struct Channel<Origin: Copy> {
-    attempt: Option<ConnectionAttempt>,
+    attempt: Option<PendingConnection>,
     framed: Option<Framed<Origin>>,
     source: EndpointSource,
     endpoint: Option<Endpoint>,
@@ -182,10 +188,10 @@ impl<Origin: Copy> Channel<Origin> {
     pub fn poll_connect(&mut self, cx: &mut Context<'_>) -> Poll<Result<ConnectionStep, Error>> {
         self.poll_connect_with_receive_storage(cx, ReceiveStorage::Reuse)
     }
-    /// Poll the original attempt, selecting its receive storage on attachment.
+    /// Poll the original attempt, selecting receive storage when it starts.
     ///
-    /// The storage policy applies to the newly attached physical frame cursor.
-    /// Calling while already attached does not replace that owner.
+    /// Further polls keep the original attempt's policy. Calling while already
+    /// attached does not replace the physical frame cursor.
     pub fn poll_connect_with_receive_storage(
         &mut self,
         cx: &mut Context<'_>,
@@ -227,16 +233,20 @@ impl<Origin: Copy> Channel<Origin> {
                 }
             }
         }
-        if self.attempt.is_none() {
-            let next = self.round.checked_add(1).ok_or(ProtocolError::Overflow)?;
-            let endpoint = self.endpoint.as_ref().ok_or(ProtocolError::NotReady)?;
-            self.attempt = Some(match &self.connect_guard {
-                Some(guard) => endpoint.attempt_guarded(self.round, guard.clone()),
-                None => endpoint.attempt(self.round),
-            });
-            self.round = next;
-        }
-        match Pin::new(self.attempt.as_mut().ok_or(ProtocolError::NotReady)?).poll(cx) {
+        let attempt = match &mut self.attempt {
+            Some(attempt) => attempt,
+            slot => {
+                let next = self.round.checked_add(1).ok_or(ProtocolError::Overflow)?;
+                let endpoint = self.endpoint.as_ref().ok_or(ProtocolError::NotReady)?;
+                let connector = match &self.connect_guard {
+                    Some(guard) => endpoint.attempt_guarded(self.round, guard.clone()),
+                    None => endpoint.attempt(self.round),
+                };
+                self.round = next;
+                slot.insert(PendingConnection { connector, receive })
+            }
+        };
+        match Pin::new(&mut attempt.connector).poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => {
                 if PortError::from_io(&error).is_some() {
@@ -247,6 +257,7 @@ impl<Origin: Copy> Channel<Origin> {
                 Poll::Ready(Ok(ConnectionStep::Retry { error, retry_after }))
             }
             Poll::Ready(Ok(connection)) => {
+                let receive = attempt.receive;
                 self.attempt = None;
                 self.framed = Some(Framed::with_receive_storage(
                     connection,

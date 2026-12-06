@@ -1,7 +1,7 @@
 //! Official distance-vector learning and box framing. Structural parsing never
 //! authenticates a peer or ciphertext. Real signature checks are explicit.
 use crate::{PeerId, p2p};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 use gnunet_wire::official::Frame;
 #[cfg(feature = "alloc")]

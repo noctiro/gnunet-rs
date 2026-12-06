@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "assert native publication outcomes, held identities and the original file contents"
-)]
 use super::*;
 use std::{fs, io::Write, os::unix::fs::symlink, path::PathBuf, sync::Barrier, thread};
 

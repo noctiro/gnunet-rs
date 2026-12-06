@@ -1,7 +1,8 @@
 //! Caller-driven native underlays, PILS signing and local IPC ownership.
 //! Direct IP binds its configured UDP sockets; all work remains caller-driven.
 use crate::{
-    budget::{Anchor, Bound, Targets},
+    budget::{Alarm, Anchor, Bound, Targets},
+    cache as datacache,
     discovery::{self, Discovery},
     neighbours,
     signer::{self, Signer},
@@ -9,11 +10,11 @@ use crate::{
 };
 use application::Application;
 use gnunet_core_client_host as core;
-use gnunet_crypto::{EddsaPublicKey, Entropy};
 use gnunet_dht::{
     network::{self, Job, JobKind, NetworkOwner, PutId, Work},
     service::{ClientId, LocalOwner},
 };
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_nse_client_host as nse;
 use gnunet_peerstore_client_host as ps;
 use gnunet_pils_host::client as pils;
@@ -22,16 +23,16 @@ use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection},
     clock::{ClockSubscription, RuntimeClock},
     framing::{
-        Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep,
-        ReceiveLayout, ReceiveStorage,
+        Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout, ReceiveStorage,
     },
     network::SocketPolicy,
     service::Listener,
 };
 use gnunet_transport_application_host as application;
-use gnunet_types::Error as Fault;
+use gnunet_types::{Entropy, Error as Fault};
 use gnunet_wire::official::{
     AbsoluteTime, Frame, HEADER_LEN,
+    core::STATUS_CHANGE,
     dht::{CoreEnvelope, RouteOptions, ipc},
     message_type as mt,
 };
@@ -45,8 +46,10 @@ use std::{
 use tokio::time::{Instant, Sleep};
 mod block_work;
 use block_work::BlockWork;
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+mod cache;
 mod core_source;
-use core_source::{CorePhase, CoreSource};
+use core_source::{CorePhase, CoreSource, MAX_CORE_SENDS};
 mod deadlines;
 use deadlines::{Ledger, NativeJob, NativePut};
 mod hello;
@@ -58,15 +61,17 @@ mod locals;
 use locals::Local;
 use locals::LocalClients;
 mod outgoing;
+use outgoing::Send;
 #[cfg(test)]
 mod tests;
 mod transport_preferences;
 mod underlays;
-static TYPES: [u16; 1] = [158];
-const LOCAL_RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
-    message_type: mt::DHT_CLIENT_PUT,
-    headroom: 0,
-}]);
+static TYPES: [u16; 1] = [mt::DHT_CORE.value()];
+const CACHE_CLASS: usize = 12;
+const DRIVE_CLASSES: usize =
+    CACHE_CLASS + cfg!(any(feature = "postgres", feature = "sqlite")) as usize;
+const LOCAL_RECEIVE_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::large(mt::DHT_CLIENT_PUT, 0)]);
 
 #[derive(Clone, Copy)]
 struct Origin<'id> {
@@ -91,31 +96,18 @@ impl NativePeer<'_> {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NativeSend<'id> {
-    Core(core::SendId<'id>),
-    Ip(crate::ip::SendId<'id>),
-}
 struct Peer<'id> {
     native: NativePeer<'id>,
     token: network::Peer<'id>,
     hello_pending: bool,
     ip_preferred: bool,
 }
-struct Send<'id> {
-    id: NativeSend<'id>,
-    peer: NativePeer<'id>,
-    job: Option<Job<'id>>,
-    bound: Bound,
-    cancelled: bool,
-    retirement: Option<(Instant, Pin<Box<Sleep>>)>,
-    payload: Option<(usize, usize)>,
-    frame_bytes: usize,
-}
 /// Actual native original sources and their one volatile DHT business owner.
 pub struct Server<'id> {
     owner: Option<NetworkOwner<'id>>,
     local: Option<LocalOwner<'id>>,
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    cache: Option<datacache::Port<'id>>,
     core: Option<CoreSource<'id>>,
     ip: Option<crate::ip::Client<'id>>,
     ip_input: Option<crate::ip::Packet<'id>>,
@@ -139,9 +131,11 @@ pub struct Server<'id> {
     block_work: BlockWork,
     peers: Vec<Peer<'id>>,
     locals: LocalClients<'id>,
+    client_framing: FrameLimits,
     jobs: Ledger<NativeJob<'id>>,
     puts: Ledger<NativePut<'id>>,
     sends: Vec<Send<'id>>,
+    send_alarm: Alarm,
     preferences: transport_preferences::Preferences,
     output: LocalOutput<'id>,
     events: VecDeque<Event>,
@@ -176,43 +170,48 @@ impl<'id> Server<'id> {
     pub fn new_with_socket_policy(
         instances: &'id mut Instances,
         ports: Ports,
+        limits: Limits,
+        blocks: Blocks,
+        socket_policy: &SocketPolicy,
+    ) -> Result<Self, Error> {
+        Self::configured(
+            instances,
+            ports,
+            limits,
+            blocks,
+            socket_policy,
+            &datacache::Backend::Heap,
+            Default::default(),
+        )
+    }
+
+    pub(crate) fn configured(
+        instances: &'id mut Instances,
+        ports: Ports,
         mut limits: Limits,
         blocks: Blocks,
         socket_policy: &SocketPolicy,
+        cache: &datacache::Backend,
+        changes: gnunet_service_runtime::network_change::NetworkChanges,
     ) -> Result<Self, Error> {
         if blocks.hello_profile != limits.pils_profile.hello() {
             return Err(Fault::Conflict.into());
         }
-        if !limits.underlays.gnunet && limits.underlays.ip.is_none() {
-            return Err(Fault::InvalidInput.into());
-        }
-        // Admission uses the largest configured carrier; selection below checks
-        // the original concrete endpoint's individual limit before issuing IO.
-        let carrier_limit = if limits.underlays.gnunet {
-            network::PutFrameLimit::from_core_frame_bytes(limits.core.frame_bytes)?
-        } else {
-            network::PutFrameLimit::new(crate::ip::MAX_FRAME_BYTES)?
-        };
-        let carrier_limit = if limits.underlays.ip.is_some() {
-            carrier_limit.max(network::PutFrameLimit::new(crate::ip::MAX_FRAME_BYTES)?)
-        } else {
-            carrier_limit
-        };
-        limits.network.put_frame_limit = limits.network.put_frame_limit.min(carrier_limit);
-        for source in [&ports.core, &ports.pils, &ports.peerstore, &ports.transport]
-            .into_iter()
-            .chain(ports.nse.as_ref())
-        {
+        let (gnunet, ip_config) = ports.underlays.into_parts();
+        let gnunet_sources = gnunet.iter().flat_map(|ports| {
+            [&ports.core, &ports.peerstore, &ports.transport]
+                .into_iter()
+                .chain(ports.nse.as_ref())
+        });
+        for source in std::iter::once(&ports.pils).chain(gnunet_sources) {
             if !Arc::ptr_eq(&ports.clock, &source.clock()) {
                 return Err(Fault::Conflict.into());
             }
         }
         if limits.local.clients == 0
             || limits.network.peers > 256
-            || limits.core.sends > 64
+            || (gnunet.is_some() && limits.core.sends > MAX_CORE_SENDS)
             || !(1..=64).contains(&limits.native_sends)
-            || limits.client_frames == 0
-            || limits.client_bytes < 65535
             || limits.addresses == 0
             || limits.network.unrouted_puts == 0
             || limits.network.unrouted_puts > 65_535
@@ -220,6 +219,7 @@ impl<'id> Server<'id> {
         {
             return Err(Fault::Capacity.into());
         }
+        let client_framing = limits.client_framing()?;
         for d in [
             limits.initial,
             limits.source_lifetime,
@@ -231,42 +231,59 @@ impl<'id> Server<'id> {
             crate::budget::duration(d)?;
         }
         let initial = Bound::new(ports.clock.as_ref(), limits.initial)?;
-        let mut core_initial = limits
-            .underlays
-            .gnunet
-            .then(|| Bound::new(ports.clock.as_ref(), limits.initial))
+        let gnunet = gnunet
+            .map(|sources| {
+                let frame_limit =
+                    network::PutFrameLimit::from_core_frame_bytes(limits.core.frame_bytes)?;
+                let bound = Bound::new(ports.clock.as_ref(), limits.initial)?;
+                Ok::<_, Error>((sources, bound, frame_limit))
+            })
             .transpose()?;
         let subscription = ports.clock.subscribe()?;
         let revision = ports.clock.sample()?.revision;
         let locals = LocalClients::new(limits.local.clients)?;
-        let local = LocalOwner::new(&mut instances.dht, limits.local)?;
-        let core_result = if limits.underlays.gnunet {
-            core::Client::new(
-                &mut instances.core,
-                ports.core,
-                limits.core_order,
-                4,
-                &TYPES,
-                limits.core,
-            )
-            .map(Some)
-        } else {
-            Ok(None)
-        };
-        let ip_result = limits
-            .underlays
-            .ip
+        let local = cache.local_owner(&mut instances.dht, limits.local)?;
+        let core_result = gnunet
+            .map(|(ports, bound, frame_limit)| {
+                core::Client::new(
+                    &mut instances.core,
+                    ports.core,
+                    limits.core_order,
+                    STATUS_CHANGE,
+                    &TYPES,
+                    limits.core,
+                )
+                .map(|client| {
+                    let source = CoreSource {
+                        client,
+                        phase: CorePhase::Connecting(bound),
+                        input: None,
+                        frame_limit,
+                    };
+                    (source, ports.nse, ports.peerstore, ports.transport)
+                })
+            })
+            .transpose();
+        let ip_result = ip_config
             .map(|config| {
-                crate::ip::Client::new_with_socket_policy(&mut instances.ip, config, socket_policy)
+                crate::ip::Client::with_network_changes(
+                    &mut instances.ip,
+                    config,
+                    socket_policy,
+                    changes,
+                )
             })
             .transpose();
         let mut core_failure = None;
         let mut ip_failure = None;
-        let core = match core_result {
-            Ok(core) => core,
+        let (core, nse, peerstore, transport) = match core_result {
+            Ok(Some((core, nse, peerstore, transport))) => {
+                (Some(core), nse, Some(peerstore), Some(transport))
+            }
+            Ok(None) => (None, None, None, None),
             Err(error) => {
                 core_failure = Some(error);
-                None
+                (None, None, None, None)
             }
         };
         let ip = match ip_result {
@@ -289,23 +306,18 @@ impl<'id> Server<'id> {
         if let Some(error) = ip_failure {
             report.record(Cause::Ip(error));
         }
-        let core = match core {
-            Some(client) => Some(CoreSource {
-                client,
-                phase: CorePhase::Connecting(core_initial.take().ok_or(Fault::NotReady)?),
-                input: None,
-            }),
-            None => None,
-        };
-        let actual_limit = if core.is_some() {
-            network::PutFrameLimit::from_core_frame_bytes(limits.core.frame_bytes)?
-        } else {
-            network::PutFrameLimit::new(ip.as_ref().ok_or(Fault::NotReady)?.frame_limit())?
-        };
-        let actual_limit = if let Some(ip) = ip.as_ref() {
-            actual_limit.max(network::PutFrameLimit::new(ip.frame_limit())?)
-        } else {
-            actual_limit
+        // Admit to the largest available carrier; sending checks the selected endpoint.
+        let ip_frame_limit = ip
+            .as_ref()
+            .map(|source| network::PutFrameLimit::new(source.frame_limit()))
+            .transpose()?;
+        let actual_limit = match (
+            core.as_ref().map(|source| source.frame_limit),
+            ip_frame_limit,
+        ) {
+            (Some(core), Some(ip)) => core.max(ip),
+            (Some(limit), None) | (None, Some(limit)) => limit,
+            (None, None) => return Err(Fault::NotReady.into()),
         };
         limits.network.put_frame_limit = limits.network.put_frame_limit.min(actual_limit);
         let mut own_limits = limits.hello;
@@ -326,37 +338,31 @@ impl<'id> Server<'id> {
             limits.retirement,
             limits.input_lifetime,
         )?;
-        let nse = if core.is_some() {
-            ports
-                .nse
-                .map(|source| nse::Subscription::new(&mut instances.nse, source, None, limits.nse))
-                .transpose()?
-        } else {
-            None
-        };
+        let nse = nse
+            .map(|source| nse::Subscription::new(&mut instances.nse, source, None, limits.nse))
+            .transpose()?;
         let discovery = Discovery::new(
             &mut instances.peerstore,
             &mut instances.peerstore_writer,
-            ports.peerstore,
+            peerstore,
             ports.clock.clone(),
             limits,
-            core.is_some(),
         )?;
-        let transport = if core.is_some() {
-            Some(Application::new(
-                ports.transport,
-                limits.io_slice_bytes,
-                limits.initial,
-                limits.source_lifetime,
-            )?)
-        } else {
-            None
-        };
+        let transport = transport
+            .map(|source| {
+                Application::new(
+                    source,
+                    limits.io_slice_bytes,
+                    limits.initial,
+                    limits.source_lifetime,
+                )
+            })
+            .transpose()?;
         let block_work = BlockWork::default();
         let core_capacity = core.as_ref().map_or(0, |_| limits.network.peers);
-        let ip_capacity = ip.as_ref().map_or(0, |_| {
-            limits.underlays.ip.map_or(0, |config| config.targets)
-        });
+        let ip_capacity = ip
+            .as_ref()
+            .map_or(0, |_| ip_config.map_or(0, |config| config.targets));
         let peers = reserve(
             core_capacity
                 .checked_add(ip_capacity)
@@ -371,6 +377,8 @@ impl<'id> Server<'id> {
         Ok(Self {
             owner: None,
             local: Some(local),
+            #[cfg(any(feature = "postgres", feature = "sqlite"))]
+            cache: datacache::Port::start(cache, limits),
             core,
             ip,
             ip_input: None,
@@ -394,9 +402,11 @@ impl<'id> Server<'id> {
             block_work,
             peers,
             locals,
+            client_framing,
             jobs,
             puts,
             sends,
+            send_alarm: Alarm::default(),
             preferences,
             output: LocalOutput::default(),
             events: VecDeque::new(),
@@ -432,18 +442,6 @@ impl<'id> Server<'id> {
         Event::Error {
             provider,
             cause: self.report.record(cause),
-        }
-    }
-    fn framing(&self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: 65535,
-            ordinary: Budget {
-                frames: self.limits.client_frames,
-                bytes: self.limits.client_bytes,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.limits.io_slice_bytes,
         }
     }
     fn anchor(&self) -> Result<Anchor, Error> {
@@ -494,19 +492,23 @@ impl<'id> Server<'id> {
         )
     }
     fn ready(&mut self) -> Result<Option<Event>, Error> {
-        if self.owner.is_some()
-            || (!self
-                .core
-                .as_ref()
-                .is_some_and(|source| source.phase.ready())
-                && self.ip.is_none())
-        {
+        if self.owner.is_some() {
             return Ok(None);
         }
         let Some(identity) = self.signer.identity() else {
             return Ok(None);
         };
         let peer = *identity.peer().as_bytes();
+        if let Some(core) = &self.core {
+            let Some(core_peer) = core.phase.local_identity() else {
+                return Ok(None);
+            };
+            if core_peer != peer {
+                return Err(Error(Arc::new(Cause::Identity)));
+            }
+        } else if self.ip.is_none() {
+            return Ok(None);
+        }
         self.routing_identity = Some(peer);
         if let Some(ip) = self.ip.as_mut() {
             ip.set_identity(peer)?;
@@ -580,41 +582,10 @@ impl<'id> Server<'id> {
                 }
                 Ok(Event::Activity(Provider::Core))
             }
-            core::Progress::Finished {
-                peer,
-                send,
-                payload,
-                completion,
-                ..
-            } => {
-                let i = self
-                    .sends
-                    .iter()
-                    .position(|s| {
-                        s.id == NativeSend::Core(send) && s.peer == NativePeer::Core(peer)
-                    })
-                    .ok_or(Fault::Stale)?;
-                let s = self.sends.remove(i);
-                let fact = SendFact {
-                    job: s.job.map_or(0, Job::diagnostic),
-                    peer: peer.identity().0,
-                    provider: Provider::Core,
-                    outcome: crate::SendOutcome::Core(completion.outcome),
-                    written: payload.written(),
-                    frame_bytes: payload.frame_bytes(),
-                };
-                if matches!(
-                    fact.outcome,
-                    crate::SendOutcome::Core(core::SendOutcome::Written)
-                ) {
-                    self.report.core_written = self.report.core_written.saturating_add(1);
-                } else if payload.exposed() {
-                    self.report.core_uncertain = self.report.core_uncertain.saturating_add(1);
-                }
-                // The returned original source erases here; metadata above is not a replay permit.
-                drop(completion.source);
-                Ok(Event::Send(fact))
-            }
+            core::Progress::Finished(finished) => self
+                .core_finished(finished)
+                .map(Event::Send)
+                .map_err(Into::into),
             core::Progress::PeerLost { peer, .. } => {
                 self.disconnect_native(NativePeer::Core(peer))?;
                 Ok(Event::Activity(Provider::Core))
@@ -655,13 +626,7 @@ impl<'id> Server<'id> {
                 ..
             } => {
                 if let Some(progress) = payload {
-                    let actual = progress.state();
-                    if let Some(send) = self.sends.iter_mut().find(|s| {
-                        s.id == NativeSend::Core(actual.send())
-                            && s.peer == NativePeer::Core(actual.peer())
-                    }) {
-                        send.payload = Some((actual.written(), actual.frame_bytes()));
-                    }
+                    self.observe_send_progress(progress.state());
                 }
                 let source = self.core.as_mut().ok_or(Fault::Stale)?;
                 if read_bytes > 0 && source.input.is_none() {
@@ -672,7 +637,7 @@ impl<'id> Server<'id> {
             }
             core::Progress::Closed => {
                 self.core = None;
-                Ok(Event::Activity(Provider::Core))
+                Ok(self.ready()?.unwrap_or(Event::Activity(Provider::Core)))
             }
             _ => Ok(Event::Activity(Provider::Core)),
         }
@@ -723,6 +688,11 @@ impl<'id> Server<'id> {
             return;
         }
         self.closing = true;
+        self.send_alarm = Alarm::default();
+        #[cfg(any(feature = "postgres", feature = "sqlite"))]
+        if let Some(cache) = self.cache.as_mut() {
+            cache.begin_close();
+        }
         self.ip_input = None;
         self.pils_hello = None;
         self.neighbours.empty();
@@ -801,39 +771,39 @@ impl<'id> Server<'id> {
         self.output = LocalOutput::default();
         self.jobs.clear();
     }
+    fn core_finished(&mut self, finished: core::SendFinished<'id>) -> Result<SendFact, Fault> {
+        let (payload, completion) = finished.into_parts();
+        let peer = payload.peer();
+        let send = payload.send();
+        let index = self
+            .sends
+            .iter()
+            .position(|s| s.matches_core(peer, send))
+            .ok_or(Fault::Stale)?;
+        let original = self.sends.remove(index);
+        if completion.outcome == core::SendOutcome::Written {
+            self.report.core_written = self.report.core_written.saturating_add(1);
+        } else if payload.exposed() {
+            self.report.core_uncertain = self.report.core_uncertain.saturating_add(1);
+        }
+        Ok(SendFact {
+            job: original.job.map_or(0, Job::diagnostic),
+            peer: peer.identity().0,
+            provider: Provider::Core,
+            outcome: crate::SendOutcome::Core(completion.outcome),
+            written: payload.written(),
+            frame_bytes: original.frame_bytes,
+        })
+    }
+
     fn close_core_event(&mut self, event: core::Progress<'id>) {
         match event {
-            core::Progress::Finished {
-                peer,
-                send,
-                payload,
-                completion,
-                ..
-            } => {
-                if let Some(i) = self.sends.iter().position(|s| {
-                    s.id == NativeSend::Core(send) && s.peer == NativePeer::Core(peer)
-                }) {
-                    let s = self.sends.remove(i);
-                    let fact = SendFact {
-                        job: s.job.map_or(0, Job::diagnostic),
-                        peer: peer.identity().0,
-                        provider: Provider::Core,
-                        outcome: crate::SendOutcome::Core(completion.outcome),
-                        written: payload.written(),
-                        frame_bytes: payload.frame_bytes(),
-                    };
-                    if payload.exposed() && completion.outcome != core::SendOutcome::Written {
-                        self.report.core_uncertain = self.report.core_uncertain.saturating_add(1);
-                    }
-                    if completion.outcome == core::SendOutcome::Written {
-                        self.report.core_written = self.report.core_written.saturating_add(1);
-                    }
-                    self.events.push_back(Event::Send(fact));
-                } else {
-                    self.report.record(Cause::Protocol(Fault::Stale));
+            core::Progress::Finished(finished) => match self.core_finished(finished) {
+                Ok(fact) => self.events.push_back(Event::Send(fact)),
+                Err(reason) => {
+                    self.report.record(Cause::Protocol(reason));
                 }
-                drop(completion.source);
-            }
+            },
             core::Progress::Lost { cause, .. } => {
                 let e = self.error(Provider::Core, Cause::Core(cause));
                 self.events.push_back(e);
@@ -888,6 +858,12 @@ impl<'id> Server<'id> {
             }
             return Poll::Ready(Ok(Progress::Activity));
         }
+        #[cfg(any(feature = "postgres", feature = "sqlite"))]
+        if self.cache.is_some() {
+            let event = std::task::ready!(self.poll_cache_close(cx));
+            observe(event);
+            return Poll::Ready(Ok(Progress::Activity));
+        }
         self.closed = true;
         self.report.unresolved = self.sends.len()
             + self.discovery.pending()
@@ -906,9 +882,9 @@ impl<'id> Server<'id> {
         for (slot, send) in self.report.unsettled.iter_mut().zip(&self.sends) {
             *slot = Some(PendingSendFact {
                 job: send.job.map_or(0, Job::diagnostic),
-                peer: send.peer.identity().0,
-                provider: send.peer.provider(),
-                written: send.payload.map_or(0, |(written, _)| written),
+                peer: send.peer().identity().0,
+                provider: send.peer().provider(),
+                written: send.written(),
                 frame_bytes: send.frame_bytes,
             });
         }
@@ -918,6 +894,10 @@ impl<'id> Server<'id> {
                 + usize::from(self.core.is_some())
                 + usize::from(self.ip.is_some())
                 + self.owner.as_ref().map_or(0, |o| o.snapshot().jobs);
+            #[cfg(any(feature = "postgres", feature = "sqlite"))]
+            {
+                self.report.unresolved += usize::from(self.cache.is_some());
+            }
             self.report.quiescent = false;
         }
         std::mem::take(&mut self.report)
@@ -959,7 +939,8 @@ impl<'id> Server<'id> {
             return Err(Fault::Capacity.into());
         }
         let first = Targets::after(self.clock.as_ref(), self.limits.input_lifetime)?;
-        let io = Framed::with_receive_storage(connection, self.framing(), LOCAL_RECEIVE_STORAGE)?;
+        let io =
+            Framed::with_receive_storage(connection, self.client_framing, LOCAL_RECEIVE_STORAGE)?;
         if Instant::now() >= first.hard {
             return Err(Fault::Deadline.into());
         }
@@ -1194,11 +1175,11 @@ impl<'id> Server<'id> {
     fn send_frame(
         &mut self,
         native: NativePeer<'id>,
-        job: Option<(Job<'id>, JobKind)>,
         frame: &[u8],
         targets: Targets,
     ) -> Result<bool, Error> {
-        outgoing::Outgoing::new(
+        let frame = gnunet_wire::official::FrameParts::new(frame, &[])?;
+        let admission = outgoing::Outgoing::new(
             &mut self.core,
             &mut self.ip,
             &mut self.sends,
@@ -1206,12 +1187,8 @@ impl<'id> Server<'id> {
             &mut self.report,
             self.limits.native_sends,
         )
-        .send(
-            native,
-            job,
-            gnunet_wire::official::FrameParts::new(frame, &[])?,
-            outgoing::Deadline::Original(targets),
-        )
+        .send(native, outgoing::Request::Direct { frame, targets })?;
+        Ok(matches!(admission, outgoing::Admission::Accepted))
     }
     fn work(&mut self) -> Result<bool, Error> {
         enum Selected<'id> {
@@ -1224,61 +1201,28 @@ impl<'id> Server<'id> {
         };
         let mut selected = None;
         for work in owner.work() {
-            let job = match &work {
+            selected = Some(match work {
                 Work::Sign {
                     job,
                     peer,
                     frame_bytes,
                     ..
                 } => {
-                    let Some(target) = self.target_for(*job, *peer, *frame_bytes, true)? else {
+                    let Some(target) = self.target_for(job, peer, frame_bytes, true)? else {
                         continue;
                     };
                     // Freeze the exact matching carrier before asking PILS to
                     // sign its successor. A mismatched CORE must not hide IP.
-                    self.jobs.bind(*job, target)?;
+                    let targets = self.jobs.bind(job, target)?;
                     if !self.signer.idle() {
                         continue;
                     }
-                    *job
-                }
-                Work::Send {
-                    job, peer, frame, ..
-                } => {
-                    if self.sends.len() == self.send_limit() {
-                        continue;
+                    if targets.elapsed(self.clock.as_ref())? {
+                        Selected::Expired(job)
+                    } else {
+                        Selected::Sign(job)
                     }
-                    let Some(target) = self.target_for(
-                        *job,
-                        *peer,
-                        frame.encoded_len(),
-                        frame.options().contains(RouteOptions::RECORD_ROUTE),
-                    )?
-                    else {
-                        continue;
-                    };
-                    // Freeze this original endpoint before waiting for its credit.
-                    self.jobs.bind(*job, target)?;
-                    if !self.request_available(target, frame.encoded_len())? {
-                        continue;
-                    }
-                    *job
                 }
-                Work::Retire { job, .. } => {
-                    self.signer.cancel(signer::Target::Path(*job))?;
-                    self.jobs.disarm(*job);
-                    continue;
-                }
-            };
-            let original = self.jobs.get(job)?;
-            if Instant::now() >= original.bound.hard
-                || self.clock.sample()?.now.as_micros() >= original.bound.until
-            {
-                selected = Some(Selected::Expired(job));
-                break;
-            }
-            selected = Some(match work {
-                Work::Sign { job, .. } => Selected::Sign(job),
                 Work::Send {
                     job,
                     peer,
@@ -1286,11 +1230,25 @@ impl<'id> Server<'id> {
                     frame,
                     ..
                 } => {
-                    let target = original.target.ok_or(Fault::Stale)?;
+                    // Do not bind a job until the server can track its completion.
+                    if !self.send_slot_available() {
+                        continue;
+                    }
+                    let Some(target) = self.target_for(
+                        job,
+                        peer,
+                        frame.encoded_len(),
+                        frame.options().contains(RouteOptions::RECORD_ROUTE),
+                    )?
+                    else {
+                        continue;
+                    };
+                    // Freeze this original endpoint before waiting for its credit.
+                    let targets = self.jobs.bind(job, target)?;
                     // Split only carrier fields away from the borrowed pure
                     // owner. Its original frame is copied directly into the
                     // actual native FIFO, never an intermediate payload owner.
-                    if !outgoing::Outgoing::new(
+                    match outgoing::Outgoing::new(
                         &mut self.core,
                         &mut self.ip,
                         &mut self.sends,
@@ -1300,15 +1258,23 @@ impl<'id> Server<'id> {
                     )
                     .send(
                         target,
-                        Some((job, kind)),
-                        frame.wire()?,
-                        outgoing::Deadline::Original(original.bound),
+                        outgoing::Request::Routed {
+                            job,
+                            kind,
+                            frame,
+                            targets,
+                        },
                     )? {
-                        return Ok(false);
+                        outgoing::Admission::Blocked => continue,
+                        outgoing::Admission::Expired => Selected::Expired(job),
+                        outgoing::Admission::Accepted => Selected::Admitted(job, peer),
                     }
-                    Selected::Admitted(job, peer)
                 }
-                Work::Retire { .. } => continue,
+                Work::Retire { job, .. } => {
+                    self.signer.cancel(signer::Target::Path(job))?;
+                    self.jobs.disarm(job);
+                    continue;
+                }
             });
             break;
         }
@@ -1356,13 +1322,14 @@ impl<'id> Server<'id> {
         Ok(())
     }
     fn hints(&mut self, anchor: Anchor) -> Result<bool, Error> {
-        let desired = self.peers.iter().filter_map(|peer| match peer.native {
-            NativePeer::Core(peer) => Some(peer.identity().0),
-            NativePeer::Ip(_) => None,
-        });
-        if let Some(change) = self.preferences.next(desired)
-            && let Some(transport) = self.transport.as_mut()
+        if let Some(transport) = self.transport.as_mut()
             && transport.idle()
+            && let Some(change) =
+                self.preferences
+                    .next(self.peers.iter().filter_map(|peer| match peer.native {
+                        NativePeer::Core(peer) => Some(peer.identity().0),
+                        NativePeer::Ip(_) => None,
+                    }))
         {
             let bound = Bound::new(self.clock.as_ref(), self.limits.output_lifetime)?;
             transport.preference(change.peer, change.cancel, transport_bounds(bound)?)?;
@@ -1384,64 +1351,27 @@ impl<'id> Server<'id> {
             self.peers[index].ip_preferred = true;
             return Ok(true);
         }
-        self.discovery.expire(anchor.now);
-        if !self.limits.try_connect {
-            return Ok(false);
-        }
-        for offset in 0..2 {
-            let block = (offset == 0) == self.discovery.hint_first;
-            if block {
-                if let Some(hint) = self.discovery.hints.first() {
-                    let until = anchor
-                        .now
-                        .checked_add(crate::budget::duration(self.limits.output_lifetime)?)
-                        .filter(|n| *n != u64::MAX)
-                        .ok_or(Fault::Overflow)?
-                        .min(hint.expiration);
-                    let bound = Bound::for_job(until, anchor)?;
-                    if underlays::hint(
-                        &mut self.ip,
-                        &mut self.transport,
-                        &mut self.report,
-                        hint.peer,
-                        &hint.uri,
-                        bound,
-                    )? {
-                        self.discovery.hints.remove(0);
-                        self.discovery.hint_first = false;
-                        return Ok(true);
-                    }
+        let owner = self.owner.as_ref().ok_or(Fault::NotReady)?;
+        self.discovery
+            .try_dial(anchor.now, |peer, address, expires| {
+                if !owner.wants_peer_address(&peer) {
+                    return Ok(true);
                 }
-            } else {
-                for record in &mut self.discovery.records {
-                    let expires = record.expiration;
-                    if expires <= anchor.now {
-                        continue;
-                    }
-                    if record.try_address(|peer, address| {
-                        let until = anchor
-                            .now
-                            .checked_add(crate::budget::duration(self.limits.output_lifetime)?)
-                            .filter(|n| *n != u64::MAX)
-                            .ok_or(Fault::Overflow)?
-                            .min(expires);
-                        let bound = Bound::for_job(until, anchor)?;
-                        underlays::hint(
-                            &mut self.ip,
-                            &mut self.transport,
-                            &mut self.report,
-                            peer,
-                            address,
-                            bound,
-                        )
-                    })? {
-                        self.discovery.hint_first = true;
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        Ok(false)
+                let until = anchor
+                    .now
+                    .checked_add(crate::budget::duration(self.limits.output_lifetime)?)
+                    .filter(|n| *n != u64::MAX)
+                    .ok_or(Fault::Overflow)?
+                    .min(expires);
+                underlays::hint(
+                    &mut self.ip,
+                    &mut self.transport,
+                    &mut self.report,
+                    peer,
+                    address,
+                    Bound::for_job(until, anchor)?,
+                )
+            })
     }
     fn put_failure(&mut self, actual: network::PutFailure<'id>) -> Event {
         if self.report.first_unrouted_put_failure.is_none() {
@@ -1559,65 +1489,8 @@ impl<'id> Server<'id> {
                 }
             }
         }
-        for i in 0..self.sends.len() {
-            if self.sends[i]
-                .payload
-                .is_some_and(|(written, total)| written == total)
-            {
-                continue;
-            }
-            if !self.sends[i].cancelled && self.sends[i].bound.poll_native(cx) {
-                let id = self.sends[i].id;
-                let provider = self.sends[i].peer.provider();
-                self.sends[i].cancelled = true;
-                let until = Instant::now()
-                    .checked_add(self.limits.retirement)
-                    .ok_or(Fault::Overflow)?;
-                self.sends[i].retirement = Some((until, Box::pin(tokio::time::sleep_until(until))));
-                match id {
-                    NativeSend::Core(id) => {
-                        if let Some(completion) =
-                            self.core.as_mut().ok_or(Fault::Closed)?.client.cancel(id)?
-                        {
-                            let send = self.sends.remove(i);
-                            self.events.push_back(Event::Send(SendFact {
-                                job: send.job.map_or(0, Job::diagnostic),
-                                peer: send.peer.identity().0,
-                                provider: Provider::Core,
-                                outcome: crate::SendOutcome::Core(completion.outcome),
-                                written: 0,
-                                frame_bytes: completion.source.as_ref().len() + 48,
-                            }));
-                            drop(completion.source);
-                        }
-                    }
-                    NativeSend::Ip(id) => self.ip.as_mut().ok_or(Fault::Closed)?.cancel(id)?,
-                }
-                return Ok(Some(self.error(provider, Cause::Protocol(Fault::Deadline))));
-            }
-            if matches!(self.sends[i].id, NativeSend::Core(_))
-                && self
-                    .core
-                    .as_ref()
-                    .is_some_and(|source| !source.phase.retiring())
-                && self.sends[i]
-                    .retirement
-                    .as_mut()
-                    .is_some_and(|(hard, alarm)| {
-                        Instant::now() >= *hard || alarm.as_mut().poll(cx).is_ready()
-                    })
-            {
-                let source = self.core.as_mut().ok_or(Fault::Stale)?;
-                let event = source.client.reconnect()?;
-                source.retire();
-                self.disconnect_core_peers()?;
-                self.core_estimate = None;
-                self.update_estimate()?;
-                self.close_core_event(event);
-                return Ok(Some(
-                    self.error(Provider::Core, Cause::Protocol(Fault::Deadline)),
-                ));
-            }
+        if let Some(event) = self.poll_send_deadlines(cx)? {
+            return Ok(Some(event));
         }
         if let Some(slot) = self.locals.native_expired(cx) {
             self.close_local(slot);
@@ -1699,6 +1572,10 @@ impl<'id> Server<'id> {
             observe(event);
             return Poll::Ready(Ok(Progress::Activity));
         }
+        if let Some(event) = self.poll_ip_refresh(cx)? {
+            observe(event);
+            return Poll::Ready(Ok(Progress::Activity));
+        }
         match self.subscription.poll_changed(cx, self.revision) {
             Poll::Ready(r) => {
                 self.revision = r?.revision;
@@ -1723,7 +1600,6 @@ impl<'id> Server<'id> {
             observe(self.error(Provider::Local, Cause::Protocol(Fault::Deadline)));
             return Poll::Ready(Ok(Progress::Activity));
         }
-        self.discovery.expire(anchor.now);
         if let Some(event) = self.discovery.canonical_guard(anchor.now)? {
             let event = self.ps_event(event);
             observe(event);
@@ -1743,8 +1619,8 @@ impl<'id> Server<'id> {
             observe(event);
             return Poll::Ready(Ok(Progress::Activity));
         }
-        for offset in 0..12 {
-            let class = (self.cursor + offset) % 12;
+        for offset in 0..DRIVE_CLASSES {
+            let class = (self.cursor + offset) % DRIVE_CLASSES;
             let result = match class {
                 0 if self
                     .core
@@ -1831,11 +1707,14 @@ impl<'id> Server<'id> {
                                 Event::Activity(Provider::Pils)
                             }
                             signer::Event::Source(pils::Progress::Lost { cause, .. }) => {
-                                // A lost signer may retain copied original debt; explicitly
-                                // close that source, retire its exact job, then fail this host.
-                                let event = self.error(Provider::Pils, Cause::Pils(cause));
-                                self.begin_close();
-                                event
+                                // Return the original loss so the normal failure path
+                                // records it and closes the signer with its pending job.
+                                let error = Error(Arc::new(Cause::Pils(cause)));
+                                observe(Event::Error {
+                                    provider: Provider::Pils,
+                                    cause: error.0.clone(),
+                                });
+                                return Poll::Ready(Err(error));
                             }
                             signer::Event::Source(pils::Progress::ConnectRetry {
                                 error, ..
@@ -1984,10 +1863,12 @@ impl<'id> Server<'id> {
                     }
                 }
                 11 if self.owner.is_some() => self.poll_ip(cx, anchor, entropy),
+                #[cfg(any(feature = "postgres", feature = "sqlite"))]
+                CACHE_CLASS if self.owner.is_some() => self.poll_cache(cx, anchor),
                 _ => Poll::Pending,
             };
             if let Poll::Ready(result) = result {
-                self.cursor = (class + 1) % 12;
+                self.cursor = (class + 1) % DRIVE_CLASSES;
                 let event = result?;
                 let progress = if matches!(event, Event::Ready { .. }) {
                     Progress::Ready

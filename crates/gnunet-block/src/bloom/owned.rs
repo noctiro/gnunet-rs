@@ -1,7 +1,7 @@
 //! Owning storage for the native nonce and mutable Bloom bits.
 
-use super::{BloomGroup, Format, NONCE_LEN, NativeEndian, Seed};
-use crate::{BlockType, ReturnValue};
+use super::{BloomGroup, Format, NONCE_LEN, Seed};
+use crate::ReturnValue;
 use alloc::{boxed::Box, vec::Vec};
 use gnunet_types::Error;
 
@@ -13,13 +13,14 @@ pub struct OwnedBloomGroup {
 }
 
 impl OwnedBloomGroup {
+    #[cfg(feature = "plugins")]
     pub(crate) fn restore(
-        kind: BlockType,
+        kind: crate::BlockType,
         rounds: u32,
         size: usize,
         raw: Option<&[u8]>,
         fresh_nonce: u32,
-        profile: NativeEndian,
+        profile: super::NativeEndian,
     ) -> Result<Self, Error> {
         let seed = Seed::restore(size, raw, fresh_nonce, profile)?;
         Self::from_seed(

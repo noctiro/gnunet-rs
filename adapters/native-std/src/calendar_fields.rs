@@ -123,10 +123,6 @@ impl Cursor<'_> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "NLS field boundaries and independent Gregorian epoch fixtures must agree before native conversion"
-    )]
     use super::*;
     #[test]
     fn bounded_native_fields_keep_epoch_and_leap_validation() -> io::Result<()> {

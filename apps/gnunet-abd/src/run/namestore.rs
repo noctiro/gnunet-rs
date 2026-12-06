@@ -1,6 +1,6 @@
 use super::{Control, SharedFacts};
-use crate::{Failure, text::Expiration};
-use gnunet_gnsrecord::{RecordData, RecordFlags, RecordType};
+use crate::Failure;
+use gnunet_gnsrecord::{RecordData, RecordType};
 use gnunet_namestore_client_host as ns;
 use std::task::{Context, Poll, Waker};
 use subtle::ConstantTimeEq;
@@ -128,19 +128,12 @@ async fn completion<'a>(
         }
     }
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "original authority, record fields and same whole operation are explicit independent inputs"
-)]
 pub(super) async fn prepend(
     control: &mut Control,
     source: ns::EndpointSource,
     secret: ns::SecretKey,
     label: &[u8],
-    record: &[u8],
-    kind: RecordType,
-    expiration: Expiration,
-    private: bool,
+    record: RecordData<'_>,
 ) -> Result<(), Failure> {
     control.gate().await?;
     let domain = ns::Instance::new();
@@ -197,26 +190,13 @@ pub(super) async fn prepend(
         if rows.capacity() > control.settings.records {
             return Err("record metadata capacity exceeds the configured group bound".into());
         }
-        let mut flags = if private {
-            RecordFlags::PRIVATE.bits()
-        } else {
-            0
-        };
-        if expiration.relative {
-            flags |= RecordFlags::RELATIVE_EXPIRATION.bits();
-        }
-        rows.push(RecordData {
-            expiration_time: expiration.value,
-            record_type: kind,
-            flags: RecordFlags::from_bits_preserve(flags),
-            data: record,
-        });
+        rows.push(record);
         for existing in records.records().iter() {
             rows.push(existing?);
         }
         control.gate().await?;
-        if kind == RecordType::DELEGATE && !expiration.relative {
-            control.time()?.valid_until(expiration.value)?;
+        if record.record_type == RecordType::DELEGATE && !record.has_relative_expiration() {
+            control.time()?.valid_until(record.expiration_time)?;
         }
         let store = native.client.store_records(
             &secret,

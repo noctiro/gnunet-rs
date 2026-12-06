@@ -16,7 +16,7 @@ use alarm::Alarm;
 use events::{before_source_loss, progress, unavailable_input};
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
 use gnunet_identity_client_host as identity;
-use gnunet_messenger_host::{
+use gnunet_messenger_api_host::{
     self as messenger, Api, Deadline, Hash, MemberSession, Operation, OsEntropy, Progress, Room,
     crypto::Entropy,
     domain::{self, Event, MessagePhase, OperationPhase, SessionPhase},
@@ -129,7 +129,7 @@ async fn run(input: Inputs) -> Result<Report, Failure> {
             return Ok(());
         }
         let mut core_instance = messenger::domain::Instance::new();
-        let instance = messenger::native::Instance::new();
+        let instance = messenger::ipc::Instance::new();
         let record_instance = gnunet_namestore_client_host::Instance::new();
         let identity_instance = identity::Instance::new();
         let endpoint = |section: &'static [u8]| {

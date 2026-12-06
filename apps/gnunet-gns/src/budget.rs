@@ -1,11 +1,11 @@
 //! One original optional total budget. FOREVER has no fabricated native alarm.
-use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
+use gnunet_gns_api_host::lookup;
+use gnunet_service_runtime::clock::{Bounds, Deadline, RuntimeClock};
 use gnunet_types::{AbsoluteTime, Error};
 use std::{future::Future, pin::Pin, sync::Arc, task::Context, time::Duration};
 use tokio::time::{Instant, Sleep};
 pub(super) struct Budget {
-    pub until: AbsoluteTime,
-    pub hard: Option<Instant>,
+    pub bounds: lookup::Bounds,
     native: Option<Pin<Box<Sleep>>>,
     logical: Option<Pin<Box<Deadline>>>,
 }
@@ -21,39 +21,43 @@ impl Budget {
             )
         };
         let native = hard.map(|value| Box::pin(tokio::time::sleep_until(value)));
-        let until = if timeout == u64::MAX {
-            AbsoluteTime::NEVER
-        } else {
-            AbsoluteTime::from_micros(
+        let bounds = if let Some(hard) = hard {
+            let until = AbsoluteTime::from_micros(
                 source
                     .sample()?
                     .now
                     .as_micros()
                     .checked_add(timeout)
-                    .filter(|v| *v != u64::MAX)
                     .ok_or(Error::Overflow)?,
-            )
+            );
+            lookup::Bounds::Bounded(Bounds::from_targets(until, hard).map_err(|_| Error::Overflow)?)
+        } else {
+            lookup::Bounds::Forever
         };
         if hard.is_some_and(|value| Instant::now() >= value) {
             return Err(Error::Deadline);
         }
-        let logical = if until.is_never() {
-            None
-        } else {
-            Some(Box::pin(Deadline::at(source, until)?))
+        let logical = match bounds {
+            lookup::Bounds::Forever => None,
+            lookup::Bounds::Bounded(bounds) => Some(Box::pin(Deadline::at(
+                source,
+                AbsoluteTime::from_micros(bounds.expires()),
+            )?)),
         };
         if hard.is_some_and(|value| Instant::now() >= value) {
             return Err(Error::Deadline);
         }
         Ok(Self {
-            until,
-            hard,
+            bounds,
             native,
             logical,
         })
     }
     pub(super) fn native_guard(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
-        if self.hard.is_some_and(|value| Instant::now() >= value)
+        if self
+            .bounds
+            .hard()
+            .is_some_and(|value| Instant::now() >= value)
             || self
                 .native
                 .as_mut()

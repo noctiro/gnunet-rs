@@ -1,9 +1,5 @@
 //! Actual EXIT Driver + production own-peer CADET SERVICE + loopback DNS.
 //! No TUN, administrative network mutation, C peer or encrypted underlay claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "One native composition checks packed original receive credit, real UDP results and independent cleanup"
-)]
 use gnunet_cadet::service as carrier;
 use gnunet_cadet_host::{self as cadet, server as carrier_host};
 use gnunet_exit::{

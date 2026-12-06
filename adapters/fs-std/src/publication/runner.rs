@@ -187,8 +187,8 @@ impl Run<'_> {
                 match proof {Err(plan::Error::Host(crate::Error::Cancelled))=>return Ok(reason),Err(error)=>return Err(error.into()),Ok(proof)=>{work.verified=true;verified=Some(proof);return Ok(reason);}}
             }
             verified=Some(proof?);work.verified=true;
-            let blocks=self.state.manifest.blocks;let mut body=Vec::new();let mut wire=Vec::new();
-            verify_history(self.store,self.state,&mut repo,&mut body,&mut wire)?;
+            let blocks=self.state.manifest.blocks;
+            verify_history(self.store,self.state,&mut repo)?;
             if let Some(graph)=graph.as_deref_mut() { graph_prepared=graph_runner::prepare(self.state,*self.store.task_id(),graph)?; }
             if let Some(reason)=self.check(&mut work,clock.as_ref(),deadline,&mut last,&mut control)?{return Ok(reason);}
             while self.state.indexes.accepted.len()<self.state.manifest.plan.index_sources().len() {
@@ -223,7 +223,7 @@ impl Run<'_> {
             if self.state.counts.accepted==self.state.manifest.plan.puts.len(){check_sources(&self.state.manifest.plan)?;return Ok(StopReason::Complete);}
             let mut identity=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];
             let protocol=ProtocolClient::new(&mut identity,&mut slots,&mut reservations,ProtocolLimits {max_pending:1,..Default::default()})?;
-            let mut client=Client::new(protocol,source,NativeLimits {reply_frames:1,reply_bytes:65_535,..Default::default()})?;
+            let mut client=Client::new(protocol,source,NativeLimits {reply_frames:1,reply_bytes:gnunet_wire::official::MAX_MESSAGE_SIZE,..Default::default()})?;
             let operation:Result<StopReason,Abort>=async {
                 let mut source_guard:Option<plan::indexed::SourceGuard>=None;
                 while self.state.counts.accepted<self.state.manifest.plan.puts.len() {
@@ -237,11 +237,13 @@ impl Run<'_> {
                         source_guard=selected.map(plan::indexed::SourceGuard::open).transpose()?;
                     }
                     if let Some(guard)=source_guard.as_ref(){guard.stable()?;}
-                    let request_hash=read_request(&mut repo,&put,blocks,&mut body,&mut wire)?;
+                    let buffer=client.put_buffer(put.payload.bytes)?;
+                    let prepared=request::prepare(&mut repo,&put,blocks,buffer)?;
+                    let request_hash=gnunet_crypto::hash512(prepared.bytes());
                     append(self.store,self.state,model::Event::Intent{index,request_hash})?;
                     let attempt=self.state.pending.ok_or(Cause::State("original publication intent missing"))?.attempt;
                     let task=*self.store.task_id();let mut control_error=None;
-                    let answer=publish::execute_controlled(&mut client,&mut time,request(&put,blocks,&body),None,Some(put.key),||{
+                    let answer=publish::execute_put_controlled(&mut client,&mut time,prepared,put.key,||{
                         match self.check(&mut work,clock.as_ref(),deadline,&mut last,&mut control) {
                             Ok(None)=>true,Ok(Some(_))=>false,Err(error)=>{control_error=Some(error);false}
                         }
@@ -380,11 +382,10 @@ pub(super) fn verify_history(
     store: &mut Store,
     state: &model::State,
     repo: &mut Repository,
-    body: &mut Vec<u8>,
-    wire: &mut Vec<u8>,
 ) -> Result<(), Cause> {
     // All prior ACK bindings are checked against the actual freshly
     // verified bytes before a new weighted request may be issued.
+    let mut scratch = Vec::new();
     for accepted in &state.accepted {
         let put = state
             .manifest
@@ -392,7 +393,7 @@ pub(super) fn verify_history(
             .puts
             .get(accepted.attempt.index)
             .ok_or(ProtocolError::Stale)?;
-        let digest = read_request(repo, put, state.manifest.blocks, body, wire)?;
+        let digest = request::historical_hash(repo, put, state.manifest.blocks, &mut scratch)?;
         if digest != accepted.attempt.request_hash {
             return Err(Cause::State(
                 "historical PUT differs from prepared artifact",

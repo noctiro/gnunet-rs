@@ -7,10 +7,7 @@ use gnunet_block::bloom::NativeEndian;
 use gnunet_client_host::EndpointSource;
 use gnunet_service_runtime::{clock::SystemClock, connection::Connection};
 use gnunet_wire::official::dht::{GetMessage, Path, PutMessage, ResultMessage, RouteOptions};
-use std::{
-    net::{IpAddr, Ipv4Addr},
-    time::Duration,
-};
+use std::{net::Ipv4Addr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -21,6 +18,10 @@ mod hello_egress;
 mod local_put;
 mod local_results;
 mod local_schedule;
+#[cfg(feature = "postgres")]
+mod postgres;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct FixedEntropy;
@@ -60,10 +61,72 @@ fn response(key: &[u8; 64], expiration: u64, payload: &[u8]) -> TestResult<Vec<u
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the exact URL payload and empty-reply wire shape"
-)]
+fn native_send_deadline_reports_before_the_original_ip_cancelled_receipt() -> TestResult {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+            let ports = Ports {
+                underlays: Underlays::Ip(crate::ip::Config {
+                    bind: Some("127.0.0.1".parse()?),
+                    port: 0,
+                    ..crate::ip::Config::default()
+                }),
+                pils: EndpointSource::unix_with_clock(
+                    std::env::temp_dir().join("gnunet-dht-unused-model-source"),
+                    Arc::clone(&clock),
+                ),
+                clock,
+                options: Default::default(),
+                unix: Default::default(),
+            };
+            let limits = Limits::default();
+            let blocks = Blocks {
+                plugins: Vec::new(),
+                group_profile: NativeEndian::native(),
+                hello_profile: limits.pils_profile.hello(),
+            };
+            let mut instances = Instances::default();
+            let mut server = Server::new(&mut instances, ports, limits, blocks)?;
+            let remote = UdpSocket::bind("127.0.0.1:0").await?;
+            let url = format!("ip+udp://{}", remote.local_addr()?);
+            let ip = server.ip.as_mut().ok_or(Fault::NotReady)?;
+            ip.set_identity([1; 32])?;
+            let peer = ip.try_connect([2; 32], url.as_bytes())?;
+            assert!(matches!(next(&mut server).await?, crate::ip::Event::Connected(original) if original == peer));
+            let frame = response(
+                &[0; 64],
+                server.clock.sample()?.now.as_micros() + 1_000_000,
+                b"original queued payload",
+            )?;
+            let targets = Targets::after(server.clock.as_ref(), Duration::from_millis(50))?;
+            assert!(server.send_frame(NativePeer::Ip(peer), &frame, targets)?);
+
+            let event = timeout(Duration::from_secs(2), poll_fn(|cx| {
+                match server.poll_send_deadlines(cx) {
+                    Ok(Some(event)) => Poll::Ready(Ok(event)),
+                    Ok(None) => Poll::Pending,
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            })).await??;
+            assert!(matches!(event, Event::Error { provider: Provider::Ip, cause }
+                if matches!(*cause, Cause::Protocol(Fault::Deadline))));
+            let receipt = next(&mut server).await?;
+            assert!(matches!(server.ip_event(receipt)?, Event::Send(SendFact {
+                provider: Provider::Ip,
+                outcome: crate::SendOutcome::Ip(crate::ip::Outcome::Cancelled),
+                written: 0,
+                frame_bytes,
+                ..
+            }) if frame_bytes == frame.len() + crate::ip::DATAGRAM_PREFIX_LEN));
+            assert!(server.sends.is_empty());
+            assert!(matches!(remote.try_recv_from(&mut [0; 64]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+            Ok(())
+        })
+}
+
+#[test]
 fn hello_url_reply_encodes_the_official_text_directly() -> TestResult {
     let block = include_bytes!("../../../../crates/gnunet-hello/tests/fixtures/normal.block");
     let text = include_bytes!("../../../../crates/gnunet-hello/tests/fixtures/normal.url");
@@ -81,23 +144,27 @@ fn hello_url_reply_encodes_the_official_text_directly() -> TestResult {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The finite component case asserts actual endpoint generations, router effects and datagram retirement"
-)]
 fn shared_peer_retains_reverse_route_until_last_endpoint_and_never_retargets_original_work()
 -> TestResult {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         timeout(Duration::from_secs(8), async {
             let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
-            // These selectors are never polled. No native PILS/CORE identity
-            // or source fact is synthesized from their unused path.
+            // PILS is not polled in this model. No CORE selectors are needed.
             let source = || EndpointSource::unix_with_clock(std::env::temp_dir().join("gnunet-dht-unused-model-source"), clock.clone());
-            let ports = Ports { core: source(), pils: source(), nse: Some(source()), peerstore: source(), transport: source(),
-                clock, options: Default::default(), unix: Default::default() };
-            let limits = Limits { underlays: Underlays { gnunet: false, ip: Some(crate::ip::Config {
-                bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), port: 0, targets: 3, sends: 1,
-                ..crate::ip::Config::default() }) }, try_connect: false, ..Limits::default() };
+            let ports = Ports {
+                underlays: Underlays::Ip(crate::ip::Config {
+                    bind: Some("127.0.0.1".parse()?),
+                    port: 0,
+                    targets: 3,
+                    sends: 1,
+                    ..crate::ip::Config::default()
+                }),
+                pils: source(),
+                clock,
+                options: Default::default(),
+                unix: Default::default(),
+            };
+            let limits = Limits { try_connect: false, ..Limits::default() };
             let blocks = Blocks { plugins: Vec::new(), group_profile: NativeEndian::native(),
                 hello_profile: limits.pils_profile.hello() };
             let mut instances = Instances::default();
@@ -139,7 +206,7 @@ fn shared_peer_retains_reverse_route_until_last_endpoint_and_never_retargets_ori
             // Fill the real one-datagram native queue before the router chooses
             // its endpoint. No socket write occurs until the owner is polled.
             let targets = Targets::after(server.clock.as_ref(), Duration::from_secs(2))?;
-            assert!(server.send_frame(NativePeer::Ip(native[0]), None, &request, targets)?);
+            assert!(server.send_frame(NativePeer::Ip(native[0]), &request, targets)?);
             assert!(!server.work()?);
             assert!(server.owner.as_ref().ok_or(Fault::NotReady)?.work().any(|work| matches!(work,
                 Work::Send { job, frame, .. } if job == original && frame.slices().map(|part| part.as_ptr()) == original_frame)));
@@ -179,7 +246,7 @@ fn shared_peer_retains_reverse_route_until_last_endpoint_and_never_retargets_ori
             assert!(server.owner.as_ref().ok_or(Fault::NotReady)?.jobs().all(|job| job.job != next_job));
             assert_eq!(server.sends.len(), 1);
             assert_eq!(server.sends[0].job, Some(next_job));
-            assert_eq!(server.sends[0].peer, NativePeer::Ip(native[1]));
+            assert_eq!(server.sends[0].peer(), NativePeer::Ip(native[1]));
             assert_eq!(server.sends[0].bound.until, until);
             assert_eq!(server.sends[0].bound.hard, hard);
             assert_eq!(server.report.ip_admitted, admitted + 1);
@@ -228,6 +295,52 @@ fn model_server_with_limits<'id>(
     core: Option<EndpointSource>,
     configure: impl FnOnce(&mut Limits),
 ) -> TestResult<Server<'id>> {
+    model_server_with_constructor(instances, core, configure, Server::new)
+}
+
+#[test]
+fn unavailable_gnunet_underlay_leaves_enabled_ip_usable() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let mut instances = Instances::default();
+        let source = EndpointSource::unix_with_clock(
+            std::env::temp_dir().join("gnunet-dht-unused-model-source"),
+            Arc::new(SystemClock),
+        );
+        let server = model_server_with_limits(&mut instances, Some(source), |limits| {
+            limits.core.sends = 0;
+        })?;
+        if server.core.is_some()
+            || server
+                .ip
+                .as_ref()
+                .is_none_or(|source| source.local_addrs().is_empty())
+            || !server.report.errors.iter().any(|error| {
+                matches!(
+                    error.as_deref(),
+                    Some(Cause::Port(gnunet_client_host::ConnectError::Protocol(
+                        Fault::Capacity,
+                    )))
+                )
+            })
+        {
+            return Err(
+                "a CORE initialization failure must retain its cause and the direct IP binding"
+                    .into(),
+            );
+        }
+        Ok(())
+    })
+}
+
+fn model_server_with_constructor<'id>(
+    instances: &'id mut Instances,
+    core: Option<EndpointSource>,
+    configure: impl FnOnce(&mut Limits),
+    construct: impl FnOnce(&'id mut Instances, Ports, Limits, Blocks) -> Result<Server<'id>, Error>,
+) -> TestResult<Server<'id>> {
     let clock: Arc<dyn RuntimeClock> = core.as_ref().map_or_else(
         || Arc::new(SystemClock) as Arc<dyn RuntimeClock>,
         EndpointSource::clock,
@@ -238,28 +351,33 @@ fn model_server_with_limits<'id>(
             clock.clone(),
         )
     };
-    let gnunet = core.is_some();
+    let ip = crate::ip::Config {
+        bind: Some("127.0.0.1".parse()?),
+        port: 0,
+        targets: 4,
+        sends: 1,
+        ..crate::ip::Config::default()
+    };
+    let underlays = match core {
+        Some(core) => Underlays::Both {
+            gnunet: GnunetPorts {
+                core,
+                nse: Some(unused()),
+                peerstore: unused(),
+                transport: unused(),
+            },
+            ip,
+        },
+        None => Underlays::Ip(ip),
+    };
     let ports = Ports {
-        core: core.unwrap_or_else(unused),
+        underlays,
         pils: unused(),
-        nse: Some(unused()),
-        peerstore: unused(),
-        transport: unused(),
         clock,
         options: Default::default(),
         unix: Default::default(),
     };
     let mut limits = Limits {
-        underlays: Underlays {
-            gnunet,
-            ip: Some(crate::ip::Config {
-                bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                port: 0,
-                targets: 4,
-                sends: 1,
-                ..crate::ip::Config::default()
-            }),
-        },
         try_connect: false,
         ..Limits::default()
     };
@@ -269,7 +387,7 @@ fn model_server_with_limits<'id>(
         group_profile: NativeEndian::native(),
         hello_profile: limits.pils_profile.hello(),
     };
-    let mut server = Server::new(instances, ports, limits, blocks)?;
+    let mut server = construct(instances, ports, limits, blocks)?;
     let anchor = server.anchor()?;
     // Explicit public identity model input. No native PILS peer or SIGN receipt
     // is fabricated by this fixture; actual UDP IO below remains independently observed.
@@ -326,7 +444,7 @@ async fn local_socket_with_bound<'id>(
 ) -> TestResult<(ClientId<'id>, PackedSlot, TcpStream)> {
     let client = TcpStream::connect(listener.local_addr()?).await?;
     let (stream, _) = listener.accept().await?;
-    let mut framing = server.framing();
+    let mut framing = server.client_framing;
     framing.ordinary.frames = 1;
     framing.io_slice_bytes = 4096;
     let io =
@@ -386,10 +504,6 @@ async fn drain_local(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare recipient admission, socket progress and complete wire frames"
-)]
 fn shared_monitor_output_alternates_and_keeps_independent_native_cursors() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -583,10 +697,6 @@ fn shared_monitor_output_alternates_and_keeps_independent_native_cursors() -> Te
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The finite native UDP case checks actual original send retirement and a retained PUT's unchanged deadline"
-)]
 fn identity_change_retires_actual_old_udp_debt_without_replaying_or_renewing_put() -> TestResult {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         timeout(Duration::from_secs(8), async {
@@ -601,7 +711,7 @@ fn identity_change_retires_actual_old_udp_debt_without_replaying_or_renewing_put
                 result_filter: &[], extended_query: &[] };
             let mut frame = vec![0; request.encoded_len()?]; request.encode(&mut frame)?;
             let targets = Targets::after(server.clock.as_ref(), Duration::from_secs(3))?;
-            assert!(server.send_frame(NativePeer::Ip(old), None, &frame, targets)?);
+            assert!(server.send_frame(NativePeer::Ip(old), &frame, targets)?);
             // An accepted local PUT waits behind that real, unpolled one-frame
             // FIFO. Its original intent is not a native submission or storage ACK.
             let put = ipc::Put { block_type: 65000, options: 0, replication: 1,
@@ -623,7 +733,7 @@ fn identity_change_retires_actual_old_udp_debt_without_replaying_or_renewing_put
             assert!(server.peers.is_empty());
             assert_eq!(server.owner.as_ref().ok_or(Fault::NotReady)?.local_snapshot().clients, 1);
             assert_eq!(server.sends.len(), 1);
-            assert_eq!(server.sends[0].peer, NativePeer::Ip(old));
+            assert_eq!(server.sends[0].peer(), NativePeer::Ip(old));
             let original = server.puts.get(captured.0)?;
             assert_eq!((original.put, original.bound.until, original.bound.hard), captured);
             let event = next(&mut server).await?;
@@ -644,7 +754,7 @@ fn identity_change_retires_actual_old_udp_debt_without_replaying_or_renewing_put
             server.sync_jobs(now)?;
             assert!(server.work()?);
             assert_eq!(server.sends.len(), 1);
-            assert_eq!(server.sends[0].peer, NativePeer::Ip(replacement));
+            assert_eq!(server.sends[0].peer(), NativePeer::Ip(replacement));
             assert_eq!(server.sends[0].bound.until, captured.1);
             assert!(server.sends[0].bound.hard <= captured.2);
             assert_eq!(server.owner.as_ref().ok_or(Fault::NotReady)?.put_stats().submitted, 1);
@@ -708,13 +818,9 @@ fn get_frame(key: &[u8; 64], options: RouteOptions) -> TestResult<Vec<u8>> {
     Ok(bytes)
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "This bounded actual CORE Unix and UDP case asserts per-carrier identity gates and original modeled PILS tombstone retirement"
-)]
 fn changed_pils_keeps_old_core_ordinary_input_but_tracks_only_matching_ip_and_retires_old_signature()
 -> TestResult {
-    use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_eddsa::EddsaPrivateKey;
     use gnunet_wire::official::core::{ClassOrder, PeerClass, PeerId, Request, Response, Traffic};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {

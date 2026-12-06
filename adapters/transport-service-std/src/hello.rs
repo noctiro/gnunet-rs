@@ -8,6 +8,7 @@ use gnunet_peerstore_client_host::{
     self as ps,
     hello::{self as api, AddProgress, HelloAdd},
 };
+use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::{Error as Fault, Rejected};
 use std::{
     future::{Future, poll_fn},
@@ -118,7 +119,12 @@ impl<'id, J: 'id> HelloSink<'id, J> {
                     Err(error) => Err(error),
                 }
             } else {
-                match HelloAdd::start(&mut client, &frame, &mut scratch, options) {
+                match HelloAdd::start_owned(
+                    &mut client,
+                    OwnedFrame::new(frame),
+                    &mut scratch,
+                    options,
+                ) {
                     Err(error) => Err(error),
                     Ok(mut task) => loop {
                         match poll_fn(|cx| {

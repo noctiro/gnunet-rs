@@ -1,9 +1,5 @@
 //! Ownership at the shared PILS transmit boundary.
 #![cfg(feature = "shared-frame")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The tests assert independent request and transmit facts after fallible setup"
-)]
 
 use gnunet_hello::HelloBuilder;
 use gnunet_pils::{

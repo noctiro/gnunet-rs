@@ -258,10 +258,7 @@ pub(super) fn run(
 
 pub(super) enum Display {
     Grouped,
-    Official {
-        verbose: u32,
-        publication_date: Option<Vec<u8>>,
-    },
+    Official { verbose: u32 },
 }
 
 enum Row {
@@ -376,14 +373,11 @@ pub(super) fn inspect(
                             visit,
                             observe,
                         ),
-                        Display::Official {
-                            publication_date, ..
-                        } => extraction::inspect_trimmed(
+                        Display::Official { .. } => extraction::inspect_trimmed(
                             &source,
                             Limits::default(),
                             policy,
                             metadata,
-                            publication_date.as_deref(),
                             control,
                             visit,
                             observe,

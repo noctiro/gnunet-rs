@@ -1,4 +1,5 @@
 import { connection } from '@kit.NetworkKit';
+import nativeNode from 'libgnunet_node.so';
 import type { VpnCommand, VpnPrefix } from 'libgnunet_node.so';
 import { Command, Reply, VpnCommandKind, VpnRequest, VpnRouteOutcome } from './NodeMessages';
 import { VpnResources, VpnRoutePlan } from './VpnResources';
@@ -24,11 +25,12 @@ export class NodeVpn {
   private readonly routeInterface: string;
   private readonly dnsAddresses: string[];
   private readonly exchange: Exchange;
+  private readonly canSubmit: () => boolean;
   private readonly waitForFailedWorker: () => Promise<void>;
   private failure?: Error;
 
   constructor(resources: VpnResources, options: VpnNodeOptions, exchange: Exchange,
-    waitForFailedWorker: () => Promise<void>) {
+    canSubmit: () => boolean, waitForFailedWorker: () => Promise<void>) {
     if (options.routeInterface.length === 0 || options.routeInterface.length > 64 ||
       options.routeInterface.indexOf('\0') >= 0 || !Number.isInteger(options.maximumPacket) ||
       options.maximumPacket < 576 || options.maximumPacket > 1500 ||
@@ -39,6 +41,7 @@ export class NodeVpn {
     this.routeInterface = options.routeInterface;
     this.dnsAddresses = options.dnsAddresses?.slice() ?? [];
     this.exchange = exchange;
+    this.canSubmit = canSubmit;
     this.waitForFailedWorker = waitForFailedWorker;
   }
 
@@ -84,15 +87,23 @@ export class NodeVpn {
 
   private async install(command: VpnCommand): Promise<void> {
     try {
-      const fd = await this.resources.apply(this.plan(command));
-      await this.exchange(Command.VpnComplete, { completion: { token: command, fd: fd } });
+      const fd = await this.resources.apply(this.plan(command),
+        (): boolean => this.canSubmit() && nativeNode.checkVpnSubmission(command));
+      if (fd !== undefined) {
+        const reply = await this.exchange(Command.VpnComplete, { completion: { token: command, fd: fd } });
+        if (reply.vpnInstalled === undefined) throw new Error('GNUnet Worker did not settle the original descriptor');
+        if (!reply.vpnInstalled) await this.retirePhysical();
+        return;
+      }
     } catch (cause) {
       this.failure = cause as Error;
       const absent = await this.retirePhysical();
       await this.exchange(Command.VpnComplete, { completion: {
         token: command, outcome: absent ? VpnRouteOutcome.FailedAbsent : VpnRouteOutcome.Failed
       } });
+      return;
     }
+    await this.exchange(Command.VpnComplete, { completion: { token: command, outcome: VpnRouteOutcome.FailedAbsent } });
   }
 
   private async remove(command: VpnCommand): Promise<void> {

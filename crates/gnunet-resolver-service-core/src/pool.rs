@@ -326,11 +326,7 @@ impl<'storage> Append<'_, 'storage> {
         len: usize,
         encode: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
     ) -> Result<BlobKey, Error> {
-        let reserved = self.pool.reserve(len)?;
-        if encode(reserved.bytes)? != len {
-            return Err(Error::Malformed);
-        }
-        Ok(reserved.publish_key())
+        Ok(self.pool.reserve_write(len, encode)?.publish_key())
     }
 
     pub(crate) fn view(&self) -> &BytePool<'storage> {
@@ -757,6 +753,19 @@ impl<'a> BytePool<'a> {
     pub(crate) fn reserve_copy(&mut self, bytes: &[u8]) -> Result<ReservedBlob<'_>, Error> {
         let reserved = self.reserve(bytes.len())?;
         reserved.bytes.copy_from_slice(bytes);
+        Ok(reserved)
+    }
+
+    /// Encode into an unpublished span with a known wire size.
+    pub(crate) fn reserve_write(
+        &mut self,
+        len: usize,
+        encode: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<ReservedBlob<'_>, Error> {
+        let reserved = self.reserve(len)?;
+        if encode(reserved.bytes)? != len {
+            return Err(Error::Malformed);
+        }
         Ok(reserved)
     }
 

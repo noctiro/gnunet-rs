@@ -1,11 +1,11 @@
 //! Unix startup identity, original descriptors and fork/readiness composition.
 use super::{Failure, PhaseFailure, complete, host, reporting, settings};
-use std::{io, process::ExitCode};
+use std::process::ExitCode;
 pub(super) fn run() -> Result<ExitCode, Failure> {
     use gnunet_program_host::{
         logging::Logger,
         policy::Level,
-        program::Environment,
+        program::{Environment, PreparationIo},
         service::{self, Preparation},
         shared_clock::SharedClock,
     };
@@ -38,10 +38,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -147,7 +144,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                     clock: Arc::new(clock.clone()),
                     reports: &reports,
                 },
-                || std::future::ready(child.ready().map_err(gnunet_ipc_unix::IpcError::Io)),
+                || std::future::ready(child.ready().map_err(gnunet_statistics_host::IpcError::Io)),
             ))
         })()
         .map_err(|source| Box::new(PhaseFailure { stage, source }) as Failure);

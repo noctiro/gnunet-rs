@@ -1,6 +1,9 @@
 # Independent official TRANSPORT SERVICE
 
-This package provides a caller-driven independent official TRANSPORT service owner and, with `program`, the standard `gnunet-service-transport` foreground. It uses the admitted direct-queue Engine and external PILS, PEERSTORE and zero-binding NAT clients. It does not launch a peer aggregator, communicator, hidden Resolver, embedded PEERSTORE or C FFI backend.
+The library drives the [TRANSPORT engine](../../crates/gnunet-transport/) with
+external PILS, PEERSTORE and zero-binding NAT clients. The `program` feature
+adds the foreground used by `gnunet-service-transport`, which handles process
+startup, resolves IPC endpoints and opens the configured [DV store](../transport-dv-store-std/).
 
 The `Owner` constructor takes caller-owned branded instances, one coherent snapshot of the external endpoints, and the same RuntimeClock Arc. A source-matched PILS identity is required before Engine creation or local IPC admission. A deferred purpose35 job is copied once with the original request token and finite UTC/native targets; the original PILS SIGN reply is checked against its epoch and expected key before the original Engine effect can complete. There is no local private-key fallback.
 
@@ -25,7 +28,7 @@ Resolver, DV receipt and worker-cleanup diagnostics use the caller's selected
 Logger policy/output. A first callback IO failure wakes ordinary shutdown; its
 error is returned after original jobs and workers really settle, independently of
 other failures. The ready callback occurs only once when Owner is actually
-admissible after original PILS authority and persistence, not when a listener is
+admissible with current PILS authority and initialized reservations, not when a listener is
 created or a publication is queued. The optional asynchronous notification is polled only after that real readiness,
 with one fixed ten-second native deadline. It retains the original outbox across
 waiting polls; failure latches the process and cannot start a new session retry.
@@ -44,7 +47,10 @@ grace. No communicator process, private aggregator or key fallback is started.
 
 `generation::Reservations` retains the admitted T1 contract: an explicitly new or matching Rust-marked private namespace stores only the eight-byte public monotime highwater. A stamp is returned only from a matching original worker commit receipt; native naming-barrier observations remain separate. New-store initialization commits an initial image before readiness; marked roots missing their canonical state fail closed. This is independent of PILS keys and any C key/store paths.
 
-`ValidatedStore` holds one original authenticated foreign-address effect behind Server's asynchronous persistence barrier. Pending means the same STORE/source/deadlines are retained. Only matching STORE_RESULT1 releases the barrier. A loss or partial/unknown write is not replayed under a new MQ. Every independent native guard and worker completion remains driven while later domain effects are paused.
+`AddressCache` caches authenticated foreign addresses for later discovery.
+It bounds queued records and their backing allocations, and matches each reply
+to its original PEERSTORE operation and source. A lost or refused write is not
+replayed. Live validation and IPC do not wait for cache admission or a reply.
 
 Own address records reuse `gnunet_transport::own::Certificate` preparation, purpose29 signature verification, exact official record drafting and refresh calculations. STORE uses subsystem `transport`, key `transport-peer-hello`, option MULTIPLE0. The separate native receipt is named `StoredByService`. It never invokes the managed Journal's strong `commit_finished(Committed)` and never claims fsync from a PEERSTORE result. Retired ADD/sign/store/stamp jobs retain their original lease/offer until their outcomes settle; a late accepted store is historical and does not reactivate the address.
 
@@ -56,15 +62,22 @@ One shared URL-query MQ and bounded dedicated HELLO-monitor MQs retain original 
 
 URL records use `transport/transport-communicator-url`; ordinary binary HELLO records use `peerstore/peerstore-peer-hello-uri`. Discovery supplies only untrusted candidates. It never grants communicator or peer authenticity. Capacity retains the original observation and pauses reads without granting NEXT or declaring a complete pass. Cache expiry or peer removal wakes blocked records; allocation failures retry on a delay. An original source that ends releases its held record. Original writes, including iterator STOP, can still drain. Whole NEXT credit is owned by the admitted native client. Opaque valid C strings retain their bytes.
 
-The candidate table grows within shared record and address byte limits.
-Enumeration resumes within one peer's records in admission order. A monitor
-validates each HELLO once and advances a byte cursor across ingestion batches.
-Canonical addresses borrow the held record; an unordered set is normalized once
-and kept only while that record is pending.
+The candidate table shares record and address byte limits. Discovery resumes by
+stable admission order within one peer. Each visit bounds the number of rows
+inspected, including expired entries and URL-only entries in a HELLO visit.
+Pausing leaves the current candidate unconsumed. A candidate that becomes valid
+again or gains valid HELLO provenance receives a new position without copying
+its address. Renewing a still valid observation preserves its position.
+Reaching the end of the cache does not finish discovery while a required
+original query or monitor is incomplete or still has pending input.
+
+Separately, a monitor validates each HELLO once and advances a byte cursor while
+ingesting it in batches. Canonical addresses borrow the held record; an
+unordered set is normalized once and retained while that record is pending.
 
 The Clock emits `Times(MonoInstant(native_elapsed), AbsoluteTime(actual_canonical_sample))`. Each node's cloned providers share that native anchor and exact RuntimeClock Arc. It rejects only port errors, non-finite samples or impossible native rollback; ordinary absolute rollback/forward/revision is not a legacy profile error. Absolute correction can reach a previously captured logical operation target earlier, but cannot extend its original native hard deadline. Record expiration and a relative operation timeout remain separate values. The obsolete CLOCK_PROFILE_TOLERANCE setting was removed instead of retaining an inert advertised constraint.
 
-Every child guard runs before an outer logical-clock observation. Source lifetime, initial handshake, first partial RX/TX, original job and retirement targets are finite. Ordinary progress/retry cannot remint them. Maintenance and deferred-work retry are bounded scheduled turns, not an idle spin. A pending persistence timer does not register an already-expired maintenance sleep. Output FIFO cursors stay in their owners. No task is spawned per request/peer.
+Every child guard runs before an outer logical-clock observation. Source lifetime, initial handshake, first partial RX/TX, original job and retirement targets are finite. Ordinary progress/retry cannot remint them. Maintenance and deferred-work retry are bounded scheduled turns, not an idle spin. Output FIFO cursors stay in their owners. No task is spawned per request/peer.
 
 The STATISTICS handle shares the process Resolver. Only the directly observed official nonpersistent foreign-address STORE failure counter is exported in this stage. Unexposed C internal counters are not fabricated. Post-admission statistics errors fence/destroy/drop their original owner without retrying relative mutations. This owner retires before Resolver shutdown.
 
@@ -75,11 +88,12 @@ clock supplies absolute UTC for expiry and publication. Validated PEERSTORE
 writes retain their original absolute expiration and native deadline. FLOW
 sender-monotime uses a separate durable reservation.
 
-The standard session drives the DV Runtime, Bridge and Scheduler. Each DV
-source owns its PILS client and its `DV_STORE` provider. The caller supplies
-branded instances and lends fixed metadata once. Bootstrap checks the same
-public peer and clock as Owner while retaining its own PILS connection and
-source and partial input deadlines.
+The standard session lends branded instances and fixed metadata to each DV
+source. Bootstrap checks the public peer and clock against Owner and keeps its
+own PILS connection and deadlines. After adoption, one epoch owns the Actor,
+Bridge, Scheduler, transmit state and original native scope. Retirement consumes
+that epoch, so its scope remains available for cleanup after the active scope
+changes.
 
 The `DV_ROUTES` directory preallocates slot metadata and the destination
 index, then allocates paths by hop count as routes arrive. The pool budget
@@ -93,7 +107,9 @@ original ingress allocation, and no separate plaintext pool is allocated.
 
 Confirmed Actor routes enter the existing Engine transmit path. CORE payloads retain the original Job, Flow, UUID/span coverage, remote ACK state and enqueue deadline. A genuine new virtual retransmission gets a new BOX nonce; a retained native queue/partial-write retry keeps its exact immutable encoded bytes. Synchronous native observers record queue admission and positive writes before later cancellation can intervene. Actual1204 results settle local physical spans; they do not claim remote processing. Completed outer DV fragments go through the bounded Actor inbox, retain the first assembly Source and expiry, and never bypass decapsulation into CORE. Original canceled parents stop new Actor/native admission while already queued work retains its physical outcome.
 
-Source retirement closes business admission while preserving Owner's old Engine gate. Original sends, ingress/FC owners and shared range receipts settle, the provider drains/joins, then Bridge releases the gate. Clock failure does not require a new sample to perform physical cleanup. Direct byte charging is preserved; virtual final-peer charging uses the inner network frame and carrier charging uses BOX/transport frames. This conservative local policy never trusts unverified `orig_size` as a measured length or turns sender-reported loss into a write acknowledgement. `USE_BURST_NAT=YES` uses the confirmed-route and native communicator burst ports. The official PILS/HELLO profile is selected once from `[PILS] PROFILE`: `reference029` (also `reference-0.29.1`) is the unchanged metadata-only default, while `deterministic` selects the official conditional address-covered profile. A supplied `[transport-rust] PILS_PROFILE` must name the same profile. PILS verification, public HELLO publication/STORE and discovery all use that typed choice; verification never falls back to another profile. External services and communicators must be running/configured; their absence produces errors. Other C internal statistics require exposed matching events before forwarding.
+Retirement stops admission, drains original sends and ingress/flow control,
+joins the provider, and settles any shared range receipt before Bridge releases
+the old Engine gate. Physical cleanup needs no new clock sample. Direct byte charging is preserved; virtual final-peer charging uses the inner network frame and carrier charging uses BOX/transport frames. This conservative local policy never trusts unverified `orig_size` as a measured length or turns sender-reported loss into a write acknowledgement. `USE_BURST_NAT=YES` uses the confirmed-route and native communicator burst ports. The official PILS/HELLO profile is selected once from `[PILS] PROFILE`: `reference029` (also `reference-0.29.1`) is the unchanged metadata-only default, while `deterministic` selects the official conditional address-covered profile. A supplied `[transport-rust] PILS_PROFILE` must name the same profile. PILS verification, public HELLO publication/STORE and discovery all use that typed choice; verification never falls back to another profile. External services and communicators must be running/configured; their absence produces errors. Other C internal statistics require exposed matching events before forwarding.
 
 ## Local identity rotation
 

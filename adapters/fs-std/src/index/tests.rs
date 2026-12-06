@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible index tests assert actual durable state, checked ciphertext and cancellation boundaries"
-)]
 use super::*;
 use gnunet_crypto::hash512;
 use gnunet_fs::content::{self, BLOCK_BYTES, TAG_BYTES};
@@ -205,18 +201,19 @@ fn type6_resolves_real_partial_tail_and_refuses_modified_or_unindexed_sources() 
         offset: BLOCK_BYTES as u64,
     };
     assert_eq!(OnDemand::decode(&record.encode())?, record);
+    let mut output = vec![0xa7; length + 3];
     assert!(matches!(
-        OnDemand::decode(&record.encode()[..71]),
+        index.resolve(&query, &record.encode()[..OnDemand::BYTES - 1], &mut output),
         Err(Error::MalformedRecord)
     ));
-    let mut output = vec![0xa7; length + 3];
+    assert!(output.iter().all(|&byte| byte == 0xa7));
     let resolved = index.resolve(&query, &record.encode(), &mut output)?;
     assert_eq!(resolved.bytes(), &expected[..length]);
     assert_eq!(resolved.source(), record);
-    assert_eq!(
-        index.resolve_owned(&query, &record.encode())?,
-        &expected[..length]
-    );
+    let owned =
+        index.resolve_owned(&query, record, gnunet_wire::official::fs::CLIENT_PUT_PREFIX)?;
+    assert_eq!(owned.bytes(), &expected[..length]);
+    assert_eq!(owned.query(), &query);
     assert_eq!(&output[length..], &[0xa7; 3]);
     let mut tiny = [0x5a; 1];
     assert!(matches!(

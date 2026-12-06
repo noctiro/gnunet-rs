@@ -9,8 +9,4 @@ pub use dispatcher::{Bounds, Cause, CloseReport, DispatchFailure, Dispatcher, Re
 pub use settings::Settings;
 
 #[cfg(test)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure source cases assert the installed producer's distinct argument selection; no child or provider is invoked"
-)]
 mod selection_tests;

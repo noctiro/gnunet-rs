@@ -1,6 +1,6 @@
 //! Stage fixed configuration and exact build artifacts into a fresh prefix.
 use super::{
-    Platform, Result, Target,
+    Platform, Result, Target, bootstrap,
     build::{Artifacts, Plan},
     catalog::{Availability, Location},
     service,
@@ -29,6 +29,7 @@ const DEFAULTS: &[(&str, &str)] = &[
         "30-applications.conf",
         include_str!("../../node/config.d/30-applications.conf"),
     ),
+    ("tlds.conf", include_str!("../../node/config.d/tlds.conf")),
 ];
 struct Profile {
     name: &'static str,
@@ -73,49 +74,20 @@ const PROFILES: &[Profile] = profiles![
     "unix-communicator.conf" on Unix,
     "vpn.conf",
 ];
-const MAX_HELLOS: usize = 1024;
-const MAX_HELLO_BYTES: u64 = u16::MAX as u64;
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LOCALE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct Data {
-    hellos: Vec<Vec<u8>>,
+    hellos: bootstrap::Assets,
     catalogs: Vec<(String, Vec<u8>)>,
 }
 
 impl Data {
-    pub(super) fn load(directory: Option<&Path>, locales: Option<&Path>) -> Result<Self> {
-        let mut paths = Vec::new();
-        if let Some(directory) = directory {
-            for entry in fs::read_dir(directory)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_file() || paths.len() == MAX_HELLOS {
-                    return Err(
-                        "HELLO input must contain at most 1024 regular contact files".into(),
-                    );
-                }
-                paths.push(entry.path());
-            }
-            if paths.is_empty() {
-                return Err("HELLO input directory is empty".into());
-            }
-        }
-        paths.sort();
-        let mut hellos = Vec::new();
-        for path in paths {
-            let mut bytes = Vec::new();
-            File::open(&path)?
-                .take(MAX_HELLO_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_HELLO_BYTES || !bytes.starts_with(b"gnunet://hello/") {
-                return Err(
-                    format!("expected a bounded GNUnet HELLO URI in {}", path.display()).into(),
-                );
-            }
-            hellos.push(bytes);
-        }
-        let catalogs = locales.map(load_catalogs).transpose()?.unwrap_or_default();
-        Ok(Self { hellos, catalogs })
+    pub(super) fn load(bootstrap: &bootstrap::Selection, locales: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            hellos: bootstrap::Assets::load(bootstrap)?,
+            catalogs: locales.map(load_catalogs).transpose()?.unwrap_or_default(),
+        })
     }
 
     pub(super) fn validate(&self, target: &Target, plan: &Plan) -> Result<()> {
@@ -153,14 +125,7 @@ impl Data {
 
     fn stage(self, output: &Path, target: &Target, service: &service::Assets) -> Result<()> {
         let data = output.join(DATA);
-        let has_hellos = !self.hellos.is_empty();
-        if has_hellos {
-            let directory = data.join("hellos");
-            fs::create_dir_all(&directory)?;
-            for (index, bytes) in self.hellos.iter().enumerate() {
-                write_new(&directory.join(format!("{index:04}.hello")), bytes)?;
-            }
-        }
+        let has_hellos = self.hellos.stage(&data)?;
         let defaults = data.join("config.d");
         fs::create_dir_all(&defaults)?;
         for (name, contents) in DEFAULTS {
@@ -173,7 +138,7 @@ impl Data {
         }
         if has_hellos {
             write_new(
-                &defaults.join("90-local-hellos.conf"),
+                &defaults.join("90-bootstrap.conf"),
                 b"[peerstore]\nUSE_INCLUDED_HELLOS = YES\n",
             )?;
         }
@@ -332,6 +297,17 @@ mod tests {
     use std::{path::PathBuf, time::SystemTime};
 
     struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(purpose: &str) -> Result<Self> {
+            let path = std::env::temp_dir().join(format!(
+                "gnunet-node-{purpose}-{}-{}",
+                std::process::id(),
+                SystemTime::UNIX_EPOCH.elapsed()?.as_nanos()
+            ));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _removed = fs::remove_dir_all(&self.0);
@@ -353,25 +329,19 @@ mod tests {
 
     #[test]
     fn staged_desktop_assets_match_the_selected_target() -> Result<()> {
-        let scratch = std::env::temp_dir().join(format!(
-            "gnunet-node-service-{}-{}",
-            std::process::id(),
-            SystemTime::UNIX_EPOCH.elapsed()?.as_nanos()
-        ));
-        fs::create_dir(&scratch)?;
-        let scratch = Scratch(scratch);
+        let scratch = Scratch::new("service")?;
         for (os, expected) in [
             ("linux", &["README.md", "gnunet-node.service"][..]),
             ("macos", &["README.md", "org.gnunet.node.plist"]),
             ("freebsd", &["README.md", "gnunet_node"]),
-            ("windows", &["README.md"]),
+            ("windows", &["README.md", "register-gnunet-node.ps1"]),
         ] {
             let target = Target::from_cfg(os.to_owned(), &format!("target_os=\"{os}\""))?;
             let output = scratch.0.join(os);
             let prefix = "/opt/gnunet-2.0+node";
             let install = (os != "windows").then_some(std::ffi::OsStr::new(prefix));
             let service = service::Assets::new(target.platform(), install)?;
-            Data::load(None, None)?.stage(&output, &target, &service)?;
+            Data::load(&bootstrap::Selection::Bundled, None)?.stage(&output, &target, &service)?;
             let mut files = fs::read_dir(output.join(DATA).join("service"))?
                 .map(|entry| entry.map(|entry| entry.file_name()))
                 .collect::<io::Result<Vec<_>>>()?;
@@ -383,7 +353,9 @@ mod tests {
             {
                 return Err(format!("unexpected service assets staged for {os}: {files:?}").into());
             }
-            if let [_, recipe] = expected {
+            if install.is_some()
+                && let [_, recipe] = expected
+            {
                 let recipe = fs::read_to_string(output.join(DATA).join("service").join(recipe))?;
                 for path in ["bin/gnunet-node", DATA] {
                     if !recipe.contains(&format!("{prefix}/{path}")) {
@@ -409,14 +381,70 @@ mod tests {
     }
 
     #[test]
+    fn staged_bootstrap_contacts_match_the_selected_import_policy() -> Result<()> {
+        use bootstrap::Selection::{Bundled, Directory, Disabled};
+
+        const OFFICIAL: &[u8] = include_bytes!("../../node/hellos/gnunet-bootstrap.hello");
+        const PRIVATE: &[u8] =
+            include_bytes!("../../../../crates/gnunet-hello/tests/fixtures/normal.url");
+
+        let scratch = Scratch::new("bootstrap")?;
+        let private = scratch.0.join("private");
+        fs::create_dir(&private)?;
+        fs::write(private.join("fixture.url"), PRIVATE)?;
+        let target = Target::from_cfg("linux".to_owned(), "target_os=\"linux\"")?;
+        let service = service::Assets::new(target.platform(), None)?;
+        for (name, selection, contact) in [
+            (
+                "default",
+                Bundled,
+                Some(("gnunet-bootstrap.hello", OFFICIAL)),
+            ),
+            ("private", Directory(private), Some(("0000.hello", PRIVATE))),
+            ("disabled", Disabled, None),
+        ] {
+            let output = scratch.0.join(name);
+            Data::load(&selection, None)?.stage(&output, &target, &service)?;
+            let data = output.join(DATA);
+            let hellos = data.join("hellos");
+            let bootstrap_config = data.join("config.d/90-bootstrap.conf");
+            if let Some((file, uri)) = contact {
+                let files = fs::read_dir(&hellos)?
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                if !files.iter().map(|name| name.as_os_str()).eq([file])
+                    || fs::read(hellos.join(file))? != uri
+                {
+                    return Err(format!("{name} profile staged unexpected contacts").into());
+                }
+                if fs::read_to_string(bootstrap_config)?
+                    != "[peerstore]\nUSE_INCLUDED_HELLOS = YES\n"
+                {
+                    return Err(format!("{name} profile did not enable its staged contacts").into());
+                }
+            } else {
+                if hellos.try_exists()? || bootstrap_config.try_exists()? {
+                    return Err(
+                        "disabled profile staged bootstrap contacts or configuration".into(),
+                    );
+                }
+                let defaults = fs::read_to_string(data.join("config.d/20-peer.conf"))?;
+                if !defaults
+                    .lines()
+                    .any(|line| line == "USE_INCLUDED_HELLOS = NO")
+                {
+                    return Err(
+                        "disabled profile still permits the default bootstrap import".into(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stage_node_preserves_installed_gnunet_catalogs() -> Result<()> {
-        let scratch = std::env::temp_dir().join(format!(
-            "gnunet-node-locale-{}-{}",
-            std::process::id(),
-            SystemTime::UNIX_EPOCH.elapsed()?.as_nanos()
-        ));
-        fs::create_dir(&scratch)?;
-        let scratch = Scratch(scratch);
+        let scratch = Scratch::new("locale")?;
         let input = scratch.0.join("input");
         let messages = input.join("fr/LC_MESSAGES");
         fs::create_dir_all(&messages)?;
@@ -426,7 +454,8 @@ mod tests {
         let output = scratch.0.join("output");
         let target = Target::resolve(None)?;
         let service = service::Assets::new(target.platform(), None)?;
-        Data::load(None, Some(&input))?.stage(&output, &target, &service)?;
+        Data::load(&bootstrap::Selection::Disabled, Some(&input))?
+            .stage(&output, &target, &service)?;
         if fs::read(output.join("share/locale/fr/LC_MESSAGES/gnunet.mo"))? != catalog {
             return Err("staged message catalog changed".into());
         }

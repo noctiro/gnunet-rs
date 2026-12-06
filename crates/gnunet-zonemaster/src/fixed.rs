@@ -1,13 +1,13 @@
 //! Allocation-free authoritative projection and exact expiration reservation.
 
 use crate::Error;
-use crate::projection::{self, EMPTY_RECORD, Lane, Projection, Source, Values};
+use crate::projection::{self, EMPTY_RECORD, Lane, Observation, Projection, Source, Values};
 use core::ptr;
 use gnunet_gnscrypto::{BLOCK_HEADER_LEN, Block, Label, ZoneSecret};
 use gnunet_gnsrecord::{RecordData, RecordType, ZoneKey, ZoneKeyType};
 use zeroize::Zeroize;
 
-pub use crate::projection::{Destinations, Input, Limits};
+pub use crate::projection::{Destinations, Input, Limits, StreamObservation};
 
 /// Caller-owned preparation workspace. Plaintext spans used by a plan are
 /// erased when it seals, fails or is dropped. Label storage belongs to the caller.
@@ -18,7 +18,8 @@ pub struct Preparation<'a> {
     pub label: &'a mut [u8],
     /// Caller capacity for canonical padded public plaintext.
     pub public_rdata: &'a mut [u8],
-    /// Caller capacity for canonical padded local plaintext; ignored in PublicOnly.
+    /// Caller capacity for distinct padded local plaintext. A local projection
+    /// known to match the public records reuses their storage.
     pub local_rdata: &'a mut [u8],
 }
 
@@ -133,12 +134,51 @@ pub fn prepare<'scratch, 'data, const RECORDS: usize>(
     destinations: Destinations,
     scratch: Preparation<'scratch>,
 ) -> Result<Option<Prepared<'scratch>>, Error> {
-    projection::validate_input(&input, limits, now)?;
+    prepare_observed::<RECORDS>(
+        input,
+        Observation::At(now),
+        limits,
+        critical,
+        destinations,
+        scratch,
+    )
+}
+
+/// Prepare an original stream reply in caller-owned storage. A delayed,
+/// maintenance-only withdrawal can replace older local ciphertext within the
+/// reply budget; ordinary records still use their original receipt time.
+pub fn prepare_from_stream<'scratch, 'data, const RECORDS: usize>(
+    input: Input<'data>,
+    observation: StreamObservation,
+    limits: Limits,
+    critical: fn(RecordType) -> bool,
+    destinations: Destinations,
+    scratch: Preparation<'scratch>,
+) -> Result<Option<Prepared<'scratch>>, Error> {
+    prepare_observed::<RECORDS>(
+        input,
+        Observation::Stream(observation),
+        limits,
+        critical,
+        destinations,
+        scratch,
+    )
+}
+
+fn prepare_observed<'scratch, 'data, const RECORDS: usize>(
+    input: Input<'data>,
+    observation: Observation,
+    limits: Limits,
+    critical: fn(RecordType) -> bool,
+    destinations: Destinations,
+    scratch: Preparation<'scratch>,
+) -> Result<Option<Prepared<'scratch>>, Error> {
+    projection::validate_input(&input, limits, observation.received_at())?;
     let label = projection::canonical_label(input.label, scratch.scalars, scratch.label);
     scratch.scalars.zeroize();
     let label = label?;
     let mut source: [RecordData<'data>; RECORDS] = [EMPTY_RECORD; RECORDS];
-    let Some(source) = Source::read(&input, now, destinations, &mut source)? else {
+    let Some(source) = Source::read(&input, observation, destinations, &mut source)? else {
         return Ok(None);
     };
     let mut projected: [RecordData<'data>; RECORDS] = [EMPTY_RECORD; RECORDS];
@@ -160,7 +200,14 @@ pub fn prepare<'scratch, 'data, const RECORDS: usize>(
     };
     let mut minimum_relative = public_minimum_relative;
     let mut private_cache = false;
-    let local = if destinations.local() {
+    let local = if public.is_some()
+        && let Some(lifetime) = source.shared_local_lifetime()
+    {
+        minimum_relative = lifetime.minimum_relative;
+        Some(Local::Shared {
+            expires: lifetime.expiration,
+        })
+    } else if destinations.local() {
         let selected = source
             .project(Lane::Local, &mut projected, &mut indices, critical)?
             .ok_or(Error::Conflict)?;

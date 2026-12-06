@@ -21,7 +21,8 @@ def main():
     a=p.parse_args()
     if not 1<=a.jobs<=64:p.error('jobs must be 1..64')
     if a.output.exists() or a.prefix.exists():p.error('both output and prefix must be new')
-    status=build_reference(a)
+    status = build_reference(source=a.source, output=a.output, prefix=a.prefix, meson=a.meson,
+                             ninja=a.ninja, jobs=a.jobs, deps_prefix=a.deps_prefix)
     if status:return status
     base=json.loads((a.output/'build-result.json').read_text());report={'schema':1,'kind':'normal-c-configuration-tools','status':'failed','base_receipt':str((a.output/'build-result.json').resolve()),'base_receipt_sha256':sha256(a.output/'build-result.json'),'upstream':base['upstream'],'commands':[]}
     try:

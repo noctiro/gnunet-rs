@@ -7,8 +7,10 @@ use std::{
     process::ExitCode,
 };
 
+mod cargo_selection;
 mod checks;
 mod conformance;
+mod digest;
 mod dns_bundle;
 mod external_contracts;
 mod inputs;
@@ -17,8 +19,9 @@ mod node_stage;
 mod profiles;
 mod rust_target;
 mod verify;
+mod worktree;
 
-const USAGE: &str = "usage: cargo xtask check-deps|check-features|check-noalloc|check-lints|check-external-contracts [--strict]|check-external-release [--strict] [--evidence-bundle ROOT]...|check-conformance [--strict] [--evidence-bundle ROOT]...|check-legacy-conformance [--strict]|check-api-inventory [--strict]|evidence-inputs|verify [all|source|native|format|lint|tools|profiles|portable|runtime|test|embedded|reference|daemon-reference] [--log-dir PATH]|stage-node --output PATH [--target TRIPLE] [--install-prefix PATH] [--jobs N] [--hello-dir PATH] [--locale-dir PATH] [--wfp-package DIR] [--macos-dns-app APP.app]|stage-node-image --output PATH --target TRIPLE [--profile openharmony-small-linux] [--policy PATH] [--jobs N] [--include-nat-helpers]|stage-sdk-licenses --output PATH --target TRIPLE [--target TRIPLE ...]|stage-dns-app-licenses --output PATH --target TRIPLE|bundle-dns-proxy --binary PATH --output PATH --bundle-id ID --app-group GROUP [--version VERSION]|bundle-dns-app --control-binary PATH --provider-binary PATH --output APP.app --bundle-id ID --provider-id ID --app-group GROUP [--version VERSION]";
+const USAGE: &str = "usage: cargo xtask check-deps [--package ROOT]|check-image-products --target TRIPLE|check-features|check-noalloc|check-lints|check-external-contracts|check-conformance [--strict] [--no-evidence | --evidence-bundle ROOT]...|check-legacy-conformance [--strict]|check-api-inventory [--strict]|evidence-inputs|verify [all|source|native|native-checks|format|lint|tools|profiles|portable|runtime|test|embedded|reference|daemon-reference] [--log-dir PATH]|stage-node --output PATH [--target TRIPLE] [--install-prefix PATH] [--jobs N] [--hello-dir PATH | --no-hellos] [--locale-dir PATH] [--wfp-package DIR] [--macos-dns-app APP.app]|stage-node-image --output PATH --target TRIPLE [--profile openharmony-small-linux] [--policy PATH] [--jobs N] [--include-nat-helpers]|stage-sdk-licenses --output PATH --target TRIPLE [--target TRIPLE ...]|stage-dns-app-licenses --output PATH --target TRIPLE|bundle-dns-proxy --binary PATH --output PATH --bundle-id ID --app-group GROUP [--version VERSION]|bundle-dns-app --control-binary PATH --provider-binary PATH --output APP.app --bundle-id ID --provider-id ID --app-group GROUP [--version VERSION]";
 
 fn main() -> ExitCode {
     match run() {
@@ -56,10 +59,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     {
         return licenses::run(root, licenses::Product::DnsApp, native);
     }
-    if native
-        .next_if(|task| task == "check-conformance" || task == "check-external-release")
-        .is_some()
-    {
+    if native.next_if(|task| task == "check-conformance").is_some() {
         return external_contracts::check_external_release(native);
     }
     let args = native
@@ -74,7 +74,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         "bundle-dns-proxy" => return dns_bundle::bundle(&args[1..]),
         "bundle-dns-app" => return dns_bundle::bundle_app(&args[1..]),
         "evidence-inputs" if args.len() == 1 => return conformance::evidence_inputs(),
-        "check-legacy-conformance" | "check-api-inventory" | "check-external-contracts" => {
+        "check-external-contracts" if args.len() == 1 => {
+            return external_contracts::check_external_contracts();
+        }
+        "check-legacy-conformance" | "check-api-inventory" => {
             let strict = match args.get(1).map(String::as_str) {
                 None => false,
                 Some("--strict") => true,
@@ -85,9 +88,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             // This command reports pending compatibility itself. Never append a
             // generic "passed" line that could imply complete conformance.
-            return if task == "check-external-contracts" {
-                external_contracts::check_external_contracts(strict)
-            } else if task == "check-api-inventory" {
+            return if task == "check-api-inventory" {
                 conformance::check_api_inventory(strict)
             } else {
                 conformance::check_legacy_conformance(strict)
@@ -96,8 +97,29 @@ fn run() -> Result<(), Box<dyn Error>> {
         "verify" => {
             verify::verify_matrix(&args[1..])?;
         }
+        "check-image-products" => {
+            let triple = match &args[1..] {
+                [flag, triple] if flag == "--target" => triple,
+                _ => return Err("usage: cargo xtask check-image-products --target TRIPLE".into()),
+            };
+            profiles::image_check::run(triple)?;
+        }
+        "check-deps" => {
+            let root = match &args[1..] {
+                [] => None,
+                [flag, root] if flag == "--package" && !root.is_empty() => Some(root.as_str()),
+                _ => return Err("usage: cargo xtask check-deps [--package ROOT]".into()),
+            };
+            checks::check_deps(root)?;
+            if let Some(root) = root {
+                writeln!(
+                    io::stdout().lock(),
+                    "check-deps: workspace declarations and {root} production rules passed"
+                )?;
+                return Ok(());
+            }
+        }
         check if args.len() == 1 => match check {
-            "check-deps" => checks::check_deps()?,
             "check-features" => checks::check_features()?,
             "check-lints" => checks::check_lints()?,
             "check-noalloc" => checks::check_noalloc()?,

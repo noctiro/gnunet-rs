@@ -10,7 +10,7 @@ use super::{
 use crate::service::payloads::{Payload, Payloads};
 use alloc::{collections::VecDeque, vec::Vec};
 use core::num::NonZeroUsize;
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_resources::{reclaim_sparse_deque, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_types::Error;
 

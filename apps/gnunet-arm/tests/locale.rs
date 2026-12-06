@@ -1,8 +1,4 @@
 //! Catalog ownership, safe argument reordering and permanent output failure.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare observable translated output and original failure ownership"
-)]
 use gnunet_arm_cli::{
     diagnostics::Selection,
     locale::Locale,

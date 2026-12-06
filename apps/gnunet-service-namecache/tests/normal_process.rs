@@ -3,7 +3,8 @@ use gnunet_service_runtime::local::Stream;
 use std::{
     error::Error,
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Read},
     path::PathBuf,
     time::Duration,
 };
@@ -171,7 +172,7 @@ fn normal_local_cache_lookup_delete_and_parent_stop() -> Result<(), Failure> {
     let config = directory.0.join("namecache service.conf");
     let mut bytes = b"[namecache]\nUNIXPATH = ".to_vec();
     bytes.extend_from_slice(&gnunet_native::os_bytes::encode(path.as_os_str()));
-    bytes.extend_from_slice(b"\n[namecache-rust]\nBACKEND = memory\n[statistics]\nDISABLE = YES\n");
+    bytes.extend_from_slice(b"\nDATABASE = memory\n[statistics]\nDISABLE = YES\n");
     fs::write(&config, bytes)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -201,17 +202,53 @@ fn normal_local_cache_lookup_delete_and_parent_stop() -> Result<(), Failure> {
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
-fn default_file_cache_survives_restart_and_preserves_deletion() -> Result<(), Failure> {
+fn default_sqlite_cache_survives_restart_and_preserves_deletion() -> Result<(), Failure> {
+    persistent_cache_restart(
+        b"",
+        Some(("namecache/sqlite.db", b"SQLite format 3\0")),
+        false,
+    )
+}
+
+#[test]
+fn configured_flat_cache_survives_restart_and_preserves_deletion() -> Result<(), Failure> {
+    persistent_cache_restart(
+        b"DATABASE = flat\n[namecache-flat]\nFILENAME = ${GNUNET_DATA_HOME}/cache/blocks.db\n",
+        Some(("cache/blocks.db", b"GNCF")),
+        true,
+    )
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "requires a private PostgreSQL test database"]
+fn postgres_cache_survives_restart_and_preserves_deletion() -> Result<(), Failure> {
+    let dsn = std::env::var("GNUNET_TEST_POSTGRES_DSN")?;
+    if dsn.chars().any(char::is_control) {
+        return Err("test DSN contains a control character".into());
+    }
+    let settings = format!("DATABASE = postgres\n[namecache-postgres]\nCONFIG = {dsn}\n");
+    persistent_cache_restart(settings.as_bytes(), None, false)
+}
+
+fn persistent_cache_restart(
+    database_settings: &[u8],
+    artifact: Option<(&str, &[u8])>,
+    retains_latest_write: bool,
+) -> Result<(), Failure> {
     let directory = Directory::new()?;
     fs::create_dir(directory.0.join("defaults"))?;
     let path = directory.0.join("ipc");
     let config = directory.0.join("namecache.conf");
     let mut contents = b"[namecache]\nUNIXPATH = ".to_vec();
     contents.extend_from_slice(&gnunet_native::os_bytes::encode(path.as_os_str()));
-    contents.extend_from_slice(b"\n[statistics]\nDISABLE = YES\n[PATHS]\nGNUNET_DATA_HOME = ");
-    contents.extend_from_slice(&gnunet_native::os_bytes::encode(directory.0.as_os_str()));
     contents.push(b'\n');
+    contents.extend_from_slice(database_settings);
+    contents.extend_from_slice(b"[PATHS]\nGNUNET_DATA_HOME = ");
+    contents.extend_from_slice(&gnunet_native::os_bytes::encode(directory.0.as_os_str()));
+    contents.extend_from_slice(b"\n[statistics]\nDISABLE = YES\n");
     fs::write(&config, contents)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -232,16 +269,25 @@ fn default_file_cache_survives_restart_and_preserves_deletion() -> Result<(), Fa
                 client.write_all(&packet(433, rid, &body)?).await?;
                 check(
                     frame(&mut client).await? == packet(434, rid, &1_i32.to_be_bytes())?,
-                    "file CACHE failed",
+                    "persistent CACHE failed",
                 )?;
             }
             drop(client);
             service.stop().await?;
+            if let Some((path, expected_header)) = artifact {
+                let mut header = vec![0; expected_header.len()];
+                fs::File::open(directory.0.join(path))?.read_exact(&mut header)?;
+                check(
+                    header == expected_header,
+                    "unexpected persistent backend format",
+                )?;
+            }
 
             service.start(&directory, &config).await?;
             let mut client = connect(&path, &mut service).await?;
-            let mut expected = stored[104..112].to_vec();
-            expected.extend_from_slice(&stored);
+            let surviving = if retains_latest_write { BLOCK } else { &stored };
+            let mut expected = surviving[104..112].to_vec();
+            expected.extend_from_slice(surviving);
             client.write_all(&packet(431, 3, QUERY)?).await?;
             check(
                 frame(&mut client).await? == packet(432, 3, &expected)?,
@@ -255,7 +301,7 @@ fn default_file_cache_survives_restart_and_preserves_deletion() -> Result<(), Fa
             client.write_all(&packet(1850, 4, QUERY)?).await?;
             check(
                 frame(&mut client).await? == packet(1851, 4, &1_i32.to_be_bytes())?,
-                "file DELETE failed",
+                "persistent DELETE failed",
             )?;
             drop(client);
             service.stop().await?;

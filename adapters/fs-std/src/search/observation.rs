@@ -31,10 +31,6 @@ pub struct Observation<'a> {
     pub observed_at: AbsoluteTime,
 }
 /// Native/search progress or an authenticated block awaiting aggregate admission.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Retaining original inline native progress avoids a fallible allocation after an actual event"
-)]
 pub enum Staged {
     /// `Session::observation` borrows the original authenticated pending frame.
     /// No aggregate result/update graph changes until explicit acceptance.
@@ -48,10 +44,7 @@ pub(super) struct Pending {
     pub(super) observed_at: AbsoluteTime,
     pub(super) incoming: Option<Incoming>,
 }
-impl<'id, F, const KNOWN: usize> Session<'id, F, KNOWN>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+impl<'id, const KNOWN: usize> Session<'id, KNOWN> {
     /// Borrow the one original staged, decoded advertisement. Ordinary pending
     /// resource refusals which have not been authenticated expose no observation.
     #[must_use]

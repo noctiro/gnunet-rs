@@ -117,6 +117,20 @@ mod windows {
         } else {
             ReadyStatus::AcceptRegistered
         };
+        let different = if status == ReadyStatus::AcceptRegistered {
+            ReadyStatus::InitializationFailed
+        } else {
+            ReadyStatus::AcceptRegistered
+        };
+        parent.ready.begin(status)?;
+        check(
+            parent.ready.intent() == Some(status)
+                && matches!(
+                    parent.ready.begin(different),
+                    Err(ReadyFailure::IntentMismatch { .. })
+                ),
+            "ready intent was replaceable before the first write",
+        )?;
         let first = parent.ready.signal(status).await?;
         check(
             first.byte() == status.byte(),
@@ -126,11 +140,6 @@ mod windows {
             parent.ready.signal(status).await? == first,
             "ready resumption changed intent",
         )?;
-        let different = if status == ReadyStatus::AcceptRegistered {
-            ReadyStatus::ServerNotStarted
-        } else {
-            ReadyStatus::AcceptRegistered
-        };
         check(
             matches!(
                 parent.ready.begin(different),

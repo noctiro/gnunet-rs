@@ -3,7 +3,6 @@ use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
 use gnunet_wire::official::AbsoluteTime;
 
 #[test]
-#[expect(clippy::panic_in_result_fn, reason = "Check exact namespace parentage")]
 fn names_share_missing_zones_below_the_nearest_inventory_anchor() -> Result<(), Error> {
     let now = Times {
         mono: MonoInstant::from_micros(1),

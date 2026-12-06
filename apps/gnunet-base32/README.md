@@ -8,7 +8,7 @@ and streaming conversion loop.
 ## Byte format
 
 Output has no added newline or terminator. Decoding accepts lowercase and the
-O/I/L/U aliases supported by the [record codec](../../crates/gnunet-gnsrecord/).
+O/I/L/U aliases supported by the [shared codec](../../crates/gnunet-types/src/base32.rs).
 It rejects whitespace, `=` and invalid trailing lengths. Empty input succeeds.
 Valid encoded lengths modulo 8 are 0, 2, 4, 5 and 7; unused final low bits follow
 the official codec. A single invalid character is rejected.

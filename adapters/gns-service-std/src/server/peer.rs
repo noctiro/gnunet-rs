@@ -1,6 +1,6 @@
 //! Native deadlines and send admission on the original client stream.
 
-use super::{Fault, Limits, Peer, PeerId, Reply};
+use super::{Fault, Limits, Peer, PeerId, Reply, calls};
 use gnunet_resources::try_reserve_bounded_deque;
 use gnunet_service_runtime::{
     connection::Connection,
@@ -121,7 +121,6 @@ impl<'p> Peer<'p> {
         limits: Limits,
     ) -> Result<Self, Fault> {
         Ok(Self {
-            id,
             io: Framed::new(
                 connection,
                 FrameLimits {
@@ -133,9 +132,13 @@ impl<'p> Peer<'p> {
                 },
             )?,
             input: Input::Empty,
-            calls: Default::default(),
+            calls: calls::Owned::new(id),
             output: OutputDeadlines::new(limits.output.frames),
         })
+    }
+
+    pub(super) fn id(&self) -> PeerId<'p> {
+        self.calls.peer()
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {

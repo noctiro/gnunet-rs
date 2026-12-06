@@ -1,15 +1,11 @@
 //! Real caller-owned Unix MQs witness retained cursors, credit and physical loss.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible native tests assert actual original socket effects and retained source identity"
-)]
 use gnunet_cadet_host::{
     Channel, ChannelSlot, Client, EndpointSource, Epoch, Error, Instance, Limits, LossCause,
-    PortSlot, Step, Transmit,
+    PortSlot, Step, Transmit, inspect,
 };
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::cadet::{CLIENT_CHANNEL_BOUNDARY, Request, Response};
+use gnunet_wire::official::cadet::{CLIENT_CHANNEL_BOUNDARY, PeerIdentities, Request, Response};
 use std::{
     error::Error as StdError,
     future::{Future, poll_fn},
@@ -72,6 +68,91 @@ async fn response(stream: &mut UnixStream, response: Response<'_>) -> Result<(),
     }
     Ok(())
 }
+
+#[test]
+fn inspection_preserves_path_entries_and_requires_the_matching_end() -> Result<(), Failure> {
+    runtime()?.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for end in [Response::PathsEnd, Response::PeersEnd] {
+                exercise_path_inspection(end).await?;
+            }
+            Ok(())
+        })
+        .await?
+    })
+}
+
+async fn exercise_path_inspection(end: Response<'_>) -> Result<(), Failure> {
+    let (socket, listener) = Socket::new()?;
+    let peers = [0x55; 6 * 1024];
+    let path = Response::PathInfo {
+        offset: 7,
+        peers: PeerIdentities::from_bytes(&peers)?,
+    };
+    let mut wire = vec![0; path.encoded_len()?];
+    path.encode(&mut wire)?;
+    let mut inspector = inspect::Inspector::new(
+        socket.source(),
+        inspect::Query::Paths([0x45; 32]),
+        inspect::Limits {
+            frame_bytes: wire.len(),
+            io_slice_bytes: 127,
+        },
+    )?;
+    assert!(matches!(
+        inspector.drive(None).await?,
+        inspect::Step::Connected
+    ));
+    let (mut peer, _) = listener.accept().await?;
+    assert!(matches!(
+        inspector.drive(None).await?,
+        inspect::Step::Queued
+    ));
+    assert!(matches!(
+        inspector.drive(None).await?,
+        inspect::Step::Written { complete: true, .. }
+    ));
+    assert!(
+        matches!(Request::decode(&frame(&mut peer).await?)?, Request::GetPath { peer } if peer == [0x45; 32])
+    );
+
+    peer.write_all(&wire).await?;
+    let original = loop {
+        match inspector.drive(None).await? {
+            inspect::Step::Activity => {}
+            inspect::Step::Entry(entry) => break entry,
+            _ => return Err("path inspection did not return the original entry".into()),
+        }
+    };
+    assert_eq!(inspector.report().entries, 1);
+    assert_eq!(inspector.report().terminal, inspect::Terminal::Pending);
+    response(&mut peer, end).await?;
+    let terminal = loop {
+        match inspector.drive(None).await? {
+            inspect::Step::Activity => {}
+            step => break step,
+        }
+    };
+    if matches!(end, Response::PathsEnd) {
+        let inspect::Step::Complete(entry) = terminal else {
+            return Err("the matching END did not complete the path inspection".into());
+        };
+        assert_eq!(entry.response()?, end);
+        assert_eq!(inspector.report().terminal, inspect::Terminal::Complete);
+    } else {
+        let inspect::Step::Interrupted { cause, report } = terminal else {
+            return Err("a different query's END did not interrupt the path inspection".into());
+        };
+        assert!(matches!(cause, Error::Protocol(ProtocolError::Malformed)));
+        assert_eq!(report.terminal, inspect::Terminal::Interrupted);
+        assert_eq!(report.entries, 1);
+    }
+    assert_eq!(inspector.report().entries, 1);
+    assert_eq!(original.bytes(), wire);
+    assert_eq!(original.response()?, path);
+    Ok(())
+}
+
 async fn next<'id>(client: &mut Client<'id, '_>) -> Result<Step<'id>, Error> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

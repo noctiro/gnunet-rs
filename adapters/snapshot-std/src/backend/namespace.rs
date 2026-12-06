@@ -27,6 +27,8 @@ pub enum Namespace {
     TransportTcp,
     /// GNS publication expiration/nonce highwaters; no records or secret keys.
     GnsPublication,
+    /// GNS resolution expiration witnesses, separate from publication state.
+    GnsResolutionExpiry,
 }
 impl Namespace {
     pub(super) const fn uses_object_selection(self) -> bool {
@@ -45,6 +47,7 @@ impl Namespace {
             Self::TransportDv => b"GNUNET-RUST-TRANSPORT-DV-PUBLIC\nversion=1\n",
             Self::TransportTcp => b"GNUNET-RUST-TCP-REPLAY-LEDGER\nversion=2\n",
             Self::GnsPublication => b"GNUNET-RUST-GNS-PUBLICATION-NONCES\nversion=1\n",
+            Self::GnsResolutionExpiry => b"GNUNET-RUST-GNS-RESOLUTION-EXPIRY\nversion=1\n",
         }
     }
     pub(super) const fn mark(self) -> &'static str {
@@ -59,6 +62,7 @@ impl Namespace {
             Self::TransportDv => ".transport-rust-dv-store",
             Self::TransportTcp => ".tcp-rust-replay-store",
             Self::GnsPublication => ".gns-publication-rust-store",
+            Self::GnsResolutionExpiry => ".gns-resolution-expiry-rust-store",
         }
     }
     pub(super) const fn image(self) -> &'static str {
@@ -73,6 +77,7 @@ impl Namespace {
             Self::TransportDv => "transport-dv.snapshot",
             Self::TransportTcp => "tcp-replay.snapshot",
             Self::GnsPublication => "gns-publication.snapshot",
+            Self::GnsResolutionExpiry => "gns-resolution-expiry.snapshot",
         }
     }
     pub(super) const fn lock(self) -> &'static str {
@@ -87,6 +92,7 @@ impl Namespace {
             Self::TransportDv => ".transport-rust-dv.lock",
             Self::TransportTcp => ".tcp-rust-replay.lock",
             Self::GnsPublication => ".gns-publication-rust.lock",
+            Self::GnsResolutionExpiry => ".gns-resolution-expiry-rust.lock",
         }
     }
     pub(super) const fn magic(self) -> &'static [u8; 8] {
@@ -101,6 +107,7 @@ impl Namespace {
             Self::TransportDv => b"GNDVST01",
             Self::TransportTcp => b"GNTCPS02",
             Self::GnsPublication => b"GNGNSP01",
+            Self::GnsResolutionExpiry => b"GNGNSE01",
         }
     }
     pub(super) const fn temporary(self) -> &'static str {
@@ -115,8 +122,10 @@ impl Namespace {
             Self::TransportDv => "transport-dv.pending.",
             Self::TransportTcp => "tcp-replay.pending.",
             Self::GnsPublication => "gns-publication.pending.",
+            Self::GnsResolutionExpiry => "gns-resolution-expiry.pending.",
         }
     }
+    #[cfg(feature = "worker")]
     pub(crate) const fn thread_name(self) -> &'static str {
         match self {
             Self::Identity => "gnunet-identity-store",
@@ -129,6 +138,7 @@ impl Namespace {
             Self::TransportDv => "gnunet-transport-dv-store",
             Self::TransportTcp => "gnunet-tcp-replay-store",
             Self::GnsPublication => "gnunet-gns-nonce",
+            Self::GnsResolutionExpiry => "gnunet-gns-expiry",
         }
     }
 }
@@ -144,6 +154,7 @@ pub(super) fn guard(directory: &Directory, namespace: Namespace) -> Result<(), F
         Namespace::TransportDv,
         Namespace::TransportTcp,
         Namespace::GnsPublication,
+        Namespace::GnsResolutionExpiry,
     ] {
         if other == namespace {
             continue;

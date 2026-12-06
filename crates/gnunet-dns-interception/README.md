@@ -14,7 +14,10 @@ validate questions, records or DNSSEC. The native host validates its transport;
 endpoint, IPv6 scope and reply-route ownership remain outside this core.
 
 `Engine::intercept` accepts that typed query from the original attached source.
-It advances request monitoring, pre-resolution, resolution, post-resolution,
+With `alloc`, `OwnedQuery` also accepts a zeroizing DNS-only buffer.
+`intercept_owned_with` adopts that allocation in heap storage and charges its
+capacity; fixed storage copies the query into its caller-owned lane.
+The engine advances request monitoring, pre-resolution, resolution, post-resolution,
 response monitoring and output. Each phase freezes eligible client allocations,
 visiting the most recently connected client first. Monitoring cannot replace
 bodies. A pre-resolution answer skips remaining providers; a rewritten query

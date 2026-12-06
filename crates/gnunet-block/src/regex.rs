@@ -1,7 +1,7 @@
 //! Defined regex block helper behavior, with explicit safe bounds rejection.
 use crate::{Hash, ReturnValue};
-use gnunet_crypto::hash512;
 use gnunet_types::Error;
+use sha2::{Digest, Sha512};
 fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, Error> {
     let value = bytes.get(offset..offset + 2).ok_or(Error::Truncated)?;
     Ok(u16::from_be_bytes([value[0], value[1]]))
@@ -41,7 +41,7 @@ impl<'a> State<'a> {
     /// The exact proof-byte SHA512, independent of accepting flag and token bytes.
     #[must_use]
     pub fn key(self) -> Hash {
-        hash512(&self.bytes[self.proof_start..self.proof_start + self.proof_len])
+        Sha512::digest(&self.bytes[self.proof_start..self.proof_start + self.proof_len]).into()
     }
     /// Raw network u16 flag, as source ntohs on its int16 field.
     pub fn accepting(self) -> Result<u16, Error> {

@@ -6,15 +6,18 @@
 //! proves this particular range was retrieved; it proves neither the rest of the
 //! file nor future network availability. An elapsed deadline is inconclusive.
 
-use super::{DownloadOptions, Error, Lookup};
+use super::{
+    DownloadOptions, Error, Lookup,
+    lookup::{ReceivedFrame, Reply},
+};
 use crate::{Buffers, Control, Progress};
 use gnunet_client_host::EndpointSource;
 use gnunet_fs::{
     Content,
-    content::{BLOCK_BYTES, Layout, RangeReader, TAG_BYTES, VerifiedRange},
+    content::{BLOCK_BYTES, Layout, MAX_TREE_LEVELS, RangeReader, TAG_BYTES, VerifiedRange},
 };
 use gnunet_types::{AbsoluteTime, Duration, Error as ProtocolError};
-use gnunet_wire::official::fs::{BlockType, Response};
+use gnunet_wire::official::fs::CLIENT_PUT_PREFIX;
 use std::{fmt, ops::Range};
 
 /// Caller policy for a native probe of one explicitly selected leaf ordinal.
@@ -43,8 +46,8 @@ impl From<DownloadOptions> for Options {
         Self {
             max_file_bytes: transfer.limits.max_file_bytes,
             transfer,
-            max_path_blocks: 8,
-            max_encoded_bytes: 8 * (BLOCK_BYTES + TAG_BYTES) as u128,
+            max_path_blocks: u64::from(MAX_TREE_LEVELS),
+            max_encoded_bytes: u128::from(MAX_TREE_LEVELS) * (BLOCK_BYTES + TAG_BYTES) as u128,
         }
     }
 }
@@ -119,7 +122,7 @@ impl Recording {
             .map_err(|_| crate::Error::Limit)?;
         let mut node = layout.leaf(leaf)?;
         loop {
-            let length = super::CLIENT_PUT_PREFIX + node.plaintext_bytes() + TAG_BYTES;
+            let length = CLIENT_PUT_PREFIX + node.encoded_bytes();
             let mut frame = Vec::new();
             frame
                 .try_reserve_exact(length)
@@ -132,12 +135,7 @@ impl Recording {
         self.frames.reverse();
         Ok(())
     }
-    fn capture(&mut self, lookup: &Lookup) -> Result<(), Error> {
-        let frame = lookup
-            .channel
-            .framing()
-            .and_then(|framed| framed.frame())
-            .ok_or(ProtocolError::NotReady)?;
+    fn capture(&mut self, frame: &[u8]) -> Result<(), Error> {
         let slot = self
             .frames
             .get_mut(self.used)
@@ -194,26 +192,15 @@ pub fn revalidate_prefix(
     let mut progress = Progress::default();
     for frame in frames {
         let request = reader.next().ok_or(ProtocolError::Malformed)?;
-        let Response::Put(put) = Response::decode(frame)? else {
-            return Err(ProtocolError::Malformed.into());
-        };
-        let expected = if request.node().level() == 0 {
-            BlockType::DBLOCK
-        } else {
-            BlockType::IBLOCK
-        };
-        if put.block_type != expected
-            || put.block.len() != request.node().plaintext_bytes() + TAG_BYTES
-        {
-            return Err(ProtocolError::Authentication.into());
-        }
+        let reply = Reply::decode(frame)?.ok_or(ProtocolError::Malformed)?;
+        reply.shape().check(request)?;
         // The original pending NodeRef validates query, size, tag and plaintext
         // key before it authenticates the child references or selected data.
-        if let Some(chunk) = reader.open_next(put.block, &mut buffers.block)? {
+        if let Some(chunk) = reader.open_next(reply.block, &mut buffers.block)? {
             progress.plaintext_bytes += chunk.bytes().len() as u64;
         }
         progress.blocks += 1;
-        progress.encoded_bytes += put.block.len() as u128;
+        progress.encoded_bytes += reply.block.len() as u128;
     }
     Ok((progress, reader.completion()))
 }
@@ -228,7 +215,7 @@ struct Snapshot {
     started: Option<AbsoluteTime>,
     last_checked: Option<AbsoluteTime>,
     queries_written: u64,
-    response: Vec<u8>,
+    response: Option<ReceivedFrame>,
     retired: bool,
 }
 impl Snapshot {
@@ -242,20 +229,23 @@ impl Snapshot {
             started: None,
             last_checked: None,
             queries_written: 0,
-            response: Vec::new(),
+            response: None,
             retired: false,
         }
     }
-    fn capture(&mut self, lookup: &Lookup) {
-        self.last_checked = Some(lookup.time.now);
-        self.queries_written = lookup.queries_written;
-        if let Some(frame) = lookup.channel.framing().and_then(|framed| framed.frame()) {
-            // Capacity for the largest admitted raw response was reserved before
-            // constructing the native owner. Preserve actual bytes, not a
-            // reconstructed response or an interpretation of a partial frame.
-            self.response.clear();
-            self.response.extend_from_slice(frame);
+    fn capture(&mut self, lookup: &mut Lookup) {
+        self.last_checked = Some(lookup.now());
+        self.queries_written = lookup.queries_written();
+        // Retain one complete frame outside the bounded receive cursor. The
+        // cursor can reuse the previous frame's allocation within its budget.
+        if let Some(frame) = lookup.take_response()
+            && let Some(ReceivedFrame::Body(previous)) = self.response.replace(frame)
+        {
+            lookup.recycle_frame(previous);
         }
+    }
+    fn response(&self) -> &[u8] {
+        self.response.as_ref().map_or(&[], ReceivedFrame::bytes)
     }
     fn refuse(self, cause: Error) -> Failure {
         Failure {
@@ -324,7 +314,7 @@ impl Observed {
     /// one bounded frame; unrelated delayed replies are routed by Lookup.
     #[must_use]
     pub fn last_response(&self) -> &[u8] {
-        &self.snapshot.response
+        self.snapshot.response()
     }
     /// Actual official search policy used for this observation.
     #[must_use]
@@ -403,7 +393,7 @@ impl Failure {
     /// rejected response if present. Partial bytes never masquerade as a reply.
     #[must_use]
     pub fn last_response(&self) -> &[u8] {
-        &self.detail.snapshot.response
+        self.detail.snapshot.response()
     }
     /// Original official lookup policy, unchanged by retries or cancellation.
     #[must_use]
@@ -442,7 +432,7 @@ fn path(
     let mut encoded = 0u128;
     loop {
         blocks += 1;
-        encoded += (node.plaintext_bytes() + TAG_BYTES) as u128;
+        encoded += node.encoded_bytes() as u128;
         let Some(parent) = node.parent() else {
             break;
         };
@@ -533,13 +523,6 @@ impl Buffers {
         if let Err(cause) = self.reserve_layout(layout) {
             return Err(snapshot.refuse(cause.into()));
         }
-        if snapshot
-            .response
-            .try_reserve_exact(super::CLIENT_PUT_PREFIX + BLOCK_BYTES + TAG_BYTES)
-            .is_err()
-        {
-            return Err(snapshot.refuse(crate::Error::Limit.into()));
-        }
         let mut reader = match RangeReader::new(content, range, &mut self.keys) {
             Ok(reader) => reader,
             Err(cause) => return Err(snapshot.refuse(cause.into())),
@@ -548,7 +531,7 @@ impl Buffers {
             Ok(lookup) => lookup,
             Err(cause) => return Err(snapshot.refuse(cause)),
         };
-        let started = lookup.time.now;
+        let started = lookup.now();
         snapshot.started = Some(started);
         let result = async {
             while let Some(request) = reader.next() {
@@ -556,25 +539,23 @@ impl Buffers {
                 if control(snapshot.progress) == Control::Cancel {
                     return Err(Error::Cancelled(snapshot.progress));
                 }
-                let result = lookup
+                lookup
                     .fetch_controlled(request, snapshot.progress, &mut control)
-                    .await;
-                snapshot.capture(&lookup);
-                result?;
+                    .await?;
                 if control(snapshot.progress) == Control::Cancel {
                     return Err(Error::Cancelled(snapshot.progress));
                 }
-                let bytes = lookup.block()?;
-                let length = bytes.len();
-                if let Some(chunk) = reader.open_next(bytes, &mut self.block)? {
+                let block = lookup.block()?;
+                let length = block.bytes().len();
+                if let Some(chunk) = reader.open_next_hashed(&block, &mut self.block)? {
                     snapshot.progress.plaintext_bytes += chunk.bytes().len() as u64;
                 }
                 snapshot.progress.blocks += 1;
                 snapshot.progress.encoded_bytes += length as u128;
+                snapshot.capture(&mut lookup);
                 if let Some(recording) = recording.as_deref_mut() {
-                    recording.capture(&lookup)?;
+                    recording.capture(snapshot.response())?;
                 }
-                lookup.release();
             }
             if control(snapshot.progress) == Control::Cancel {
                 return Err(Error::Cancelled(snapshot.progress));
@@ -583,11 +564,11 @@ impl Buffers {
             reader.completion().ok_or(ProtocolError::NotReady.into())
         }
         .await;
-        snapshot.capture(&lookup);
-        let finished = lookup.time.now;
+        snapshot.capture(&mut lookup);
+        let finished = lookup.now();
         // Close this exact owner, rather than leave a lookup running in the
         // background or invent an independent cleanup/protocol acknowledgment.
-        lookup.channel.close();
+        lookup.close();
         snapshot.retired = true;
         match result {
             Ok(verified) => Ok(Observed {

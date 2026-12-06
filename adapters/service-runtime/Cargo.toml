@@ -7,27 +7,34 @@ license.workspace = true
 
 [features]
 default = []
+named-pipe = []
+child-stdio = []
+process = ["child-stdio", "nix/process", "tokio/signal"]
+signals = ["tokio/signal"]
 
 [dependencies]
 gnunet-wire = { workspace = true, features = ["shared-frame"] }
 zeroize = { workspace = true, features = ["alloc"] }
 gnunet-native.workspace = true
 gnunet-config.workspace = true
+gnunet-hash.workspace = true
 gnunet-types.workspace = true
-gnunet-crypto.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
-tokio = { workspace = true, features = ["rt", "net", "time", "signal", "io-util", "sync"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync"] }
 socket2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-nix = { workspace = true, features = ["poll", "process", "user"] }
+nix = { workspace = true, features = ["fs", "poll", "user"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 nix = { workspace = true, features = ["socket", "uio"] }
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "freebsd"))'.dependencies]
 gnunet-native = { workspace = true, features = ["socket-io"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+gnunet-native = { workspace = true, features = ["helper-runtime"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "test-util"] }
@@ -39,3 +46,12 @@ workspace = true
 name = "windows_process"
 path = "tests/windows_process.rs"
 harness = false
+required-features = ["process"]
+
+[[test]]
+name = "windows_process_stdio"
+required-features = ["child-stdio"]
+
+[[test]]
+name = "windows_helper_output"
+required-features = ["child-stdio"]

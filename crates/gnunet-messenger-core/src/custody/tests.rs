@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Custody tests check ownership and erasure after fallible writes"
-)]
 
 use super::*;
 
@@ -71,5 +67,27 @@ fn heap_custody_adopts_original_without_copy() -> Result<(), Error> {
     assert_eq!(owned.expose(), b"original");
     assert_eq!(owned.expose().as_ptr(), pointer);
     assert_eq!(owned.capacity(), capacity);
+    let frame = owned.into_frame();
+    assert_eq!(frame.bytes().as_ptr(), pointer);
+    assert_eq!(frame.retained_bytes(), capacity);
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn heap_custody_roundtrip_keeps_only_the_visible_suffix_exposed() -> Result<(), Error> {
+    let frame = FrameBuffer::copy_from(b"original", 4)?.freeze();
+    let pointer = frame.bytes().as_ptr();
+    let capacity = frame.retained_bytes();
+    let mut owned = OwnedBytes::from_frame(frame);
+    assert_eq!(owned.expose(), b"original");
+    assert_eq!(owned.expose().as_ptr(), pointer);
+    assert_eq!(owned.capacity(), capacity);
+    owned.expose_mut()[0] = b'O';
+
+    let frame = owned.into_frame();
+    assert_eq!(frame.bytes(), b"Original");
+    assert_eq!(frame.bytes().as_ptr(), pointer);
+    assert_eq!(frame.retained_bytes(), capacity);
     Ok(())
 }

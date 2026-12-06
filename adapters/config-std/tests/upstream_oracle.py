@@ -284,10 +284,17 @@ def run_receipt(source, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--source", type=Path)
+    mode.add_argument("--print-revision", action="store_true", help="print the required configuration source commit")
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--output", type=Path, help="new evidence directory; also execute and compare the actual Rust trace")
     args = parser.parse_args()
+    if args.print_revision:
+        if args.write or args.output:
+            parser.error("--print-revision does not generate fixtures or evidence")
+        print(PIN)
+        return 0
     source = args.source.resolve()
     if args.output:
         if args.write:

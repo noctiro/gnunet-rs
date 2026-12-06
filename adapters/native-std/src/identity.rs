@@ -481,10 +481,6 @@ pub fn account_sid(name: &OsStr) -> io::Result<Sid> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions inspect real process-token SIDs and locally resolved well-known account names"
-    )]
     use super::*;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Security::{CreateWellKnownSid, LookupAccountSidW, WinLocalSystemSid};

@@ -1,3 +1,4 @@
+use crate::wire::envelope::{HEADER_LEN, MAX_PADDED_MESSAGE_BYTES};
 use core::{fmt, num::NonZeroU64};
 use gnunet_types::Error as Fault;
 /// Caller-owned live identity domain. This nonzero-sized, non-cloneable value
@@ -411,7 +412,7 @@ pub struct Limits {
     pub missing_per_room: usize,
     /// Maximum actual MAC-checked nonce records before explicit capacity refusal.
     pub nonce_per_epoch: usize,
-    /// Maximum admitted signed-frame length, within the official wire bound.
+    /// Maximum admitted raw Messenger message or complete outbound IPC SEND.
     pub frame_bytes: usize,
     /// Maximum retained first-NUL NAME content bytes.
     pub name_bytes: usize,
@@ -436,7 +437,7 @@ impl Default for Limits {
             events: 256,
             missing_per_room: 256,
             nonce_per_epoch: 1024,
-            frame_bytes: 65524,
+            frame_bytes: MAX_PADDED_MESSAGE_BYTES,
             name_bytes: 4096,
             total_bytes: 64 * 1024 * 1024,
             work_per_turn: 64,
@@ -463,8 +464,7 @@ impl Limits {
             self.work_per_turn,
         ];
         if counts.contains(&0)
-            || self.frame_bytes < 176
-            || self.frame_bytes > 65535
+            || !(HEADER_LEN..=gnunet_wire::official::MAX_MESSAGE_SIZE).contains(&self.frame_bytes)
             || self.events < 8
             || self.name_bytes == 0
             || self.name_bytes > self.frame_bytes

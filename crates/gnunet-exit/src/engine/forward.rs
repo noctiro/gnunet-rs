@@ -1,6 +1,6 @@
 //! Actual VPN skeleton→IP forwarding. Endpoint TCP state remains at endpoints.
 use super::*;
-use gnunet_vpn::packet::icmp_error;
+use gnunet_wire::official::vpn::icmp::icmp_error;
 impl Engine<'_> {
     fn pool(&self, family: Family) -> Result<Pool, Error> {
         match family {

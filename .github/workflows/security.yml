@@ -13,14 +13,6 @@ concurrency:
   group: security-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: '0'
-  CARGO_BUILD_JOBS: '2'
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  PYTHONDONTWRITEBYTECODE: '1'
-  PYTHONOPTIMIZE: ''
-
 jobs:
   secrets:
     name: Secret scanning
@@ -50,44 +42,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-      - name: Cache the pinned audit executable
-        id: audit-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/cargo-audit/bin
-          key: cargo-audit-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_AUDIT_VERSION }}
-      - name: Install cargo-audit
-        if: steps.audit-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-audit --version "=$CARGO_AUDIT_VERSION" --locked --no-default-features --root "$RUNNER_TEMP/cargo-audit"
-      - name: Add the audit executable to PATH
-        run: echo "$RUNNER_TEMP/cargo-audit/bin" >> "$GITHUB_PATH"
+      - name: Prepare the fixed RustSec scanner
+        run: |
+          asset="cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION"
+          archive="$RUNNER_TEMP/$asset.tgz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/$asset.tgz" -o "$archive"
+          echo "ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$asset/cargo-audit"
+          echo "$RUNNER_TEMP/$asset" >> "$GITHUB_PATH"
       - name: Audit all source lockfiles
         run: |
-          mkdir -p target/audit
           database="$RUNNER_TEMP/advisory-db"
           git clone --depth 1 https://github.com/RustSec/advisory-db "$database"
-          git -C "$database" rev-parse HEAD > target/audit/database-revision.txt
-          lockfiles="$RUNNER_TEMP/source-lockfiles"
-          git ls-files -z -- Cargo.lock '**/Cargo.lock' > "$lockfiles"
-          test -s "$lockfiles"
-          failed=0
-          while IFS= read -r -d '' lockfile; do
-            report="target/audit/$lockfile.json"
-            mkdir -p "$(dirname "$report")"
-            if cargo audit --db "$database" --no-fetch --file "$lockfile" --json --deny warnings > "$report"; then
-              echo "$lockfile audit passed"
-            else
-              failed=1
-              echo "$lockfile audit failed"
-            fi
-            cat "$report"
-          done < "$lockfiles"
-          exit "$failed"
+          sh tools/ci/cargo-locks.sh audit "$database" target/audit
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: dependency-audit-results
           path: target/audit
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7

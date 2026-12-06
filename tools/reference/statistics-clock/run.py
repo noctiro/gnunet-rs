@@ -16,7 +16,7 @@ from comparison import compare
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT.parents[1]
 sys.path.insert(0, str(TOOLS))
-from rust_toolchain import rust_channel
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 
 
 def digest(path):
@@ -24,7 +24,7 @@ def digest(path):
 
 
 def package_inputs():
-    return {str(p): digest(p) for p in [TOOLS/'rust_toolchain.py', *sorted(ROOT.rglob('*'))] if p.is_file() and '__pycache__' not in p.parts}
+    return {str(p): digest(p) for p in [TOOLCHAIN_SOURCE, *sorted(ROOT.rglob('*'))] if p.is_file() and '__pycache__' not in p.parts}
 
 
 def snapshot(repository):
@@ -60,7 +60,7 @@ def generate(repository, output, toolchain):
     (crate/'tests').mkdir()
     manifest = (ROOT/'templates/Cargo.toml.in').read_text()
     for token, relative in [('CLIENT', 'crates/gnunet-client'), ('TYPES', 'crates/gnunet-types'),
-                            ('WIRE', 'crates/gnunet-wire'), ('CONFIG', 'adapters/config-std'), ('IPC', 'adapters/ipc-unix'),
+                            ('WIRE', 'crates/gnunet-wire'), ('CONFIG', 'adapters/config-std'), ('STATISTICS', 'adapters/statistics-std'),
                             ('RUNTIME', 'adapters/service-runtime'), ('CLIENTHOST', 'adapters/client-std')]:
         manifest = manifest.replace('@'+token+'@', json.dumps(str(repository/relative)))
     if re.search(r'@[A-Z_]+@', manifest):
@@ -73,7 +73,7 @@ def generate(repository, output, toolchain):
     for name in ['lib.rs', 'ports.rs', 'stream.rs', 'connection.rs']:
         shutil.copyfile(ROOT/'templates'/str(name+'.in'), crate/'src'/name)
     shutil.copyfile(ROOT/'templates/clock.rs.in', crate/'tests/clock.rs')
-    source = repository/'adapters/ipc-unix/src/handle.rs'
+    source = repository/'adapters/statistics-std/src/handle.rs'
     prefix = source.read_bytes()
     staged = crate/'src/staged_handle.rs'
     staged.write_bytes(prefix+b'\n'+(ROOT/'driver_tests.rs').read_bytes())
@@ -123,7 +123,7 @@ def main():
                                     'real_ports': ['gnunet-client-host EndpointSource/Endpoint/attempt', 'SharedResolution', 'LiveConfiguration', 'RuntimeClock/Deadline'],
                                     'tool_aliases': ['gnunet_client_host aliases generated facade', 'gnunet_service_runtime aliases generated facade'],
                                     'alias_scope': 'Only generated type bindings; native CLIENT, resolver, clocks and leases execute in real packages. No production source hook.',
-                                    'actual_dependencies': 'Unmodified gnunet-client core, gnunet-config, gnunet-types, gnunet-wire and IpcError from the real IPC package.'}
+                                    'actual_dependencies': 'Unmodified gnunet-client core, gnunet-config, gnunet-types, gnunet-wire and IpcError from gnunet-statistics-host.'}
         assert staged.read_bytes() == prefix+b'\n'+(ROOT/'driver_tests.rs').read_bytes()
         if not args.rust_only:
             command([sys.executable, str(ROOT/'component.py'), '--repository', str(repository), '--source', str(args.source.resolve()),

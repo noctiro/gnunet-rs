@@ -3,7 +3,7 @@ use super::{
     Error, Gateway, GatewayLimits, GatewayReport, PacketSource, RejectedGateway, Requests,
     ResolverJobs, Server, Upstream,
 };
-use crate::core;
+use crate::{core, packet::DNS_PORT};
 use gnunet_types::Error as Fault;
 use tokio::time::Instant;
 
@@ -15,14 +15,14 @@ impl<'id> Gateway<'id> {
     /// Adopt one original application flow into the existing service. Drive the
     /// same gateway after admission; no detached task or new IPC service starts.
     /// Refusal returns the native owner for explicit callback retirement.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     #[expect(
         clippy::result_large_err,
         reason = "Refusal preserves the original native flow without a fallible error allocation"
     )]
     pub fn admit_flow(
         &mut self,
-        flow: gnunet_native::dns_proxy::UdpFlow,
+        flow: gnunet_apple_dns_proxy::UdpFlow,
     ) -> Result<(), crate::packet_source::RejectedFlow> {
         if self.closing {
             return Err(crate::packet_source::RejectedFlow {
@@ -55,7 +55,7 @@ impl<'id> Gateway<'id> {
                 });
             }
         };
-        if let Err(error) = stub.add_dns_sa(std::net::SocketAddr::new(exit, 53)) {
+        if let Err(error) = stub.add_dns_sa(std::net::SocketAddr::new(exit, DNS_PORT)) {
             return Err(RejectedGateway {
                 error: error.into(),
                 server,
@@ -93,17 +93,10 @@ impl<'id> Gateway<'id> {
                 || slot_count != limits.resolver_sockets
                 || stub.is_stopped()
                 || stub.pending_requests() != 0
-                || limits.request_lifetime.is_zero()
-                || limits.request_hard_lifetime < limits.request_lifetime
             {
                 return Err(Fault::InvalidInput.into());
             }
-            for d in [limits.request_lifetime, limits.request_hard_lifetime] {
-                if Instant::now().checked_add(d).is_none() || u64::try_from(d.as_micros()).is_err()
-                {
-                    return Err(Fault::Overflow.into());
-                }
-            }
+            limits.validate(Instant::now().into_std())?;
             let count = server.engine().request_capacity();
             Ok(Parts {
                 jobs: ResolverJobs::new(slot_count)?,

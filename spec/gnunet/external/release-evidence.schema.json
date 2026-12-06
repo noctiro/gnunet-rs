@@ -70,7 +70,7 @@
           "$ref": "#/$defs/digest"
         },
         "exit_code": {
-          "const": 0
+          "type": "integer"
         },
         "loaded_files_after": {
           "additionalProperties": {
@@ -210,6 +210,30 @@
         },
         "schema": {
           "enum": [1, 2]
+        }
+      },
+      "if": {
+        "properties": {
+          "requirement": {"const": "communicator.udp:case:1"},
+          "adapter": {"const": "peer-udp-linux"},
+          "profile": {"enum": ["udp-private-linux-ipv4-peer", "udp-private-linux-ipv6-peer"]},
+          "direction": {"enum": ["C-to-Rust", "Rust-to-C"]}
+        }
+      },
+      "then": {
+        "properties": {
+          "processes": {
+            "items": {
+              "if": {"properties": {"role": {"const": "c-communicator"}}},
+              "then": {"properties": {"exit_code": {"const": 1}}},
+              "else": {"properties": {"exit_code": {"const": 0}}}
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "processes": {"items": {"properties": {"exit_code": {"const": 0}}}}
         }
       },
       "oneOf": [

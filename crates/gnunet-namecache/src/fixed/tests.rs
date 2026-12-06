@@ -8,10 +8,6 @@ const EDKEY: &[u8] =
     include_bytes!("../../../gnunet-gnscrypto/tests/fixtures/edkey_ascii-block.bin");
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "compare exact original ciphertext, IPC results and slot retirement"
-)]
 fn retains_full_width_and_expires_only_before_qualified_time() -> Result<(), Error> {
     let mut ordinary = [0; PKEY.len()];
     let mut wide = std::vec![0; wire::MAX_VALUE_SIZE];

@@ -2,7 +2,7 @@
 mod policy;
 mod rounds;
 use crate::{
-    Failure, NativeFactory, Settings,
+    Failure, IpcFactory, Settings,
     lifecycle::{self, Frontend},
     reporting::Diagnostics,
 };
@@ -50,10 +50,7 @@ pub unsafe fn run_profiler() -> Result<ExitCode, Failure> {
         Options::new(),
         std::env::args_os(),
         &program::Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     )?;
     let prepared = match prepared {
         Preparation::Ready(prepared) => prepared,
@@ -99,7 +96,7 @@ pub unsafe fn run_profiler() -> Result<ExitCode, Failure> {
         .enable_all()
         .build()?
         .block_on(async {
-            lifecycle::run::<NativeFactory>(lifecycle::Inputs {
+            lifecycle::run::<IpcFactory>(lifecycle::Inputs {
                 config,
                 settings,
                 clock: Arc::new(clock),

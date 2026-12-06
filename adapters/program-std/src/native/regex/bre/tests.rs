@@ -1,8 +1,4 @@
 //! Independent fixtures plus native POSIX comparison for the defined shared grammar.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Semantic fixtures compare complete results; operational failures remain fallible"
-)]
 use super::{CharacterClass, Comparison, CompileError, Context, Limits, Program, ResourceLimit};
 use std::{cmp::Ordering, io};
 struct C;

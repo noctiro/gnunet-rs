@@ -9,7 +9,7 @@ mod drive;
 pub(crate) struct Frontier<'a> {
     trigger: Option<Operation<'a>>,
     source: Source<'a>,
-    epoch: native::Epoch<'a>,
+    epoch: ipc::Epoch<'a>,
     pub(crate) span: Span,
     sync: Option<Operation<'a>>,
     sync_view: Option<u64>,
@@ -24,7 +24,7 @@ pub(crate) struct Frontier<'a> {
 impl<'a> Frontier<'a> {
     fn new(
         source: Source<'a>,
-        epoch: native::Epoch<'a>,
+        epoch: ipc::Epoch<'a>,
         span: Span,
         trigger: Option<Operation<'a>>,
     ) -> Self {
@@ -173,7 +173,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         &mut self,
         room: Room<'a>,
         source: Source<'a>,
-        epoch: native::Epoch<'a>,
+        epoch: ipc::Epoch<'a>,
         operation: Operation<'a>,
         span: Span,
         intent: &Intent,

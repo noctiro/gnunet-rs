@@ -37,8 +37,14 @@ pub enum Kind {
 #[derive(Clone, Copy)]
 enum Life {
     Live,
+    Invalidated,
     Complete,
     Lost,
+}
+
+enum InventorySchedule {
+    Reconcile,
+    Periodic(u64),
 }
 struct SourceRow {
     source: Source,
@@ -77,8 +83,10 @@ pub enum NativeState {
     Needed,
     /// Actual original native admission, still no result.
     Pending,
+    /// CACHE accepted the request; the paired public lane still needs readback.
+    Checking,
     /// Public: actual local PUT write boundary, not remote storage. Cache:
-    /// successful original CACHE reply, never mere queue/whole-write progress.
+    /// successful original reply and exact ciphertext readback when required.
     Submitted,
     /// Actual original response failed or local source was lost.
     Failed,
@@ -200,7 +208,9 @@ pub struct Core {
     rows: Vec<Row>,
     bytes: usize,
     cache_enabled: bool,
-    next_inventory: u64,
+    inventory: InventorySchedule,
+    reconcile_requested: bool,
+    synchronized_monitor: Option<Source>,
     minimum_relative: Option<u64>,
     previous_count: u64,
     monitor_minimum: Option<u64>,
@@ -212,7 +222,7 @@ fn reserve<T>(n: usize) -> Result<Vec<T>, Error> {
 }
 impl Core {
     /// Reserve fixed metadata only. No runtime/worker/key/crypto source exists.
-    pub fn new(limits: Limits, cache_enabled: bool, now: u64) -> Result<Self, Error> {
+    pub fn new(limits: Limits, cache_enabled: bool) -> Result<Self, Error> {
         if limits.jobs == 0
             || limits.labels <= limits.jobs
             || limits.window == 0
@@ -238,7 +248,9 @@ impl Core {
             rows: reserve(limits.jobs)?,
             bytes: 0,
             cache_enabled,
-            next_inventory: now,
+            inventory: InventorySchedule::Reconcile,
+            reconcile_requested: false,
+            synchronized_monitor: None,
             minimum_relative: None,
             previous_count: 0,
             monitor_minimum: None,
@@ -271,9 +283,12 @@ impl Core {
         if self
             .sources
             .iter()
-            .any(|s| s.kind == kind && matches!(s.life, Life::Live))
+            .any(|s| s.kind == kind && matches!(s.life, Life::Live | Life::Invalidated))
         {
             return Err(Error::Conflict);
+        }
+        if kind == Kind::Inventory && self.inventory_at(now).is_none_or(|at| at > now) {
+            return Err(Error::NotReady);
         }
         if self.sources.len() >= 4 {
             return Err(Error::Capacity);
@@ -284,6 +299,9 @@ impl Core {
         };
         if kind == Kind::Inventory {
             self.monitor_minimum = None;
+            if core::mem::take(&mut self.reconcile_requested) {
+                self.inventory = InventorySchedule::Reconcile;
+            }
         }
         self.sources.push(SourceRow {
             source,
@@ -296,13 +314,46 @@ impl Core {
         });
         Ok(source)
     }
+    /// Admit the original live monitor's SYNC. Its replacement cannot inherit
+    /// a lost monitor's continuity or the right to finish its inventory.
+    pub fn monitor_synchronized(&mut self, source: Source) -> Result<(), Error> {
+        let i = self.source(source)?;
+        if self.sources[i].kind != Kind::Monitor
+            || !matches!(self.sources[i].life, Life::Live)
+            || self.synchronized_monitor.is_some()
+        {
+            return Err(Error::Stale);
+        }
+        self.synchronized_monitor = Some(source);
+        Ok(())
+    }
     /// A real original source was physically lost/stopped. This requires no
-    /// fabricated clock sample; legitimate actual END uses source_finished.
+    /// clock sample. Monitor loss invalidates a still-open inventory until its
+    /// own close and requires a fresh one after the replacement monitor's SYNC.
     pub fn source_lost(&mut self, source: Source) -> Result<(), Error> {
         let i = self.source(source)?;
+        if !matches!(self.sources[i].life, Life::Live | Life::Invalidated) {
+            return Err(Error::Stale);
+        }
+        let monitor_lost = self.sources[i].kind == Kind::Monitor;
         self.sources[i].life = Life::Lost;
+        if monitor_lost {
+            self.synchronized_monitor = None;
+            self.inventory = InventorySchedule::Reconcile;
+            for source in &mut self.sources {
+                if source.kind == Kind::Inventory && matches!(source.life, Life::Live) {
+                    source.life = Life::Invalidated;
+                }
+            }
+        }
         for row in &mut self.rows {
-            if row.source == source {
+            if row.source == source
+                || (monitor_lost
+                    && self
+                        .sources
+                        .iter()
+                        .any(|s| s.source == row.source && s.kind == Kind::Inventory))
+            {
                 row.superseded = true;
             }
         }
@@ -312,42 +363,35 @@ impl Core {
     }
     /// Actual iterator END retains its legitimate in-flight snapshot jobs. Lost
     /// sources cancel their old jobs; no fresh source can complete old tokens.
-    pub fn source_finished(
-        &mut self,
-        source: Source,
-        complete: bool,
-        now: u64,
-    ) -> Result<(), Error> {
+    pub fn inventory_finished(&mut self, source: Source, now: u64) -> Result<(), Error> {
         let i = self.source(source)?;
-        self.sources[i].life = if complete { Life::Complete } else { Life::Lost };
-        if !complete {
-            for row in &mut self.rows {
-                if row.source == source {
-                    row.superseded = true;
-                }
-            }
-        } else if self.sources[i].kind == Kind::Inventory {
-            let minimum = match (self.sources[i].minimum, self.monitor_minimum) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            let period = minimum
-                .map_or(self.limits.window, |v| (v / 4).min(self.limits.window))
-                .max(self.limits.minimum_delay);
-            self.minimum_relative = minimum;
-            self.previous_count = self.sources[i].seen;
-            self.next_inventory = self.sources[i]
-                .started
-                .saturating_add(period)
-                .max(now.saturating_add(self.limits.minimum_delay));
+        let row = &mut self.sources[i];
+        if row.kind != Kind::Inventory || !matches!(row.life, Life::Live) {
+            return Err(Error::Stale);
         }
+        row.life = Life::Complete;
+        let minimum = match (row.minimum, self.monitor_minimum) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let period = minimum
+            .map_or(self.limits.window, |v| (v / 4).min(self.limits.window))
+            .max(self.limits.minimum_delay);
+        self.minimum_relative = minimum;
+        self.previous_count = row.seen;
+        self.inventory = InventorySchedule::Periodic(
+            row.started
+                .saturating_add(period)
+                .max(now.saturating_add(self.limits.minimum_delay)),
+        );
         self.collect_sources();
         self.collect_versions();
         Ok(())
     }
     fn collect_sources(&mut self) {
         self.sources.retain(|s| {
-            matches!(s.life, Life::Live) || self.rows.iter().any(|r| r.source == s.source)
+            matches!(s.life, Life::Live | Life::Invalidated)
+                || self.rows.iter().any(|r| r.source == s.source)
         });
     }
     /// Admit one original source update. No selected worker material still
@@ -478,9 +522,9 @@ impl Core {
 
                 self.sources[s].minimum = Some(self.sources[s].minimum.map_or(v, |old| old.min(v)));
                 self.minimum_relative = Some(self.minimum_relative.map_or(v, |old| old.min(v)));
-                self.next_inventory = self
-                    .next_inventory
-                    .min(now.saturating_add((v / 4).max(self.limits.minimum_delay)));
+                if let InventorySchedule::Periodic(at) = &mut self.inventory {
+                    *at = (*at).min(now.saturating_add((v / 4).max(self.limits.minimum_delay)));
+                }
             }
             self.rows.push(Row {
                 job: job.ok_or(Error::Conflict)?,
@@ -556,6 +600,9 @@ impl Core {
         self.versions.clear();
         self.sources.clear();
         self.bytes = 0;
+        self.synchronized_monitor = None;
+        self.inventory = InventorySchedule::Reconcile;
+        self.reconcile_requested = false;
     }
     /// Bounded per-record publication pacing for full-inventory work. Monitor
     /// changes are urgent and need not wait behind that background pace.
@@ -574,9 +621,35 @@ impl Core {
     pub fn next_deadline(&self) -> Option<u64> {
         self.rows.iter().map(|r| r.until).min()
     }
-    /// Earliest real full-inventory start, shortened by relative lifetime/4.
-    pub const fn inventory_at(&self) -> u64 {
-        self.next_inventory
+    /// Request a fresh inventory after the current iterator retires.
+    /// Repeated requests coalesce and leave the current iterator's pacing intact.
+    /// The host controls any dependency backoff before admitting the next iterator.
+    pub fn request_reconciliation(&mut self) {
+        self.reconcile_requested = true;
+    }
+    /// Earliest full inventory start under the synchronized monitor. Start a
+    /// recovery pass immediately; pace ordinary rounds by relative lifetime/4.
+    pub fn inventory_at(&self, now: u64) -> Option<u64> {
+        self.synchronized_monitor?;
+        if self
+            .sources
+            .iter()
+            .any(|s| s.kind == Kind::Inventory && matches!(s.life, Life::Live | Life::Invalidated))
+        {
+            return None;
+        }
+        if self.reconcile_requested {
+            return Some(now);
+        }
+        Some(match self.inventory {
+            InventorySchedule::Reconcile => now,
+            InventorySchedule::Periodic(at) => at,
+        })
+    }
+    /// Pace ordinary inventory batches; initial and recovery passes use their
+    /// existing credit and resource limits without an additional delay.
+    pub fn inventory_credit_delay(&self) -> Option<u64> {
+        matches!(self.inventory, InventorySchedule::Periodic(_)).then(|| self.publication_delay())
     }
     /// Actual active full iterator, excluding completed/lost original sources.
     pub fn inventory_live(&self) -> bool {
@@ -727,7 +800,7 @@ impl Core {
     /// Select only lanes that can presently accept original work. A saturated
     /// public provider cannot hide local-cache work or retirement. When a job
     /// has a distinct full PRIVATE set and local caching is enabled, its public
-    /// lane depends on the successful original CACHE result for that same job.
+    /// lane depends on reading back the exact local ciphertext for that job.
     pub fn next_work_ready(
         &mut self,
         now: u64,
@@ -755,7 +828,7 @@ impl Core {
                     && row.cache == NativeState::Failed
                     && row.public == NativeState::Needed
                 {
-                    // No successful CACHE result covers the full local version.
+                    // The cache did not confirm the full local version.
                     // Publishing its public projection could replace valid private data
                     // from the previous local version. Retire without a PUT.
                     row.public = NativeState::Failed;
@@ -845,17 +918,10 @@ impl Core {
         *state = NativeState::Pending;
         Ok(())
     }
-    /// Actual result of the original native PUT/cache operation. Submitted only
-    /// means a real public PUT local-write boundary or a successful original
-    /// CACHE result, respectively. Queue/write progress cannot complete CACHE.
-    /// Neither lane proves remote durable storage.
-    pub fn native_done(&mut self, job: Job, public: bool, success: bool) -> Result<(), Error> {
+    /// Settle the original public PUT at its local write boundary or on loss.
+    pub fn public_done(&mut self, job: Job, success: bool) -> Result<(), Error> {
         let i = self.row(job)?;
-        let state = if public {
-            &mut self.rows[i].public
-        } else {
-            &mut self.rows[i].cache
-        };
+        let state = &mut self.rows[i].public;
         if *state != NativeState::Pending {
             return Err(Error::Stale);
         }
@@ -864,6 +930,55 @@ impl Core {
         } else {
             NativeState::Failed
         };
+        Ok(())
+    }
+    /// Apply an actual success reply to CACHE. A returned query must be looked
+    /// up on the original connection before a paired private job can publish.
+    pub fn cache_stored(&mut self, job: Job) -> Result<Option<[u8; 64]>, Error> {
+        let i = self.row(job)?;
+        let row = &mut self.rows[i];
+        if row.cache != NativeState::Pending || row.superseded {
+            return Err(Error::Stale);
+        }
+        let sealed = row.sealed.as_ref().ok_or(Error::Conflict)?;
+        if sealed.requires_private_cache() && row.public == NativeState::Needed {
+            let local = sealed.local().ok_or(Error::Conflict)?;
+            row.cache = NativeState::Checking;
+            Ok(Some(*local.query()))
+        } else {
+            row.cache = NativeState::Submitted;
+            Ok(None)
+        }
+    }
+    /// Compare the authenticated lookup reply with the retained original bytes.
+    /// A hit proves only what this NAMECACHE returned at lookup time.
+    pub fn cache_readback(&mut self, job: Job, bytes: Option<&[u8]>) -> Result<bool, Error> {
+        let i = self.row(job)?;
+        let row = &mut self.rows[i];
+        if row.cache != NativeState::Checking || row.superseded {
+            return Err(Error::Stale);
+        }
+        let local = row
+            .sealed
+            .as_ref()
+            .and_then(Sealed::local)
+            .ok_or(Error::Conflict)?;
+        let matched = bytes == Some(local.bytes());
+        row.cache = if matched {
+            NativeState::Submitted
+        } else {
+            NativeState::Failed
+        };
+        Ok(matched)
+    }
+    /// The original CACHE or its required readback failed or was retired.
+    pub fn cache_failed(&mut self, job: Job) -> Result<(), Error> {
+        let i = self.row(job)?;
+        let state = &mut self.rows[i].cache;
+        if !matches!(*state, NativeState::Pending | NativeState::Checking) {
+            return Err(Error::Stale);
+        }
+        *state = NativeState::Failed;
         Ok(())
     }
     /// Acknowledge real original native retirement only after the host has
@@ -891,7 +1006,10 @@ impl Core {
         let i = self.row(job)?;
         if self.rows[i].seal == SealState::Running
             || self.rows[i].public == NativeState::Pending
-            || self.rows[i].cache == NativeState::Pending
+            || matches!(
+                self.rows[i].cache,
+                NativeState::Pending | NativeState::Checking
+            )
         {
             return Err(Error::WouldBlock);
         }

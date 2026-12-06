@@ -1,0 +1,21 @@
+[package]
+name = "gnunet-transport-ipc-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[features]
+default = []
+[dependencies]
+gnunet-transport = { workspace = true, features = ["alloc"] }
+gnunet-types.workspace = true
+gnunet-wire.workspace = true
+gnunet-hello = { workspace = true, features = ["alloc"] }
+gnunet-resources = { workspace = true, features = ["alloc"] }
+gnunet-service-runtime.workspace = true
+tokio = { workspace = true, features = ["time"] }
+[dev-dependencies]
+gnunet-eddsa.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
+[lints]
+workspace = true

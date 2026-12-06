@@ -36,8 +36,8 @@ Create any intermediate directories with trusted ownership before startup.
 ```
 
 Select `peer_mode: "listening"` to enable listeners. Set either a numeric
-`tcp_bind` or a nonzero `tcp_dual_stack` port and set a numeric `udp4_bind`
-address. You can also set `udp6_bind`, explicit `dns_servers` endpoints and
+`tcp_bind` or a nonzero `tcp_dual_stack` port, and one or both numeric UDP binds
+(`udp4_bind` and `udp6_bind`). You can also set explicit `dns_servers` endpoints and
 immutable `config_file` and `bootstrap_data_directory` paths below `/etc/`.
 Omitting `dns_servers` or leaving it empty disables upstream DNS. Install
 configuration and trusted bootstrap assets in the product image.
@@ -57,7 +57,8 @@ OpenHarmony Lite init loads the fragment before boot jobs start. Its
 mode `0700`, then starts the node with `--require-storage-mount /storage`.
 Startup requires both directories to belong to the actual `/storage` mount
 before opening the peer identity or journals. The stock board configuration
-supplies TCP, UDP and Unix sockets. The staged service requests no capabilities.
+supplies TCP, UDP and Unix sockets. The node supports NAT discovery and is
+built without raw ICMP helper supervision. The staged service requests no capabilities.
 [Taurus fstab](https://github.com/openharmony/vendor_hisilicon/blob/master/hispark_taurus_linux/init_configs/etc/fstab) ·
 [Lite init and boot phases](https://github.com/openharmony/startup_init/blob/master/services/init/lite/init.c) ·
 [Taurus kernel profile](https://github.com/openharmony/kernel_linux_config/blob/master/linux-5.10/arch/arm/configs/hispark_taurus_small_defconfig)

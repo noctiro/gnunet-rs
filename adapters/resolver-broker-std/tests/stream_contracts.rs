@@ -1,13 +1,8 @@
 //! Original resolver streams, authority, FIFO and cancellation contracts.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual owned stream and original request assertions"
-)]
-#[path = "../../ipc-unix/tests/support/clock_source.rs"]
-pub mod clock_source;
+use gnunet_test_fixtures::clock;
 #[path = "support/assertions.rs"]
 mod support;
-use clock_source::Adjustable;
+use clock::AdjustableClock as Adjustable;
 use gnunet_client::resolver::{RESPONSE_LEN, Reply as WireReply, Request};
 use gnunet_client_host::ConnectError;
 use gnunet_config::Configuration;

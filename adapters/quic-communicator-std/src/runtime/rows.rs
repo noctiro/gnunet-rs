@@ -1,6 +1,9 @@
 //! Packed connections and their live TRANSPORT queue and callback identities.
-use super::{AdmissionCredit, Id, Instant, PackedSlot, Protocol, Role, Sending, SocketAddr};
-use crate::application::{FrameId, LinkSlot};
+use super::{AdmissionCredit, DriverId, Instant, PackedSlot, Protocol, Role, Sending};
+use crate::{
+    application::{FrameId, LinkSlot},
+    endpoint::ConnectionRoute,
+};
 use gnunet_resources::PackedSlots;
 use gnunet_service_runtime::readiness::ReadySlots;
 use std::{num::NonZeroU32, task::Waker};
@@ -8,11 +11,13 @@ use std::{num::NonZeroU32, task::Waker};
 mod index;
 mod poll;
 mod publication;
+mod routes;
 mod schedule;
 #[cfg(all(test, feature = "fresh-tls"))]
 mod tests;
 use index::{FlowId, Index};
 use publication::{Publications, Wait};
+use routes::Routes;
 use schedule::{Mutation, Schedule};
 
 pub(super) struct Incoming<'id> {
@@ -68,9 +73,9 @@ pub(super) struct Row<'id> {
     id: u32,
     pub(super) mtu: u32,
     pub(super) network: u32,
-    pub(super) driver: Id,
+    pub(super) driver: DriverId,
     connection: ConnectionPhase,
-    pub(super) remote: SocketAddr,
+    route: ConnectionRoute,
     peer: Peer,
     pub(super) advertised: bool,
     pub(super) queue_written: bool,
@@ -156,6 +161,7 @@ pub(super) struct Rows<'id> {
     packed: PackedSlots<Row<'id>>,
     queues: Index<u32>,
     flows: Index<FlowId>,
+    routes: Routes,
     next_queue: u32,
     next_flow: u64,
     ready: ReadySlots,
@@ -169,6 +175,7 @@ impl<'id> Rows<'id> {
             packed: PackedSlots::new(limit)?,
             queues: Index::new(),
             flows: Index::new(),
+            routes: Routes::new(),
             next_queue: 0,
             next_flow: 0,
             ready: ReadySlots::new(limit)?,
@@ -177,30 +184,52 @@ impl<'id> Rows<'id> {
         })
     }
 
-    pub(super) fn reserve_slot(&mut self) -> Result<(), Protocol> {
+    pub(super) fn reserve_create(&mut self, route: ConnectionRoute) -> Result<(), Protocol> {
+        // A CREATE repeats an original route only on the same local listener.
+        if self.routes.contains(route) {
+            return Err(Protocol::Conflict);
+        }
+        self.reserve_row(true)
+    }
+
+    pub(super) fn reserve_accept(&mut self, route: ConnectionRoute) -> Result<(), Protocol> {
+        // Independently accepted CIDs can share one route.
+        self.reserve_row(!self.routes.contains(route))
+    }
+
+    fn reserve_row(&mut self, new_route: bool) -> Result<(), Protocol> {
+        self.next_queue_id()?;
         let slot = self.packed.reserve_slot()?;
         self.queues.reserve()?;
+        if new_route {
+            self.routes.reserve()?;
+        }
         self.schedule.reserve(slot, self.packed.limit())?;
         self.ready.reserve(slot.offset())
     }
 
-    fn insert_reserved(
-        &mut self,
-        build: impl FnOnce(u32, Waker) -> Row<'id>,
-    ) -> Result<(), Protocol> {
-        // The native wake ticket stays fixed through a local MQ rekey.
-        let id = self
-            .next_queue
+    fn next_queue_id(&self) -> Result<NonZeroU32, Protocol> {
+        self.next_queue
             .checked_add(1)
             .and_then(NonZeroU32::new)
-            .ok_or(Protocol::Overflow)?;
-        let binding = self.queues.prepare(id.get())?;
-        let slot = self.packed.insert_reserved_with(|slot| {
-            Ok::<_, Protocol>(build(id.get(), self.ready.install(slot.offset())?))
-        })?;
-        binding.insert(slot);
-        self.schedule
-            .observe(slot, self.packed.get(slot).ok_or(Protocol::Stale)?);
+            .ok_or(Protocol::Overflow)
+    }
+
+    fn insert_reserved(
+        &mut self,
+        route: ConnectionRoute,
+        build: impl FnOnce(u32, Waker, ConnectionRoute) -> Row<'id>,
+    ) -> Result<(), Protocol> {
+        // The native wake ticket stays fixed through a local MQ rekey.
+        let id = self.next_queue_id()?;
+        let binding = self.queues.reserved_vacancy(id.get())?;
+        let claim = self.routes.prepare(route)?;
+        let entry = self.packed.reserved_entry()?;
+        let slot = entry.slot();
+        let row = build(id.get(), self.ready.install(slot.offset())?, route);
+        self.schedule.observe(slot, &row);
+        binding.insert(entry.insert(row));
+        claim.commit();
         self.next_queue = id.get();
         Ok(())
     }
@@ -288,6 +317,7 @@ impl<'id> Rows<'id> {
         if let Some(incoming) = row.incoming() {
             self.flows.remove(incoming.id, slot);
         }
+        self.routes.retire(row.route);
         Some(row)
     }
 
@@ -295,6 +325,7 @@ impl<'id> Rows<'id> {
         self.packed.reclaim_sparse_capacity();
         self.queues.reclaim();
         self.flows.reclaim();
+        self.routes.reclaim();
         self.schedule.reclaim(self.packed.extent());
     }
 
@@ -303,6 +334,7 @@ impl<'id> Rows<'id> {
         self.packed.clear();
         self.queues.clear();
         self.flows.clear();
+        self.routes.clear();
         self.schedule.clear();
     }
 

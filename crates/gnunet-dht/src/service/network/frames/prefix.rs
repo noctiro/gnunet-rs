@@ -1,7 +1,7 @@
 //! Owned split prefixes with an optional pending sender signature.
 
 use alloc::vec::Vec;
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 use gnunet_wire::official::{AbsoluteTime, dht::Path};
 

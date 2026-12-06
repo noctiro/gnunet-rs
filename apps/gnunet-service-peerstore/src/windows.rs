@@ -1,35 +1,15 @@
 //! Windows identity, activation and parent readiness around the shared service.
-use super::{Failure, control::Control, finish, foreground, hellos, reporting, settings};
+use super::{Failure, control::Control, finish, foreground, reporting, settings, storage};
 use gnunet_program_host::{
     logging::Logger,
-    program::Environment,
+    program::{Environment, PreparationIo},
     reporting::Reporter,
     service::{self, Preparation},
     shared_clock::SharedClock,
 };
 use gnunet_service_runtime::{Activation, BoundListeners};
 use gnunet_service_startup::{ParentRole, ReadyStatus};
-use std::{fmt, io, time::Duration};
-
-#[derive(Debug)]
-struct ReadinessFailure {
-    original: Failure,
-    notification: Failure,
-}
-impl fmt::Display for ReadinessFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "PEERSTORE startup: {}; independent failure notification: {}",
-            self.original, self.notification
-        )
-    }
-}
-impl std::error::Error for ReadinessFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.original.as_ref())
-    }
-}
+use std::io;
 
 pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
     #[expect(
@@ -45,10 +25,7 @@ pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -126,17 +103,9 @@ pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
             let _entered = runtime.enter();
             Control::new(parent)?
         };
-        gnunet_service_runtime::private_parents(&settings.directory)?;
-        let mut wal =
-            gnunet_peerstore_host::backend::Wal::open(&settings.directory, settings.backend)?;
-        hellos::import_hellos(
-            &mut wal,
-            settings.hellos.as_ref(),
-            gnunet_service_runtime::clock::RuntimeClock::sample(&clock)?.now,
-            &diagnostics,
-        )?;
+        let storage = storage::open(&settings, &clock, &diagnostics)?;
         runtime.block_on(foreground::before_start(&mut control, &diagnostics))?;
-        let mut worker = gnunet_peerstore_host::worker::Worker::start(wal, settings.worker)?;
+        let mut worker = gnunet_peerstore_host::worker::Worker::start(storage, settings.worker)?;
         runtime.block_on(async {
             let result = foreground::run(
                 foreground::Inputs {
@@ -174,39 +143,6 @@ pub(super) fn run() -> Result<std::process::ExitCode, Failure> {
         })
     })();
     let result = service::retain_diagnostic(result, reports.take_error());
-    let result = match result {
-        Err(original) => {
-            if let Some(writer) = ready.as_mut().filter(|writer| writer.intent().is_none()) {
-                let notice = runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        writer
-                            .signal(ReadyStatus::InitializationFailed)
-                            .await
-                            .map(|_| ())
-                            .map_err(|error| Box::new(error) as Failure)
-                    })
-                    .await
-                });
-                let notification = match notice {
-                    Ok(result) => result,
-                    Err(_) => Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "PEERSTORE failure notification deadline",
-                    )
-                    .into()),
-                };
-                match notification {
-                    Ok(()) => Err(original),
-                    Err(notification) => Err(Box::new(ReadinessFailure {
-                        original,
-                        notification,
-                    }) as Failure),
-                }
-            } else {
-                Err(original)
-            }
-        }
-        Ok(()) => Ok(()),
-    };
+    let result = runtime.block_on(service::finish_startup(result, ready));
     finish(result, &reports)
 }

@@ -1,32 +1,47 @@
-import argparse,hashlib,json,pathlib,shlex,subprocess
+import argparse,json,pathlib,shlex,subprocess,sys
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
+from build_reference import REVISION, sha256 as sha
 parser=argparse.ArgumentParser(description="Run safe actual normal-C DNSPARSER observations, without network I/O.")
 for key in ('source','build','library','idn2-library','output'):parser.add_argument('--'+key,type=pathlib.Path,required=True)
 args=parser.parse_args();out=args.output.resolve();out.mkdir(parents=True,exist_ok=False)
 src=args.source.resolve();build=args.build.resolve()
-probe=pathlib.Path(__file__).resolve().parent/'parser_probe.c' 
+probe=pathlib.Path(__file__).resolve().with_name('parser_probe.c')
 commands=[];observations=[]
-sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 source_names=['src/lib/util/dnsparser.c','src/lib/util/dnsstub.c','src/include/gnunet_dnsparser_lib.h','src/include/gnunet_dnsstub_lib.h','src/include/gnunet_tun_lib.h','src/include/gnunet_time_lib.h','src/lib/util/time.c']
 source_hashes={p:sha(src/p) for p in source_names}
 lib=args.library.resolve();libhash=sha(lib)
+idn=args.idn2_library.resolve();idnhash=sha(idn)
 def command(argv,cwd=None):
- p=subprocess.run(list(map(str,argv)),cwd=cwd,capture_output=True,text=True,errors='backslashreplace');item={'argv':list(map(str,argv)),'cwd':str(cwd) if cwd else None,'exit_code':p.returncode,'stdout':p.stdout,'stderr':p.stderr};commands.append(item);assert p.returncode==0,item;return p.stdout
-assert command(['git','-C',src,'rev-parse','HEAD']).strip()=='346358e26d4dcc2dc4f51bef5d52dca29c7d8165'
-assert not command(['git','-C',src,'status','--porcelain','--untracked-files=no']).strip()
+ p=subprocess.run(list(map(str,argv)),cwd=cwd,capture_output=True,text=True,errors='backslashreplace')
+ commands.append({'argv':list(map(str,argv)),'cwd':str(cwd) if cwd else None,'exit_code':p.returncode,'stdout':p.stdout,'stderr':p.stderr})
+ p.check_returncode()
+ return p.stdout
+revision=command(['git','-C',src,'rev-parse','HEAD']).strip()
+if revision!=REVISION or command(['git','-C',src,'status','--porcelain','--untracked-files=no']).strip():
+ raise ValueError('DNS observer requires a clean checkout of the pinned reference')
 unit=next(e for e in json.loads((build/'compile_commands.json').read_text()) if e['file'].endswith('/dnsparser.c'))
 raw=shlex.split(unit['command']);flags=[];i=0
 while i<len(raw):
  if raw[i] in ('-o','-MQ','-MF'):i+=2;continue
  if raw[i] in ('-MD','-c') or raw[i]==unit['file']:i+=1;continue
  flags.append(raw[i]);i+=1
-macros=command([*flags,'-E','-dM',unit['file']],cwd=build);assert '#define HAVE_LIBIDN2 1' in macros;assert '#define NDEBUG' not in macros
+if (build/unit['file']).resolve()!=src/'src/lib/util/dnsparser.c':
+ raise ValueError('DNS compile command does not reference the selected source')
+macros=command([*flags,'-E','-dM',unit['file']],cwd=build)
+if '#define HAVE_LIBIDN2 1' not in macros.splitlines() or '#define NDEBUG' in macros:
+ raise ValueError('DNS observer requires libidn2 and enabled C assertions')
 (out/'preprocessor.txt').write_text(macros)
-assert (build/unit['file']).resolve()==src/'src/lib/util/dnsparser.c'
-driver=out/'parser-probe';command([*flags,probe,'-L'+str(lib.parent),'-Wl,-rpath,'+str(lib.parent),'-lgnunetutil',str(args.idn2_library.resolve()),'-o',driver],cwd=build)
+driver=out/'parser-probe';command([*flags,probe,'-L'+str(lib.parent),'-Wl,-rpath,'+str(lib.parent),lib,idn,'-o',driver],cwd=build)
 (out/'compile-flags.json').write_text(json.dumps({'build':str(build),'flags':flags,'library':str(lib)},indent=2)+'\n')
-symbols=command(['nm','-gU',lib]);exports=sorted(line.split()[-1].lstrip('_') for line in symbols.splitlines() if 'GNUNET_DNSPARSER_' in line or 'GNUNET_DNSSTUB_' in line)
-assert len([s for s in exports if s.startswith('GNUNET_DNSPARSER_')])==34
-assert len([s for s in exports if s.startswith('GNUNET_DNSSTUB_')])==7
+symbols=command(['nm','-g','-P',lib])
+exports=[]
+for line in symbols.splitlines():
+ fields=line.split()
+ if len(fields)>=2 and fields[1]=='T' and fields[0].lstrip('_').startswith(('GNUNET_DNSPARSER_','GNUNET_DNSSTUB_')):
+  exports.append(fields[0].lstrip('_'))
+exports.sort()
+if sum(s.startswith('GNUNET_DNSPARSER_') for s in exports)!=34 or sum(s.startswith('GNUNET_DNSSTUB_') for s in exports)!=7:
+ raise ValueError('DNS parser/stub exported functions differ from the reviewed reference')
 corpus=out/'parser-inputs';corpus.mkdir(exist_ok=True)
 def observe(name,mode,data=None,*args):
  argv=[driver,mode]
@@ -63,6 +78,7 @@ for cap in [12,20,29,30,45]:observe('pack-two-query-cap-'+str(cap),'pack',None,0
 header=lambda q,a,ns=0,ad=0:b'\x12\x34\xff\xff'+q.to_bytes(2,'big')+a.to_bytes(2,'big')+ns.to_bytes(2,'big')+ad.to_bytes(2,'big')
 q=plain+b'\0\1\0\1';raw=rr(65000,b'xyz')
 for name,packet in [('empty',header(0,0)),('one-query',header(1,0)+q),('all-sections',header(1,1,1,1)+q+raw+raw+raw),('trailing',header(0,0)+b'trailing'),('short-counted-query',header(1,0)),('short-header',b'\0'*11),('uri-roundtrip',header(0,1)+rr(256,typed['uri']))]:observe('packet-'+name,'packet',packet,0)
-assert libhash==sha(lib);assert source_hashes=={p:sha(src/p) for p in source_names}
-result={'status':'observed','source_revision':'346358e26d4dcc2dc4f51bef5d52dca29c7d8165','source_inputs':source_hashes,'source_and_library_unchanged':True,'library':{'path':str(lib),'sha256':libhash},'idna_library':{'path':str(args.idn2_library.resolve()),'sha256':sha(pathlib.Path(str(args.idn2_library.resolve())))},'compile_unit':unit,'preprocessor_sha256':sha(out/'preprocessor.txt'),'exports':exports,'driver_source_sha256':sha(probe),'driver_sha256':sha(driver),'observations':observations,'commands':commands,'limitations':['No network APIs invoked in this parser probe.','Positive CERT parse_record path is deliberately excluded because source falls through to raw copy after parse_cert consumed input, creating a known out-of-bounds risk. Low-level CERT parser/builder/copy/free are exercised safely.','Packet maxima below 12 and query capacities below 4 are excluded because upstream writes/asserts outside that domain.','URI boundary-overrun cases and dangling/malformed C pointers are not executed; source findings are separate from observations.']}
+if libhash!=sha(lib) or idnhash!=sha(idn) or source_hashes!={p:sha(src/p) for p in source_names}:
+ raise ValueError('DNS probe source or libraries changed during observation')
+result={'status':'observed','source_revision':revision,'source_inputs':source_hashes,'source_and_library_unchanged':True,'library':{'path':str(lib),'sha256':libhash},'idna_library':{'path':str(idn),'sha256':idnhash},'compile_unit':unit,'preprocessor_sha256':sha(out/'preprocessor.txt'),'exports':exports,'driver_source_sha256':sha(probe),'driver_sha256':sha(driver),'observations':observations,'commands':commands,'limitations':['No network APIs invoked in this parser probe.','Positive CERT parse_record path is deliberately excluded because source falls through to raw copy after parse_cert consumed input, creating a known out-of-bounds risk. Low-level CERT parser/builder/copy/free are exercised safely.','Packet maxima below 12 and query capacities below 4 are excluded because upstream writes/asserts outside that domain.','URI boundary-overrun cases and dangling/malformed C pointers are not executed; source findings are separate from observations.']}
 (out/'parser-result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({'status':'observed','cases':len(observations),'out':str(out/'parser-result.json')}))

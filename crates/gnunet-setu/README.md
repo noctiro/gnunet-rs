@@ -25,12 +25,14 @@ An optional `fixed::Differential` workspace enables differential negotiation
 with explicit bucket and round limits. It reuses the estimator cells after
 negotiation and uses `Buffers::raw` for its peel index. Size the raw workspace
 for both `fixed::ESTIMATOR_BYTES` and `Differential::peel_index_bytes(max_buckets)`.
-The session receives contiguous IBF slices and binds offers, demands and elements
-to the exact channel and admitted output. A stalled filter retries with a larger
-bounded IBF. With symmetric reporting enabled, an outbound
-lease identifies the original element for ADD_REMOTE when the peer demanded
-it or the full return leg proved it missing. Publish the result after
-admitting the matching transmission.
+The session writes IBF slices directly into its frame buffer and caps each
+slice at the CADET application limit. Hosted operations also cap each slice at
+the configured output byte budget. Both receive contiguous slices and bind
+offers, demands and elements to the exact channel and admitted output. A
+stalled filter retries with a larger bounded IBF. With symmetric reporting,
+an outbound lease identifies the original element for ADD_REMOTE when the
+peer demanded it or the full return leg proved it missing. Publish the result
+after admitting the matching transmission.
 
 The protocol reference is official v0.29.1, commit
 `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`. Active sources are
@@ -105,9 +107,9 @@ callbacks and retains any leased suffix until exact sent/physical retirement.
    failed original bind attempt has already retired. connect_failed likewise
    means the exact failed original attempt has actually retired. Late cancelled
    opens/binds must be physically closed before retired/listener_closed.
-4. Retain a Send effect's original operation, Transmission and immutable bytes
-   across pending/partial writes; call sent only after that whole original local
-   frame was actually written. Feed received bytes to that original peer
+4. Retain a Send effect's original operation and Transmission. The core retains
+   the immutable bytes; use `leased_output` to borrow them for retries. Call
+   `sent` only after the whole frame was written. Feed received bytes to that original peer
    operation only. Neither a completed local write nor a remote input grants any
    new private wire credit or operation authority.
 5. Close requires physical close of that exact original channel/attempt before
@@ -186,7 +188,10 @@ slots. These are configurable local limits.
 Each union retains the original set snapshot and a separate index of newly
 received members. A bitmap tracks local members seen from the peer. An IBF
 build retains both indexes as they were when that round began, then visits keys
-in hash order. Output and result queues grow on demand. The hosted responder
+in hash order. Repeated differential lookups can build a separate short-key
+index of shared element handles. It uses the same element limit, preserves
+hash order for collisions and falls back to scanning if it cannot grow.
+Output and result queues grow on demand. The hosted responder
 builds one estimator; the initiator builds the prefix it received and compares
 it one stratum at a time. Incoming IBF cells also serve as the difference filter.
 
@@ -196,9 +201,3 @@ send width or index the difference. Other actions handle one element, one IBF
 peel or slice, or one estimator step. Peeling updates only the buckets touched
 by the removed key and tests candidates in bucket order. The index uses one
 bit per bucket plus summary bits for groups of 64.
-
-## Checks
-
-Run `cargo test -p gnunet-setu --all-features --locked` for packing, peeling,
-nested strata, full/delta exchange, snapshots, lease scope, cancellation and
-physical retirement controls. These pure tests do not run a normal C peer.

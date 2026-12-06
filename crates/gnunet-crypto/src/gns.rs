@@ -11,8 +11,7 @@ use curve25519_dalek::{
     scalar::Scalar,
     traits::IsIdentity,
 };
-use gnunet_types::Error;
-use gnunet_wire::official::SignaturePurpose;
+use gnunet_types::{Error, SIGNATURE_PURPOSE_LEN, SignaturePurpose};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Owner-held little-endian ECDSA zone scalar, erased on drop.
@@ -28,13 +27,9 @@ pub struct EdkeyDerivedSecret {
 }
 
 fn valid_point(public: &[u8; 32]) -> Result<EdwardsPoint, Error> {
-    let point = CompressedEdwardsY(*public)
-        .decompress()
-        .ok_or(Error::Authentication)?;
-    if point.compress().to_bytes() != *public || point.is_identity() || !point.is_torsion_free() {
-        return Err(Error::Authentication);
-    }
-    Ok(point)
+    CompressedEdwardsY(*public)
+        .decompress_nist_full()
+        .ok_or(Error::Authentication)
 }
 
 /// Exact public blinding hash. Its 64 bytes are interpreted **big endian**
@@ -144,9 +139,9 @@ impl EdkeySecret {
     /// Standard Ed25519 public key for this seed.
     #[must_use]
     pub fn public_key(&self) -> [u8; 32] {
-        ed25519_dalek::SigningKey::from_bytes(&self.0)
-            .verifying_key()
-            .to_bytes()
+        *gnunet_eddsa::EddsaPrivateKey::from_seed(*self.0)
+            .public_key()
+            .as_bytes()
     }
     /// Derive the scalar and nonce prefix used by GNUnet's derived EdDSA signer.
     pub fn derive(&self, label: &str, context: &str) -> Result<EdkeyDerivedSecret, Error> {
@@ -172,7 +167,8 @@ impl EdkeySecret {
 
 fn validate_parts(purpose: u32, parts: &[&[u8]]) -> Result<(), Error> {
     let first = parts.first().ok_or(Error::Truncated)?;
-    let header = SignaturePurpose::decode(first.get(..8).ok_or(Error::Truncated)?)?;
+    let header =
+        SignaturePurpose::decode(first.get(..SIGNATURE_PURPOSE_LEN).ok_or(Error::Truncated)?)?;
     let length = parts.iter().try_fold(0_usize, |n, part| {
         n.checked_add(part.len()).ok_or(Error::Overflow)
     })?;
@@ -412,12 +408,25 @@ fn affine_x_scalar(point: &EdwardsPoint) -> Result<Scalar, Error> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare actual unmodified C GNUnet vectors."
-    )]
     use super::*;
     use crate::test_support::hex;
+
+    #[test]
+    fn pkey_validation_rejects_identity_and_mixed_order_points() {
+        use curve25519_dalek::constants::{ED25519_BASEPOINT_POINT, EIGHT_TORSION};
+
+        assert_eq!(
+            validate_pkey(ED25519_BASEPOINT_POINT.compress().as_bytes()),
+            Ok(())
+        );
+        for point in [EIGHT_TORSION[0], ED25519_BASEPOINT_POINT + EIGHT_TORSION[1]] {
+            assert_eq!(
+                validate_pkey(point.compress().as_bytes()),
+                Err(Error::Authentication)
+            );
+        }
+    }
+
     #[test]
     fn normal_c_pkey_edkey_vectors() -> Result<(), Error> {
         {

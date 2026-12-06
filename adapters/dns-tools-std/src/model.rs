@@ -4,10 +4,6 @@ use crate::packet::{self, Bounds};
 use gnunet_dns::Error;
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The single public packet model asserts exact unchanged compression/metadata and bounded failure"
-)]
 fn original_compressed_wire_equal_width_replacement() -> Result<(), Error> {
     let mut query = vec![
         0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 1, 1, b'q', 7, b'e', b'x', b'a', b'm', b'p',

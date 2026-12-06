@@ -6,6 +6,7 @@ use crate::{
     types::Owner,
 };
 use gnunet_client_host::EndpointSource;
+use gnunet_service_runtime::framing::ReceiveStorage;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::set::{ClientRequest, ClientResponse, Options};
 use std::{
@@ -166,7 +167,7 @@ impl Listener {
             app_id,
         })?;
         Ok(Self {
-            session: Session::new(source, bytes, limits, bounds)?,
+            session: Session::new(source, bytes, limits, bounds, ReceiveStorage::Reuse)?,
             domain,
             operation,
             limits,
@@ -243,35 +244,38 @@ impl Listener {
     }
     fn frame(
         &mut self,
-        epoch: Epoch,
-        bytes: &[u8],
         decide: &mut impl FnMut(Incoming<'_>) -> Decision,
     ) -> Result<ListenProgress, Error> {
-        let ClientResponse::Request {
-            accept_id,
-            peer,
-            context,
-        } = ClientResponse::decode(bytes, self.limits.abi)?
-        else {
-            return Err(Fault::Malformed.into());
-        };
-        self.accepted.retain(|x| x.strong_count() > 0);
-        if self
-            .accepted
-            .iter()
-            .filter_map(Weak::upgrade)
-            .any(|a| a.accept_id == accept_id && a.epoch == epoch)
-        {
-            return Err(Fault::Malformed.into());
-        }
-        // If a callback unwinds and is caught, the next poll rejects this exact
-        // original id before reading any new request; no IO occurs from Drop.
-        self.recover_reject = Some(accept_id);
-        let decision = decide(Incoming {
-            epoch: &epoch,
-            peer,
-            context,
-        });
+        let abi = self.limits.abi;
+        let accepted = &mut self.accepted;
+        let recover_reject = &mut self.recover_reject;
+        let (epoch, accept_id, decision) = self.session.consume_frame(|epoch, input| {
+            let ClientResponse::Request {
+                accept_id,
+                peer,
+                context,
+            } = ClientResponse::decode(input.bytes(), abi)?
+            else {
+                return Err(Fault::Malformed.into());
+            };
+            accepted.retain(|a| a.strong_count() > 0);
+            if accepted
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|a| a.accept_id == accept_id && a.epoch == epoch)
+            {
+                return Err(Fault::Malformed.into());
+            }
+            // If a callback unwinds and is caught, the next poll rejects this
+            // id before reading another frame. Drop does not perform I/O.
+            *recover_reject = Some(accept_id);
+            let decision = decide(Incoming {
+                epoch: &epoch,
+                peer,
+                context,
+            });
+            Ok((epoch, accept_id, decision))
+        })?;
         self.session.check()?;
         match decision {
             Decision::Reject => self.reject(accept_id),
@@ -345,7 +349,7 @@ impl Listener {
             }
             Step::Activity => Ok(ListenProgress::Activity),
             Step::Eof => return Poll::Ready(Ok(ListenProgress::Lost(self.lost(Cause::Eof, true)))),
-            Step::Frame { epoch, bytes } => self.frame(epoch, &bytes, decide),
+            Step::Frame => self.frame(decide),
         };
         Poll::Ready(match result {
             Ok(p) => Ok(p),

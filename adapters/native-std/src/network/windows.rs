@@ -112,10 +112,6 @@ mod tests {
 
     #[test]
     #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert actual Winsock option, mode and handle inheritance results"
-    )]
-    #[expect(
         unsafe_code,
         reason = "Read flags of the still-owned socket into one initialized DWORD"
     )]

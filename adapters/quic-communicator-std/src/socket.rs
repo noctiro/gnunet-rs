@@ -1,5 +1,6 @@
 //! Actual mature Quinn UDP boundary, with an immutable original native bound.
 //! No datagram is assigned to an application packet or claimed peer by guessing.
+use crate::route::Listener;
 use quinn::{AsyncUdpSocket, UdpPoller};
 use std::{
     io::{self, IoSliceMut},
@@ -143,9 +144,13 @@ pub(crate) struct Socket {
     gate: Arc<Gate>,
 }
 impl Socket {
-    pub(crate) fn from_std(socket: std::net::UdpSocket, gate: Arc<Gate>) -> io::Result<Self> {
+    pub(crate) fn from_bound(
+        socket: std::net::UdpSocket,
+        listener: Listener,
+        gate: Arc<Gate>,
+    ) -> io::Result<Self> {
         Ok(Self::new(
-            Arc::new(reactor::ReactorSocket::new(socket)?),
+            Arc::new(reactor::ReactorSocket::new(socket, listener)?),
             gate,
         ))
     }

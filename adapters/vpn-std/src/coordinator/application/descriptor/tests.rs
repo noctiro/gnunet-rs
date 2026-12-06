@@ -42,10 +42,6 @@ fn remove_route(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert original packet, fd, and route identities"
-)]
 fn original_descriptor_is_admitted_by_its_route_and_fenced_by_revocation() -> io::Result<()> {
     fn assert_send<T: Send>(_: &T) {}
 

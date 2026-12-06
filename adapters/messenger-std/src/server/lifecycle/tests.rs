@@ -1,7 +1,8 @@
 use super::*;
+use crate::core::ReceiveMeta;
 use crate::server::fixtures::Member;
 use crate::test_support::Directory;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_messenger_core::crypto::signature::{SigningHeader, encode_signed_peer};
 use gnunet_service_runtime::{
     clock::SystemClock,
@@ -37,10 +38,8 @@ async fn idle_server_waits_for_io_or_an_original_deadline() -> Result<(), Failur
     let mut channels = [cadet::ChannelSlot::new()];
     let mut server = Server::<_, 1>::new(
         &mut core_instance,
-        &mut cadet_instance,
+        crate::server::CadetStorage::new(&mut cadet_instance, &mut ports, &mut channels),
         &mut pils_instance,
-        &mut ports,
-        &mut channels,
         core::Limits {
             rooms: 1,
             ..core::Limits::default()
@@ -291,10 +290,8 @@ async fn blocked_offline_room_does_not_hide_another_rooms_timer() -> Result<(), 
     let mut channels = [cadet::ChannelSlot::new()];
     let mut server = Server::<_, 1>::new(
         &mut core_instance,
-        &mut cadet_instance,
+        crate::server::CadetStorage::new(&mut cadet_instance, &mut ports, &mut channels),
         &mut pils_instance,
-        &mut ports,
-        &mut channels,
         core::Limits {
             rooms: 2,
             sessions_per_room: 1,

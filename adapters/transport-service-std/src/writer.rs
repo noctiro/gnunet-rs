@@ -52,7 +52,7 @@ struct Retirement {
     cleanup: Option<Failure>,
 }
 
-/// One explicitly polled bounded writer, independent from the validated barrier.
+/// One explicitly polled bounded writer, for own-address publication.
 pub struct Writer<'id, J> {
     client: ps::Client<'id>,
     clock: Arc<dyn RuntimeClock>,

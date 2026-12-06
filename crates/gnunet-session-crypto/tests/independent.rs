@@ -1,14 +1,15 @@
 //! Independent public-API audit witnesses; generated expected HKDF/HMAC with Python stdlib.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact RFC/normal-library fixture assertions are the audit oracle."
-)]
-use gnunet_session_crypto::{
-    Prk, aead,
-    exchange::{EcdhePublic, EcdheSecret, kem_decapsulate, kem_encapsulate},
-    hkdf_extract, session,
-};
+#![cfg(any(feature = "kdf", feature = "aead"))]
+#[cfg(feature = "aead")]
+use gnunet_session_crypto::aead;
+#[cfg(feature = "exchange")]
+use gnunet_session_crypto::exchange::{EcdhePublic, EcdheSecret, kem_decapsulate, kem_encapsulate};
+#[cfg(feature = "kdf")]
+use gnunet_session_crypto::hkdf_extract;
+#[cfg(feature = "cake")]
+use gnunet_session_crypto::{Prk, session};
 use gnunet_types::Error;
+#[cfg(feature = "kdf")]
 #[test]
 fn rfc5869_segments_and_output_refusal() -> Result<(), Error> {
     let ikm = [11u8; 22];
@@ -30,6 +31,7 @@ fn rfc5869_segments_and_output_refusal() -> Result<(), Error> {
     assert_eq!(excessive, [0; 8161]);
     Ok(())
 }
+#[cfg(feature = "exchange")]
 #[test]
 fn rfc7748_raw_and_hashed_dh_remain_distinct_and_mask_public_high_bit() -> Result<(), Error> {
     let secret = EcdheSecret::from_bytes([
@@ -86,6 +88,7 @@ fn rfc7748_raw_and_hashed_dh_remain_distinct_and_mask_public_high_bit() -> Resul
     ));
     Ok(())
 }
+#[cfg(feature = "exchange")]
 #[test]
 fn rfc9180_dhkem_0020_context_and_clamped_derive() -> Result<(), Error> {
     let ephemeral = EcdheSecret::derive_hpke(&[
@@ -124,6 +127,7 @@ fn rfc9180_dhkem_0020_context_and_clamped_derive() -> Result<(), Error> {
     assert_eq!(&encoded[36..], &[0xa5; 4]);
     Ok(())
 }
+#[cfg(feature = "aead")]
 #[test]
 fn rfc9180_chacha_aead_primitive_sequences_and_each_authentication_domain() -> Result<(), Error> {
     let key = [
@@ -192,6 +196,7 @@ fn rfc9180_chacha_aead_primitive_sequences_and_each_authentication_domain() -> R
     }
     Ok(())
 }
+#[cfg(feature = "cake")]
 #[test]
 fn cake_all_stage_labels_finished_and_nonce_xor_match_independent_hmac() -> Result<(), Error> {
     let transcript = [
@@ -286,6 +291,7 @@ fn cake_all_stage_labels_finished_and_nonce_xor_match_independent_hmac() -> Resu
     }
     Ok(())
 }
+#[cfg(all(feature = "cake", feature = "tcp"))]
 #[test]
 fn tcp_cross_fragment_cursors_and_cake_sequence_counters_match_normal_c() -> Result<(), Error> {
     let plaintext = [
@@ -306,17 +312,30 @@ fn tcp_cross_fragment_cursors_and_cake_sequence_counters_match_normal_c() -> Res
         172, 191, 180, 140, 158, 10, 251, 114, 190, 19, 185, 82, 176, 161, 199, 75, 103, 93, 5,
         188, 159, 200, 221, 89, 131, 68, 221, 83, 99, 181,
     ];
+    let prk = Prk::from_bytes([
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        25, 26, 27, 28, 29, 30, 31,
+    ]);
     for cut in [0, 1, 15, 16, 17, 31, 128, 129] {
         let mut actual = plaintext;
-        let mut stream = session::tcp_material(&Prk::from_bytes([
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28, 29, 30, 31,
-        ]))?
-        .into_stream();
+        let mut stream = session::tcp_material(&prk)?.into_stream();
         stream.crypt(&mut actual[..cut])?;
         stream.crypt(&mut [])?;
         stream.crypt(&mut actual[cut..])?;
         assert_eq!(actual, expected);
+
+        let mut receive = session::tcp_material(&prk)?.into_stream();
+        let mut decoded = [0xa5; 129];
+        receive.crypt_into(&expected[..cut], &mut decoded[..cut])?;
+        let mut too_short = [0xa5; 3];
+        assert_eq!(
+            receive.crypt_into(&expected[..4], &mut too_short),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(too_short, [0xa5; 3]);
+        receive.crypt_into(&expected[cut..], &mut decoded[cut..])?;
+        assert_eq!(decoded, plaintext);
+
         assert_eq!(
             stream.hmac(&[&plaintext[..cut], &plaintext[cut..]]),
             [
@@ -362,6 +381,7 @@ fn tcp_cross_fragment_cursors_and_cake_sequence_counters_match_normal_c() -> Res
     );
     Ok(())
 }
+#[cfg(feature = "aead")]
 #[test]
 fn rfc8439_section_2_8_2_counter_zero_is_only_the_poly1305_key() -> Result<(), Error> {
     let key = [

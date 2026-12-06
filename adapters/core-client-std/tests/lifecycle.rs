@@ -1,9 +1,5 @@
 //! Actual native ownership through partial writes, cancellation and MQ retirement.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Tests assert actual socket effects and retained source authority."
-)]
 #[path = "lifecycle/runnable.rs"]
 mod runnable;
 
@@ -255,9 +251,11 @@ fn started_cancel_drains_exact_original_then_returns_source_before_rx() -> Resul
         assert!(client.cancel(send)?.is_none());
         loop {
             match client.drive(None).await? {
-                Progress::Finished { epoch,send:actual,completion,peer,payload } => {
-                    assert_eq!(actual,send); assert_eq!(peer,local);
-                    assert_eq!(payload.epoch(),epoch); assert_eq!(payload.peer(),peer); assert_eq!(payload.send(),actual);
+                Progress::Finished(finished) => {
+                    let (payload, completion) = finished.into_parts();
+                    assert_eq!(payload.send(), send);
+                    assert_eq!(payload.peer(), local);
+                    assert_eq!(payload.epoch(), local.epoch());
                     assert_eq!(payload.written(),gnunet_wire::official::core::SEND_PREFIX+usize::from(MESSAGE_LEN));
                     assert!(payload.exposed()); assert!(payload.complete());
                     assert_eq!(completion.outcome,SendOutcome::CancelledAfterWrite);
@@ -308,9 +306,17 @@ fn loss_returns_original_and_all_notices_before_new_epoch_without_replay() -> Re
         let message=Message::copy_from(&MSG)?;let pointer=message.as_ref().as_ptr();
         let send=client.send(peer,0,0,message).map_err(|r|r.reason)?;
         loop { if let Progress::Lost {epoch,..}=client.drive(None).await? {assert_eq!(epoch,first_epoch);break;} }
-        assert!(matches!(client.drive(None).await?,Progress::Finished {epoch,send:actual,completion,payload,..}
-            if epoch==first_epoch && actual==send && completion.outcome==SendOutcome::ConnectionLost && completion.source.as_ref().as_ptr()==pointer
-                && payload.epoch()==epoch && payload.peer()==peer && payload.send()==send && payload.written()==0 && !payload.exposed() && !payload.complete()));
+        let Progress::Finished(finished) = client.drive(None).await? else {
+            return Err("missing original send receipt".into());
+        };
+        let (payload, completion) = finished.into_parts();
+        assert_eq!(completion.outcome, SendOutcome::ConnectionLost);
+        assert_eq!(completion.source.as_ref().as_ptr(), pointer);
+        assert_eq!(payload.epoch(), first_epoch);
+        assert_eq!(payload.peer(), peer);
+        assert_eq!(payload.send(), send);
+        assert_eq!(payload.written(), 0);
+        assert!(!payload.exposed() && !payload.complete());
         let mut lost=Vec::new();
         for _ in 0..2 {match client.drive(None).await? { Progress::PeerLost {epoch,peer} => {assert_eq!(epoch,first_epoch);lost.push(peer);},_=>return Err("new epoch overwrote loss notices".into())}}
         assert!(lost.contains(&local)&&lost.contains(&peer));

@@ -37,10 +37,31 @@ pub(super) fn record_size(body_bytes: usize) -> Result<usize, Error> {
         .and_then(|n| n.checked_add(DIGEST))
         .ok_or_else(|| bad("record-length", FailureKind::Limit))
 }
+
+/// A body whose complete length has been checked before reserving WAL memory.
+pub(super) struct Body<'a> {
+    parts: &'a [&'a [u8]],
+    bytes: usize,
+}
+
+impl<'a> Body<'a> {
+    pub(super) fn new(parts: &'a [&'a [u8]]) -> Result<Self, Error> {
+        let bytes = parts
+            .iter()
+            .try_fold(0usize, |offset, part| offset.checked_add(part.len()))
+            .ok_or_else(|| bad("append-length", FailureKind::Limit))?;
+        Ok(Self { parts, bytes })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.bytes
+    }
+}
+
 pub(super) fn frame(
     sequence: u64,
     kind: u16,
-    body: &[u8],
+    body: &Body<'_>,
     bytes: &mut [u8],
 ) -> Result<[u8; DIGEST], Error> {
     let total = record_size(body.len())?;
@@ -56,7 +77,12 @@ pub(super) fn frame(
     let hash = gnunet_crypto::hash512(&bytes[..32]);
     bytes[32..RECORD_HEADER].copy_from_slice(&hash);
     let end = total - DIGEST;
-    bytes[RECORD_HEADER..end].copy_from_slice(body);
+    let mut payload = &mut bytes[RECORD_HEADER..end];
+    for part in body.parts {
+        let (destination, remaining) = payload.split_at_mut(part.len());
+        destination.copy_from_slice(part);
+        payload = remaining;
+    }
     let hash = gnunet_crypto::hash512(&bytes[..end]);
     bytes[end..].copy_from_slice(&hash);
     Ok(hash)

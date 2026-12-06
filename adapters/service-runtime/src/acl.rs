@@ -170,10 +170,6 @@ fn parse(input: &[u8], v6: bool) -> Result<Vec<Rule>, Error> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual address admission and C grammar boundary assertions"
-    )]
     use super::*;
     use std::net::Ipv4Addr;
     #[test]

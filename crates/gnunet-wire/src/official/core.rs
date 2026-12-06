@@ -190,7 +190,7 @@ pub type ReceivedRequest<'a> = RequestMessage<'a, SendInput<'a>>;
 impl<'a> Request<'a> {
     /// Decode one exact current request, rejecting malformed/unknown layouts.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
-        decode_request(bytes)
+        decode_request(bytes)?.ok_or(Error::Unsupported)
     }
 
     /// Encode atomically; preflight failures consume no output bytes.
@@ -246,6 +246,12 @@ impl<'a> ReceivedRequest<'a> {
     /// # Errors
     /// Rejects malformed request layouts, message bodies and unhandled types.
     pub fn decode(input: FrameInput<'a>) -> Result<Self, Error> {
+        Self::decode_known(input)?.ok_or(Error::Unsupported)
+    }
+
+    /// Decode a recognized request or return `None` for an unhandled type.
+    /// Framing errors and invalid fields in known requests remain errors.
+    pub fn decode_known(input: FrameInput<'a>) -> Result<Option<Self>, Error> {
         decode_request(input)
     }
 }
@@ -288,10 +294,12 @@ impl<'a> RequestBytes<'a> for FrameInput<'a> {
     }
 }
 
-fn decode_request<'a, I: RequestBytes<'a>>(input: I) -> Result<RequestMessage<'a, I::Send>, Error> {
+fn decode_request<'a, I: RequestBytes<'a>>(
+    input: I,
+) -> Result<Option<RequestMessage<'a, I::Send>>, Error> {
     let bytes = input.bytes();
     let frame = Frame::decode(bytes)?;
-    match frame.header().message_type() {
+    Ok(Some(match frame.header().message_type() {
         mt::CORE_INIT => {
             let options = number(bytes, 4)?;
             options_valid(options)?;
@@ -301,7 +309,7 @@ fn decode_request<'a, I: RequestBytes<'a>>(input: I) -> Result<RequestMessage<'a
                     .get(INIT_PREFIX..)
                     .ok_or(Error::Truncated)?,
             )?;
-            Ok(RequestMessage::Init { options, types })
+            RequestMessage::Init { options, types }
         }
         mt::CORE_SEND_REQUEST => {
             exact(bytes, SEND_REQUEST_LEN)?;
@@ -310,26 +318,26 @@ fn decode_request<'a, I: RequestBytes<'a>>(input: I) -> Result<RequestMessage<'a
             }
             let size = short(bytes, 52)?;
             send_size(usize::from(size))?;
-            Ok(RequestMessage::SendRequest {
+            RequestMessage::SendRequest {
                 priority: number(bytes, 4)?,
                 deadline: long(bytes, 8)?,
                 peer: peer(bytes, 16)?,
                 size,
                 request_id: short(bytes, 54)?,
-            })
+            }
         }
-        mt::CORE_SEND => Ok(RequestMessage::Send {
+        mt::CORE_SEND => RequestMessage::Send {
             priority: number(bytes, 4)?,
             deadline: long(bytes, 8)?,
             peer: peer(bytes, 16)?,
             messages: input.into_send()?,
-        }),
+        },
         mt::CORE_MONITOR_PEERS => {
             exact(bytes, 4)?;
-            Ok(RequestMessage::Monitor)
+            RequestMessage::Monitor
         }
-        _ => Err(Error::Unsupported),
-    }
+        _ => return Ok(None),
+    }))
 }
 
 /// An official CORE_SEND prefix and its validated original message sequence.
@@ -428,6 +436,8 @@ pub struct KxState(pub u32);
 impl KxState {
     /// Initial peer state.
     pub const DOWN: Self = Self(0);
+    /// Final monitor state before the peer's key exchange is removed.
+    pub const PEER_DISCONNECT: Self = Self(10);
     /// Initial snapshot finished; peer is zero and timeout FOREVER on the wire.
     pub const SNAPSHOT_FINISHED: Self = Self(11);
     /// Current C API's local service-disconnect callback value; not a wire END.

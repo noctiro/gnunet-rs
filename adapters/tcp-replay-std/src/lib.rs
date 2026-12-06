@@ -6,7 +6,7 @@ mod format;
 /// V2 public frontier image and actual original bootstrap barrier.
 pub mod pairing;
 use format::{Change, Image, Update};
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_snapshot_host::{
     Namespace,
     backend::{self, Exposure, Store},

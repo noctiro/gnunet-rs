@@ -6,9 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-snapshot-host.workspace = true
+gnunet-snapshot-host = { workspace = true, features = ["worker"] }
 gnunet-tcp-communicator-core.workspace = true
-gnunet-crypto.workspace = true
+gnunet-eddsa.workspace = true
 gnunet-types.workspace = true
 gnunet-native.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }

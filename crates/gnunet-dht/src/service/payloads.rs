@@ -3,6 +3,7 @@ use super::{
     OutputBytes,
     storage::retained::{Interest, Retained},
 };
+use alloc::vec::Vec;
 use gnunet_types::Error;
 use gnunet_wire::official::{FrameInput, OwnedFrame};
 
@@ -13,22 +14,53 @@ pub(super) struct Payload(Option<Interest<OutputBytes>>);
 pub(super) struct PreparedPayload(Reservation);
 
 enum Reservation {
-    Exclusive(OwnedFrame),
+    Pending(OutputBytes),
     Installed(Payload),
 }
 
 impl PreparedPayload {
     pub(super) fn capacity(&self, pool: &Payloads) -> usize {
         match &self.0 {
-            Reservation::Exclusive(bytes) => bytes.retained_bytes(),
+            Reservation::Pending(bytes) => bytes.retained_bytes(),
             Reservation::Installed(payload) => pool.capacity(payload),
         }
     }
 
     pub(super) fn bytes<'a>(&'a self, pool: &'a Payloads) -> &'a [u8] {
         match &self.0 {
-            Reservation::Exclusive(bytes) => bytes.bytes(),
+            Reservation::Pending(bytes) => bytes.bytes(),
             Reservation::Installed(payload) => pool.bytes(payload),
+        }
+    }
+
+    /// Export immutable backing before installing the original pool interest.
+    /// The local output queue charges wire bytes, so hidden capacity must stay
+    /// with the pool and the receiver of such a body copies its visible bytes.
+    pub(super) fn try_share_compact_output(&mut self) -> Result<Option<OutputBytes>, Error> {
+        match &self.0 {
+            Reservation::Pending(bytes) => self.try_share_pending(bytes.len()),
+            Reservation::Installed(_) => Ok(None),
+        }
+    }
+
+    /// The receiving owner charges the complete backing, including headroom.
+    pub(super) fn try_share_pending(
+        &mut self,
+        backing_limit: usize,
+    ) -> Result<Option<OutputBytes>, Error> {
+        let Reservation::Pending(bytes) = &mut self.0 else {
+            return Ok(None);
+        };
+        if bytes.len() == 0 || bytes.retained_bytes() > backing_limit {
+            return Ok(None);
+        }
+        #[cfg(feature = "shared-frame")]
+        {
+            bytes.try_share().map(Some)
+        }
+        #[cfg(not(feature = "shared-frame"))]
+        {
+            Ok(None)
         }
     }
 
@@ -37,7 +69,7 @@ impl PreparedPayload {
     pub(super) fn share(&mut self, pool: &mut Payloads) -> Payload {
         let original = match core::mem::replace(&mut self.0, Reservation::Installed(Payload(None)))
         {
-            Reservation::Exclusive(bytes) => pool.install(bytes),
+            Reservation::Pending(bytes) => pool.install(bytes),
             Reservation::Installed(payload) => payload,
         };
         let shared = pool.retain(&original);
@@ -57,8 +89,22 @@ impl Payloads {
     pub(super) fn prepare(&mut self, bytes: &[u8]) -> Result<PreparedPayload, Error> {
         self.reserve(bytes.len())?;
         OwnedFrame::copy_from(bytes)
-            .map(Reservation::Exclusive)
+            .map(OutputBytes::owned)
+            .map(Reservation::Pending)
             .map(PreparedPayload)
+    }
+
+    /// Take compact owned bytes. Peer jobs charge wire bytes, so discard any
+    /// spare capacity before retaining a block behind network backpressure.
+    pub(super) fn prepare_owned(&mut self, bytes: Vec<u8>) -> Result<PreparedPayload, Error> {
+        if bytes.capacity() > bytes.len() {
+            return self.prepare(&bytes);
+        }
+        self.reserve(bytes.len())?;
+        let frame = OwnedFrame::new(bytes);
+        Ok(PreparedPayload(Reservation::Pending(OutputBytes::owned(
+            frame,
+        ))))
     }
 
     /// Take the block suffix when its entire receive allocation fits. On
@@ -93,7 +139,9 @@ impl Payloads {
                 }
                 bytes
             };
-        Ok(PreparedPayload(Reservation::Exclusive(bytes)))
+        Ok(PreparedPayload(Reservation::Pending(OutputBytes::owned(
+            bytes,
+        ))))
     }
 
     fn reserve(&mut self, len: usize) -> Result<(), Error> {
@@ -106,16 +154,16 @@ impl Payloads {
     /// Install the prepared block without another allocation.
     pub(super) fn store(&mut self, prepared: PreparedPayload) -> Payload {
         match prepared.0 {
-            Reservation::Exclusive(bytes) => self.install(bytes),
+            Reservation::Pending(bytes) => self.install(bytes),
             Reservation::Installed(payload) => payload,
         }
     }
 
-    fn install(&mut self, bytes: OwnedFrame) -> Payload {
-        if bytes.is_empty() {
+    fn install(&mut self, bytes: OutputBytes) -> Payload {
+        if bytes.bytes().is_empty() {
             return Payload(None);
         }
-        Payload(Some(self.bytes.install(OutputBytes::owned(bytes))))
+        Payload(Some(self.bytes.install(bytes)))
     }
 
     pub(super) fn retain(&mut self, payload: &Payload) -> Payload {
@@ -162,10 +210,6 @@ mod tests {
     use gnunet_wire::official::{FrameBuffer, dht::Path};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check sharing by allocation identity and retirement in both orders"
-    )]
     fn cache_and_forwarding_each_keep_the_original_allocation_alive() -> Result<(), Error> {
         let payload = [0x53; 4096];
         let block: ValidatedBlock<'_> = ValidatedBlock {
@@ -179,7 +223,7 @@ mod tests {
                 get: Path::empty(),
                 truncated: None,
             },
-            hash: gnunet_crypto::hash512(&payload),
+            hash: gnunet_hash::hash512(&payload),
         };
         for expire_first in [true, false] {
             let mut cache = Cache::new(Limits::default())?;
@@ -191,8 +235,10 @@ mod tests {
             assert!(frame.is_empty());
             assert!(cache.store(&block, 0, &mut pool, Some(&mut offer)));
             let sending = pool.store(offer);
-            cache.select(block.reply.key, block.reply.kind, 0, 0);
-            let row = cache.selected().next().ok_or(Error::NotFound)?;
+            let row = cache
+                .exact_at(block.reply.key, block.reply.kind, 0)?
+                .next()
+                .ok_or(Error::NotFound)?;
             assert_eq!(pool.bytes(&row.payload).as_ptr(), original);
             assert_eq!(pool.bytes(&sending).as_ptr(), original);
             assert_eq!(cache.payload_bytes(), charge);
@@ -203,7 +249,10 @@ mod tests {
                 pool.release(sending);
             } else {
                 pool.release(sending);
-                let row = cache.selected().next().ok_or(Error::NotFound)?;
+                let row = cache
+                    .exact_at(block.reply.key, block.reply.kind, 0)?
+                    .next()
+                    .ok_or(Error::NotFound)?;
                 assert_eq!(pool.bytes(&row.payload), payload);
                 cache.clear(&mut pool);
             }

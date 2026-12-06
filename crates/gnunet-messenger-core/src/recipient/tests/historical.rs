@@ -22,7 +22,7 @@ fn join_after<'id>(
         hpke_key: wire::keys::HpkePublicKey::new(&public)?,
     };
     let bytes = signed(signer, id, previous, body, 0)?;
-    let hash = gnunet_crypto::hash512(&bytes.expose()[68..]);
+    let hash = gnunet_hash::hash512(&bytes.expose()[68..]);
     let source = core
         .rooms
         .get(address.1.room)?
@@ -49,12 +49,12 @@ fn notification<'id>(
     epoch: &Hash,
     flags: u32,
 ) -> Result<Hash, Error> {
-    let hash = gnunet_crypto::hash512(&bytes[68..]);
+    let hash = gnunet_hash::hash512(&bytes[wire::envelope::SIGNATURE_LEN..]);
     core.on_notification(
         source,
         wire::Response::Receive {
             key: &ROOM,
-            sender: &gnunet_crypto::hash512(&signer.public_key()?),
+            sender: &gnunet_hash::hash512(&signer.public_key()?),
             context: &[0; 64],
             hash: &hash,
             epoch,
@@ -77,37 +77,27 @@ fn sign_and_write<'id>(
     room: Room<'id>,
     key: &SecretKey,
     epoch: &Hash,
-) -> Result<SensitiveBuffer<8192>, Error> {
-    let Work::Sign {
-        binding,
-        kind,
-        body,
-        sender,
-        previous,
-        timestamp,
+) -> Result<OwnedBytes, Error> {
+    let Work::Sign { binding, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
+        return Err(Fault::Conflict.into());
+    };
+    assert_eq!(binding.epoch(), epoch);
+    complete_test_signature(core, binding, key, 100)?;
+    let Work::Wire {
+        binding: written,
+        frame,
         ..
     } = core.take_work(room)?.ok_or(Fault::NotReady)?
     else {
         return Err(Fault::Conflict.into());
     };
-    assert_eq!(binding.epoch(), epoch);
-    assert_eq!(&previous, epoch); // Canonical old epoch anchor used by official C.
-    let bytes = signed(
-        key,
-        &sender,
-        &previous,
-        Body::decode(kind, body.expose(), PROFILE)?,
-        timestamp,
-    )?;
-    core.complete_signature(
-        binding,
-        OwnedBytes::copy_from(bytes.expose())?,
-        padding::Decode::Absent,
-        100,
-    )
-    .map_err(|e| e.error)?;
-    assert_eq!(write_wire(core, room)?.operation(), binding.operation());
-    Ok(bytes)
+    assert_eq!(written.operation(), binding.operation());
+    let message = client_send(&frame, core.room_key(room)?)?;
+    let original = wire::message::Message::decode(message, PROFILE, padding::Decode::Absent)?;
+    // Canonical old epoch anchor used by official C.
+    assert_eq!(original.header().previous, epoch);
+    core.write_progress(written, frame.expose().len(), true)?;
+    Ok(frame)
 }
 
 fn direct<'id>(

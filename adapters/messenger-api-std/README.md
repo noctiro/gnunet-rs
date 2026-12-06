@@ -1,6 +1,9 @@
-# Messenger client host
+# Messenger client API
 
-`gnunet-messenger-host` owns the caller-driven `Api<E,N>`, admitted Messenger native CLIENT, bounded Messenger Core, opaque signing identities, crypto/entropy, and explicit optional native NAMESTORE/GNS ports. It creates no service, socket actor, Resolver, private file loader or C FFI. Polling starts native work; dropped wait futures retain the same original ownership.
+`gnunet-messenger-api-host` drives rooms, messages and bounded history over the
+[Messenger IPC client](../messenger-client-std/README.md), available as `ipc`.
+The caller supplies signing identities, entropy and optional NAMESTORE/GNS
+ports. Dropping a wait future leaves its work with the same API instance.
 
 ## Public interface
 
@@ -83,6 +86,17 @@ Two API job slots provide separate shared SYNC and dependency retrieval
 capacity, with fair room scheduling. A required GET and its subsequent
 signed REQUEST use the dependency slot in turn, as do native Missing hints.
 Ordinary work and optional history reads cannot consume either slot.
+
+Core seals PRIVATE and SECRET into the final SEND allocation. For a non-self
+PRIVATE send, the transcript is encoded in the shared message workspace and
+borrowed during sealing. Draft admission checks the message and IPC frame
+limits before sealing. The client signs the draft digest when Core can accept
+the completion event. The native queue takes the same allocation when it fits
+its byte budget. On backpressure the host keeps the original work and deadline.
+
+The client offers each RECEIVE allocation to Core after resolving its layout.
+Core may take the signed message from the same allocation without copying it.
+Before admission, a retry keeps the complete IPC notification and its deadline.
 
 ## Source recovery
 

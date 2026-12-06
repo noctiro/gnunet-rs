@@ -1,5 +1,5 @@
-//! Pending originals and the first-pass gates that depend on them.
-use super::{Job, slots};
+//! Pending originals, first-pass gates and local control deduplication.
+use super::{Job, Traffic, slots};
 use alloc::{collections::VecDeque, vec::Vec};
 use gnunet_types::Error;
 
@@ -8,6 +8,22 @@ struct StreamEntry {
     peer: usize,
     origin: u64,
     job: u64,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum PendingControl {
+    Challenge(u64),
+    Flow(usize),
+}
+
+impl PendingControl {
+    pub(super) fn of(traffic: Traffic, peer: usize) -> Option<Self> {
+        match traffic {
+            Traffic::AddressChallenge(route) => Some(Self::Challenge(route)),
+            Traffic::Flow => Some(Self::Flow(peer)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -37,6 +53,9 @@ pub(super) struct CheckedOut {
 pub(super) struct Jobs {
     rows: VecDeque<Job>,
     order: Order,
+    // A local control keeps its key until its original retires, even while
+    // checked out or deferred. Unrelated traffic never reserves this index.
+    controls: Vec<PendingControl>,
 }
 
 struct Order {
@@ -51,9 +70,11 @@ impl Jobs {
     pub(super) fn new(limit: usize, peer_limit: usize) -> Result<Self, Error> {
         slots::check_limit::<Job>(limit)?;
         slots::check_limit::<StreamEntry>(limit)?;
+        slots::check_limit::<PendingControl>(limit)?;
         slots::check_limit::<usize>(peer_limit)?;
         Ok(Self {
             rows: VecDeque::new(),
+            controls: Vec::new(),
             order: Order {
                 streams: Vec::new(),
                 fragments: Vec::new(),
@@ -86,7 +107,22 @@ impl Jobs {
         self.rows.rotate_left(1);
     }
 
-    pub(super) fn reserve(&mut self, limit: usize, has_stream: bool) -> Result<(), Error> {
+    pub(super) fn has_control(&self, key: PendingControl) -> bool {
+        self.controls.binary_search(&key).is_ok()
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        limit: usize,
+        has_stream: bool,
+        control: Option<PendingControl>,
+    ) -> Result<(), Error> {
+        if let Some(key) = control {
+            if self.has_control(key) {
+                return Err(Error::Conflict);
+            }
+            slots::reserve_vec(&mut self.controls, limit)?;
+        }
         slots::reserve_deque(&mut self.rows, limit)?;
         if has_stream {
             slots::reserve_vec(&mut self.order.streams, limit)?;
@@ -101,6 +137,7 @@ impl Jobs {
     pub(super) fn push(&mut self, job: Job) {
         debug_assert!(self.rows.len() < self.rows.capacity());
         self.order.update(&job, Gates::default(), Gates::of(&job));
+        update_control(&mut self.controls, &job, true);
         self.rows.push_back(job);
     }
 
@@ -133,6 +170,7 @@ impl Jobs {
 
     pub(super) fn finish(&mut self, work: CheckedOut) -> Job {
         self.order.update(&work.job, work.before, Gates::default());
+        update_control(&mut self.controls, &work.job, false);
         self.trim_rows();
         work.job
     }
@@ -140,17 +178,23 @@ impl Jobs {
     pub(super) fn remove(&mut self, index: usize) -> Option<Job> {
         let job = self.rows.remove(index)?;
         self.order.update(&job, Gates::of(&job), Gates::default());
+        update_control(&mut self.controls, &job, false);
         self.trim_rows();
         Some(job)
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Job) -> bool) {
-        let Self { rows, order } = self;
+        let Self {
+            rows,
+            order,
+            controls,
+        } = self;
         rows.retain(|job| {
             if keep(job) {
                 return true;
             }
             order.update(job, Gates::of(job), Gates::default());
+            update_control(controls, job, false);
             false
         });
         self.trim_rows();
@@ -244,6 +288,12 @@ fn update_gate<T: Ord>(rows: &mut Vec<T>, key: T, present: bool) {
             debug_assert!(rows.len() < rows.capacity());
             rows.insert(index, key);
         }
-        _ => debug_assert!(false, "a Job's gate membership changed exactly once"),
+        _ => debug_assert!(false, "a Job's index membership changes exactly once"),
+    }
+}
+
+fn update_control(controls: &mut Vec<PendingControl>, job: &Job, present: bool) {
+    if let Some(key) = PendingControl::of(job.traffic, job.peer_slot) {
+        update_gate(controls, key, present);
     }
 }

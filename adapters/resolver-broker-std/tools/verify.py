@@ -2,12 +2,12 @@
 """Source-bound independent broker validation. Outputs never enter source trees."""
 import argparse, json, os, pathlib, re, subprocess, sys, time
 
-ARTIFACT_HELPER = pathlib.Path(__file__).resolve().parents[3] / 'tools/cargo_artifacts.py'
+TOOLS = pathlib.Path(__file__).resolve().parents[3] / "tools"
 sys.dont_write_bytecode = True
 from common import sha, disjoint, local_files, expected_tests, observed_tests, check_actor_result, workspace_files, workspace_contract, copy_workspace, normalized_metadata, apply_overlay, witness_inventory, normal_receipt_inputs
-sys.path.insert(0, str(ARTIFACT_HELPER.parent))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+sys.path.insert(0, str(TOOLS))
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 
 CONTROL_NAMES=['test_actual_library_artifact_selected_without_glob', 'test_actual_second_lock_is_required', 'test_compile_source_in_different_clone_rejected', 'test_compile_source_relative_cwd_is_bound', 'test_duplicate_actual_rejected', 'test_duplicate_library_artifact_rejected', 'test_duplicate_local_cargo_identity_rejected', 'test_empty_actor_rejected', 'test_empty_actual_rejected', 'test_empty_expected_rejected', 'test_foreign_actual_library_manifest_rejected', 'test_foreign_actual_library_package_id_rejected', 'test_foreign_local_cargo_identity_rejected', 'test_ignored_actual_rejected', 'test_missing_library_artifact_rejected', 'test_named_nonempty_positive', 'test_optimized_actual_decoder_rejects_malformed_header', 'test_source_bytes_mutation_changes_digest', 'test_source_overlap_rejected', 'test_valid_json_nonzero_actor_rejected', 'test_workspace_addition_and_deletion_change_file_set', 'test_wrong_name_rejected']
 CONTROL_COUNT=len(CONTROL_NAMES)
@@ -86,7 +86,7 @@ def main():
         if not upstream_before == json.loads(a.normal_receipt.read_text())['upstream']:
             raise ValueError('required condition failed at original line 12')
         result['upstream'] = upstream_before
-        external = {str(p.resolve()): sha(p) for p in [a.normal_receipt, a.normal_statistics_receipt, a.normal_resolver_base, a.normal_resolver_receipt, a.reference_helper, ARTIFACT_HELPER, ARTIFACT_HELPER.with_name('rust_toolchain.py')]}
+        external = {str(p.resolve()): sha(p) for p in [a.normal_receipt, a.normal_statistics_receipt, a.normal_resolver_base, a.normal_resolver_receipt, a.reference_helper, ARTIFACTS_SOURCE, TOOLCHAIN_SOURCE]}
         result['external_inputs'] = external
         normal_inputs={};normal_profiles=[]
         for receipt_path in [a.normal_receipt,a.normal_statistics_receipt,a.normal_resolver_base,a.normal_resolver_receipt]:
@@ -110,20 +110,20 @@ def main():
             if not all(sha(path)==digest for path,digest in normal_inputs.items()):raise ValueError('normal input changed during preflight')
             result.update(status='preflight_passed',actual_rust_tests=0,actual_C_R_actors=0,normal_builds_rebuilt=0,inputs_unchanged=True)
             return
-        run('strict-clippy', cargo + ['clippy', *cargo_args, '-p', 'gnunet-resolver-broker', '-p', 'gnunet-client', '-p', 'gnunet-ipc-unix', '-p', 'gnunet-arm-host', '-p', 'gnunet-arm-cli', '--all-targets','--','-D','warnings'])
-        run('spawn-helper-build',cargo+['build',*cargo_args,'-p','gnunet-arm-host','--bin','gnunet-arm-spawn-helper'])
+        run('strict-clippy', cargo + ['clippy', *cargo_args, '-p', 'gnunet-resolver-broker', '-p', 'gnunet-client', '-p', 'gnunet-statistics-host', '-p', 'gnunet-arm-client-host', '-p', 'gnunet-arm-cli', '--features', 'gnunet-statistics-host/server', '--all-targets','--','-D','warnings'])
+        run('spawn-helper-build',cargo+['build',*cargo_args,'-p','gnunet-arm-client-host','--bin','gnunet-arm-spawn-helper'])
         for group,name,args in [
             ('broker','broker-tests',['-p','gnunet-resolver-broker','--tests','--','--test-threads=2']),
             ('pure_core','core-tests',['-p','gnunet-client','--lib','--test','resolver','--test','broker_boundaries']),
-            ('ipc','ipc-tests',['-p','gnunet-ipc-unix','--tests']),
-            ('arm_endpoint','arm-endpoint-tests',['-p','gnunet-arm-host','--lib','--test','loopback','--test','live_configuration','--test','logical_clock','--test','physical_clock','--','--test-threads=2']),
+            ('ipc','ipc-tests',['-p','gnunet-statistics-host','--features','server','--tests']),
+            ('arm_endpoint','arm-endpoint-tests',['-p','gnunet-arm-client-host','--lib','--test','loopback','--test','live_configuration','--test','logical_clock','--test','physical_clock','--','--test-threads=2']),
             ('arm_core','arm-core-tests',['-p','gnunet-arm-core','--tests']),
         ]:
             expected=inventories[group]
             result[group+'_tests']=observed_tests(run(name,cargo+['test',*cargo_args,*args]),expected,len(expected))
         for check in ['check-deps', 'check-features', 'check-lints', 'check-noalloc']:
             run(check, cargo + ['run', *cargo_args, '-p', 'xtask', '--', check])
-        run('sdk-constructors', cargo + ['check', *cargo_args, '-p', 'gnunet', '--no-default-features', '--features', 'official-ipc,official-arm'])
+        run('sdk-constructors', cargo + ['check', *cargo_args, '-p', 'gnunet', '--no-default-features', '--features', 'official-statistics,official-arm-control'])
         docs = run('lifetime-docs', cargo + ['test', *cargo_args, '-p', 'gnunet-resolver-broker', '--doc'])
         if not (docs.count(' ... ok') == 2 and 'compile fail ... ok' in docs and ('compile ... ok' in docs)):
             raise ValueError('required condition failed at original line 21')
@@ -154,7 +154,7 @@ def main():
             codes=[d['code']['code']for d in diagnostics if d.get('level')=='error'and d.get('code')]
             if (ok and (proc.returncode!=0 or codes))or(not ok and(proc.returncode==0 or codes!=['E0505'])):raise ValueError('exact original Delivery UI outcome failed '+name)
         result['ui'] = 2
-        ipc_id=next(row['id']for row in copied_metadata['packages']if pathlib.Path(row['manifest_path']).resolve()==a.repo/'adapters/ipc-unix/Cargo.toml')
+        ipc_id=next(row['id']for row in copied_metadata['packages']if pathlib.Path(row['manifest_path']).resolve()==a.repo/'adapters/statistics-std/Cargo.toml')
         run('clock-ui',python+[a.package/'tools/clock_ui.py','--repo',a.repo,'--artifacts',a.output/'ui-library-build.stdout','--package-id',ipc_id,'--toolchain',a.toolchain,'--output',a.output/'clock-ui'])
         clock_ui=json.loads((a.output/'clock-ui/result.json').read_text())
         if clock_ui['status']!='passed'or clock_ui['actual_count']!=4 or len(clock_ui['cases'])!=4 or not all(row['passed']for row in clock_ui['cases']):raise ValueError('canonical clock UI inventory failed')

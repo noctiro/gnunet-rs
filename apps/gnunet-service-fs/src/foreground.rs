@@ -1,4 +1,8 @@
 //! Same FS protocol/storage/peer owners under standard SERVICE startup.
+mod datastore;
+mod gap;
+
+use self::datastore::DatastoreSlot;
 use crate::{
     Cause,
     control::Signals,
@@ -13,7 +17,6 @@ use gnunet_cadet_host::{
 use gnunet_client_host::EndpointSource;
 use gnunet_config::Configuration;
 use gnunet_core_client_host::Instance as CoreInstance;
-use gnunet_datastore_host as ds;
 use gnunet_dht_client_host::Instance as DhtInstance;
 use gnunet_fs::gap as gap_pure;
 use gnunet_fs::service::{self as pure, ClientSlot, QuerySlot};
@@ -27,9 +30,15 @@ use gnunet_fs_host::{
             source::{self, Datastore as ServingSource},
         },
         dht::{Limits as DhtRouteLimits, Router as DhtRouter},
-        gap::{Accounting, RespectInstance, Router as GapRouter, storage as GapStorage},
+        gap::{
+            Accounting, CoreSetup, PrivacySlots, ProtocolState, RespectInstance,
+            Router as GapRouter, RoutingSlots, storage as GapStorage,
+        },
         peers::{Backend, Deferred, Pair},
-        ports::{Datastore, PilsSigner},
+        ports::{
+            Datastore, PilsSigner,
+            maintenance_store::{Datastore as MaintenanceStore, Port as MaintenancePort},
+        },
     },
 };
 use gnunet_pils::{HelloLimits, client::Instance as PilsInstance};
@@ -138,19 +147,17 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
     )?;
     let mut resolver = Resolver::new(resolver, cleanup.clone());
     let datastore_source =
-        EndpointSource::live(live.clone(), b"datastore", context.resolution_context());
+        || EndpointSource::live(live.clone(), b"datastore", context.resolution_context());
+    let datastore_timeout = settings.datastore_timeout;
+    let io_slice_bytes = settings.native.io_slice_bytes;
     let pils_source = EndpointSource::live(live.clone(), b"pils", context.resolution_context());
     let mut cadet_instance = CadetInstance::new();
     let mut cadet_ports = [];
     let mut cadet_channels = filled(
-        if settings.direct_cadet {
-            settings.queries
-        } else {
-            0
-        },
+        settings.direct_cadet.map_or(0, |_| settings.queries),
         CadetChannelSlot::new(),
     )?;
-    let direct = if settings.direct_cadet {
+    let direct = if let Some(timeout) = settings.direct_cadet {
         let client = CadetClient::new(
             &mut cadet_instance,
             EndpointSource::live(live.clone(), b"cadet", context.resolution_context()),
@@ -165,7 +172,7 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
             client,
             RouteLimits {
                 routes: settings.queries,
-                timeout: settings.cadet_timeout,
+                timeout,
             },
         )?)
     } else {
@@ -173,31 +180,10 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
     };
     // One explicit one-slot DATASTORE source selects only actual anonymity0
     // type9 rows for background DHT advertisement. No index worker is needed.
-    let mut dht_publication_ds_instance = ds::Instance::new();
-    let mut dht_publication_ds_slots = [ds::Slot::new()];
-    let mut dht_publication_ds_reservations = [];
-    let dht_publication_protocol = ds::ProtocolClient::new(
-        &mut dht_publication_ds_instance,
-        &mut dht_publication_ds_slots,
-        &mut dht_publication_ds_reservations,
-        ds::ProtocolLimits {
-            max_pending: 1,
-            max_lifetime: settings.datastore_timeout,
-            ..ds::ProtocolLimits::default()
-        },
-    )?;
-    let dht_publication_source = GapStorage::Datastore::new(
-        ds::Client::new(
-            dht_publication_protocol,
-            EndpointSource::live(live.clone(), b"datastore", context.resolution_context()),
-            ds::Limits {
-                reply_frames: 1,
-                reply_bytes: 65535,
-                io_slice_bytes: settings.native.io_slice_bytes,
-                ..ds::Limits::default()
-            },
-        )?,
-        settings.datastore_timeout,
+    let mut dht_publication_ds = DatastoreSlot::new();
+    let dht_publication_source = MaintenanceStore::new(
+        dht_publication_ds.client(datastore_source(), datastore_timeout, io_slice_bytes)?,
+        datastore_timeout,
     )
     .map_err(|error| error as Box<dyn Error>)?;
     // Non-anonymous search and publication share one real DHT client/reader,
@@ -224,183 +210,66 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
     let mut gap_core_instance = CoreInstance::new();
     let mut gap_instance = gap_pure::Instance::new();
     let mut gap_storage_instance = gap_pure::storage::Instance::new();
-    let mut gap_neighbors = filled(
-        settings.gap.enabled_len(settings.gap.neighbors),
-        gap_pure::NeighborSlot::default(),
-    )?;
-    let mut gap_routes = Vec::new();
-    let route_count = settings.gap.enabled_len(settings.gap.routes);
-    gap_routes
-        .try_reserve_exact(route_count)
-        .map_err(|_| ProtocolError::Capacity)?;
-    gap_routes.resize_with(route_count, || {
-        gap_pure::RouteSlot::with_result_limit(settings.gap.frame_bytes)
-    });
-    let mut gap_paths = filled(
-        settings.gap.enabled_len(settings.gap.paths),
-        gap_pure::PathSlot::default(),
-    )?;
-    let mut gap_output = filled(settings.gap.enabled_len(settings.gap.frame_bytes), 0_u8)?;
-    let gap_protocol = if settings.gap.enabled {
-        Some(gap_pure::Router::new(
-            &mut gap_instance,
-            &mut gap_neighbors,
-            &mut gap_routes,
-            &mut gap_paths,
-            &mut gap_output,
-            settings.gap.pure,
-        )?)
-    } else {
-        None
-    };
     let mut gap_privacy_instance = gap_pure::privacy::Instance::new();
-    let mut gap_cover_classes = filled(
-        settings.gap.enabled_len(settings.gap.cover_classes),
-        gap_pure::privacy::CreditSlot::new(),
-    )?;
-    let mut gap_mix_queue = filled(
-        settings.gap.enabled_len(settings.gap.mix_queue),
-        gap_pure::privacy::IntentSlot::new(),
-    )?;
-    let gap_privacy = if settings.gap.enabled {
-        Some(gap_pure::privacy::Policy::new(
-            &mut gap_privacy_instance,
-            &mut gap_cover_classes,
-            &mut gap_mix_queue,
-            settings.gap.privacy,
-        )?)
-    } else {
-        None
-    };
-    let gap_endpoint = EndpointSource::live(live.clone(), b"core", context.resolution_context());
     let mut respect_instance = RespectInstance::new();
-    let respect_endpoint =
-        EndpointSource::live(live.clone(), b"peerstore", context.resolution_context());
-    let mut gap_ds_instance = ds::Instance::new();
-    let mut gap_ds_slots = [ds::Slot::new()];
-    let mut gap_ds_reservations = [];
-    let gap_datastore = if settings.gap.enabled {
-        let protocol = ds::ProtocolClient::new(
-            &mut gap_ds_instance,
-            &mut gap_ds_slots,
-            &mut gap_ds_reservations,
-            ds::ProtocolLimits {
-                max_pending: 1,
-                max_lifetime: settings.datastore_timeout,
-                ..ds::ProtocolLimits::default()
+    let mut gap_ds = DatastoreSlot::new();
+    let mut gap_storage_ds = DatastoreSlot::new();
+    let mut gap_backing = settings.gap.map(gap::Buffers::new).transpose()?;
+    let gap_local = if let Some(backing) = &mut gap_backing {
+        let gap_config = backing.config;
+        let state = ProtocolState::new(
+            RoutingSlots {
+                instance: &mut gap_instance,
+                neighbors: &mut backing.neighbors,
+                routes: &mut backing.routes,
+                paths: &mut backing.paths,
+                output: &mut backing.output,
+                limits: gap_config.pure,
+            },
+            PrivacySlots {
+                instance: &mut gap_privacy_instance,
+                credits: &mut backing.credits,
+                intents: &mut backing.intents,
+                limits: gap_config.privacy,
             },
         )?;
-        Some(Datastore::new(
-            ds::Client::new(
-                protocol,
-                EndpointSource::live(live.clone(), b"datastore", context.resolution_context()),
-                ds::Limits {
-                    reply_frames: 1,
-                    reply_bytes: 65535,
-                    io_slice_bytes: settings.native.io_slice_bytes,
-                    ..ds::Limits::default()
-                },
-            )?,
-            settings.datastore_timeout,
-        )?)
-    } else {
-        None
-    };
-    // One explicit extra native DATASTORE connection serializes only
-    // optional cache PUTs and score-mutating replication selections.
-    // The shared index worker is still created exactly once below.
-    let mut gap_storage_peers = filled(
-        settings.gap.storage_len(settings.gap.native.peer_records),
-        gap_pure::storage::PeerSlot::new(),
-    )?;
-    let mut gap_cache_rows = Vec::new();
-    gap_cache_rows
-        .try_reserve_exact(settings.gap.cache_len())
-        .map_err(|_| ProtocolError::Capacity)?;
-    gap_cache_rows.resize_with(settings.gap.cache_len(), || {
-        gap_pure::storage::CacheSlot::with_frame_limit(settings.gap.frame_bytes)
-    });
-    let mut gap_migration_rows = Vec::new();
-    gap_migration_rows
-        .try_reserve_exact(settings.gap.migration_len())
-        .map_err(|_| ProtocolError::Capacity)?;
-    gap_migration_rows.resize_with(settings.gap.migration_len(), || {
-        gap_pure::storage::MigrationSlot::with_frame_limit(settings.gap.frame_bytes)
-    });
-    let gap_storage_owner = if settings.gap.storage_enabled() {
-        Some(gap_pure::storage::Owner::new(
-            &mut gap_storage_instance,
-            &mut gap_storage_peers,
-            &mut gap_cache_rows,
-            &mut gap_migration_rows,
-            settings.gap.storage,
-        )?)
-    } else {
-        None
-    };
-    let mut gap_storage_ds_instance = ds::Instance::new();
-    let mut gap_storage_ds_slots = [ds::Slot::new()];
-    let mut gap_storage_ds_reservations = [];
-    let gap_storage_port = if settings.gap.storage_enabled() {
-        let protocol = ds::ProtocolClient::new(
-            &mut gap_storage_ds_instance,
-            &mut gap_storage_ds_slots,
-            &mut gap_storage_ds_reservations,
-            ds::ProtocolLimits {
-                max_pending: 1,
-                max_lifetime: settings.datastore_timeout,
-                ..ds::ProtocolLimits::default()
-            },
+        let datastore = Datastore::new(
+            gap_ds.client(datastore_source(), datastore_timeout, io_slice_bytes)?,
+            datastore_timeout,
         )?;
-        Some(
-            GapStorage::Datastore::new(
-                ds::Client::new(
-                    protocol,
-                    EndpointSource::live(live.clone(), b"datastore", context.resolution_context()),
-                    ds::Limits {
-                        reply_frames: 1,
-                        reply_bytes: 65535,
-                        io_slice_bytes: settings.native.io_slice_bytes,
-                        ..ds::Limits::default()
-                    },
-                )?,
-                settings.datastore_timeout,
+        // GAP keeps peer migration control even without local storage work.
+        // Only cache PUTs and replication selections need the second connection.
+        let limits = gap_config.storage.limits();
+        let port: Option<Box<dyn MaintenancePort + '_>> = if limits.uses_datastore() {
+            let port = MaintenanceStore::new(
+                gap_storage_ds.client(datastore_source(), datastore_timeout, io_slice_bytes)?,
+                datastore_timeout,
             )
-            .map_err(|e| e as Box<dyn Error>)?,
-        )
+            .map_err(|e| e as Box<dyn Error>)?;
+            Some(Box::new(port))
+        } else {
+            None
+        };
+        let storage = GapStorage::Setup {
+            instance: &mut gap_storage_instance,
+            peers: &mut backing.storage_peers,
+            cache: &mut backing.cache,
+            migration: &mut backing.migration,
+            limits,
+            port,
+            resolver: None,
+        };
+        let endpoint = EndpointSource::live(live.clone(), b"core", context.resolution_context());
+        let respect =
+            EndpointSource::live(live.clone(), b"peerstore", context.resolution_context());
+        Some((gap_config, state, datastore, storage, endpoint, respect))
     } else {
         None
     };
-    let gap_storage_parts = match (gap_storage_owner, gap_storage_port) {
-        (Some(owner), Some(port)) => Some((owner, port)),
-        (None, None) => None,
-        _ => return Err(ProtocolError::Conflict.into()),
-    };
-    let mut ds_instance = ds::Instance::new();
-    let mut ds_slots = [ds::Slot::new()];
-    let mut ds_reservations = [];
-    let ds_protocol = ds::ProtocolClient::new(
-        &mut ds_instance,
-        &mut ds_slots,
-        &mut ds_reservations,
-        ds::ProtocolLimits {
-            max_pending: 1,
-            max_lifetime: settings.datastore_timeout,
-            ..ds::ProtocolLimits::default()
-        },
-    )?;
+    let mut local_ds = DatastoreSlot::new();
     let datastore = Datastore::new(
-        ds::Client::new(
-            ds_protocol,
-            datastore_source,
-            ds::Limits {
-                reply_frames: 1,
-                reply_bytes: 65535,
-                io_slice_bytes: settings.native.io_slice_bytes,
-                ..ds::Limits::default()
-            },
-        )?,
-        settings.datastore_timeout,
+        local_ds.client(datastore_source(), datastore_timeout, io_slice_bytes)?,
+        datastore_timeout,
     )?;
     let mut pils_instance = PilsInstance::new();
     let signer = PilsSigner::new(PilsClient::<32>::new(
@@ -423,9 +292,9 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
     let mut serving_cadet_id = CadetInstance::new();
     let mut serving_ports = [CadetPortSlot::new(); 1];
     let mut serving_channels = filled(
-        if settings.serve_cadet {
-            settings
-                .serving
+        if let Some(serve) = &settings.serving {
+            serve
+                .limits
                 .channels
                 .checked_add(1)
                 .ok_or(ProtocolError::Capacity)?
@@ -434,32 +303,11 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         },
         CadetChannelSlot::new(),
     )?;
-    let mut serving_ds_id = ds::Instance::new();
-    let mut serving_ds_slots = [ds::Slot::new()];
-    let mut serving_ds_reservations = [];
-    let serving_parts = if settings.serve_cadet {
-        let protocol = ds::ProtocolClient::new(
-            &mut serving_ds_id,
-            &mut serving_ds_slots,
-            &mut serving_ds_reservations,
-            ds::ProtocolLimits {
-                max_pending: 1,
-                max_lifetime: settings.datastore_timeout,
-                ..ds::ProtocolLimits::default()
-            },
-        )?;
+    let mut serving_ds = DatastoreSlot::new();
+    let serving_parts = if let Some(serve) = &settings.serving {
         let datastore = Datastore::new(
-            ds::Client::new(
-                protocol,
-                EndpointSource::live(live.clone(), b"datastore", context.resolution_context()),
-                ds::Limits {
-                    reply_frames: 1,
-                    reply_bytes: 65535,
-                    io_slice_bytes: settings.native.io_slice_bytes,
-                    ..ds::Limits::default()
-                },
-            )?,
-            settings.datastore_timeout,
+            serving_ds.client(datastore_source(), datastore_timeout, io_slice_bytes)?,
+            datastore_timeout,
         )?;
         let client = CadetClient::new(
             &mut serving_cadet_id,
@@ -471,7 +319,7 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
                 ..CadetLimits::default()
             },
         )?;
-        Some((client, datastore))
+        Some((serve, client, datastore))
     } else {
         None
     };
@@ -511,58 +359,55 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
     // resolution port is passed to the factory; no temporary fake resolver
     // or second Index/WAL is created. Failure leaves this Server owned so
     // the common shutdown path still actually joins that original worker.
-    let gap_settings = settings.gap;
     let query_capacity = settings.queries;
     let gap_core_instance = &mut gap_core_instance;
     let respect_instance = &mut respect_instance;
     if let Err(error) = server.initialize_peers(move |resolver, server_clock| {
-        let gap = match (gap_protocol, gap_datastore, gap_privacy) {
-            (Some(protocol), Some(datastore), Some(privacy)) => {
-                let source_resolver = resolver.clone();
-                let mut router =
+        let gap =
+            if let Some((
+                gap_config,
+                protocol,
+                datastore,
+                mut storage,
+                gap_endpoint,
+                respect_endpoint,
+            )) = gap_local
+            {
+                if !Arc::ptr_eq(&gap_endpoint.clock(), &server_clock) {
+                    return Err(server::gap::Error::SourceInitialization(
+                        source::Failure::service(ProtocolError::Conflict),
+                    )
+                    .into_provider_failure());
+                }
+                if storage.limits.pushing {
+                    storage.resolver = Some(resolver.clone());
+                }
+                Some(
                     GapRouter::<_, _, { peer::CORE_PEERS }, { peer::CORE_SENDS }>::new(
-                        gap_core_instance,
-                        gap_endpoint,
-                        peer::class_order(),
-                        gap_settings.core,
+                        CoreSetup {
+                            instance: gap_core_instance,
+                            endpoint: gap_endpoint,
+                            order: peer::class_order(),
+                            limits: gap_config.core,
+                        },
                         protocol,
-                        privacy,
                         Accounting::Peerstore {
                             instance: respect_instance,
                             endpoint: respect_endpoint,
                         },
-                        move |source_clock| {
-                            if !Arc::ptr_eq(&source_clock, &server_clock) {
-                                return Err(source::Failure::service(ProtocolError::Conflict));
-                            }
-                            ServingSource::new(
-                                datastore,
-                                Some(source_resolver),
-                                gap_settings.source,
-                            )
-                            .map_err(source::Failure::operation)
+                        Some(storage),
+                        move |_| {
+                            ServingSource::new(datastore, Some(resolver), gap_config.source)
+                                .map_err(source::Failure::operation)
                         },
                         peer::Entropy,
-                        gap_settings.native,
+                        gap_config.native,
                     )
-                    .map_err(server::gap::Error::into_provider_failure)?;
-                if let Some((owner, port)) = gap_storage_parts {
-                    let driver = GapStorage::Driver::new(
-                        owner,
-                        Box::new(port),
-                        Some(resolver),
-                        router.clock(),
-                    )
-                    .map_err(server::ProviderFailure::operation)?;
-                    router
-                        .install_storage(driver)
-                        .map_err(server::gap::Error::into_provider_failure)?;
-                }
-                Some(router)
-            }
-            (None, None, None) => None,
-            _ => return Err(server::ProviderFailure::operation(ProtocolError::Conflict)),
-        };
+                    .map_err(server::gap::Error::into_provider_failure)?,
+                )
+            } else {
+                None
+            };
         Pair::discovery(direct, gap, query_capacity).map_err(server::ProviderFailure::operation)
     }) {
         failures.record(Stage::Main, Box::new(ServiceFailure(error)));
@@ -576,13 +421,13 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         drop(serving_parts);
         None
     } {
-        Some((client, datastore)) => {
+        Some((serve, client, datastore)) => {
             let built = server
                 .on_demand_resolver()
                 .map_err(|error| Box::new(ServiceFailure(error)) as Cause)
                 .and_then(|resolver| {
-                    let source = ServingSource::new(datastore, Some(resolver), settings.source)?;
-                    ServingServer::new(client, source, settings.serving)
+                    let source = ServingSource::new(datastore, Some(resolver), serve.source)?;
+                    ServingServer::new(client, source, serve.limits)
                         .map_err(|error| Box::new(error) as Cause)
                 });
             match built {
@@ -612,29 +457,30 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
             ))
         } else {
             let mut out = io::stdout().lock();
+            let gap_storage = settings.gap.map(|gap| gap.storage.limits());
             writeln!(
                 out,
                 "READY fs {} route-backend={} serve-backend={} gap-policy={} gap-delay={} content-caching={} content-pushing={}",
                 settings.directory.display(),
-                match (settings.direct_cadet, settings.gap.enabled) {
+                match (settings.direct_cadet.is_some(), settings.gap.is_some()) {
                     (true, true) => "direct-cadet+dht+gap-core-fs-cover-budget",
                     (false, true) => "dht+gap-core-fs-cover-budget",
                     (true, false) => "direct-cadet+dht",
                     (false, false) => "dht",
                 },
-                if settings.serve_cadet {
+                if settings.serving.is_some() {
                     "cadet"
                 } else {
                     "disabled"
                 },
-                if settings.gap.enabled {
+                if settings.gap.is_some() {
                     "local-core-cover-budget"
                 } else {
                     "disabled"
                 },
-                settings.gap.enabled && settings.gap.privacy.randomized_delays,
-                settings.gap.enabled && settings.gap.storage.caching,
-                settings.gap.enabled && settings.gap.storage.pushing,
+                settings.gap.is_some_and(|gap| gap.privacy.randomized_delays),
+                gap_storage.is_some_and(|limits| limits.caching),
+                gap_storage.is_some_and(|limits| limits.pushing),
             )
             .and_then(|()| out.flush())
         };

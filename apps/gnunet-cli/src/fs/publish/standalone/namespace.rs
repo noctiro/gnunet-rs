@@ -4,17 +4,20 @@ use gnunet::{
     clients::identity::{
         Instance, KeyType, Limits, Lookup, LookupOutcome, LookupProgress, Progress, SecretKey, ipc,
     },
-    crypto::{EddsaPublicKey, gns::EdkeySecret},
     datastore_host::{Instance as StoreInstance, ReservationSlot, Slot},
     fs::{Limits as UriLimits, Namespace, Uri, metadata},
     fs_host::{
         Buffers, Control,
         extraction::Policy,
         ipc::EndpointSource,
-        namespace::graph::{Graph, Limits as GraphLimits},
+        namespace::{
+            Publication,
+            graph::{Graph, Limits as GraphLimits},
+        },
         network::ublock::UblockOptions,
     },
 };
+use gnunet_crypto::{EddsaPublicKey, gns::EdkeySecret};
 use std::{
     error::Error,
     future::{Future, poll_fn},
@@ -255,10 +258,12 @@ impl Authorization {
                         store,
                         &self.secret,
                         &mut graph,
-                        &self.label,
-                        label,
-                        uri,
-                        metadata,
+                        Publication {
+                            identifier: &self.label,
+                            update: label,
+                            uri,
+                            metadata,
+                        },
                         options,
                         control,
                     )
@@ -269,10 +274,12 @@ impl Authorization {
                     .store_namespace(
                         store,
                         &self.secret,
-                        &self.label,
-                        b"",
-                        uri,
-                        metadata,
+                        Publication {
+                            identifier: &self.label,
+                            update: b"",
+                            uri,
+                            metadata,
+                        },
                         options,
                         control,
                     )

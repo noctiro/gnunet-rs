@@ -1,8 +1,4 @@
 //! Recovery after an applied replacement retains both original image identities.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native recovery assertions inspect original objects and actual namespace effects"
-)]
 use super::*;
 use std::io::Write;
 

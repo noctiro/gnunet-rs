@@ -1,9 +1,10 @@
 //! Admission of verified, immutable CORE HELLOs to the original PEERSTORE job.
 
-use super::{Job, KEY, Port, SUBSYSTEM, Stage, temporary};
+use super::{Job, Port, Stage, temporary};
 use crate::{Bound, Error, Event, Fault, bound, core, ps};
 use gnunet_resources::try_reserve_bounded_deque;
 use gnunet_topology::VerifiedFrame;
+use gnunet_wire::official::peerstore::{HELLO_KEY, HELLO_SUBSYSTEM};
 use tokio::time::Instant;
 
 pub(super) struct Incoming<'id> {
@@ -79,8 +80,8 @@ impl<'id> Port<'id> {
         let op = match self.client.iterate(
             ps::Filter {
                 peer: Some(input.peer),
-                subsystem: Some(SUBSYSTEM),
-                key: Some(KEY),
+                subsystem: Some(HELLO_SUBSYSTEM),
+                key: Some(HELLO_KEY),
             },
             input.bound.until,
         ) {
@@ -114,7 +115,7 @@ mod tests {
     use super::*;
     use crate::{EndpointSource, Limits};
     use gnunet_client::core::CoreClient;
-    use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_eddsa::EddsaPrivateKey;
     use gnunet_hello::{AbsoluteTime, HelloBuilder, SignatureCoverage};
 
     fn signed(limits: Limits, expiry: u64) -> Result<core::Message, Error> {
@@ -133,10 +134,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check signed frame ownership and original admission under backpressure"
-    )]
     fn original_hello_survives_refusal_until_admission_or_authenticated_expiry() -> Result<(), Error>
     {
         let mut core_owner = core::Instance::new();
@@ -160,8 +157,8 @@ mod tests {
         let busy = port.client.iterate(
             ps::Filter {
                 peer: None,
-                subsystem: Some(SUBSYSTEM),
-                key: Some(KEY),
+                subsystem: Some(HELLO_SUBSYSTEM),
+                key: Some(HELLO_KEY),
             },
             now + 10_000_000,
         )?;

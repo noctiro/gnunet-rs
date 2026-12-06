@@ -15,4 +15,5 @@ alloc = []
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
+gnunet-eddsa.workspace = true
+sha2.workspace = true

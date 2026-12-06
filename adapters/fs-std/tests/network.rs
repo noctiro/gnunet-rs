@@ -1,9 +1,5 @@
 //! Whole-file transfer over actual local test MQs and real encrypted trees.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Transfer tests assert authentication, stream and deadline boundaries"
-)]
 use gnunet_fs::{
     Content,
     content::{BLOCK_BYTES, EncodedNode},
@@ -11,7 +7,7 @@ use gnunet_fs::{
 use gnunet_fs_host::{
     BlockSink, Buffers, Control, Insert, Limits, Repository,
     ipc::EndpointSource,
-    network::{DownloadOptions, Error},
+    network::{DownloadOptions, DownloadRequest, Error},
 };
 use gnunet_types::AbsoluteTime;
 use gnunet_wire::official::fs::{BlockType, ClientPut, Request, Response};
@@ -156,7 +152,7 @@ fn named_partial_download_reuses_verified_data_and_indices_and_honors_delete() -
         for (filename, policy) in [("discard", IncompleteOutput::Delete), ("keep", IncompleteOutput::Keep)] {
             let source = EndpointSource::unix(socket.clone());
             let transfer = DownloadOptions {queries_per_connection: 8, request_parallelism: NonZeroU32::MIN, ..options(&source, 3_000_000)?};
-            let pull = output.download_resumable(filename, source, content, &mut buffers, transfer, policy, |progress| {
+            let pull = output.download_resumable(filename, DownloadRequest::new(source, content, transfer), &mut buffers, policy, |progress| {
                 if progress.plaintext_bytes < BLOCK_BYTES as u64 { Control::Continue } else { Control::Cancel }
             });
             let server = async {
@@ -182,7 +178,7 @@ fn named_partial_download_reuses_verified_data_and_indices_and_honors_delete() -
         assert_eq!(&partial[index..], &plain_index);
         let source = EndpointSource::unix(socket);
         let transfer = DownloadOptions {queries_per_connection: 8, ..options(&source, 3_000_000)?};
-        let pull = output.download_resumable("keep", source, content, &mut buffers, transfer, IncompleteOutput::Keep, |_|Control::Continue);
+        let pull = output.download_resumable("keep", DownloadRequest::new(source, content, transfer), &mut buffers, IncompleteOutput::Keep, |_|Control::Continue);
         let server = async {
             let (mut stream, _) = listener.accept().await?;
             let next = requested(&mut stream, &blocks).await?;
@@ -200,7 +196,7 @@ fn named_partial_download_reuses_verified_data_and_indices_and_honors_delete() -
         // Completed plaintext can be reauthenticated without an available MQ.
         let source = EndpointSource::unix(temp.0.join("offline.sock"));
         let transfer = options(&source, 1_000_000)?;
-        let read = output.download_resumable("keep", source, content, &mut buffers, transfer, IncompleteOutput::Delete, |_|Control::Continue).await?;
+        let read = output.download_resumable("keep", DownloadRequest::new(source, content, transfer), &mut buffers, IncompleteOutput::Delete, |_|Control::Continue).await?;
         assert_eq!(read.verified.content(), content);
         assert_eq!(fs::read(&path)?, data);
 
@@ -208,7 +204,7 @@ fn named_partial_download_reuses_verified_data_and_indices_and_honors_delete() -
         fs::write(&unrelated, b"unrelated file")?;
         let source = EndpointSource::unix(temp.0.join("resume.sock"));
         let transfer = DownloadOptions { queries_per_connection: 8, request_parallelism: NonZeroU32::MIN, ..options(&source, 3_000_000)? };
-        let pull = output.download_resumable("already-there", source, content, &mut buffers, transfer, IncompleteOutput::Delete, |_| Control::Continue);
+        let pull = output.download_resumable("already-there", DownloadRequest::new(source, content, transfer), &mut buffers, IncompleteOutput::Delete, |_| Control::Continue);
         let server = async {
             let (mut stream, _) = listener.accept().await?;
             assert_eq!(requested(&mut stream, &blocks).await?, content.query);
@@ -308,9 +304,12 @@ fn sibling_requests_overlap_and_reverse_replies_keep_authenticated_file_order() 
             };
             let mut output = Vec::new();
             let mut buffers = Buffers::new();
-            let transfer = buffers.download(source, content, &mut output, None, policy, |_| {
-                Control::Continue
-            });
+            let transfer = buffers.download(
+                DownloadRequest::new(source, content, policy),
+                &mut output,
+                None,
+                |_| Control::Continue,
+            );
             let (result, server) = timeout(Duration::from_secs(3), async {
                 tokio::join!(transfer, server)
             })
@@ -350,11 +349,9 @@ fn authenticated_multiblock_and_empty_download_reuses_bounded_mq_and_verified_ca
                 let completed = timeout(
                     Duration::from_secs(3),
                     buffers.download(
-                        source,
-                        content,
+                        DownloadRequest::new(source, content, policy),
                         &mut output,
                         Some(&mut cache),
-                        policy,
                         |_| Control::Continue,
                     ),
                 )
@@ -371,11 +368,9 @@ fn authenticated_multiblock_and_empty_download_reuses_bounded_mq_and_verified_ca
                 let mut cached = Vec::new();
                 let result = buffers
                     .download(
-                        source,
-                        content,
+                        DownloadRequest::new(source, content, policy),
                         &mut cached,
                         Some(&mut cache),
-                        policy,
                         |_| Control::Continue,
                     )
                     .await?;
@@ -402,9 +397,12 @@ fn matching_ciphertext_query_with_wrong_plaintext_key_never_writes_or_completes(
             let policy = options(&source, 5_000_000)?;
             let mut output = Vec::new();
             let result = Buffers::new()
-                .download(source, content, &mut output, None, policy, |_| {
-                    Control::Continue
-                })
+                .download(
+                    DownloadRequest::new(source, content, policy),
+                    &mut output,
+                    None,
+                    |_| Control::Continue,
+                )
                 .await;
             assert!(matches!(
                 result,
@@ -432,9 +430,12 @@ fn original_deadline_also_bounds_a_partially_written_plaintext_output() -> TestR
             let (mut output, mut receiver) = tokio::io::duplex(1);
             let result = timeout(
                 Duration::from_secs(2),
-                Buffers::new().download(source, content, &mut output, None, policy, |_| {
-                    Control::Continue
-                }),
+                Buffers::new().download(
+                    DownloadRequest::new(source, content, policy),
+                    &mut output,
+                    None,
+                    |_| Control::Continue,
+                ),
             )
             .await?;
             assert!(matches!(result, Err(Error::Deadline { .. })));

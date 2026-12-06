@@ -1,13 +1,12 @@
 //! Actual caller-driven official NAMESTORE SERVICE using one explicit fenced
-//! snapshot worker. No private identity runtime, GNS host, Resolver or task is
-//! constructed. All private frames/snapshot bodies use erased owned storage.
+//! storage worker. The caller supplies the runtime and listeners.
 #![cfg(any(unix, windows))]
 #![forbid(unsafe_code)]
-pub use gnunet_snapshot_host::{backend, worker};
-/// Open and maintain the same authoritative snapshot used by the service.
-pub mod database;
+/// Open and maintain the same authoritative store used by the service.
+pub use gnunet_namestore_storage::database;
+pub use gnunet_snapshot_host::backend;
 mod error;
 pub use error::Error;
 pub mod server;
-mod snapshot;
+pub mod worker;
 pub use gnunet_namestore::critical_type;

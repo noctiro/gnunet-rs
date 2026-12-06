@@ -40,7 +40,7 @@ impl Directory {
             parent_sync: Some(parent_sync),
         })
     }
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(in crate::store) fn from_file(file: File) -> io::Result<Self> {
         Ok(Self::held(paths::Directory::from_file(&file)?))
     }

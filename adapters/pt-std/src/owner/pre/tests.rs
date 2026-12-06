@@ -3,7 +3,7 @@ use super::super::{
     testing::{Ports, frame, notify, source},
     *,
 };
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_pt::exit;
 use gnunet_service_runtime::clock::SystemClock;
 use gnunet_wire::official::{
@@ -341,7 +341,7 @@ fn native_pre_case(canonical_input_expiry: bool) -> Result<(), Failure> {
             let mut vpn = vpn::Instance::new();
             let mut cadet = cadet::Instance::new();
             let mut dht = gnunet_dht_client_host::Instance::new();
-            let mut discovery = discovery::Native::new(
+            let mut discovery = discovery::Dht::new(
                 &mut dht,
                 source(dht_listener.local_addr()?, b"dht", ports.clone())?,
             )?;

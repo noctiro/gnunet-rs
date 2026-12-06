@@ -48,6 +48,18 @@ impl Reporter {
         self.0.failed.get()
     }
 
+    /// Return the selected translation catalog for command output independent of log levels.
+    ///
+    /// # Errors
+    /// Returns an error if a logging callback currently owns the logger.
+    pub fn translations(&self) -> io::Result<Rc<dyn crate::locale::Translations>> {
+        self.0
+            .logger
+            .try_borrow()
+            .map(|logger| logger.translations())
+            .map_err(|_| io::Error::other("selected Logger is already borrowed"))
+    }
+
     /// Report through the actual selected file, level and logging policy.
     /// The first error is retained independently of the original business result.
     #[track_caller]
@@ -89,12 +101,26 @@ impl Reporter {
         template: &[u8],
         arguments: &[crate::format::Argument<'_>],
     ) {
+        self.message_with_catalog(level, site, |translations| {
+            let translated = translations.gettext(domain, template)?;
+            crate::format::render(&translated, arguments)
+        });
+    }
+
+    /// Render a byte message using the selected catalog after log filtering.
+    /// Use this when a format operand has its own translation.
+    #[track_caller]
+    pub fn message_with_catalog(
+        &self,
+        level: Level,
+        site: &'static str,
+        render: impl FnOnce(&dyn crate::locale::Translations) -> io::Result<Vec<u8>>,
+    ) {
         let caller = std::panic::Location::caller();
         self.emit(|logger| {
             let translations = logger.translations();
             service::diagnostic_body(logger, &self.0.clock, site, level, caller, || {
-                let translated = translations.gettext(domain, template)?;
-                crate::format::render(&translated, arguments)
+                render(&*translations)
             })
         });
     }

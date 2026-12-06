@@ -1,8 +1,4 @@
 //! Constructor origin admission only; no driver poll, socket or device access.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "One original public lifecycle verifies refusal preserves the retained quarantine and owners"
-)]
 use gnunet_cadet_host as cadet;
 use gnunet_exit::{
     PeerProfiles,

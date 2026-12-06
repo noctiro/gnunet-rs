@@ -300,9 +300,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         if let Some(sender) = sender {
             let expected = if let Some(peer) = auth.peer {
-                gnunet_crypto::hash512(&peer)
+                gnunet_hash::hash512(&peer)
             } else {
-                gnunet_crypto::hash512(&auth.public)
+                gnunet_hash::hash512(&auth.public)
             };
             if sender != &expected {
                 return Err(Fault::Authentication.into());

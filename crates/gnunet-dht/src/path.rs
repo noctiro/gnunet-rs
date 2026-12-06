@@ -1,11 +1,14 @@
 //! Official purpose-6 signed DHT paths, independent of network/session authority.
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, hash512};
-use gnunet_types::Error;
-use gnunet_wire::official::dht::{PATH_ELEMENT_LEN, Path};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
+use gnunet_hash::hash512;
+use gnunet_types::{AbsoluteTime, Error};
+use gnunet_wire::official::dht::{Path, PathElement};
 /// Official GNUNET_SIGNATURE_PURPOSE_DHT_HOP.
 pub const PURPOSE: u32 = 6;
 /// Exact signed bytes, including purpose header.
 pub const SIGNED_LEN: usize = 144;
+
+const ORIGIN: [u8; 32] = [0; 32];
 /// Encode the exact original signing region. This does not authorize a signer.
 #[must_use]
 pub fn region(
@@ -33,6 +36,60 @@ pub struct Failure {
     /// Actual primitive/region error at that exact entry.
     pub reason: Error,
 }
+
+/// Borrowed signed path segments and the optional original truncation boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordedPath<'frame> {
+    /// Predecessor before the first retained element.
+    pub truncated: Option<&'frame [u8; 32]>,
+    /// Entries traversed when storing the block.
+    pub put: Path<'frame>,
+    /// Entries traversed when returning the block.
+    pub get: Path<'frame>,
+}
+
+impl<'frame> RecordedPath<'frame> {
+    /// Number of recorded entries across both segments.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        self.put.len() + self.get.len()
+    }
+
+    /// Whether neither segment contains an entry.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.put.is_empty() && self.get.is_empty()
+    }
+
+    fn elements(self) -> impl DoubleEndedIterator<Item = PathElement<'frame>> {
+        self.put.elements().chain(self.get.elements())
+    }
+}
+
+/// Unverified fields borrowed from the same tracked PUT or RESULT frame.
+#[derive(Debug)]
+pub struct TrackedPath<'frame> {
+    /// Exact block bytes named by the signatures.
+    pub payload: &'frame [u8],
+    /// Expiration named by the signatures.
+    pub expiration: AbsoluteTime,
+    /// Original recorded entries, excluding the actual sender.
+    pub recorded: RecordedPath<'frame>,
+    /// Separate signature carried by the actual sender.
+    pub sender_signature: &'frame [u8; 64],
+}
+
+/// Peer identities and current time supplied by the receiving network owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceiveContext<'peer> {
+    /// Authenticated sender identity from the underlay.
+    pub sender: &'peer [u8; 32],
+    /// Local recipient identity used for this frame.
+    pub recipient: &'peer [u8; 32],
+    /// Current absolute time. Expiration equal to this instant remains valid.
+    pub now: AbsoluteTime,
+}
+
 /// Verify recorded entries in reverse order, exactly binding payload hash,
 /// expiration, original/truncated predecessor and final recipient. An entry's
 /// identity is its signer, despite the legacy C field name `pred`.
@@ -47,43 +104,42 @@ pub fn verify(
     get: Path<'_>,
     recipient: &[u8; 32],
 ) -> Result<(), Failure> {
-    verify_recorded(
-        &hash512(payload),
-        expiration,
+    let recorded = RecordedPath {
         truncated,
         put,
         get,
-        recipient,
-    )
+    };
+    if recorded.is_empty() {
+        return Ok(());
+    }
+    verify_recorded(&hash512(payload), expiration, recorded, recipient)
 }
-fn verify_recorded(
+pub(crate) fn verify_recorded(
     hash: &[u8; 64],
     expiration: u64,
-    truncated: Option<&[u8; 32]>,
-    put: Path<'_>,
-    get: Path<'_>,
+    recorded: RecordedPath<'_>,
     recipient: &[u8; 32],
 ) -> Result<(), Failure> {
-    let n = put.len() + get.len();
-    for index in (0..n).rev() {
-        let (signature, signer) = entry(put, get, index);
-        let predecessor = if index == 0 {
-            truncated.copied().unwrap_or([0; 32])
-        } else {
-            entry(put, get, index - 1).1
-        };
-        let successor = if index + 1 == n {
-            *recipient
-        } else {
-            entry(put, get, index + 1).1
-        };
-        if let Err(reason) = EddsaPublicKey::from_bytes(signer).verify(
+    let mut index = recorded.len();
+    let mut entries = recorded.elements().rev().peekable();
+    let mut successor = recipient;
+    while let Some(entry) = entries.next() {
+        index -= 1;
+        let predecessor = entries
+            .peek()
+            .copied()
+            .map(PathElement::signer)
+            .or(recorded.truncated)
+            .unwrap_or(&ORIGIN);
+        let signer = entry.signer();
+        if let Err(reason) = EddsaPublicKey::from_bytes(*signer).verify(
             PURPOSE,
-            &region(hash, expiration, &predecessor, &successor),
-            &EddsaSignature::from_bytes(signature),
+            &region(hash, expiration, predecessor, successor),
+            &EddsaSignature::from_bytes(*entry.signature()),
         ) {
             return Err(Failure { index, reason });
         }
+        successor = signer;
     }
     Ok(())
 }
@@ -92,56 +148,56 @@ fn verify_recorded(
 /// and expiry must be supplied by the service, not extracted as authority from
 /// unsigned metadata. Expiration equal to `now` remains valid in GNUnet.
 /// This strict proof API never truncates a path; every original cause propagates.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Original sender, recipient, clock and each independently borrowed wire component remain explicit verification inputs."
-)]
-pub fn verify_incoming(
-    payload: &[u8],
-    expiration: u64,
-    now: u64,
-    truncated: Option<&[u8; 32]>,
-    put: Path<'_>,
-    get: Path<'_>,
-    sender: &[u8; 32],
-    recipient: &[u8; 32],
-    signature: &[u8; 64],
-) -> Result<(), Error> {
-    if expiration < now {
-        return Err(Error::Stale);
-    }
-    let hash = hash512(payload);
-    verify_sender(
-        &hash, expiration, truncated, put, get, sender, recipient, signature,
-    )?;
-    verify_recorded(&hash, expiration, truncated, put, get, sender)
+pub fn verify_incoming(path: &TrackedPath<'_>, context: ReceiveContext<'_>) -> Result<(), Error> {
+    let verifier = IncomingVerifier::new(path, context)?;
+    verifier.verify_sender(path.recorded)?;
+    verifier
+        .verify_recorded(path.recorded)
         .map_err(|failure| failure.reason)
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Sender signature verification binds each original independently borrowed path and both actual peer identities"
-)]
-fn verify_sender(
-    hash: &[u8; 64],
+
+struct IncomingVerifier<'frame, 'peer> {
+    hash: [u8; 64],
     expiration: u64,
-    truncated: Option<&[u8; 32]>,
-    put: Path<'_>,
-    get: Path<'_>,
-    sender: &[u8; 32],
-    recipient: &[u8; 32],
-    signature: &[u8; 64],
-) -> Result<(), Error> {
-    let n = put.len() + get.len();
-    let predecessor = if n == 0 {
-        truncated.copied().unwrap_or([0; 32])
-    } else {
-        entry(put, get, n - 1).1
-    };
-    EddsaPublicKey::from_bytes(*sender).verify(
-        PURPOSE,
-        &region(hash, expiration, &predecessor, recipient),
-        &EddsaSignature::from_bytes(*signature),
-    )
+    signature: &'frame [u8; 64],
+    context: ReceiveContext<'peer>,
+}
+
+impl<'frame, 'peer> IncomingVerifier<'frame, 'peer> {
+    fn new(path: &TrackedPath<'frame>, context: ReceiveContext<'peer>) -> Result<Self, Error> {
+        if path.expiration < context.now {
+            return Err(Error::Stale);
+        }
+        Ok(Self {
+            hash: hash512(path.payload),
+            expiration: path.expiration.as_micros(),
+            signature: path.sender_signature,
+            context,
+        })
+    }
+
+    fn verify_sender(&self, recorded: RecordedPath<'_>) -> Result<(), Error> {
+        let predecessor = recorded
+            .elements()
+            .next_back()
+            .map(PathElement::signer)
+            .or(recorded.truncated)
+            .unwrap_or(&ORIGIN);
+        EddsaPublicKey::from_bytes(*self.context.sender).verify(
+            PURPOSE,
+            &region(
+                &self.hash,
+                self.expiration,
+                predecessor,
+                self.context.recipient,
+            ),
+            &EddsaSignature::from_bytes(*self.signature),
+        )
+    }
+
+    fn verify_recorded(&self, recorded: RecordedPath<'_>) -> Result<(), Failure> {
+        verify_recorded(&self.hash, self.expiration, recorded, self.context.sender)
+    }
 }
 /// Original routed-message path selection after strict sender verification.
 /// These borrowed bytes are metadata for the exact payload/expiry/peer inputs,
@@ -192,40 +248,25 @@ impl<'a> ReceivedPath<'a> {
 /// Receive a tracked PUT/RESULT path using the protocol's suffix recovery rule.
 /// The separate actual sender signature is verified first and is never salvaged.
 /// Only an earlier recorded Authentication failure can discard that element and
-/// its prefix. The selected suffix and original sender signature are reverified
-/// with the exact new boundary; all other errors propagate unchanged. The caller
-/// sets TRUNCATED when `removed != 0` and then appends the original sender's
-/// signature/key to its appropriate path, retaining the original peer identity.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Actual sender/recipient, original time and immutable PUT/GET/payload/signature components must remain explicit"
-)]
-pub fn receive_incoming<'a>(
-    payload: &[u8],
-    expiration: u64,
-    now: u64,
-    truncated: Option<&[u8; 32]>,
-    put: Path<'a>,
-    get: Path<'a>,
-    sender: &[u8; 32],
-    recipient: &[u8; 32],
-    signature: &[u8; 64],
-) -> Result<ReceivedPath<'a>, Error> {
-    if expiration < now {
-        return Err(Error::Stale);
-    }
-    let hash = hash512(payload);
-    verify_sender(
-        &hash, expiration, truncated, put, get, sender, recipient, signature,
-    )?;
-    let failure = match verify_recorded(&hash, expiration, truncated, put, get, sender) {
+/// its prefix. The already verified suffix retains its exact signature inputs;
+/// all other errors propagate unchanged. The caller sets TRUNCATED when
+/// `removed != 0` and then appends the original sender's signature/key to its
+/// appropriate path, retaining the original peer identity.
+pub fn receive_incoming<'frame>(
+    path: &TrackedPath<'frame>,
+    context: ReceiveContext<'_>,
+) -> Result<ReceivedPath<'frame>, Error> {
+    let verifier = IncomingVerifier::new(path, context)?;
+    let recorded = path.recorded;
+    verifier.verify_sender(recorded)?;
+    let failure = match verifier.verify_recorded(recorded) {
         Ok(()) => {
             return Ok(ReceivedPath {
-                truncated: truncated.copied(),
-                put,
-                get,
+                truncated: recorded.truncated.copied(),
+                put: recorded.put,
+                get: recorded.get,
                 removed: 0,
-                payload_hash: hash,
+                payload_hash: verifier.hash,
             });
         }
         Err(failure) => failure,
@@ -233,32 +274,17 @@ pub fn receive_incoming<'a>(
     if failure.reason != Error::Authentication {
         return Err(failure.reason);
     }
-    let selected = suffix(put, get, failure)?;
-    verify_sender(
-        &hash,
-        expiration,
-        Some(&selected.truncated),
-        selected.put,
-        selected.get,
-        sender,
-        recipient,
-        signature,
-    )?;
-    verify_recorded(
-        &hash,
-        expiration,
-        Some(&selected.truncated),
-        selected.put,
-        selected.get,
-        sender,
-    )
-    .map_err(|failure| failure.reason)?;
+    // Reverse verification has checked every entry after the failure. The
+    // removed signer's identity remains the predecessor of the first retained
+    // entry (or of the sender if none remain), so those proofs need no recheck.
+    let removed = failure.index + 1;
+    let selected = strip_prefix(recorded.put, recorded.get, removed)?;
     Ok(ReceivedPath {
         truncated: Some(selected.truncated),
         put: selected.put,
         get: selected.get,
-        removed: failure.index.checked_add(1).ok_or(Error::Overflow)?,
-        payload_hash: hash,
+        removed,
+        payload_hash: verifier.hash,
     })
 }
 /// Validated suffix metadata following the last invalid recorded entry. Calling
@@ -288,34 +314,16 @@ pub fn suffix<'a>(put: Path<'a>, get: Path<'a>, failure: Failure) -> Result<Suff
 }
 
 fn strip_prefix<'a>(put: Path<'a>, get: Path<'a>, removed: usize) -> Result<Suffix<'a>, Error> {
-    let truncated = entry(put, get, removed - 1).1;
-    let (put, get) = if removed <= put.len() {
-        (
-            Path::new(&put.as_bytes()[removed * PATH_ELEMENT_LEN..])?,
-            get,
-        )
+    let (truncated, put, get) = if removed <= put.len() {
+        let (truncated, put) = put.drop_prefix(removed)?;
+        (truncated, put, get)
     } else {
-        (
-            Path::empty(),
-            Path::new(&get.as_bytes()[(removed - put.len()) * PATH_ELEMENT_LEN..])?,
-        )
+        let (truncated, get) = get.drop_prefix(removed - put.len())?;
+        (truncated, Path::empty(), get)
     };
     Ok(Suffix {
-        truncated,
+        truncated: *truncated,
         put,
         get,
     })
-}
-fn entry(put: Path<'_>, get: Path<'_>, index: usize) -> ([u8; 64], [u8; 32]) {
-    let (bytes, index) = if index < put.len() {
-        (put.as_bytes(), index)
-    } else {
-        (get.as_bytes(), index - put.len())
-    };
-    let bytes = &bytes[index * PATH_ELEMENT_LEN..(index + 1) * PATH_ELEMENT_LEN];
-    let mut signature = [0; 64];
-    signature.copy_from_slice(&bytes[..64]);
-    let mut identity = [0; 32];
-    identity.copy_from_slice(&bytes[64..]);
-    (signature, identity)
 }

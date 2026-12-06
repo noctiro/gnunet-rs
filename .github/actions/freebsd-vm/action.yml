@@ -1,43 +1,106 @@
 name: FreeBSD CI workload
-description: Run native checks or qualify a desktop candidate in a disposable FreeBSD VM
+description: Run native checks, packaging, official interoperability or benchmarks in a disposable FreeBSD VM
 inputs:
   release:
     description: FreeBSD release
     required: true
-  workload:
-    description: The native or package CI workload
+  arch:
+    description: FreeBSD guest architecture
     required: true
+  host:
+    description: Expected native Rust host triple
+    required: true
+  workload:
+    description: The native, package, performance or native-reference workload
+    required: true
+  archive:
+    description: Output archive filename for the package workload
+    default: ''
+  performance-workload:
+    description: Benchmark workload selected for the workflow
+    default: ''
+  performance-suite:
+    description: Benchmark suite assigned to this guest
+    default: ''
+  compare-published:
+    description: Also run native interoperability workloads against the signed GNU release
+    default: 'false'
 runs:
   using: composite
   steps:
+    - name: Plan benchmark guest dependencies
+      id: benchmark
+      if: inputs.workload == 'performance'
+      shell: bash
+      env:
+        WORKLOAD: ${{ inputs.performance-workload }}
+        SUITE: ${{ inputs.performance-suite }}
+      run: |
+        tools=$(python3 -B tools/ci/performance/matrix.py freebsd-plan "$WORKLOAD" "$SUITE" tools)
+        case " $tools " in
+          *' psutil '*) printf 'psutil=true\n' >> "$GITHUB_OUTPUT" ;;
+        esac
     - name: Run in the FreeBSD VM and transfer results
       uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b
       env:
         GNUNET_FREEBSD_WORKLOAD: ${{ inputs.workload }}
-        GNUNET_FREEBSD_RELEASE: ${{ inputs.release }}
+        GNUNET_FREEBSD_HOST: ${{ inputs.host }}
+        GNUNET_FREEBSD_ARCHIVE: ${{ inputs.archive }}
+        GNUNET_FREEBSD_PERFORMANCE: ${{ inputs.performance-workload }}
+        GNUNET_FREEBSD_PERFORMANCE_SUITE: ${{ inputs.performance-suite }}
+        GNUNET_FREEBSD_PERFORMANCE_PSUTIL: ${{ steps.benchmark.outputs.psutil }}
+        GNUNET_FREEBSD_COMPARE_PUBLISHED: ${{ inputs.compare-published }}
       with:
         release: ${{ inputs.release }}
-        arch: x86_64
+        arch: ${{ inputs.arch }}
         # A single FS test compiler can exhaust a 6 GiB guest.
         mem: 10240
         cpu: 2
         sync: rsync
         copyback: true
-        envs: GNUNET_FREEBSD_WORKLOAD GNUNET_FREEBSD_RELEASE
+        envs: GNUNET_FREEBSD_WORKLOAD GNUNET_FREEBSD_HOST GNUNET_FREEBSD_ARCHIVE GNUNET_FREEBSD_PERFORMANCE GNUNET_FREEBSD_PERFORMANCE_SUITE GNUNET_FREEBSD_PERFORMANCE_PSUTIL GNUNET_FREEBSD_COMPARE_PUBLISHED
         prepare: |
           set -eu
-          pkg install -y ca_root_nss git python311 rustup-init
+          pkg install -y ca_root_nss git rustup-init
+          if [ "$GNUNET_FREEBSD_WORKLOAD" = performance ] || [ "$GNUNET_FREEBSD_WORKLOAD" = native-reference ]; then
+            pkg install -y python3 curl gettext-tools gmake gmp gnutls libgcrypt libidn2 libltdl libunistring meson ninja pkgconf sqlite3
+            if [ "${GNUNET_FREEBSD_PERFORMANCE_PSUTIL:-}" = true ]; then
+              flavor=$(python3 -c 'import sys; print(f"py{sys.version_info.major}{sys.version_info.minor}")')
+              pkg install -y "$flavor-psutil"
+              python3 -c 'import psutil'
+            fi
+            if [ "$GNUNET_FREEBSD_WORKLOAD" = native-reference ] && [ "$GNUNET_FREEBSD_COMPARE_PUBLISHED" = true ]; then
+              pkg install -y gnupg
+            fi
+          else
+            pkg install -y python311
+            ln -sf /usr/local/bin/python3.11 /usr/local/bin/python3
+          fi
           kldload -n netlink
-          ln -sf /usr/local/bin/python3.11 /usr/local/bin/python3
           pw useradd -n ci -m -s /bin/sh
         run: |
           set -eu
-          case "$GNUNET_FREEBSD_WORKLOAD" in
-            native|package) ;;
+          archive_name=${GNUNET_FREEBSD_ARCHIVE:-}
+          performance=${GNUNET_FREEBSD_PERFORMANCE:-}
+          suite=${GNUNET_FREEBSD_PERFORMANCE_SUITE:-}
+          case "$GNUNET_FREEBSD_WORKLOAD:$archive_name:$performance:$suite" in
+            native:::) argument='' ;;
+            native-reference:::)
+              case "$GNUNET_FREEBSD_COMPARE_PUBLISHED" in true|false) argument=$GNUNET_FREEBSD_COMPARE_PUBLISHED ;; *) exit 2 ;; esac
+              ;;
+            performance::*:*)
+              case "$performance" in ''|*[!a-z0-9-]*) exit 2 ;; esac
+              case "$suite" in ''|*[!a-z0-9-]*) exit 2 ;; esac
+              argument=$performance
+              ;;
+            package:gnunet-node-*.tar.gz::)
+              case "$archive_name" in *[!a-zA-Z0-9_.-]*) exit 2 ;; esac
+              argument="target/ci/desktop/$archive_name"
+              ;;
             *) exit 2 ;;
           esac
-          case "$GNUNET_FREEBSD_RELEASE" in
-            ''|*[!0-9.]*) exit 2 ;;
+          case "$GNUNET_FREEBSD_HOST" in
+            ''|*[!a-z0-9_-]*) exit 2 ;;
           esac
           source_directory=$PWD
           if [ "$GNUNET_FREEBSD_WORKLOAD" = package ]; then
@@ -48,14 +111,12 @@ runs:
           cp -R "$source_directory/." "$build_directory"
           chown -R ci:ci "$build_directory"
           status=0
-          su -l ci -c "cd '$build_directory' && sh tools/ci/freebsd.sh '$GNUNET_FREEBSD_WORKLOAD' '$GNUNET_FREEBSD_RELEASE'" || status=$?
+          su -l ci -c "cd '$build_directory' && sh tools/ci/freebsd.sh '$GNUNET_FREEBSD_WORKLOAD' '$GNUNET_FREEBSD_HOST' '$argument' '$suite'" || status=$?
           if [ "$status" -eq 0 ] && [ "$GNUNET_FREEBSD_WORKLOAD" = package ]; then
-            archive="$build_directory/target/ci/desktop/gnunet-node-x86_64-unknown-freebsd-$GNUNET_FREEBSD_RELEASE.tar.gz"
-            python3 -I -B "$source_directory/tools/ci/desktop-package.py" qualify-service "$archive" || status=$?
+            python3 -I -B "$source_directory/tools/ci/desktop" qualify-service "$build_directory/$argument" || status=$?
           fi
           results="$source_directory/target/ci/freebsd"
           mkdir -p "$results"
-          printf '%s\n' "$status" > "$results/exit-code"
           if [ -d "$build_directory/target/ci" ]; then
             cp -R "$build_directory/target/ci/." "$results"
           fi
@@ -65,11 +126,13 @@ runs:
           if [ "$status" -ne 0 ]; then
             { swapinfo -h; dmesg | tail -n 100; } > "$results/resources.log" 2>&1 || true
           fi
+          # Keep the gate outside the transferred build user's diagnostics.
+          printf '%s\n' "$status" > "$source_directory/target/ci/freebsd-exit-code"
           # Finish the transport step so the action copies back results on failure.
     - name: Require a successful guest workload
       shell: bash
       run: |
-        status=$(cat target/ci/freebsd/exit-code)
+        status=$(cat target/ci/freebsd-exit-code)
         if ! [[ "$status" =~ ^(0|[1-9][0-9]{0,2})$ ]] || (( status > 255 )); then
           echo 'Invalid FreeBSD workload result' >&2
           exit 1

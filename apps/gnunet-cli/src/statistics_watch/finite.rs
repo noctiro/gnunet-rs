@@ -4,15 +4,15 @@ use super::{
     driver::{self, Bound, Connection, Errors, Failed, Inputs, Names, Report},
     output::Output,
 };
-use crate::foreground::Signals;
 use gnunet_client::statistics::Statistic;
 use gnunet_client::statistics_handle::{
     DestroyOutcome, DestroyReport, GetFlow, GetId, SetterAdmission,
 };
-use gnunet_ipc_unix::{
+use gnunet_statistics_host::{
     IpcError,
     handle::{self, Event, Progress},
 };
+use gnunet_service_startup::StopSignals;
 use gnunet_types::Error;
 use std::{
     future::{Future, poll_fn},
@@ -70,7 +70,7 @@ impl Destination<'_> {
 pub(super) struct Node<'a> {
     pub selector: &'a Names,
     pub connection: &'a Connection,
-    pub signals: &'a mut Signals,
+    pub signals: &'a mut StopSignals,
     pub resolver: &'a mut gnunet_resolver_broker::Driver<4, 256>,
     pub deadline: Option<Instant>,
 }
@@ -145,7 +145,7 @@ pub(super) async fn command(inputs: Inputs, action: Action) -> Result<Report, Fa
     if connection.stop.get() || connection.reports.failed() {
         return Err("STATISTICS stopped before native admission".into());
     }
-    let mut signals = Signals::new(parent)?;
+    let mut signals = StopSignals::for_client(parent)?;
     let output = Destination::Stdout(Output::new(style, OUTPUT)?);
     node(
         Node {

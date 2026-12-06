@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 gnunet-hostlist = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
 gnunet-hello.workspace = true
 gnunet-client.workspace = true
 gnunet-client-host.workspace = true
@@ -15,12 +14,11 @@ gnunet-http-host.workspace = true
 gnunet-core-client-host.workspace = true
 gnunet-peerstore-client-host.workspace = true
 gnunet-service-runtime.workspace = true
-gnunet-snapshot-host.workspace = true
-gnunet-config.workspace = true
+gnunet-snapshot-host = { workspace = true, features = ["worker"] }
 gnunet-native.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync"] }
 zeroize = { workspace = true, features = ["alloc"] }
-hyper = { workspace = true, features = ["client", "server", "http1"] }
+hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
 bytes.workspace = true

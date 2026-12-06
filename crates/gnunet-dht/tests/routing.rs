@@ -1,11 +1,6 @@
 //! Independent bit/order and routing-policy cases, without native IO.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible regressions assert independent protocol bytes and original-owner transitions."
-)]
-use gnunet_crypto::Entropy;
-use gnunet_dht::routing::{self, Candidate, Estimate, PeerBloom};
-use gnunet_types::Error;
+use gnunet_dht::routing::{self, Candidate, Estimate, Forwarding, PeerBloom};
+use gnunet_types::{Entropy, Error};
 struct Stream(u64);
 impl Entropy for Stream {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), Error> {
@@ -86,9 +81,11 @@ fn greedy_selection_is_distinct_filtered_and_original_session_bound() -> Result<
         target,
         &peers,
         visited,
-        Estimate::new(2.0)?,
-        2,
-        16,
+        Forwarding {
+            estimate: Estimate::new(2.0)?,
+            hop: 2,
+            replication: 16,
+        },
         8,
         &mut Stream(7),
     )?;
@@ -106,9 +103,11 @@ fn greedy_selection_is_distinct_filtered_and_original_session_bound() -> Result<
         target,
         &peers,
         visited,
-        Estimate::new(2.0)?,
-        2,
-        16,
+        Forwarding {
+            estimate: Estimate::new(2.0)?,
+            hop: 2,
+            replication: 16,
+        },
         64,
         &mut Stream(7),
     )?;
@@ -145,9 +144,11 @@ fn first_bucket_membership_limit_and_random_selection_keep_bloom_semantics() -> 
         target,
         &candidates,
         PeerBloom::empty(),
-        Estimate::new(0.5)?,
-        1,
-        16,
+        Forwarding {
+            estimate: Estimate::new(0.5)?,
+            hop: 1,
+            replication: 16,
+        },
         1,
         &mut Stream(7),
     )?;
@@ -157,9 +158,11 @@ fn first_bucket_membership_limit_and_random_selection_keep_bloom_semantics() -> 
         target,
         &peers,
         PeerBloom::empty(),
-        Estimate::new(4.0)?,
-        0,
-        16,
+        Forwarding {
+            estimate: Estimate::new(4.0)?,
+            hop: 0,
+            replication: 16,
+        },
         8,
         &mut Stream(19),
     )?;
@@ -192,9 +195,11 @@ fn random_walk_picks_uniform_ranks_from_the_current_eligible_set() -> Result<(),
         &[0; 64],
         &peers,
         visited,
-        Estimate::new(1.0)?,
-        0,
-        2,
+        Forwarding {
+            estimate: Estimate::new(1.0)?,
+            hop: 0,
+            replication: 2,
+        },
         peers.len(),
         &mut entropy,
     )?;
@@ -218,9 +223,11 @@ fn entropy_failure_and_ttl_never_mutate_original_filter() -> Result<(), Error> {
             &[0; 64],
             &peers,
             b,
-            Estimate::new(4.0)?,
-            0,
-            16,
+            Forwarding {
+                estimate: Estimate::new(4.0)?,
+                hop: 0,
+                replication: 16,
+            },
             8,
             &mut Refuse
         ),
@@ -232,9 +239,11 @@ fn entropy_failure_and_ttl_never_mutate_original_filter() -> Result<(), Error> {
         &[0; 64],
         &peers,
         b,
-        Estimate::new(1.0)?,
-        5,
-        16,
+        Forwarding {
+            estimate: Estimate::new(1.0)?,
+            hop: 5,
+            replication: 16,
+        },
         8,
         &mut Refuse,
     )?;

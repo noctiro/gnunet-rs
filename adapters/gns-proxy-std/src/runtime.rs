@@ -10,6 +10,7 @@ use gnunet_service_runtime::accepted::{
     AcceptError, AcceptState, SocketEvent, initialize_tcp_stream,
 };
 use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_service_runtime::network::SocketPolicy;
 use gnunet_types::{Error as Fault, Rejected};
 use sessions::Sessions;
 use std::{
@@ -170,15 +171,9 @@ impl Runtime {
             let result = (|| -> Result<(TcpListener, SocketAddr), Error> {
                 let guard = &startup_guard;
                 guard()?;
-                let socket = socket2::Socket::new(
-                    if address.is_ipv4() {
-                        socket2::Domain::IPV4
-                    } else {
-                        socket2::Domain::IPV6
-                    },
-                    socket2::Type::STREAM,
-                    Some(socket2::Protocol::TCP),
-                )?;
+                let socket = SocketPolicy::default()
+                    .open_tcp(*address)
+                    .map_err(io::Error::from)?;
                 guard()?;
                 if address.is_ipv6() {
                     socket.set_only_v6(true)?;

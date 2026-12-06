@@ -58,11 +58,9 @@ fn time(
     key: &[u8],
     default: Duration,
 ) -> Result<Duration, Failure> {
-    let value = if c.have_value(b"nse-client-rust", key) {
-        Duration::from_micros(c.get_time(b"nse-client-rust", key)?)
-    } else {
-        default
-    };
+    let value = c
+        .get_optional_time(b"nse-client-rust", key)?
+        .map_or(default, Duration::from_micros);
     if value.is_zero()
         || value.as_micros() >= u128::from(u64::MAX)
         || tokio::time::Instant::now().checked_add(value).is_none()

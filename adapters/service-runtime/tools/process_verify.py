@@ -7,7 +7,6 @@ queued-listener runtime witness; compiler failure cannot earn negative credit.
 """
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -17,8 +16,10 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from rust_toolchain import rust_channel
+TOOLS = Path(__file__).resolve().parents[3] / "tools"
+sys.path[:0] = [str(TOOLS), str(TOOLS / "reference")]
+from rust_build.toolchain import rust_channel
+from source_fingerprint import fingerprints
 
 
 def sha(path):
@@ -26,10 +27,7 @@ def sha(path):
 
 
 def inputs(repo):
-    spec = importlib.util.spec_from_file_location("process_inputs", repo / "tools/interop/run_reference.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.fingerprints(repo)
+    return fingerprints(repo, require_tracked=True)
 
 
 def stage(repo, destination, identity):
@@ -41,6 +39,10 @@ def stage(repo, destination, identity):
         target = destination / row["path"]
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, target)
+    subprocess.run(["git", "init", "--quiet"], cwd=destination, check=True, timeout=30)
+    # The staged tree needs only the input names in its index, not source history or blobs.
+    subprocess.run(["git", "add", "--force", "--intent-to-add", "--", "."],
+                   cwd=destination, check=True, timeout=30)
     if inputs(destination) != identity:
         raise ValueError("staged source/specification bytes differ")
 
@@ -107,7 +109,7 @@ def main():
         if contracts(actual, repo) != contracts(copied, generated):
             raise ValueError("staged dependency/feature/package contracts differ")
         runtime = generated / "adapters/service-runtime/src"
-        arm = generated / "adapters/arm-std/src"
+        arm = generated / "adapters/arm-client-std/src"
         if (arm / "native_spawn.rs").exists() or (arm / "process.rs").exists():
             raise ValueError("ARM still contains a duplicate native process implementation")
         if "pub use gnunet_service_runtime::process;" not in (arm / "lib.rs").read_text():
@@ -115,7 +117,7 @@ def main():
         if "pub use crate::readiness;" not in (runtime / "process.rs").read_text():
             raise ValueError("shared process does not use the one readiness owner")
         run("actual-shared-process", [sys.executable, "-B",
-            generated / "adapters/arm-std/tools/verify.py", "--package", arm.parent,
+            generated / "adapters/arm-client-std/tools/verify.py", "--package", arm.parent,
             "--repo", generated, "--source", source, "--reference", reference,
             "--output", out / "full"], generated, timeout=600)
         full_path = out / "full/result.json"
@@ -141,7 +143,7 @@ def main():
         if text.count("    let mut reservations = Vec::new();\n") != 1:
             raise ValueError("same-FD mutant source seam changed")
         process.write_text(text.replace("    let mut reservations = Vec::new();\n", ""))
-        result = run("same-fd-runtime-negative", cargo + ["test", "-p", "gnunet-arm-host",
+        result = run("same-fd-runtime-negative", cargo + ["test", "-p", "gnunet-arm-client-host",
             "--test", "process", "original_multiple_listener_queues_survive_actual_helper_exec_and_parent_flags",
             "--offline", "--locked", "--target-dir", out / "negative-target", "--", "--exact", "--nocapture"],
             negative, expected=None, timeout=180)

@@ -44,10 +44,6 @@ fn bounded_hex_preserves_prior_assignments_inverse_tail_and_c_string_prefix() {
     assert_eq!(hex_to_bytes(b"ab", &mut [], false), 0);
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent literal fold/reversal outputs are asserted after the fallible writer operation"
-)]
 fn byte_printer_negative_fold_reverse_and_empty_are_exact() -> std::io::Result<()> {
     let mut output = Vec::new();
     print_bytes(&[0, 1, 0xff, 3, 4], -2, true, &mut output)?;

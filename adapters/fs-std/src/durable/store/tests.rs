@@ -1,8 +1,4 @@
 //! Native writer fencing and bounded recovery against real private files.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible durable-store tests assert exact recovered bytes, original fences and physical file lengths"
-)]
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -30,13 +26,132 @@ fn overwrite(file: &File, data: &[u8], offset: u64) -> io::Result<()> {
 }
 fn frame(sequence: u64, kind: u16, body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut bytes = vec![0; format::record_size(body.len())?];
-    format::frame(sequence, kind, body, &mut bytes)?;
+    format::frame(sequence, kind, &format::Body::new(&[body])?, &mut bytes)?;
     Ok(bytes)
 }
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _cleanup = fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg(feature = "auto-share")]
+#[test]
+fn bound_open_requires_the_committed_first_record_before_repairing_a_tail() -> TestResult {
+    let temp = Temporary::new()?;
+    let parent = Directory::open(&temp.0)?;
+    let name = OsStr::new("task");
+    let limits = Limits::default();
+    let mut store = Store::create_at(parent.as_file(), name, limits)?;
+    assert_eq!(store.manifest_binding(), None);
+    store.append(1, b"original")?;
+    let binding = store.manifest_binding().ok_or("missing first record")?;
+    drop(store);
+
+    let wal = temp.0.join(name).join(WAL);
+    let committed = fs::read(&wal)?;
+    let mut foreign_id = binding.task_id;
+    foreign_id[0] ^= 1;
+    let foreign_header = format::header(&foreign_id);
+    let replacement = frame(1, 1, b"replaced")?;
+    let next = frame(2, 2, b"interrupted record")?;
+    let torn_tail = &next[..format::RECORD_HEADER + 2];
+    let mut corrupt = committed.clone();
+    corrupt[format::HEADER + format::RECORD_HEADER] ^= 1;
+
+    for (case, kind, bytes) in [
+        (
+            "foreign task ID and later torn tail",
+            FailureKind::Authority,
+            [&foreign_header[..], &committed[format::HEADER..], torn_tail].concat(),
+        ),
+        (
+            "self-consistent replacement and later torn tail",
+            FailureKind::Authority,
+            [&committed[..format::HEADER], &replacement, torn_tail].concat(),
+        ),
+        (
+            "missing first record",
+            FailureKind::Authority,
+            committed[..format::HEADER].to_vec(),
+        ),
+        (
+            "incomplete first record header",
+            FailureKind::Authority,
+            committed[..format::HEADER + 1].to_vec(),
+        ),
+        (
+            "incomplete first record body",
+            FailureKind::Authority,
+            committed[..format::HEADER + format::RECORD_HEADER + 2].to_vec(),
+        ),
+        (
+            "corrupt complete first record",
+            FailureKind::Checksum,
+            corrupt,
+        ),
+    ] {
+        fs::write(&wal, &bytes)?;
+        let mut recovery_bytes = u64::MAX;
+        let refused =
+            Store::open_bound_at(parent.as_file(), name, limits, binding, &mut recovery_bytes)
+                .err()
+                .ok_or(case)?;
+        assert_eq!(refused.failure().kind, kind, "{case}");
+        assert_eq!(refused.failure().certainty, Certainty::NotWritten, "{case}");
+        assert_eq!(fs::read(&wal)?, bytes, "{case}");
+    }
+
+    let interrupted = [committed.as_slice(), torn_tail].concat();
+    fs::write(&wal, &interrupted)?;
+    let mut recovery_bytes = interrupted.len() as u64 - 1;
+    let refused =
+        Store::open_bound_at(parent.as_file(), name, limits, binding, &mut recovery_bytes)
+            .err()
+            .ok_or("recovery exceeded the remaining group budget")?;
+    assert_eq!(refused.failure().stage, "load-group-limit");
+    assert_eq!(fs::read(&wal)?, interrupted);
+
+    let mut recovery_bytes = interrupted.len() as u64;
+    let reopened =
+        Store::open_bound_at(parent.as_file(), name, limits, binding, &mut recovery_bytes)?;
+    assert_eq!(recovery_bytes, 0, "charge the bytes present before repair");
+    assert_eq!(reopened.manifest_binding(), Some(binding));
+    assert_eq!(reopened.repaired_tail_bytes(), torn_tail.len() as u64);
+    assert_eq!(fs::read(wal)?, committed);
+    Ok(())
+}
+
+#[cfg(feature = "auto-share")]
+#[test]
+fn marked_open_requires_the_exact_record_and_never_repairs_an_appended_tail() -> TestResult {
+    let temp = Temporary::new()?;
+    let parent = Directory::open(&temp.0)?;
+    let name = OsStr::new("catalog");
+    let limits = Limits::default();
+    let mut store = Store::create_at(parent.as_file(), name, limits)?;
+    store.append(1, b"root a")?;
+    drop(store);
+    let identity = FileIdentity::of(parent.open_directory(name)?.as_file())?;
+    let open = |body: &[u8]| {
+        Store::open_marked_at(parent.as_file(), name, limits, Some(identity), 1, body)
+    };
+    let wrong = open(b"root b")
+        .err()
+        .ok_or("accepted another root marker")?;
+    assert_eq!(wrong.failure().kind, FailureKind::Authority);
+    assert_eq!(open(b"root a")?.record_count(), 1);
+
+    let wal = temp.0.join(name).join(WAL);
+    let mut extended = fs::read(&wal)?;
+    extended.extend_from_slice(&frame(2, 2, b"interrupted append")?[..format::RECORD_HEADER + 1]);
+    fs::write(&wal, &extended)?;
+    let extra = open(b"root a")
+        .err()
+        .ok_or("repaired the immutable marker WAL")?;
+    assert_eq!(extra.failure().kind, FailureKind::Authority);
+    assert_eq!(fs::read(wal)?, extended);
+    Ok(())
 }
 
 #[test]
@@ -131,10 +246,13 @@ fn complete_corruption_never_repairs_and_write_error_retains_original_unknown_fe
     // Private test seam: the SAME actual WAL inode is now held readonly.
     // Identity/length checks succeed, but its real write syscall fails.
     store.wal = store.root.open_file(OsStr::new(WAL))?;
-    let first = match store.append(3, b"uncertain original") {
+    let mut source = *b"uncertain original";
+    let (prefix, suffix) = source.split_at(10);
+    let first = match store.append_parts(3, &[prefix, b"", suffix]) {
         Err(error) => error,
         Ok(_) => return Err("readonly WAL accepted a write".into()),
     };
+    source.fill(0);
     assert!(store.fenced());
     assert_eq!(first.failure().certainty, Certainty::Unknown);
     assert!(
@@ -345,5 +463,55 @@ fn registered_open_refuses_replacement_before_lock_or_partial_wal_repair() -> Te
         crate::FileIdentity::of(&File::open(&lock_path)?)?,
         foreign_lock
     );
+    Ok(())
+}
+
+#[test]
+fn exact_open_requires_both_directory_and_manifest_before_tail_repair() -> TestResult {
+    let temp = Temporary::new()?;
+    let path = temp.0.join("task");
+    let displaced = temp.0.join("displaced");
+    let limits = Limits::default();
+    let mut original = Store::create(&path, limits)?;
+    original.append(1, b"original manifest")?;
+    let physical = original.directory_identity();
+    let manifest = original.manifest_binding().ok_or("missing manifest")?;
+    drop(original);
+
+    let wal = path.join(WAL);
+    let committed = fs::read(&wal)?;
+    let next = frame(2, 2, b"interrupted append")?;
+    let tail = &next[..format::RECORD_HEADER + 2];
+    let original_torn = [committed.as_slice(), tail].concat();
+    fs::write(&wal, &original_torn)?;
+
+    // Even the exact same WAL cannot authorize a different physical directory.
+    fs::rename(&path, &displaced)?;
+    drop(Store::create(&path, limits)?);
+    fs::write(&wal, &original_torn)?;
+    let refused = Store::open_exact(&path, limits, physical, manifest)
+        .err()
+        .ok_or("adopted a replacement directory")?;
+    assert_eq!(refused.failure().stage, "registered-directory-identity");
+    assert_eq!(refused.failure().certainty, Certainty::NotWritten);
+    assert_eq!(fs::read(&wal)?, original_torn);
+
+    fs::rename(&path, temp.0.join("replacement"))?;
+    fs::rename(&displaced, &path)?;
+    // The original directory and task ID cannot authorize a replacement manifest.
+    let other = frame(1, 1, b"replacement manifest")?;
+    let replaced = [&committed[..format::HEADER], other.as_slice(), tail].concat();
+    fs::write(&wal, &replaced)?;
+    let refused = Store::open_exact(&path, limits, physical, manifest)
+        .err()
+        .ok_or("adopted a replacement manifest")?;
+    assert_eq!(refused.failure().stage, "first-record-binding");
+    assert_eq!(refused.failure().certainty, Certainty::NotWritten);
+    assert_eq!(fs::read(&wal)?, replaced);
+
+    fs::write(&wal, &original_torn)?;
+    let reopened = Store::open_exact(&path, limits, physical, manifest)?;
+    assert_eq!(reopened.repaired_tail_bytes(), tail.len() as u64);
+    assert_eq!(fs::read(&wal)?, committed);
     Ok(())
 }

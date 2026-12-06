@@ -5,7 +5,6 @@ use crate::{
     wire::{self, Confirmation},
 };
 use core::num::NonZeroUsize;
-use gnunet_crypto::Entropy;
 use gnunet_session_crypto::{
     Prk,
     aead::Payload,
@@ -14,7 +13,7 @@ use gnunet_session_crypto::{
     session,
     udp::{InitialView, PayloadKey},
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use zeroize::Zeroize;
 /// Fresh master retained for a packet; no implicit sequence/window authority.
 pub struct InitialSecret {
@@ -44,14 +43,49 @@ pub fn seal(
     entropy: &mut impl Entropy,
     attempts: NonZeroUsize,
 ) -> Result<(usize, InitialSecret), Error> {
+    seal_packet(
+        identity,
+        target,
+        monotonic,
+        Some(body),
+        out,
+        entropy,
+        attempts,
+    )
+}
+
+/// Seal the prepared body in the sender's final packet allocation.
+#[cfg(feature = "alloc")]
+pub(crate) fn seal_in_place(
+    identity: &Identity,
+    target: PeerId,
+    monotonic: u64,
+    packet: &mut [u8],
+    entropy: &mut impl Entropy,
+    attempts: NonZeroUsize,
+) -> Result<InitialSecret, Error> {
+    seal_packet(identity, target, monotonic, None, packet, entropy, attempts)
+        .map(|(_, secret)| secret)
+}
+
+fn seal_packet(
+    identity: &Identity,
+    target: PeerId,
+    monotonic: u64,
+    copy_body: Option<&[u8]>,
+    out: &mut [u8],
+    entropy: &mut impl Entropy,
+    attempts: NonZeroUsize,
+) -> Result<(usize, InitialSecret), Error> {
+    let body = match copy_body {
+        Some(body) => body,
+        None => out.get(wire::INITIAL_PREFIX..).ok_or(Error::Capacity)?,
+    };
     wire::Body::decode(body)?;
-    let needed = wire::PREFIX
-        .checked_add(wire::CONFIRMATION)
-        .and_then(|n| n.checked_add(body.len()))
+    let needed = wire::INITIAL_PREFIX
+        .checked_add(body.len())
         .ok_or(Error::Overflow)?;
-    if out.len() < needed {
-        return Err(Error::Capacity);
-    }
+    let out = out.get_mut(..needed).ok_or(Error::Capacity)?;
     gnunet_session_crypto::gcm::validate_lengths(
         u64::try_from(needed - wire::PREFIX).map_err(|_| Error::Overflow)?,
         0,
@@ -68,8 +102,10 @@ pub fn seal(
         monotonic,
     }
     .encode(&mut out[wire::PREFIX..])?;
-    out[wire::PREFIX + wire::CONFIRMATION..needed].copy_from_slice(body);
-    let tag = key.seal(Payload::in_place(&mut out[wire::PREFIX..needed]))?;
+    if let Some(body) = copy_body {
+        out[wire::INITIAL_PREFIX..].copy_from_slice(body);
+    }
+    let tag = key.seal(Payload::in_place(&mut out[wire::PREFIX..]))?;
     out[..32].copy_from_slice(enc.as_bytes());
     out[32..wire::PREFIX].copy_from_slice(&tag);
     Ok((

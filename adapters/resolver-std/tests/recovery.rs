@@ -1,8 +1,4 @@
 //! Independent real-socket regressions for local cleanup budget and UTC failure.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "These bounded actual-socket tests assert independently observed lifecycle, wire bytes and cleanup results"
-)]
 
 #[path = "support/local.rs"]
 mod local;
@@ -10,10 +6,10 @@ use gnunet_client::resolver::{Family, Request, WireId};
 use gnunet_dns::{AbsoluteTime, Idna};
 use gnunet_idna::{Backend, NativeProfile, Workspace};
 use gnunet_resolver_host::{
-    Host, Limits, Ports,
+    DnsBackend, Host, HostSettings, HostStorage, Limits, Ports, UtcSource,
     storage::{Geometry, Store},
 };
-use gnunet_resolver_service_core::{owner::Resolver, storage::Limits as CoreLimits};
+use gnunet_resolver_service_core::storage::Limits as CoreLimits;
 use gnunet_service_runtime::local::Stream as UnixStream;
 use gnunet_service_runtime::service::{Listener, ServiceOptions, ShutdownMode};
 use std::{
@@ -94,16 +90,16 @@ macro_rules! setup {
         };
         let mut backing = Store::new(g)?;
         let mut staging = Store::new(g)?;
-        let core = Resolver::new(
-            backing.buffers(),
-            CoreLimits {
+        let storage = HostStorage {
+            live: backing.buffers(),
+            staging: staging.buffers(),
+            limits: CoreLimits {
                 max_name_bytes: 65535,
                 max_record_bytes: 65535,
                 cname_hops: 32,
             },
-            1,
-        )?;
-        let stage = core.make_scratch(staging.buffers())?;
+            epoch: 1,
+        };
         let mut workspace = Workspace::new();
         let backend = Backend::new(
             &mut workspace,
@@ -111,18 +107,23 @@ macro_rules! setup {
             NativeProfile::Libunistring1_5Unicode18_0,
         );
         let mut $host = Host::<_, 128, 271, 128>::new(
-            core,
-            stage,
+            storage,
             &backend,
-            Ports {
-                epoch: Instant::now(),
-                utc: $utc,
-                random_below: gnunet_resolver_host::system_random_below,
+            HostSettings {
+                ports: Ports {
+                    epoch: Instant::now(),
+                    utc: UtcSource::Sample($utc),
+                    random_below: gnunet_resolver_host::system_random_below,
+                },
+                family: gnunet_resolver_host::startup::native_family()?,
+                limits: Limits::default(),
+                service: ServiceOptions::default(),
+                unix_access: Default::default(),
             },
-            gnunet_resolver_host::startup::native_family()?,
-            Limits::default(),
-            ServiceOptions::default(),
-            128,
+            DnsBackend::Datagram {
+                sockets: 128,
+                policy: Default::default(),
+            },
         )?;
         $host.load_machine_bytes(b"", b"")?;
     };
@@ -338,16 +339,16 @@ fn timeouts_recover_when_slow_output_holds_shared_effect_slots() -> Result<(), E
         };
         let mut backing = Store::new(g)?;
         let mut staging = Store::new(g)?;
-        let core = Resolver::new(
-            backing.buffers(),
-            CoreLimits {
+        let storage = HostStorage {
+            live: backing.buffers(),
+            staging: staging.buffers(),
+            limits: CoreLimits {
                 max_name_bytes: 65535,
                 max_record_bytes: 65535,
                 cname_hops: 32,
             },
-            1,
-        )?;
-        let stage = core.make_scratch(staging.buffers())?;
+            epoch: 1,
+        };
         let mut workspace = Workspace::new();
         let backend = Backend::new(
             &mut workspace,
@@ -355,21 +356,26 @@ fn timeouts_recover_when_slow_output_holds_shared_effect_slots() -> Result<(), E
             NativeProfile::Libunistring1_5Unicode18_0,
         );
         let mut host = Host::<_, 128, 271, 128>::new(
-            core,
-            stage,
+            storage,
             &backend,
-            Ports {
-                epoch: Instant::now(),
-                utc: budget_utc,
-                random_below: gnunet_resolver_host::system_random_below,
+            HostSettings {
+                ports: Ports {
+                    epoch: Instant::now(),
+                    utc: UtcSource::Sample(budget_utc),
+                    random_below: gnunet_resolver_host::system_random_below,
+                },
+                family: gnunet_resolver_host::startup::native_family()?,
+                limits: Limits {
+                    max_pending_bytes: 8192,
+                    ..Limits::default()
+                },
+                service: ServiceOptions::default(),
+                unix_access: Default::default(),
             },
-            gnunet_resolver_host::startup::native_family()?,
-            Limits {
-                max_pending_bytes: 8192,
-                ..Limits::default()
+            DnsBackend::Datagram {
+                sockets: 128,
+                policy: Default::default(),
             },
-            ServiceOptions::default(),
-            128,
         )?;
         host.add_dns_endpoint(udp.local_addr()?)?;
         host.set_dns_retry(gnunet_types::Duration(100_000_000))?;

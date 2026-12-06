@@ -1,6 +1,6 @@
 # gnunet-service-regex
 
-The ordinary installed SERVICE entry uses `NativeFactory`: the bounded
+The ordinary installed SERVICE entry uses `IpcFactory`: the bounded
 REGEX Core/IPC server, purpose-18 PILS signing, one DHT client/reader,
 shared Resolver/clock and official STATISTICS. Standard configuration, logging,
 USERNAME, activation/parent control, daemon readiness and owned shutdown come

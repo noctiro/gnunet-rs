@@ -46,5 +46,4 @@ native fence during unrelated waits. These finite storage profiles do not
 constitute an exact RSS or performance measurement.
 
 See the [computation services](../../apps/gnunet-service-scalarproduct/README.md)
-for ECC and Paillier selection and the [implementation status](../../IMPLEMENTATION_STATUS.md)
-for pending interoperability qualification.
+for ECC and Paillier selection.

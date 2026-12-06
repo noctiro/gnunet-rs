@@ -3,14 +3,13 @@
 #![forbid(unsafe_code)]
 #![cfg(any(unix, windows))]
 pub use gnunet_client_host::EndpointSource;
-use gnunet_crypto::Entropy;
 pub use gnunet_did as did;
 pub use gnunet_gns_client_host as gns;
 use gnunet_gnsrecord::{RecordData, RecordFlags, RecordType, ZoneKey};
 pub use gnunet_identity_client_host as identity;
 pub use gnunet_namestore_client_host as ns;
 use gnunet_service_runtime::clock::RuntimeClock;
-use gnunet_types::Error as Fault;
+use gnunet_types::{Entropy, Error as Fault};
 use gnunet_wire::official::namestore as wire;
 use std::{
     future::{Future, poll_fn},

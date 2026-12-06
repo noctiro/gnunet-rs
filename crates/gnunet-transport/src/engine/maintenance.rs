@@ -116,7 +116,9 @@ impl Engine {
                         .is_some()
                     || (self.peers.position(queue.peer).is_none()
                         && self.peers.len() == self.limits.peers)
-                    || (queue.mtu >= 48 && queue.length > 0 && !self.control_room(48))
+                    || (queue.mtu >= Challenge::WIRE_LEN as u32
+                        && queue.length > 0
+                        && !self.control_room(Challenge::WIRE_LEN))
                 {
                     return Ok(false);
                 }

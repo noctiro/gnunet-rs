@@ -3,7 +3,7 @@ use crate::membership::ReportIndex;
 use crate::*;
 use core::num::NonZeroUsize;
 use gnunet_block::{BlockType, bloom::BloomGroup};
-use gnunet_crypto::Entropy;
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 use gnunet_wire::official::seti as wire;
 

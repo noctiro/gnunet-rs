@@ -1,11 +1,7 @@
 # GNUnet node with FreeBSD rc.d
 
-The staged `gnunet_node` rc.d script uses the base system's `daemon(8)`
-supervisor to run the peer as the dedicated local
-user `gnunet` with primary group `gnunet`. Install the files at the path selected
-by `stage-node --install-prefix` (default `/usr/local`) and keep the executables
-and bootstrap data under administrator control. Create the non-login service
-account and group before enabling the service.
+Install the prefix at its configured path (default `/usr/local`). Create a
+non-login `gnunet` user and group for the staged `gnunet_node` rc.d service.
 
 ## Install and run
 
@@ -29,12 +25,10 @@ replacement along with any explicit configuration or DNS settings. For example:
 gnunet_node_args="--tcp-dual-stack 2086 --udp4-bind 0.0.0.0:2086 --udp6-bind '[::]:2086'"
 ```
 
-`gnunet-node --help` lists the available options. Preserve the state directory
-across upgrades. Local IPC is private to the service account.
+Preserve the state directory across upgrades.
 
-To query the embedded Resolver, run `gnunet-resolver -c FILE --reverse 127.0.0.1`
-as `gnunet`. Set `UNIXPATH = /var/db/gnunet-node/ipc/resolver` in the file's
-`[resolver]` section. Use the actual IPC directory if you change the script.
+The [embedded Resolver](../../../apps/gnunet-node/README.md#query-the-embedded-resolver)
+uses `/var/db/gnunet-node/ipc/resolver` in this recipe.
 
 ## Lifecycle
 
@@ -42,6 +36,4 @@ as `gnunet`. Set `UNIXPATH = /var/db/gnunet-node/ipc/resolver` in the file's
 root-owned PID file. `service gnunet_node stop` sends SIGTERM to that
 supervisor, which forwards it to its child and exits after the child. The
 node's `READY` and `STOPPED` messages and diagnostics go to syslog with the tag
-`gnunet-node`. The service manager reports supervisor state.
-[FreeBSD daemon](https://man.freebsd.org/cgi/man.cgi?query=daemon&sektion=8) ·
-[FreeBSD rc.d lifecycle](https://docs.freebsd.org/en/articles/rc-scripting/)
+`gnunet-node`.

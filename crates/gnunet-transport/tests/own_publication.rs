@@ -1,15 +1,12 @@
 //! Caller-driven certificate lifecycle; no native IO or C acceptance credit.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact operation and resource invariants are asserted while setup failures propagate."
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_hello::{SIGNATURE_PURPOSE, SignatureCoverage, SignatureProfile};
 use gnunet_transport::own_hello::HelloCandidate;
 use gnunet_transport::{
     ClientId, Engine, Limits, PeerId, Signer,
     own::{self, Authority, Certificate, CommitOutcome, CommitResult},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 
 struct Identity;
@@ -258,18 +255,18 @@ fn finite_forever_and_maximum_deadlines_are_explicit_without_partial_effects() -
 }
 
 #[test]
-fn publisher_checks_every_real_wrapper_without_reducing_external_observation() -> Result<(), Error>
-{
+fn publisher_checks_every_real_wrapper_and_owned_address_budget() -> Result<(), Error> {
     let normal = own::PublicationBounds::checked(8, 4096, 65535, 65535)?;
-    assert_eq!(normal.address_bytes, 2064);
-    assert_eq!(normal.hello_record_bytes - normal.pils_bytes, 31);
+    assert_eq!(normal.address_bytes(), 2064);
+    assert_eq!(normal.hello_record_bytes() - normal.pils_bytes(), 31);
+    assert_eq!(normal.address_records(), 8);
     own::PublicationBounds::checked(65, 4096, 65535, 65535)?;
     assert_eq!(
         own::PublicationBounds::checked(1, 130_714, 65535, 65535),
         Err(Error::Capacity)
     );
     let boundary = own::PublicationBounds::checked(1, 130_646, 65535, 65535)?;
-    assert_eq!(boundary.own_record_bytes, 65535);
+    assert_eq!(boundary.own_record_bytes(), 65535);
     assert_eq!(
         own::PublicationBounds::checked(8, 4096, 176, 65535),
         Err(Error::Capacity)
@@ -279,7 +276,28 @@ fn publisher_checks_every_real_wrapper_without_reducing_external_observation() -
         Err(Error::Capacity)
     );
     let empty = own::PublicationBounds::checked(0, 0, 176, 207)?;
-    assert_eq!((empty.address_bytes, empty.own_record_bytes), (0, 0));
+    assert_eq!(empty.address_records(), 0);
+    assert_eq!((empty.address_bytes(), empty.own_record_bytes()), (0, 0));
+
+    let transport = Limits {
+        control_messages: 80,
+        control_bytes: 120,
+        ..Limits::default()
+    };
+    let byte_limited = own::PublicationBounds::for_transport(transport, 65535, 65535)?;
+    assert_eq!(byte_limited.address_records(), 20);
+    assert_eq!(byte_limited.address_bytes(), 100);
+    assert_eq!(
+        own::PublicationBounds::for_transport(
+            Limits {
+                control_bytes: 119,
+                ..transport
+            },
+            0,
+            0,
+        ),
+        Err(Error::InvalidInput)
+    );
     Ok(())
 }
 
@@ -356,7 +374,6 @@ fn aggregate_signs_the_exact_projected_frame_in_both_profiles() -> Result<(), Er
             authority.clone(),
             10,
             bounds,
-            8,
             profile,
         )?;
         let id = candidate.id().clone();
@@ -384,7 +401,7 @@ fn aggregate_signs_the_exact_projected_frame_in_both_profiles() -> Result<(), Er
             gnunet_hello::message_expiration(bytes)?.as_micros(),
             10 + own::HELLO_TTL
         );
-        assert!(candidate.matches(&engine.address_snapshot()?, &authority));
+        assert!(candidate.matches(engine.address_snapshot()?.id(), &authority));
         candidate.retire();
         assert!(candidate.projection().is_none());
     }
@@ -403,7 +420,6 @@ fn empty_set_is_managed_withdrawal_and_original_unknown_survives_retirement() ->
         authority.clone(),
         10,
         bounds,
-        8,
         SignatureProfile::Gnunet029,
     )?;
     assert!(!empty.needs_signature());
@@ -413,7 +429,6 @@ fn empty_set_is_managed_withdrawal_and_original_unknown_survives_retirement() ->
         authority.clone(),
         10,
         bounds,
-        8,
         SignatureProfile::Gnunet029,
     )?;
     assert_ne!(empty.id(), other.id());
@@ -452,7 +467,6 @@ fn empty_set_is_managed_withdrawal_and_original_unknown_survives_retirement() ->
             authority,
             u64::MAX - own::HELLO_TTL,
             bounds,
-            8,
             SignatureProfile::Gnunet029,
         )
         .is_err()
@@ -472,7 +486,6 @@ fn aggregate_refresh_is_finite_only_after_known_commit_and_forever_hint_cannot_d
         authority.clone(),
         10,
         bounds,
-        8,
         SignatureProfile::Gnunet029,
     )?;
     let id = candidate.id().clone();
@@ -495,7 +508,6 @@ fn aggregate_refresh_is_finite_only_after_known_commit_and_forever_hint_cannot_d
         authority,
         10,
         bounds,
-        8,
         SignatureProfile::Gnunet029,
     )?;
     let id = withdrawal.id().clone();

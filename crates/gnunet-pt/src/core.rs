@@ -3,7 +3,7 @@
 //! state transition treats a queued effect, local write or DHT result as a reply.
 use crate::{
     Error,
-    exit::Advertisement,
+    exit::{self, Advertisement, SignedAdvertisement},
     packet::{Address, Families, Replacement},
 };
 use alloc::vec::Vec;
@@ -84,7 +84,53 @@ token!(
     RequestKey,
     "One original DNS send on one exact channel."
 );
-token!(Discovery, Brand, "One caller-owned live DHT GET operation.");
+/// One DHT GET and the finite deadline at which its authority ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Discovery<'a> {
+    brand: Brand<'a>,
+    expires: u64,
+}
+
+/// A DNS block returned for the exact DHT key and type of one exit lookup.
+pub struct DiscoveryResult<'a> {
+    original: Discovery<'a>,
+    block: SignedAdvertisement,
+}
+
+impl<'a> Discovery<'a> {
+    /// Absolute expiration fixed when the core opened this lookup.
+    pub const fn expires(self) -> u64 {
+        self.expires
+    }
+
+    /// Bind a raw DHT result to this query and check its block layout before retention.
+    pub fn result(
+        self,
+        key: &[u8; 64],
+        kind: u32,
+        bytes: &[u8],
+    ) -> Result<DiscoveryResult<'a>, Error> {
+        if kind != exit::BLOCK_TYPE || *key != exit::discovery_key() {
+            return Err(Error::Authentication);
+        }
+        Ok(DiscoveryResult {
+            original: self,
+            block: SignedAdvertisement::decode(bytes)?,
+        })
+    }
+}
+
+impl<'a> DiscoveryResult<'a> {
+    /// Original lookup token, including its instance identity.
+    pub const fn original(&self) -> Discovery<'a> {
+        self.original
+    }
+    /// Borrow unverified metadata for time and capacity preflight.
+    pub const fn candidate(&self) -> &SignedAdvertisement {
+        &self.block
+    }
+}
+
 /// Official interception stage, each on its own original DNS MQ.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stage {
@@ -266,7 +312,7 @@ pub struct Core<'a> {
     sources: [Option<SourceRow<'a>>; 2],
     requests: Requests<'a>,
     exits: Vec<Exit<'a>>,
-    discovery: Option<(Discovery<'a>, u64)>,
+    discovery: Option<Discovery<'a>>,
     workspace: Workspace,
     cursor: usize,
 }
@@ -399,8 +445,7 @@ impl<'a> Core<'a> {
             .insert(position, source, id, expires, state, original)
     }
     /// Begin one real caller-owned DHT GET, tied to its original finite deadline.
-    /// Root's production DHT adapter must use type10, replication1, options1,
-    /// key=exit::discovery_key(), empty xquery. This creates no DHT client itself.
+    /// Results must match the DNS discovery key and block type.
     pub fn begin_discovery(&mut self, expires: u64, now: u64) -> Result<Discovery<'a>, Error> {
         if self.discovery.is_some() {
             return Err(Error::Conflict);
@@ -408,37 +453,32 @@ impl<'a> Core<'a> {
         if expires <= now || expires == u64::MAX {
             return Err(Error::Deadline);
         }
-        let d = Discovery(self.brand()?);
-        self.discovery = Some((d, expires));
+        let d = Discovery {
+            brand: self.brand()?,
+            expires,
+        };
+        self.discovery = Some(d);
         Ok(d)
     }
     /// Retire only the original DHT GET. Already authenticated still-live
     /// advertisements retain their original absolute/native lease ownership.
     pub fn discovery_stopped(&mut self, d: Discovery<'a>) -> Result<(), Error> {
-        if self.discovery.map(|x| x.0) != Some(d) {
+        if self.discovery != Some(d) {
             return Err(Error::Stale);
         }
         self.discovery = None;
         Ok(())
     }
-    /// Accept only real raw results from the original DHT query, verify the
-    /// signature/purpose/size and expiration using existing Rust crypto.
-    pub fn advertisement(
-        &mut self,
-        d: Discovery<'a>,
-        query: &[u8; 64],
-        block_type: u32,
-        bytes: &[u8],
-        now: u64,
-    ) -> Result<(), Error> {
-        let (current, until) = self.discovery.ok_or(Error::Stale)?;
-        if d != current || now >= until {
+    /// Admit a live, authenticated advertisement from the original DHT lookup.
+    pub fn advertisement(&mut self, result: &DiscoveryResult<'a>, now: u64) -> Result<(), Error> {
+        let current = self.discovery.ok_or(Error::Stale)?;
+        if result.original != current || now >= current.expires() {
             return Err(Error::Stale);
         }
-        if block_type != 10 || *query != crate::exit::discovery_key() {
-            return Err(Error::Authentication);
+        if result.block.expires() <= now {
+            return Err(Error::Deadline);
         }
-        let ad = Advertisement::verify(bytes, now)?;
+        let ad = result.block.verify()?;
         if let Some(e) = self.exits.iter_mut().find(|e| e.ad.peer() == ad.peer()) {
             if ad.expires() > e.ad.expires() {
                 e.ad = ad;
@@ -697,7 +737,7 @@ impl<'a> Core<'a> {
             .chain(self.exits.iter().filter_map(|exit| {
                 (exit.tunnel.is_none() && exit.until > now).then_some(exit.retry)
             }))
-            .chain(self.discovery.map(|(_, n)| n))
+            .chain(self.discovery.map(Discovery::expires))
             .filter(|target| *target > now)
             .min()
     }

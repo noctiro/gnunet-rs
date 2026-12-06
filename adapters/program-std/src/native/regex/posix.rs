@@ -235,10 +235,6 @@ mod regex_locale_tests {
         }
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Only the repaired wrapper is exercised: each native call uses its compile locale; ambient locale changes are thread-private and not an undefined C comparator"
-    )]
     fn owned_regex_keeps_compile_locale_and_restores_ambient_after_match_and_drop()
     -> std::io::Result<()> {
         let original = current();

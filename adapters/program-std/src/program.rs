@@ -9,6 +9,7 @@ use crate::{
     policy::{CallSite, Level},
     shared_clock::SharedClock,
 };
+use gnunet_config::diagnostic::BorrowedObserver;
 use gnunet_config::{Configuration, ProjectData};
 use gnunet_native::os_bytes;
 use std::{
@@ -248,23 +249,16 @@ fn filename_target() -> Target<Filename> {
 }
 fn file_test(
     path: &Path,
-    logger: &mut Logger<'_>,
-    clock: &SharedClock,
-    stderr: &mut impl Write,
+    io: &mut PreparationIo<'_, '_, impl Write, impl Write>,
 ) -> Result<bool, Failure> {
-    Ok(crate::config_observer::operation(
-        logger,
-        clock,
-        stderr,
-        |observer| {
-            Configuration::default().test_file(
-                path,
-                false,
-                &gnunet_config::ProcessEnvironment,
-                Some(observer),
-            )
-        },
-    )??)
+    Ok(io.observe(|observer| {
+        Configuration::default().test_file(
+            path,
+            false,
+            &gnunet_config::ProcessEnvironment,
+            Some(observer),
+        )
+    })??)
 }
 fn add_default<'a>(options: &mut Options<'a>, definition: getopt::Definition<'a>) {
     let candidate = &definition.spec;
@@ -276,61 +270,73 @@ fn add_default<'a>(options: &mut Options<'a>, definition: getopt::Definition<'a>
         options.add(definition);
     }
 }
+enum ProgramLogSite {
+    RunLoadExplicit,
+    RunLoadDefault,
+    RunUnreadableExplicit,
+    RunUnreadableDefault,
+    RunMalformedExplicit,
+    RunMalformedDefault,
+    ConfMalformedExplicit,
+    ConfMalformedDefault,
+    ConfMalformedNone,
+}
+
+impl ProgramLogSite {
+    // Keep the official C macro location with its cache identity and level.
+    const fn details(self) -> (&'static str, Level, CallSite<'static>) {
+        const RUN: &[u8] = b"GNUNET_PROGRAM_run2";
+        const CONF: &[u8] = b"GNUNET_PROGRAM_conf_and_options";
+        let (id, level, function, line) = match self {
+            Self::RunLoadExplicit => ("run.load.explicit", Level::DEBUG, RUN, 288),
+            Self::RunLoadDefault => ("run.load.default", Level::DEBUG, RUN, 329),
+            Self::RunUnreadableExplicit => ("run.unreadable.explicit", Level::ERROR, RUN, 294),
+            Self::RunUnreadableDefault => ("run.unreadable.default", Level::ERROR, RUN, 321),
+            Self::RunMalformedExplicit => ("run.malformed.explicit", Level::ERROR, RUN, 306),
+            Self::RunMalformedDefault => ("run.malformed.default", Level::ERROR, RUN, 335),
+            Self::ConfMalformedExplicit => ("conf.malformed.explicit", Level::ERROR, CONF, 502),
+            Self::ConfMalformedDefault => ("conf.malformed.default", Level::ERROR, CONF, 517),
+            Self::ConfMalformedNone => ("conf.malformed.none", Level::ERROR, CONF, 529),
+        };
+        (
+            id,
+            level,
+            CallSite {
+                component: None,
+                file: b"program.c",
+                function,
+                line,
+            },
+        )
+    }
+}
+
 fn program_log(
-    logger: &mut Logger<'_>,
-    level: Level,
-    source_site: &'static str,
+    io: &mut PreparationIo<'_, '_, impl Write, impl Write>,
+    source: ProgramLogSite,
     body: Message<'_>,
-    clock: &SharedClock,
-    stderr: &mut impl Write,
 ) -> Result<(), Failure> {
-    let translations = logger.translations();
-    logger.source_lazy(
-        source_site,
+    let (id, level, site) = source.details();
+    let translations = io.logger.translations();
+    io.logger.source_lazy(
+        id,
         level,
-        CallSite {
-            component: None,
-            file: b"program.c",
-            function: if source_site.starts_with("conf.") {
-                b"GNUNET_PROGRAM_conf_and_options"
-            } else {
-                b"GNUNET_PROGRAM_run2"
-            },
-            line: match source_site {
-                "run.unreadable.explicit" => 294,
-                "run.unreadable.default" => 321,
-                "run.malformed.explicit" => 306,
-                "run.malformed.default" => 335,
-                "run.load.explicit" => 288,
-                "run.load.default" => 329,
-                "conf.malformed.explicit" => 502,
-                "conf.malformed.default" => 517,
-                "conf.malformed.none" => 529,
-                _ => 0,
-            },
-        },
+        site,
         || body.render(translations.as_ref()),
-        || Stamp::now(clock.offset().map_err(io::Error::other)?),
-        stderr,
+        || Stamp::now(io.clock.offset().map_err(io::Error::other)?),
+        &mut io.stderr,
     )?;
     Ok(())
 }
 /// Prepare the standard installed command with the selected GNU catalogs.
 /// Embedders can call [prepare] with their own explicit locale owner.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Use the same explicit PROGRAM option, environment and output owners"
-)]
 pub fn prepare_installed<'a>(
     config: Configuration,
     invocation: Invocation<'a>,
     options: Options<'a>,
     arguments: impl IntoIterator<Item = OsString>,
     environment: &Environment,
-    logger: &mut Logger<'_>,
-    clock: &SharedClock,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    io: PreparationIo<'_, '_, impl Write, impl Write>,
 ) -> Result<Preparation, Failure> {
     prepare(
         config,
@@ -339,20 +345,13 @@ pub fn prepare_installed<'a>(
         arguments,
         environment,
         &mut crate::locale::InstalledLocale::default(),
-        logger,
-        clock,
-        stdout,
-        stderr,
+        io,
     )
 }
 
 /// Prepare an already-created configuration. This makes configuration creation,
 /// locale installation and option callbacks separately reviewable while retaining
 /// their source order. No main, scheduler task, DNS or resolver socket is started.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit native initialization ports preserve caller ownership and the official startup read points"
-)]
 pub fn prepare<'a>(
     mut config: Configuration,
     invocation: Invocation<'a>,
@@ -360,21 +359,19 @@ pub fn prepare<'a>(
     arguments: impl IntoIterator<Item = OsString>,
     environment: &Environment,
     locale: &mut impl LocaleSetup,
-    logger: &mut Logger<'_>,
-    clock: &SharedClock,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    mut io: PreparationIo<'_, '_, impl Write, impl Write>,
 ) -> Result<Preparation, Failure> {
-    logger.bind_clock(clock.clone());
+    io.bind_clock();
     // Keep project metadata independent of the config borrow across loading.
     let project = Arc::new(config.project_data().clone());
     if let Some(context) = locale.case_context() {
         config.set_case_context(context.clone());
-        logger.set_case_context(context);
+        io.logger.set_case_context(context);
     }
     locale.configure(&project)?;
     let translations = locale.translations();
-    logger.set_translations(std::rc::Rc::clone(&translations));
+    io.logger
+        .set_translations(std::rc::Rc::clone(&translations));
     let cfgfile = filename_target();
     let logfile = filename_target();
     let loglevel = Target::new(None);
@@ -422,7 +419,7 @@ pub fn prepare<'a>(
     add_default(&mut options, helpers::logfile(logfile.clone()));
     options.sort_program();
     let selected_default = if invocation.select_default_filename {
-        crate::config_observer::operation(logger, clock, stderr, |observer| {
+        io.observe(|observer| {
             project.default_filename_observed(&gnunet_config::ProcessEnvironment, Some(observer))
         })??
     } else {
@@ -430,23 +427,18 @@ pub fn prepare<'a>(
     };
     let arguments = arguments.into_iter().collect::<Vec<_>>();
     let arguments = getopt::append_environment(arguments, environment.arguments.as_deref())?;
-    let mut parsed = crate::config_observer::operation(logger, clock, stderr, |observer| {
-        Ok::<_, std::convert::Infallible>(options.run_translated_observed(
-            invocation.binary_name,
-            arguments,
-            environment.posixly_correct,
-            translations,
-            Some(observer),
-        ))
-    })?
-    .unwrap_or_else(|never| match never {});
-    stdout.write_all(&parsed.output.stdout)?;
-    stdout.flush()?;
-    stderr.write_all(&parsed.output.stderr)?;
-    stderr.flush()?;
-    if let Some(error) = parsed.output.failure.take() {
-        return Err(error.into());
-    }
+    let mut parsed = io
+        .observe(|observer| {
+            Ok::<_, std::convert::Infallible>(options.run_translated_observed(
+                invocation.binary_name,
+                arguments,
+                environment.posixly_correct,
+                translations,
+                Some(observer),
+            ))
+        })?
+        .unwrap_or_else(|never| match never {});
+    io.emit_options(&mut parsed.output)?;
     if parsed.code < 1 {
         return Ok(Preparation::Stopped(Stopped {
             code: parsed.code,
@@ -461,13 +453,13 @@ pub fn prepare<'a>(
         .split(|&b| b == b' ')
         .next()
         .unwrap_or_default();
-    if let Err(error) = logger.setup_routed(
+    if let Err(error) = io.logger.setup_routed(
         component,
         loglevel.as_deref(),
         logfile.path.as_deref().map(bytes).as_deref(),
         &environment.logging,
         &Stamp::setup_now()?,
-        stderr,
+        &mut io.stderr,
     ) {
         return Ok(Preparation::Stopped(Stopped {
             code: parsed.code,
@@ -484,32 +476,26 @@ pub fn prepare<'a>(
         }
         body.extend_from_slice(b")\n");
         program_log(
-            logger,
-            Level::DEBUG,
-            "run.load.explicit",
+            &mut io,
+            ProgramLogSite::RunLoadExplicit,
             Message::Literal(&body),
-            clock,
-            stderr,
         )?;
     }
     if let Some(path) = &filename
-        && !file_test(path, logger, clock, stderr)?
+        && !file_test(path, &mut io)?
     {
         program_log(
-            logger,
-            Level::ERROR,
+            &mut io,
             if explicit {
-                "run.unreadable.explicit"
+                ProgramLogSite::RunUnreadableExplicit
             } else {
-                "run.unreadable.default"
+                ProgramLogSite::RunUnreadableDefault
             },
             Message::Translated {
                 domain: Some(b"gnunet"),
                 template: b"Unreadable configuration file `%s', exiting ...\n",
                 arguments: &[Value::Bytes(&bytes(path))],
             },
-            clock,
-            stderr,
         )?;
         return Ok(Preparation::Stopped(Stopped {
             code: -1,
@@ -521,57 +507,40 @@ pub fn prepare<'a>(
         // Source passes NULL to %s in this DEBUG-only notice. Rust preserves the
         // common observed literal safely; no undefined C comparison is executed.
         program_log(
-            logger,
-            Level::DEBUG,
-            "run.load.default",
+            &mut io,
+            ProgramLogSite::RunLoadDefault,
             Message::Literal(b"Loading configuration from entry point `(null)'\n"),
-            clock,
-            stderr,
         )?;
     }
-    let load =
-        crate::config_observer::operation(logger, clock, stderr, |observer| {
-            match invocation.defaults {
-                Defaults::Native => config.load_observed(filename.as_deref(), Some(observer)),
-                Defaults::Explicit(directory) => {
-                    config.load_explicit_observed(directory, filename.as_deref(), Some(observer))
-                }
-            }
-        })?;
+    let load = io.observe(|observer| match invocation.defaults {
+        Defaults::Native => config.load_observed(filename.as_deref(), Some(observer)),
+        Defaults::Explicit(directory) => {
+            config.load_explicit_observed(directory, filename.as_deref(), Some(observer))
+        }
+    })?;
     if let Err(error) = load {
-        let site = if explicit {
-            "run.malformed.explicit"
-        } else {
-            "run.malformed.default"
-        };
         if explicit {
             let path = filename
                 .as_deref()
                 .ok_or(gnunet_types::Error::InvalidInput)?;
             program_log(
-                logger,
-                Level::ERROR,
-                site,
+                &mut io,
+                ProgramLogSite::RunMalformedExplicit,
                 Message::Translated {
                     domain: Some(b"gnunet"),
                     template: b"Malformed configuration file `%s', exiting ...\n",
                     arguments: &[Value::Bytes(&bytes(path))],
                 },
-                clock,
-                stderr,
             )?;
         } else {
             program_log(
-                logger,
-                Level::ERROR,
-                site,
+                &mut io,
+                ProgramLogSite::RunMalformedDefault,
                 Message::Translated {
                     domain: Some(b"gnunet"),
                     template: b"Malformed configuration. Exiting ...\n",
                     arguments: &[],
                 },
-                clock,
-                stderr,
             )?;
         }
         return Ok(Preparation::Stopped(Stopped {
@@ -580,31 +549,30 @@ pub fn prepare<'a>(
             reason: StoppedReason::Malformed(error),
         }));
     }
-    crate::config_observer::operation(logger, clock, stderr, |observer| {
-        clock.testing_skew_observed(&config, Some(observer))
-    })??;
-    let have_arm_config = crate::config_observer::operation(logger, clock, stderr, |observer| {
-        Ok::<_, std::convert::Infallible>(
-            config
-                .get_observed(b"arm", b"CONFIG", Some(observer))
-                .is_some(),
-        )
-    })?
-    .unwrap_or_else(|never| match never {});
+    let clock = io.clock;
+    io.observe(|observer| clock.testing_skew_observed(&config, Some(observer)))??;
+    let have_arm_config = io
+        .observe(|observer| {
+            Ok::<_, std::convert::Infallible>(
+                config
+                    .get_observed(b"arm", b"CONFIG", Some(observer))
+                    .is_some(),
+            )
+        })?
+        .unwrap_or_else(|never| match never {});
     if !have_arm_config && let Some(path) = &filename {
-        crate::config_observer::operation(logger, clock, stderr, |observer| {
+        io.observe(|observer| {
             config.set_value_observed(b"arm", b"CONFIG", Some(&bytes(path)), Some(observer))
         })??;
     }
-    let remaining = parsed
-        .remaining()
-        .ok_or(gnunet_types::Error::InvalidInput)?
-        .to_vec();
+    let (arguments, output) = parsed
+        .into_remaining()
+        .ok_or(gnunet_types::Error::InvalidInput)?;
     Ok(Preparation::Ready(Box::new(Prepared {
         config,
-        arguments: remaining,
+        arguments,
         filename,
-        output: parsed.output,
+        output,
     })))
 }
 
@@ -627,26 +595,77 @@ pub enum ConfigurationPreparation {
     /// Original return-1, including help/version's original zero parser result.
     Stopped(Stopped),
 }
+
+/// Command output and diagnostics for one startup invocation. The logger and
+/// clock are borrowed; the writers can be borrowed or owned.
+pub struct PreparationIo<'io, 'log, O, E> {
+    pub(super) logger: &'io mut Logger<'log>,
+    pub(super) clock: &'io SharedClock,
+    stdout: O,
+    pub(super) stderr: E,
+}
+
+impl<'io, 'log, O: Write, E: Write> PreparationIo<'io, 'log, O, E> {
+    /// Use explicit writers without performing I/O or binding the clock.
+    #[must_use]
+    pub fn new(
+        logger: &'io mut Logger<'log>,
+        clock: &'io SharedClock,
+        stdout: O,
+        stderr: E,
+    ) -> Self {
+        Self {
+            logger,
+            clock,
+            stdout,
+            stderr,
+        }
+    }
+
+    pub(super) fn bind_clock(&mut self) {
+        self.logger.bind_clock(self.clock.clone());
+    }
+
+    pub(super) fn observe<T, E2>(
+        &mut self,
+        operation: impl FnOnce(BorrowedObserver<'_>) -> Result<T, E2>,
+    ) -> io::Result<Result<T, E2>> {
+        crate::config_observer::operation(self.logger, self.clock, &mut self.stderr, operation)
+    }
+
+    pub(super) fn emit_options(&mut self, output: &mut Output<'_>) -> io::Result<()> {
+        self.stdout.write_all(&output.stdout)?;
+        self.stdout.flush()?;
+        self.stderr.write_all(&output.stderr)?;
+        self.stderr.flush()?;
+        match output.failure.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<'io, 'log> PreparationIo<'io, 'log, io::StdoutLock<'static>, io::StderrLock<'static>> {
+    /// Lock process stdout and stderr in order for the duration of startup.
+    #[must_use]
+    pub fn stdio(logger: &'io mut Logger<'log>, clock: &'io SharedClock) -> Self {
+        Self::new(logger, clock, io::stdout().lock(), io::stderr().lock())
+    }
+}
+
 /// Original service-oriented conf_and_options path: no GNUNET_ARGS, no option
 /// sorting, forced DEBUG despite -L, and no reload when cfg was supplied. Errors
 /// consume the supplied cfg just as source destroys it, without dangling aliases.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The source operation has distinct project/cfg ownership and explicit startup diagnostic/clock ports"
-)]
 pub fn conf_and_options(
     project: Arc<ProjectData>,
     provided: Option<Configuration>,
     arguments: impl IntoIterator<Item = OsString>,
     defaults: Defaults<'_>,
     environment: &Environment,
-    logger: &mut Logger<'_>,
-    clock: &SharedClock,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    mut io: PreparationIo<'_, '_, impl Write, impl Write>,
 ) -> Result<ConfigurationPreparation, Failure> {
-    logger.bind_clock(clock.clone());
-    logger.bind_installed_translations(&project)?;
+    io.bind_clock();
+    io.logger.bind_installed_translations(&project)?;
     let cfgfile = filename_target();
     let logfile = filename_target();
     let loglevel = Target::new(None);
@@ -671,26 +690,21 @@ pub fn conf_and_options(
     } else {
         PathBuf::from(&*os_bytes::decode(&project.user_config_file)?)
     };
-    let translations = logger.translations();
-    let mut parsed = crate::config_observer::operation(logger, clock, stderr, |observer| {
-        Ok::<_, std::convert::Infallible>(options.run_translated_observed(
-            b"libgnunet",
-            arguments,
-            environment.posixly_correct,
-            translations,
-            Some(observer),
-        ))
-    })?
-    .unwrap_or_else(|never| match never {});
-    stdout.write_all(&parsed.output.stdout)?;
-    stdout.flush()?;
-    stderr.write_all(&parsed.output.stderr)?;
-    stderr.flush()?;
-    if let Some(error) = parsed.output.failure.take() {
-        return Err(error.into());
-    }
+    let translations = io.logger.translations();
+    let mut parsed = io
+        .observe(|observer| {
+            Ok::<_, std::convert::Infallible>(options.run_translated_observed(
+                b"libgnunet",
+                arguments,
+                environment.posixly_correct,
+                translations,
+                Some(observer),
+            ))
+        })?
+        .unwrap_or_else(|never| match never {});
+    io.emit_options(&mut parsed.output)?;
     if parsed.code <= 0 {
-        clock.stop()?;
+        io.clock.stop()?;
         return Ok(ConfigurationPreparation::Stopped(Stopped {
             code: -1,
             output: parsed.output,
@@ -698,15 +712,15 @@ pub fn conf_and_options(
         }));
     }
     let logfile = logfile.get()?;
-    if let Err(error) = logger.setup_routed(
+    if let Err(error) = io.logger.setup_routed(
         b"libgnunet",
         Some(b"DEBUG"),
         logfile.path.as_deref().map(bytes).as_deref(),
         &environment.logging,
         &Stamp::setup_now()?,
-        stderr,
+        &mut io.stderr,
     ) {
-        clock.stop()?;
+        io.clock.stop()?;
         return Ok(ConfigurationPreparation::Stopped(Stopped {
             code: -1,
             output: parsed.output,
@@ -721,17 +735,17 @@ pub fn conf_and_options(
         let explicit = cfgfile.get()?.path;
         let main = if explicit.is_some() {
             explicit.as_deref()
-        } else if file_test(&default_filename, logger, clock, stderr)? {
+        } else if file_test(&default_filename, &mut io)? {
             Some(default_filename.as_path())
         } else {
             None
         };
         let load = if let Some(path) = explicit.as_deref()
-            && !file_test(path, logger, clock, stderr)?
+            && !file_test(path, &mut io)?
         {
             Err(gnunet_config::Error::Missing)
         } else {
-            crate::config_observer::operation(logger, clock, stderr, |observer| match defaults {
+            io.observe(|observer| match defaults {
                 Defaults::Native => config.load_observed(main, Some(observer)),
                 Defaults::Explicit(directory) => {
                     config.load_explicit_observed(directory, main, Some(observer))
@@ -741,36 +755,30 @@ pub fn conf_and_options(
         if let Err(error) = load {
             if let Some(path) = main {
                 program_log(
-                    logger,
-                    Level::ERROR,
+                    &mut io,
                     if explicit.is_some() {
-                        "conf.malformed.explicit"
+                        ProgramLogSite::ConfMalformedExplicit
                     } else {
-                        "conf.malformed.default"
+                        ProgramLogSite::ConfMalformedDefault
                     },
                     Message::Translated {
                         domain: Some(b"gnunet"),
                         template: b"Malformed configuration file `%s', exit ...\n",
                         arguments: &[Value::Bytes(&bytes(path))],
                     },
-                    clock,
-                    stderr,
                 )?;
             } else {
                 program_log(
-                    logger,
-                    Level::ERROR,
-                    "conf.malformed.none",
+                    &mut io,
+                    ProgramLogSite::ConfMalformedNone,
                     Message::Translated {
                         domain: Some(b"gnunet"),
                         template: b"Malformed configuration, exit ...\n",
                         arguments: &[],
                     },
-                    clock,
-                    stderr,
                 )?;
             }
-            clock.stop()?;
+            io.clock.stop()?;
             return Ok(ConfigurationPreparation::Stopped(Stopped {
                 code: -1,
                 output: parsed.output,

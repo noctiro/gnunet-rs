@@ -2,14 +2,14 @@
 #![deny(unsafe_code)]
 mod statistics;
 
-use gnunet_cadet_host::startup::{self, Settings};
+use gnunet_cadet_host::startup::program::{self, Settings};
 use gnunet_program_host::service::native::{self, Application, Context, Failure};
 
 struct Service;
 impl Application for Service {
     const SECTION: &'static [u8] = b"cadet";
     const BINARY: &'static str = "gnunet-service-cadet";
-    const CLOCK_SLOTS: usize = startup::PROCESS_CLOCK_SLOTS;
+    const CLOCK_SLOTS: usize = program::CLOCK_SLOTS;
     type Settings = Settings;
 
     fn settings(config: &gnunet_config::Configuration) -> Result<Self::Settings, Failure> {
@@ -23,10 +23,10 @@ impl Application for Service {
     }
 
     async fn serve(context: Context<'_, Self::Settings>) -> Result<(), Failure> {
-        let mut instance = gnunet_ipc_unix::handle::Instance::new();
+        let mut instance = gnunet_statistics_host::handle::Instance::new();
         let instance = &mut instance;
         let reports = context.reports.clone();
-        startup::serve_process(context, move |publication| {
+        program::serve(context, move |publication| {
             statistics::publisher(instance, publication, reports)
         })
         .await

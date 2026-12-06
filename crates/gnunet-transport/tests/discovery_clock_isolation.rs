@@ -1,15 +1,15 @@
 //! Rejected old/foreign discovery callbacks must not poison a current owner's clock.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent public API sequence checks rejected capability noninterference."
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
     Engine, Limits, PeerId, Signer,
-    application::{AddressAdmission, Discovery, Preference},
+    application::{AddressAdmission, Discovery},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
+use gnunet_wire::official::transport_application::{
+    PREFERENCE_BYTES, Preference, Request as ApplicationRequest,
+};
 struct Key(EddsaPrivateKey);
 impl Signer for Key {
     fn identity(&self) -> PeerId {
@@ -41,18 +41,18 @@ fn active(replace: bool) -> Result<(Engine, Discovery, Discovery), Error> {
     let request = Preference {
         priority: 0,
         bandwidth: 0,
-        peer: PeerId([9; 32]),
+        peer: [9; 32],
     };
-    let mut wire = [0; 44];
-    request.encode(false, &mut wire)?;
+    let mut wire = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(request).encode(&mut wire)?;
     engine.receive(&app, &wire, 100, &mut key, &mut random)?;
     let first = engine.discovery(100)?.ok_or(Error::NotFound)?;
     if !replace {
         return Ok((engine, first.clone(), first));
     }
-    request.encode(true, &mut wire)?;
+    ApplicationRequest::Cancel(request).encode(&mut wire)?;
     engine.receive(&app, &wire, 100, &mut key, &mut random)?;
-    request.encode(false, &mut wire)?;
+    ApplicationRequest::Suggest(request).encode(&mut wire)?;
     engine.receive(&app, &wire, 100, &mut key, &mut random)?;
     let fresh = engine.discovery(100)?.ok_or(Error::NotFound)?;
     assert_ne!(first, fresh);
@@ -73,7 +73,7 @@ fn probe(complete: bool, foreign: bool) -> Result<(), Error> {
     assert!(victim.discovery_live(&fresh));
     if complete {
         assert_eq!(
-            victim.discovery_complete(rejected, 1000, 0, true),
+            victim.discovery_complete(rejected, 1000, None),
             Err(Error::Stale)
         );
     } else {

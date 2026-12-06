@@ -1,238 +1,14 @@
 use alloc::vec::Vec;
 use core::{
     fmt, mem,
-    ops::{Deref, DerefMut, Range, RangeInclusive},
+    ops::{Deref, DerefMut, Range},
 };
 use gnunet_types::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-/// One complete input frame, optionally backed by a transferable allocation.
-///
-/// Framing and role checks still belong to the receiver. Borrow the wire bytes
-/// for validation, then take the backing buffer only after admission.
-pub struct FrameInput<'a>(InputStorage<'a>);
+mod input;
 
-enum InputStorage<'a> {
-    Borrowed(&'a [u8]),
-    Transferable {
-        buffer: &'a mut Zeroizing<Vec<u8>>,
-        headroom: usize,
-    },
-}
-
-impl<'a> FrameInput<'a> {
-    /// Borrow the wire bytes inside an allocation with space before them.
-    /// Returns `None` if the supplied headroom leaves no frame bytes.
-    pub fn transferable(buffer: &'a mut Zeroizing<Vec<u8>>, headroom: usize) -> Option<Self> {
-        (headroom < buffer.len()).then_some(Self(InputStorage::Transferable { buffer, headroom }))
-    }
-
-    /// Read the current wire bytes, excluding headroom and any skipped prefix.
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
-        match &self.0 {
-            InputStorage::Borrowed(bytes) => bytes,
-            InputStorage::Transferable { buffer, headroom } => &buffer[*headroom..],
-        }
-    }
-
-    pub(crate) fn into_bytes(self) -> &'a [u8] {
-        match self.0 {
-            InputStorage::Borrowed(bytes) => bytes,
-            InputStorage::Transferable { buffer, headroom } => &buffer[headroom..],
-        }
-    }
-
-    /// Select the inner suffix while keeping any transferable backing storage.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Error::Truncated` without changing the view if no suffix remains.
-    pub fn skip_prefix(&mut self, bytes: usize) -> Result<(), Error> {
-        if bytes >= self.bytes().len() {
-            return Err(Error::Truncated);
-        }
-        match &mut self.0 {
-            InputStorage::Borrowed(input) => *input = &input[bytes..],
-            InputStorage::Transferable { headroom, .. } => *headroom += bytes,
-        }
-        Ok(())
-    }
-
-    /// Take the zeroizing allocation, including the requested headroom.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same input if it is borrowed, the headroom differs, or the
-    /// allocation has excess capacity beyond the occupied bytes.
-    pub fn take_with_headroom(mut self, requested: usize) -> Result<Zeroizing<Vec<u8>>, Self> {
-        match self.take_buffer(requested..=requested, usize::MAX) {
-            Some(buffer) => Ok(buffer.buffer),
-            None => Err(self),
-        }
-    }
-
-    /// Detach an exact backing buffer with an allowed wire offset and capacity.
-    /// Success empties this view. Refusal leaves the original bytes unchanged.
-    pub fn take_buffer(
-        &mut self,
-        allowed_headroom: RangeInclusive<usize>,
-        capacity_limit: usize,
-    ) -> Option<FrameBuffer> {
-        let (buffer, headroom) = self.exact_buffer()?;
-        if !allowed_headroom.contains(&headroom) || buffer.capacity() > capacity_limit {
-            return None;
-        }
-        let buffer = mem::take(buffer);
-        self.0 = InputStorage::Borrowed(&[]);
-        Some(FrameBuffer {
-            buffer,
-            start: headroom,
-        })
-    }
-
-    /// Prepare admission with a bounded immutable owner for the original bytes.
-    ///
-    /// Suitable backing storage is detached after `admit` succeeds. Otherwise
-    /// an exact copy is prepared before admission and the input remains in place.
-    /// The limit includes hidden headroom and any unused allocation capacity.
-    ///
-    /// # Errors
-    ///
-    /// Capacity and admission errors leave the original input unchanged.
-    pub fn try_retain<T>(
-        &mut self,
-        capacity_limit: usize,
-        admit: impl FnOnce(&[u8]) -> Result<T, Error>,
-    ) -> Result<(OwnedFrame, T), Error> {
-        if let Some((buffer, start)) = self.exact_buffer()
-            && buffer.capacity() <= capacity_limit
-        {
-            let admitted = admit(&buffer[start..])?;
-            let frame = FrameBuffer {
-                buffer: mem::take(buffer),
-                start,
-            };
-            self.0 = InputStorage::Borrowed(&[]);
-            return Ok((frame.freeze(), admitted));
-        }
-        let bytes = self.bytes();
-        if bytes.len() > capacity_limit {
-            return Err(Error::Capacity);
-        }
-        let frame = OwnedFrame::copy_from(bytes)?;
-        if frame.retained_bytes() > capacity_limit {
-            return Err(Error::Capacity);
-        }
-        let admitted = admit(frame.bytes())?;
-        Ok((frame, admitted))
-    }
-
-    /// Detach the allocation and expose zeroed space immediately before its
-    /// original wire bytes. Refusal leaves the original input unchanged.
-    pub fn take_buffer_with_prefix(
-        &mut self,
-        prefix_len: usize,
-        capacity_limit: usize,
-    ) -> Option<FrameBuffer> {
-        let mut frame = self.take_buffer(prefix_len..=usize::MAX, capacity_limit)?;
-        frame.start -= prefix_len;
-        frame.bytes_mut()[..prefix_len].zeroize();
-        Some(frame)
-    }
-
-    /// Prepare a draft in leading space and detach the allocation on success.
-    ///
-    /// The callback receives the requested prefix followed by the original
-    /// bytes. It runs only if the allocation has the space and fits the limit.
-    ///
-    /// # Errors
-    ///
-    /// A refusing callback must leave the original bytes intact. Its draft
-    /// prefix is wiped and the input keeps ownership.
-    pub fn try_take_buffer_with_prefix<T, E>(
-        &mut self,
-        prefix_len: usize,
-        capacity_limit: usize,
-        prepare: impl FnOnce(&mut [u8]) -> Result<T, E>,
-    ) -> Result<Option<(FrameBuffer, T)>, E> {
-        let Some((buffer, headroom)) = self.exact_buffer() else {
-            return Ok(None);
-        };
-        let Some(start) = headroom.checked_sub(prefix_len) else {
-            return Ok(None);
-        };
-        if buffer.capacity() > capacity_limit {
-            return Ok(None);
-        }
-        let prepared = match prepare(&mut buffer[start..]) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                buffer[start..headroom].zeroize();
-                return Err(error);
-            }
-        };
-        let frame = FrameBuffer {
-            buffer: mem::take(buffer),
-            start,
-        };
-        self.0 = InputStorage::Borrowed(&[]);
-        Ok(Some((frame, prepared)))
-    }
-
-    fn exact_buffer(&mut self) -> Option<(&mut Zeroizing<Vec<u8>>, usize)> {
-        match &mut self.0 {
-            InputStorage::Transferable { buffer, headroom }
-                if buffer.capacity() == buffer.len() =>
-            {
-                Some((buffer, *headroom))
-            }
-            _ => None,
-        }
-    }
-
-    #[cfg(feature = "shared-frame")]
-    pub(super) fn try_reframe<T>(
-        &mut self,
-        prefix: &[u8],
-        capacity_limit: usize,
-        prepare: impl FnOnce() -> Result<T, Error>,
-    ) -> Result<Option<(T, OwnedFrame)>, Error> {
-        let Some((buffer, headroom)) = self.exact_buffer() else {
-            return Ok(None);
-        };
-        let Some(start) = headroom.checked_sub(prefix.len()) else {
-            return Ok(None);
-        };
-        if buffer.capacity() > capacity_limit {
-            return Ok(None);
-        }
-        let prepared = prepare()?;
-        let (discard, wire) = buffer.split_at_mut(start);
-        discard.zeroize();
-        wire[..prefix.len()].copy_from_slice(prefix);
-        let frame = FrameBuffer {
-            buffer: mem::take(buffer),
-            start,
-        };
-        self.0 = InputStorage::Borrowed(&[]);
-        Ok(Some((prepared, frame.freeze())))
-    }
-}
-
-impl<'a> From<&'a [u8]> for FrameInput<'a> {
-    fn from(bytes: &'a [u8]) -> Self {
-        Self(InputStorage::Borrowed(bytes))
-    }
-}
-
-impl fmt::Debug for FrameInput<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FrameInput")
-            .field("len", &self.bytes().len())
-            .finish_non_exhaustive()
-    }
-}
+pub use input::FrameInput;
 
 /// Mutable owned frame bytes with space before the visible wire suffix.
 /// The whole allocation is wiped on drop; ownership does not validate framing.
@@ -254,6 +30,14 @@ impl FrameBuffer {
             buffer,
             start: headroom,
         })
+    }
+
+    /// Reserve an empty buffer for a later extent, without initializing spare bytes.
+    ///
+    /// # Errors
+    /// Returns `Capacity` if the requested allocation cannot be reserved.
+    pub fn with_capacity(capacity: usize) -> Result<Self, Error> {
+        Self::reserve(capacity, 0)
     }
 
     /// Allocate a zero-filled frame with unexposed prefix space.
@@ -298,31 +82,60 @@ impl FrameBuffer {
         payload: &[u8],
         headroom: usize,
     ) -> Result<Self, Error> {
-        let total = prefix
-            .len()
-            .checked_add(payload.len())
-            .ok_or(Error::Overflow)?;
+        Self::copy_from_slices(&[prefix, payload], headroom)
+    }
+
+    pub(super) fn copy_from_slices(parts: &[&[u8]], headroom: usize) -> Result<Self, Error> {
+        let total = parts.iter().try_fold(0_usize, |n, part| {
+            n.checked_add(part.len()).ok_or(Error::Overflow)
+        })?;
         let mut frame = Self::reserve(total, headroom)?;
-        frame.buffer.extend_from_slice(prefix);
-        frame.buffer.extend_from_slice(payload);
+        for part in parts {
+            frame.buffer.extend_from_slice(part);
+        }
         Ok(frame)
     }
 
     /// The visible frame bytes, excluding any leading allocation space.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        self.buffer.get(self.start..).unwrap_or_default()
+        &self.buffer[self.start..]
     }
 
     /// The same wire suffix for in-place edits.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        self.buffer.get_mut(self.start..).unwrap_or_default()
+        &mut self.buffer[self.start..]
     }
 
     /// Heap storage retained by this owner, including prefix and spare capacity.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         self.buffer.capacity()
+    }
+
+    /// Adjust visible length and headroom within the existing allocation.
+    ///
+    /// Erases bytes crossing the visibility boundary or leaving the extent.
+    /// Newly exposed bytes are initialized to zero; overlapping visible
+    /// bytes stay at their original addresses.
+    ///
+    /// # Errors
+    /// Returns `Overflow` or `Capacity` without changing the buffer.
+    pub fn try_set_extent(&mut self, length: usize, headroom: usize) -> Result<(), Error> {
+        let total = headroom.checked_add(length).ok_or(Error::Overflow)?;
+        if total > self.buffer.capacity() {
+            return Err(Error::Capacity);
+        }
+        if total < self.buffer.len() {
+            self.buffer[total..].zeroize();
+            self.buffer.truncate(total);
+        } else {
+            self.buffer.resize(total, 0);
+        }
+        let previous = self.start.min(total);
+        self.buffer[previous.min(headroom)..previous.max(headroom)].zeroize();
+        self.start = headroom;
+        Ok(())
     }
 
     /// Remove bytes immediately after a fixed prefix and return that prefix
@@ -347,7 +160,7 @@ impl FrameBuffer {
     /// Offer the current frame for transfer. The owner becomes empty only if
     /// the recipient detaches the allocation.
     pub fn input(&mut self) -> FrameInput<'_> {
-        FrameInput::transferable(&mut self.buffer, self.start).unwrap_or_else(|| (&[][..]).into())
+        FrameInput::from_owner(self)
     }
 
     /// Keep the visible bytes and backing allocation as an immutable frame.
@@ -425,6 +238,16 @@ impl OwnedFrame {
         self.0
     }
 
+    /// Transfer the zeroizing allocation without shifting the visible bytes.
+    /// If it contains headroom, return the original frame unchanged.
+    pub fn try_into_zeroizing(self) -> Result<Zeroizing<Vec<u8>>, Self> {
+        if self.0.start == 0 {
+            Ok(self.0.buffer)
+        } else {
+            Err(self)
+        }
+    }
+
     /// Transfer the allocation as a vector of wire bytes. If it has hidden
     /// headroom, the wire suffix moves to the front and the old tail is wiped.
     /// The recipient assumes responsibility for wiping the returned storage.
@@ -432,7 +255,7 @@ impl OwnedFrame {
     pub fn into_bytes(mut self) -> Vec<u8> {
         let len = self.len();
         let buffer = &mut self.0.buffer;
-        let start = buffer.len() - len;
+        let start = self.0.start;
         if start != 0 {
             buffer.copy_within(start.., 0);
             buffer[len..].zeroize();
@@ -491,7 +314,7 @@ impl OwnedFrame {
         if len > capacity_limit {
             return Err(Error::Capacity);
         }
-        let offset = self.0.buffer.len() - suffix.len();
+        let offset = self.0.start + old_prefix;
         if let Some(start) = offset.checked_sub(prefix.len())
             && self.retained_bytes() <= capacity_limit
         {
@@ -534,7 +357,7 @@ impl OwnedFrame {
             *self = selected;
         } else {
             let frame = &mut self.0;
-            let visible = frame.buffer.len() - frame.len();
+            let visible = frame.start;
             let start = visible + range.start;
             let end = visible + range.end;
             frame.buffer[visible..start].zeroize();

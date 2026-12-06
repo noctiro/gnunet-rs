@@ -1,8 +1,8 @@
 //! One retained immutable NEXT/STOP control and exact whole-write credit.
 use super::{Client, ControlState, Mode, Origin, StreamMeta, StreamStart};
 use crate::{
-    Control, ControlKind, EndpointSource, Epoch, Error, Instance, Kind, Limits, LocalReason,
-    Operation, Progress, SecretKey, Submission, ipc,
+    Control, ControlKind, EndpointSource, Epoch, Error, Instance, Limits, LocalReason, Operation,
+    Progress, SecretKey, Submission, ipc,
 };
 use gnunet_service_runtime::framing::{Class, OwnedFrame};
 use gnunet_types::Error as Fault;
@@ -23,7 +23,7 @@ impl<'id> Client<'id> {
         limits.reconnect = false;
         let mut this = Self::new(instance, source, limits)?;
         let key = zone.map(SecretKey::view).transpose()?;
-        let (request, kind, mode, follow) = match start {
+        let (request, mode, follow) = match start {
             StreamStart::Monitor {
                 iterate_first,
                 follow,
@@ -33,7 +33,6 @@ impl<'id> Client<'id> {
                     iterate_first: u32::from(iterate_first),
                     filter,
                 },
-                Kind::Monitor,
                 Mode::Monitor,
                 follow,
             ),
@@ -43,12 +42,11 @@ impl<'id> Client<'id> {
                     zone: key,
                     filter,
                 },
-                Kind::Iterator,
                 Mode::Iterator,
                 false,
             ),
         };
-        let op = this.append(request, kind, zone.map(SecretKey::try_clone_secret), until)?;
+        let op = this.append(request, until)?;
         this.mode = mode;
         this.stream = Some(StreamMeta {
             operation: op,

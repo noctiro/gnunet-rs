@@ -185,6 +185,11 @@ impl Node {
             self.child_count() * CHK_BYTES
         }
     }
+    /// Exact encoded CHK block length, including the authentication tag.
+    #[must_use]
+    pub fn encoded_bytes(self) -> usize {
+        self.plaintext_bytes() + TAG_BYTES
+    }
     /// Parent in this file tree; the canonical root has no parent.
     #[must_use]
     pub fn parent(self) -> Option<Self> {

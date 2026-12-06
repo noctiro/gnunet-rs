@@ -7,8 +7,10 @@ use gnunet_program_host::{
     getopt::Options,
     helpers::{self, Target},
 };
-use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
-use gnunet_service_startup::StopSignals;
+use gnunet_service_runtime::{
+    clock::{Deadline, RuntimeClock},
+    signals::Termination,
+};
 use std::{
     collections::HashSet,
     future::{Future, poll_fn},
@@ -170,7 +172,7 @@ fn publish_match(
     result: ipc::SearchResult<'_>,
 ) -> Result<()> {
     let mut key = [0; 64];
-    gnunet::crypto::hkdf_gnunet(
+    gnunet_hash::hkdf_gnunet(
         b"regex_match",
         &result.peer,
         &[
@@ -215,7 +217,7 @@ fn marker(
         .ok_or("REGEX refresh deadline overflow")?;
     Ok(Some(Box::pin(Deadline::at(
         clock.clone(),
-        gnunet_types::AbsoluteTime::from_micros(target),
+        gnunet::types::AbsoluteTime::from_micros(target),
     )?)))
 }
 
@@ -227,7 +229,7 @@ enum Step<'id> {
 
 async fn observe<'id>(
     owner: &mut Owner<'id>,
-    signals: &mut StopSignals,
+    signals: &mut Termination,
     refresh: &mut Option<Pin<Box<Deadline>>>,
 ) -> Result<Step<'id>> {
     let mut driving = std::pin::pin!(owner.drive(None));
@@ -303,7 +305,7 @@ async fn execute(source: EndpointSource, settings: Settings) -> Result<()> {
             limits,
         )?),
     };
-    let mut signals = StopSignals::for_client(None)?;
+    let mut signals = Termination::new()?;
     let mut out = io::stdout().lock();
     let mut seen = HashSet::new();
     let mut timer = None;
@@ -368,6 +370,7 @@ pub(crate) fn run() -> Result<()> {
         b"gnunet-regex",
         b"Announce regular expressions and observe announcing peers.",
         args.options(),
+        Default::default(),
     )?
     else {
         return Ok(());

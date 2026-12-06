@@ -249,10 +249,6 @@ mod tests {
     use gnunet_conversation_audio_host::{framing, ogg::Mux};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check frame boundaries across capture cutoff"
-    )]
     fn recording_replays_only_whole_frames_with_real_granules() -> Result<(), Failure> {
         let limits = Limits::default();
         let mut mux = Mux::new(1, limits)?;

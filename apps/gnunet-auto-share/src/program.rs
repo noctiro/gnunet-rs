@@ -3,7 +3,10 @@ mod control;
 mod reporting;
 mod settings;
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
-use gnunet_fs_host::auto_share::{Options, Owner, Stop};
+use gnunet_fs_host::{
+    auto_share::{Location, Options, Owner, Stop},
+    extraction::MetadataSettings,
+};
 use gnunet_program_host::{
     getopt,
     helpers::{self, Target},
@@ -21,7 +24,6 @@ use std::{
     cell::RefCell,
     error::Error,
     future::{Future, poll_fn},
-    io,
     path::PathBuf,
     pin::Pin,
     rc::Rc,
@@ -95,13 +97,15 @@ pub(super) fn run(parent: Option<ParentControl>) -> Result<(), Failure> {
         Default::default(),
     )?;
     let mut logger = Logger::new(b"gnunet-auto-share", std::process::id(), false)?;
-    let anonymity = Target::new(1u32);
-    let priority = Target::new(365u32);
-    let replication = Target::new(1u32);
+    let defaults = Options::default();
+    let anonymity = Target::new(defaults.anonymity);
+    let priority = Target::new(defaults.priority);
+    let replication = Target::new(defaults.replication);
     let date = Target::new(0i32);
     let extractor = Target::new(0i32);
     let extractors = Target::new(None);
     let extractor_library = Target::new(None);
+    let initialize = Target::new(0i32);
     let verbose = Target::new(0u32);
     let mut options = getopt::Options::new();
     options.add(helpers::uint(
@@ -152,7 +156,25 @@ pub(super) fn run(parent: Option<ParentControl>) -> Result<(), Failure> {
         extractor_library.clone(),
     ));
     options.add(helpers::verbose(verbose.clone()));
-    let preparation=program::prepare_installed(config,Invocation{binary_name:b"gnunet-auto-share",help:Some(b"Share changed files and directories using the standard FS publication API. Exactly one DIRECTORY is required."),select_default_filename:true,defaults:Defaults::Native},options,std::env::args_os(),&program::Environment::capture(),&mut logger,&clock,&mut io::stdout().lock(),&mut io::stderr().lock());
+    options.add(helpers::flag(
+        0,
+        b"initialize-state",
+        b"initialize the configured external STATE_DIRECTORY for DIRECTORY and exit without publishing",
+        initialize.clone(),
+    ));
+    let preparation = program::prepare_installed(
+        config,
+        Invocation {
+            binary_name: b"gnunet-auto-share",
+            help: Some(b"Share changed files and directories using the standard FS publication API. Exactly one DIRECTORY is required."),
+            select_default_filename: true,
+            defaults: Defaults::Native,
+        },
+        options,
+        std::env::args_os(),
+        &program::Environment::capture(),
+        program::PreparationIo::stdio(&mut logger, &clock),
+    );
     let stop = Stop::default();
     let reports = Rc::new(RefCell::new(Reports::new(
         logger,
@@ -178,25 +200,6 @@ pub(super) fn run(parent: Option<ParentControl>) -> Result<(), Failure> {
             return Err("gnunet-auto-share requires exactly one DIRECTORY".into());
         };
         let directory = program::native_path(directory)?.into_owned();
-        let disabled = extractor.get()? != 0;
-        let settings = extractors.with(|selected| {
-            extractor_library.with(|library| {
-                Settings::read(
-                    prepared.main().config,
-                    disabled,
-                    selected.as_deref(),
-                    library.as_deref(),
-                )
-            })
-        })???;
-        let policy = Options {
-            anonymity: anonymity.get()?,
-            priority: priority.get()?,
-            replication: replication.get()?,
-            disable_extractor: disabled,
-            disable_creation_time: date.get()? != 0,
-            ..Default::default()
-        };
         #[cfg(unix)]
         {
             let user =
@@ -220,8 +223,30 @@ pub(super) fn run(parent: Option<ParentControl>) -> Result<(), Failure> {
         if reports.borrow().failed() {
             return Ok(());
         }
-        // No directory descriptor, private catalog, thread or native client exists
-        // before the process identity and the shared PROGRAM have actually succeeded.
+        let config = prepared.main().config;
+        let settings = Settings::read(config)?;
+        if initialize.get()? != 0 {
+            settings
+                .state_directory
+                .ok_or("--initialize-state requires [auto-share-rust] STATE_DIRECTORY")?
+                .initialize(&directory, settings.limits)?;
+            return Ok(());
+        }
+        let disabled = extractor.get()? != 0;
+        let metadata = settings::metadata(
+            config,
+            disabled,
+            extractors.take()?.as_deref(),
+            extractor_library.take()?.as_deref(),
+        )?;
+        let policy = Options {
+            anonymity: anonymity.get()?,
+            priority: priority.get()?,
+            replication: replication.get()?,
+            disable_extractor: disabled,
+            disable_creation_time: date.get()? != 0,
+            ..defaults
+        };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
@@ -230,6 +255,7 @@ pub(super) fn run(parent: Option<ParentControl>) -> Result<(), Failure> {
                 clock,
                 Run {
                     settings,
+                    metadata,
                     directory,
                     policy,
                     parent,
@@ -268,6 +294,7 @@ impl<F: Future<Output = Result<(), Failure>>> NativeTask<F> {
 }
 struct Run {
     settings: Settings,
+    metadata: MetadataSettings,
     directory: PathBuf,
     policy: Options,
     parent: Option<ParentControl>,
@@ -281,7 +308,7 @@ async fn scheduled(prepared: Prepared, clock: SharedClock, run: Run) -> Result<(
     let live = LiveConfiguration::new(config);
     let (mut context, resolver) = gnunet_resolver_broker::broker::<64, 256>(
         live.clone(),
-        run.settings.resolver,
+        gnunet_resolver_broker::Limits::default(),
         gnunet_resolver_broker::native_profile()?,
         actual,
     )?;
@@ -350,14 +377,21 @@ async fn run_native(
         let mut signals = control::Signals::new(run.parent)?;
         let source =
             |name: &'static [u8]| EndpointSource::live(live.clone(), name, resolution.clone());
+        let location = match &run.settings.state_directory {
+            Some(state) => Location::External {
+                source: &run.directory,
+                state,
+            },
+            None => Location::Inline(&run.directory),
+        };
         let mut owner = Owner::open_with_metadata(
-            &run.directory,
+            location,
             source(b"fs"),
             source(b"datastore"),
             run.policy,
             run.settings.limits,
             run.stop.clone(),
-            run.settings.metadata,
+            run.metadata,
         )?;
         serve(
             &mut owner,

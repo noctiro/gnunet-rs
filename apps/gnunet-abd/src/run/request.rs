@@ -1,6 +1,7 @@
 use super::{Control, SharedFacts};
 use crate::{
     Failure,
+    options::QueryScope,
     output::Buffer,
     text::{Buffers, bytes},
 };
@@ -57,7 +58,7 @@ async fn leaves(
         }
         let canonical = buffers.parse(gnunet_gnsrecord::RecordType::DELEGATE, item.as_bytes())?;
         let credential = Credential::verify_record(
-            &canonical,
+            canonical,
             control.time()?,
             control.settings.name_bytes,
             control.settings.text_bytes,
@@ -82,18 +83,12 @@ async fn leaves(
     Ok((encoded, count))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the original public request scope and shared deadline are independent inputs"
-)]
 pub(super) async fn verify(
     control: &mut Control,
     source: abd::EndpointSource,
     subject: Principal,
-    issuer: Principal,
-    attribute: &[u8],
+    scope: &QueryScope,
     input: &[u8],
-    direction: u16,
     buffers: &mut Buffers,
 ) -> Result<(), Failure> {
     let (encoded, count) = leaves(control, input, buffers).await?;
@@ -101,9 +96,9 @@ pub(super) async fn verify(
     let request = ipc::Request::Verify {
         id: 1,
         subject: subject.view()?,
-        issuer: issuer.view()?,
-        attribute,
-        resolution: direction,
+        issuer: scope.issuer().view()?,
+        attribute: scope.attribute(),
+        resolution: scope.resolution(),
         delegates: ipc::Delegates::new(&encoded, count)?,
     };
     let client = abd::Client::new(source, &request, control.settings.abd, control.original)?;
@@ -115,9 +110,7 @@ pub(super) async fn collect(
     control: &mut Control,
     source: abd::EndpointSource,
     secret: gnunet_identity::SecretKey,
-    issuer: Principal,
-    attribute: &[u8],
-    direction: u16,
+    scope: &QueryScope,
     buffers: &mut Buffers,
 ) -> Result<(), Failure> {
     control.gate().await?;
@@ -126,9 +119,9 @@ pub(super) async fn collect(
     let request = ipc::Request::Collect {
         id: 1,
         subject: ipc::PrivateKey::new(secret.expose_serialized())?,
-        issuer: issuer.view()?,
-        attribute,
-        resolution: direction,
+        issuer: scope.issuer().view()?,
+        attribute: scope.attribute(),
+        resolution: scope.resolution(),
     };
     let client = abd::Client::new(source, &request, control.settings.abd, control.original)?;
     drop(secret);

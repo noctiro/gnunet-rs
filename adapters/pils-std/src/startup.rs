@@ -21,7 +21,7 @@ pub use foreground::{
     foreground_listening, foreground_listening_with_async_ready,
 };
 /// Maximum public announcement supported by the normal foreground owner.
-pub const ANNOUNCEMENT_BYTES: usize = 65535;
+pub const ANNOUNCEMENT_BYTES: usize = gnunet_wire::official::MAX_MESSAGE_SIZE;
 struct InitialRoot {
     // The real secret owner is erased before its persistent fence on failure.
     master: MasterKey,
@@ -61,9 +61,7 @@ pub fn configuration(selected: Option<&Path>) -> Result<Configuration, Box<dyn E
 pub fn unix_access(config: &Configuration) -> Result<UnixAccess, gnunet_config::Error> {
     let read = |key: &[u8]| {
         config
-            .get(b"PILS", key)
-            .map(|_| config.get_yesno(b"PILS", key))
-            .transpose()
+            .get_optional_yesno(b"PILS", key)
             .map(|value| value.unwrap_or(false))
     };
     Ok(UnixAccess {
@@ -75,28 +73,21 @@ pub fn unix_access(config: &Configuration) -> Result<UnixAccess, gnunet_config::
 /// preparation or starting service tasks/workers. This function only checks
 /// actual primary real/effective IDs; it never mutates a process identity from an async context.
 pub fn verify_configured_identity(config: &Configuration) -> Result<(), Box<dyn Error>> {
+    use gnunet_service_runtime::account;
     #[cfg(windows)]
-    gnunet_service_startup::verify_configured_identity(config, b"PILS")?;
+    account::verify_configured_identity(config, b"PILS")?;
     #[cfg(unix)]
-    {
-        use gnunet_service_startup::{Identity, configured_user, resolve_user};
-        use std::io;
-        if let Some(name) = configured_user(config, b"PILS")? {
-            let plan = resolve_user(&name)?;
-            let actual = Identity::current();
-            if actual.uid != plan.uid()
-                || actual.euid != plan.uid()
-                || actual.gid != plan.gid()
-                || actual.egid != plan.gid()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "PILS configured identity must be applied before private-root preparation",
-                )
-                .into());
-            }
+    account::verify_configured_identity(config, b"PILS").map_err(|error| -> Box<dyn Error> {
+        match error {
+            account::IdentityError::Configuration(error) => error.into(),
+            account::IdentityError::Lookup(error) => error.into(),
+            account::IdentityError::Mismatch(_) => std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "PILS configured identity must be applied before private-root preparation",
+            )
+            .into(),
         }
-    }
+    })?;
     Ok(())
 }
 /// Prepare the complete selected official service in a fresh startup section, after
@@ -133,8 +124,11 @@ fn prepare_using(
     let unix = unix_access(config)?;
     let options = service_options(config, b"PILS", ShutdownMode::Immediate)?;
     let copied = config.duplicate()?;
-    let (master, lease) = identity::load_or_create(&keyfile()?)?;
-    let root = InitialRoot { master, lease };
+    let (initial, lease) = identity::load_or_create(&keyfile()?)?;
+    let root = InitialRoot {
+        master: initial.into_master_key(),
+        lease,
+    };
     // Sample after actual durable preparation. Root's declaration order also
     // preserves secret-before-fence cleanup on an original clock refusal.
     let now = clock.sample()?.now.as_micros();

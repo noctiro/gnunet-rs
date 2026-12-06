@@ -12,26 +12,20 @@ use std::time::Duration;
 
 const POLICY: &[u8] = b"scalarproduct-service-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(POLICY, key)
-        .map(|_| c.get_number(POLICY, key))
-        .transpose()?
+    Ok(c.get_optional_number(POLICY, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn bytes(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(POLICY, key)
-        .map(|_| c.get_size(POLICY, key))
-        .transpose()?
+    Ok(c.get_optional_size(POLICY, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn time(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Cause> {
     let value = c
-        .get(POLICY, key)
-        .map(|_| c.get_time(POLICY, key))
-        .transpose()?
+        .get_optional_time(POLICY, key)?
         .unwrap_or(u64::try_from(default.as_micros())?);
     let duration = Duration::from_micros(value);
     if value == 0 || value == u64::MAX || std::time::Instant::now().checked_add(duration).is_none()
@@ -182,9 +176,7 @@ impl Settings {
         profile.validate(native)?;
         let rd = gnunet_resolver_broker::Limits::default();
         let yes = |key: &[u8], default: bool| {
-            c.get(mode.section(), key)
-                .map(|_| c.get_yesno(mode.section(), key))
-                .transpose()
+            c.get_optional_yesno(mode.section(), key)
                 .map(|v| v.unwrap_or(default))
         };
         Ok(Self {

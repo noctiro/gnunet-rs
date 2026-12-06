@@ -5,7 +5,7 @@
 //! GNUnet signature covers metadata only, so an address from that profile
 //! requires direct attribution to its authenticated CORE sender.
 
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_hello::{Address, Hello, SignatureCoverage, VerifiedHello};
 use gnunet_types::{AbsoluteTime, Error};
 use gnunet_wire::official::{Frame, message_type as mt};

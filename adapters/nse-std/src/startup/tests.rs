@@ -1,23 +1,15 @@
 use super::driver::poll_ports;
-#[cfg(unix)]
-use super::identity::require_ids;
 use super::*;
 use crate::Progress;
 use crate::test_support::{Directory, Listener as UnixListener};
 use gnunet_client::resolver::{Reply, Request, encode_response};
 use gnunet_resolver_broker::{FamilyProfile, LiveConfiguration, broker};
-#[cfg(unix)]
-use gnunet_service_startup::Identity as ProcessIdentity;
 use gnunet_wire::official::Frame;
 use std::time::Duration;
 use std::{future::poll_fn, task::Poll};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Selected identity and credential options must fail closed without mutating process IDs"
-)]
-fn configured_admission_and_primary_ids_are_explicit() -> Result<(), Box<dyn Error>> {
+fn configured_profile_and_unix_admission_are_explicit() -> Result<(), Box<dyn Error>> {
     let mut config = Configuration::default();
     assert_eq!(
         configured_limits(&config, Limits::default())?.pils_profile,
@@ -43,43 +35,6 @@ fn configured_admission_and_primary_ids_are_explicit() -> Result<(), Box<dyn Err
         assert!(unix_access(&config).is_err());
         config.set_value(b"NSE", key, Some(b"YES"))?;
     }
-    #[cfg(unix)]
-    {
-        let matching = ProcessIdentity {
-            uid: 41,
-            euid: 41,
-            gid: 83,
-            egid: 83,
-        };
-        assert_eq!(require_ids(41, 83, matching), Ok(()));
-        for actual in [
-            ProcessIdentity {
-                uid: 42,
-                ..matching
-            },
-            ProcessIdentity {
-                euid: 42,
-                ..matching
-            },
-            ProcessIdentity {
-                gid: 84,
-                ..matching
-            },
-            ProcessIdentity {
-                egid: 84,
-                ..matching
-            },
-        ] {
-            assert_eq!(
-                require_ids(41, 83, actual),
-                Err(ConfiguredIdentityMismatch {
-                    expected_uid: 41,
-                    expected_gid: 83,
-                    actual,
-                })
-            );
-        }
-    }
     Ok(())
 }
 #[test]
@@ -91,10 +46,6 @@ fn continuously_ready_host_does_not_starve_original_shared_resolver_end()
 fn pending_host_does_not_repoll_completed_original_resolver_future() -> Result<(), Box<dyn Error>> {
     resolver_completion(true)
 }
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual Unix Resolver completion must remain driven while the other service future is pending"
-)]
 fn resolver_completion(pending_host: bool) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

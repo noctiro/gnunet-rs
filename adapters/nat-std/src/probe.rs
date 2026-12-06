@@ -3,7 +3,7 @@
 use crate::{
     Error,
     deadline::{Bounds, Gate},
-    stun::{Event, Limits, Request},
+    stun::{Event, Limits, Request, Servers},
 };
 use gnunet_client_host::resolution::SharedResolution;
 use gnunet_service_runtime::{clock::RuntimeClock, network::SocketPolicy};
@@ -15,6 +15,28 @@ use std::{
     task::Poll,
 };
 use tokio::io::ReadBuf;
+
+/// Divide both remaining deadlines when each sequential attempt starts. An
+/// early refusal leaves the unused time available to the remaining servers.
+pub(crate) fn attempts<'a>(
+    servers: &'a Servers,
+    clock: &'a dyn RuntimeClock,
+    bounds: Bounds,
+) -> impl Iterator<Item = Result<(&'a [u8], u16, Bounds), Error>> + 'a {
+    let endpoints = servers.iter();
+    let count = endpoints.len();
+    endpoints
+        .zip((1..=count).rev())
+        .map(move |((host, port), left)| {
+            let start = tokio::time::Instant::now();
+            let now = bounds.check(clock)?;
+            let left = u32::try_from(left).map_err(|_| Fault::Overflow)?;
+            let expires = now + (bounds.expires() - now).div_ceil(u64::from(left));
+            let hard = start + (bounds.hard() - start) / left;
+            Ok((host, port, bounds.tightened(expires, hard)))
+        })
+}
+
 /// Perform a real original bounded IPv4 STUN transaction, returning only the
 /// server's matched mapped-address claim. It is not a remote reachability test.
 pub async fn external_ipv4(
@@ -118,3 +140,6 @@ pub async fn external_ipv4_with_socket_policy(
     })
     .await
 }
+
+#[cfg(test)]
+mod tests;

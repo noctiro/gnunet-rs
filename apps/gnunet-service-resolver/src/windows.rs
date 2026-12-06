@@ -3,14 +3,12 @@ use super::{Diagnostics, Failure, complete};
 use gnunet_program_host::{
     logging::Logger,
     policy::Level,
-    program::Environment,
+    program::{Environment, PreparationIo},
     service::{self, Preparation},
     shared_clock::SharedClock,
 };
 use gnunet_resolver_host::startup;
 use std::{
-    error::Error,
-    fmt,
     io::{self, Write},
     process::ExitCode,
     sync::Arc,
@@ -25,16 +23,13 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
     // SAFETY: capture precedes every competing native owner; failures exit startup.
     let captured = unsafe { gnunet_service_startup::capture_from_environment() }?;
     let clock = SharedClock::native(256)?;
-    let mut logger = Logger::new(b"resolver", std::process::id(), true)?;
+    let mut logger = Logger::new(startup::SECTION, std::process::id(), true)?;
     let selected = match service::prepare(
-        b"resolver",
+        startup::SECTION,
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -94,7 +89,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         let bound = if activation.is_empty() {
             runtime.block_on(gnunet_service_runtime::BoundListeners::bind_configured(
                 &config,
-                b"resolver",
+                startup::SECTION,
                 access.into(),
             ))?
         } else {
@@ -117,7 +112,11 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 signals.poll_stop(cx)
             });
             let report = startup::serve_standalone(
-                &config, bound, Arc::new(clock.clone()),
+                startup::ListeningSettings {
+                    config: &config,
+                    listeners: bound,
+                    clock: Arc::new(clock.clone()),
+                },
                 |diagnostic| diagnostics.machine_input(diagnostic),
                 |bound| {
                     let preparation = diagnostics.ready(bound);
@@ -148,36 +147,8 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             Ok::<_, Failure>(())
         })
     })();
-    let mut result = service::retain_diagnostic(result, diagnostics.take_failure());
-    if result.is_err()
-        && let Some(writer) = ready.as_mut().filter(|writer| writer.intent().is_none())
-        && let Err(readiness) = runtime.block_on(writer.signal(ReadyStatus::InitializationFailed))
-        && let Err(original) = result
-    {
-        result = Err(Box::new(StartupFailure {
-            original,
-            readiness,
-        }));
-    }
+    let result = service::retain_diagnostic(result, diagnostics.take_failure());
+    let result = runtime.block_on(service::finish_startup(result, ready));
     let mut logger = diagnostics.logger.into_inner();
     complete(result, &mut logger, &clock)
-}
-#[derive(Debug)]
-struct StartupFailure {
-    original: Failure,
-    readiness: gnunet_service_startup::ReadyFailure,
-}
-impl fmt::Display for StartupFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}; independent startup status failure: {}",
-            self.original, self.readiness
-        )
-    }
-}
-impl Error for StartupFailure {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.original.as_ref())
-    }
 }

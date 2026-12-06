@@ -216,10 +216,6 @@ mod official_tests {
     use super::*;
     use gnunet_vpn::discovery::policy::{Ports, Rule as Network};
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "One authorization model asserts the same official destination set for forwarding and announcement"
-    )]
     fn official_advertised_sets_are_actual_internet_authorization() -> Result<(), Error> {
         let rules = [Network::prefix(
             Address::V4([192, 0, 2, 0]),

@@ -67,7 +67,7 @@ def fixture_root(metadata):
 
 def examples(commands,workspace):
     output=commands.run('release-probes',[*commands.cargo,'build','--manifest-path',Path(workspace)/'Cargo.toml',
-        '--locked','--offline','-p','gnunet-block','--release','--examples','--message-format=json','-j','1'])
+        '--locked','--offline','-p','gnunet-block','--features','plugins','--release','--examples','--message-format=json','-j','1'])
     rows=[json.loads(line)for line in output.splitlines()if line.startswith(b'{')]
     finished=[r for r in rows if r.get('reason')=='build-finished']
     if len(finished)!=1 or finished[0].get('success')is not True:raise ValueError('successful actual Cargo artifact build required')

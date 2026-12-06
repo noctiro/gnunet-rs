@@ -1,8 +1,4 @@
 //! Instance brands reject foreign local authority without changing official bytes.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check foreign-owner refusal and original-operation controls"
-)]
 use gnunet_client::{
     statistics::{Selector, WatchSession},
     statistics_handle::{Instance, StatisticsHandle},

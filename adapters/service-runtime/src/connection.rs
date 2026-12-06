@@ -2,6 +2,7 @@
 use crate::stream::Stream;
 use std::{
     io,
+    net::SocketAddr,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -64,6 +65,14 @@ impl Connection {
             #[cfg(any(unix, windows))]
             Stream::Unix(_) => true,
             Stream::Tcp(_) => false,
+        }
+    }
+    /// Query the original TCP socket's remote address, or return `None` for Unix.
+    pub fn tcp_peer_address(&self) -> io::Result<Option<SocketAddr>> {
+        match &self.stream {
+            #[cfg(any(unix, windows))]
+            Stream::Unix(_) => Ok(None),
+            Stream::Tcp(stream) => stream.peer_addr().map(Some),
         }
     }
     /// Windows kernel peer PID from the original AF_UNIX socket; None for TCP.
@@ -174,6 +183,14 @@ impl Connection {
     pub fn try_write_vectored(&self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
         self.stream.try_write_vectored(slices)
     }
+
+    pub(crate) fn poll_send(
+        &self,
+        cx: &mut Context<'_>,
+        mut write: impl FnMut(&Self) -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        self.stream.poll_send(cx, |_| write(self))
+    }
 }
 
 impl AsyncRead for Connection {
@@ -195,6 +212,18 @@ impl AsyncWrite for Connection {
         Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        slices: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, slices)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().stream).poll_flush(cx)
     }
@@ -206,10 +235,6 @@ impl AsyncWrite for Connection {
 
 #[cfg(all(test, unix))]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Original socket lifetime assertions with fallible setup"
-    )]
     use super::*;
     use std::{
         io::Write,

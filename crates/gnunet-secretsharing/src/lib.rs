@@ -1,9 +1,8 @@
 //! Fixed GNUnet threshold arithmetic, explicit original jobs and real proofs.
 //!
-//! This is a mathematical layer, not a DKG/CONSENSUS/native SERVICE. In
-//! particular the fixed C fair-encryption producer is inconsistent; this crate
-//! implements its exact transcript's equation checks, not a pretend working
-//! general-purpose fair-proof generator. See the package README.
+//! The `fair` feature adds Paillier equations and scalar recovery for the
+//! reference generation transcript. See the package README for the limits of
+//! that transcript and the host adapters for job orchestration.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -15,31 +14,48 @@ mod aggregate;
 mod combine;
 mod elgamal;
 mod error;
+#[cfg(feature = "fair")]
 mod fair;
+#[cfg(feature = "fair")]
 mod fair_prover;
 mod field;
+mod local_share;
 mod partial;
 #[cfg(feature = "alloc")]
 mod polynomial;
+#[cfg(feature = "fair")]
 mod recovery;
+#[cfg(feature = "alloc")]
+mod roster;
 
 #[cfg(feature = "alloc")]
 pub use aggregate::{AggregateContribution, AggregateJob, AggregateMaterial};
 #[cfg(feature = "alloc")]
-pub use combine::{CombineJob, Participant, Roster, RosterCheck};
-pub use elgamal::{Ciphertext, CiphertextCheck, EncryptJob, Plaintext, PlaintextGenerate};
+pub use combine::CombineJob;
+pub use elgamal::{
+    Ciphertext, CiphertextCheck, EncryptJob, LocalDecryptJob, Plaintext, PlaintextGenerate,
+};
 pub use error::{Error, Limits, Progress};
+#[cfg(feature = "fair")]
 pub use fair::{FairEquationCheck, FairEquationResult};
+#[cfg(feature = "fair")]
 pub use fair_prover::FairProver;
 pub use field::{Element, Group, MembershipJob, Scalar, ShareCheck, Subgroup};
-pub use gnunet_crypto::Entropy;
+pub use gnunet_types::Entropy;
+pub use local_share::{LocalShare, LocalShareJob};
 pub use partial::authenticate_element;
-pub use partial::{PartialProver, PartialVerifier, UnsignedPartial, VerifiedPartial};
+pub use partial::{
+    PartialProver, PartialVerifier, Participant, SignedPartial, UnsignedPartial, VerifiedPartial,
+};
 #[cfg(feature = "alloc")]
 pub use polynomial::{
     CommitmentJob, Commitments, Evaluation, Polynomial, PolynomialCheck, PolynomialGenerator,
+    presecret_hash,
 };
+#[cfg(feature = "fair")]
 pub use recovery::FairRecoveryJob;
+#[cfg(feature = "alloc")]
+pub use roster::{Roster, RosterBuilder, RosterCheck};
 
 /// Exact fixed field/scalar size in the public1024-bit profile.
-pub const FIELD_BYTES: usize = 128;
+pub use gnunet_wire::official::secretsharing::FIELD_BYTES;

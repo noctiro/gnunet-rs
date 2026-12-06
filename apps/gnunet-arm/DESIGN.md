@@ -61,6 +61,6 @@ service name to typed argument positions. Native argument bytes never
 become a second format string. Literal list status labels and relative-time units
 remain literal, matching the source's catalog boundaries.
 
-The [host ownership contract](../../adapters/arm-std/API.md) defines local launch
+The [host ownership contract](../../adapters/arm-client-std/API.md) defines local launch
 and cancellation. Repository-wide open behavior is tracked in
 [implementation status](../../IMPLEMENTATION_STATUS.md).

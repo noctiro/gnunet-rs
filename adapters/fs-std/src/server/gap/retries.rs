@@ -198,7 +198,18 @@ mod tests {
         jitter: u32,
     ) -> Result<Retry<'id>, Error> {
         let query = gap::Selection::new(BlockType::DBLOCK, [tag; 64])?;
-        let route = router.start(query, u64::from(tag), 1, 0, 30, 0)?.route;
+        let route = router
+            .start(
+                gap::LocalQuery {
+                    selection: &query,
+                    tag: u64::from(tag),
+                    anonymity: 1,
+                    priority: 0,
+                    ttl_seconds: 30,
+                },
+                0,
+            )?
+            .route;
         let job = router.next_lookup().ok_or(Error::NotFound)?;
         router.source_finished(job.route, None)?;
         let tx = router.prepare_query(route, peer, 0, &mut Sample(0))?;
@@ -211,10 +222,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert retry dispatch ordering and original slot retention"
-    )]
     fn clock_rollback_restores_waiting_order_without_releasing_dispatched_slots()
     -> Result<(), Error> {
         let mut instance = gap::Instance::new();

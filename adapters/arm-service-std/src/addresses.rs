@@ -5,7 +5,7 @@ use gnunet_config::{Configuration, Environment};
 use gnunet_native::addresses::{Families, Hints, resolve};
 use socket2::{Domain, Socket, Type};
 use std::{
-    io,
+    fmt, io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
 };
@@ -51,6 +51,31 @@ pub enum Error {
     /// Caller maximum was exceeded; no truncated endpoint success is returned.
     Capacity,
 }
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Configuration(error) => write!(formatter, "invalid DISABLEV6: {error}"),
+            Self::Io(error) => error.fmt(formatter),
+            Self::Resolution(error) => write!(formatter, "BINDTO resolution: {error}"),
+            Self::Port => formatter.write_str("ARM listener port exceeds the 16-bit limit"),
+            Self::NoAddress => formatter.write_str("no ARM listener endpoint selected"),
+            Self::Capacity => formatter.write_str("ARM listener address capacity exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Configuration(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::Resolution(error) => Some(error),
+            Self::Port | Self::NoAddress | Self::Capacity => None,
+        }
+    }
+}
+
 /// Collected source-order addresses and nonfatal diagnostics.
 #[derive(Debug)]
 pub struct Addresses {
@@ -108,8 +133,9 @@ impl Addresses {
         };
         let unix = match config.get_filename(section, b"UNIXPATH", environment) {
             Ok(path) if probe(Domain::UNIX, &mut diagnostics)? => {
-                let path =
-                    gnunet_service_runtime::network::shorten_unixpath(&path).map_err(Error::Io)?;
+                let path = gnunet_service_runtime::network::shorten_unixpath(path.into())
+                    .map_err(Error::Io)?
+                    .into_owned();
                 #[cfg(target_os = "linux")]
                 let abstract_socket = config
                     .get_yesno(b"TESTING", b"USE_ABSTRACT_SOCKETS")
@@ -118,11 +144,10 @@ impl Addresses {
                 let abstract_socket = false;
                 #[cfg(target_os = "linux")]
                 if abstract_socket {
-                    // sockaddr_un.sun_path is108 bytes on the source Linux ABI.
                     // A leading pathname byte is replaced, not prepended. Passing
-                    // all108 bytes keeps the official zero-padding in the name.
+                    // the full field keeps the official zero-padding in the name.
                     let mut bytes = gnunet_native::os_bytes::encode(path.as_os_str()).into_owned();
-                    bytes.resize(108, 0);
+                    bytes.resize(gnunet_native::network::unix_address_layout().path_bytes, 0);
                     bytes[0] = 0;
                     Some(Address::Abstract(bytes))
                 } else {

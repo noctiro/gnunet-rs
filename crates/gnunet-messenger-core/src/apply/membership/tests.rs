@@ -49,10 +49,6 @@ fn room_state<'id>(core: &mut Core<'id>) -> Result<(Slot, Slot, Slot), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible public structural-state setup with transition assertions"
-)]
 fn same_signer_hpke_refresh_and_cached_auth_follow_the_actual_key_ancestry() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut cells = [HistoryCell::EMPTY; 16];
@@ -161,10 +157,6 @@ fn same_signer_hpke_refresh_and_cached_auth_follow_the_actual_key_ancestry() -> 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible public structural-state setup with refusal assertions"
-)]
 fn exact_key_unauthenticated_and_unproven_old_branch_do_not_change_the_active_key()
 -> Result<(), Error> {
     let mut instance = Instance::new();

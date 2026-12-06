@@ -43,3 +43,22 @@ impl Write for Output {
         self.0.flush()
     }
 }
+
+pub(super) fn suppress_output() -> io::Result<()> {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut sink = File::options().write(true).open("/dev/null")?;
+    if sink.as_raw_fd() <= libc::STDERR_FILENO {
+        // Move an open that filled a closed standard slot out of the way
+        // before restoring the slot as a non-CLOEXEC stream via dup2.
+        let descriptor = fcntl(&sink, FcntlArg::F_DUPFD_CLOEXEC(libc::STDERR_FILENO + 1))?;
+        #[expect(unsafe_code, reason = "Adopt the original owned fcntl duplicate")]
+        // SAFETY: successful fcntl duplicates into a new, uniquely owned slot.
+        let duplicate = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        sink = File::from(duplicate);
+    }
+    nix::unistd::dup2_stdout(&sink)?;
+    nix::unistd::dup2_stderr(&sink)?;
+    Ok(())
+}

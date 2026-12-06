@@ -1,20 +1,50 @@
 //! Closed upstream choices; native provider traffic uses Network.framework.
-use gnunet_native::dns_proxy::{Connection, ConnectionRetirement, MAX_DATAGRAM_BYTES, TcpFlow};
+use gnunet_apple_dns_proxy::SiteLocalInterface;
+use gnunet_apple_dns_proxy::{
+    Connection, ConnectionRetirement, MAX_TCP_CHUNK_BYTES, SiteLocalTcpRoute, TcpFlow,
+};
 use std::{
     io,
     net::SocketAddr,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Duration,
 };
-use tokio::{io::AsyncWrite, net::TcpStream};
+use tokio::{io::AsyncWrite, net::TcpStream, time::Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 /// A qualified original connected socket or native provider connection.
 /// Socket construction does not establish provider recursion exclusion.
 pub struct TcpUpstream(Backend);
 enum Backend {
-    Socket(Option<Socket>),
+    Socket(Socket),
+    PendingNative(PendingNative),
     Native(Box<Native>),
+    Closed,
+}
+struct PendingNative {
+    site_interface: Option<SiteLocalInterface>,
+    binding_retry: Option<BindingRetry>,
+}
+struct BindingRetry {
+    check_at: Instant,
+    interval: Duration,
+}
+impl BindingRetry {
+    // NetworkExtension exposes no notification for the app binding. Reuse
+    // the relay timer and back off to limit observations on busy providers.
+    const FIRST_INTERVAL: Duration = Duration::from_millis(20);
+    const MAX_INTERVAL: Duration = Duration::from_millis(320);
+
+    fn after(previous: Option<&Self>, now: Instant, until: Instant) -> Self {
+        let interval = previous
+            .map_or(Self::FIRST_INTERVAL, |last| last.interval * 2)
+            .min(Self::MAX_INTERVAL);
+        Self {
+            check_at: now + interval.min(until.saturating_duration_since(now)),
+            interval,
+        }
+    }
 }
 struct Socket {
     stream: TcpStream,
@@ -61,15 +91,20 @@ impl From<ReadEnd> for ReadState {
     }
 }
 impl TcpUpstream {
+    pub(super) const fn pending_native(site_interface: Option<SiteLocalInterface>) -> Self {
+        Self(Backend::PendingNative(PendingNative {
+            site_interface,
+            binding_retry: None,
+        }))
+    }
     /// Adopt a connected socket qualified by the caller for this deployment.
     pub fn socket(stream: TcpStream) -> Self {
-        Self(Backend::Socket(Some(Socket {
+        Self(Backend::Socket(Socket {
             stream,
             read_buffer: Some(Zeroizing::default()),
-        })))
+        }))
     }
-    /// Adopt the original Network.framework TCP connection for provider traffic.
-    pub fn native(connection: Connection) -> Self {
+    fn native(connection: Connection) -> Self {
         Self(Backend::Native(Box::new(Native {
             connection,
             read: ReadState::Idle,
@@ -77,16 +112,16 @@ impl TcpUpstream {
             closing: false,
         })))
     }
-    /// Native connections retain the exact original flow and SDK endpoint.
-    /// An explicitly supplied socket instead needs a numeric endpoint match.
+    /// Check a prepared upstream before submitting the original flow's open.
+    /// A supplied socket can match only a flow without a required native interface.
     pub(super) fn matches_flow(&self, flow: &TcpFlow) -> io::Result<bool> {
         match &self.0 {
-            Backend::Socket(Some(socket)) => Ok(super::same_endpoint(
-                flow.remote_addr()?,
-                socket.stream.peer_addr()?,
-            )),
-            Backend::Socket(None) => Err(closed()),
-            Backend::Native(native) => Ok(native.connection.matches_tcp_flow(flow)),
+            // This private backend constructs its connection from the relay's
+            // own flow after that flow has opened.
+            Backend::PendingNative(_) => Ok(true),
+            Backend::Socket(socket) => Ok(!flow.requires_original_interface()
+                && super::same_endpoint(flow.remote_addr()?, socket.stream.peer_addr()?)),
+            Backend::Closed | Backend::Native(_) => Err(closed()),
         }
     }
     /// Original peer observations, preserving native scoped address identity.
@@ -94,8 +129,8 @@ impl TcpUpstream {
     /// A supplied socket's original native peer lookup can fail.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         match &self.0 {
-            Backend::Socket(Some(socket)) => socket.stream.peer_addr(),
-            Backend::Socket(None) => Err(closed()),
+            Backend::Socket(socket) => socket.stream.peer_addr(),
+            Backend::Closed | Backend::PendingNative(_) => Err(closed()),
             Backend::Native(native) => {
                 if !native.connection.is_tcp() {
                     return Err(io::Error::new(
@@ -109,25 +144,73 @@ impl TcpUpstream {
     }
     pub(super) fn pending_send(&self) -> Option<usize> {
         match &self.0 {
-            Backend::Socket(_) => None,
+            Backend::Socket(_) | Backend::Closed | Backend::PendingNative(_) => None,
             Backend::Native(native) => match native.write {
                 WriteState::Pending(bytes) => Some(bytes),
                 _ => None,
             },
         }
     }
-    pub(super) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    pub(super) fn site_local_tcp_route(&self) -> Option<SiteLocalTcpRoute> {
+        match &self.0 {
+            Backend::Native(native) => native.connection.site_local_tcp_route(),
+            Backend::Socket(_) | Backend::PendingNative(_) | Backend::Closed => None,
+        }
+    }
+    pub(super) fn next_binding_check(&self) -> Option<Instant> {
+        match &self.0 {
+            Backend::PendingNative(pending) => pending.binding_retry.as_ref().map(|r| r.check_at),
+            _ => None,
+        }
+    }
+    /// Start a deferred connection from the relay's successfully opened flow.
+    pub(super) fn poll_open(
+        &mut self,
+        flow: &mut TcpFlow,
+        open_until: Instant,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
         match &mut self.0 {
-            Backend::Socket(Some(_)) => Poll::Ready(Ok(())),
-            Backend::Socket(None) => Poll::Ready(Err(closed())),
+            Backend::Socket(_) if flow.requires_original_interface() => {
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "opened TCP flow requires a native interface",
+                )))
+            }
+            Backend::Socket(_) => Poll::Ready(Ok(())),
+            Backend::Closed => Poll::Ready(Err(closed())),
+            Backend::PendingNative(pending) => {
+                if pending
+                    .binding_retry
+                    .as_ref()
+                    .is_some_and(|retry| Instant::now() < retry.check_at)
+                {
+                    return Poll::Pending;
+                }
+                let Some(mut connection) = Connection::try_tcp_with_site_interface(
+                    flow,
+                    pending.site_interface.as_ref(),
+                    Some(open_until.into_std()),
+                )?
+                else {
+                    pending.binding_retry = Some(BindingRetry::after(
+                        pending.binding_retry.as_ref(),
+                        Instant::now(),
+                        open_until,
+                    ));
+                    return Poll::Pending;
+                };
+                let result = connection.poll_ready(cx);
+                *self = Self::native(connection);
+                result
+            }
             Backend::Native(native) => native.connection.poll_ready(cx),
         }
     }
     pub(super) fn close(&mut self) {
         match &mut self.0 {
-            Backend::Socket(stream) => {
-                *stream = None;
-            }
+            Backend::Socket(_) | Backend::PendingNative(_) => self.0 = Backend::Closed,
+            Backend::Closed => {}
             Backend::Native(native) => {
                 native.closing = true;
                 native.connection.request_cancel();
@@ -140,7 +223,7 @@ impl TcpUpstream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<ConnectionRetirement>> {
         match &mut self.0 {
-            Backend::Socket(_) => Poll::Ready(None),
+            Backend::Socket(_) | Backend::Closed | Backend::PendingNative(_) => Poll::Ready(None),
             Backend::Native(native) => native.connection.poll_retirement(cx).map(Some),
         }
     }
@@ -148,7 +231,10 @@ impl TcpUpstream {
 impl std::fmt::Debug for TcpUpstream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TcpUpstream")
-            .field("native", &matches!(self.0, Backend::Native(_)))
+            .field(
+                "native",
+                &matches!(self.0, Backend::PendingNative(_) | Backend::Native(_)),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -164,8 +250,8 @@ impl TcpUpstream {
             return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
         }
         match &mut self.0 {
-            Backend::Socket(Some(socket)) => socket.poll_chunk(cx, maximum, consume),
-            Backend::Socket(None) => Poll::Ready(Err(closed())),
+            Backend::Socket(socket) => socket.poll_chunk(cx, maximum, consume),
+            Backend::Closed | Backend::PendingNative(_) => Poll::Ready(Err(closed())),
             Backend::Native(native) => native.poll_chunk(cx, maximum, consume),
         }
     }
@@ -175,15 +261,15 @@ impl TcpUpstream {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         match &mut self.0 {
-            Backend::Socket(Some(socket)) => Pin::new(&mut socket.stream).poll_write(cx, bytes),
-            Backend::Socket(None) => Poll::Ready(Err(closed())),
+            Backend::Socket(socket) => Pin::new(&mut socket.stream).poll_write(cx, bytes),
+            Backend::Closed | Backend::PendingNative(_) => Poll::Ready(Err(closed())),
             Backend::Native(native) => native.poll_write(cx, bytes),
         }
     }
     pub(super) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.0 {
-            Backend::Socket(Some(socket)) => Pin::new(&mut socket.stream).poll_shutdown(cx),
-            Backend::Socket(None) => Poll::Ready(Err(closed())),
+            Backend::Socket(socket) => Pin::new(&mut socket.stream).poll_shutdown(cx),
+            Backend::Closed | Backend::PendingNative(_) => Poll::Ready(Err(closed())),
             Backend::Native(native) => native.poll_shutdown(cx),
         }
     }
@@ -241,9 +327,12 @@ impl Native {
             return Poll::Ready(Err(closed()));
         }
         if matches!(self.read, ReadState::Idle) {
-            ready!(self.connection.poll_ready(cx))?;
-            self.connection
-                .begin_receive(maximum.min(MAX_DATAGRAM_BYTES))?;
+            ready!(poll_admission(
+                cx,
+                self.connection
+                    .begin_receive(maximum.min(MAX_TCP_CHUNK_BYTES)),
+                |cx| self.connection.poll_ready(cx),
+            ))?;
             self.read = ReadState::Pending;
         }
         if matches!(self.read, ReadState::Pending) {
@@ -254,7 +343,7 @@ impl Native {
             self.read = match result {
                 Ok(received) => {
                     let (bytes, eof, error) = received.into_parts();
-                    ReadState::received(Zeroizing::new(bytes), eof, error)
+                    ReadState::received(bytes, eof, error)
                 }
                 Err(error) => ReadState::Failed(Some(error)),
             };
@@ -275,12 +364,12 @@ impl Native {
                 if bytes.is_empty() {
                     return Poll::Ready(Ok(0));
                 }
-                match self.connection.poll_ready(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(result) => result?,
-                }
-                let count = bytes.len().min(MAX_DATAGRAM_BYTES);
-                self.connection.begin_send(&bytes[..count])?;
+                let count = bytes.len().min(MAX_TCP_CHUNK_BYTES);
+                ready!(poll_admission(
+                    cx,
+                    self.connection.begin_send(&bytes[..count]),
+                    |cx| self.connection.poll_ready(cx),
+                ))?;
                 self.write = WriteState::Pending(count);
                 count
             }
@@ -296,11 +385,9 @@ impl Native {
         }
         match self.write {
             WriteState::Idle => {
-                match self.connection.poll_ready(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(result) => result?,
-                }
-                self.connection.begin_finish()?;
+                ready!(poll_admission(cx, self.connection.begin_finish(), |cx| {
+                    self.connection.poll_ready(cx)
+                }))?;
                 self.write = WriteState::Finishing;
             }
             WriteState::Finishing => {}
@@ -326,6 +413,23 @@ impl Native {
             WriteState::Failed
         };
         Poll::Ready(result)
+    }
+}
+/// Only an idle direction submits. WouldBlock leaves its native slot empty;
+/// observing readiness then either arms the wait or reports a terminal error.
+fn poll_admission(
+    cx: &mut Context<'_>,
+    result: io::Result<()>,
+    poll_ready: impl FnOnce(&mut Context<'_>) -> Poll<io::Result<()>>,
+) -> Poll<io::Result<()>> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            ready!(poll_ready(cx))?;
+            // Readiness recovered between the refusal and registration.
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        result => Poll::Ready(result),
     }
 }
 impl ReadState {
@@ -382,6 +486,65 @@ fn missing_completion() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_observations_back_off_without_extending_the_open_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let mut now = start;
+        let mut previous = None;
+        let mut samples = 0;
+        while now < deadline {
+            let next = BindingRetry::after(previous.as_ref(), now, deadline);
+            assert!(next.check_at > now);
+            assert!(next.interval <= BindingRetry::MAX_INTERVAL);
+            if let Some(previous) = &previous {
+                assert!(next.interval >= previous.interval);
+            }
+            samples += 1;
+            now = next.check_at;
+            previous = Some(next);
+        }
+        assert_eq!(now, deadline);
+        assert!(samples < 10);
+    }
+
+    #[test]
+    fn refused_admission_waits_for_recovery_or_returns_the_native_failure() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            task::{Wake, Waker},
+        };
+
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        let refused = || Err(io::ErrorKind::WouldBlock.into());
+        assert!(poll_admission(&mut cx, refused(), |_| Poll::Pending).is_pending());
+        assert!(!woken.0.load(Ordering::Relaxed));
+        assert!(poll_admission(&mut cx, refused(), |_| Poll::Ready(Ok(()))).is_pending());
+        assert!(woken.0.swap(false, Ordering::Relaxed));
+        assert!(matches!(
+            poll_admission(&mut cx, refused(), |_| {
+                Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+            }),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset
+        ));
+        assert!(matches!(
+            poll_admission(&mut cx, Ok(()), |_| Poll::Pending),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!woken.0.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn a_failed_receive_delivers_its_retained_prefix_before_the_error() -> io::Result<()> {

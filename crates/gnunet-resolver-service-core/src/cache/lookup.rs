@@ -2,17 +2,31 @@
 
 use super::{
     Cache, CacheRecord, Hit, NameRef, RecordMeta,
-    index::{BucketId, LookupProbe},
+    index::{BucketId, Dynamic, LookupProbe},
 };
 use crate::pool::{BlobId, BytePool};
 use gnunet_dns::{AbsoluteTime, Type};
 use gnunet_types::Error;
 
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Recency(Option<BucketId>);
+
+impl Recency {
+    pub(crate) const fn matched(self) -> bool {
+        self.0.is_some()
+    }
+}
+
+pub(super) fn publish_recency(
+    dynamic: &mut Dynamic<'_>,
+    [Recency(original), Recency(search)]: [Recency; 2],
+) -> Result<(), Error> {
+    dynamic.promote_lookup(original, search)
+}
 
 pub(crate) enum ReadyLookup {
     Rows(Recency),
-    Miss,
+    Miss(Recency),
     Deferred,
 }
 
@@ -39,22 +53,26 @@ pub(super) fn record_matches(
     Ok(type_matches(row.kind, desired) && pool.get_key(row.owner)? == name.bytes(pool)?)
 }
 
+pub(super) fn host_record(
+    hosts: &[super::HostSlot],
+    pool: &BytePool<'_>,
+    name: NameRef<'_>,
+) -> Result<Option<CacheRecord>, Error> {
+    if hosts.is_empty() {
+        return Ok(None);
+    }
+    let name = name.bytes(pool)?;
+    for row in hosts.iter().rev().filter_map(|slot| slot.0) {
+        if pool.get_key(row.owner)? == name {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
 impl Cache<'_> {
     pub(super) fn host(&self, name: NameRef<'_>) -> Result<Option<CacheRecord>, Error> {
-        if self.host_count == 0 {
-            return Ok(None);
-        }
-        let name = name.bytes(&self.pool)?;
-        for row in self.hosts.as_slice()[..self.host_count]
-            .iter()
-            .rev()
-            .filter_map(|slot| slot.0)
-        {
-            if self.pool.get_key(row.owner)? == name {
-                return Ok(Some(row));
-            }
-        }
-        Ok(None)
+        host_record(self.host_rows(), &self.pool, name)
     }
 
     fn bucket_answers(
@@ -124,7 +142,7 @@ impl Cache<'_> {
                 emit(host.scoped(&self.pool), &mut self.pool)?;
                 return Ok(ReadyLookup::Rows(Recency(None)));
             }
-            return Ok(ReadyLookup::Miss);
+            return Ok(ReadyLookup::Miss(Recency::default()));
         }
         let bucket =
             match self
@@ -133,19 +151,16 @@ impl Cache<'_> {
             {
                 LookupProbe::Found(id) => id,
                 LookupProbe::ExpiryDue => return Ok(ReadyLookup::Deferred),
-                LookupProbe::Miss => return Ok(ReadyLookup::Miss),
+                LookupProbe::Miss => return Ok(ReadyLookup::Miss(Recency::default())),
             };
         Ok(match self.bucket_answers(bucket, name, desired, emit)? {
             BucketAnswer::Rows => ReadyLookup::Rows(Recency(Some(bucket))),
-            // Even a miss moves an exact dynamic bucket to the front.
-            BucketAnswer::Miss | BucketAnswer::Alias(_) => ReadyLookup::Deferred,
+            BucketAnswer::Miss => ReadyLookup::Miss(Recency(Some(bucket))),
+            BucketAnswer::Alias(_) => ReadyLookup::Deferred,
         })
     }
 
-    pub(crate) fn commit_lookup(&mut self, Recency(bucket): Recency) -> Result<(), Error> {
-        if let Some(bucket) = bucket {
-            self.dynamic.promote(bucket)?;
-        }
-        Ok(())
+    pub(crate) fn commit_lookup(&mut self, recency: [Recency; 2]) -> Result<(), Error> {
+        publish_recency(&mut self.dynamic, recency)
     }
 }

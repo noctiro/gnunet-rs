@@ -5,12 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["postgres", "sqlite"]
+postgres = ["dep:gnunet-postgres-host", "gnunet-datastore-host/postgres"]
+sqlite = ["gnunet-datastore-host/sqlite"]
+
 [dependencies]
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }
 gnunet-config.workspace = true
 gnunet-datastore.workspace = true
-gnunet-datastore-host = { workspace = true, features = ["server"] }
-gnunet-service-runtime.workspace = true
+gnunet-datastore-host = { workspace = true, features = ["backend", "server"] }
+gnunet-postgres-host = { workspace = true, optional = true }
+gnunet-service-runtime = { workspace = true, features = ["signals"] }
 gnunet-service-startup.workspace = true
 tokio = { workspace = true, features = ["rt", "signal"] }
 

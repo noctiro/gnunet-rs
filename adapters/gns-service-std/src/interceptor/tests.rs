@@ -58,7 +58,7 @@ impl Operation for Gate {
 
 struct ProviderQueue(VecDeque<Gate>);
 
-impl Provider for ProviderQueue {
+impl crate::Provider for ProviderQueue {
     type Operation = Gate;
 
     fn start(&mut self, effect: &EffectKind, _: Bounds) -> Result<Gate, Fault> {
@@ -82,6 +82,14 @@ impl Provider for ProviderQueue {
 
     fn is_closed(&self) -> bool {
         true
+    }
+}
+
+impl crate::RefreshProvider for ProviderQueue {
+    type RefreshOperation = Gate;
+
+    fn start_refresh(&mut self, _: crate::RefreshEffect<'_>, _: Bounds) -> Result<Gate, Fault> {
+        Err(Fault::Unavailable)
     }
 }
 

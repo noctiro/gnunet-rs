@@ -172,10 +172,6 @@ mod tests {
         }
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Deadline regression asserts source-call and expiry behavior while keeping admission failure fallible"
-    )]
     fn source_sampling_cannot_extend_native_admission() -> Result<(), BoundsError> {
         let clock = Clock {
             calls: AtomicUsize::new(0),

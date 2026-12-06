@@ -11,19 +11,13 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 const LOCAL: &[u8] = b"rest-rust";
 fn n(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_number(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_number(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Failure> {
-    let us = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .unwrap_or(default);
+    let us = c.get_optional_time(LOCAL, key)?.unwrap_or(default);
     if us == 0
         || us == u64::MAX
         || std::time::Instant::now()
@@ -80,10 +74,7 @@ impl Settings {
             return Err("REST resource bounds invalid".into());
         }
         let yes = |key: &[u8]| -> Result<bool, Failure> {
-            Ok(c.get(b"rest", key)
-                .map(|_| c.get_yesno(b"rest", key))
-                .transpose()?
-                .unwrap_or(false))
+            Ok(c.get_optional_yesno(b"rest", key)?.unwrap_or(false))
         };
         Ok(Self {
             handlers,
@@ -115,9 +106,7 @@ impl Settings {
 pub(super) fn listener_config(c: &Configuration, v6: bool) -> Result<Configuration, Failure> {
     let mut output = c.duplicate()?;
     let port = c
-        .get(b"rest", b"HTTP_PORT")
-        .map(|_| c.get_number(b"rest", b"HTTP_PORT"))
-        .transpose()?
+        .get_optional_number(b"rest", b"HTTP_PORT")?
         .unwrap_or(7776);
     if port == 0 || port > 65535 {
         return Err("REST HTTP_PORT must be1..65535".into());
@@ -205,9 +194,7 @@ pub(super) async fn oidc(
     limits.accesses = n(c, b"OIDC_ACCESS_TOKENS", limits.accesses)?;
     limits.bytes = n(c, b"OIDC_CACHE_BYTES", limits.bytes)?;
     limits.ttl = c
-        .get(section, b"expiration_time")
-        .map(|_| c.get_time(section, b"expiration_time"))
-        .transpose()?
+        .get_optional_time(section, b"expiration_time")?
         .map(Duration::from_micros)
         .unwrap_or(limits.ttl);
     if limits.sessions > 1024
@@ -257,8 +244,6 @@ pub(super) async fn oidc(
     Ok(Some(Oidc { provider, driver }))
 }
 pub(super) fn oidc_enabled(c: &Configuration) -> Result<bool, Failure> {
-    Ok(c.get(LOCAL, b"OIDC_ENABLED")
-        .map(|_| c.get_yesno(LOCAL, b"OIDC_ENABLED"))
-        .transpose()?
+    Ok(c.get_optional_yesno(LOCAL, b"OIDC_ENABLED")?
         .unwrap_or(false))
 }

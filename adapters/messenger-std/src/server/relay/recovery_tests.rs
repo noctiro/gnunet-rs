@@ -40,10 +40,8 @@ fn one_lost_mq_retires_all_sources_with_a_full_small_event_queue() -> Result<(),
                 };
                 let mut server = Server::<_, 1>::new(
                     &mut domain,
-                    &mut cadet_domain,
+                    crate::server::CadetStorage::new(&mut cadet_domain, &mut ports, &mut channels),
                     &mut pils_domain,
-                    &mut ports,
-                    &mut channels,
                     core::Limits {
                         rooms: 1,
                         sources_per_room: 10,

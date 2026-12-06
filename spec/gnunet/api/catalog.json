@@ -4040,7 +4040,7 @@
     {
       "role": "declarations",
       "path": "spec/gnunet/api/declarations.json",
-      "sha256": "e2b046aae1e2c85bcc83245abf951c0ad0790b68bee8693e0226d42d5daea656"
+      "sha256": "5b66821ee029a61a4cbbe1ef1978c10616208ee1996a397321f7af0597c3bfb9"
     },
     {
       "role": "operations",
@@ -4050,7 +4050,7 @@
     {
       "role": "statistics",
       "path": "spec/gnunet/api/statistics.json",
-      "sha256": "08bcd7747983b79f155bb53096295b84937a970238f79d11973cd6a2f3a4a2cb"
+      "sha256": "5d0f7f8bc59636ff39d4eb3d726ad9c964e8265222b3f8dc6680b8ccbc06690c"
     }
   ],
   "readiness": "pending",

@@ -106,7 +106,7 @@ impl Image {
     pub(super) fn initial_body(&mut self) -> Result<Body, Error> {
         let (body, _unchanged) = self
             .0
-            .prepare(*self.0.header(), None)
+            .prepare(|_, _| Ok(None))
             .map_err(|reason| fault("genesis-body", reason))?;
         Ok(body)
     }
@@ -116,22 +116,25 @@ impl Image {
         record: Record,
         location: Location,
     ) -> Result<(Body, Update), Error> {
-        let mut header = *self.0.header();
         let mut row = [0; ROW];
         row[0] = record.kind as u8;
         row[PEER].copy_from_slice(&record.peer.0);
         row[PEER.end..].copy_from_slice(&record.stamp.to_be_bytes());
-        let edit = match location {
-            Location::Present { index, .. } => RowEdit::Replace { index, row },
+        let (edit, count) = match location {
+            Location::Present { index, .. } => (RowEdit::Replace { index, row }, None),
             Location::Vacant(index) => {
                 let count = u32::try_from(self.0.rows().len() + 1)
                     .map_err(|_| fault("image-count", Protocol::Capacity))?;
-                header[COUNT].copy_from_slice(&count.to_be_bytes());
-                RowEdit::Insert { index, row }
+                (RowEdit::Insert { index, row }, Some(count))
             }
         };
         self.0
-            .prepare(header, Some(edit))
+            .prepare(|header, _| {
+                if let Some(count) = count {
+                    header[COUNT].copy_from_slice(&count.to_be_bytes());
+                }
+                Ok(Some(edit))
+            })
             .map_err(|reason| fault("prepare-image", reason))
     }
 

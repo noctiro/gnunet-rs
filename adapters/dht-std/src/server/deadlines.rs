@@ -1,9 +1,9 @@
 //! Native deadline metadata and one wake per class of core-owned work.
 
 use super::{Error, Fault, Job, NativePeer, PutId};
-use crate::budget::Targets;
-use std::{collections::VecDeque, future::Future, pin::Pin, task::Context};
-use tokio::time::{Instant, Sleep};
+use crate::budget::{Alarm, Targets};
+use std::{collections::VecDeque, task::Context};
+use tokio::time::Instant;
 
 #[cfg(test)]
 mod tests;
@@ -128,37 +128,6 @@ impl Order {
 struct Wake {
     order: Order,
     alarm: Alarm,
-}
-
-#[derive(Default)]
-pub(super) struct Alarm(Option<Pin<Box<Sleep>>>);
-
-impl Alarm {
-    pub(super) fn poll(&mut self, cx: &mut Context<'_>, at: Option<Instant>) -> Option<Instant> {
-        let Some(at) = at else {
-            self.0 = None;
-            return None;
-        };
-        let now = Instant::now();
-        if now >= at {
-            return Some(now);
-        }
-        let alarm = self
-            .0
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
-        if alarm.deadline() != at {
-            alarm.as_mut().reset(at);
-        }
-        if alarm.as_mut().poll(cx).is_pending() {
-            return None;
-        }
-        let now = Instant::now();
-        if now < at {
-            cx.waker().wake_by_ref();
-            return None;
-        }
-        Some(now)
-    }
 }
 
 pub(super) struct Ledger<R> {
@@ -343,10 +312,17 @@ impl<R: Record> Ledger<R> {
 }
 
 impl<'id> Ledger<NativeJob<'id>> {
-    pub(super) fn bind(&mut self, key: Job<'id>, target: NativePeer<'id>) -> Result<(), Error> {
+    pub(super) fn bind(
+        &mut self,
+        key: Job<'id>,
+        target: NativePeer<'id>,
+    ) -> Result<Targets, Error> {
         let index = self.index(key)?;
-        self.rows[index].target = Some(target);
-        Ok(())
+        let row = &mut self.rows[index];
+        if *row.target.get_or_insert(target) != target {
+            return Err(Fault::Stale.into());
+        }
+        Ok(row.bound)
     }
 
     pub(super) fn disarm(&mut self, key: Job<'id>) {

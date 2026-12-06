@@ -281,10 +281,6 @@ fn ports(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert against an observed native owner"
-)]
 fn rejected_firmware_policy_returns_the_original_stream() -> Result<(), Error> {
     let evidence = Rc::new(Evidence::default());
     let mut storage = Storage::new();

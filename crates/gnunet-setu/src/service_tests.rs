@@ -49,7 +49,7 @@ fn incoming(service: &mut Service) -> Result<(Client, Client, Operation, u32), E
         Peer::Operation {
             count: 17,
             app: [4; 64],
-            context: Some(&context),
+            context: Some(wire::ApplicationContext::new(&context)?),
         },
         service.abi,
     )?;
@@ -70,6 +70,65 @@ fn close_sources(service: &mut Service, listener: &Client, client: &Client) -> R
     )?;
     service.listener_closed(listener)?;
     check(service.is_quiescent())
+}
+
+#[test]
+fn connected_request_keeps_original_snapshot_context_and_lease() -> Result<(), Error> {
+    let abi = Abi::native();
+    let mut service = Service::new(Limits::default(), abi)?;
+    let client = service.connect()?;
+    service.create(&client)?;
+    let context = [0, 5, 0, 99, 7];
+    let evaluate = Evaluate {
+        request: 1,
+        peer: [5; 32],
+        app: [4; 64],
+        options: Options::default(),
+        context: Some(wire::ApplicationContext::new(&context)?),
+    };
+    let operation = service.evaluate(&client, evaluate, 1, 100)?;
+    check(service.connected(&operation, evaluate.peer) == Err(Error::Stale))?;
+    check(
+        matches!(service.next_effect(), Some(Effect::Open { operation: original, peer, app })
+        if original == operation && peer == evaluate.peer && app == evaluate.app),
+    )?;
+    service.add(
+        &client,
+        wire::Element {
+            kind: 7,
+            data: b"added during open",
+        },
+    )?;
+    service.connected(&operation, evaluate.peer)?;
+    let Some(Effect::Send {
+        operation: original,
+        transmission,
+        bytes,
+    }) = service.next_effect()
+    else {
+        return Err(Error::NotReady);
+    };
+    check(
+        original == operation
+            && Peer::decode(bytes, abi)?
+                == Peer::Operation {
+                    count: 0,
+                    app: evaluate.app,
+                    context: evaluate.context,
+                },
+    )?;
+    let buffer = bytes.as_ptr();
+    check(service.next_effect().is_none())?;
+    check(service.leased_output(&operation, &transmission)?.as_ptr() == buffer)?;
+    service.cancel(&operation)?;
+    check(service.leased_output(&operation, &transmission)?.as_ptr() == buffer)?;
+    check(
+        matches!(service.next_effect(), Some(Effect::Close { operation: original })
+        if original == operation),
+    )?;
+    service.retired(&operation)?;
+    check(service.leased_output(&operation, &transmission) == Err(Error::Stale))?;
+    check(service.next_result().is_none())
 }
 
 #[test]
@@ -94,11 +153,13 @@ fn reused_slots_reject_original_handles_and_keep_effect_order() -> Result<(), Er
     let open = |service: &mut Service, client: &Client, request| {
         service.evaluate(
             client,
-            request,
-            [5; 32],
-            [4; 64],
-            Options::default(),
-            None,
+            Evaluate {
+                request,
+                peer: [5; 32],
+                app: [4; 64],
+                options: Options::default(),
+                context: None,
+            },
             1,
             100,
         )
@@ -140,13 +201,13 @@ fn conflicting_force_options_preserve_request_and_original_incoming_admission() 
         request(
             &mut service,
             &client,
-            Request::Evaluate {
+            Request::Evaluate(Evaluate {
                 request: 23,
                 peer: [5; 32],
                 app: [4; 64],
                 options,
                 context: None,
-            },
+            }),
         ) == Err(Error::InvalidInput),
     )?;
     for id in [incoming, incoming + 1] {

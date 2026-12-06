@@ -106,7 +106,7 @@ fn editor_preserves_record_serials_and_requires_the_original_hint() -> Result<()
 }
 
 #[test]
-fn physical_deletion_advances_only_the_confirmed_record_floor() -> Result<(), Error> {
+fn private_deletion_persists_local_withdrawal_without_records() -> Result<(), Error> {
     let mut memory = Inventory::<2, D>::EMPTY;
     let mut owner = Owner::new(&mut memory, crate::critical_type)?;
     let mut stage = StoreScratch::<1, D, N>::EMPTY;
@@ -140,22 +140,79 @@ fn physical_deletion_advances_only_the_confirmed_record_floor() -> Result<(), Er
     }
     let removed = owner
         .store(zone, delete, true, NOW, &mut stage, |image| {
-            if image.next_serial() == 3 && image.rows().next().is_none() {
-                Ok(())
-            } else {
-                Err(CommitError::Failed(Error::Conflict))
+            let mut rows = image.rows();
+            let row = rows
+                .next()
+                .ok_or(CommitError::Failed(Error::NotFound))?
+                .map_err(CommitError::Failed)?;
+            if image.next_serial() != 3
+                || row.serial != 2
+                || row.records.count() != 0
+                || row.withdrawal.map(core::num::NonZeroU64::get) != Some(200)
+                || rows.next().is_some()
+            {
+                return Err(CommitError::Failed(Error::Conflict));
             }
+            Ok(())
         })?
         .code;
     if removed != Code::NONE
         || owner.next_serial()? != 3
         || owner.row(1)?.is_some()
-        || owner.next_row(None, 0)?.is_some()
+        || owner
+            .row(2)?
+            .ok_or(Error::NotFound)?
+            .has_ordinary_records()?
     {
         return Err(Error::Conflict);
     }
-    let recreated = owner.store(zone, create, true, NOW, &mut stage, |_| Ok(()))?;
-    if recreated.code != Code::NONE || owner.row(3)?.is_none() || owner.row(1)?.is_some() {
+    let mut read = ReadScratch::<D, N>::EMPTY;
+    let check = owner.stream_lookup(zone, b"local", Filter::INCLUDE_MAINTENANCE, NOW, &mut read)?;
+    let mut records = check.records.records().iter();
+    let marker = records.next().ok_or(Error::NotFound)??;
+    if marker.record_type != RecordType::TOMBSTONE
+        || marker.expiration_time != check.expires
+        || records.next().is_some()
+        || owner
+            .lookup(zone, b"local", Filter::INCLUDE_MAINTENANCE, NOW, &mut read)?
+            .found
+        || owner
+            .stream_lookup(
+                zone,
+                b"local",
+                Filter::from_bits(Filter::INCLUDE_MAINTENANCE.bits() | Filter::OMIT_PRIVATE.bits()),
+                NOW,
+                &mut read,
+            )?
+            .found
+        || !owner
+            .stream_lookup(zone, b"local", Filter::INCLUDE_MAINTENANCE, 200, &mut read)?
+            .found
+        || owner
+            .stream_lookup(zone, b"local", Filter::INCLUDE_MAINTENANCE, 201, &mut read)?
+            .found
+    {
+        return Err(Error::Conflict);
+    }
+    let public = RecordData {
+        expiration_time: 150,
+        ..record(RecordType::A, &[192, 0, 2, 7], RecordFlags::NONE)
+    };
+    let public = encode(&[public], &mut record_bytes)?;
+    let recreate = batch(&[(b"local", public)], &mut create_bytes)?;
+    let recreated = owner.store(zone, recreate, true, NOW, &mut stage, |_| Ok(()))?;
+    if recreated.code != Code::NONE
+        || owner
+            .row(3)?
+            .and_then(|row| row.withdrawal)
+            .map(core::num::NonZeroU64::get)
+            != Some(200)
+        || owner.row(1)?.is_some()
+    {
+        return Err(Error::Conflict);
+    }
+    let view = owner.stream_lookup(zone, b"local", Filter::INCLUDE_MAINTENANCE, NOW, &mut read)?;
+    if view.expires != 150 || view.records.count() != 1 {
         return Err(Error::Conflict);
     }
     Ok(())
@@ -231,7 +288,7 @@ fn transform_commits_exact_rows_once_and_keeps_the_publication_floor() -> Result
     let committed = owner.transform_zone(zone, NOW, &mut stage, transform, |image| {
         let mut rows = image.rows();
         let row = rows
-            .next()
+            .nth(1)
             .ok_or(CommitError::Failed(Error::NotFound))?
             .map_err(CommitError::Failed)?;
         let mut records = row.records.records().iter();
@@ -243,7 +300,7 @@ fn transform_commits_exact_rows_once_and_keeps_the_publication_floor() -> Result
             .next()
             .ok_or(CommitError::Failed(Error::NotFound))?
             .map_err(CommitError::Failed)?;
-        if rows.next().is_some()
+        if rows.count() != 3
             || row.serial != 7
             || row.hint != Some(b"editor")
             || image.next_serial() != 11
@@ -259,11 +316,13 @@ fn transform_commits_exact_rows_once_and_keeps_the_publication_floor() -> Result
         }
         Ok(())
     })?;
-    if !committed
-        .changes()
-        .map(|change| change.serial)
-        .eq([None, Some(7), None, None, None])
-    {
+    if !committed.changes().map(|change| change.serial).eq([
+        Some(6),
+        Some(7),
+        Some(8),
+        Some(9),
+        Some(10),
+    ]) {
         return Err(Error::Conflict);
     }
     drop(committed);
@@ -443,10 +502,10 @@ fn known_failure_preserves_zone_and_unknown_requires_explicit_recovery() -> Resu
 }
 
 #[test]
-fn private_relocation_reuses_the_only_body_slot_and_has_two_changes() -> Result<(), Error> {
-    let mut memory = Inventory::<1, D>::EMPTY;
+fn private_relocation_reserves_a_retirement_and_destination() -> Result<(), Error> {
+    let mut memory = Inventory::<2, D>::EMPTY;
     let mut owner = Owner::new(&mut memory, |_| false)?;
-    let mut stage = StoreScratch::<1, D, N>::EMPTY;
+    let mut stage = StoreScratch::<2, D, N>::EMPTY;
     let key = SecretKey::anonymous();
     let zone = key.view()?;
     let mut body = [0; 64];
@@ -480,11 +539,20 @@ fn private_relocation_reuses_the_only_body_slot_and_has_two_changes() -> Result<
         |turn| turn.visit(|row, change| change.move_to(b"new", row.records)),
         |image| {
             let mut rows = image.rows();
+            let retired = rows
+                .next()
+                .ok_or(CommitError::Failed(Error::NotFound))?
+                .map_err(CommitError::Failed)?;
             let row = rows
                 .next()
                 .ok_or(CommitError::Failed(Error::NotFound))?
                 .map_err(CommitError::Failed)?;
-            if row.label != b"new"
+            if retired.label != b"old"
+                || retired.serial != 2
+                || retired
+                    .has_ordinary_records()
+                    .map_err(CommitError::Failed)?
+                || row.label != b"new"
                 || row.serial != 3
                 || row.records.bytes() != records.bytes()
                 || rows.next().is_some()
@@ -498,7 +566,7 @@ fn private_relocation_reuses_the_only_body_slot_and_has_two_changes() -> Result<
     if !committed
         .changes()
         .map(|change| (change.label, change.serial))
-        .eq([(&b"old"[..], None), (&b"new"[..], Some(3))])
+        .eq([(&b"old"[..], Some(2)), (&b"new"[..], Some(3))])
     {
         return Err(Error::Conflict);
     }

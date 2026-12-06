@@ -1,8 +1,4 @@
 //! Independent literal machine-file and lookup-name fixtures; no file/network I/O.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Literal source-profile tests assert exact raw bytes and boundaries."
-)]
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use gnunet_resolver_service_core::{
     files::{HostsFile, ResolverField, ResolverFile},

@@ -22,9 +22,7 @@ impl Settings {
         }
         let dll = config.get_absolute_filename(LOCAL, b"WINTUN_DLL", &ProcessEnvironment)?;
         let bytes = config
-            .get(LOCAL, b"WINTUN_RING_BYTES")
-            .map(|_| config.get_size(LOCAL, b"WINTUN_RING_BYTES"))
-            .transpose()?
+            .get_optional_size(LOCAL, b"WINTUN_RING_BYTES")?
             .unwrap_or(4 * 1024 * 1024);
         Ok(Some(Self {
             dll,

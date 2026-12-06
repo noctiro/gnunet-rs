@@ -3,24 +3,30 @@
 mod error;
 mod formats;
 mod inspect;
+mod keywords;
 mod limits;
 mod manual;
 mod metadata;
 mod pdf_rc4;
 mod pdf_recipient;
 mod pdf_streams;
+mod publish_helper;
 mod trim;
+mod values;
 use crate::{Control, Progress, input_tree::InputDir};
 pub use error::Error;
 /// Actual optional native provider callback observation.
 pub use gnunet_extractor_host::Observation as MetadataObservation;
-use gnunet_fs::{Keyword, metadata as md};
+use gnunet_fs::metadata as md;
 use gnunet_native::filesystem::FileReader;
 use gnunet_types::AbsoluteTime;
+#[cfg(feature = "network")]
+pub(crate) use inspect::InspectionInput;
 pub use inspect::{
     ExtractedObject, InspectionEvent, InspectionFailure, InspectionReport, inspect_observed,
     inspect_with_metadata,
 };
+use keywords::terms;
 pub use limits::Limits;
 pub use manual::{ManualLimits, ManualMetadata, metadata_type_name};
 pub use metadata::{
@@ -33,13 +39,16 @@ pub use pdf_recipient::{
 };
 pub(crate) use pdf_streams::VerifiedSource;
 pub use pdf_streams::{PdfExternalName, PdfExternalStreams};
+pub use publish_helper::{PublishHelperEvent, scan_publish_helper};
 use std::{
     cell::{Cell, RefCell},
     fs::File,
     path::{Path, PathBuf},
 };
 pub use trim::inspect_trimmed;
-use unicode_normalization::UnicodeNormalization;
+#[cfg(feature = "network")]
+pub(crate) use trim::inspect_trimmed_bound;
+use values::{Record, Value, Values};
 
 /// Explicit extraction and workspace policy. UTC is supplied by the same actual
 /// service clock as the caller; this module does not sample an implicit clock.
@@ -47,11 +56,12 @@ use unicode_normalization::UnicodeNormalization;
 pub struct Policy {
     /// Enable bounded format extraction and automatic keyword selection (-D=false).
     pub extract: bool,
-    /// Publication date of this admitted version; None really disables it (-d).
+    /// Publication date of this admitted version; None really disables it (-E is off).
     pub creation_time: Option<AbsoluteTime>,
     /// Built-in probe I/O budget per file. ID3v1 adds one fixed 128-byte read.
     pub max_probe_bytes: usize,
-    /// Maximum official metadata entries per object.
+    /// Maximum entries per object during extraction. Directory promotion and
+    /// publisher annotations in trimmed output use [`Limits::metadata`].
     pub max_metadata_items: usize,
     /// Maximum serialized official metadata bytes per object.
     pub max_metadata_bytes: usize,
@@ -89,9 +99,6 @@ impl Policy {
             || self.max_metadata_bytes > limits.metadata.max_coded_bytes
             || self.max_metadata_items > limits.metadata.max_entries
             || !(4096..=512 * 1024 * 1024).contains(&self.max_retained_bytes)
-            || self
-                .creation_time
-                .is_some_and(|t| t.as_micros() > 253_402_300_799_999_999)
         {
             return Err(Error::Policy);
         }
@@ -186,193 +193,140 @@ pub(crate) fn decoded(bytes: &[u8], policy: Policy) -> Result<md::Metadata<'_>, 
         md::Decoded::NullMarker => Err(Error::Binding),
     }
 }
-fn add_named(
-    values: &mut Vec<Value>,
-    kind: u32,
-    format: md::Format,
-    data: &[u8],
-    plugin: Option<&[u8]>,
-    mime: Option<&[u8]>,
-    policy: Policy,
-) -> Result<(), Error> {
-    if values
-        .iter()
-        .any(|v| v.kind == kind && v.format == format && v.data == data)
-    {
-        return Ok(());
-    }
-    if values.len() >= policy.max_metadata_items || data.len() > policy.max_metadata_bytes {
-        return Err(Error::Limit);
-    }
-    let bytes = copy(data)?;
-    values.try_reserve(1).map_err(|_| Error::Limit)?;
-    values.push(Value {
-        kind,
-        format,
-        data: bytes,
-        plugin: plugin.map(copy).transpose()?,
-        mime: mime.map(copy).transpose()?,
-    });
-    Ok(())
+fn encode_values(values: &[Value], policy: Policy) -> Result<Vec<u8>, Error> {
+    encode_items(values.iter().map(Value::item), policy)
 }
 
-fn encode_values(values: &[Value], policy: Policy) -> Result<Vec<u8>, Error> {
-    let mut refs = Vec::new();
-    refs.try_reserve_exact(values.len())
-        .map_err(|_| Error::Limit)?;
-    for v in values {
-        refs.push(md::Item {
-            kind: v.kind,
-            format: v.format,
-            data: &v.data,
-            plugin: v.plugin.as_deref(),
-            mime: v.mime.as_deref(),
-        });
+fn encode_items<'a>(
+    items: impl ExactSizeIterator<Item = md::Item<'a>>,
+    policy: Policy,
+) -> Result<Vec<u8>, Error> {
+    if items.len() > policy.max_metadata_items {
+        return Err(Error::Limit);
     }
+    let mut refs = Vec::new();
+    refs.try_reserve_exact(items.len())
+        .map_err(|_| Error::Limit)?;
+    let mut body_bytes = 0_usize;
+    for item in items {
+        body_bytes = body_bytes
+            .checked_add(item.encoded_len()?)
+            .ok_or(Error::Limit)?;
+        refs.push(item);
+    }
+    let wire_bytes = body_bytes
+        .checked_add(md::HEADER_BYTES)
+        .filter(|size| *size <= policy.max_metadata_bytes)
+        .ok_or(Error::Limit)?;
     let mut order = Vec::new();
     order
         .try_reserve_exact(refs.len())
         .map_err(|_| Error::Limit)?;
     order.resize(refs.len(), 0);
-    let mut plain = zeros(policy.max_metadata_bytes)?;
+    let mut out = zeros(wire_bytes)?;
     let limits = md::Limits {
         max_coded_bytes: policy.max_metadata_bytes,
         max_plain_bytes: policy.max_metadata_bytes,
         max_entries: policy.max_metadata_items,
     };
-    let plan = md::plan_uncompressed(
+    let report = md::write_uncompressed(
         &refs,
         &mut order,
-        &mut plain,
+        &mut out,
         limits,
         md::Options {
-            compression: md::Compression::Never,
             max_output_bytes: policy.max_metadata_bytes,
             ..Default::default()
         },
     )?;
-    let mut out = zeros(plan.report().wire_bytes)?;
-    plan.write(&mut out)?;
+    out.truncate(report.wire_bytes);
     Ok(out)
-}
-
-struct Value {
-    kind: u32,
-    format: md::Format,
-    data: Vec<u8>,
-    plugin: Option<Vec<u8>>,
-    mime: Option<Vec<u8>>,
 }
 
 const AUTO_PLUGIN: &[u8] = b"<gnunet-rs-auto>\0";
 const TEXT_OVERHEAD: usize = md::ENTRY_BYTES + AUTO_PLUGIN.len() + 1;
 const ICC_OVERHEAD: usize = md::ENTRY_BYTES + AUTO_PLUGIN.len() + formats::icc::MIME.len();
 
-fn add_text(values: &mut Vec<Value>, kind: u32, text: &[u8], policy: Policy) -> Result<(), Error> {
-    let visible = md::c_prefix(text);
-    if visible.is_empty() {
-        return Ok(());
-    }
-    let format = if std::str::from_utf8(visible).is_ok() {
-        md::Format::Utf8
-    } else {
-        md::Format::CString
-    };
-    if values.iter().any(|value| {
-        value.kind == kind
-            && value.format == format
-            && value.data.strip_suffix(&[0]) == Some(visible)
-    }) {
-        return Ok(());
-    }
-    let n = visible.len().checked_add(1).ok_or(Error::Limit)?;
-    if values.len() >= policy.max_metadata_items || n > policy.max_metadata_bytes {
-        return Err(Error::Limit);
-    }
-    let mut terminated = zeros(n)?;
-    terminated[..visible.len()].copy_from_slice(visible);
-    values.try_reserve(1).map_err(|_| Error::Limit)?;
-    values.push(Value {
-        kind,
-        format,
-        data: terminated,
-        plugin: Some(copy(AUTO_PLUGIN)?),
-        mime: None,
-    });
-    Ok(())
-}
-
 struct ContentFields<'a> {
-    values: &'a mut Vec<Value>,
-    policy: Policy,
-    remaining: usize,
+    values: &'a mut Values,
+    enrich: formats::FieldLimits,
 }
 
 impl<'a> ContentFields<'a> {
-    fn new(values: &'a mut Vec<Value>, policy: Policy, max_bytes: usize) -> Self {
-        let occupied = values.iter().fold(md::HEADER_BYTES, |total, entry| {
-            total
-                .saturating_add(md::ENTRY_BYTES)
-                .saturating_add(entry.data.len())
-                .saturating_add(entry.plugin.as_ref().map_or(0, Vec::len))
-                .saturating_add(entry.mime.as_ref().map_or(0, Vec::len))
-        });
-        Self {
-            values,
-            policy,
-            remaining: max_bytes
-                .min(policy.max_metadata_bytes)
-                .saturating_sub(occupied),
+    fn new(values: &'a mut Values) -> Self {
+        let enrich = Self::enrichment(values);
+        Self { values, enrich }
+    }
+
+    // Builtins can upgrade a provider C string or supply a missing profile MIME
+    // even when no free slot remains. Other duplicates cannot change the result.
+    fn enrichment(values: &Values) -> formats::FieldLimits {
+        let mut limits = formats::FieldLimits { text: 0, icc: 0 };
+        for value in values.items() {
+            if value.format == md::Format::CString
+                && let Some(text) = value.data.strip_suffix(&[0])
+                && !text.contains(&0)
+                && std::str::from_utf8(text).is_ok()
+            {
+                limits.text = limits.text.max(text.len());
+            }
+            if value.kind == formats::icc::KIND && value.mime.is_none() {
+                limits.icc = limits.icc.max(value.data.len());
+            }
         }
+        limits
     }
 
-    fn max_text(&self) -> usize {
-        self.capacity(TEXT_OVERHEAD)
-    }
-
-    fn capacity(&self, overhead: usize) -> usize {
-        if self.values.len() == self.policy.max_metadata_items {
-            0
+    fn limits(&self) -> formats::FieldLimits {
+        let icc = if self.values.remaining() >= formats::icc::MIME.len() {
+            self.enrich.icc
         } else {
-            self.remaining.saturating_sub(overhead)
+            0
+        };
+        formats::FieldLimits {
+            text: self.values.capacity(TEXT_OVERHEAD).max(self.enrich.text),
+            icc: self.values.capacity(ICC_OVERHEAD).max(icc),
         }
+    }
+
+    fn can_probe(&self) -> bool {
+        let limits = self.limits();
+        limits.text != 0 || limits.icc >= formats::icc::MIN_BYTES
+    }
+
+    fn offer<'r>(&mut self, entry: impl Into<Record<'r>>) -> Result<(), Error> {
+        if let Some(
+            md::Insert::Duplicate {
+                mime_enriched: true,
+                ..
+            }
+            | md::Insert::Duplicate {
+                format_upgraded: true,
+                ..
+            },
+        ) = self.values.offer(entry)?
+        {
+            self.enrich = Self::enrichment(self.values);
+        }
+        Ok(())
     }
 
     fn add(&mut self, field: formats::Field<'_>) -> Result<(), Error> {
         match field {
             formats::Field::Text(kind, bytes) => self.text(kind, bytes),
-            formats::Field::ColorProfile(profile) => {
-                let bytes = profile.bytes();
-                if bytes.len() > self.capacity(ICC_OVERHEAD) {
-                    return Ok(());
-                }
-                let count = self.values.len();
-                add_named(
-                    self.values,
-                    formats::icc::KIND,
-                    md::Format::Binary,
-                    bytes,
-                    Some(AUTO_PLUGIN),
-                    Some(formats::icc::MIME),
-                    self.policy,
-                )?;
-                if self.values.len() > count {
-                    self.remaining -= ICC_OVERHEAD + bytes.len();
-                }
-                Ok(())
-            }
+            formats::Field::ColorProfile(profile) => self.offer(md::Item {
+                kind: formats::icc::KIND,
+                format: md::Format::Binary,
+                data: profile.bytes(),
+                plugin: Some(AUTO_PLUGIN),
+                mime: Some(formats::icc::MIME),
+            }),
         }
     }
 
-    fn text(&mut self, kind: u32, bytes: &[u8]) -> Result<(), Error> {
-        let text = md::c_prefix(bytes);
-        if text.is_empty() || text.len() > self.max_text() {
-            return Ok(());
-        }
-        let count = self.values.len();
-        add_text(self.values, kind, text, self.policy)?;
-        if self.values.len() > count {
-            self.remaining -= TEXT_OVERHEAD + text.len();
+    fn text(&mut self, kind: u32, text: &[u8]) -> Result<(), Error> {
+        if let Some(entry) = Record::text(kind, text) {
+            self.offer(entry)?;
         }
         Ok(())
     }
@@ -386,26 +340,27 @@ enum ProbeEnd {
 pub(crate) struct Object {
     pub(crate) wire: Vec<u8>,
     pub(crate) provider: Option<gnunet_extractor_host::Observation>,
-    // Only the explicitly annotated root needs pre-merge automatic terms.
+    // Annotations and generated dates never become automatic search terms.
     pub(crate) query_terms: Option<Vec<Vec<u8>>>,
 }
-#[cfg(feature = "network")]
-pub(crate) fn keyword_bytes(terms: &Option<Vec<Vec<u8>>>) -> Result<usize, Error> {
-    let Some(terms) = terms else {
-        return Ok(0);
-    };
-    terms.iter().try_fold(
-        terms
-            .capacity()
-            .checked_mul(std::mem::size_of::<Vec<u8>>())
-            .ok_or(Error::Limit)?,
-        |n, term| n.checked_add(term.capacity()).ok_or(Error::Limit),
-    )
+
+impl Object {
+    fn take_keywords(&mut self, policy: Policy) -> Result<Vec<Vec<u8>>, Error> {
+        if !policy.extract {
+            return Ok(Vec::new());
+        }
+        match self.query_terms.take() {
+            Some(terms) => Ok(terms),
+            None => terms(&self.wire, policy),
+        }
+    }
 }
+
 pub(crate) struct Extractor<'a, C> {
     pub(crate) context: &'a Context<C>,
     pub(crate) policy: Policy,
-    root_name: Vec<u8>,
+    publication_date: Option<manual::PublicationDate>,
+    publication_root_name: Option<Vec<u8>>,
     probe: Vec<u8>,
     pub(crate) provider: Option<gnunet_extractor_host::Provider>,
     formats_enabled: bool,
@@ -423,21 +378,40 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
         context: &'a Context<C>,
         metadata: &'a MetadataSettings,
     ) -> Result<Self, Error> {
+        Self::for_output(Some(input), policy, limits, context, metadata)
+    }
+
+    fn for_output(
+        publication_source: Option<&Path>,
+        policy: Policy,
+        limits: Limits,
+        context: &'a Context<C>,
+        metadata: &'a MetadataSettings,
+    ) -> Result<Self, Error> {
         let formats_enabled = metadata.format_extraction_enabled();
         let pdf_recipient = if policy.extract && formats_enabled {
             metadata.pdf_recipient()?
         } else {
             None
         };
-        let basename = input
-            .file_name()
-            .map(crate::input_tree::protocol_name)
-            .transpose()?
-            .unwrap_or_default();
+        let publication_root_name = publication_source
+            .map(|input| {
+                let basename = input
+                    .file_name()
+                    .map(crate::input_tree::protocol_name)
+                    .transpose()?
+                    .unwrap_or_default();
+                copy(basename)
+            })
+            .transpose()?;
         Ok(Self {
             context,
             policy,
-            root_name: copy(basename)?,
+            publication_date: policy
+                .creation_time
+                .map(manual::PublicationDate::new)
+                .transpose()?,
+            publication_root_name,
             probe: if policy.extract && formats_enabled {
                 zeros(policy.max_probe_bytes)?
             } else {
@@ -461,15 +435,18 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
         max_bytes: usize,
     ) -> Result<Object, Error> {
         self.context.check()?;
-        let reservation = if self.policy.extract && !directory {
-            self.provider
-                .as_ref()
-                .map_or(0, |p| p.limits().output_bytes)
+        let reservation = if self.policy.extract
+            && !directory
+            && let Some(provider) = &self.provider
+        {
+            metadata::reserve_output(
+                &mut self.context.budget.borrow_mut(),
+                provider.limits().output_bytes,
+            )?
         } else {
             0
         };
-        self.context.budget.borrow_mut().add(reservation)?;
-        let result = self.extract_object(file, relative, directory, base, max_bytes);
+        let result = self.extract_object(file, relative, directory, base, max_bytes, reservation);
         let release = self.context.budget.borrow_mut().replace(reservation, 0);
         match result {
             Ok(wire) => {
@@ -486,46 +463,35 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
         directory: bool,
         base: &[u8],
         max_bytes: usize,
+        provider_bytes: usize,
     ) -> Result<Object, Error> {
         self.context.check()?;
         let before = descriptor_info(file)?;
-        let p = self.policy;
-        let mut values = Vec::new();
-        values
-            .try_reserve(p.max_metadata_items)
-            .map_err(|_| Error::Limit)?;
+        let p = Policy {
+            max_metadata_bytes: max_bytes.min(self.policy.max_metadata_bytes),
+            ..self.policy
+        };
+        let mut values = Values::new(p)?;
         if !base.is_empty() {
             for item in decoded(base, p)?.items() {
-                if matches!(item.kind, 2 | 180) {
+                if md::is_filename(item.kind) {
                     continue;
                 }
-                add_named(
-                    &mut values,
-                    item.kind,
-                    item.format,
-                    item.data,
-                    item.plugin,
-                    item.mime,
-                    p,
-                )?;
+                values.insert(item)?;
             }
         }
-        {
+        if let Some(root_name) = &self.publication_root_name {
             let name = relative
                 .file_name()
                 .map(crate::input_tree::protocol_name)
                 .transpose()?
-                .unwrap_or(&self.root_name);
-            add_text(&mut values, 180, name, p)?;
+                .unwrap_or(root_name);
+            if !name.is_empty() {
+                values.insert(Record::original_filename(name))?;
+            }
         }
         if directory {
-            add_text(&mut values, 1, b"application/gnunet-directory", p)?;
-        }
-        if let Some(date) = p.creation_time {
-            let mut text = [0u8; 21];
-            utc_date(date, &mut text)?;
-            values.retain(|v| v.kind != 24);
-            add_text(&mut values, 24, &text[..20], p)?;
+            values.insert(gnunet_fs::directory::MIME_ITEM)?;
         }
         let mut provider_observation = None;
         if p.extract && self.formats_enabled && !directory {
@@ -546,38 +512,27 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
                 self.context.read_original(&reader, offset, out)
             })?;
             if let Some(provider) = &mut self.provider {
-                let extracted = provider.extract_file(file, || self.context.check())?;
+                let extracted =
+                    provider.extract_file_with_output_limit(file, provider_bytes, || {
+                        self.context.check()
+                    })?;
                 provider_observation = Some(extracted.metadata.observation());
-                // These are real native records from this held descriptor.
-                // Type2 is the native pathname; type180 belongs only to the
-                // verified source basename installed by this host above.
+                // Keep the publication basename installed above independent
+                // of filename metadata supplied by the native extractor.
                 for item in extracted.metadata.into_items() {
                     self.context.check()?;
-                    if matches!(item.kind, 2 | 180) {
+                    if md::is_filename(item.kind) {
                         continue;
                     }
                     let format =
                         md::Format::try_from(item.format as u32).map_err(|_| Error::Binding)?;
-                    if let Some(existing) = values
-                        .iter_mut()
-                        .find(|v| v.kind == item.kind && v.format == format && v.data == item.data)
-                    {
-                        if existing.plugin.as_deref() == Some(AUTO_PLUGIN) {
-                            existing.plugin = item.plugin;
-                            existing.mime = item.mime;
-                        }
-                        continue;
-                    }
-                    if values.len() >= p.max_metadata_items {
-                        return Err(Error::Limit);
-                    }
-                    values.push(Value {
+                    values.insert(Value {
                         kind: item.kind,
                         format,
                         data: item.data,
                         plugin: item.plugin,
                         mime: item.mime,
-                    });
+                    })?;
                 }
             }
             self.context.check()?;
@@ -586,11 +541,11 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
                 formats::Detection::Binary(mime) => (None, Some(mime)),
                 formats::Detection::Unknown => (None, text_mime(data)),
             };
-            let mut fields = ContentFields::new(&mut values, p, max_bytes);
+            let mut fields = ContentFields::new(&mut values);
             if let Some(mime) = fallback {
                 fields.text(1, mime)?;
             }
-            if let Some(format) = format.filter(|_| fields.max_text() != 0) {
+            if let Some(format) = format.filter(|_| fields.can_probe()) {
                 let pdf_streams = pdf_streams.filter(|_| matches!(format, formats::Format::Pdf));
                 let input = formats::Input::new(data, before.bytes, scratch, |offset, output| {
                     self.context
@@ -598,14 +553,11 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
                         .map_err(ProbeEnd::Error)
                 })
                 .with_pdf_authorization(pdf_streams, self.pdf_recipient);
-                let limits = formats::FieldLimits {
-                    text: fields.max_text(),
-                    icc: fields.capacity(ICC_OVERHEAD),
-                };
+                let limits = fields.limits();
                 let result = format.visit(input, limits, &mut |field| {
                     self.context.check().map_err(ProbeEnd::Error)?;
                     fields.add(field).map_err(ProbeEnd::Error)?;
-                    if fields.max_text() == 0 {
+                    if !fields.can_probe() {
                         return Err(ProbeEnd::Capacity);
                     }
                     Ok(())
@@ -631,7 +583,7 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
                 }
             }
             if before.bytes >= 128
-                && fields.max_text() != 0
+                && fields.limits().text != 0
                 && format
                     .map(formats::Format::mime)
                     .or(fallback)
@@ -647,7 +599,7 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
                             .iter()
                             .rposition(|b| *b != 0 && *b != b' ')
                             .map_or(0, |i| i + 1);
-                        if !fields.values.iter().any(|entry| entry.kind == kind) {
+                        if !fields.values.items().iter().any(|entry| entry.kind == kind) {
                             fields.text(kind, &field[..end])?;
                         }
                     }
@@ -659,21 +611,19 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
             return Err(Error::SourceChanged);
         }
         self.context.check()?;
-        let mut wire = encode_values(&values, p)?;
+        let mut wire = encode_values(values.items(), p)?;
         self.context.check()?;
         let mut query_terms = None;
-        if relative.as_os_str().is_empty()
-            && let Some(manual) = &self.manual
-        {
-            // This is the actual root MetadataProvider result consumed by the
-            // directory builder before its payload/CHK is formed. Select only
-            // the original automatic query terms before adding user metadata.
+        let manual = self
+            .manual
+            .as_deref()
+            .filter(|_| relative.as_os_str().is_empty());
+        if manual.is_some() || self.publication_date.is_some() {
             if p.extract {
                 query_terms = Some(terms(&wire, p)?);
             }
             self.context.check()?;
-            let annotated = manual.merge_wire(&wire, p)?;
-            wire = annotated;
+            wire = manual::annotate(&wire, p, manual, self.publication_date.as_ref())?;
             self.context.check()?;
         }
         if wire.len() > max_bytes {
@@ -807,145 +757,6 @@ fn html_meta<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     }
     None
 }
-// Gregorian conversion uses a bounded arithmetic UTC date; no locale, wall-clock
-// read or platform timezone affects the original caller-supplied timestamp.
-fn utc_date(time: AbsoluteTime, out: &mut [u8; 21]) -> Result<(), Error> {
-    let seconds = time.as_micros() / 1_000_000;
-    if seconds > 253_402_300_799 {
-        return Err(Error::Limit);
-    }
-    let days = i64::try_from(seconds / 86400).map_err(|_| Error::Limit)? + 719468;
-    let era = days / 146097;
-    let doe = days - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    fn number(mut n: u64, out: &mut [u8]) {
-        for b in out.iter_mut().rev() {
-            *b = b'0' + (n % 10) as u8;
-            n /= 10;
-        }
-    }
-    *out = *b"0000-00-00T00:00:00Z\0";
-    number(year as u64, &mut out[..4]);
-    number(month as u64, &mut out[5..7]);
-    number(day as u64, &mut out[8..10]);
-    let rem = seconds % 86400;
-    number(rem / 3600, &mut out[11..13]);
-    number(rem % 3600 / 60, &mut out[14..16]);
-    number(rem % 60, &mut out[17..19]);
-    Ok(())
-}
-fn add_term(terms: &mut Vec<Vec<u8>>, value: &str, policy: Policy) -> Result<(), Error> {
-    if value.chars().count() < 3
-        || value.len() > policy.max_keyword_bytes
-        || Keyword::new(value.as_bytes(), false).is_err()
-        || terms.iter().any(|t| t == value.as_bytes())
-    {
-        return Ok(());
-    }
-    if terms.len() >= policy.max_keywords {
-        return Err(Error::Limit);
-    }
-    let value = copy(value.as_bytes())?;
-    terms.try_reserve(1).map_err(|_| Error::Limit)?;
-    terms.push(value);
-    Ok(())
-}
-// Full Unicode lowercase followed by canonical decomposition, as used for
-// automatic C metadata keys. The source value and every expansion are bounded;
-// refusal cannot silently turn a missing normalized key into a complete plan.
-fn add_normalized(terms: &mut Vec<Vec<u8>>, text: &str, policy: Policy) -> Result<(), Error> {
-    if text.chars().count() < 3 {
-        return Ok(());
-    }
-    if text.len() > policy.max_keyword_bytes {
-        return Err(Error::Limit);
-    }
-    add_term(terms, text, policy)?;
-    // str lowercase includes contextual Unicode casing (for example final sigma).
-    // Its temporary allocation is bounded by this admitted finite source value.
-    let lower = text.to_lowercase();
-    if lower.len() > policy.max_keyword_bytes {
-        return Err(Error::Limit);
-    }
-    let mut normalized = String::new();
-    normalized
-        .try_reserve(policy.max_keyword_bytes)
-        .map_err(|_| Error::Limit)?;
-    for ch in lower.nfd() {
-        if normalized
-            .len()
-            .checked_add(ch.len_utf8())
-            .is_none_or(|n| n > policy.max_keyword_bytes)
-        {
-            return Err(Error::Limit);
-        }
-        normalized.push(ch);
-    }
-    add_term(terms, &normalized, policy)
-}
-fn filename_terms(terms: &mut Vec<Vec<u8>>, text: &str, policy: Policy) -> Result<(), Error> {
-    const SEPARATORS: &[u8] = b"_. /-!?#&+@\"'\\;:,()[]{}$<>|";
-    for token in text.split(|c: char| c.is_ascii() && SEPARATORS.contains(&(c as u8))) {
-        add_normalized(terms, token, policy)?;
-    }
-    // Each matching bracketed phrase is also a single real query label. Keep
-    // spaces inside it; token labels alone cannot substitute for this label.
-    for (at, open) in text
-        .char_indices()
-        .filter(|(_, c)| matches!(c, '(' | '[' | '{'))
-    {
-        let rest = &text[at + 1..];
-        if let Some((end, close)) = rest
-            .char_indices()
-            .find(|(_, c)| matches!(c, ')' | ']' | '}'))
-            && matches!((open, close), ('(', ')') | ('[', ']') | ('{', '}'))
-        {
-            add_normalized(terms, &rest[..end], policy)?;
-        }
-    }
-    Ok(())
-}
-pub(crate) fn terms(wire: &[u8], policy: Policy) -> Result<Vec<Vec<u8>>, Error> {
-    terms_from_metadata(decoded(wire, policy)?, policy)
-}
-
-pub(crate) fn terms_from_metadata(
-    metadata: md::Metadata<'_>,
-    policy: Policy,
-) -> Result<Vec<Vec<u8>>, Error> {
-    let mut terms = Vec::new();
-    for item in metadata.items() {
-        let Some(text) = item.text().and_then(|b| std::str::from_utf8(b).ok()) else {
-            continue;
-        };
-        add_normalized(&mut terms, text, policy)?;
-        if item.kind == 1
-            && let Some((family, _)) = text.split_once('/')
-        {
-            let mut typed = String::new();
-            typed
-                .try_reserve(9 + family.len())
-                .map_err(|_| Error::Limit)?;
-            typed.push_str("mimetype:");
-            typed.push_str(family);
-            add_term(&mut terms, &typed, policy)?;
-        }
-        if item.kind == 180 {
-            filename_terms(&mut terms, text, policy)?;
-        } else if matches!(item.kind, 4 | 13 | 46 | 49 | 52 | 129 | 130) {
-            for token in text.split(|c: char| !c.is_alphanumeric()) {
-                add_normalized(&mut terms, token, policy)?;
-            }
-        }
-    }
-    Ok(terms)
-}
 /// Reconstruct bounded automatic keywords from one actual stable regular-file
 /// descriptor and its selected filename. This read-only preparation creates no
 /// Task, WAL, metadata file or socket. It uses the same finite Rust extraction
@@ -999,6 +810,7 @@ fn file_keywords_inner(
     control: impl FnMut(Progress) -> Control,
 ) -> Result<Vec<Vec<u8>>, Error> {
     let mut policy = policy;
+    policy.creation_time = None; // Publication annotations do not create search terms.
     policy.extract &= metadata.automatic_keywords_enabled();
     let limits = Limits::default();
     policy.validate(limits)?;
@@ -1024,10 +836,10 @@ fn file_keywords_inner(
     extractor.verified_source = verified;
     extractor.provider = metadata.open(&context, policy, limits.max_file_bytes)?;
     let result = (|| -> Result<Vec<Vec<u8>>, Error> {
-        let object =
+        let mut object =
             extractor.extract_one(file, Path::new(""), false, &[], policy.max_metadata_bytes)?;
         context.check()?;
-        let result = terms(&object.wire, policy)?;
+        let result = object.take_keywords(policy)?;
         context.check()?;
         if descriptor_info(file)? != original {
             return Err(Error::SourceChanged);
@@ -1036,6 +848,3 @@ fn file_keywords_inner(
     })();
     metadata::finish(extractor.provider.take(), result)
 }
-
-#[cfg(test)]
-mod keyword_tests;

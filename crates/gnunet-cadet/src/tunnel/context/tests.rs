@@ -1,8 +1,4 @@
 //! Reusable fixed-row capability models; no native/C interoperability claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible fixed-row models assert exact revocation, unique allocation and atomic checked exhaustion"
-)]
 use super::*;
 use crate::tunnel::identity_dh;
 

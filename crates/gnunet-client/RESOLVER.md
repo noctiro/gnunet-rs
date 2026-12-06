@@ -94,5 +94,5 @@ needs the native inet_ntop-compatible behavior, including mapped IPv6 forms.
 The pinned source is revision `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`:
 `gnunet_resolver_service.h`, `resolver.h`, `resolver_api.c`,
 `gnunet_util_lib.h` and registry constants. Rust fixtures cover direct-wire and
-state boundaries. Use the [native Resolver profile](../../adapters/ipc-unix/examples/RESOLVER.md)
-for service execution; a stored byte fixture does not certify a daemon roundtrip.
+state boundaries. The [native Resolver broker and example](../../adapters/resolver-broker-std/README.md#resolver-client-example)
+show how to drive queries against a configured service.

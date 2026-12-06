@@ -1,7 +1,9 @@
 //! Actual original Rust-helper process/pipes with bounded immutable MQ cursors.
 mod process;
-use crate::{Error, core::Effect};
-use gnunet_service_runtime::framing::OwnedFrame;
+use crate::{Error, core::Effect, packet::HELPER_PREFIX};
+use gnunet_service_runtime::framing::{
+    FrameReader, MAX_MESSAGE_SIZE, OwnedFrame, ReadBounds, ReadStep,
+};
 use gnunet_types::Error as Fault;
 use process::{Child, Input, Output as PipeOutput, Stop};
 use std::future::Future;
@@ -15,10 +17,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::AsyncWrite,
     time::{Instant, Sleep},
 };
-use zeroize::Zeroizing;
+
+const MIN_CONFIGURED_FRAME_BYTES: usize = 64;
 /// Original explicit privileged helper invocation. The program must be the
 /// installed Rust helper from this implementation; no C binary is wrapped.
 pub struct HelperOptions {
@@ -118,10 +121,8 @@ struct Output<'id> {
 pub struct Helper<'id> {
     child: Option<Child>,
     stdin: Option<Input>,
-    stdout: Option<PipeOutput>,
-    rx: Zeroizing<Vec<u8>>,
-    read: usize,
-    wanted: usize,
+    stdout: Option<FrameReader<PipeOutput>>,
+    retired_input: Option<(usize, usize)>,
     input_until: Option<Instant>,
     tx: Option<Output<'id>>,
     limit: usize,
@@ -153,8 +154,7 @@ impl<'id> Helper<'id> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
             || options.prefix > 128
-            || !(64..=65535).contains(&options.frame_bytes)
-            || options.io_slice_bytes == 0
+            || !(MIN_CONFIGURED_FRAME_BYTES..=MAX_MESSAGE_SIZE).contains(&options.frame_bytes)
             || options.input_lifetime.is_zero()
             || options.stop_grace.is_zero()
         {
@@ -165,10 +165,8 @@ impl<'id> Helper<'id> {
         {
             return Err(Fault::Overflow.into());
         }
-        let mut rx = Vec::new();
-        rx.try_reserve_exact(options.frame_bytes)
-            .map_err(|_| Fault::Capacity)?;
-        rx.resize(options.frame_bytes, 0);
+        let rx = ReadBounds::new(HELPER_PREFIX..=options.frame_bytes, options.io_slice_bytes)
+            .map_err(|_| Fault::InvalidInput)?;
         let process::Spawned {
             child,
             stdin,
@@ -178,10 +176,8 @@ impl<'id> Helper<'id> {
         Ok(Self {
             child: Some(child),
             stdin,
-            stdout,
-            rx: Zeroizing::new(rx),
-            read: 0,
-            wanted: 4,
+            stdout: stdout.map(|source| rx.bind(source)),
+            retired_input: None,
             input_until: None,
             tx: None,
             limit: options.frame_bytes,
@@ -262,6 +258,11 @@ impl<'id> Helper<'id> {
             self.signal_error = Some(error);
         }
     }
+    fn close_output(&mut self) {
+        if let Some(stdout) = self.stdout.take() {
+            self.retired_input = stdout.progress();
+        }
+    }
     /// Close local pipe admission before retiring the original core source.
     /// Pending IOCP work remains reactor-owned; closure is not child consumption
     /// or native I/O completion. The child stays owned until its actual exit.
@@ -270,7 +271,7 @@ impl<'id> Helper<'id> {
             self.pending = self.tx.as_ref().map(|o| (o.offset, o.frame.len()));
             self.tx = None;
             self.stdin = None;
-            self.stdout = None;
+            self.close_output();
             self.stopping = Instant::now().checked_add(self.grace);
             if self.stopping.is_none() {
                 self.forced = true;
@@ -310,7 +311,7 @@ impl<'id> Helper<'id> {
                 .take()
                 .or_else(|| self.tx.as_ref().map(|o| (o.offset, o.frame.len())));
             self.stdin = None;
-            self.stdout = None;
+            self.close_output();
             self.tx = None;
             self.child = None;
             return Poll::Ready(HelperExit {
@@ -319,7 +320,7 @@ impl<'id> Helper<'id> {
                 signal_error: self.signal_error.take(),
                 forced: self.forced,
                 pending: self.pending.take(),
-                input_prefix: (self.read != 0).then_some((self.read, self.wanted)),
+                input_prefix: self.retired_input.take(),
             });
         }
         let wake = self
@@ -385,44 +386,36 @@ impl<'id> Helper<'id> {
         let Some(stdout) = self.stdout.as_mut() else {
             return Poll::Pending;
         };
-        let end = self.wanted.min(self.read.saturating_add(self.slice));
-        let mut read = ReadBuf::new(&mut self.rx[self.read..end]);
-        match Pin::new(stdout).poll_read(cx, &mut read) {
+        match stdout.poll_read(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(HelperEvent::Failed(e)),
-            Poll::Ready(Ok(())) => {
-                let n = read.filled().len();
-                if n == 0 {
-                    return Poll::Ready(HelperEvent::Failed(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "DNS helper stdout",
-                    )));
+            Poll::Ready(Err(error)) => Poll::Ready(HelperEvent::Failed(error.into())),
+            Poll::Ready(Ok(ReadStep::Eof)) => Poll::Ready(HelperEvent::Failed(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "DNS helper stdout",
+            ))),
+            Poll::Ready(Ok(ReadStep::Progress { complete: true, .. })) => {
+                self.input_until = None;
+                match stdout.try_take_frame(self.limit) {
+                    Ok(Some(frame)) => Poll::Ready(HelperEvent::Frame(frame)),
+                    Ok(None) => Poll::Ready(HelperEvent::Failed(io::Error::other(
+                        "DNS helper completed without a readable frame",
+                    ))),
+                    Err(error) => Poll::Ready(HelperEvent::Failed(io::Error::other(error))),
                 }
-                self.read += n;
-                self.input_until
-                    .get_or_insert_with(|| Instant::now() + self.input_lifetime);
-                if self.read == 4 && self.wanted == 4 {
-                    let size = usize::from(u16::from_be_bytes([self.rx[0], self.rx[1]]));
-                    if size < 8 || size > self.limit {
-                        return Poll::Ready(HelperEvent::Failed(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "DNS helper frame size",
+            }
+            Poll::Ready(Ok(ReadStep::Progress {
+                bytes,
+                complete: false,
+            })) => {
+                if self.input_until.is_none() {
+                    let Some(until) = Instant::now().checked_add(self.input_lifetime) else {
+                        return Poll::Ready(HelperEvent::Failed(io::Error::other(
+                            "DNS helper input deadline overflow",
                         )));
-                    }
-                    self.wanted = size;
-                }
-                if self.read == self.wanted {
-                    let frame = match OwnedFrame::copy_from(&self.rx[..self.read]) {
-                        Ok(f) => f,
-                        Err(e) => return Poll::Ready(HelperEvent::Failed(io::Error::other(e))),
                     };
-                    self.rx[..self.read].fill(0);
-                    self.read = 0;
-                    self.wanted = 4;
-                    self.input_until = None;
-                    return Poll::Ready(HelperEvent::Frame(frame));
+                    self.input_until = Some(until);
                 }
-                Poll::Ready(HelperEvent::Read(n))
+                Poll::Ready(HelperEvent::Read(bytes))
             }
         }
     }
@@ -498,57 +491,4 @@ impl Drop for Helper<'_> {
     fn drop(&mut self) {
         self.request_stop();
     }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn check_group(pid: u32) -> io::Result<()> {
-    use std::io::Read;
-    // Spawn's caller uses its original post-exec child PID; the helper uses
-    // getppid() before any privileged configuration. Neither process changes GID.
-    let path = format!("/proc/{pid}/status");
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(16385)
-        .map_err(|_| io::Error::other("DNS helper credential observation allocation"))?;
-    std::fs::File::open(path)?
-        .take(16385)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 16384 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "DNS helper credential status bound",
-        ));
-    }
-    let line = bytes
-        .split(|b| *b == b'\n')
-        .find(|line| line.starts_with(b"Gid:"))
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "DNS helper actual GID absent")
-        })?;
-    let effective = line
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|v| !v.is_empty())
-        .nth(2)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "DNS helper actual effective GID absent",
-            )
-        })?;
-    let effective = std::str::from_utf8(effective)
-        .ok()
-        .and_then(|n| n.parse::<u32>().ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "DNS helper actual effective GID malformed",
-            )
-        })?;
-    if effective != nix::unistd::getegid().as_raw() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "DNS daemon/helper effective GIDs differ; upstream DNS would be intercepted recursively",
-        ));
-    }
-    Ok(())
 }

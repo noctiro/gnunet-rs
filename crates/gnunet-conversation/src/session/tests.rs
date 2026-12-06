@@ -43,24 +43,18 @@ fn port_written_needs_actual_source_and_incoming_keeps_that_source() -> Result<(
     check(matches!(
         s.receive(
             &identity,
-            call,
-            Source::new(11)?,
-            0,
-            Message::PeerAudio(&[]),
-            12,
-            100
+            PeerDelivery::new(call, Source::new(11)?, 0, Message::PeerAudio(&[])),
+            MonoInstant(12),
+            AbsoluteTime::from_micros(100)
         ),
         Err(Error::StaleGeneration)
     ))?;
     check(matches!(
         s.receive(
             &identity,
-            call,
-            source,
-            0,
-            Message::PeerControl(PeerControl::PickUp),
-            12,
-            100
+            PeerDelivery::new(call, source, 0, Message::PeerControl(PeerControl::PickUp)),
+            MonoInstant(12),
+            AbsoluteTime::from_micros(100)
         ),
         Err(Error::Malformed)
     ))?;

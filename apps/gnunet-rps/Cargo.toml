@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 gnunet-rps-client-host.workspace = true
 gnunet-config.workspace = true
-gnunet-program-host = { workspace = true, features = ["runtime", "resolver-broker", "service-runtime"] }
+gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
 gnunet-service-startup.workspace = true
 gnunet-client-host.workspace = true
 gnunet-resolver-broker.workspace = true

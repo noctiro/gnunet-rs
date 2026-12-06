@@ -228,10 +228,23 @@ impl Run {
     /// Remaining arguments only when code is a positive valid argv index.
     #[must_use]
     pub fn remaining(&self) -> Option<&[Vec<u8>]> {
+        self.argv.get(self.remaining_index()?..)
+    }
+
+    fn remaining_index(&self) -> Option<usize> {
         usize::try_from(self.code)
             .ok()
-            .filter(|&v| v > 0)
-            .and_then(|v| self.argv.get(v..))
+            .filter(|&index| index > 0 && index <= self.argv.len())
+    }
+
+    /// Transfer the remaining argv entries and output without copying their bytes.
+    pub(crate) fn into_remaining(mut self) -> Option<(Vec<Vec<u8>>, Output<'static>)> {
+        let start = self.remaining_index()?;
+        if start == self.argv.len() {
+            return Some((Vec::new(), self.output));
+        }
+        drop(self.argv.drain(..start));
+        Some((self.argv, self.output))
     }
 }
 impl<'a> Options<'a> {
@@ -386,7 +399,7 @@ impl<'a> Options<'a> {
                     continuation = self.handlers[index].processor.process(
                         context,
                         prefix(spec.name),
-                        token.value.as_deref(),
+                        token.value.map(|value| value.bytes(&parser.argv)),
                         &mut output,
                     );
                 }
@@ -433,7 +446,7 @@ impl<'a> Options<'a> {
         };
         Run {
             code,
-            argv: std::mem::take(&mut parser.argv),
+            argv: parser.argv,
             output: output.finish(),
         }
     }
@@ -469,7 +482,40 @@ struct Token {
     // short spelling is zero or shared with another descriptor.
     descriptor: Option<usize>,
     code: i32,
-    value: Option<Vec<u8>>,
+    // Consumed synchronously before the parser can exchange more argv entries.
+    value: Option<ArgumentSuffix>,
+}
+
+#[derive(Clone, Copy)]
+struct ArgumentSuffix {
+    argument: usize,
+    offset: usize,
+}
+
+impl ArgumentSuffix {
+    const fn whole(argument: usize) -> Self {
+        Self {
+            argument,
+            offset: 0,
+        }
+    }
+
+    const fn skip(self, bytes: usize) -> Self {
+        Self {
+            offset: self.offset + bytes,
+            ..self
+        }
+    }
+
+    fn bytes(self, argv: &[Vec<u8>]) -> &[u8] {
+        &argv[self.argument][self.offset..]
+    }
+}
+
+enum LongMatch {
+    Found(usize),
+    Ambiguous,
+    Missing,
 }
 impl<'a> Parser<'a> {
     fn new(argv: Vec<Vec<u8>>, specs: &'a [Spec<'a>], posix: bool) -> Self {
@@ -619,7 +665,7 @@ impl<'a> Parser<'a> {
                     self.finished = true;
                     return None;
                 }
-                let value = self.argv[self.index].clone();
+                let value = ArgumentSuffix::whole(self.index);
                 self.index += 1;
                 return Some(Token {
                     descriptor: None,
@@ -638,11 +684,15 @@ impl<'a> Parser<'a> {
         }
         let (arg, offset) = self.next?;
         if self.argv[arg].get(1) == Some(&b'-') {
-            let whole = self.argv[arg].clone();
-            let text = &whole[offset..];
             self.next = None;
             self.index += 1;
-            return Some(self.long(text, &whole, errors));
+            return Some(self.long(
+                ArgumentSuffix {
+                    argument: arg,
+                    offset,
+                },
+                errors,
+            ));
         }
         let byte = self.argv[arg][offset];
         let offset = offset + 1;
@@ -692,7 +742,10 @@ impl<'a> Parser<'a> {
         if self.shorts.get(short_index + 1) == Some(&b':') {
             if self.shorts.get(short_index + 2) == Some(&b':') {
                 if offset < self.argv[arg].len() {
-                    value = Some(self.argv[arg][offset..].to_vec());
+                    value = Some(ArgumentSuffix {
+                        argument: arg,
+                        offset,
+                    });
                     self.index += 1;
                 }
                 self.next = None;
@@ -718,59 +771,77 @@ impl<'a> Parser<'a> {
             value,
         })
     }
-    fn required(&mut self, arg: usize, offset: usize) -> Option<Vec<u8>> {
+    fn required(&mut self, arg: usize, offset: usize) -> Option<ArgumentSuffix> {
         self.next = None;
         if offset < self.argv[arg].len() {
             self.index += 1;
-            Some(self.argv[arg][offset..].to_vec())
-        } else if self.index < self.argv.len() {
-            let value = self.argv[self.index].clone();
-            self.index += 1;
-            Some(value)
+            Some(ArgumentSuffix {
+                argument: arg,
+                offset,
+            })
         } else {
-            None
+            self.next_value()
         }
     }
-    fn w_long(&mut self, text: Vec<u8>, errors: &mut Output) -> Token {
-        let split = text.iter().position(|&v| v == b'=');
-        let name = &text[..split.unwrap_or(text.len())];
-        let exact = self.specs.iter().position(|s| prefix(s.name) == name);
-        let candidates = self
-            .specs
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| prefix(s.name).starts_with(name))
-            .map(|(i, _)| i)
-            .collect::<Vec<_>>();
-        let found = if let Some(index) = exact {
-            index
-        } else if candidates.len() == 1 {
-            candidates[0]
-        } else if candidates.len() > 1 {
-            // The original GNU branch reads argv[index] for this diagnostic and
-            // skips it. Terminal ambiguous -W may pass NULL to printf; this safe
-            // owner supplies a literal boundary label and never reads past argv.
-            let next = self
-                .argv
-                .get(self.index)
-                .map(Vec::as_slice)
-                .unwrap_or(b"(null)");
-            self.error(errors, &[b"option `-W ", next, b"' is ambiguous"]);
-            self.index = (self.index + 1).min(self.argv.len());
-            return Token {
-                descriptor: None,
-                code: i32::from(b'?'),
-                value: Some(text),
-            };
-        } else {
-            return Token {
-                descriptor: None,
-                code: native_char(b'W'),
-                value: Some(text),
-            };
+
+    fn next_value(&mut self) -> Option<ArgumentSuffix> {
+        if self.index == self.argv.len() {
+            return None;
+        }
+        let value = ArgumentSuffix::whole(self.index);
+        self.index += 1;
+        Some(value)
+    }
+
+    fn match_long(&self, name: &[u8]) -> LongMatch {
+        let mut abbreviation = LongMatch::Missing;
+        for (index, spec) in self.specs.iter().enumerate() {
+            let candidate = prefix(spec.name);
+            if candidate == name {
+                return LongMatch::Found(index);
+            }
+            if candidate.starts_with(name) {
+                abbreviation = match abbreviation {
+                    LongMatch::Missing => LongMatch::Found(index),
+                    _ => LongMatch::Ambiguous,
+                };
+            }
+        }
+        abbreviation
+    }
+
+    fn w_long(&mut self, text: ArgumentSuffix, errors: &mut Output) -> Token {
+        let bytes = text.bytes(&self.argv);
+        let split = bytes.iter().position(|&v| v == b'=');
+        let found = match self.match_long(&bytes[..split.unwrap_or(bytes.len())]) {
+            LongMatch::Found(index) => index,
+            LongMatch::Ambiguous => {
+                // The original GNU branch reads argv[index] for this diagnostic and
+                // skips it. Terminal ambiguous -W may pass NULL to printf; this safe
+                // owner supplies a literal boundary label and never reads past argv.
+                let next = self
+                    .argv
+                    .get(self.index)
+                    .map(Vec::as_slice)
+                    .unwrap_or(b"(null)");
+                self.error(errors, &[b"option `-W ", next, b"' is ambiguous"]);
+                self.index = (self.index + 1).min(self.argv.len());
+                return Token {
+                    descriptor: None,
+                    code: i32::from(b'?'),
+                    value: Some(text),
+                };
+            }
+            LongMatch::Missing => {
+                return Token {
+                    descriptor: None,
+                    code: native_char(b'W'),
+                    value: Some(text),
+                };
+            }
         };
         let spec = &self.specs[found];
-        let mut value = Some(text.clone());
+        let mut value = Some(text);
         if let Some(split) = split {
             if spec.argument == Argument::None {
                 self.error(
@@ -787,9 +858,10 @@ impl<'a> Parser<'a> {
                     value: Some(text),
                 };
             }
-            value = Some(text[split + 1..].to_vec());
+            value = Some(text.skip(split + 1));
         } else if spec.argument == Argument::Required {
-            if self.index == self.argv.len() {
+            value = self.next_value();
+            if value.is_none() {
                 self.error(
                     errors,
                     &[
@@ -811,8 +883,6 @@ impl<'a> Parser<'a> {
                     value: Some(text),
                 };
             }
-            value = Some(self.argv[self.index].clone());
-            self.index += 1;
         }
         Token {
             descriptor: Some(found),
@@ -820,35 +890,29 @@ impl<'a> Parser<'a> {
             value,
         }
     }
-    fn long(&mut self, text: &[u8], whole: &[u8], errors: &mut Output) -> Token {
-        let split = text.iter().position(|&v| v == b'=');
-        let name = &text[..split.unwrap_or(text.len())];
-        let found = self.specs.iter().position(|s| prefix(s.name) == name);
-        let candidates = self
-            .specs
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| prefix(s.name).starts_with(name))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let index = if let Some(found) = found {
-            found
-        } else if candidates.len() == 1 {
-            candidates[0]
-        } else if candidates.len() > 1 {
-            self.error(errors, &[b"option `", whole, b"' is ambiguous"]);
-            return Token {
-                descriptor: None,
-                code: i32::from(b'?'),
-                value: None,
-            };
-        } else {
-            self.error(errors, &[b"unrecognized option `", whole, b"'"]);
-            return Token {
-                descriptor: None,
-                code: i32::from(b'?'),
-                value: None,
-            };
+    fn long(&mut self, text: ArgumentSuffix, errors: &mut Output) -> Token {
+        let bytes = text.bytes(&self.argv);
+        let split = bytes.iter().position(|&v| v == b'=');
+        let index = match self.match_long(&bytes[..split.unwrap_or(bytes.len())]) {
+            LongMatch::Found(index) => index,
+            LongMatch::Ambiguous => {
+                let whole = ArgumentSuffix::whole(text.argument).bytes(&self.argv);
+                self.error(errors, &[b"option `", whole, b"' is ambiguous"]);
+                return Token {
+                    descriptor: None,
+                    code: i32::from(b'?'),
+                    value: None,
+                };
+            }
+            LongMatch::Missing => {
+                let whole = ArgumentSuffix::whole(text.argument).bytes(&self.argv);
+                self.error(errors, &[b"unrecognized option `", whole, b"'"]);
+                return Token {
+                    descriptor: None,
+                    code: i32::from(b'?'),
+                    value: None,
+                };
+            }
         };
         let spec = &self.specs[index];
         let mut value = None;
@@ -868,9 +932,11 @@ impl<'a> Parser<'a> {
                     value: None,
                 };
             }
-            value = Some(text[split + 1..].to_vec());
+            value = Some(text.skip(split + 1));
         } else if spec.argument == Argument::Required {
-            if self.index == self.argv.len() {
+            value = self.next_value();
+            if value.is_none() {
+                let whole = ArgumentSuffix::whole(text.argument).bytes(&self.argv);
                 self.error(errors, &[b"option `", whole, b"' requires an argument"]);
                 return Token {
                     descriptor: None,
@@ -882,8 +948,6 @@ impl<'a> Parser<'a> {
                     value: None,
                 };
             }
-            value = Some(self.argv[self.index].clone());
-            self.index += 1;
         }
         Token {
             descriptor: Some(index),

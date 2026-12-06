@@ -15,7 +15,7 @@ const ROOM: Hash = [31; 64];
 const MISSING: Hash = [79; 64];
 const HINT: Hash = [88; 64];
 const MEMBER: ShortHash = [17; 32];
-const PROFILE: native::Profile = native::Profile::LITTLE_255;
+const PROFILE: ipc::Profile = ipc::Profile::LITTLE_255;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn during<T>(
@@ -99,7 +99,7 @@ async fn daemon(listener: UnixListener, public: PublicKey) -> Result<(), Failure
         &mut stream,
         Response::Receive {
             key: &ROOM,
-            sender: &gnunet_crypto::hash512(&public),
+            sender: &gnunet_hash::hash512(&public),
             context: &[0; 64],
             hash: head,
             epoch: head,
@@ -139,7 +139,7 @@ async fn daemon(listener: UnixListener, public: PublicKey) -> Result<(), Failure
         &mut stream,
         Response::Receive {
             key: &ROOM,
-            sender: &gnunet_crypto::hash512(&public),
+            sender: &gnunet_hash::hash512(&public),
             context: &[0; 64],
             hash: checked_request.digest(),
             epoch: head,
@@ -176,7 +176,7 @@ async fn daemon(listener: UnixListener, public: PublicKey) -> Result<(), Failure
         &mut stream,
         Response::Receive {
             key: &ROOM,
-            sender: &gnunet_crypto::hash512(&public),
+            sender: &gnunet_hash::hash512(&public),
             context: &[0; 64],
             hash: checked_hint.digest(),
             epoch: head,
@@ -207,16 +207,16 @@ async fn scenario() -> Result<(), Failure> {
     let path = scratch.0.join("s");
     let listener = UnixListener::bind(&path)?;
     let mut core = domain::Instance::new();
-    let instance = native::Instance::new();
+    let instance = ipc::Instance::new();
     let mut api = Api::<OsEntropy, 1024>::anonymous(
         &mut core,
         &instance,
         EndpointSource::unix(path),
         OsEntropy::new(),
         Limits {
-            native: native::Limits {
+            native: ipc::Limits {
                 profile: PROFILE,
-                ..native::Limits::default()
+                ..ipc::Limits::default()
             },
             operations: 4,
             automatic_epochs: false,
@@ -288,7 +288,7 @@ async fn exercise(api: &mut Api<'_, OsEntropy, 1024>) -> Result<(), Failure> {
         .await?
         {
             Progress::Written {
-                kind: native::Kind::Get,
+                kind: ipc::Kind::Get,
                 binding: Some(binding),
                 ..
             } if binding.operation() == get => {
@@ -305,7 +305,7 @@ async fn exercise(api: &mut Api<'_, OsEntropy, 1024>) -> Result<(), Failure> {
                 observed = true;
             }
             Progress::Written {
-                kind: native::Kind::Send,
+                kind: ipc::Kind::Send,
                 binding: Some(binding),
                 ..
             } => {

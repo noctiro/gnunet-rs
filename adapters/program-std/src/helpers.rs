@@ -41,6 +41,15 @@ impl<T> Target<T> {
             .map_err(|_| Error::Conflict)
     }
 }
+impl<T> Target<Option<T>> {
+    /// Move the parsed value out without cloning it, leaving the target empty.
+    ///
+    /// # Errors
+    /// Returns a conflict if the target is already borrowed.
+    pub fn take(&self) -> Result<Option<T>, Error> {
+        self.update(Option::take)
+    }
+}
 /// Filename helper outcome. The source returns OK even when expansion yields
 /// NULL; the explicit failure record must be routed by the owning PROGRAM layer.
 #[derive(Clone, Debug)]

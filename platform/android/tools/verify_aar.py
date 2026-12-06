@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 
 from sdk_profile import read_profile
-from verify_consumer import build_consumer
+from verify_consumer import FLAT_AAR, JNI_LIBRARY, MAVEN_MODULE, MAVEN_ZIP, build_consumer
 
 project, readelf, logs, output, version, *consumer = sys.argv[1:]
 project, logs, output = map(Path, (project, logs, output))
@@ -27,7 +27,7 @@ def sha256(path):
     with path.open('rb') as contents:
         return hashlib.file_digest(contents, 'sha256').hexdigest()
 
-group, artifact = 'io.github.noctiro', 'gnunet-node-android'
+group, artifact = MAVEN_MODULE.split(':')
 coordinate = f'{group}:{artifact}:{version}'
 repository = project / 'build/sdk-repository'
 version_path = repository.joinpath(*group.split('.'), artifact, version)
@@ -85,7 +85,7 @@ with zipfile.ZipFile(published_aar) as aar:
         if aar.read(f'assets/{name}') != path.read_bytes():
             raise SystemExit(f'AAR changed staged GNUnet asset: {name}')
     libraries = {name for name in aar.namelist() if name.startswith('jni/') and name.endswith('.so')}
-    expected = {f'jni/{abi}/libgnunet_node_android.so' for abi in targets}
+    expected = {f'jni/{abi}/{JNI_LIBRARY}' for abi in targets}
     if libraries != expected or 'AndroidManifest.xml' not in aar.namelist():
         raise SystemExit(f'Unexpected AAR native content: {libraries}')
     manifest = ET.fromstring(aar.read('AndroidManifest.xml'))
@@ -100,7 +100,7 @@ with zipfile.ZipFile(published_aar) as aar:
             raise SystemExit('AAR is missing current Kotlin SDK classes')
     for abi in targets:
         kind, machine = elf_targets[abi]
-        body = aar.read(f'jni/{abi}/libgnunet_node_android.so')
+        body = aar.read(f'jni/{abi}/{JNI_LIBRARY}')
         if body[:6] != b'\x7fELF' + bytes([kind, 1]) or struct.unpack_from('<HH', body, 16) != (3, machine):
             raise SystemExit(f'Wrong native ELF target: {abi}')
         if kind == 2:
@@ -128,8 +128,8 @@ with zipfile.ZipFile(published_aar) as aar:
         needed = set(re.findall(r'Shared library: \[([^]]+)\]', dynamic))
         if not needed.issubset({'libc.so', 'libdl.so', 'liblog.so', 'libm.so'}):
             raise SystemExit(f'Unhandled native runtime dependency for {abi}: {needed}')
-flat = project / 'build/gnunet-node-android.aar'
-maven_zip = project / 'build/gnunet-node-android-maven.zip'
+flat = project / 'build' / FLAT_AAR
+maven_zip = project / 'build' / MAVEN_ZIP
 shutil.copyfile(published_aar, flat)
 
 def zip_tree(archive, root, prefix):
@@ -153,7 +153,11 @@ report = {'artifact': flat.name, 'abis': list(targets), 'min_sdk': int(settings[
 receipt = project / 'build/artifact.json'
 receipt.write_text(json.dumps(report, indent=2) + '\n')
 if consumer:
-    build_consumer(receipt, settings, targets, *consumer)
+    evidence = build_consumer(receipt, settings, targets, *consumer)
+    report['consumer'] = {'path': evidence.parent.relative_to(output).as_posix(),
+                          'sha256': sha256(evidence)}
+    receipt.write_text(json.dumps(report, indent=2) + '\n')
+    print(f'Android consumer receipt: {evidence} ({report["consumer"]["sha256"]})')
 with (output / '.publish.lock').open('a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     # The receipt is published only once both named artifacts are in place.

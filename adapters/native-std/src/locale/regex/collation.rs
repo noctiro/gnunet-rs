@@ -305,10 +305,6 @@ mod tests {
     use super::{Api, Collator};
     use std::{io, rc::Rc};
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Read-only native ICU identity checks distinguish normal English root-data inheritance from substitution of an unknown language"
-    )]
     fn root_data_inheritance_does_not_substitute_unknown_language() -> io::Result<()> {
         let api = Rc::new(Api::load()?);
         let _english = Collator::open(Rc::clone(&api), c"en_US", 15)?;

@@ -12,26 +12,20 @@ use gnunet_wire::official::abd::RecordLayout;
 use std::time::Duration;
 const POLICY: &[u8] = b"abd-service-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(POLICY, key)
-        .map(|_| c.get_number(POLICY, key))
-        .transpose()?
+    Ok(c.get_optional_number(POLICY, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn bytes(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(POLICY, key)
-        .map(|_| c.get_size(POLICY, key))
-        .transpose()?
+    Ok(c.get_optional_size(POLICY, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn time(c: &Configuration, key: &[u8], default: Duration, zero: bool) -> Result<Duration, Cause> {
     let us = c
-        .get(POLICY, key)
-        .map(|_| c.get_time(POLICY, key))
-        .transpose()?
+        .get_optional_time(POLICY, key)?
         .unwrap_or(u64::try_from(default.as_micros())?);
     let value = Duration::from_micros(us);
     if (!zero && us == 0)
@@ -107,9 +101,7 @@ impl Settings {
                 label_bytes: bytes(c, b"NAMESTORE_LABEL_BYTES", n.label_bytes)?,
                 hint_bytes: bytes(c, b"NAMESTORE_HINT_BYTES", n.hint_bytes)?,
                 credit: c
-                    .get(POLICY, b"NAMESTORE_CREDIT")
-                    .map(|_| c.get_number(POLICY, b"NAMESTORE_CREDIT"))
-                    .transpose()?
+                    .get_optional_number(POLICY, b"NAMESTORE_CREDIT")?
                     .unwrap_or(n.credit),
                 retirement_grace: time(
                     c,
@@ -126,9 +118,7 @@ impl Settings {
         native.validate()?;
         let rd = gnunet_resolver_broker::Limits::default();
         let yes = |key: &[u8]| {
-            c.get(mode.section(), key)
-                .map(|_| c.get_yesno(mode.section(), key))
-                .transpose()
+            c.get_optional_yesno(mode.section(), key)
                 .map(|v| v.unwrap_or(cfg!(unix)))
         };
         Ok(Self {

@@ -1,9 +1,5 @@
 //! Signed FS result groups, independent consumer state and continuous replies.
 //! These are pure ownership models, not native encrypted-peer acceptance.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Models assert official signed-envelope/type/key/group and original local ownership facts"
-)]
 use gnunet_crypto::{gns::EdkeySecret, hash512};
 use gnunet_fs::{
     gap::{self, Entropy, NeighborSlot, PathSlot, ResultState, RouteSlot, Router, Selection},
@@ -82,21 +78,25 @@ fn reply_refused_by_one_route_preserves_other_routes_and_seen_groups() -> Result
     )?;
     let peer = router.attach([1; 32])?;
     let first = router.start_with_seen(
-        Selection::new(BlockType::UBLOCK, query)?,
-        1,
-        1,
-        32,
-        60,
+        gap::LocalQuery {
+            selection: &Selection::new(BlockType::UBLOCK, query)?,
+            tag: 1,
+            anonymity: 1,
+            priority: 32,
+            ttl_seconds: 60,
+        },
         0,
         &[],
         &mut Zero,
     )?;
     let second = router.start_with_seen(
-        Selection::new(BlockType::ANY, query)?,
-        2,
-        1,
-        32,
-        60,
+        gap::LocalQuery {
+            selection: &Selection::new(BlockType::ANY, query)?,
+            tag: 2,
+            anonymity: 1,
+            priority: 32,
+            ttl_seconds: 60,
+        },
         0,
         &[],
         &mut Zero,
@@ -169,11 +169,13 @@ fn full_width_peer_filter_uses_its_supplied_slot_and_retires_without_heap() -> R
     let supplier = router.attach([3; 32])?;
     let now = 1;
     router.start_with_seen(
-        Selection::new(BlockType::UBLOCK, [9; 64])?,
-        11,
-        1,
-        32,
-        60,
+        gap::LocalQuery {
+            selection: &Selection::new(BlockType::UBLOCK, [9; 64])?,
+            tag: 11,
+            anonymity: 1,
+            priority: 32,
+            ttl_seconds: 60,
+        },
         now,
         &[],
         &mut Zero,
@@ -424,21 +426,25 @@ fn multi_result_groups(anonymity: u32) -> Result<(), Error> {
     let ingress = router.attach([1; 32])?;
     let onward = router.attach([2; 32])?;
     let a = router.start_with_seen(
-        Selection::new(BlockType::UBLOCK, query)?,
-        101,
-        anonymity,
-        32,
-        60,
+        gap::LocalQuery {
+            selection: &Selection::new(BlockType::UBLOCK, query)?,
+            tag: 101,
+            anonymity,
+            priority: 32,
+            ttl_seconds: 60,
+        },
         0,
         &[hash512(&first)],
         &mut Zero,
     )?;
     let b = router.start_with_seen(
-        Selection::new(BlockType::ANY, query)?,
-        102,
-        anonymity,
-        32,
-        60,
+        gap::LocalQuery {
+            selection: &Selection::new(BlockType::ANY, query)?,
+            tag: 102,
+            anonymity,
+            priority: 32,
+            ttl_seconds: 60,
+        },
         0,
         &[],
         &mut Zero,

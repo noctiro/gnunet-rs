@@ -1,10 +1,12 @@
 //! Registration, framed IO and retirement of one original TRANSPORT MQ.
 use super::{
-    Epoch, Event, Fault, Protocol, Queue, QueueKey, Role, Runtime, Send, SendOutcome, bytes, encode,
+    Epoch, Event, Fault, OUTPUT_PROGRESS_BYTES, Protocol, Queue, QueueKey, Role, Runtime, Send,
+    SendOutcome, bytes, encode,
 };
 use crate::native::Address;
 use gnunet_client_host::channel::ConnectionStep;
 use gnunet_service_runtime::framing::ReadStep;
+use gnunet_unix_communicator::{ADDRESS_PREFIX, NETWORK_LOOPBACK};
 use gnunet_wire::official::communicator::{Characteristics, Request, Response};
 use std::{
     io,
@@ -69,11 +71,11 @@ impl<'id> Runtime<'id> {
                 position += 1;
             }
         }
-        if let Some(input) = self.input.take() {
+        if let Some(bytes) = self.receive.retire() {
             observe(Event::InputRetired {
                 epoch: self.epoch,
                 socket: self.socket_epoch,
-                bytes: input.packet.len(),
+                bytes,
             });
         }
         self.statistics.transport_failures = self
@@ -163,13 +165,13 @@ impl<'id> Runtime<'id> {
             let a = encode(Request::Register {
                 characteristics: Characteristics::Reliable,
                 can_burst: false,
-                prefix: b"unix",
+                prefix: ADDRESS_PREFIX,
             })?;
             let address = self.next_address.checked_add(1).ok_or(Protocol::Overflow)?;
             let b = encode(Request::AddAddress {
                 id: address,
                 validity: u64::MAX,
-                network: 1,
+                network: NETWORK_LOOPBACK,
                 address: &self.uri,
             })?;
             let bound = self.operation(now)?;
@@ -298,7 +300,7 @@ impl<'id> Runtime<'id> {
             return Ok(false);
         };
         let response = Response::decode(frame)?;
-        if !matches!(response, Response::Received(..)) && !self.room(3, 131070) {
+        if !matches!(response, Response::Received(..)) && !self.room(3, OUTPUT_PROGRESS_BYTES) {
             return Ok(false);
         }
         match response {

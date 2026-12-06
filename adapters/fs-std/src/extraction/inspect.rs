@@ -38,17 +38,21 @@ impl ExtractedObject {
     /// Actual retained Rust storage for this result, excluding allocator/RSS
     /// overhead and the independent provider workspace.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
+        std::mem::size_of::<Self>()
+            .checked_add(self.heap_bytes()?)
+            .ok_or(Error::Limit)
+    }
+    pub(crate) fn heap_bytes(&self) -> Result<usize, Error> {
+        self.keyword_bytes()?
+            .checked_add(self.relative.capacity())
+            .and_then(|n| n.checked_add(self.metadata.capacity()))
+            .ok_or(Error::Limit)
+    }
+    pub(crate) fn keyword_bytes(&self) -> Result<usize, Error> {
         self.keywords.iter().try_fold(
-            std::mem::size_of::<Self>()
-                .checked_add(self.relative.capacity())
-                .and_then(|n| n.checked_add(self.metadata.capacity()))
-                .and_then(|n| {
-                    n.checked_add(
-                        self.keywords
-                            .capacity()
-                            .checked_mul(std::mem::size_of::<Vec<u8>>())?,
-                    )
-                })
+            self.keywords
+                .capacity()
+                .checked_mul(std::mem::size_of::<Vec<u8>>())
                 .ok_or(Error::Limit)?,
             |n, term| n.checked_add(term.capacity()).ok_or(Error::Limit),
         )
@@ -70,6 +74,36 @@ pub struct InspectionReport {
     pub metadata_bytes: u64,
     /// Actual automatic terms generated, including each object's own terms.
     pub keywords: u64,
+}
+impl InspectionReport {
+    pub(super) fn record(&mut self, object: &ExtractedObject, limits: Limits) -> Result<(), Error> {
+        *self = Self {
+            objects: self.objects.checked_add(1).ok_or(Error::Policy)?,
+            files: self
+                .files
+                .checked_add(u64::from(!object.directory))
+                .ok_or(Error::Policy)?,
+            directories: self
+                .directories
+                .checked_add(u64::from(object.directory))
+                .ok_or(Error::Policy)?,
+            source_bytes: self
+                .source_bytes
+                .checked_add(object.source_bytes)
+                .filter(|n| *n <= limits.max_source_bytes)
+                .ok_or(Error::Policy)?,
+            metadata_bytes: self
+                .metadata_bytes
+                .checked_add(object.metadata.len() as u64)
+                .filter(|n| *n <= limits.max_total_metadata_bytes)
+                .ok_or(Error::Policy)?,
+            keywords: self
+                .keywords
+                .checked_add(object.keywords.len() as u64)
+                .ok_or(Error::Policy)?,
+        };
+        Ok(())
+    }
 }
 /// Original extraction/sink/provider-close cause with the actual completed prefix.
 #[derive(Debug)]
@@ -123,7 +157,7 @@ fn emit<C: FnMut(Progress) -> Control>(
     limits: Limits,
     report: &mut InspectionReport,
     sink: &mut Sink<
-        impl FnMut(ExtractedObject) -> Result<(), Error>,
+        impl FnMut(ExtractedObject, source::Stamp) -> Result<(), Error>,
         impl FnMut(InspectionEvent<'_>) -> Result<(), Error>,
     >,
 ) -> Result<(), Error> {
@@ -133,21 +167,11 @@ fn emit<C: FnMut(Progress) -> Control>(
         relative,
         directory,
     })?;
-    let maximum = extractor
-        .policy
-        .max_metadata_bytes
-        .min(limits.max_metadata_bytes)
-        .min(limits.max_retained_metadata_bytes);
+    let maximum = limits.object_metadata_bytes(extractor.policy);
     let base = if directory {
         let item = gnunet_fs::directory::MIME_ITEM;
         encode_values(
-            &[Value {
-                kind: item.kind,
-                format: item.format,
-                data: copy(item.data)?,
-                plugin: item.plugin.map(copy).transpose()?,
-                mime: item.mime.map(copy).transpose()?,
-            }],
+            &[Value::copy(item)?],
             Policy {
                 max_metadata_bytes: maximum,
                 ..extractor.policy
@@ -156,15 +180,8 @@ fn emit<C: FnMut(Progress) -> Control>(
     } else {
         Vec::new()
     };
-    let object = extractor.extract_one(file, relative, directory, &base, maximum)?;
-    let keywords = if !extractor.policy.extract {
-        Vec::new()
-    } else {
-        match object.query_terms {
-            Some(terms) => terms,
-            None => terms(&object.wire, extractor.policy)?,
-        }
-    };
+    let mut object = extractor.extract_one(file, relative, directory, &base, maximum)?;
+    let keywords = object.take_keywords(extractor.policy)?;
     if source::stamp(file).map_err(source_error)? != original {
         return Err(Error::SourceChanged);
     }
@@ -187,33 +204,8 @@ fn emit<C: FnMut(Progress) -> Control>(
         budget.add(owned)?;
         budget.replace(owned, 0)?;
     }
-    let next = InspectionReport {
-        objects: report.objects.checked_add(1).ok_or(Error::Policy)?,
-        files: report
-            .files
-            .checked_add(u64::from(!directory))
-            .ok_or(Error::Policy)?,
-        directories: report
-            .directories
-            .checked_add(u64::from(directory))
-            .ok_or(Error::Policy)?,
-        source_bytes: report
-            .source_bytes
-            .checked_add(object.source_bytes)
-            .filter(|n| *n <= limits.max_source_bytes)
-            .ok_or(Error::Policy)?,
-        metadata_bytes: report
-            .metadata_bytes
-            .checked_add(object.metadata.len() as u64)
-            .filter(|n| *n <= limits.max_total_metadata_bytes)
-            .ok_or(Error::Policy)?,
-        keywords: report
-            .keywords
-            .checked_add(object.keywords.len() as u64)
-            .ok_or(Error::Policy)?,
-    };
-    *report = next;
-    (sink.visit)(object)?;
+    report.record(&object, limits)?;
+    (sink.visit)(object, original)?;
     extractor.context.check()?;
     if source::stamp(file).map_err(source_error)? != original {
         return Err(Error::SourceChanged);
@@ -246,10 +238,36 @@ pub fn inspect_with_metadata(
 pub fn inspect_observed(
     input: &Path,
     limits: Limits,
+    policy: Policy,
+    metadata: MetadataSettings,
+    control: impl FnMut(Progress) -> Control,
+    mut visit: impl FnMut(ExtractedObject) -> Result<(), Error>,
+    observe: impl FnMut(InspectionEvent<'_>) -> Result<(), Error>,
+) -> Result<InspectionReport, Box<InspectionFailure>> {
+    inspect_bound(
+        InspectionInput::Named(input),
+        limits,
+        policy,
+        metadata,
+        control,
+        |object, _| visit(object),
+        observe,
+    )
+}
+
+pub(crate) enum InspectionInput<'a> {
+    Named(&'a Path),
+    #[cfg(feature = "network")]
+    Selected(&'a source::Selected),
+}
+
+pub(super) fn inspect_bound(
+    input: InspectionInput<'_>,
+    limits: Limits,
     mut policy: Policy,
     metadata: MetadataSettings,
     control: impl FnMut(Progress) -> Control,
-    visit: impl FnMut(ExtractedObject) -> Result<(), Error>,
+    visit: impl FnMut(ExtractedObject, source::Stamp) -> Result<(), Error>,
     observe: impl FnMut(InspectionEvent<'_>) -> Result<(), Error>,
 ) -> Result<InspectionReport, Box<InspectionFailure>> {
     let mut sink = Sink { visit, observe };
@@ -270,24 +288,25 @@ pub fn inspect_observed(
             }),
         };
         context.check()?;
-        let mut extractor = Extractor::new(input, policy, limits, &context, &metadata)?;
-        let selected_file = if input.file_name().is_none() {
-            InputDir::open(input)?.descriptor().try_clone()?
-        } else {
-            source::open_source(input)?
+        let named;
+        let selected = match input {
+            InspectionInput::Named(path) => {
+                named = source::Selected::open(path)?;
+                &named
+            }
+            #[cfg(feature = "network")]
+            InspectionInput::Selected(selected) => selected,
         };
-        let selected = source::stamp(&selected_file).map_err(source_error)?;
+        selected.verify()?;
+        let mut extractor = Extractor::new(selected.path(), policy, limits, &context, &metadata)?;
         extractor.manual = metadata.manual();
         extractor.provider = metadata.open(&context, policy, limits.max_file_bytes)?;
         let result = (|| -> Result<(), Error> {
-            if selected.kind == Kind::File {
-                let file = selected_file;
-                if source::stamp(&file).map_err(source_error)? != selected {
-                    return Err(source_error(source::SourceError::Changed));
-                }
+            selected.verify()?;
+            if selected.stamp().kind == Kind::File {
                 return emit(
                     &mut extractor,
-                    &file,
+                    selected.descriptor(),
                     Path::new(""),
                     false,
                     limits,
@@ -296,11 +315,8 @@ pub fn inspect_observed(
                 );
             }
             let cap = limits.tree;
-            let directory = InputDir::from_file(selected_file).map_err(source_error)?;
-            let original = source::stamp(directory.descriptor()).map_err(source_error)?;
-            if original != selected {
-                return Err(source_error(source::SourceError::Changed));
-            }
+            let directory = InputDir::from_descriptor(selected.descriptor())?;
+            let original = selected.stamp();
             let frames = cap.max_depth.checked_add(1).ok_or(Error::Policy)?;
             let fixed = frames
                 .checked_mul(std::mem::size_of::<Frame>())
@@ -430,7 +446,10 @@ pub fn inspect_observed(
             }
             Ok(())
         })();
-        metadata::finish(extractor.provider.take(), result)?;
+        metadata::finish(
+            extractor.provider.take(),
+            result.and_then(|()| selected.verify().map_err(source_error)),
+        )?;
         (sink.observe)(InspectionEvent::Complete)
     })();
     outcome

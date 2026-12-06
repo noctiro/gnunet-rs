@@ -1,8 +1,7 @@
 //! One original nonblocking byte stream driven by a bounded TCP session turn.
 use crate::session::{Effect, Phase, ResultKind, Session, Ticket, Time, WriteResult};
 use core::{fmt, num::NonZeroUsize};
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 
 /// Observation from one nonblocking native read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -385,7 +384,7 @@ mod tests {
         wire,
     };
     use core::cell::{Cell, RefCell};
-    use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_eddsa::EddsaPrivateKey;
     use gnunet_session_crypto::exchange::EcdheSecret;
     use std::{vec, vec::Vec};
 
@@ -478,10 +477,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert original session and native observations"
-    )]
     fn preserves_a_replay_blocked_suffix_and_partial_ciphertext() -> Result<(), PumpError<Error>> {
         let mut random = Random(7);
         let mut peer_scope = Scope::new();

@@ -6,6 +6,10 @@ Public Rust interfaces for PROGRAM, GETOPT, logging and daemon lifecycle.
 
 `program::prepare` returns explicit prepared/main authority or an early stop.
 A positive legacy parse index after log setup failure is not main authority.
+PROGRAM, SERVICE and DAEMON preparation take a `program::PreparationIo` with
+the logger, shared clock and output writers for that startup. Use
+`PreparationIo::stdio` for installed entry points or `PreparationIo::new` to
+provide writers when embedding.
 Arguments and config values preserve OS/raw byte strings. The preparation order,
 GNUNET_ARGS handling, provided/loaded config cases, ARM.CONFIG, help/version,
 main_without_scheduler and conf_and_options return/mutation behavior follow the

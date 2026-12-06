@@ -64,6 +64,12 @@ impl Element {
     pub const fn key(&self) -> Key {
         self.key
     }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_key(mut self, key: Key) -> Self {
+        self.key = key;
+        self
+    }
 }
 /// Explicit per-set/operation content resources.
 #[derive(Clone, Copy, Debug)]

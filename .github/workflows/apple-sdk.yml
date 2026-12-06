@@ -1,0 +1,170 @@
+name: Apple native SDK
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+  GNUNET_APPLE_BUILD_JOBS: '2'
+
+jobs:
+  package:
+    name: Build the Apple Swift package archive
+    runs-on: macos-15
+    timeout-minutes: 60
+    outputs:
+      archive: ${{ steps.artifact.outputs.artifact-id }}
+      filename: ${{ steps.sdk.outputs.filename }}
+      gns-archive: ${{ steps.gns-artifact.outputs.artifact-id }}
+      gns-filename: ${{ steps.gns-sdk.outputs.filename }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Package the standalone Swift GNS client
+        id: gns-sdk
+        shell: bash
+        run: |
+          archive=$(sh platform/apple/build-sdk.sh --gns-client --archive)
+          test -s "$archive"
+          printf 'path=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+          printf 'filename=%s\n' "${archive##*/}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: gns-artifact
+        with:
+          path: ${{ steps.gns-sdk.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Read the Apple SDK Rust targets
+        id: targets
+        shell: bash
+        run: |
+          targets=$(sh platform/apple/build-sdk.sh --all-platforms --rust-targets)
+          printf 'targets=%s\n' "$(paste -sd, - <<< "$targets")" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ steps.targets.outputs.targets }}
+      - name: Package the device and simulator libraries
+        id: sdk
+        shell: bash
+        run: |
+          mkdir -p target/ci/node-sdk-apple
+          if ! archive=$(sh platform/apple/build-sdk.sh --all-platforms --archive \
+            2>target/ci/node-sdk-apple/package.log); then
+            cat target/ci/node-sdk-apple/package.log >&2
+            exit 1
+          fi
+          test -s "$archive"
+          printf 'path=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+          printf 'filename=%s\n' "${archive##*/}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: artifact
+        with:
+          path: ${{ steps.sdk.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: node-sdk-apple-package-log
+          path: target/ci/node-sdk-apple/package.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  consumer:
+    name: Verify the distributed Apple SDK (${{ matrix.name }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iPhone and iPad
+            id: ios
+            family: ios
+            runner: macos-15
+            probes: '--run-simulator --install-missing-simulator-runtimes'
+          - name: Apple Vision Pro
+            id: visionos
+            family: visionos
+            runner: macos-15
+            probes: '--run-simulator --install-missing-simulator-runtimes'
+          - name: Apple TV
+            id: tvos
+            family: tvos
+            runner: macos-15
+            probes: '--run-simulator --install-missing-simulator-runtimes'
+          - name: Apple Watch
+            id: watchos
+            family: watchos
+            runner: macos-15
+            probes: '--run-simulator --install-missing-simulator-runtimes'
+          - name: Mac (Apple silicon)
+            id: mac-arm64
+            family: mac
+            runner: macos-15
+            probes: '--native-only'
+          - name: Mac (Intel)
+            id: mac-x86_64
+            family: mac
+            runner: macos-15-intel
+            probes: '--native-only'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ matrix.family == 'watchos' && needs.package.outputs.gns-archive || needs.package.outputs.archive }}
+          path: ${{ runner.temp }}/gnunet-apple
+          skip-decompress: true
+      - name: Link archive consumers and run node and GNS probes
+        shell: bash
+        env:
+          SDK_ARCHIVE: ${{ matrix.family == 'watchos' && needs.package.outputs.gns-filename || needs.package.outputs.filename }}
+          FAMILY: ${{ matrix.family }}
+          PROBES: ${{ matrix.probes }}
+        run: |
+          output=target/apple/consumer-ci
+          read -r -a probes <<< "$PROBES"
+          bash tools/ci/sdk-consumers/apple/verify.sh "$RUNNER_TEMP/gnunet-apple/$SDK_ARCHIVE" \
+            --family "$FAMILY" "${probes[@]}" --output "$output"
+      - name: Test the standalone GNS client from the archive
+        if: matrix.id == 'watchos'
+        run: >-
+          swift test --jobs "$GNUNET_APPLE_BUILD_JOBS"
+          --package-path target/apple/consumer-ci/GNUnetGNSClient
+          --scratch-path target/apple/consumer-ci/gns-client-tests
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apple-sdk-consumer-evidence-${{ matrix.id }}
+          path: |
+            target/apple/consumer-ci/consumer.json
+            target/apple/consumer-ci/xcode.txt
+            target/apple/consumer-ci/links
+            target/apple/consumer-ci/simulator
+            target/apple/consumer-ci/native
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: apple-sdk-consumer-logs-${{ matrix.id }}
+          path: |
+            target/apple/consumer-ci/links
+            target/apple/consumer-ci/simulator
+            target/apple/consumer-ci/native
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Record the published consumer receipt digest
+        shell: bash
+        run: |
+          receipt=$(shasum -a 256 < target/apple/consumer-ci/consumer.json)
+          printf 'Apple SDK consumer receipt SHA-256: `%s`\n' "${receipt%% *}" >> "$GITHUB_STEP_SUMMARY"

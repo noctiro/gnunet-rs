@@ -5,22 +5,37 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+bootstrap = ["dep:gnunet-config", "dep:gnunet-hello", "dep:gnunet-native"]
+service = ["dep:gnunet-hash", "dep:gnunet-native", "dep:tokio"]
+sqlite = ["service", "dep:gnunet-sqlite-host", "dep:rusqlite"]
+
 [dependencies]
-gnunet-config.workspace = true
-gnunet-hello = { workspace = true, features = ["alloc"] }
+gnunet-config = { workspace = true, optional = true }
+gnunet-hash = { workspace = true, optional = true }
+gnunet-hello = { workspace = true, optional = true, features = ["alloc"] }
+gnunet-native = { workspace = true, optional = true }
 gnunet-peerstore = { workspace = true, features = ["alloc"] }
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime.workspace = true
+gnunet-sqlite-host = { workspace = true, optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-getrandom.workspace = true
-gnunet-native.workspace = true
-sha2.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }
+rusqlite = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["time", "sync"] }
 
 [dev-dependencies]
-gnunet-crypto.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+gnunet-eddsa.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+
+[[test]]
+name = "bootstrap"
+required-features = ["bootstrap", "service"]
+
+[[test]]
+name = "service"
+required-features = ["service"]
 
 [lints]
 workspace = true

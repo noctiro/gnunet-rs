@@ -549,6 +549,25 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
         source: T,
         output: &mut [u8],
     ) -> Result<(SendOperation<'a, T>, usize), Rejected<T>> {
+        self.request_send_with_reservation(peer, priority, deadline, source, output, |_| Ok(()))
+    }
+
+    /// Admit a request after the host reserves backing for its selected send slot.
+    /// The slot passed to `reserve` is a table coordinate, not an operation ID.
+    /// Reserve storage only; the host installs the source after admission succeeds.
+    ///
+    /// # Errors
+    /// A refusal returns the original source without advancing the peer's wire
+    /// request frontier, consuming the slot, or encoding output.
+    pub fn request_send_with_reservation<T: AsRef<[u8]>>(
+        &mut self,
+        peer: Peer<'a>,
+        priority: u32,
+        deadline: u64,
+        source: T,
+        output: &mut [u8],
+        reserve: impl FnOnce(SendSlot) -> Result<(), Error>,
+    ) -> Result<(SendOperation<'a, T>, usize), Rejected<T>> {
         if output.len() < SEND_REQUEST_LEN {
             return Err(Rejected {
                 value: source,
@@ -560,9 +579,10 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
             let local = self.last_identity;
             let live = self.peers.live_mut(peer_allocation).ok_or(Error::Stale)?;
             let serial = live.next_request()?;
-            let (allocation, len) = self.sends.admit(|| {
+            let (allocation, len) = self.sends.admit(|slot| {
                 let messages = Self::validate_send(local, peer.identity(), source.as_ref())?;
                 let size = u16::try_from(messages.bytes().len()).map_err(|_| Error::TooLarge)?;
+                reserve(slot)?;
                 let len = Request::SendRequest {
                     peer: peer.identity(),
                     priority,

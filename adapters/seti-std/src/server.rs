@@ -1,7 +1,6 @@
 //! Actual accepted MQ ownership and fair SETI/CADET service coordination.
 mod peer;
 use gnunet_cadet_host as cadet;
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
@@ -10,6 +9,7 @@ use gnunet_service_runtime::{
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_seti::{self as core, Dispatch, Request};
+use gnunet_types::Entropy;
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::FrameBuffer;
 use std::{

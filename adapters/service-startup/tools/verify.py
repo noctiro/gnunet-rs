@@ -18,8 +18,8 @@ from _common import local_snapshot, require_disjoint_output, sha, unchanged, nor
 TOOLS = pathlib.Path(__file__).resolve().parents[3] / "tools"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 
 RUST_CHECKS = [
     'unix::capture::tests::native_hex_prefix_and_full_unsigned_profiles_are_distinct',
@@ -113,7 +113,7 @@ def main():
     (output / 'metadata.stdout').write_bytes(meta_run.stdout)
     (output / 'metadata.stderr').write_bytes(meta_run.stderr)
     def tooling_inputs():
-        return {str(path): sha(path) for path in [TOOLS / 'cargo_artifacts.py', TOOLS / 'rust_toolchain.py', TOOLS.parent / 'rust-toolchain.toml']}
+        return {str(path): sha(path) for path in [ARTIFACTS_SOURCE, TOOLCHAIN_SOURCE, TOOLS.parent / 'rust-toolchain.toml']}
     selected, inputs = local_snapshot(metadata, package, tools)
     inputs.update(tooling_inputs())
     if selected['name'] != 'gnunet-service-startup':

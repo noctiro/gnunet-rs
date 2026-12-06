@@ -9,7 +9,8 @@ use gnunet_datastore::backend::{
 use gnunet_datastore_host::backend::{self, Store};
 use gnunet_fs::content::BlockKey;
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::{AbsoluteTime, datastore::MAX_VALUE_BYTES};
+pub use gnunet_wire::official::fs::OnDemand;
+use gnunet_wire::official::{AbsoluteTime, FrameBuffer, OwnedFrame, datastore::MAX_VALUE_BYTES};
 mod filename;
 mod source;
 use filename::Filename;
@@ -143,41 +144,6 @@ impl From<backend::Error> for Error {
     }
 }
 
-/// Official FS_ONDEMAND value, independent of a datastore DataMessage header.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OnDemand {
-    /// SHA-512 over the complete original plaintext file.
-    pub file_id: [u8; 64],
-    /// Original plaintext byte offset in network byte order on disk/the wire.
-    pub offset: u64,
-}
-impl OnDemand {
-    /// Exact public value length (`block_fs.h:OnDemandBlock`).
-    pub const BYTES: usize = 72;
-    /// Parse only an exact public value; trailing or truncated bytes are refused.
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != Self::BYTES {
-            return Err(Error::MalformedRecord);
-        }
-        let mut file_id = [0; 64];
-        file_id.copy_from_slice(&bytes[..64]);
-        let mut offset = [0; 8];
-        offset.copy_from_slice(&bytes[64..]);
-        Ok(Self {
-            file_id,
-            offset: u64::from_be_bytes(offset),
-        })
-    }
-    /// Write exactly the public body; no Rust storage marker is added.
-    #[must_use]
-    pub fn encode(self) -> [u8; Self::BYTES] {
-        let mut bytes = [0; Self::BYTES];
-        bytes[..64].copy_from_slice(&self.file_id);
-        bytes[64..].copy_from_slice(&self.offset.to_be_bytes());
-        bytes
-    }
-}
-
 /// Actual registration validation used for this source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Verification {
@@ -252,6 +218,31 @@ impl Resolved<'_> {
     #[must_use]
     pub const fn source(&self) -> OnDemand {
         self.source
+    }
+}
+
+// The query is computed from these exact bytes by the index read. Only the
+// final envelope owner can consume the immutable allocation.
+pub(crate) struct ResolvedBlock {
+    frame: OwnedFrame,
+    query: [u8; 64],
+}
+
+impl ResolvedBlock {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.frame.bytes()
+    }
+
+    pub(crate) const fn query(&self) -> &[u8; 64] {
+        &self.query
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.frame.retained_bytes()
+    }
+
+    pub(crate) fn into_frame(self) -> OwnedFrame {
+        self.frame
     }
 }
 /// Bounded registrations over one private, fenced, single-writer Rust WAL store.
@@ -530,27 +521,26 @@ impl Index {
         record: &[u8],
         output: &'a mut [u8],
     ) -> Result<Resolved<'a>, Error> {
+        let record = OnDemand::decode(record).map_err(|_| Error::MalformedRecord)?;
         self.open_block(record)?.write(query, output)
     }
 
     pub(crate) fn resolve_owned(
         &mut self,
         query: &[u8; 64],
-        record: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+        record: OnDemand,
+        headroom: usize,
+    ) -> Result<ResolvedBlock, Error> {
         let block = self.open_block(record)?;
-        let length = block.encoded_len();
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| ProtocolError::Capacity)?;
-        bytes.resize(length, 0);
-        block.write(query, &mut bytes)?;
-        Ok(bytes)
+        let mut frame = FrameBuffer::zeroed(block.encoded_len(), headroom)?;
+        let query = block.write(query, frame.bytes_mut())?.key().query;
+        Ok(ResolvedBlock {
+            frame: frame.freeze(),
+            query,
+        })
     }
 
-    fn open_block(&mut self, record: &[u8]) -> Result<source::Block, Error> {
-        let record = OnDemand::decode(record)?;
+    fn open_block(&mut self, record: OnDemand) -> Result<source::Block, Error> {
         self.store.check_ready()?;
         let position = self
             .entries

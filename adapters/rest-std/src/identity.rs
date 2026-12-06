@@ -2,18 +2,13 @@ use crate::{
     Context, Error, OwnedRequest, Response,
     output::{Json, decoded, parse, service},
 };
-use gnunet_identity_client_host::{Client, KeyType, Outcome, Progress, SecretKey};
+use gnunet_identity_client_host::{Client, Outcome, Progress, SecretKey};
+use gnunet_native::entropy::NativeEntropy;
 use gnunet_rest::route::Endpoint;
 use gnunet_types::Error as Fault;
 use std::future::poll_fn;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
-struct Entropy;
-impl gnunet_crypto::Entropy for Entropy {
-    fn fill(&mut self, out: &mut [u8]) -> Result<(), Fault> {
-        getrandom::fill(out).map_err(|_| Fault::NotReady)
-    }
-}
 impl<I: gnunet_dns::Idna> Context<'_, I> {
     pub(crate) async fn identity(
         &self,
@@ -40,7 +35,12 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                 gnunet_rest::text::decode(&text, &mut *raw)?;
                 SecretKey::new(*raw)?
             } else {
-                SecretKey::generate(kind, &mut Entropy)?
+                let mut entropy = NativeEntropy::default();
+                SecretKey::generate(kind, &mut entropy).map_err(|error| {
+                    entropy
+                        .take_error()
+                        .map_or(Error::Core(error), Error::Entropy)
+                })?
             };
             let mut client = Client::new(
                 self.instances.identity,
@@ -78,13 +78,10 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                 .egos()
                 .find(|e| e.name().eq_ignore_ascii_case(user.as_slice()))
                 .ok_or_else(|| service(200))?;
-            if ego.secret().view()?.key_type() != KeyType::Eddsa {
-                return Err(service(200));
-            }
-            let mut seed = Zeroizing::new([0u8; 32]);
-            seed.copy_from_slice(&ego.secret().expose_serialized()[4..]);
-            let key = gnunet_crypto::EddsaPrivateKey::from_seed(*seed);
-            let signature = key.sign_raw(&data);
+            let signature = ego
+                .secret()
+                .sign_raw_eddsa(&data)
+                .ok_or_else(|| service(200))?;
             let mut encoded = [0u8; 86];
             let length =
                 gnunet_rest::base64::encode(signature.as_bytes(), &mut encoded, true, false)?;
@@ -200,5 +197,29 @@ async fn id_result<'id>(
             Progress::WaitDeadline => return Err(Error::Deadline),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gnunet_native::entropy::ProviderError;
+
+    #[test]
+    fn entropy_failure_keeps_provider_source_and_public_http_response() -> Result<(), Error> {
+        let cause = ProviderError::UNSUPPORTED;
+        let error = Error::Entropy(cause);
+        assert_eq!(
+            std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<ProviderError>()),
+            Some(&cause)
+        );
+        let response = crate::http::error_response(&error, Some(Endpoint::IdentityCreate), 128)?;
+        assert_eq!(response.status, 502);
+        assert_eq!(
+            &*response.body,
+            br#"{"error":"Original service operation failed","error_code":101}"#
+        );
+        Ok(())
     }
 }

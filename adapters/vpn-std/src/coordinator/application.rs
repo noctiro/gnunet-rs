@@ -27,6 +27,15 @@ pub enum Command {
     Closed,
 }
 
+/// Whether a native route receipt may activate the current provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteSettlement {
+    /// The original operation's result was recorded.
+    Recorded,
+    /// A successful late install remains a native cleanup obligation only.
+    Retired,
+}
+
 /// One complete immutable raw IP packet given to the application.
 pub struct Packet {
     request: PacketRequest,
@@ -197,6 +206,14 @@ impl<P, R> Stage<P, R> {
     fn pending(&self) -> bool {
         matches!(self, Self::Pending(_))
     }
+
+    fn check_claimed(&self) -> io::Result<()> {
+        match self {
+            Self::Claimed => Ok(()),
+            Self::Cancelled => Err(io::ErrorKind::Interrupted.into()),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
 }
 
 impl<Q: Copy, P, R> Slot<Q, P, R> {
@@ -297,6 +314,40 @@ impl Controller {
         command
     }
 
+    /// Check the original claim just before submitting its native operation.
+    /// This does not consume the claim or replace its native completion. A
+    /// claimed removal can still run after cancellation or deadline expiry.
+    ///
+    /// # Errors
+    /// Returns an error for an expired, cancelled, fenced or unmatched claim.
+    pub fn check_submission(&self, id: RequestId) -> io::Result<()> {
+        let state = self.0.lock();
+        state.live()?;
+        let deadline = if let Some(slot) = state.route.as_ref().filter(|slot| slot.request.id == id)
+        {
+            if slot.request.action == RouteAction::Remove
+                && matches!(slot.stage, Stage::Claimed | Stage::Cancelled)
+            {
+                return Ok(());
+            }
+            slot.stage.check_claimed()?;
+            if state.packets_fenced {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            slot.request.deadline
+        } else if let Some(slot) = state.write.as_ref().filter(|slot| slot.request.id == id) {
+            slot.stage.check_claimed()?;
+            state.forwarding().map_err(|_| io::ErrorKind::Interrupted)?;
+            slot.request.deadline
+        } else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if deadline <= tokio::time::Instant::now() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
     /// Submit one whole raw IP packet from the original system source.
     /// WouldBlock leaves the packet with the application. No source admits
     /// packets before the complete route plan is confirmed installed.
@@ -314,7 +365,7 @@ impl Controller {
     /// Record the result from the original platform settings operation.
     /// A retired claim may still report its result to settle route knowledge.
     /// Failure to match a claim grants no authority to change another route.
-    pub fn complete_route(&self, result: RouteCompletion) -> io::Result<()> {
+    pub fn complete_route(&self, result: RouteCompletion) -> io::Result<RouteSettlement> {
         self.finish_route(result.id, |_, _| Ok(RouteReceipt::plain(result.outcome)))
     }
 
@@ -322,9 +373,10 @@ impl Controller {
         &self,
         id: RequestId,
         receipt: impl FnOnce(RouteRequest, bool) -> io::Result<RouteReceipt>,
-    ) -> io::Result<()> {
+    ) -> io::Result<RouteSettlement> {
         let mut state = self.0.lock();
         state.live()?;
+        let fenced = state.packets_fenced;
         let slot = state
             .route
             .as_mut()
@@ -334,17 +386,45 @@ impl Controller {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let cancelled = matches!(slot.stage, Stage::Cancelled);
-        let receipt = receipt(slot.request, !cancelled)?;
-        let routes = match (slot.request.action, &receipt.outcome) {
-            (RouteAction::Install, RouteOutcome::Installed) => Routes::Installed,
-            (RouteAction::Remove, RouteOutcome::Removed) => Routes::Absent,
-            (_, RouteOutcome::Failed { routes_absent, .. }) => {
-                if *routes_absent {
-                    Routes::Absent
-                } else {
-                    Routes::Unknown
-                }
+        let refusal = if slot.request.action != RouteAction::Install {
+            None
+        } else if fenced || cancelled {
+            Some(io::ErrorKind::Interrupted)
+        } else if slot.request.deadline <= tokio::time::Instant::now() {
+            Some(io::ErrorKind::TimedOut)
+        } else {
+            None
+        };
+        let receipt = receipt(slot.request, !cancelled && refusal.is_none())?;
+        let (receipt, routes, settlement) = match (slot.request.action, &receipt.outcome, refusal) {
+            (RouteAction::Install, RouteOutcome::Installed, Some(error)) => (
+                RouteReceipt::plain(RouteOutcome::Failed {
+                    error: error.into(),
+                    routes_absent: false,
+                }),
+                Routes::Unknown,
+                RouteSettlement::Retired,
+            ),
+            (RouteAction::Install, RouteOutcome::Installed, None) => {
+                (receipt, Routes::Installed, RouteSettlement::Recorded)
             }
+            (RouteAction::Remove, RouteOutcome::Removed, _)
+            | (
+                _,
+                RouteOutcome::Failed {
+                    routes_absent: true,
+                    ..
+                },
+                _,
+            ) => (receipt, Routes::Absent, RouteSettlement::Recorded),
+            (
+                _,
+                RouteOutcome::Failed {
+                    routes_absent: false,
+                    ..
+                },
+                _,
+            ) => (receipt, Routes::Unknown, RouteSettlement::Recorded),
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
         if cancelled {
@@ -356,7 +436,7 @@ impl Controller {
         let waker = state.waker.take();
         drop(state);
         wake(waker);
-        Ok(())
+        Ok(settlement)
     }
 
     /// Record the outcome of the exact immutable packet claimed by the app.

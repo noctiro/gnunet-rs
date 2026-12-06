@@ -1,4 +1,4 @@
-//! Original application frame cursor while PILS and the session advance.
+//! Bounded application frame input for one session.
 use super::Wait;
 use crate::{Bounds, Error};
 use gnunet_service_runtime::{

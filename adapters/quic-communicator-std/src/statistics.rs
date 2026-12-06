@@ -1,7 +1,7 @@
 //! Source-independent app publisher port. No statistics/IPC dependency in runtime.
 pub use crate::{
+    Profile,
     metrics::{HTTP3_NAME, Metrics, RAW_NAME},
-    tls::Profile,
 };
 pub use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
 pub use gnunet_service_runtime::clock::RuntimeClock;

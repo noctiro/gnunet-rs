@@ -1,8 +1,4 @@
 //! Local DHT IPC boundaries, distinct from block/path validation.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible regressions assert independent protocol bytes and original-owner transitions."
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,

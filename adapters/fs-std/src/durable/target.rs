@@ -4,37 +4,46 @@ use super::{
     model::{EntryBinding, Event, TempFact},
     task::{Session, lock},
 };
-use crate::network::tree_download::{
-    TreeDownloadOptions, TreeDownloadProgress, driver, inline::InlineBlocks, paths::Job,
+use crate::network::{DownloadRequest, tree_download::{TreeDownloadProgress, driver, namespace, paths::Job}};
+use crate::output::{
+    FileInput, FileTarget, LocalFile, OutputBinding, OutputObservation, RevalidationWork,
+    TempRecord, TemporaryNames,
 };
-use crate::output::{OutputObservation, TempRecord, TemporaryNames};
 use crate::search::proof::NamespaceProof;
 use crate::{
     Buffers, CommitStage, Control, Error, FileIdentity, OWNER_MARKER_NAME, OutputDir, ReadFile,
     Repository,
 };
-use gnunet_client_host::EndpointSource;
 use gnunet_fs::{
-    Content, Namespace,
+    Content,
     directory::{VerifiedDirectory, walk},
 };
-use gnunet_types::AbsoluteTime;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
+    path::Path,
     sync::Mutex,
 };
 
 pub(super) struct Target<'a> {
     state: &'a Mutex<Session>,
     output: &'a mut OutputDir,
+    cache: &'a mut Repository,
+    relative: &'a Path,
     visited: BTreeSet<[u8; 64]>,
 }
 impl<'a> Target<'a> {
-    pub fn new(state: &'a Mutex<Session>, output: &'a mut OutputDir) -> Self {
+    pub fn new(
+        state: &'a Mutex<Session>,
+        output: &'a mut OutputDir,
+        relative: &'a Path,
+        cache: &'a mut Repository,
+    ) -> Self {
         Self {
             state,
             output,
+            cache,
+            relative,
             visited: BTreeSet::new(),
         }
     }
@@ -174,7 +183,6 @@ impl<'a> Target<'a> {
         binding: &EntryBinding,
         identity: FileIdentity,
         buffers: &mut Buffers,
-        cache: &mut Repository,
         limits: crate::Limits,
         control: &mut impl FnMut(crate::Progress) -> Control,
     ) -> Result<crate::RevalidatedFile, Cause> {
@@ -187,13 +195,17 @@ impl<'a> Target<'a> {
         let read = self
             .output
             .revalidate_file(
-                &binding.path,
+                OutputBinding {
+                    relative: &binding.path,
+                    identity,
+                    parent: Some(parent),
+                },
                 binding.content,
-                identity,
-                Some(parent),
-                buffers,
-                cache,
-                limits,
+                RevalidationWork {
+                    buffers,
+                    cache: self.cache,
+                    limits,
+                },
                 control,
             )
             .map_err(Cause::Revalidate)?;
@@ -203,6 +215,9 @@ impl<'a> Target<'a> {
 }
 impl driver::Target for Target<'_> {
     type Failure = Cause;
+    fn relative_root(&self) -> &Path {
+        self.relative
+    }
     fn begin(&mut self) -> Result<bool, Cause> {
         let state = lock(self.state)?;
         if state.state.root != Some(self.output.identity()?) {
@@ -253,29 +268,31 @@ impl driver::Target for Target<'_> {
         }
         Ok(())
     }
+    fn repository(&mut self) -> Option<&mut Repository> {
+        Some(self.cache)
+    }
     async fn file(
         &mut self,
         job: &Job,
-        content: Content,
-        source: &EndpointSource,
+        input: FileInput<'_>,
         buffers: &mut Buffers,
-        cache: Option<&mut Repository>,
-        options: crate::network::DownloadOptions,
-        inline: Option<&mut InlineBlocks>,
         temporary: TemporaryNames<'_>,
         control: &mut impl FnMut(crate::Progress) -> Control,
     ) -> Result<ReadFile, Cause> {
+        let FileInput {
+            source,
+            content,
+            options,
+            inline,
+        } = input;
         let binding = self.binding(job, content)?;
-        let cache = cache.ok_or(Cause::State(
-            "durable runs require an explicit authenticated repository",
-        ))?;
         if let Some(known) = self.snapshot(&binding)? {
             if let Some(identity) = known.committed {
                 if let Some(temp) = known.temporary.as_ref().filter(|_| !known.cleanup) {
                     self.clean(&binding, temp, known.stage)?;
                 }
                 return Ok(self
-                    .confirmed(&binding, identity, buffers, cache, options.limits, control)?
+                    .confirmed(&binding, identity, buffers, options.limits, control)?
                     .read);
             }
             if let Some(temp) = &known.temporary {
@@ -287,14 +304,8 @@ impl driver::Target for Target<'_> {
                             reason: "uncommitted final name differs from original intent inode",
                         });
                     }
-                    let verified = self.confirmed(
-                        &binding,
-                        identity,
-                        buffers,
-                        cache,
-                        options.limits,
-                        control,
-                    )?;
+                    let verified =
+                        self.confirmed(&binding, identity, buffers, options.limits, control)?;
                     if let Err(cause) = lock(self.state)?.append(Event::FileCommitted {
                         id: binding.id,
                         identity,
@@ -331,29 +342,31 @@ impl driver::Target for Target<'_> {
         // synchronous mutex borrows; no guard crosses an await.
         let mut result = match inline {
             Some(blocks) => self.output.write_file_observed(
-                &binding.path,
-                blocks,
-                content,
+                FileTarget::Tree(&binding.path, temporary),
+                LocalFile {
+                    source: blocks,
+                    content,
+                    limits: options.limits,
+                },
                 buffers,
-                options.limits,
                 control,
-                Some(temporary),
                 observe,
             ),
             None => {
                 self.output
                     .download_file_observed(
-                        &binding.path,
-                        source
-                            .duplicate()
-                            .map_err(crate::network::Error::from)
-                            .map_err(Error::from)?,
-                        content,
+                        FileTarget::Tree(&binding.path, temporary),
+                        DownloadRequest::new(
+                            source
+                                .duplicate()
+                                .map_err(crate::network::Error::from)
+                                .map_err(Error::from)?,
+                            content,
+                            options,
+                        ),
                         buffers,
-                        Some(cache),
-                        options,
+                        Some(self.cache),
                         control,
-                        Some(temporary),
                         observe,
                     )
                     .await
@@ -386,14 +399,9 @@ impl driver::Target for Target<'_> {
     async fn namespace(
         &mut self,
         job: &Job,
-        source: &EndpointSource,
-        namespace: Namespace<'_>,
-        options: TreeDownloadOptions,
-        progress: TreeDownloadProgress,
-        last: &mut Option<AbsoluteTime>,
+        mut request: namespace::Request<'_>,
         control: &mut impl FnMut(TreeDownloadProgress) -> Control,
-        cleanup: &mut Option<crate::search::Error>,
-    ) -> Result<(Content, [u8; 32]), Cause> {
+    ) -> Result<namespace::ResolvedChild, Cause> {
         let saved = lock(self.state)?
             .state
             .entries
@@ -413,53 +421,47 @@ impl driver::Target for Target<'_> {
             {
                 return Err(Cause::State("selection record binding changed"));
             }
-            let block = gnunet_fs::ublock::Limits {
-                uri: options.directory.uri,
-                ..Default::default()
-            };
-            let proof = NamespaceProof::decode(view.proof, options.namespace, block)
-                .map_err(Error::from)?;
-            proof
-                .verify(
-                    namespace,
+            let block = request.block_limits();
+            let limits = request.limits.get();
+            let proof = NamespaceProof::decode(view.proof, limits, block).map_err(Error::from)?;
+            let child = proof
+                .verify_with_metadata(
+                    request.namespace,
                     saved.selected,
                     saved.location,
-                    options.namespace,
+                    limits,
                     block,
+                    |metadata| {
+                        namespace::ResolvedChild::new(
+                            saved.selected,
+                            saved.location,
+                            metadata.into_iter().flat_map(|metadata| metadata.items()),
+                            request.inline_available,
+                        )
+                    },
                 )
-                .map_err(Error::from)?;
-            return Ok((
-                saved.selected,
-                saved.location.map_or([0; 32], |loc| *loc.peer().as_bytes()),
-            ));
+                .map_err(Error::from)??;
+            return Ok(child);
         }
-        let mut selected =
-            super::namespace::select(source, namespace, options, progress, last, control, cleanup)
-                .await?;
-        *cleanup = selected.cleanup.take();
-        let binding = self.binding(job, selected.selected)?;
+        let namespace::RecordedSelection { child, proof } =
+            request.resolve_recorded(control).await?;
+        let selected = child.content();
+        let location = child.location();
+        let binding = self.binding(job, selected)?;
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(selected.proof.encoded_len().map_err(Error::from)?)
-            .map_err(|_| Error::Limit)?;
-        bytes.resize(selected.proof.encoded_len().map_err(Error::from)?, 0);
-        selected.proof.encode(&mut bytes).map_err(Error::from)?;
+        crate::resize(&mut bytes, proof.encoded_len().map_err(Error::from)?, 0)?;
+        proof.encode(&mut bytes).map_err(Error::from)?;
         let recorded = lock(self.state)?.append(Event::NamespaceSelected {
             binding: Box::new(binding),
-            selected: selected.selected,
-            location: selected.location,
+            selected,
+            location,
             proof: &bytes,
         });
         recorded?;
-        if let Some(error) = cleanup.take() {
+        if let Some(error) = request.cleanup.take() {
             return Err(Error::from(error).into());
         }
-        Ok((
-            selected.selected,
-            selected
-                .location
-                .map_or([0; 32], |loc| *loc.peer().as_bytes()),
-        ))
+        Ok(child)
     }
     fn known_commit(error: &Cause) -> bool {
         error.committed()
@@ -498,6 +500,7 @@ impl driver::Target for Target<'_> {
                     .state
                     .manifest
                     .options
+                    .limits
                     .max_entries
                     .checked_add(1)
                     .ok_or(Error::Limit)?,

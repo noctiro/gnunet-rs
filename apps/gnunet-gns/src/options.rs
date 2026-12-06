@@ -64,13 +64,16 @@ impl Selection {
     }
     pub(super) fn options(&self) -> Options<'static> {
         let mut options = Options::new();
-        options.add(helpers::string(
-            b'u',
-            b"lookup",
-            b"NAME",
-            b"Lookup a record for the given name",
-            self.lookup.clone(),
-        ));
+        options.add(
+            helpers::string(
+                b'u',
+                b"lookup",
+                b"NAME",
+                b"Lookup a record for the given name",
+                self.lookup.clone(),
+            )
+            .mandatory(),
+        );
         options.add(helpers::string(
             b't',
             b"type",
@@ -102,12 +105,8 @@ impl Selection {
     pub(super) fn finish(
         self,
         config: &gnunet_config::Configuration,
-        args: &[Vec<u8>],
         reporter: &Reporter,
     ) -> Result<Settings, Cause> {
-        if !args.is_empty() {
-            return Err("gnunet-gns accepts -u/--lookup NAME and no positional arguments".into());
-        }
         let mut name = self.lookup.get()?.ok_or("-u/--lookup NAME is required")?;
         if let Some(colon) = name.iter().position(|b| *b == b':') {
             name.truncate(colon);

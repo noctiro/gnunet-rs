@@ -185,6 +185,15 @@ impl<'id> Service<'id, '_, '_> {
         Ok(())
     }
 
+    pub(super) fn needs_sync(&self, row: &ClientSlot<'_>) -> bool {
+        row.schedule.monitor.is_some_and(|slot| {
+            self.operations
+                .get(slot.offset())
+                .and_then(|row| row.state)
+                .is_some_and(|op| op.phase == OperationPhase::Sync)
+        })
+    }
+
     pub(super) fn update_source(&mut self, client: usize) -> Result<(), Error> {
         let row = self.clients.row(client)?;
         let lane = if row.fault.is_some() {
@@ -192,14 +201,11 @@ impl<'id> Service<'id, '_, '_> {
         } else {
             match &row.pending {
                 Pending::Idle => {
-                    let needs_sync = row.schedule.monitor.is_some_and(|slot| {
-                        self.operations
-                            .get(slot.offset())
-                            .and_then(|row| row.state)
-                            .is_some_and(|op| op.phase == OperationPhase::Sync)
-                    });
-                    if needs_sync {
+                    if self.needs_sync(row) {
                         Some(Lane::Sync)
+                    } else if !row.monitor_queue.is_empty() {
+                        self.promote_monitor(client)?;
+                        Some(Lane::Output)
                     } else {
                         row.schedule.scans.first.map(|_| Lane::Scan)
                     }
@@ -258,7 +264,11 @@ impl<'id> Service<'id, '_, '_> {
             .row(slot.offset())?
             .state
             .ok_or(Error::StaleGeneration)?;
-        let owner = &mut self.clients.row_mut(op.client)?.schedule;
+        let row = self.clients.row_mut(op.client)?;
+        if matches!(row.pending, Pending::Scan(active) if active == slot) {
+            row.pending = Pending::Idle;
+        }
+        let owner = &mut row.schedule;
         owner
             .scans
             .set(slot, &mut self.operations, scan_link, false)?;

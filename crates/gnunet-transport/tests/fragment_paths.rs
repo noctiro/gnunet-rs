@@ -1,14 +1,11 @@
 //! External operations shared with the pre-fragment engine for before witnesses.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Wire/state assertions accompany fallible setup"
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
     Engine, Limits, Output, PeerId, Signer,
     p2p::{Challenge, Flow, Validation},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 use gnunet_wire::official::FrameStorage;
 

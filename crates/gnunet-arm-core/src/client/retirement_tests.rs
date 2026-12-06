@@ -1,10 +1,6 @@
 //! Pure original-operation retirement cases; no clock, launcher or OS activity.
 //! MQ admission/read-pipe facts below are explicit mock receipts, not evidence
 //! that a child, pipe, socket or callback was exercised outside this pure core.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite pure ownership cases assert clock-free retirement state"
-)]
 use super::*;
 use crate::wire::ArmAbi;
 

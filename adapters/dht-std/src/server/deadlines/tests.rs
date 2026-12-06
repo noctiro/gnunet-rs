@@ -42,10 +42,6 @@ impl Wake for AlarmSignal {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check the native alarm wakes this waiter without any provider activity"
-)]
 fn registers_earlier_deadline_before_suspending() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -79,10 +75,6 @@ fn registers_earlier_deadline_before_suspending() -> TestResult {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check the actual timer targets after removing mixed equal deadlines"
-)]
 fn advances_the_alarm_after_the_last_equal_deadline_is_removed() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -102,7 +94,7 @@ fn advances_the_alarm_after_the_last_equal_deadline_is_removed() -> TestResult {
                 };
                 Ok(Row { key, hard })
             })?;
-            let alarm = |ledger: &Ledger<Row>| ledger.wake.alarm.0.as_ref().map(|a| a.deadline());
+            let alarm = |ledger: &Ledger<Row>| ledger.wake.alarm.armed_deadline();
             ledger.register_wake(&mut cx);
             assert_eq!(alarm(&ledger), Some(early));
             for (key, expected) in [(2, early), (3, next), (4, late)] {
@@ -115,10 +107,6 @@ fn advances_the_alarm_after_the_last_equal_deadline_is_removed() -> TestResult {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check stable capture and serial expiry when deadline order differs"
-)]
 fn retains_original_bounds_and_drains_due_work_in_serial_order() -> TestResult {
     let now = Instant::now();
     let earlier = now

@@ -4,9 +4,9 @@ use super::{
     Action, Completion, Effect, EffectId, Failure, InputId, IntersectionId, Outcome,
     PaillierOutcome, PeerKind, PeerOutput, PeerSource,
 };
-use crate::{Error, Role};
+use crate::{Error, input::Participant};
 use gnunet_scalarproduct_paillier as p;
-use gnunet_types::Error as Fault;
+use gnunet_types::{Entropy, Error as Fault};
 use gnunet_wire::official::scalarproduct::{ClientResponse, PeerMessage, ResponseStatus};
 use std::{mem::size_of, rc::Rc};
 
@@ -28,10 +28,10 @@ pub(super) fn classify(error: p::Error) -> Fault {
     }
 }
 enum Kind<'i> {
-    Listen,
+    Listen([u8; 32]),
     Start,
     Port,
-    Connect,
+    Connect([u8; 32]),
     Frame {
         frame: p::Frame<'i>,
         kind: PeerKind,
@@ -62,13 +62,17 @@ struct Input<'i> {
     source: PeerSource,
 }
 
+pub(super) struct Initiator {
+    pub(super) peer: [u8; 32],
+    pub(super) key: Rc<gnunet_paillier::KeyPair>,
+}
+
 pub(super) struct Computation<'i> {
     alice: Vec<p::Alice<'i>>,
     bob: Vec<p::Bob<'i>>,
     binding: p::Binding<'i>,
-    role: Role,
+    participant: Participant<[u8; 32]>,
     session: [u8; 64],
-    expected: Option<[u8; 32]>,
     source: Option<PeerSource>,
     next: Option<u64>,
     pending: Option<Pending<'i>>,
@@ -92,39 +96,23 @@ pub(super) struct Computation<'i> {
     facts: PaillierOutcome,
 }
 impl<'i> Computation<'i> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "original profile, vector, peer, key, native origin and retained quota are explicit"
-    )]
     pub fn new(
         instance: &'i p::Instance,
-        role: Role,
         session: [u8; 64],
-        expected: Option<[u8; 32]>,
+        participant: Participant<Initiator>,
         vector: p::MatchedVector,
         policy: p::Limits,
-        key: Option<Rc<gnunet_paillier::KeyPair>>,
         origin: u64,
         outside: usize,
     ) -> Result<Self, Error> {
         let matched = vector.initial_rows();
         let mut alice = Vec::new();
         let mut bob = Vec::new();
-        let binding = match role {
-            Role::Alice => {
-                if expected.is_none() {
-                    return Err(Fault::Malformed.into());
-                }
+        let (binding, participant) = match participant {
+            Participant::Alice(Initiator { peer, key }) => {
                 alice.try_reserve_exact(1).map_err(|_| Fault::Capacity)?;
-                let mut core = p::Alice::new(
-                    instance,
-                    session,
-                    key.ok_or(Fault::NotReady)?,
-                    vector,
-                    policy,
-                    origin,
-                )
-                .map_err(Error::Paillier)?;
+                let mut core = p::Alice::new(instance, session, key, vector, policy, origin)
+                    .map_err(Error::Paillier)?;
                 let charge = outside
                     .checked_add(
                         alice
@@ -137,9 +125,9 @@ impl<'i> Computation<'i> {
                     .map_err(Error::Paillier)?;
                 let binding = core.binding();
                 alice.push(core);
-                binding
+                (binding, Participant::Alice(peer))
             }
-            Role::Bob => {
+            Participant::Bob => {
                 bob.try_reserve_exact(1).map_err(|_| Fault::Capacity)?;
                 let mut core = p::Bob::new(instance, session, vector, policy, origin)
                     .map_err(Error::Paillier)?;
@@ -154,16 +142,15 @@ impl<'i> Computation<'i> {
                     .map_err(Error::Paillier)?;
                 let binding = core.binding();
                 bob.push(core);
-                binding
+                (binding, Participant::Bob)
             }
         };
         Ok(Self {
             alice,
             bob,
             binding,
-            role,
+            participant,
             session,
-            expected,
             source: None,
             next: Some(1),
             pending: None,
@@ -214,10 +201,10 @@ impl<'i> Computation<'i> {
     pub fn effect(&self) -> Option<Effect<'_, 'i>> {
         let pending = self.pending.as_ref()?;
         let action = match &pending.kind {
-            Kind::Listen => Action::ListenIntersection {
+            Kind::Listen(peer) => Action::ListenIntersection {
                 id: self.id(),
                 app: self.session,
-                peer: self.expected?,
+                peer: *peer,
             },
             Kind::Start => Action::StartIntersection {
                 id: self.id(),
@@ -225,8 +212,8 @@ impl<'i> Computation<'i> {
                 peer: self.source?.peer,
             },
             Kind::Port => Action::OpenPort { port: self.session },
-            Kind::Connect => Action::Connect {
-                peer: self.expected?,
+            Kind::Connect(peer) => Action::Connect {
+                peer: *peer,
                 port: self.session,
             },
             Kind::Frame { frame, kind } => Action::PeerSend {
@@ -270,7 +257,7 @@ impl<'i> Computation<'i> {
         }
         pending.admitted = true;
         match pending.kind {
-            Kind::Listen | Kind::Start => self.intersection_open = true,
+            Kind::Listen(_) | Kind::Start => self.intersection_open = true,
             Kind::Port => self.port_open = true,
             _ => {}
         }
@@ -336,10 +323,10 @@ impl<'i> Computation<'i> {
                     return Err(classify(error));
                 }
             }
-            Kind::Listen if failed.is_none() => self.setup = true,
+            Kind::Listen(_) if failed.is_none() => self.setup = true,
             Kind::Start if failed.is_none() => self.setup = true,
             Kind::Port => {}
-            Kind::Connect if failed.is_none() => {
+            Kind::Connect(_) if failed.is_none() => {
                 self.connect_written = true;
                 if !self.cancelled && self.failure.is_none() {
                     let result = self
@@ -417,7 +404,7 @@ impl<'i> Computation<'i> {
             return Ok(false);
         }
         if let Some(input) = self.input {
-            if self.role == Role::Bob && !self.intersection_done {
+            if matches!(self.participant, Participant::Bob) && !self.intersection_done {
                 if !self.setup {
                     self.publish(Kind::Start)?;
                     return Ok(true);
@@ -431,16 +418,16 @@ impl<'i> Computation<'i> {
             })?;
             return Ok(true);
         }
-        match self.role {
-            Role::Alice if !self.setup => {
-                self.publish(Kind::Listen)?;
+        match self.participant {
+            Participant::Alice(peer) if !self.setup => {
+                self.publish(Kind::Listen(peer))?;
                 return Ok(true);
             }
-            Role::Alice if !self.connect_written => {
-                self.publish(Kind::Connect)?;
+            Participant::Alice(peer) if !self.connect_written => {
+                self.publish(Kind::Connect(peer))?;
                 return Ok(true);
             }
-            Role::Bob if !self.port_open => {
+            Participant::Bob if !self.port_open => {
                 self.publish(Kind::Port)?;
                 return Ok(true);
             }
@@ -511,11 +498,11 @@ impl<'i> Computation<'i> {
             || self.source.is_some()
             || source.epoch == 0
             || source.channel == 0
-            || self.expected.is_some_and(|peer| peer != source.peer)
+            || matches!(self.participant, Participant::Alice(peer) if peer != source.peer)
         {
             return Err(Fault::Authentication);
         }
-        if self.role == Role::Bob {
+        if matches!(self.participant, Participant::Bob) {
             let result = self
                 .bob
                 .first_mut()
@@ -653,7 +640,7 @@ impl<'i> Computation<'i> {
     }
     pub fn step(
         &mut self,
-        entropy: &mut impl gnunet_crypto::Entropy,
+        entropy: &mut impl Entropy,
         units: usize,
         now: u64,
     ) -> Result<bool, Fault> {
@@ -797,7 +784,7 @@ impl<'i> Computation<'i> {
     /// remain forbidden; the ordinary receive/math/final-tail gates still run.
     pub fn can_drain_peer_input(&self, source: PeerSource) -> bool {
         self.source == Some(source)
-            && self.role == Role::Alice
+            && matches!(self.participant, Participant::Alice(_))
             && self.failure.is_none()
             && !self.cancelled
             && !self.closing

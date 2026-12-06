@@ -8,8 +8,6 @@ pub const STREAM_ID: u64 = 4;
 /// Exact ALPN values advertised by the pinned quiche producer. Names are
 /// historical; application bytes contain no HTTP/0.9 request line.
 pub const ALPNS: [&[u8]; 5] = [b"hq-interop", b"hq-29", b"hq-28", b"hq-27", b"http/0.9"];
-/// Canonical TLS ALPN wire vector from the pinned public producer.
-pub const ALPN_VECTOR: &[u8] = b"\x0ahq-interop\x05hq-29\x05hq-28\x05hq-27\x08http/0.9";
 /// Address prefix, independent of raw UDP or other communicator profiles.
 pub const ADDRESS_PREFIX: &str = "quic";
 /// Original C advertised communicator queue MTU (not UDP datagram MTU).
@@ -28,7 +26,7 @@ pub struct Progress {
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Original local public PILS identity, never a secret.
-    pub local: [u8; 32],
+    pub local: [u8; ClaimedPeer::WIRE_BYTES],
     /// Original initiator or acceptor intent.
     pub role: Role,
     /// Fixed source deadline, not renewed per stream.
@@ -42,9 +40,9 @@ pub struct Connection<'id, 'buf> {
     scope: Scope<'id>,
     role: Role,
     peer: Option<ClaimedPeer>,
-    local: [u8; 32],
+    local: [u8; ClaimedPeer::WIRE_BYTES],
     identity_accepted: usize,
-    claim: [u8; 32],
+    claim: [u8; ClaimedPeer::WIRE_BYTES],
     claim_used: usize,
     decoder: frame::Decoder<'buf>,
     fin: bool,
@@ -100,7 +98,7 @@ impl<'id, 'buf> Connection<'id, 'buf> {
                 peer,
                 local,
                 identity_accepted: 0,
-                claim: [0; 32],
+                claim: [0; ClaimedPeer::WIRE_BYTES],
                 claim_used: 0,
                 decoder: frame::Decoder::validated(slot, max_frame),
                 fin: false,
@@ -139,11 +137,11 @@ impl<'id, 'buf> Connection<'id, 'buf> {
             .identity_accepted
             .checked_add(count)
             .ok_or(Error::Overflow)?;
-        if next > 32 {
+        if next > self.local.len() {
             return Err(Error::InvalidInput);
         }
         self.identity_accepted = next;
-        Ok(next == 32)
+        Ok(next == self.local.len())
     }
     /// Original requested or received public peer metadata. A mature runtime
     /// must separately enforce all actual TLS/channel and communicator policy.
@@ -156,7 +154,8 @@ impl<'id, 'buf> Connection<'id, 'buf> {
             return Err(Error::Closed);
         }
         self.scope.live(now)?;
-        Ok(self.peer.is_some() && (self.role == Role::Acceptor || self.identity_accepted == 32))
+        Ok(self.peer.is_some()
+            && (self.role == Role::Acceptor || self.identity_accepted == self.local.len()))
     }
     /// Incremental original stream bytes. Partial32-byte identity, split GNUnet
     /// headers/bodies and concatenated reads all preserve the original cursor.

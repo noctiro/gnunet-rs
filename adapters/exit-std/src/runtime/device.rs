@@ -50,8 +50,14 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 error: Fault::Closed.into(),
             });
         }
+        #[cfg(all(target_os = "linux", feature = "helper-process"))]
+        if self.retiring_helper.is_some() {
+            return Err(TunReplacementFailure {
+                source,
+                error: Fault::Conflict.into(),
+            });
+        }
         if self.tun.is_some()
-            || self.retiring_tun.is_some()
             || self.core_tun.is_some()
             || self.tun_epoch.is_some()
             || self.tun_pending.is_some()
@@ -198,11 +204,13 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 failure = Some(e.into())
             }
         }
-        if let Some(owner) = self.tun.take()
-            && owner.is_helper()
-        {
-            self.retiring_tun = Some(owner);
+        let original = self.tun.take();
+        #[cfg(all(target_os = "linux", feature = "helper-process"))]
+        if let Some(PacketSource::Helper(helper)) = original {
+            self.retiring_helper = Some(helper);
         }
+        #[cfg(not(all(target_os = "linux", feature = "helper-process")))]
+        drop(original);
         self.tun_epoch = None;
         self.tun_held = None;
         self.tun_input = None;

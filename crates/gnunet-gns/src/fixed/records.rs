@@ -209,7 +209,7 @@ fn follow<const C: usize, const A: usize>(
         validate_name(name)?;
         return Ok(Ok(Step::Follow(zone, Name::new(name)?)));
     }
-    match select_start_zone(target.strip_suffix('.').unwrap_or(target), &[]) {
+    match select_start_zone(target.trim_suffix('.'), &[]) {
         Ok(target) => Ok(Ok(Step::Follow(target.zone, Name::new(target.name)?))),
         Err(Error::NotFound) => match dns.check() {
             Ok(()) => Ok(Ok(Step::System(dns::Name::ascii(target)?))),

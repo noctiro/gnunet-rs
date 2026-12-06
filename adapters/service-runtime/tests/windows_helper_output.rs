@@ -1,12 +1,8 @@
 //! Real helper byte-pipe ownership without raw sockets or elevation.
 #[cfg(windows)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Native fixtures assert independent byte, capacity and lifetime properties while preserving setup/cleanup errors"
-)]
 mod windows {
     use gnunet_native::{
-        nat_helper::{Output, State},
+        helper_process::{Output, State},
         pipe::output_pair,
     };
     use gnunet_service_runtime::pipe::OutputReader;
@@ -23,8 +19,7 @@ mod windows {
             .enable_all()
             .build()?
             .block_on(async {
-                let (reader, writer) = output_pair()?;
-                let mut reader = OutputReader::new(reader)?;
+                let (mut reader, writer) = OutputReader::pair()?;
                 let mut output = Output::capture(writer)?;
                 let bytes = b"127.0.0.1:4242\n";
                 let until = Instant::now() + Duration::from_secs(2);

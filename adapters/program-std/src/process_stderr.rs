@@ -10,5 +10,3 @@ pub use posix::ProcessStderr;
 pub(crate) use posix::lift;
 #[cfg(windows)]
 pub use windows::ProcessStderr;
-#[cfg(windows)]
-pub(crate) use windows::lift;

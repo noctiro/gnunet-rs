@@ -1,12 +1,9 @@
 //! Modeled clock observations and signed advertisements, without native I/O.
 use super::*;
 use crate::{Identities, Limits, Sources};
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_pt::{core, exit, packet::Families};
-use gnunet_service_runtime::{
-    clock::{RuntimeClock, SystemClock},
-    framing::OwnedFrame,
-};
+use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
 use std::{
     sync::Arc,
     task::{Context, Poll},
@@ -50,12 +47,11 @@ fn advertisement<'a>(
     let region = exit::Advertisement::signed_region(peer, expires);
     let signature = key.sign(exit::PURPOSE, &region)?;
     let block = exit::Advertisement::encode_signed(peer, expires, signature.as_bytes(), now)?;
-    Ok(discovery::Event::Result {
-        original,
-        query: exit::discovery_key(),
-        block_type: exit::BLOCK_TYPE,
-        block: OwnedFrame::new(block.to_vec()),
-    })
+    Ok(discovery::Event::Result(original.result(
+        &exit::discovery_key(),
+        exit::BLOCK_TYPE,
+        &block,
+    )?))
 }
 
 fn lease(peer: u8, expires: u64, hard: Instant) -> Lease {
@@ -67,10 +63,6 @@ fn lease(peer: u8, expires: u64, hard: Instant) -> Lease {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Native expiry must fence the whole expired timestamp range before quota reuse"
-)]
 fn native_expiry_reclaims_slots_without_per_peer_history() -> Result<(), Fault> {
     let native = Instant::now();
     let first = native + Duration::from_millis(10);
@@ -110,10 +102,6 @@ fn native_expiry_reclaims_slots_without_per_peer_history() -> Result<(), Fault> 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "A duplicate signed expiration keeps its original hard target; only a strictly later expiration can replace it"
-)]
 fn duplicates_do_not_renew_bounds_and_newer_signatures_can_renew() -> Result<(), Fault> {
     let native = Instant::now();
     let first = native + Duration::from_millis(10);
@@ -142,10 +130,6 @@ fn duplicates_do_not_renew_bounds_and_newer_signatures_can_renew() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Failed authority withdrawal must retain its original candidate slot and expiration fence"
-)]
 fn withdrawal_failure_keeps_the_original_slot_owned() -> Result<(), Fault> {
     let hard = Instant::now();
     let mut leases = Leases::new(1)?;
@@ -161,10 +145,6 @@ fn withdrawal_failure_keeps_the_original_slot_owned() -> Result<(), Fault> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Unrelated clock observations must not fabricate history for advertisements never admitted"
-)]
 fn a_clock_jump_fences_only_expirations_of_admitted_leases() -> Result<(), Fault> {
     let hard = Instant::now() + Duration::from_secs(1);
     let mut leases = Leases::new(1)?;
@@ -183,10 +163,6 @@ fn a_clock_jump_fences_only_expirations_of_admitted_leases() -> Result<(), Fault
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Expired candidates must release a finite slot without admitting old signed expirations after rollback"
-)]
 fn expired_peer_churn_reuses_one_slot_without_reviving_old_advertisements() -> Result<(), Failure> {
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
     let now = clock.sample()?.now.as_micros();

@@ -234,8 +234,8 @@ fn replay(files: &mut Files, limits: Limits) -> Result<Replayed, Error> {
                 let mutation = mutation.ok_or_else(|| {
                     Error::protocol("wal-operation-shape", ProtocolError::Malformed)
                 })?;
-                let change = index.validate(mutation, hwm, limits)?;
-                index.transact(change, seq, limits, |_| {}, || Ok(()))?;
+                let change = index.validate(mutation, hwm, limits.max_transaction_ops)?;
+                index.transact(change, seq, limits.max_records, |_| {}, || Ok(()))?;
                 if index.rows().len() > limits.max_records {
                     return Err(Error::protocol(
                         "replay-entry-capacity",

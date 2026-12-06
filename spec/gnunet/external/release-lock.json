@@ -1,5 +1,5 @@
 {
-  "evidence_schema_sha256": "e8e12bcb3333b9a7884c70589e7eace6c65826ba1ca8801c96a65f51ff596e6b",
+  "evidence_schema_sha256": "8e2bf463997aaa71948f434fa7844cf09b6688375861c273d440d915b1dca821",
   "kind": "reviewed-external-release-stage2-lock",
   "legacy_draft_lock_sha256": "27b765155fc9f77bf58b13dae7f46108d402dae599cb053cc2c33210cbb9a50a",
   "predecessor": {
@@ -8,7 +8,7 @@
   },
   "reference_revision": "346358e26d4dcc2dc4f51bef5d52dca29c7d8165",
   "requirements_sha256": "b5b21b7d09d47906a96c0792865fe34057706e90e9e7399f3193bc7c109ecd54",
-  "review": "Additive pending FS semantic inventory; original34+8/677/156/734 floor preserved byte-for-byte. No owner/profile semantic review completion, adapter, interoperability or release credit.",
+  "review": "Additive pending FS semantic inventory; original34+8/677/156/734 floor preserved byte-for-byte. The receipt schema retains the official UDP communicator's graceful exit status for the reviewed Linux peer role. No owner/profile semantic review completion, adapter, interoperability or release credit.",
   "schema": 2,
   "semantic_inventories": [
     {

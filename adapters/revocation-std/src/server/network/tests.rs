@@ -1,10 +1,6 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert real CORE and SETU source retirement"
-)]
 
 use super::{Instances, Limits, Network, Send, Sources, Sync, core, later, setu, until};
-use crate::test_support::{TestDir, TestResult};
+use crate::test_support::{TestResult, private_directory};
 use gnunet_client_host::EndpointSource;
 use gnunet_service_runtime::{
     clock::{RuntimeClock, SystemClock},
@@ -22,9 +18,9 @@ fn core_loss_keeps_send_and_union_owners_until_their_original_retirement() -> Te
         .build()?;
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let root = TestDir::new()?;
-            let core_path = root.0.join("core");
-            let setu_path = root.0.join("setu");
+            let root = private_directory()?;
+            let core_path = root.path().join("core");
+            let setu_path = root.path().join("setu");
             let core_listener = Listener::bind(&core_path)?;
             let setu_listener = Listener::bind(&setu_path)?;
             let clock = Arc::new(SystemClock);

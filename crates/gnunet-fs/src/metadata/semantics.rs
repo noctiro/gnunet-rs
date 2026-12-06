@@ -1,23 +1,28 @@
-use super::{Error, Format, Item, c_prefix};
+use super::{Error, Item, c_prefix, is_filename};
 
 /// Normalize filename separators before the first NUL, bounded by the actual
-/// supplied bytes even for noncanonical binary input. Only types2/180 change.
+/// supplied bytes even for noncanonical binary input. Only filename types change.
 /// Capacity refusal leaves output unchanged; the rest of output is preserved.
 pub fn normalize_filename(kind: u32, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-    if output.len() < input.len() {
-        return Err(Error::Capacity);
-    }
-    let target = &mut output[..input.len()];
+    let target = output.get_mut(..input.len()).ok_or(Error::Capacity)?;
     target.copy_from_slice(input);
-    if matches!(kind, 2 | 180) {
-        let end = c_prefix(input).len();
-        for byte in &mut target[..end] {
+    normalize_filename_in_place(kind, target);
+    Ok(input.len())
+}
+
+/// Apply the filename separator rule to a newly inserted, owned payload.
+/// Duplicate detection uses the original bytes before this transformation.
+pub fn normalize_filename_in_place(kind: u32, data: &mut [u8]) {
+    if is_filename(kind) {
+        for byte in data {
+            if *byte == 0 {
+                break;
+            }
             if *byte == b'\\' {
                 *byte = b'/';
             }
         }
     }
-    Ok(input.len())
 }
 
 /// Container insertion outcome; duplicate enrichment does not add another entry.
@@ -75,14 +80,12 @@ impl<'a, 's> Set<'a, 's> {
                 && existing.data == item.data
             {
                 let mime_enriched = existing.mime.is_none() && item.mime.is_some();
-                let format_upgraded =
-                    existing.format == Format::CString && item.format == Format::Utf8;
+                let format = existing.format.merge_duplicate(item.format);
+                let format_upgraded = existing.format != format;
                 if mime_enriched {
                     existing.mime = item.mime;
                 }
-                if format_upgraded {
-                    existing.format = Format::Utf8;
-                }
+                existing.format = format;
                 return Ok(Insert::Duplicate {
                     mime_enriched,
                     format_upgraded,
@@ -92,7 +95,7 @@ impl<'a, 's> Set<'a, 's> {
         if self.length == self.slots.len() {
             return Err(Error::Capacity);
         }
-        let needs_copy = matches!(item.kind, 2 | 180) && c_prefix(item.data).contains(&b'\\');
+        let needs_copy = is_filename(item.kind) && c_prefix(item.data).contains(&b'\\');
         if needs_copy {
             normalize_filename(item.kind, item.data, filename)?;
             item.data = &filename[..item.data.len()];

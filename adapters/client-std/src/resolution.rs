@@ -36,6 +36,23 @@ pub trait AddressLookup: Send {
         self: Box<Self>,
     ) -> io::Result<Box<dyn gnunet_service_runtime::connection::ConnectionLease>>;
 }
+
+impl dyn AddressLookup + '_ {
+    /// Poll the original socket address and substitute the service's port.
+    /// IPv6 scope and flow information stay with the native connection attempt.
+    pub fn poll_endpoint(
+        &mut self,
+        cx: &mut Context<'_>,
+        port: u16,
+    ) -> Poll<io::Result<Option<SocketAddr>>> {
+        self.poll_socket_addr(cx).map_ok(|address| {
+            address.map(|mut endpoint| {
+                endpoint.set_port(port);
+                endpoint
+            })
+        })
+    }
+}
 /// Independent process Resolver selection, shared across all CLIENT MQs.
 /// Implementations must use official Resolver semantics, never host DNS as a
 /// substitute for ordinary lookups. CLIENT service configuration is independent.

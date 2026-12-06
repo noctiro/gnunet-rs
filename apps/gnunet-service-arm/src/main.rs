@@ -6,12 +6,30 @@ use std::{
     process::ExitCode,
 };
 type Failure = Box<dyn Error>;
+#[cfg(any(unix, windows))]
+const SERVICE_FAILURE: u8 = 2;
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(error) => {
             let _actual = writeln!(io::stderr().lock(), "gnunet-service-arm: {error}");
-            ExitCode::FAILURE
+            failure_status(error.as_ref())
+        }
+    }
+}
+
+fn failure_status(mut error: &(dyn Error + 'static)) -> ExitCode {
+    // C's ARM main distinguishes SERVICE configuration failure from errors
+    // returned by the ARM application callback.
+    loop {
+        #[cfg(any(unix, windows))]
+        if error.is::<gnunet_program_host::service::LoadConfigurationError>() {
+            return ExitCode::from(SERVICE_FAILURE);
+        }
+        match error.source() {
+            Some(source) => error = source,
+            None => return ExitCode::FAILURE,
         }
     }
 }

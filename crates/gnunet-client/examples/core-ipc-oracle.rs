@@ -1,13 +1,12 @@
 //! Actual std socket/byte observer using production CORE application IPC owners.
-#![expect(
-    clippy::print_stdout,
-    reason = "The observer records actual protocol output"
-)]
 use gnunet_client::core::{
     ClassOrder, Direction, KxState, MessageTypes, PeerClass, PeerId, Request, Response, Traffic,
 };
 use gnunet_wire::official::{MessageHeader, message_type};
-use std::error::Error;
+use std::{
+    error::Error,
+    io::{self, Write},
+};
 
 const REMOTE: PeerId = PeerId([0x11; 32]);
 const LOCAL: PeerId = PeerId([0x22; 32]);
@@ -27,7 +26,7 @@ fn unhex(text: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect()
 }
-fn vectors() -> Result<(), Box<dyn Error>> {
+fn vectors(output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let mut out = [0; 256];
     let mut rows = Vec::new();
     for (name, request) in [
@@ -146,10 +145,10 @@ fn vectors() -> Result<(), Box<dyn Error>> {
         let n = response.encode(&mut out, ORDER)?;
         rows.push(format!("\"{name}\":\"{}\"", hex(&out[..n])));
     }
-    println!("{{{}}}", rows.join(","));
+    writeln!(output, "{{{}}}", rows.join(","))?;
     Ok(())
 }
-fn decode(text: &str) -> Result<(), Box<dyn Error>> {
+fn decode(text: &str, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let bytes = unhex(text)?;
     let mut out = vec![0; 65535];
     let (direction, n) = match Request::decode(&bytes) {
@@ -160,10 +159,11 @@ fn decode(text: &str) -> Result<(), Box<dyn Error>> {
         ),
         Err(error) => return Err(error.into()),
     };
-    println!(
+    writeln!(
+        output,
         "{{\"direction\":\"{direction}\",\"reencoded\":\"{}\"}}",
         hex(&out[..n])
-    );
+    )?;
     Ok(())
 }
 #[cfg(unix)]
@@ -172,11 +172,12 @@ mod unix;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
+    let mut output = io::stdout().lock();
     match (args.get(1).map(String::as_str), args.get(2)) {
-        (Some("vectors"), None) => vectors(),
-        (Some("decode"), Some(bytes)) => decode(bytes),
+        (Some("vectors"), None) => vectors(&mut output),
+        (Some("decode"), Some(bytes)) => decode(bytes, &mut output),
         #[cfg(unix)]
-        (Some(mode), Some(path)) => unix::run(mode, std::path::Path::new(path)),
+        (Some(mode), Some(path)) => unix::run(mode, std::path::Path::new(path), &mut output),
         #[cfg(not(unix))]
         (Some(_), Some(_)) => Err("socket observation requires Unix sockets".into()),
         _ => Err("vectors | decode HEX | serve UNIXPATH | probe UNIXPATH".into()),

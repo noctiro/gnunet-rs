@@ -5,7 +5,7 @@ use super::SEND_PREFIX;
 use super::{REMOTE_REQUEST_LIMIT, send_size};
 use crate::official::MessageSequence;
 #[cfg(feature = "alloc")]
-use crate::official::{FrameInput, OwnedFrame};
+use crate::official::{FrameBuffer, FrameInput, MessageHeader, OwnedFrame};
 use gnunet_types::Error;
 
 /// Complete application messages within the CORE IPC SEND size limit.
@@ -46,6 +46,14 @@ impl<'a> SendMessages<'a> {
             Ok(())
         }
     }
+
+    #[cfg(feature = "alloc")]
+    fn single_header(self) -> Option<MessageHeader> {
+        if self.0.largest() != self.bytes().len() {
+            return None;
+        }
+        self.0.frames().next().map(|frame| frame.header())
+    }
 }
 
 /// The original validated IPC SEND body, with access to transferable storage.
@@ -74,14 +82,24 @@ impl<'a> SendInput<'a> {
         ))
     }
 
-    /// Keep the original immutable body. Transfer exact receive storage when
-    /// available; otherwise copy only the message sequence.
+    /// Offer the single validated message and its original storage to a
+    /// recipient. The buffer remains with the receive owner until transferred.
+    /// Returns the original input unchanged for a multi-message sequence.
+    pub fn into_single_frame(self) -> Result<(MessageHeader, FrameInput<'a>), Self> {
+        match self.messages().single_header() {
+            Some(header) => Ok((header, self.input)),
+            None => Err(self),
+        }
+    }
+
+    /// Keep the original immutable body within the caller's backing budget.
+    /// Move the receive allocation if it fits; otherwise copy the sequence.
     ///
     /// # Errors
-    /// A failed copy leaves the original input storage with its receive owner.
-    pub fn retain(mut self) -> Result<OwnedSendMessages, Error> {
-        let limit = self.input.bytes().len() + SEND_PREFIX;
-        let (frame, ()) = self.input.try_retain(limit, |_| Ok(()))?;
+    /// A budget refusal or failed copy leaves the input with its receive owner.
+    pub fn retain(mut self, backing_limit: usize) -> Result<OwnedSendMessages, Error> {
+        let limit = backing_limit.min(self.input.bytes().len() + SEND_PREFIX);
+        let frame = self.input.try_retain(limit)?;
         Ok(OwnedSendMessages {
             frame,
             largest: self.largest,
@@ -105,9 +123,24 @@ impl OwnedSendMessages {
         self.frame.bytes()
     }
 
+    /// Full backing capacity, including any retained IPC prefix.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.frame.retained_bytes()
+    }
+
     /// Lend the validated sequence without walking its frame headers again.
     #[must_use]
     pub fn messages(&self) -> SendMessages<'_> {
         SendMessages(MessageSequence::from_validated(self.bytes(), self.largest))
+    }
+
+    /// Recover the original allocation and validated header of a single message.
+    /// A multi-message sequence is returned unchanged.
+    pub fn into_single_frame(self) -> Result<(MessageHeader, FrameBuffer), Self> {
+        match self.messages().single_header() {
+            Some(header) => Ok((header, self.frame.into_buffer())),
+            None => Err(self),
+        }
     }
 }

@@ -3,8 +3,8 @@
 //! This supplies an exact Engine demand with a finite numeric span. It models
 //! only the provider boundary; it proves no filesystem commit, fsync or restart
 //! durability. The original test clock is never advanced to make FLOW succeed.
-use gnunet_crypto::Entropy;
 use gnunet_transport::{Engine, Times, monotime::Span};
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 
 pub fn tick_with_monotime_provider(

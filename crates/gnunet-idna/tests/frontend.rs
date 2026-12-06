@@ -1,20 +1,19 @@
-//! Actual55 normal-C GNUnet text/check/builder observations through the backend.
-#![expect(
-    clippy::unwrap_used,
-    reason = "The test and oracle require exact successful fixture parsing or fail immediately."
-)]
+//! GNUnet C text, validation and builder observations through the backend.
 use gnunet_dns::{Arena, Name, check_label, check_name};
 use gnunet_idna::{Backend, Limits, NativeProfile, Workspace};
-fn unhex(s: &str) -> Vec<u8> {
-    s.as_bytes()
-        .as_chunks::<2>()
-        .0
+use std::error::Error;
+
+fn unhex(s: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (pairs, remainder) = s.as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty(), "incomplete hex byte in {s:?}");
+    pairs
         .iter()
-        .map(|p| u8::from_str_radix(core::str::from_utf8(p).unwrap(), 16).unwrap())
+        .map(|pair| u8::from_str_radix(str::from_utf8(pair)?, 16).map_err(Into::into))
         .collect()
 }
 #[test]
-fn actual_native_gnunet_frontend_corpus_has_only_documented_safe_boundary_differences() {
+fn actual_native_gnunet_frontend_corpus_has_only_documented_safe_boundary_differences()
+-> Result<(), Box<dyn Error>> {
     let mut count = 0;
     let mut nul_boundary = 0;
     let mut root_extra_capacity = 0;
@@ -29,12 +28,12 @@ fn actual_native_gnunet_frontend_corpus_has_only_documented_safe_boundary_differ
         assert_eq!(f.len(), 7);
         count += 1;
         let id = f[0];
-        let input = unhex(f[1]);
+        let input = unhex(f[1])?;
         let label = f[2] == "1";
         let name = f[3] == "1";
         let built = f[4] == "1";
-        let cap: usize = f[5].parse().unwrap();
-        let wire = unhex(f[6]);
+        let cap: usize = f[5].parse()?;
+        let wire = unhex(f[6])?;
         let l = check_label(&input, &backend, &mut [0; 1024], gnunet_dns::Limits::DNS);
         let n = check_name(&input, &backend, &mut [0; 1024], gnunet_dns::Limits::DNS);
         let mut storage = [0; 1024];
@@ -62,7 +61,7 @@ fn actual_native_gnunet_frontend_corpus_has_only_documented_safe_boundary_differ
             // root result. The safe wire encoder accepts exact protocol size.
             root_extra_capacity += 1;
             assert!(!built);
-            assert_eq!(parsed.unwrap().encode(&mut [0; 1]), Ok(1));
+            assert_eq!(parsed?.encode(&mut [0; 1]), Ok(1));
             continue;
         }
         let mut output = vec![0xa5; cap];
@@ -75,4 +74,5 @@ fn actual_native_gnunet_frontend_corpus_has_only_documented_safe_boundary_differ
         }
     }
     assert_eq!((count, nul_boundary, root_extra_capacity), (55, 1, 1));
+    Ok(())
 }

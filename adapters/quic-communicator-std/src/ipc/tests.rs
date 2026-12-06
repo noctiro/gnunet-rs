@@ -90,6 +90,7 @@ pub(crate) fn new_ipc(directory: &Directory) -> Result<(Ipc, LocalListener, Inst
     let hard = Instant::now() + Duration::from_secs(30);
     let ipc = Ipc::new(
         EndpointSource::unix(path),
+        Profile::Raw,
         4,
         131070,
         1,
@@ -325,11 +326,11 @@ fn native_result_capacity_uses_exact_wire_extent_and_preserves_held_command()
         }
         fn incoming(bytes: &[u8]) -> Request<'_> {
             Request::Incoming {
-                flow_control: false,
-                flow_id: [0; 8],
+                flow_control: true,
+                flow_id: *b"original",
                 validity: 1,
                 peer: [3; 32],
-                neighbour: [0; 32],
+                neighbour: [3; 32],
                 message: bytes,
             }
         }
@@ -339,6 +340,7 @@ fn native_result_capacity_uses_exact_wire_extent_and_preserves_held_command()
         let hard = Instant::now() + Duration::from_secs(10);
         let mut ipc = Ipc::new(
             EndpointSource::unix(path),
+            Profile::Raw,
             4,
             131070,
             65535,
@@ -382,10 +384,12 @@ fn native_result_capacity_uses_exact_wire_extent_and_preserves_held_command()
             status: 0,
         };
         let sequence = ipc.next;
+        let rejected = ipc.send_command().map_err(ipc_error)?.ok_or("missing SEND")?
+            .reject().map_err(ipc_error)?;
         // There are spare frame slots and precisely51 bytes, but SENT needs52.
         // The former48-byte preflight incorrectly admitted this boundary.
-        if !ipc.room(1, 48)
-            || ipc.room_request(result).map_err(ipc_error)?
+        if !ipc.room_for(48)
+            || rejected
             || ipc.next != sequence
             || ipc.outputs.len() != 2
             || ipc.input_hard() != Some(input_hard)
@@ -395,19 +399,21 @@ fn native_result_capacity_uses_exact_wire_extent_and_preserves_held_command()
             return Err("result pressure changed the held command or admitted a short extent".into());
         }
         let first_wire = drain(&mut ipc, &mut peer, 1, 65535).await?;
-        if !matches!(Request::decode(&first_wire).map_err(|e| format!("{e:?}"))?, Request::Incoming { message, .. } if message == first)
+        if Request::decode(&first_wire)? != incoming(&first)
             || !ipc.room_request(result).map_err(ipc_error)?
             || ipc.input_hard() != Some(input_hard)
         {
             return Err("whole original output did not restore exact result capacity".into());
         }
-        ipc.enqueue(result, Role::Sent(7, [1; 8]), input_hard)
-            .map_err(ipc_error)?;
-        ipc.release().map_err(ipc_error)?;
+        if !ipc.send_command().map_err(ipc_error)?.ok_or("missing held SEND")?
+            .reject().map_err(ipc_error)? || ipc.has_frame()
+        {
+            return Err("rejection did not release its original SEND".into());
+        }
         let remaining = drain(&mut ipc, &mut peer, 2, 65484 + 52).await?;
         if ipc.next != sequence + 1
             || !ipc.outputs.is_empty()
-            || !matches!(Request::decode(&remaining[..65484]).map_err(|e| format!("{e:?}"))?, Request::Incoming { message, .. } if message == second)
+            || Request::decode(&remaining[..65484])? != incoming(&second)
             || Request::decode(&remaining[65484..]).map_err(|e| format!("{e:?}"))? != result
         {
             return Err("capacity recovery duplicated, reordered or changed the original result".into());
@@ -476,7 +482,7 @@ fn recovery_bound_stops_connect_and_write_after_a_slow_clock_provider() -> Resul
             let listener=LocalListener::bind(&path)?;
             let clock=Arc::new(SlowClock {armed:AtomicBool::new(false),calls:AtomicUsize::new(0)});
             let hard=Instant::now()+Duration::from_secs(5);
-            let mut ipc=Ipc::new(EndpointSource::unix_with_clock(path,clock.clone()),4,131070,1,hard,Duration::from_secs(5)).map_err(ipc_error)?;
+            let mut ipc=Ipc::new(EndpointSource::unix_with_clock(path,clock.clone()),Profile::Raw,4,131070,1,hard,Duration::from_secs(5)).map_err(ipc_error)?;
             let peer=if attached {
                 let peer=attach(&mut ipc,&listener).await?;
                 ipc.enqueue(Request::Register {characteristics:gnunet_wire::official::communicator::Characteristics::Reliable,can_burst:false,prefix:b"quic"},Role::Register,hard).map_err(ipc_error)?;

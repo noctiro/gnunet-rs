@@ -122,6 +122,114 @@ fn undrained_cat_pipe_exits_with_pending_receipt() -> Result<()> {
 }
 
 #[test]
+fn publish_without_extracted_keywords_stores_content_and_reports_its_uri() -> Result<()> {
+    use gnunet::{
+        fs::Uri,
+        types::{AbsoluteTime, BlockType},
+        wire::datastore::{DATA_LEN, Request, STATUS_LEN, Status},
+    };
+    use std::net::Ipv4Addr;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
+
+    let directory = Directory::create()?;
+    let defaults = directory.path().join("config.d");
+    fs::create_dir(&defaults)?;
+    let source = directory.path().join("x");
+    // The builtin probe emits no MIME for these bytes, and the basename
+    // cannot form an automatic keyword. Leave the extractor enabled.
+    let content = [0xff, 0x00];
+    fs::write(&source, content)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+    let config = directory.path().join("config");
+    fs::write(
+        &config,
+        format!(
+            "[datastore]\nHOSTNAME = 127.0.0.1\nPORT = {}\n",
+            listener.local_addr()?.port()
+        ),
+    )?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gnunet-publish"));
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GNUNET_")
+        {
+            command.env_remove(key);
+        }
+    }
+    let mut child = Original(
+        command
+            .arg("-c")
+            .arg(config)
+            .arg("-n")
+            .arg(source)
+            .env("GNUNET_BASE_CONFIG", defaults)
+            .env("TMPDIR", directory.path())
+            .env("TMP", directory.path())
+            .env("TEMP", directory.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let budget = Duration::from_secs(10);
+    let query = runtime.block_on(async {
+        timeout(budget, async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).await?;
+            let length = usize::from(u16::from_be_bytes([header[0], header[1]]));
+            if length < DATA_LEN {
+                return Err("missing content PUT".into());
+            }
+            let mut frame = vec![0; length];
+            frame[..4].copy_from_slice(&header);
+            stream.read_exact(&mut frame[4..]).await?;
+            let Request::Put(record) = Request::decode(&frame)? else {
+                return Err("expected one content PUT".into());
+            };
+            check(record.kind == BlockType::FS_DBLOCK.0)?;
+            let query = *record.key;
+            let mut reply = [0; STATUS_LEN];
+            Status {
+                code: 1,
+                min_expiration: AbsoluteTime::UNIX_EPOCH,
+                message: None,
+            }
+            .encode(&mut reply)?;
+            stream.write_all(&reply).await?;
+            check(stream.read(&mut [0]).await? == 0)?;
+            Ok::<_, Box<dyn Error>>(query)
+        })
+        .await?
+    })?;
+    check(settled(&mut child.0, budget)?.success())?;
+    let mut output = Vec::new();
+    child
+        .0
+        .stdout
+        .take()
+        .ok_or("missing publish stdout")?
+        .read_to_end(&mut output)?;
+    let uri = output
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"URI is `")?.strip_suffix(b"'."))
+        .ok_or("missing published URI")?;
+    check(
+        matches!(Uri::parse(uri, Default::default())?, Uri::Content(found)
+        if found.query == query && found.size == content.len() as u64),
+    )
+}
+
+#[test]
 fn extraction_deadline_settles_original_worker_under_backpressure() -> Result<()> {
     let directory = Directory::create()?;
     for ordinal in 0..1024 {

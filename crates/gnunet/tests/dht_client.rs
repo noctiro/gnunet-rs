@@ -1,9 +1,5 @@
 //! Feature-only SDK entrypoint. No socket, Runtime or Resolver is started.
 #![cfg(all(feature = "official-dht-client", any(unix, windows)))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "SDK entrypoint exercises original owners and offline admission."
-)]
 use gnunet::clients::dht::{Cancel, Client, EndpointSource, Get, Instance, Limits, Monitor};
 use gnunet::clients::dht::{
     clock,
@@ -56,6 +52,13 @@ fn optional_dht_facade_admits_and_cancels_offline_without_hidden_runtime()
     assert_eq!(client.stop(get)?, Cancel::BeforeIssue);
     assert_eq!(client.cancel_hello(hello)?, Cancel::BeforeIssue);
     assert_eq!(client.stop_monitor(monitor)?, Cancel::BeforeIssue);
+    #[cfg(feature = "official-dht-hello-offer")]
+    assert!(matches!(
+        client.offer_hello(b"offline", gnunet::types::AbsoluteTime::UNIX_EPOCH),
+        Err(gnunet::clients::dht::Error::Protocol(
+            gnunet::types::Error::NotReady
+        ))
+    ));
     assert!(client.epoch().is_none());
     assert_eq!(client.snapshot().attempts, 0);
     assert_eq!(client.snapshot().source_bytes, 0);

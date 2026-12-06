@@ -1,14 +1,10 @@
 //! Independent pure resolver protocol and original-effect ownership tests.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent protocol and ownership assertions"
-)]
 use gnunet_crypto::gns::{EdkeySecret, PkeySecret};
 use gnunet_gns::*;
 use gnunet_gnscrypto::{Block, Label, LabelArray, LabelStorage, ZoneSecret};
 use gnunet_gnsrecord::{ZoneKeyType, serialize};
-use gnunet_wire::official::FrameBuffer;
+use gnunet_wire::official::{FrameBuffer, SharedFrame};
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU16;
 
@@ -136,6 +132,42 @@ fn cache_miss_and_failure_move_the_original_query_to_dht() -> Result<(), Error> 
 }
 
 #[test]
+fn remote_result_storage_grows_with_applicable_records() -> Result<(), Error> {
+    let root = secret(33);
+    let zone = root.public_key();
+    let mut records = vec![rd(RecordType::A, 99, RecordFlags::NONE, &[1; 4]); 255];
+    let address = [192, 0, 2, 1];
+    records.push(rd(RecordType::A, 100, RecordFlags::NONE, &address));
+    let input = block(&root, "host", &records)?;
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::new(
+        &mut instance,
+        Limits {
+            cache: false,
+            ..Limits::default()
+        },
+    )?;
+
+    let query = resolver.lookup(request(zone, "host", RecordType::A))?;
+    resolver.revoked(effect(&resolver, query)?, false)?;
+    let remote = resolver.effect(query)?.ok_or(Error::NotReady)?;
+    assert!(matches!(remote.kind, EffectKind::Remote { .. }));
+    resolver.remote_block(remote.id, &input, 100)?;
+
+    let result = answer(&mut resolver, query)?;
+    assert_eq!(result.len(), 1);
+    assert!(
+        result.capacity() <= 8,
+        "expired rows must not reserve slots"
+    );
+    let record = &result[0];
+    assert_eq!(record.data, address);
+    assert_eq!(record.expiration_time, 100);
+    assert_eq!(record.origin, Origin::Gns(zone));
+    Ok(())
+}
+
+#[test]
 fn signed_cache_hits_still_require_the_original_authority_and_time() -> Result<(), Error> {
     let root = secret(31);
     let records = [rd(RecordType::A, 200, RecordFlags::NONE, &[192, 0, 2, 1])];
@@ -145,10 +177,16 @@ fn signed_cache_hits_still_require_the_original_authority_and_time() -> Result<(
     let mut instance = Instance::new();
     let mut resolver = Resolver::new(&mut instance, Limits::default())?;
 
+    let query = resolver.lookup(request(zone, "host", RecordType::A))?;
+    resolver.revoked(effect(&resolver, query)?, false)?;
+    resolver.cached_signed(effect(&resolver, query)?, Some(&signed), 100)?;
+    assert_eq!(answer(&mut resolver, query)?[0].data, [192, 0, 2, 1]);
+
     for (zone, label, now) in [
         (secret(32).public_key(), "host", 100),
         (zone, "other", 100),
         (zone, "host", 1001),
+        (zone, "host", 100),
     ] {
         let query = resolver.lookup(Lookup {
             policy: Policy::LocalOnly,
@@ -162,10 +200,6 @@ fn signed_cache_hits_still_require_the_original_authority_and_time() -> Result<(
         ));
     }
 
-    let query = resolver.lookup(request(zone, "host", RecordType::A))?;
-    resolver.revoked(effect(&resolver, query)?, false)?;
-    resolver.cached_signed(effect(&resolver, query)?, Some(&signed), 100)?;
-    assert_eq!(answer(&mut resolver, query)?[0].data, [192, 0, 2, 1]);
     Ok(())
 }
 
@@ -454,16 +488,16 @@ fn critical_unknown_and_apex_delegation_fail_but_expired_unknown_is_ignored() ->
     Ok(())
 }
 #[test]
-fn shadow_boundary_and_delayed_store_recompute_at_receipt_time() -> Result<(), Error> {
+fn shadow_selection_does_not_reverse_within_a_lookup() -> Result<(), Error> {
     let root = secret(8);
     let records = [
         rd(RecordType::A, 100, RecordFlags::NONE, &[1, 1, 1, 1]),
         rd(RecordType::A, 200, RecordFlags::SHADOW, &[2, 2, 2, 2]),
     ];
     let bytes = block(&root, "host", &records)?;
-    for (now, address) in [(100, [1, 1, 1, 1]), (101, [2, 2, 2, 2])] {
-        let mut i = Instance::new();
-        let mut r = Resolver::new(&mut i, Limits::default())?;
+    let mut i = Instance::new();
+    let mut r = Resolver::new(&mut i, Limits::default())?;
+    for (now, address) in [(100, [1; 4]), (101, [2; 4]), (100, [2; 4])] {
         let q = r.lookup(request(root.public_key(), "host", RecordType::A))?;
         cache(&mut r, q, &bytes, now)?;
         let answer = answer(&mut r, q)?;
@@ -471,44 +505,61 @@ fn shadow_boundary_and_delayed_store_recompute_at_receipt_time() -> Result<(), E
         assert_eq!(answer[0].data, address);
         assert!(!answer[0].flags.contains(RecordFlags::SHADOW));
     }
-    for (now, confirmed) in [(101, true), (101, false), (1001, true), (1001, false)] {
-        let mut i = Instance::new();
-        let mut r = Resolver::new(&mut i, Limits::default())?;
-        let q = r.lookup(request(root.public_key(), "host", RecordType::A))?;
-        r.revoked(effect(&r, q)?, false)?;
-        r.cached(effect(&r, q)?, None, 100)?;
-        let remote = r.effect(q)?.ok_or(Error::NotReady)?;
-        let EffectKind::Remote { key } = &remote.kind else {
-            return Err(Error::NotReady);
-        };
-        let key = *key;
-        let original = FrameBuffer::copy_from(&bytes, 16)?.freeze();
-        let address = original.as_ptr();
-        r.remote_block_owned(remote.id, original, 100)?;
-        let store = r.effect(q)?.ok_or(Error::NotReady)?;
-        let EffectKind::CachePut { block: cached } = &store.kind else {
-            return Err(Error::NotReady);
-        };
-        assert_eq!(cached.block().query()?, key);
-        assert_eq!(cached.bytes(), bytes);
-        assert_eq!(
-            cached.bytes().as_ptr(),
-            address,
-            "cache write retains the original received allocation"
-        );
-        if confirmed {
-            r.cache_stored(store.id, now)?;
-        } else {
-            r.failed(store.id, Error::Io, now)?;
-        }
-        if now == 101 {
-            assert_eq!(answer(&mut r, q)?[0].data, [2, 2, 2, 2]);
-        } else {
-            assert_eq!(r.take_result(q)?, Some(Err(Failure::NotFound)));
+    for (cache_failed, cache_at, remote_at, stored_at, expected) in [
+        (false, 100, 100, 101, Some([2; 4])),
+        (false, 100, 101, 100, Some([2; 4])),
+        (false, 101, 100, 100, Some([2; 4])),
+        (true, 101, 100, 100, Some([2; 4])),
+        (false, 100, 100, 1001, None),
+    ] {
+        for confirmed in [true, false] {
+            // Each scenario isolates the effect of this request's receipt times.
+            let mut instance = Instance::new();
+            let mut r = Resolver::new(&mut instance, Limits::default())?;
+            let q = r.lookup(request(root.public_key(), "host", RecordType::A))?;
+            r.revoked(effect(&r, q)?, false)?;
+            let cache = effect(&r, q)?;
+            if cache_failed {
+                r.failed(cache, Error::Io, cache_at)?;
+            } else {
+                r.cached(cache, None, cache_at)?;
+            }
+            let remote = r.effect(q)?.ok_or(Error::NotReady)?;
+            let EffectKind::Remote { key } = &remote.kind else {
+                return Err(Error::NotReady);
+            };
+            let key = *key;
+            let original = FrameBuffer::copy_from(&bytes, 16)?.freeze();
+            let address = original.as_ptr();
+            r.remote_block_owned(remote.id, original, remote_at)?;
+            let store = r.effect(q)?.ok_or(Error::NotReady)?;
+            let EffectKind::CachePut { block: cached } = &store.kind else {
+                return Err(Error::NotReady);
+            };
+            assert_eq!(cached.block().query()?, key);
+            assert_eq!(cached.bytes(), bytes);
+            assert_eq!(
+                cached.bytes().as_ptr(),
+                address,
+                "cache write retains the original received allocation"
+            );
+            if confirmed {
+                r.cache_stored(store.id, stored_at)?;
+            } else {
+                r.failed(store.id, Error::Io, stored_at)?;
+            }
+            if let Some(expected) = expected {
+                let result = answer(&mut r, q)?;
+                assert_eq!(result.len(), 1);
+                assert_eq!(
+                    result[0].data, expected,
+                    "cache {cache_at} (failed: {cache_failed}), DHT {remote_at}, cache insert {stored_at} (confirmed: {confirmed})"
+                );
+            } else {
+                assert_eq!(r.take_result(q)?, Some(Err(Failure::NotFound)));
+            }
         }
     }
-    let mut i = Instance::new();
-    let mut r = Resolver::new(&mut i, Limits::default())?;
     let q = r.lookup(request(root.public_key(), "host", RecordType::A))?;
     cache(
         &mut r,
@@ -537,26 +588,520 @@ fn refresh_hands_off_the_original_fresher_signed_frame() -> Result<(), Error> {
     cache(&mut resolver, query, &old, 100)?;
     let mut refresh = resolver.take_cache_refresh().ok_or(Error::NotReady)?;
     let duplicate = FrameBuffer::copy_from(&old, 0)?.freeze();
-    assert!(refresh.candidate(duplicate, 100, limits)?.is_none());
+    assert!(
+        resolver
+            .refresh_candidate(&mut refresh, duplicate, 100)?
+            .is_none()
+    );
 
     let wrong = block_until(&root, "other", &records, 2000)?;
     let wrong = FrameBuffer::copy_from(&wrong, 0)?.freeze();
     assert!(matches!(
-        refresh.candidate(wrong, 100, limits),
+        resolver.refresh_candidate(&mut refresh, wrong, 100),
         Err(Error::Authentication)
     ));
 
     let fresh = block_until(&root, "host", &records, 2000)?;
     let frame = FrameBuffer::copy_from(&fresh, 16)?.freeze();
     let address = frame.as_ptr();
-    let signed = refresh
-        .candidate(frame, 100, limits)?
-        .ok_or(Error::NotFound)?;
+    let signed = resolver
+        .refresh_candidate(&mut refresh, frame, 100)?
+        .ok_or(Error::NotFound)?
+        .into_frame();
     assert_eq!(signed.expiration(), 2000);
     assert_eq!(signed.bytes().as_ptr(), address);
     assert_eq!(signed.block().query()?, *refresh.key());
     Ok(())
 }
+
+#[test]
+fn withdrawn_private_record_does_not_reappear_in_a_later_lookup() -> Result<(), Error> {
+    let root = secret(88);
+    let mut scalars = ['\0'; 8];
+    let mut name = [0; 8];
+    let label = Label::normalize("host", &mut scalars, &mut name)?;
+    let records = [
+        rd(RecordType::TXT, 10, RecordFlags::PRIVATE, b"private"),
+        rd(RecordType::TXT, 30, RecordFlags::NONE, b"public"),
+    ];
+    let mut plain = [0; 128];
+    let len = serialize(&records, &mut plain)?;
+    let mut wire = [0; 256];
+    let old = root.seal_for_namecache(label, 30, &plain[..len], &mut wire)?;
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::new(&mut instance, Limits::default())?;
+    let lookup = request(root.public_key(), "host", RecordType::TXT);
+    for now in [11, 9, 10] {
+        let query = resolver.lookup(lookup)?;
+        cache(&mut resolver, query, old.as_bytes(), now)?;
+        let records = answer(&mut resolver, query)?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].data, b"public");
+    }
+
+    let body = resolver.take_expiry_checkpoint()?.ok_or(Error::NotReady)?;
+    let mut restarted = Instance::new();
+    let mut resolver =
+        Resolver::with_expiry_checkpoint(&mut restarted, Limits::default(), Some(&body))?;
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, old.as_bytes(), 9)?;
+    let records = answer(&mut resolver, query)?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].data, b"public");
+
+    // A forward sample for this signed content cannot suppress a distinct block.
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, old.as_bytes(), 100)?;
+    assert!(matches!(
+        resolver.effect(query)?.map(|effect| &effect.kind),
+        Some(EffectKind::Remote { .. })
+    ));
+    resolver.cancel(query)?;
+    drop(resolver.take_result(query)?);
+    let updated = block_until(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 40, RecordFlags::NONE, b"updated")],
+        40,
+    )?;
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, &updated, 9)?;
+    assert_eq!(answer(&mut resolver, query)?[0].data, b"updated");
+    Ok(())
+}
+
+#[test]
+fn a_cache_miss_time_does_not_create_evidence_for_later_queries() -> Result<(), Error> {
+    let root = secret(90);
+    let records = [
+        rd(RecordType::TXT, 150, RecordFlags::NONE, b"primary"),
+        rd(RecordType::TXT, 900, RecordFlags::SHADOW, b"fallback"),
+    ];
+    let bytes = block(&root, "host", &records)?;
+    let lookup = request(root.public_key(), "host", RecordType::TXT);
+
+    for cache_time in [250, 1001] {
+        let mut instance = Instance::new();
+        let mut resolver = Resolver::new(&mut instance, Limits::default())?;
+        let query = resolver.lookup(lookup)?;
+        resolver.revoked(effect(&resolver, query)?, false)?;
+        resolver.cached(effect(&resolver, query)?, None, cache_time)?;
+        let remote = effect(&resolver, query)?;
+        if cache_time == 250 {
+            resolver.remote_block(remote, &bytes, 100)?;
+            resolver.cache_stored(effect(&resolver, query)?, 100)?;
+            assert_eq!(answer(&mut resolver, query)?[0].data, b"fallback");
+        } else {
+            assert_eq!(
+                resolver.remote_block(remote, &bytes, 100),
+                Err(Error::Timeout)
+            );
+            resolver.cancel(query)?;
+            assert_eq!(resolver.take_result(query)?, Some(Err(Failure::Cancelled)));
+        }
+
+        let query = resolver.lookup(lookup)?;
+        resolver.revoked(effect(&resolver, query)?, false)?;
+        let cache = effect(&resolver, query)?;
+        assert_eq!(
+            resolver.cached(cache, Some(&bytes), u64::MAX),
+            Err(Error::TimeUncertain)
+        );
+        resolver.cached(cache, Some(&bytes), 100)?;
+        assert_eq!(answer(&mut resolver, query)?[0].data, b"primary");
+    }
+    Ok(())
+}
+
+#[test]
+fn refresh_does_not_reselect_an_envelope_already_observed_expired() -> Result<(), Error> {
+    let root = secret(89);
+    let records = [rd(RecordType::TXT, 200, RecordFlags::NONE, b"hello")];
+    let old = block(&root, "host", &records)?;
+    let next = block_until(&root, "host", &records, 2000)?;
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::new(&mut instance, Limits::default())?;
+    resolver.enable_cache_refresh(true);
+    let query = resolver.lookup(request(root.public_key(), "host", RecordType::TXT))?;
+    cache(&mut resolver, query, &old, 100)?;
+    let mut refresh = resolver.take_cache_refresh().ok_or(Error::NotReady)?;
+    for now in [2001, 100] {
+        let frame = FrameBuffer::copy_from(&next, 0)?.freeze();
+        assert!(
+            resolver
+                .refresh_candidate(&mut refresh, frame, now)?
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn restored_expiry_blocks_a_queued_write_and_keeps_distinct_content_valid() -> Result<(), Error> {
+    let root = secret(91);
+    let lookup = request(root.public_key(), "host", RecordType::TXT);
+    let old = block(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 200, RecordFlags::NONE, b"old")],
+    )?;
+    // Same authority and expiration (so the same slot), different signed contents.
+    let new = block(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 400, RecordFlags::NONE, b"new")],
+    )?;
+    let signed = SignedFrame::verify(
+        SharedFrame::try_new(FrameBuffer::copy_from(&old, 0)?.freeze())
+            .map_err(|rejected| rejected.reason)?,
+    )?;
+    let limits = Limits::default();
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::new(&mut instance, limits)?;
+    // Neither raw input nor a forward clock sample alone is evidence.
+    let mut invalid = old.clone();
+    *invalid.last_mut().ok_or(Error::Malformed)? ^= 1;
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, &invalid, 1001)?;
+    assert!(resolver.take_expiry_checkpoint()?.is_none());
+    resolver.cancel(query)?;
+    drop(resolver.take_result(query)?);
+
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, &old, 1001)?;
+    assert_eq!(resolver.check_cache_put(&signed, 100), Err(Error::Timeout));
+    let body = resolver.take_expiry_checkpoint()?.ok_or(Error::NotReady)?;
+    assert!(!resolver.expiry_checkpoint_pending());
+    assert!(body.len() <= Resolver::expiry_checkpoint_byte_limit(limits)?);
+
+    let mut restarted = Instance::new();
+    assert!(matches!(
+        Resolver::with_expiry_checkpoint(&mut restarted, limits, Some(&body[..body.len() - 1])),
+        Err(Error::Malformed)
+    ));
+    let mut resolver = Resolver::with_expiry_checkpoint(&mut restarted, limits, Some(&body))?;
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, &old, 100)?;
+    assert!(matches!(
+        resolver.effect(query)?.map(|effect| &effect.kind),
+        Some(EffectKind::Remote { .. })
+    ));
+    assert_eq!(resolver.check_cache_put(&signed, 100), Err(Error::Timeout));
+    assert!(!resolver.expiry_checkpoint_pending());
+
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, &new, 100)?;
+    assert_eq!(answer(&mut resolver, query)?[0].data, b"new");
+    Ok(())
+}
+
+#[test]
+fn expiry_checkpoint_pins_uncommitted_and_queried_contents() -> Result<(), Error> {
+    let root = secret(92);
+    let lookup = Lookup {
+        policy: Policy::LocalOnly,
+        ..request(root.public_key(), "host", RecordType::TXT)
+    };
+    let first = block(
+        &root,
+        "host",
+        &[
+            rd(RecordType::TXT, 200, RecordFlags::NONE, b"withdrawn"),
+            rd(RecordType::TXT, 400, RecordFlags::NONE, b"live"),
+        ],
+    )?;
+    let colliding = block(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 300, RecordFlags::NONE, b"other")],
+    )?;
+    let limits = Limits {
+        expiry_witnesses: 1,
+        ..Limits::default()
+    };
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::with_expiry_checkpoint(&mut instance, limits, None)?;
+
+    let initial = resolver.lookup(lookup)?;
+    cache(&mut resolver, initial, &first, 250)?;
+    let first_cut = resolver.expiry_dependency(initial)?;
+    assert!(first_cut > 0);
+    assert_eq!(resolver.expiry_revision(), first_cut);
+    let body = resolver.take_expiry_checkpoint()?.ok_or(Error::NotReady)?;
+
+    // An unrelated live record in the same slot needs neither a new cut nor a pin.
+    let live = resolver.lookup(lookup)?;
+    cache(&mut resolver, live, &colliding, 100)?;
+    assert_eq!(resolver.expiry_dependency(live)?, 0);
+    assert_eq!(answer(&mut resolver, live)?[0].data, b"other");
+    let rollback = resolver.lookup(lookup)?;
+    cache(&mut resolver, rollback, &first, 100)?;
+    assert_eq!(resolver.expiry_dependency(rollback)?, first_cut);
+
+    let collides = |resolver: &mut Resolver<'_>| -> Result<(), Error> {
+        let query = resolver.lookup(lookup)?;
+        assert_eq!(cache(resolver, query, &colliding, 350), Err(Error::Storage));
+        assert_eq!(
+            resolver.take_result(query)?,
+            Some(Err(Failure::Fault(Error::Storage)))
+        );
+        Ok(())
+    };
+    collides(&mut resolver)?;
+    let later = resolver.lookup(lookup)?;
+    cache(&mut resolver, later, &first, 450)?;
+    let second_cut = resolver.expiry_dependency(later)?;
+    assert!(second_cut > first_cut);
+    assert_eq!(resolver.take_expiry_checkpoint(), Err(Error::WouldBlock));
+    assert_eq!(
+        resolver.acknowledge_expiry_checkpoint(second_cut),
+        Err(Error::Conflict)
+    );
+    resolver.acknowledge_expiry_checkpoint(first_cut)?;
+    assert_eq!(answer(&mut resolver, initial)?[0].data, b"live");
+    assert_eq!(answer(&mut resolver, rollback)?[0].data, b"live");
+    collides(&mut resolver)?;
+    assert!(resolver.take_expiry_checkpoint()?.is_some());
+    resolver.acknowledge_expiry_checkpoint(second_cut)?;
+    collides(&mut resolver)?;
+    assert_eq!(resolver.take_result(later)?, Some(Err(Failure::NotFound)));
+    let replacement = resolver.lookup(lookup)?;
+    cache(&mut resolver, replacement, &colliding, 350)?;
+    assert!(resolver.expiry_dependency(replacement)? > second_cut);
+
+    // A restored witness still pins its slot, even though its dependency is zero.
+    let mut restarted = Instance::new();
+    let mut resolver = Resolver::with_expiry_checkpoint(&mut restarted, limits, Some(&body))?;
+    let restored = resolver.lookup(lookup)?;
+    cache(&mut resolver, restored, &first, 100)?;
+    assert_eq!(resolver.expiry_dependency(restored)?, 0);
+    assert_eq!(resolver.expiry_revision(), 0);
+    collides(&mut resolver)?;
+    assert_eq!(answer(&mut resolver, restored)?[0].data, b"live");
+    Ok(())
+}
+
+#[test]
+fn colliding_witnesses_survive_a_full_checkpoint_and_clock_rollback() -> Result<(), Error> {
+    let root = secret(92);
+    let lookup = Lookup {
+        policy: Policy::LocalOnly,
+        ..request(root.public_key(), "host", RecordType::TXT)
+    };
+    let limits = Limits {
+        expiry_witnesses: 4,
+        ..Limits::default()
+    };
+    // Same signer and envelope expiration, with distinct authenticated contents.
+    let labels = [b"a", b"b", b"c", b"d", b"e"];
+    let blocks = labels
+        .iter()
+        .map(|label| {
+            block(
+                &root,
+                "host",
+                &[
+                    rd(RecordType::TXT, 200, RecordFlags::NONE, b"withdrawn"),
+                    rd(RecordType::TXT, 400, RecordFlags::NONE, *label),
+                ],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (accepted, rejected) = blocks.split_at(limits.expiry_witnesses);
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::with_expiry_checkpoint(&mut instance, limits, None)?;
+    for bytes in accepted {
+        let query = resolver.lookup(lookup)?;
+        cache(&mut resolver, query, bytes, 250)?;
+    }
+    let revision = resolver.expiry_revision();
+    let query = resolver.lookup(lookup)?;
+    assert_eq!(
+        cache(&mut resolver, query, &rejected[0], 250),
+        Err(Error::Storage)
+    );
+    assert_eq!(resolver.expiry_revision(), revision);
+    let checkpoint = resolver.take_expiry_checkpoint()?.ok_or(Error::NotReady)?;
+
+    let mut restarted = Instance::new();
+    let mut resolver = Resolver::with_expiry_checkpoint(&mut restarted, limits, Some(&checkpoint))?;
+    for (label, bytes) in labels.into_iter().zip(accepted) {
+        let query = resolver.lookup(lookup)?;
+        cache(&mut resolver, query, bytes, 100)?;
+        let records = answer(&mut resolver, query)?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].data, label);
+    }
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, &rejected[0], 100)?;
+    assert_eq!(answer(&mut resolver, query)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn expiry_dependency_crosses_effects_and_guard_checks_exact_bytes() -> Result<(), Error> {
+    let root = secret(93);
+    let lookup = request(root.public_key(), "host", RecordType::TXT);
+    let old = block(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 500, RecordFlags::NONE, b"old")],
+    )?;
+    let newer = block_until(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 2000, RecordFlags::NONE, b"new")],
+        3000,
+    )?;
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::with_expiry_checkpoint(&mut instance, Limits::default(), None)?;
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, &old, 1001)?;
+    let dependency = resolver.expiry_dependency(query)?;
+    assert!(dependency > 0);
+
+    resolver.remote_block(effect(&resolver, query)?, &newer, 1001)?;
+    let EffectKind::CachePut { block: pending } =
+        &resolver.effect(query)?.ok_or(Error::NotReady)?.kind
+    else {
+        return Err(Error::Conflict);
+    };
+    assert_eq!(resolver.cache_put_dependency(pending, 1000)?, 0);
+    assert_eq!(resolver.prepare_cache_put(query, 1000)?, dependency);
+    resolver.cache_stored(effect(&resolver, query)?, 1001)?;
+    assert_eq!(resolver.expiry_dependency(query)?, dependency);
+    assert!(resolver.take_expiry_checkpoint()?.is_some());
+    resolver.acknowledge_expiry_checkpoint(dependency)?;
+    assert_eq!(answer(&mut resolver, query)?[0].data, b"new");
+    Ok(())
+}
+
+#[test]
+fn remote_collision_faults_instead_of_exhausting_the_stream() -> Result<(), Error> {
+    let root = secret(94);
+    let lookup = request(root.public_key(), "host", RecordType::TXT);
+    let first = block(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 200, RecordFlags::NONE, b"first")],
+    )?;
+    let second = block(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 300, RecordFlags::NONE, b"second")],
+    )?;
+    let mut instance = Instance::new();
+    let limits = Limits {
+        expiry_witnesses: 1,
+        ..Limits::default()
+    };
+    let mut resolver = Resolver::with_expiry_checkpoint(&mut instance, limits, None)?;
+    let observer = resolver.lookup(lookup)?;
+    resolver.revoked(effect(&resolver, observer)?, false)?;
+    resolver.cached(effect(&resolver, observer)?, None, 100)?;
+    resolver.remote_block(effect(&resolver, observer)?, &first, 100)?;
+    assert_eq!(resolver.expiry_dependency(observer)?, 0);
+
+    let query = resolver.lookup(lookup)?;
+    cache(&mut resolver, query, &first, 250)?;
+    let signed = SignedFrame::verify(
+        SharedFrame::try_new(FrameBuffer::copy_from(&first, 0)?.freeze())
+            .map_err(|rejected| rejected.reason)?,
+    )?;
+    let dependency = resolver.expiry_dependency(query)?;
+    assert!(dependency > 0);
+    assert_eq!(resolver.cache_put_dependency(&signed, 100)?, dependency);
+    assert_eq!(resolver.prepare_cache_put(observer, 100)?, dependency);
+    assert_eq!(resolver.expiry_dependency(observer)?, dependency);
+    assert_eq!(
+        resolver.cache_put_dependency(&signed, 1001),
+        Err(Error::Timeout)
+    );
+    assert!(resolver.take_expiry_checkpoint()?.is_some());
+    resolver.acknowledge_expiry_checkpoint(dependency)?;
+    assert_eq!(resolver.take_result(query)?, Some(Err(Failure::NotFound)));
+
+    // Only the still-queued cache put depends on the committed exact witness.
+    let colliding = resolver.lookup(lookup)?;
+    resolver.revoked(effect(&resolver, colliding)?, false)?;
+    resolver.cached(effect(&resolver, colliding)?, None, 350)?;
+    assert_eq!(
+        resolver.remote_block(effect(&resolver, colliding)?, &second, 350),
+        Err(Error::Storage)
+    );
+    assert_eq!(
+        resolver.take_result(colliding)?,
+        Some(Err(Failure::Fault(Error::Storage)))
+    );
+
+    resolver.cancel(observer)?;
+    // Cancel releases the pin at once, before the canceled result is taken.
+    let replacement = resolver.lookup(lookup)?;
+    resolver.revoked(effect(&resolver, replacement)?, false)?;
+    resolver.cached(effect(&resolver, replacement)?, None, 350)?;
+    resolver.remote_block(effect(&resolver, replacement)?, &second, 350)?;
+    assert!(resolver.expiry_dependency(replacement)? > dependency);
+    assert_eq!(
+        resolver.take_result(observer)?,
+        Some(Err(Failure::Cancelled))
+    );
+    Ok(())
+}
+
+#[test]
+fn refresh_rejects_eviction_of_the_selected_frames_witness() -> Result<(), Error> {
+    let root = secret(95);
+    let lookup = request(root.public_key(), "host", RecordType::TXT);
+    let old = block(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 600, RecordFlags::NONE, b"old")],
+    )?;
+    let fresh = block_until(
+        &root,
+        "host",
+        &[
+            rd(RecordType::TXT, 200, RecordFlags::NONE, b"withdrawn"),
+            rd(RecordType::TXT, 600, RecordFlags::NONE, b"fresh"),
+        ],
+        2000,
+    )?;
+    let colliding = block_until(
+        &root,
+        "host",
+        &[rd(RecordType::TXT, 300, RecordFlags::NONE, b"other")],
+        2000,
+    )?;
+    let mut instance = Instance::new();
+    let limits = Limits {
+        expiry_witnesses: 1,
+        ..Limits::default()
+    };
+    let mut resolver = Resolver::with_expiry_checkpoint(&mut instance, limits, None)?;
+    resolver.enable_cache_refresh(true);
+    let seed = resolver.lookup(lookup)?;
+    cache(&mut resolver, seed, &old, 100)?;
+    let mut refresh = resolver.take_cache_refresh().ok_or(Error::NotReady)?;
+    assert_eq!(answer(&mut resolver, seed)?[0].data, b"old");
+    let fresh = FrameBuffer::copy_from(&fresh, 0)?.freeze();
+    let selected = resolver
+        .refresh_candidate(&mut refresh, fresh, 250)?
+        .ok_or(Error::NotFound)?;
+
+    let dependency = resolver.refresh_cache_put_dependency(&selected, 100)?;
+    assert!(dependency > 0);
+    assert!(resolver.take_expiry_checkpoint()?.is_some());
+    resolver.acknowledge_expiry_checkpoint(dependency)?;
+    let replacement = resolver.lookup(lookup)?;
+    cache(&mut resolver, replacement, &colliding, 350)?;
+    assert!(resolver.expiry_dependency(replacement)? > dependency);
+    assert_eq!(
+        resolver.refresh_cache_put_dependency(&selected, 100),
+        Err(Error::Storage)
+    );
+    Ok(())
+}
+
 #[test]
 fn relative_redirect_preserves_remainder_and_cross_zone_target() -> Result<(), Error> {
     let root = secret(9);

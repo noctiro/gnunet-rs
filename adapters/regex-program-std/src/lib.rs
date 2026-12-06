@@ -1,14 +1,14 @@
 //! Actual standard REGEX SERVICE frontend, parameterized by a real DHT Factory.
 //!
-//! NativeFactory provides the actual ordinary DHT binding, with no dummy backend.
+//! The installed service uses `IpcFactory` to reach DHT over service IPC.
 //! It joins the admitted IPC/distributed Core, real PILS signer, shared Resolver,
 //! caller's actual DHT provider, selected logging and official statistics owner.
 #![deny(unsafe_code, missing_docs)]
 mod control;
 mod factory;
+mod ipc;
 mod lifecycle;
-mod native;
-pub use native::NativeFactory;
+pub use ipc::IpcFactory;
 mod profiler;
 pub use profiler::run_profiler;
 mod reporting;

@@ -12,12 +12,19 @@ and reply limits. Each admitted request is encoded into an owned frame, which
 moves directly to the write queue and is released after the final write. Idle
 slots need no wire buffers. No service or background task is started.
 
+Producers can fill `Client::put_buffer` directly and pass it with a `DataHeader`
+to `Client::submit_put`. Call `PutBuffer::prepare` first when a journal needs to
+inspect the exact frame before `Client::submit_prepared_put`. The same allocation
+moves into the queue. A draft is bounded by the client's frame limit and does
+not occupy a request slot until admission.
+
 Submit requests and call `drive` until the result is available through `take`.
 `Taken` retains the STATUS/DATA/DATA_END bytes; DATA is already terminal.
 One physical stream has one request in flight. Partial input/output and original
 deadlines survive dropped drive futures and observation timeouts. Reply storage
-is reserved before the pure owner accepts a response. Large replies keep the
-original receive allocation, charged against the retained reply byte limit.
+is committed only after the shared protocol owner matches a response to the
+active request. Ignored frames take no reply capacity. Matched replies move
+eligible receive backing and are charged for the entire retained allocation.
 
 Cancellation removes a leased frame only when framing proves zero written bytes. Written requests retain ownership while draining their reply or until
 bounded physical retirement. PUT/REMOVE/replication can have uncertain effects
@@ -34,8 +41,8 @@ to their original owners. An absent protocol epoch does not claim that no native
 connection attempt existed. A later independent read may reuse the client with
 a fresh request and original new bounds.
 
-The SDK opt-in is `official-datastore`. It preserves caller-selected Resolver and
-clock ports.
+Enable `client` (SDK `official-datastore`) to use the client with
+caller-selected Resolver and clock ports.
 
 ## Service interface
 
@@ -44,9 +51,11 @@ Unix/TCP listeners over `gnunet-datastore::Service` and any explicit `Backend`.
 It starts one bounded, serialized storage worker. The connection and
 reservation tables allocate as clients connect and reserve quota. Each socket
 retains its original job and at most one reply. Socket and worker readiness
-schedule the original client; shutdown also schedules idle clients. Large
-requests move their receive allocation to the worker; small frames use a
-reusable receive buffer.
+schedule the original client; shutdown also schedules idle clients. The socket
+owner decodes each request once. Control and query jobs carry only their fields;
+PUT and REMOVE carry their value bytes. A large value can move its original
+receive allocation to the worker; a small value copies only its payload from
+the reusable receive buffer.
 A closed socket still counts against the connection limit until the worker
 has settled its job and released its reservations. Dropped waits preserve
 original jobs and streams. GET, zero-anonymity, and replication reads prepare
@@ -68,8 +77,19 @@ return only the remaining quota; RIDs remain bound to their original connection.
 
 ## Storage and recovery
 
-`backend::Store` is an independent native implementation: metadata
-indexes, immutable UID value files, and checksummed WAL and checkpoints.
+The optional `sqlite` feature adds `backend::sqlite::Sqlite`. It keeps values in the
+database and recovers only the bounded metadata indexes at startup. PUT,
+eviction and updates to the UID high-water mark commit together; the worker
+publishes index changes after the transaction succeeds. The [shared SQLite
+host](../sqlite-std/README.md) owns locking, schema verification and settlement.
+
+The `backend` feature (SDK `official-datastore-backend`) provides
+`backend::Store` and `backend::Heap` without a socket runtime. The normal
+DATASTORE daemon selects both `server` and `backend`. The heap keeps values
+in memory and releases them when its worker exits. It shares the durable
+store's selection, quota and reclamation policies and opens no storage files.
+The durable store uses metadata indexes,
+immutable UID value files, and checksummed WAL and checkpoints.
 Checkpoints and WAL records stream in bounded blocks. Recovery reuses its WAL
 buffers and builds the live UID directory directly in bounded metadata pages.
 Deletes compact the affected pages and update only the affected key buckets.
@@ -110,6 +130,14 @@ barriers. `Store::directory_sync` reports the last successful observation coveri
 the values directory, store root and its parent. A pending naming operation or
 fenced store returns `None`.
 [Native naming barriers](../native-std/API.md#anchored-filesystem-operations)
+
+The `postgres` feature adds a bounded SQL backend. One storage worker owns
+the [database session](../postgres-std/README.md) and holds its writer lock
+through shutdown. Its SQL transactions account for quota and publish usage
+after commit; database operations do not keep a complete row cache in the
+process. A deadline after COMMIT was submitted leaves the outcome unknown,
+fences the session and is never replayed. Configure PostgreSQL through the
+[standalone service](../../apps/gnunet-service-datastore/README.md#postgresql).
 
 ## Configuration and examples
 

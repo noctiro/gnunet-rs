@@ -48,12 +48,6 @@ pub enum Received<'a> {
         partial: bool,
     },
 }
-struct Envelope {
-    bytes: Vec<u8>,
-    offset: usize,
-    in_flight: bool,
-}
-
 /// Exclusive space for the complete frame whose bytes passed admission.
 pub(crate) struct SendSlot<'a> {
     connection: &'a mut FramedConnection,
@@ -64,11 +58,7 @@ impl SendSlot<'_> {
     pub(crate) fn commit(self, bytes: Vec<u8>) {
         debug_assert_eq!(self.len, bytes.len());
         self.connection.pending_bytes += self.len;
-        self.connection.tx.push_back(Envelope {
-            bytes,
-            offset: 0,
-            in_flight: false,
-        });
+        self.connection.tx.push_back(bytes);
     }
 }
 
@@ -77,7 +67,10 @@ impl SendSlot<'_> {
 pub struct FramedConnection {
     rx: FrameReader,
     failed: bool,
-    tx: VecDeque<Envelope>,
+    tx: VecDeque<Vec<u8>>,
+    // Only the head can start a send. Some(0) records an actual EAGAIN/EINTR
+    // attempt that has not transferred bytes.
+    tx_head_offset: Option<usize>,
     pending_bytes: usize,
     max_pending_bytes: usize,
     max_frames: usize,
@@ -101,6 +94,7 @@ impl FramedConnection {
             rx,
             failed: false,
             tx: VecDeque::new(),
+            tx_head_offset: None,
             pending_bytes: 0,
             max_pending_bytes,
             max_frames,
@@ -160,7 +154,7 @@ impl FramedConnection {
     /// Logical source MQ length. Only the actual in-flight head is excluded;
     /// readiness without an eligible write attempt never changes this count.
     pub fn mq_length(&self) -> usize {
-        self.tx.len() - usize::from(self.tx.front().is_some_and(|head| head.in_flight))
+        self.tx.len() - usize::from(self.tx_head_offset.is_some())
     }
     /// Whether no durable envelope remains to write.
     pub fn tx_empty(&self) -> bool {
@@ -260,7 +254,7 @@ impl FramedConnection {
         if self.failed {
             return Poll::Ready(Err(Error::Closed));
         }
-        let Some(head) = self.tx.front_mut() else {
+        let Some(head) = self.tx.front() else {
             return Poll::Ready(Ok(false));
         };
         let stream = self.rx.connection();
@@ -272,11 +266,9 @@ impl FramedConnection {
             }
             Poll::Ready(Ok(())) => {}
         }
-        let end = head
-            .bytes
-            .len()
-            .min(head.offset.saturating_add(self.io_slice));
-        let sent = match stream.try_write(&head.bytes[head.offset..end]) {
+        let offset = self.tx_head_offset.unwrap_or(0);
+        let end = head.len().min(offset.saturating_add(self.io_slice));
+        let sent = match stream.try_write(&head[offset..end]) {
             Ok(0) => {
                 self.failed = true;
                 return Poll::Ready(Err(Error::Io(io::ErrorKind::WriteZero.into())));
@@ -288,7 +280,7 @@ impl FramedConnection {
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) =>
             {
-                head.in_flight = true;
+                self.tx_head_offset = Some(offset);
                 cx.waker().wake_by_ref();
                 return Poll::Ready(Ok(true));
             }
@@ -297,11 +289,13 @@ impl FramedConnection {
                 return Poll::Ready(Err(Error::Io(error)));
             }
         };
-        head.in_flight = true;
-        head.offset += sent;
+        let offset = offset + sent;
         self.pending_bytes -= sent;
-        if head.offset == head.bytes.len() {
+        if offset == head.len() {
             drop(self.tx.pop_front());
+            self.tx_head_offset = None;
+        } else {
+            self.tx_head_offset = Some(offset);
         }
         Poll::Ready(Ok(true))
     }

@@ -1,8 +1,8 @@
 //! Native STATISTICS publication for the CADET daemon.
-use gnunet_cadet_host::startup::statistics::{
+use gnunet_cadet_host::startup::program::{
     COUNT, GAUGES, NAMES, Publisher, PublisherContext, Snapshot,
 };
-use gnunet_ipc_unix::{
+use gnunet_statistics_host::{
     handle::Instance,
     producer::{self, Metric, Producer, Progress},
 };

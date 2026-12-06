@@ -1,39 +1,88 @@
 //! Exact existing identity-bound replay image and checked record bounds.
-use super::{CHECKSUM, HEADER, JournalError, PeerId};
+use super::{JournalError, PeerId};
 use gnunet_types::Error;
+
+const HEADER: usize = 48;
+const RECORD_BYTES: usize = 40;
+const CHECKSUM: usize = 32;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Record {
-    pub(super) peer: PeerId,
-    pub(super) monotonic: u64,
+struct Record {
+    peer: PeerId,
+    monotonic: u64,
 }
-#[derive(Debug, Eq, PartialEq)]
+
+#[derive(Debug, Default, Eq, PartialEq)]
 pub(super) struct Snapshot {
-    pub(super) highwater: u64,
-    pub(super) records: Vec<Record>,
+    highwater: u64,
+    records: Vec<Record>,
 }
+
 impl Snapshot {
-    pub(super) fn duplicate(&self, maximum: usize) -> Result<Self, JournalError> {
-        let mut records = Vec::new();
-        records
-            .try_reserve_exact(
-                self.records
-                    .len()
-                    .checked_add(1)
-                    .ok_or(Error::Overflow)?
-                    .min(maximum),
-            )
-            .map_err(|_| Error::Capacity)?;
-        records.extend_from_slice(&self.records);
+    fn peer_index(&self, peer: PeerId) -> Result<usize, usize> {
+        self.records
+            .binary_search_by_key(&peer, |record| record.peer)
+    }
+
+    pub(super) fn latest(&self, peer: PeerId) -> Option<u64> {
+        self.peer_index(peer)
+            .ok()
+            .map(|at| self.records[at].monotonic)
+    }
+
+    pub(super) fn advance_peer(
+        &self,
+        peer: PeerId,
+        monotonic: u64,
+        maximum: usize,
+    ) -> Result<Self, JournalError> {
+        let (before, after) = match self.peer_index(peer) {
+            Ok(at) if monotonic <= self.records[at].monotonic => return Err(Error::Replay.into()),
+            Err(_) if self.records.len() >= maximum => return Err(Error::Capacity.into()),
+            Ok(at) => (&self.records[..at], &self.records[at + 1..]),
+            Err(at) => self.records.split_at(at),
+        };
+        let count = (before.len() + after.len())
+            .checked_add(1)
+            .ok_or(Error::Overflow)?;
+        let mut records = reserve_records(count)?;
+        records.extend_from_slice(before);
+        records.push(Record { peer, monotonic });
+        records.extend_from_slice(after);
         Ok(Self {
             highwater: self.highwater,
             records,
         })
     }
-    pub(super) fn encode(&self, local: PeerId) -> Result<Vec<u8>, JournalError> {
-        let size = HEADER
-            .checked_add(self.records.len().checked_mul(40).ok_or(Error::Overflow)?)
+
+    pub(super) fn reserve_monotime(
+        &self,
+        minimum: u64,
+        span: u64,
+    ) -> Result<(Self, (u64, u64)), JournalError> {
+        let tail = span.checked_sub(1).ok_or(Error::InvalidInput)?;
+        let first = minimum.max(self.highwater.checked_add(1).ok_or(Error::Overflow)?);
+        let end = first.checked_add(tail).ok_or(Error::Overflow)?;
+        let mut records = reserve_records(self.records.len())?;
+        records.extend_from_slice(&self.records);
+        Ok((
+            Self {
+                highwater: end,
+                records,
+            },
+            (first, end),
+        ))
+    }
+
+    pub(super) fn encoded_len_for(count: usize) -> Result<usize, Error> {
+        HEADER
+            .checked_add(count.checked_mul(RECORD_BYTES).ok_or(Error::Overflow)?)
             .and_then(|n| n.checked_add(CHECKSUM))
-            .ok_or(Error::Overflow)?;
+            .ok_or(Error::Overflow)
+    }
+
+    pub(super) fn encode(&self, local: PeerId) -> Result<Vec<u8>, JournalError> {
+        let size = Self::encoded_len_for(self.records.len())?;
         let mut out = Vec::new();
         out.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
         out.extend_from_slice(b"GUR1");
@@ -48,7 +97,7 @@ impl Snapshot {
             out.extend_from_slice(&record.peer);
             out.extend_from_slice(&record.monotonic.to_be_bytes());
         }
-        let checksum = gnunet_crypto::hash256(&out);
+        let checksum = gnunet_hash::hash256(&out);
         out.extend_from_slice(&checksum);
         Ok(out)
     }
@@ -65,21 +114,18 @@ impl Snapshot {
         }
         let count =
             u32::from_be_bytes(input[44..48].try_into().map_err(|_| Error::Truncated)?) as usize;
-        let length = HEADER
-            .checked_add(count.checked_mul(40).ok_or(Error::Overflow)?)
-            .and_then(|n| n.checked_add(CHECKSUM))
-            .ok_or(Error::Overflow)?;
+        let length = Self::encoded_len_for(count)?;
         if count > maximum || input.len() != length {
             return Err(Error::Storage.into());
         }
-        if input[length - CHECKSUM..] != gnunet_crypto::hash256(&input[..length - CHECKSUM]) {
+        if input[length - CHECKSUM..] != gnunet_hash::hash256(&input[..length - CHECKSUM]) {
             return Err(Error::Storage.into());
         }
-        let mut records = Vec::new();
-        records
-            .try_reserve_exact(count)
-            .map_err(|_| Error::Capacity)?;
-        for raw in input[HEADER..length - CHECKSUM].as_chunks::<40>().0 {
+        let mut records = reserve_records(count)?;
+        for raw in input[HEADER..length - CHECKSUM]
+            .as_chunks::<RECORD_BYTES>()
+            .0
+        {
             let peer = raw[..32].try_into().map_err(|_| Error::Truncated)?;
             if records
                 .last()
@@ -97,4 +143,12 @@ impl Snapshot {
             records,
         })
     }
+}
+
+fn reserve_records(count: usize) -> Result<Vec<Record>, Error> {
+    let mut records = Vec::new();
+    records
+        .try_reserve_exact(count)
+        .map_err(|_| Error::Capacity)?;
+    Ok(records)
 }

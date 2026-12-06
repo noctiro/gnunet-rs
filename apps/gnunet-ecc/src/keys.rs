@@ -3,9 +3,9 @@ use crate::{
     options::Print,
     run::{Facts, Guard},
 };
-use gnunet_crypto::EddsaPrivateKey;
-use gnunet_gnsrecord::{decode_base32, encode_base32};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_session_crypto::exchange::EcdheSecret;
+use gnunet_types::base32::{decode as decode_base32, encode as encode_base32};
 use std::{
     io::{self, Write},
     path::Path,

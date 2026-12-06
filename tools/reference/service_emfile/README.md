@@ -1,10 +1,8 @@
 # Native service EMFILE suspension observations
 
-The pair uses an unchanged normal C `gnunet-service-statistics` daemon and a
-Rust component fixture built from the public `serve_statistics_on` API. The
-fixture declares 1100 client slots, which exceeds the official native 1024 FD
-boundary. It is not the production Rust app or its default capacity, and this
-receipt does not complete a generic SERVICE/STATISTICS owner.
+The comparison pairs the official STATISTICS daemon with a Rust component
+using `serve_statistics_on` and a fixture-only capacity above Darwin's
+1024-descriptor boundary.
 
 ## Usage
 
@@ -26,32 +24,19 @@ the test parent retains its original high RLIMIT, which is not changed. Then:
 5. Close every remaining owned peer. Gracefully stop/reap the original process
    and verify all private runtime directories were removed.
 
-The Unix-fill/TCP-queue and TCP-fill/Unix-queue profiles run separately. This
-avoids two waiting connections competing for one freed descriptor and creating
-an unrelated second EMFILE. Different runtimes may reserve different baseline
-FDs, so equal admitted-client counts are not required. Actual counts and all
-raw events are retained. Both runtimes happened to admit1016 clients in the
-current Darwin observations. Rust also reports exactly one native EMFILE per
-profile and a final report with one rejected stream and all admitted
-clients closed; the core client count must be zero.
+Unix-fill/TCP-queue and TCP-fill/Unix-queue run separately. Compare suspension
+and resumption, since runtimes can reserve different numbers of descriptors.
+Rust must report one rejection and no admitted clients left at shutdown.
 
-Source anchors in the fixed v0.29.1 tree are `service.c:do_suspend`,
-`accept_client`, `do_resume`, `finish_client_drop` and
-`network.c:initialize_network_handle`. The C service suspends all listen tasks
-on EMFILE and resumes on the close of a non-persisted admitted client,
-unless shutdown is also active. STATISTICS never calls client_persist, so the
-persisted generic-SERVICE branch is source-reviewed here but is not exercised
-by these daemon processes. A finite one-second no-response window is an
-observation, not a claim that time alone proves infinite suspension.
+In v0.29.1, see `service.c` (`do_suspend`, `accept_client`, `do_resume`,
+`finish_client_drop`) and `network.c:initialize_network_handle`. The comparison
+covers the ordinary STATISTICS client lifecycle, where `client_persist` is
+unused. The observation is bounded by the specified wait windows.
 
-All configs, HOME, BASE and XDG paths are new private directories. Connections
-use only owned Unix sockets and127.0.0.1. The C daemon has no DATABASE. No public
-DNS, user config, system accounts, services, `/etc` writes, process-limit
-changes or mutable C libraries are used.
-
-The fixture is in `adapters/ipc-unix/examples/service_emfile.rs`; the paired
-verifier is in this directory. Historical isolated handoffs and C-only trials
-certify their recorded inputs and do not replace a current-source run.
+The [Rust fixture](../../../adapters/statistics-std/examples/service_emfile.rs)
+uses private state and Unix/loopback sockets. Run the verifier from this
+directory on Darwin with `/usr/sbin/lsof` and a parent `RLIMIT_NOFILE` above
+8192. Choose an output directory outside every input:
 
 ```sh
 python3 -B verify.py --repo /absolute/repo \
@@ -60,11 +45,5 @@ python3 -B verify.py --repo /absolute/repo \
   --output /absolute/new-output
 ```
 
-The output must be disjoint from every input. The wrapper uses pinned
-Cargo1.100.0, offline/locked builds, jobs2 and an output-local target; it validates
-one Cargo compiler artifact rather than guessing a previously compiled
-binary. It runs strict package lints and the four process profiles. Sources,
-file membership, tools, receipts, binaries, C source and normal libraries are
-bound and checked before/after. The current native observation profile requires
-`lsof` at `/usr/sbin/lsof` and a parent RLIMIT_NOFILE above8192; other platform
-profiles fail visibly rather than substituting a source component or mock.
+The verifier builds the fixture offline with the
+[repository toolchain](../../../rust-toolchain.toml) and two jobs.

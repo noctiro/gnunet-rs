@@ -9,11 +9,11 @@ license.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "time"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["process", "signal", "term"] }
+nix = { workspace = true, features = ["fs", "process", "signal", "term"] }
 
 [target.'cfg(windows)'.dependencies]
 gnunet-native = { workspace = true, features = ["process-job"] }
-gnunet-service-runtime.workspace = true
+gnunet-service-runtime = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

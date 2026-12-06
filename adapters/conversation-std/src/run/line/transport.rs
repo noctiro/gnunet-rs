@@ -2,7 +2,6 @@
 use super::{
     Bounds, Completion, Error, Fault, NativeKind, PendingNative, ReceiveOwner, Source, State, cadet,
 };
-use std::io;
 
 pub(super) struct Recovery {
     pub previous: Source,
@@ -12,21 +11,7 @@ pub(super) struct Recovery {
 fn recoverable(cause: &cadet::LossCause) -> bool {
     match cause {
         cadet::LossCause::Eof => true,
-        cadet::LossCause::Io(error) => {
-            gnunet_client_host::resolution::PortError::from_io(error).is_none()
-                && matches!(
-                    error.kind(),
-                    io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::NotConnected
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::NetworkDown
-                        | io::ErrorKind::NetworkUnreachable
-                        | io::ErrorKind::HostUnreachable
-                )
-        }
+        cadet::LossCause::Io(error) => gnunet_client_host::is_stream_loss(error),
         cadet::LossCause::Protocol(_) | cadet::LossCause::Requested => false,
     }
 }

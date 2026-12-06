@@ -3,8 +3,9 @@
 use super::GET_FIB;
 use super::{SET_FIB, enable_header, get_fib, ioctl, process_fib, read_int, set_int, verify};
 use crate::DeviceHandle;
+use crate::device::{DeviceSetupError, finish_freebsd_close, setup_failure};
 use crate::platform::{control_socket, index, invalid, name, request};
-use std::{io, mem::size_of, os::fd::OwnedFd, os::unix::fs::OpenOptionsExt};
+use std::{ffi::CStr, io, mem::size_of, os::fd::OwnedFd, os::unix::fs::OpenOptionsExt};
 const CREATE: libc::c_ulong = nix::request_code_readwrite!(b'i', 122, size_of::<libc::ifreq>());
 const DESTROY: libc::c_ulong = nix::request_code_write!(b'i', 121, size_of::<libc::ifreq>());
 const RENAME: libc::c_ulong = nix::request_code_write!(b'i', 40, size_of::<libc::ifreq>());
@@ -34,6 +35,13 @@ impl From<io::Error> for CreationFailure {
     }
 }
 impl CreationFailure {
+    fn after_create(cleanup: Result<io::Error, DeviceSetupError>) -> Self {
+        match cleanup {
+            Ok(error) => Self::Reclaimed(error),
+            Err(cause) => Self::Unknown(io::Error::new(cause.error().kind(), cause)),
+        }
+    }
+
     pub(crate) fn into_parts(self) -> (io::Error, bool) {
         match self {
             Self::Before(error) | Self::Reclaimed(error) => (error, true),
@@ -92,6 +100,17 @@ impl InterfaceLease {
             lifetime,
             retired: None,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_test_checkpoint(
+        socket: OwnedFd,
+        record: crate::recovery::Record,
+        journal: crate::recovery::Journal,
+    ) -> Self {
+        let name = record.name;
+        let mut lease = Self::recovered(socket, record, Lifetime::Manual, name);
+        lease.checkpoint = Some(Box::new(journal));
+        lease
     }
     pub(crate) fn destroy(self) -> Result<(), InterfaceCleanupError> {
         self.retire().map(drop)
@@ -252,16 +271,12 @@ pub(crate) fn open_recorded(
     attempt(desired, Some(birth), fib)
 }
 
-fn confirm_transient(device: &mut DeviceHandle) -> io::Result<()> {
-    let (fd, lease) = device.recovery_parts()?;
+fn confirm_transient(fd: &OwnedFd, lease: &mut InterfaceLease) -> io::Result<()> {
     // TUNSTRANSIENT has already transferred removal to the driver's final
     // close. Preserve that authority even if verification refuses publication.
     lease.lifetime = Lifetime::Transient;
     if read_int(fd, GET_TRANSIENT)? != 1 {
         return Err(invalid("kernel did not enable transient TUN lifetime"));
-    }
-    if lease.recovery.is_none() {
-        device.interface = None;
     }
     Ok(())
 }
@@ -295,100 +310,99 @@ fn attempt(
         retired: None,
     };
     lease.update(&req.ifr_name);
-    let mut device = DeviceHandle::persistent(lease);
-    let configured = (|| {
-        let lease = device
-            .interface
-            .as_mut()
-            .ok_or_else(|| invalid("missing created interface owner"))?;
-        let created = lease.name()?.to_owned();
-        lease.index = Some(index(&created)?);
-        if let Some(birth) = birth {
-            super::recovery::install_created(lease, &created, birth)?;
+    let (created, fd) = match open_created(&mut lease, birth) {
+        Ok(opened) => opened,
+        Err(error) => {
+            let cleanup = finish_freebsd_close(Ok(()), lease.retire()).map(drop);
+            return Err(CreationFailure::after_create(setup_failure(error, cleanup)));
         }
-        // Devfs keeps the original clone unit's device name across if_rename().
-        let fd: OwnedFd = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(format!("/dev/{created}"))?
-            .into();
-        device.install_fd(fd);
-        {
-            let (fd, lease) = device.recovery_parts()?;
-            super::recovery::check_created(fd, lease)?;
+    };
+    if let Err(error) = configure_created(&fd, &mut lease, &created, desired_c.as_deref(), fib) {
+        let device = DeviceHandle::with_interface(fd, lease);
+        return Err(CreationFailure::after_create(
+            device.cleanup_after_setup(error),
+        ));
+    }
+    if lease.lifetime == Lifetime::Transient && lease.recovery.is_none() {
+        Ok(DeviceHandle::from_fd(fd))
+    } else {
+        Ok(DeviceHandle::with_interface(fd, lease))
+    }
+}
+
+fn open_created(
+    lease: &mut InterfaceLease,
+    birth: Option<[u8; 32]>,
+) -> io::Result<(String, OwnedFd)> {
+    let created = lease.name()?.to_owned();
+    lease.index = Some(index(&created)?);
+    if let Some(birth) = birth {
+        super::recovery::install_created(lease, &created, birth)?;
+    }
+    // Devfs keeps the original clone unit's device name across if_rename().
+    let fd = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(format!("/dev/{created}"))?;
+    Ok((created, fd.into()))
+}
+
+fn configure_created(
+    fd: &OwnedFd,
+    lease: &mut InterfaceLease,
+    created: &str,
+    desired: Option<&CStr>,
+    fib: u32,
+) -> io::Result<()> {
+    super::recovery::check_created(fd, lease)?;
+    enable_header(fd)?;
+    let info = verify(fd)?;
+    if info.name != created || Some(info.index) != lease.index {
+        return Err(invalid("created TUN identity changed during open"));
+    }
+    if let Some(desired) = desired
+        && desired.to_bytes() != created.as_bytes()
+    {
+        let mut rename = request(created)?;
+        rename.ifr_ifru.ifru_data = desired.as_ptr().cast_mut();
+        ioctl(&lease.socket, RENAME, &mut rename)?;
+        // A successful native rename is now part of this same owned identity.
+        lease.name.fill(0);
+        let bytes = desired.to_bytes_with_nul();
+        lease.name[..bytes.len()].copy_from_slice(bytes);
+        if let Some(record) = &mut lease.recovery {
+            record.name = lease.name;
         }
-        enable_header(device.fd()?)?;
-        let info = verify(device.fd()?)?;
-        let lease = device
-            .interface
-            .as_mut()
-            .ok_or_else(|| invalid("missing created interface owner"))?;
-        if info.name != created || Some(info.index) != lease.index {
-            return Err(invalid("created TUN identity changed during open"));
+    }
+    let info = verify(fd)?;
+    if info.name != lease.name()? || Some(info.index) != lease.index {
+        return Err(invalid("created TUN identity changed after rename"));
+    }
+    // if_alloc() initializes if_fib=0, while tunwrite() uses that interface
+    // FIB for injected packets. Keep the table selected before creation.
+    let mut req = request(&info.name)?;
+    req.ifr_ifru.ifru_fib = fib;
+    ioctl(&lease.socket, SET_FIB, &mut req)?;
+    if get_fib(&lease.socket, &info.name)? != fib {
+        return Err(invalid("created TUN FIB differs from the selected table"));
+    }
+    if lease.recovery.is_some() {
+        // The checkpoint owns destruction across packet descriptor close.
+        lease.lifetime = super::recovery::observed_lifetime(fd)?;
+        return if lease.lifetime == Lifetime::Manual {
+            Ok(())
+        } else {
+            Err(invalid("checkpointed TUN did not retain manual lifetime"))
+        };
+    }
+    match set_int(fd, SET_TRANSIENT, 1) {
+        Ok(()) => confirm_transient(fd, lease),
+        Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => {
+            // FreeBSD 14 keeps the interface under explicit cleanup ownership.
+            super::recovery::install(fd, lease, created, None)
         }
-        if let Some(desired) = desired_c.as_ref()
-            && desired.as_bytes() != created.as_bytes()
-        {
-            let mut rename = request(&created)?;
-            rename.ifr_ifru.ifru_data = desired.as_ptr().cast_mut();
-            ioctl(&lease.socket, RENAME, &mut rename)?;
-            // A successful native rename is now part of this same owned identity.
-            lease.name.fill(0);
-            lease.name[..desired.as_bytes().len()].copy_from_slice(desired.as_bytes());
-            if let Some(record) = &mut lease.recovery {
-                record.name = lease.name;
-            }
-        }
-        let info = verify(device.fd()?)?;
-        let lease = device
-            .interface
-            .as_ref()
-            .ok_or_else(|| invalid("missing created interface owner"))?;
-        if info.name != lease.name()? || Some(info.index) != lease.index {
-            return Err(invalid("created TUN identity changed after rename"));
-        }
-        // if_alloc() initializes if_fib=0, while tunwrite() uses that interface
-        // FIB for injected packets. Set the freshly owned interface to the FIB
-        // captured before creation; route qualification later reads it back.
-        let mut req = request(&info.name)?;
-        req.ifr_ifru.ifru_fib = fib;
-        ioctl(&lease.socket, SET_FIB, &mut req)?;
-        if get_fib(&lease.socket, &info.name)? != fib {
-            return Err(invalid("created TUN FIB differs from the selected table"));
-        }
-        if birth.is_some() {
-            // The active checkpoint owns destruction. Keep the interface
-            // across a packet descriptor close, including on FreeBSD 15.
-            let (fd, lease) = device.recovery_parts()?;
-            lease.lifetime = super::recovery::observed_lifetime(fd)?;
-            return if lease.lifetime == Lifetime::Manual {
-                Ok(())
-            } else {
-                Err(invalid("checkpointed TUN did not retain manual lifetime"))
-            };
-        }
-        match set_int(device.fd()?, SET_TRANSIENT, 1) {
-            Ok(()) => confirm_transient(&mut device)?,
-            Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => {
-                // FreeBSD 14 has no transient ioctl. This same fresh interface
-                // remains owned by the explicit close-then-destroy lease.
-                let (fd, lease) = device.recovery_parts()?;
-                super::recovery::install(fd, lease, &created, None)?;
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(())
-    })();
-    match configured {
-        Ok(()) => Ok(device),
-        Err(error) => match device.cleanup_after_setup(error) {
-            Ok(error) => Err(CreationFailure::Reclaimed(error)),
-            Err(cause) => Err(CreationFailure::Unknown(io::Error::new(
-                cause.error().kind(),
-                cause,
-            ))),
-        },
+        Err(error) => Err(error),
     }
 }
 
@@ -432,7 +446,7 @@ mod tests {
         // An ordinary descriptor rejects the verification ioctl. No TUN is
         // needed to exercise the Rust transition after an admitted setter.
         let fd = || std::fs::File::open("/dev/null").map(OwnedFd::from);
-        let mut device = DeviceHandle::persistent(InterfaceLease {
+        let mut lease = InterfaceLease {
             socket: fd()?,
             name: [0; libc::IFNAMSIZ],
             index: None,
@@ -440,18 +454,15 @@ mod tests {
             checkpoint: None,
             lifetime: Lifetime::Manual,
             retired: None,
-        });
-        device.install_fd(fd()?);
-        let expected = read_int(device.fd()?, GET_TRANSIENT)
+        };
+        let fd = fd()?;
+        let expected = read_int(&fd, GET_TRANSIENT)
             .err()
             .ok_or_else(|| io::Error::other("non-TUN descriptor accepted TUNGTRANSIENT"))?;
-        let error = confirm_transient(&mut device)
+        let error = confirm_transient(&fd, &mut lease)
             .err()
             .ok_or_else(|| io::Error::other("failed transient readback permitted publication"))?;
-        if !matches!(
-            device.interface.as_ref().map(|lease| lease.lifetime),
-            Some(Lifetime::Transient)
-        ) || error.raw_os_error() != expected.raw_os_error()
+        if lease.lifetime != Lifetime::Transient || error.raw_os_error() != expected.raw_os_error()
         {
             return Err(io::Error::other(
                 "failed readback lost the transient retirement owner or native error",

@@ -1,9 +1,14 @@
 //! Bounded recursive work ownership over source-authenticated directory entries.
 //! No I/O, namespace authentication, MIME inference or filesystem output occurs here.
-use super::{RangeRef, VerifiedDirectory, VerifiedEntry};
+use super::{ParsedEntry, RangeRef, VerifiedDirectory, VerifiedEntry};
 use crate::{Content, Uri, content::VerifiedFile};
 use core::ptr;
 use gnunet_crypto::EddsaPublicKey;
+
+mod storage;
+#[cfg(feature = "walk-storage")]
+use storage::Growing;
+use storage::{Fixed, Storage};
 
 /// Nonzero-sized identity storage borrowed for the entire walk and its handles.
 #[derive(Debug, Default)]
@@ -81,6 +86,17 @@ pub struct Limits {
     pub shared: SharedPolicy,
     /// Ancestor directory cycles.
     pub cycles: CyclePolicy,
+}
+impl Limits {
+    /// Maximum number of retained tasks, including the root.
+    ///
+    /// Returns `Error::Overflow` if the entry limit leaves no room for the root.
+    pub const fn max_tasks(self) -> Result<usize, Error> {
+        match self.max_entries.checked_add(1) {
+            Some(tasks) => Ok(tasks),
+            None => Err(Error::Overflow),
+        }
+    }
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -283,14 +299,18 @@ pub struct Summary {
     pub cancelled: usize,
 }
 
-/// Caller-driven bounded recursive scheduler. Slots and namespace bytes remain
-/// retained for this walk, so retries and shared paths cannot relabel history.
-pub struct Walk<'a> {
+/// Bounded recursive scheduler over caller-provided storage.
+pub type Walk<'a> = WalkStorage<'a, Fixed<'a>>;
+
+/// Bounded recursive scheduler with storage that grows on demand.
+#[cfg(feature = "walk-storage")]
+pub type GrowingWalk<'a> = WalkStorage<'a, Growing>;
+
+/// Caller-driven recursive scheduler. Retained slots and names preserve the
+/// identity of each entry across retries and shared paths.
+pub struct WalkStorage<'a, B> {
     instance: &'a Instance,
-    slots: &'a mut [Slot],
-    names: &'a mut [u8],
-    used: usize,
-    names_used: usize,
+    storage: B,
     queued: usize,
     ready: usize,
     bytes: u128,
@@ -298,7 +318,7 @@ pub struct Walk<'a> {
     limits: Limits,
     cancelled: bool,
 }
-impl<'a> Walk<'a> {
+impl<'a> WalkStorage<'a, Fixed<'a>> {
     /// Admit the root after all limits are checked; refusal changes no slots.
     pub fn new(
         instance: &'a mut Instance,
@@ -311,24 +331,63 @@ impl<'a> Walk<'a> {
         if slots.is_empty() {
             return Err(Error::Capacity);
         }
+        Self::with_storage(instance, Fixed::new(slots, names), root, kind, limits)
+    }
+
+    /// Grow retained task/name storage without invalidating task or attempt ids.
+    /// Both capacities are preflighted; refusal changes neither caller buffer.
+    pub fn replace_storage(
+        &mut self,
+        slots: &'a mut [Slot],
+        names: &'a mut [u8],
+    ) -> Result<(&'a mut [Slot], &'a mut [u8]), Error> {
+        self.storage.replace(slots, names)
+    }
+}
+
+#[cfg(feature = "walk-storage")]
+impl<'a> WalkStorage<'a, Growing> {
+    /// Admit the root, bounding retained rows by the entry limit plus the root
+    /// and retained namespace identifiers by `max_namespace_bytes`. Capacity
+    /// is allocated as entries are admitted.
+    pub fn new(
+        instance: &'a mut Instance,
+        root: Content,
+        kind: Kind,
+        limits: Limits,
+        max_namespace_bytes: usize,
+    ) -> Result<Self, Error> {
+        let storage = Growing::new(limits.max_tasks()?, max_namespace_bytes)?;
+        Self::with_storage(instance, storage, root, kind, limits)
+    }
+}
+
+impl<'a, B: Storage> WalkStorage<'a, B> {
+    fn with_storage(
+        instance: &'a mut Instance,
+        mut storage: B,
+        root: Content,
+        kind: Kind,
+        limits: Limits,
+    ) -> Result<Self, Error> {
         if limits.max_queued == 0 {
             return Err(Error::Queue);
         }
         if u128::from(root.size) > limits.max_total_bytes {
             return Err(Error::Bytes);
         }
-        slots[0] = Slot {
-            target: Target::Content(root),
-            kind,
-            state: State::Queued,
-            ..Slot::empty()
-        };
+        storage.append(
+            Slot {
+                target: Target::Content(root),
+                kind,
+                state: State::Queued,
+                ..Slot::empty()
+            },
+            &[],
+        )?;
         Ok(Self {
             instance,
-            slots,
-            names,
-            used: 1,
-            names_used: 0,
+            storage,
             queued: 1,
             ready: 1,
             bytes: u128::from(root.size),
@@ -344,14 +403,14 @@ impl<'a> Walk<'a> {
         }
     }
     fn index(&self, id: TaskId<'_>) -> Result<usize, Error> {
-        if !ptr::eq(id.instance, self.instance) || id.index >= self.used {
+        if !ptr::eq(id.instance, self.instance) || id.index >= self.storage.slots().len() {
             return Err(Error::Stale);
         }
         Ok(id.index)
     }
     fn attempt(&self, id: AttemptId<'_>) -> Result<usize, Error> {
         let index = self.index(id.task)?;
-        let slot = self.slots[index];
+        let slot = self.storage.slots()[index];
         if slot.generation != id.generation
             || !matches!(slot.state, State::Active | State::Cancelling)
         {
@@ -366,7 +425,7 @@ impl<'a> Walk<'a> {
     }
     /// Current disposition of this exact retained task.
     pub fn state(&self, id: TaskId<'_>) -> Result<State, Error> {
-        Ok(self.slots[self.index(id)?].state)
+        Ok(self.storage.slots()[self.index(id)?].state)
     }
     /// Checked position in this walk's retained task storage. Native owners can
     /// index their parallel path metadata without searching or forging handles.
@@ -375,26 +434,9 @@ impl<'a> Walk<'a> {
     }
     /// Original parent task and authenticated entry coordinates; root has none.
     pub fn origin(&self, id: TaskId<'_>) -> Result<Option<(TaskId<'a>, RangeRef)>, Error> {
-        Ok(self.slots[self.index(id)?]
+        Ok(self.storage.slots()[self.index(id)?]
             .origin
             .map(|o| (self.id(o.parent), o.range)))
-    }
-    /// Grow retained task/name storage without invalidating task or attempt ids.
-    /// Both capacities are preflighted; refusal changes neither caller buffer.
-    pub fn replace_storage(
-        &mut self,
-        slots: &'a mut [Slot],
-        names: &'a mut [u8],
-    ) -> Result<(&'a mut [Slot], &'a mut [u8]), Error> {
-        if slots.len() < self.used || names.len() < self.names_used {
-            return Err(Error::Capacity);
-        }
-        slots[..self.used].copy_from_slice(&self.slots[..self.used]);
-        names[..self.names_used].copy_from_slice(&self.names[..self.names_used]);
-        Ok((
-            core::mem::replace(&mut self.slots, slots),
-            core::mem::replace(&mut self.names, names),
-        ))
     }
     /// Admit at most one task using round-robin queued order. A failed original
     /// must be explicitly retried; a namespace is a request, never a fake file.
@@ -433,7 +475,7 @@ impl<'a> Walk<'a> {
                 && let Target::Content(content) = slot.target
                 && slot
                     .origin
-                    .is_none_or(|origin| self.slots[origin.parent].state == State::Done)
+                    .is_none_or(|origin| self.storage.slots()[origin.parent].state == State::Done)
             {
                 Some(content)
             } else {
@@ -458,10 +500,11 @@ impl<'a> Walk<'a> {
         if self.ready == 0 {
             return Ok(None);
         }
-        Ok((self.next_start..self.used)
+        let slots = self.storage.slots();
+        Ok((self.next_start..slots.len())
             .chain(0..self.next_start)
             .find_map(|index| {
-                let slot = &self.slots[index];
+                let slot = &slots[index];
                 if slot.state != State::Queued {
                     return None;
                 }
@@ -469,11 +512,8 @@ impl<'a> Walk<'a> {
             }))
     }
     fn start(&mut self, index: usize) -> Result<AttemptId<'a>, Error> {
-        let generation = self.slots[index]
-            .generation
-            .checked_add(1)
-            .ok_or(Error::Overflow)?;
-        let slot = &mut self.slots[index];
+        let slot = &mut self.storage.slots_mut()[index];
+        let generation = slot.generation.checked_add(1).ok_or(Error::Overflow)?;
         slot.generation = generation;
         slot.state = State::Active;
         slot.observed = 0;
@@ -488,8 +528,8 @@ impl<'a> Walk<'a> {
     /// Exact namespace bytes retained before the source parser reuses its carry.
     pub fn namespace_identifier(&self, id: AttemptId<'_>) -> Result<&[u8], Error> {
         let index = self.attempt(id)?;
-        match self.slots[index].target {
-            Target::Namespace { start, end, .. } => Ok(&self.names[start..end]),
+        match self.storage.slots()[index].target {
+            Target::Namespace { start, end, .. } => Ok(&self.storage.names()[start..end]),
             Target::Content(_) => Err(Error::Kind),
         }
     }
@@ -500,10 +540,11 @@ impl<'a> Walk<'a> {
         kind: Kind,
         exclude: Option<usize>,
     ) -> Result<(State, Option<usize>, u128), Error> {
+        let slots = self.storage.slots();
         if kind == Kind::Directory {
             let mut next = parent;
             while let Some(index) = next {
-                let slot = self.slots[index];
+                let slot = &slots[index];
                 if slot.kind == Kind::Directory
                     && matches!(slot.target, Target::Content(c) if c == content)
                 {
@@ -516,14 +557,11 @@ impl<'a> Walk<'a> {
             }
         }
         if self.limits.shared == SharedPolicy::Reuse
-            && let Some(index) = (0..self.used).find(|&i| {
-                Some(i) != exclude
-                    && self.slots[i].kind == kind
-                    && matches!(
-                        self.slots[i].state,
-                        State::Queued | State::Active | State::Done
-                    )
-                    && matches!(self.slots[i].target, Target::Content(c) if c == content)
+            && let Some((index, _)) = slots.iter().enumerate().find(|(i, slot)| {
+                Some(*i) != exclude
+                    && slot.kind == kind
+                    && matches!(slot.state, State::Queued | State::Active | State::Done)
+                    && matches!(slot.target, Target::Content(c) if c == content)
             })
         {
             return Ok((State::Shared, Some(index), 0));
@@ -539,15 +577,14 @@ impl<'a> Walk<'a> {
     }
     fn admission(&self, index: usize) -> Admission<'a> {
         let task = self.id(index);
-        match self.slots[index].state {
+        let slot = &self.storage.slots()[index];
+        match slot.state {
             State::Shared => Admission::Shared {
                 task,
-                with: self.id(self.slots[index].shared),
+                with: self.id(slot.shared),
             },
             State::CycleSkipped => Admission::CycleSkipped(task),
-            _ if matches!(self.slots[index].target, Target::Namespace { .. }) => {
-                Admission::Namespace(task)
-            }
+            _ if matches!(slot.target, Target::Namespace { .. }) => Admission::Namespace(task),
             _ => Admission::Queued(task),
         }
     }
@@ -560,11 +597,31 @@ impl<'a> Walk<'a> {
         verified: VerifiedEntry<'_>,
         kind: Kind,
     ) -> Result<Admission<'a>, Error> {
+        self.admit_with_uri(parent, verified, kind, || verified.entry().uri())
+    }
+
+    /// Admit an authenticated entry whose URI the caller already decoded.
+    pub fn admit_parsed(
+        &mut self,
+        parent: AttemptId<'_>,
+        parsed: &ParsedEntry<'_>,
+        kind: Kind,
+    ) -> Result<Admission<'a>, Error> {
+        self.admit_with_uri(parent, parsed.verified(), kind, || Ok(*parsed.uri()))
+    }
+
+    fn admit_with_uri<'entry>(
+        &mut self,
+        parent: AttemptId<'_>,
+        verified: VerifiedEntry<'entry>,
+        kind: Kind,
+        uri: impl FnOnce() -> Result<Uri<'entry>, super::Error>,
+    ) -> Result<Admission<'a>, Error> {
         if self.cancelled {
             return Err(Error::Cancelled);
         }
         let parent_index = self.attempt(parent)?;
-        let parent_slot = self.slots[parent_index];
+        let parent_slot = self.storage.slots()[parent_index];
         if parent_slot.kind != Kind::Directory {
             return Err(Error::Kind);
         }
@@ -576,13 +633,19 @@ impl<'a> Walk<'a> {
         }
         let entry = verified.entry();
         let range = entry.range;
-        let existing = (1..self.used).find(|&i| {
-            self.slots[i]
-                .origin
-                .is_some_and(|o| o.parent == parent_index && o.range == range)
-        });
+        // On the first attempt every retained child ends at or before the
+        // observation cursor. A retry resets the cursor but keeps the children.
+        let existing = if parent_slot.generation == 1 && range.start >= parent_slot.observed_end {
+            None
+        } else {
+            (1..self.storage.slots().len()).find(|&i| {
+                self.storage.slots()[i]
+                    .origin
+                    .is_some_and(|o| o.parent == parent_index && o.range == range)
+            })
+        };
         if let Some(index) = existing {
-            if self.slots[index].kind != kind {
+            if self.storage.slots()[index].kind != kind {
                 return Err(Error::Kind);
             }
             if range.end <= parent_slot.observed_end {
@@ -594,22 +657,21 @@ impl<'a> Walk<'a> {
         }
         let observed = parent_slot.observed.checked_add(1).ok_or(Error::Overflow)?;
         if let Some(index) = existing {
-            self.slots[parent_index].observed = observed;
-            self.slots[parent_index].observed_end = range.end;
+            self.storage.slots_mut()[parent_index].observed = observed;
+            self.storage.slots_mut()[parent_index].observed_end = range.end;
             return Ok(Admission::Replay(self.id(index)));
         }
-        if self.used > self.limits.max_entries {
+        if self.storage.slots().len() > self.limits.max_entries {
             return Err(Error::Entries);
         }
-        if self.used == self.slots.len() {
+        if self.storage.slots().len() == self.storage.slot_limit() {
             return Err(Error::Capacity);
         }
         let depth = parent_slot.depth.checked_add(1).ok_or(Error::Overflow)?;
         if depth > self.limits.max_depth {
             return Err(Error::Depth);
         }
-        let uri = entry.uri().map_err(Error::Uri)?;
-        let (target, state, shared, charge, name) = match uri {
+        let (target, state, shared, charge, name) = match uri().map_err(Error::Uri)? {
             Uri::Content(content) => {
                 let (state, shared, charge) =
                     self.decision(Some(parent_index), content, kind, None)?;
@@ -623,18 +685,12 @@ impl<'a> Walk<'a> {
             }
             Uri::Namespace(namespace) => {
                 let bytes = namespace.identifier();
-                let end = self
-                    .names_used
-                    .checked_add(bytes.len())
-                    .ok_or(Error::Overflow)?;
-                if end > self.names.len() {
-                    return Err(Error::Capacity);
-                }
+                let range = self.storage.name_range(bytes.len())?;
                 (
                     Target::Namespace {
                         key: namespace.key(),
-                        start: self.names_used,
-                        end,
+                        start: range.start,
+                        end: range.end,
                     },
                     State::Queued,
                     None,
@@ -647,29 +703,27 @@ impl<'a> Walk<'a> {
         if state == State::Queued && self.queued >= self.limits.max_queued {
             return Err(Error::Queue);
         }
-        let index = self.used;
-        if let Some(bytes) = name {
-            self.names[self.names_used..self.names_used + bytes.len()].copy_from_slice(bytes);
-            self.names_used += bytes.len();
-        }
-        self.slots[index] = Slot {
-            origin: Some(Origin {
-                parent: parent_index,
-                range,
-            }),
-            target,
-            kind,
-            depth,
-            state,
-            shared: shared.unwrap_or(0),
-            ..Slot::empty()
-        };
-        self.used += 1;
+        let index = self.storage.slots().len();
+        self.storage.append(
+            Slot {
+                origin: Some(Origin {
+                    parent: parent_index,
+                    range,
+                }),
+                target,
+                kind,
+                depth,
+                state,
+                shared: shared.unwrap_or(0),
+                ..Slot::empty()
+            },
+            name.unwrap_or_default(),
+        )?;
         self.bytes += charge;
         self.queued += usize::from(state == State::Queued);
         self.ready += usize::from(state == State::Queued);
-        self.slots[parent_index].observed = observed;
-        self.slots[parent_index].observed_end = range.end;
+        self.storage.slots_mut()[parent_index].observed = observed;
+        self.storage.slots_mut()[parent_index].observed_end = range.end;
         Ok(self.admission(index))
     }
     /// Return an original namespace-resolution result. The caller's namespace
@@ -684,7 +738,7 @@ impl<'a> Walk<'a> {
             return Err(Error::Cancelled);
         }
         let index = self.attempt(id)?;
-        let slot = self.slots[index];
+        let slot = self.storage.slots()[index];
         if !matches!(slot.target, Target::Namespace { .. }) {
             return Err(Error::Kind);
         }
@@ -694,9 +748,10 @@ impl<'a> Walk<'a> {
             slot.kind,
             Some(index),
         )?;
-        self.slots[index].target = Target::Content(content);
-        self.slots[index].state = state;
-        self.slots[index].shared = shared.unwrap_or(0);
+        let slot = &mut self.storage.slots_mut()[index];
+        slot.target = Target::Content(content);
+        slot.state = state;
+        slot.shared = shared.unwrap_or(0);
         self.bytes += charge;
         if state != State::Queued {
             self.queued -= 1;
@@ -706,8 +761,9 @@ impl<'a> Walk<'a> {
         Ok(self.admission(index))
     }
     fn settle(&mut self, index: usize) -> Disposition {
-        let cancelled = self.slots[index].state == State::Cancelling;
-        self.slots[index].state = if cancelled {
+        let slot = &mut self.storage.slots_mut()[index];
+        let cancelled = slot.state == State::Cancelling;
+        slot.state = if cancelled {
             State::Cancelled
         } else {
             State::Done
@@ -726,10 +782,11 @@ impl<'a> Walk<'a> {
         file: VerifiedFile,
     ) -> Result<Disposition, Error> {
         let index = self.attempt(id)?;
-        if self.slots[index].kind != Kind::File {
+        if self.storage.slots()[index].kind != Kind::File {
             return Err(Error::Kind);
         }
-        if !matches!(self.slots[index].target, Target::Content(c) if c == file.content()) {
+        if !matches!(self.storage.slots()[index].target, Target::Content(c) if c == file.content())
+        {
             return Err(Error::Source);
         }
         Ok(self.settle(index))
@@ -742,14 +799,15 @@ impl<'a> Walk<'a> {
         directory: VerifiedDirectory,
     ) -> Result<Disposition, Error> {
         let index = self.attempt(id)?;
-        if self.slots[index].kind != Kind::Directory {
+        if self.storage.slots()[index].kind != Kind::Directory {
             return Err(Error::Kind);
         }
-        if !matches!(self.slots[index].target, Target::Content(c) if c == directory.content()) {
+        if !matches!(self.storage.slots()[index].target, Target::Content(c) if c == directory.content())
+        {
             return Err(Error::Source);
         }
-        if self.slots[index].state != State::Cancelling
-            && self.slots[index].observed != directory.entries()
+        if self.storage.slots()[index].state != State::Cancelling
+            && self.storage.slots()[index].observed != directory.entries()
         {
             return Err(Error::Incomplete);
         }
@@ -759,10 +817,10 @@ impl<'a> Walk<'a> {
     /// A fresh generation is required on begin; cancellation cannot revive work.
     pub fn retry(&mut self, id: AttemptId<'_>) -> Result<Disposition, Error> {
         let index = self.attempt(id)?;
-        if self.slots[index].state == State::Cancelling {
+        if self.storage.slots()[index].state == State::Cancelling {
             return Ok(self.settle(index));
         }
-        self.slots[index].state = State::Queued;
+        self.storage.slots_mut()[index].state = State::Queued;
         self.ready += 1;
         Ok(Disposition::Retrying)
     }
@@ -770,7 +828,7 @@ impl<'a> Walk<'a> {
     /// host drains them and calls cancelled or returns their actual receipt.
     pub fn cancel(&mut self) {
         self.cancelled = true;
-        for slot in &mut self.slots[..self.used] {
+        for slot in self.storage.slots_mut() {
             match slot.state {
                 State::Queued => {
                     slot.state = State::Cancelled;
@@ -785,7 +843,7 @@ impl<'a> Walk<'a> {
     /// Acknowledge physical termination of this exact original cancelled attempt.
     pub fn cancelled(&mut self, id: AttemptId<'_>) -> Result<Disposition, Error> {
         let index = self.attempt(id)?;
-        if self.slots[index].state != State::Cancelling {
+        if self.storage.slots()[index].state != State::Cancelling {
             return Err(Error::Stale);
         }
         Ok(self.settle(index))
@@ -793,7 +851,9 @@ impl<'a> Walk<'a> {
     /// True only when no admitted original is active. Queued work can still exist.
     #[must_use]
     pub fn is_quiescent(&self) -> bool {
-        !self.slots[..self.used]
+        !self
+            .storage
+            .slots()
             .iter()
             .any(|s| matches!(s.state, State::Active | State::Cancelling))
     }
@@ -801,14 +861,15 @@ impl<'a> Walk<'a> {
     #[must_use]
     pub fn summary(&self) -> Summary {
         let count = |state| {
-            self.slots[..self.used]
+            self.storage
+                .slots()
                 .iter()
                 .filter(|s| s.state == state)
                 .count()
         };
         Summary {
-            tasks: self.used,
-            entries: self.used - 1,
+            tasks: self.storage.slots().len(),
+            entries: self.storage.slots().len() - 1,
             content_bytes: self.bytes,
             done: count(State::Done),
             shared: count(State::Shared),
@@ -823,9 +884,9 @@ impl<'a> Walk<'a> {
         if self.cancelled || self.queued != 0 {
             return None;
         }
-        let ready = self.slots[..self.used].iter().all(|slot| match slot.state {
+        let ready = self.storage.slots().iter().all(|slot| match slot.state {
             State::Done | State::CycleSkipped => true,
-            State::Shared => self.slots[slot.shared].state == State::Done,
+            State::Shared => self.storage.slots()[slot.shared].state == State::Done,
             _ => false,
         });
         ready.then(|| self.summary())

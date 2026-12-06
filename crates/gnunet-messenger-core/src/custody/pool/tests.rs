@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert erasure and live handle invariants after fallible writes"
-)]
 
 use super::*;
 

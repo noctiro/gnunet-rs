@@ -88,6 +88,7 @@ fn session(clock: Arc<Clock>, original: Bounds) -> Result<Session<u8>, Error> {
         })?,
         Limits::default(),
         original,
+        ReceiveStorage::Reuse,
     )
 }
 fn clock_protocol_deadline(error: Error) -> Result<(), Failure> {
@@ -259,6 +260,7 @@ fn final_native_read_checks_existing_partial_target_before_clearing_it() -> Resu
                     ..Limits::default()
                 },
                 original,
+                ReceiveStorage::Reuse,
             )?;
             let mut accept = std::pin::pin!(listener.accept());
             let mut peer = None;

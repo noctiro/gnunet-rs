@@ -101,18 +101,6 @@ impl<const HEADER: usize, const ROW: usize> Image<HEADER, ROW> {
         })
     }
 
-    /// Borrow the committed header, including while an edit is pending.
-    #[must_use]
-    #[expect(
-        clippy::expect_used,
-        reason = "construction and edits preserve the header width"
-    )]
-    pub fn header(&self) -> &[u8; HEADER] {
-        self.bytes
-            .first_chunk()
-            .expect("a fixed-row image contains its header")
-    }
-
     /// Borrow the committed rows without decoding them.
     #[must_use]
     pub fn rows(&self) -> &[[u8; ROW]] {
@@ -125,19 +113,22 @@ impl<const HEADER: usize, const ROW: usize> Image<HEADER, ROW> {
         self.limit - self.bytes.len() >= ROW
     }
 
-    /// Reserve any growth and prepare a body that streams from the shared image.
-    /// Neither the header nor any row changes until [`Self::install`]. Discard
-    /// the body and update to abandon an unadmitted edit.
+    /// Plan an edit against the committed header and row count, then reserve
+    /// any growth. The body streams from the shared image. The planner edits a
+    /// local header copy; the image does not change until [`Self::install`].
+    /// Discard the body and update to abandon an unadmitted edit.
     ///
     /// # Errors
     /// Refuses a second open edit, an invalid row index or growth beyond capacity.
+    /// Returns planner errors before reserving storage.
     pub fn prepare(
         &mut self,
-        header: [u8; HEADER],
-        edit: Option<RowEdit<ROW>>,
+        plan: impl FnOnce(&mut [u8; HEADER], usize) -> Result<Option<RowEdit<ROW>>, Error>,
     ) -> Result<(Body, Update<HEADER, ROW>), Error> {
         let bytes = Arc::get_mut(&mut self.bytes).ok_or(Error::Conflict)?;
+        let mut header = *bytes.first_chunk().ok_or(Error::Malformed)?;
         let original_len = bytes.len();
+        let edit = plan(&mut header, (original_len - HEADER) / ROW)?;
         let mut len = original_len;
         let patch = if let Some(edit) = edit {
             let (index, replaced, row) = match edit {
@@ -216,6 +207,51 @@ impl<const HEADER: usize, const ROW: usize> Image<HEADER, ROW> {
             bytes[edit.start..edit.start + ROW].copy_from_slice(&edit.row);
         }
         bytes[..HEADER].copy_from_slice(&header);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_and_row_change_together_only_after_install() -> Result<(), Error> {
+        let mut image = Image::<1, 2>::empty([0], 3)?;
+        let (body, update) = image.prepare(|header, rows| {
+            header[0] = 1;
+            Ok(Some(RowEdit::Insert {
+                index: rows,
+                row: [1, 2],
+            }))
+        })?;
+        drop(body);
+        assert_eq!(image.prepare(|_, _| Ok(None)).err(), Some(Error::Conflict));
+        drop(update);
+        assert!(image.rows().is_empty());
+
+        let failure = image.prepare(|header, rows| {
+            assert_eq!((*header, rows), ([0], 0));
+            header[0] = 2;
+            Err(Error::Stale)
+        });
+        assert_eq!(failure.err(), Some(Error::Stale));
+
+        let (body, update) = image.prepare(|header, rows| {
+            assert_eq!((*header, rows), ([0], 0));
+            header[0] = 3;
+            Ok(Some(RowEdit::Insert {
+                index: rows,
+                row: [3, 4],
+            }))
+        })?;
+        drop(body);
+        image.install(update)?;
+        assert_eq!(image.rows(), &[[3, 4]]);
+        let _unchanged = image.prepare(|header, rows| {
+            assert_eq!((*header, rows), ([3], 1));
+            Ok(None)
+        })?;
         Ok(())
     }
 }

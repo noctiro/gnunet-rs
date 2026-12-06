@@ -5,16 +5,17 @@ for Linux, macOS, Windows and FreeBSD. Native connections and the snapshot backe
 supply platform I/O; protocol and source-retirement logic stay in this crate.
 
 `gnunet-messenger-service-host` implements the application daemon over the
-existing official IPC codec and `Core::Mode::Service`. It is distinct from the
-higher-level `gnunet-messenger-host` application client.
+existing official IPC codec and `Core::Mode::Service`. It requests peer
+signatures through the PILS client. The executable supplies operating-system
+randomness through `gnunet_types::Entropy`.
 
 ## Construction and profiles
 
-`Server::new` takes caller-owned CADET/PILS Instance brands and fixed CADET
-port/channel metadata, explicit Core/native limits, SERVICE ACL/Unix access,
-exact shared-clock CADET/PILS EndpointSources, and an explicit Entropy owner. It creates no resolver, socket, worker or task until the caller polls IO. `admit`, `poll`/`drive`, `request_shutdown`, `close_client`, `close_all` and
-`take_cleanup_error` expose ownership. Callback return precedes the next
-external operation. The PROGRAM supplies one shared Resolver and clock.
+`Server::new` borrows the Core and PILS instances and a `CadetStorage` containing
+the CADET client instance and its port and channel tables. Callers supply limits,
+service access policy, provider endpoints on one shared clock, and entropy.
+The executable supplies the resolver. Construction opens no sockets and starts
+no tasks. The caller admits connections, drives I/O and requests shutdown.
 When no work is runnable, the host waits for I/O, clock changes or the earliest
 room, connection or history deadline. A native alarm wakes the service;
 the next logical clock sample determines whether a room timer has elapsed.
@@ -25,6 +26,11 @@ producer-layout profiles. The PILS client verifies nonempty announcements
 under only that selected mode. Conditional `ReferenceDeterministic` is explicit,
 with no fallback after failed verification. Current signing authority, physical
 source epochs and historical provenance remain separate observations.
+
+`Limits.frame_bytes` bounds incoming application requests. The output frame
+budget is derived from the Core original-message limit and the IPC wire limit.
+CADET applies its own frame limit when forwarding: an original can be accepted
+and delivered locally even when it cannot be wrapped for a peer.
 
 ## Service operations
 
@@ -85,11 +91,11 @@ Implemented production paths:
   identifies its resolved selected door. The public client permits OPEN after
   ENTRY and repeated OPEN on the same Source, and still waits for the actual
   corresponding written-operation response before completing.
-* One shared PILS client signs the exact original72-byte purpose12 region.
-  Exact operation, source epoch and returned signer are checked. Core
-  independently verifies the retained original signature/header/body before
-  explicit local commit. Admitted, request-written, applied and refusal events
-  are distinct; none is a remote publication/delivery receipt. No seed is read.
+* One shared PILS client signs the 72-byte purpose record for the original
+  Messenger digest. The host checks the operation, source epoch and returned
+  signer. Core verifies the detached signature and fills the retained frame
+  in place before local commit. Admitted, request-written, applied and refusal
+  events are distinct; none is a remote publication or delivery receipt.
 * Actual peer PEER/CONNECTION/MISS controls, frontier MERGE and local SYNC,
   signature-attributed app notifications, TALK subscription gates, and member
   and epoch bootstrap.
@@ -113,10 +119,11 @@ Implemented production paths:
   without changing other deliveries' original deadlines. Each app has one TX
   and a bounded control queue. CADET retains input per channel and uses one
   shared TX; channels without send credit do not block others.
-* Core's original outer `MessageRef::padding()` is used to strip/repack signed
-  frames. Binary IPC tails are never guessed with Detect. The public
-  CADET message bound64348 is enforced; no private fragmentation/truncation is
-  invented when C's preferred padding rounding would exceed that carrier.
+* Local RECEIVE carries the unpadded original and producer-native flags. A
+  message that fits local IPC can be used locally even if it cannot fit a CADET
+  frame. The peer queue retires an unencodable delivery without disturbing the
+  room or other deliveries. A relay may shorten unsigned padding to fit CADET
+  while preserving the signed bytes.
 
 ## Source retirement
 
@@ -141,8 +148,8 @@ retargeted to a replacement channel or counted as a remote acknowledgement.
 
 ## Identity recovery
 
-Healthy same-MQ PILS identity changes fence fresh signing while original
-admitted signatures drain with their identity, frame and deadlines intact.
+Healthy same-MQ PILS identity changes fence fresh signing while admitted
+requests drain with their original identity and deadlines. Core retains each frame.
 Physical connection loss cancels unfinished native signing operations before
 the retained client can reconnect. Already verified signatures finish under
 their original author. Unadmitted drafts and cancelled operations retain their

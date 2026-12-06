@@ -1,4 +1,4 @@
-//! Original Round2 own/remote validation over the continuing actual PILS source.
+//! Reveal production, verification and contribution receipts in the second CONSENSUS round.
 //! Whole local INSERT, CONCLUDE and real525 retain distinct native evidence.
 mod owner;
 mod types;

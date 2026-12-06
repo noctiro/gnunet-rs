@@ -19,14 +19,15 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-mod protocol;
 mod service;
 mod storage;
 
-pub use gnunet_client::statistics::{
-    PERSIST_BIT, SET_PERSISTENT, SET_RELATIVE, Selector, Set, Statistic,
+pub use gnunet_wire::official::statistics::{
+    PERSIST_BIT, Request, Response as Reply, SET_PERSISTENT, SET_RELATIVE, Selector, Set,
+    Statistic, encode_disconnect_confirmation,
 };
-pub use protocol::{Notification, Reply, Request, encode_disconnect_confirmation};
 #[cfg(feature = "alloc")]
 pub use service::{AllocatedStatistics, PersistentSnapshot, SnapshotId};
-pub use service::{ClientId, Get, Persistent, ResourceLimits, SetOutcome, Statistics};
+pub use service::{
+    ClientId, Get, Notification, Persistent, ResourceLimits, SetOutcome, Statistics,
+};

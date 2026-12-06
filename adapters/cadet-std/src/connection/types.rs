@@ -104,13 +104,12 @@ pub trait Observer<'core, 'book, const P: usize> {
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
     );
-    /// Consume actual Book input effects, with borrowed original complete bytes.
+    /// Consume actual Book input effects with the original decoded endpoint packet.
     /// Cryptographic/session verification remains the independent controller.
     fn input<'message>(
         &mut self,
         source: Source<'core, 'book>,
         event: connection::Event<'book, 'message>,
-        wire: &'message [u8],
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
     );

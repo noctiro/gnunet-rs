@@ -269,10 +269,7 @@ use super::{
     Activity, Communicator, Failure, Origin, frozen,
     transport::{self, Event},
 };
-use gnunet_service_runtime::{
-    connection::Connection,
-    framing::{Accounting, Budget, Framed, Limits},
-};
+use gnunet_service_runtime::connection::Connection;
 use std::{io, sync::Arc};
 
 impl<'id> Communicator<'id> {
@@ -331,19 +328,7 @@ impl<'id> Communicator<'id> {
             .ok_or(Error::Overflow)?;
         self.next_effect.checked_add(1).ok_or(Error::Overflow)?;
         let frame = frozen(16, |out| transport::register(self.burst.is_some(), out))?;
-        let io = Framed::new(
-            connection,
-            Limits {
-                frame_bytes: 65535,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: 65535,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: self.configuration.capacity.io_slice,
-            },
-        )?;
+        let io = self.capacity.frame_transport(connection)?;
         let source = Arc::new(PublicationSource::new(
             generation,
             self.publication_owner.clone(),
@@ -446,8 +431,9 @@ impl<'id> Communicator<'id> {
         }
         // The loss ledger was completely populated without allocation before
         // any source metadata or packet was dropped.
-        self.io.retire();
+        self.send_results.retire(&mut self.io);
         self.publication_source.retire();
+        self.retire_discovery_routes();
         self.transport_attached = false;
         self.endpoints.detach_queues()?;
         self.registered = false;
@@ -506,9 +492,9 @@ impl<'id> Communicator<'id> {
         };
         let needs_box = endpoint.queues().boxed.is_some() || endpoint.sender.available() != 0;
         let count = 1 + usize::from(needs_box);
-        let address = transport::QueueAddress::new(endpoint.target())?;
+        let address = transport::AddressText::new(endpoint.target())?;
         let bytes = count
-            .checked_mul(address.setup_size())
+            .checked_mul(address.queue_setup_size())
             .ok_or(Error::Overflow)?;
         if !self.room(count, bytes) {
             return Ok(None);
@@ -517,12 +503,12 @@ impl<'id> Communicator<'id> {
         let queues = plan.queues();
         let endpoint = self.endpoints.get(index).ok_or(Error::Stale)?;
         let queue = endpoint.queue(queues.kx, u64::MAX, false)?;
-        let initial = frozen(address.setup_size(), |out| {
+        let initial = frozen(address.queue_setup_size(), |out| {
             queue.setup(address.bytes(), out)
         })?;
         let boxed = if let Some(id) = queues.boxed {
             let queue = endpoint.queue(id, endpoint.sender.available(), true)?;
-            Some(frozen(address.setup_size(), |out| {
+            Some(frozen(address.queue_setup_size(), |out| {
                 queue.setup(address.bytes(), out)
             })?)
         } else {

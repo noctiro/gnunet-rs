@@ -40,6 +40,4 @@ NOARMBIND=YES and sends no listener READY.
 The foreground owns one PROGRAM Resolver and clock. On stop or failure it
 retires DNS/VPN/CADET/DHT work, drains STATISTICS within its original bound and
 disconnects the Resolver, preserving independent cleanup and diagnostic errors.
-Protocol and lifecycle contracts are documented in the
-[host README](../../adapters/pt-std/README.md); native runtime qualification remains
-in [implementation status](../../IMPLEMENTATION_STATUS.md).
+See the [host contract](../../adapters/pt-std/README.md) for protocol and lifecycle details.

@@ -11,19 +11,13 @@ use std::{error::Error, path::PathBuf, time::Duration};
 
 fn number(config: &Configuration, key: &[u8], default: usize) -> Result<usize, Box<dyn Error>> {
     Ok(config
-        .get(b"cadet-rust", key)
-        .map(|_| config.get_number(b"cadet-rust", key))
-        .transpose()?
+        .get_optional_number(b"cadet-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn access(config: &Configuration, key: &[u8]) -> Result<bool, Box<dyn Error>> {
-    Ok(config
-        .get(b"cadet", key)
-        .map(|_| config.get_yesno(b"cadet", key))
-        .transpose()?
-        .unwrap_or(false))
+    Ok(config.get_optional_yesno(b"cadet", key)?.unwrap_or(false))
 }
 pub(super) fn pool<T>(length: usize, make: impl FnMut() -> T) -> Result<Vec<T>, ProtocolError> {
     let mut values = Vec::new();
@@ -34,7 +28,7 @@ pub(super) fn pool<T>(length: usize, make: impl FnMut() -> T) -> Result<Vec<T>, 
     Ok(values)
 }
 /// Validated CADET resource and native admission policy for one service.
-pub struct Settings {
+pub(super) struct Settings {
     /// One selected PILS/HELLO source profile, separate from CORE/service layout.
     pub(super) pils_profile: gnunet_pils::Profile,
     pub(super) clients: usize,
@@ -47,25 +41,11 @@ pub struct Settings {
     pub(super) unix: UnixAccess,
     pub(super) pils_startup_timeout: Duration,
     pub(super) peer: crate::startup::peer::Settings,
-    statistics_timeout: Duration,
-    pub(super) statistics_grace: Duration,
 }
 impl Settings {
-    /// Read the executable's official configuration and bounded resource policy.
-    pub fn read(config: &Configuration) -> Result<Self, Box<dyn Error>> {
+    #[cfg(test)]
+    pub(super) fn read(config: &Configuration) -> Result<Self, Box<dyn Error>> {
         Self::read_with_monotime(config, None)
-    }
-
-    /// Own-account restrictions used by the serving listener and local clients.
-    #[must_use]
-    pub fn unix_access(&self) -> UnixAccess {
-        self.unix
-    }
-
-    /// Native deadline budget for each diagnostic publication operation.
-    #[must_use]
-    pub fn statistics_timeout(&self) -> Duration {
-        self.statistics_timeout
     }
 
     pub(super) fn read_with_monotime(
@@ -91,9 +71,7 @@ impl Settings {
         )?;
         let io_slice_bytes = number(config, b"IO_SLICE_BYTES", 65535)?;
         let timeout = config
-            .get(b"cadet-rust", b"PILS_STARTUP_TIMEOUT")
-            .map(|_| config.get_time(b"cadet-rust", b"PILS_STARTUP_TIMEOUT"))
-            .transpose()?
+            .get_optional_time(b"cadet-rust", b"PILS_STARTUP_TIMEOUT")?
             .unwrap_or(10_000_000);
         if clients == 0
             || ports == 0
@@ -108,19 +86,6 @@ impl Settings {
         {
             return Err("invalid finite CADET resource policy; see foreground README".into());
         }
-        let stats_time = |key: &[u8]| -> Result<Duration, Box<dyn Error>> {
-            let value = config
-                .get(b"cadet-rust", key)
-                .map(|_| config.get_time(b"cadet-rust", key))
-                .transpose()?
-                .unwrap_or(5_000_000);
-            if value == 0 || value == u64::MAX {
-                return Err("CADET statistics timeout must be finite and positive".into());
-            }
-            Ok(Duration::from_micros(value))
-        };
-        let statistics_timeout = stats_time(b"STATISTICS_TIMEOUT")?;
-        let statistics_grace = stats_time(b"STATISTICS_SHUTDOWN_GRACE")?;
         let source_payload_bytes = loop_payload_bytes.max(remote_payload_bytes);
         let ingress_bytes = clients
             .checked_mul(remote_payload_bytes)
@@ -143,8 +108,6 @@ impl Settings {
         }
         Ok(Self {
             pils_profile,
-            statistics_timeout,
-            statistics_grace,
             peer,
             clients,
             ports,
@@ -175,10 +138,6 @@ mod profile_tests {
     use gnunet_pils::Profile;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual normal settings must keep identity semantics separate from CADET/CORE resource and wire policy"
-    )]
     fn normal_pils_profile_is_selected_once_without_changing_cadet_layout()
     -> Result<(), Box<dyn Error>> {
         let mut config = Configuration::default();
@@ -210,10 +169,6 @@ mod profile_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Unknown or contradictory choices are exact typed startup refusals"
-    )]
     fn normal_pils_profile_refuses_conflicting_or_unknown_sources() -> Result<(), Box<dyn Error>> {
         let mut config = Configuration::default();
         config.set_value(b"PILS", b"PROFILE", Some(b"deterministic"))?;

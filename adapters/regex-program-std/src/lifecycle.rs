@@ -27,6 +27,11 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+
+mod startup;
+
+type Resolver = gnunet_resolver_broker::Driver<64, 4096>;
+
 /// Actual final observations. Local writes are not remote replication or durability.
 #[derive(Debug)]
 pub struct Report {
@@ -123,8 +128,8 @@ fn due(duration: Duration) -> Result<Instant, Failure> {
         .checked_add(duration)
         .ok_or_else(|| "REGEX native time overflow".into())
 }
-fn poll_broker<const R: usize, const N: usize>(
-    broker: &mut gnunet_resolver_broker::Driver<R, N>,
+fn poll_broker(
+    broker: &mut Resolver,
     cx: &mut Context<'_>,
     diagnostics: &Diagnostics,
 ) -> Poll<Result<gnunet_resolver_broker::Progress, gnunet_resolver_broker::BrokerError>> {
@@ -139,6 +144,16 @@ fn poll_broker<const R: usize, const N: usize>(
     });
     let mut future = pin!(future);
     future.as_mut().poll(cx)
+}
+fn disconnect_broker(broker: &mut Resolver, errors: &mut Errors) {
+    if let Err(error) = broker.disconnect() {
+        let slot = if errors.resolver.is_none() {
+            &mut errors.resolver
+        } else {
+            &mut errors.resolver_cleanup
+        };
+        *slot = Some(Box::new(error));
+    }
 }
 fn poll_timer(timer: &mut std::pin::Pin<Box<Sleep>>, cx: &mut Context<'_>) -> bool {
     timer.as_mut().poll(cx).is_ready()
@@ -245,7 +260,7 @@ pub(crate) async fn run<F: Factory + 'static>(input: Inputs<'_>) -> Result<Repor
     let mut startup_timer = Box::pin(tokio::time::sleep_until(startup_until));
     let profiling = rounds.is_some();
     let live = LiveConfiguration::new(config);
-    let (resolution, mut broker) = gnunet_resolver_broker::broker::<64, 4096>(
+    let (resolution, mut broker): (_, Resolver) = gnunet_resolver_broker::broker(
         live.clone(),
         settings.resolver,
         gnunet_resolver_broker::native_profile()?,
@@ -284,71 +299,37 @@ pub(crate) async fn run<F: Factory + 'static>(input: Inputs<'_>) -> Result<Repor
             None
         }
     };
-    // These values are constructed only here, after fork/identity/runtime/broker.
-    // Storage lives outside the actual Provider and any Driver borrowing it.
-    let mut storage = match F::storage() {
-        Ok(storage) => storage,
-        Err(error) => {
-            return setup_failure::<F::Provider<'_>>(
-                error,
-                stat_error,
-                server,
-                signer,
-                None,
-                stats.as_mut(),
-                &mut broker,
-                diagnostics,
-                settings.statistics_grace,
-            )
-            .await;
+    // The provider may borrow this storage until the driver or rejected startup retires.
+    let mut storage;
+    let provider = match F::storage() {
+        Ok(original) => {
+            storage = original;
+            F::create(factory::Context {
+                storage: &mut storage,
+                endpoint: EndpointSource::live(live, b"dht", shared),
+                startup_until,
+                settings: &settings,
+            })
         }
+        Err(error) => Err(error),
     };
-    let provider = match F::create(factory::Context {
-        storage: &mut storage,
-        configuration: live.clone(),
-        resolution: shared.clone(),
-        endpoint: EndpointSource::live(live, b"dht", shared),
-        clock: clock.clone(),
-        startup_until,
-        settings: &settings,
-    }) {
-        Ok(provider) => provider,
-        Err(error) => {
-            return setup_failure::<F::Provider<'_>>(
-                error,
-                stat_error,
-                server,
-                signer,
-                None,
-                stats.as_mut(),
-                &mut broker,
-                diagnostics,
-                settings.statistics_grace,
-            )
-            .await;
-        }
+    let driver = match provider {
+        Ok(provider) => Driver::try_new(server, signer, provider, settings.driver)
+            .map_err(startup::Rejected::from),
+        Err(error) => Err(startup::Rejected::before_provider(error, server, signer)),
     };
-    let mut driver = match Driver::try_new(server, signer, provider, settings.driver) {
+    let mut driver = match driver {
         Ok(driver) => driver,
-        Err(failed) => {
-            let gnunet_regex_server_host::driver::ConstructionFailure {
-                error,
-                server,
-                signer,
-                dht: provider,
-            } = failed;
-            return setup_failure(
-                error,
-                stat_error,
-                server,
-                signer,
-                Some(provider),
-                stats.as_mut(),
-                &mut broker,
-                diagnostics,
-                settings.statistics_grace,
-            )
-            .await;
+        Err(rejected) => {
+            return Err(rejected
+                .retire(
+                    stats.as_mut(),
+                    &mut broker,
+                    diagnostics,
+                    settings.statistics_grace,
+                    stat_error,
+                )
+                .await);
         }
     };
     let mut errors = Errors {
@@ -586,13 +567,7 @@ pub(crate) async fn run<F: Factory + 'static>(input: Inputs<'_>) -> Result<Repor
     while let Some(event) = driver.take_observation() {
         diagnostics.driver(event);
     }
-    if let Err(error) = broker.disconnect() {
-        if errors.resolver.is_none() {
-            errors.resolver = Some(Box::new(error));
-        } else {
-            errors.resolver_cleanup = Some(Box::new(error));
-        }
-    }
+    disconnect_broker(&mut broker, &mut errors);
     let report = Report {
         host: driver.server().report(),
         metrics: driver.metrics(),
@@ -607,147 +582,4 @@ pub(crate) async fn run<F: Factory + 'static>(input: Inputs<'_>) -> Result<Repor
     } else {
         Ok(report)
     }
-}
-// Construction failures retain the same actual Provider while its original
-// close/worker receipts drain; no failed allocation is called ready or success.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Original independently owned construction parts must remain outside one another through actual cleanup"
-)]
-async fn setup_failure<'p, D: Provider>(
-    original: Failure,
-    initial_statistics: Option<Failure>,
-    mut server: Server,
-    mut signer: Signer<'p, gnunet_regex_service::JobId>,
-    mut provider: Option<D>,
-    mut stats: Option<&mut statistics::Owner<'_>>,
-    broker: &mut gnunet_resolver_broker::Driver<64, 4096>,
-    diagnostics: &Diagnostics,
-    statistics_grace: Duration,
-) -> Result<Report, Failure> {
-    let mut errors = Errors {
-        original: Some(original),
-        statistics: initial_statistics,
-        ..Default::default()
-    };
-    errors.stop[0] = server
-        .close_all(|event| diagnostics.host(event))
-        .err()
-        .map(|e| Box::new(e) as Failure);
-    let _original = signer.close();
-    if let Some(provider) = &mut provider {
-        errors.stop[2] = provider.close().err();
-    }
-    if let Some(stats) = &mut stats
-        && let Err(error) = stats.begin_close(server.core().metrics(), statistics_grace)
-        && errors.statistics.is_none()
-    {
-        errors.statistics = Some(Box::new(error));
-    }
-    loop {
-        let done = poll_fn(|cx| {
-            let mut changed = false;
-            if let Some(provider) = &mut provider
-                && !provider.is_closed()
-            {
-                match provider.poll_native_guard(cx) {
-                    Ok(p) => changed |= p,
-                    Err(error) => {
-                        if errors.retirement.is_none() {
-                            errors.retirement = Some(error);
-                        }
-                        changed = true;
-                    }
-                }
-                match provider.poll_next(cx) {
-                    Poll::Ready(Ok(_)) => {
-                        match provider.consume() {
-                            Ok(Some(error)) | Err(error) if errors.retirement.is_none() => {
-                                errors.retirement = Some(error)
-                            }
-                            _ => {}
-                        }
-                        changed = true;
-                    }
-                    Poll::Ready(Err(error)) => {
-                        if errors.retirement.is_none() {
-                            errors.retirement = Some(error);
-                        }
-                        changed = true;
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            if let Some(stats) = &mut stats
-                && !stats.is_closed()
-            {
-                match stats.poll_native_guard(cx) {
-                    Poll::Ready(Ok(_)) => changed = true,
-                    Poll::Ready(Err(error)) => {
-                        if errors.statistics.is_none() {
-                            errors.statistics = Some(Box::new(error));
-                        }
-                        changed = true;
-                    }
-                    Poll::Pending => {}
-                }
-                match stats.poll(cx, None) {
-                    Poll::Ready(Ok(_)) => changed = true,
-                    Poll::Ready(Err(error)) => {
-                        if errors.statistics.is_none() {
-                            errors.statistics = Some(Box::new(error));
-                        }
-                        changed = true;
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            match poll_broker(broker, cx, diagnostics) {
-                Poll::Ready(Ok(_)) => changed = true,
-                Poll::Ready(Err(error)) => {
-                    if errors.resolver.is_none() {
-                        errors.resolver = Some(Box::new(error));
-                    }
-                    if let Some(stats) = &mut stats
-                        && !stats.is_closed()
-                        && let Err(error) = stats.abort()
-                        && errors.statistics_cleanup.is_none()
-                    {
-                        errors.statistics_cleanup = Some(Box::new(error));
-                    }
-                    changed = true;
-                }
-                Poll::Pending => {}
-            }
-            let done = provider.as_ref().is_none_or(|p| p.is_closed())
-                && stats.as_ref().is_none_or(|s| s.is_closed());
-            if done || changed {
-                Poll::Ready(done)
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        if done {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    if let Err(error) = broker.disconnect() {
-        if errors.resolver.is_none() {
-            errors.resolver = Some(Box::new(error));
-        } else {
-            errors.resolver_cleanup = Some(Box::new(error));
-        }
-    }
-    let report = Report {
-        host: server.report(),
-        metrics: server.core().metrics(),
-        statistics: stats.as_ref().map(|s| s.report()),
-        driver_drained: provider.as_ref().is_none_or(|p| p.is_closed()) && server.is_drained(),
-    };
-    Err(Box::new(LifecycleFailure {
-        errors,
-        report: Some(report),
-    }))
 }

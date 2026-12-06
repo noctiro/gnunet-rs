@@ -30,9 +30,18 @@ struct Origin<'a> {
 struct PreparedFrame {
     kind: Kind,
     frame: OwnedFrame,
-    len: usize,
-    charge: usize,
 }
+
+/// An IPC frame refused before it was added to the native write queue.
+#[derive(Debug)]
+#[must_use]
+pub struct RejectedFrame {
+    /// Cause of the admission failure.
+    pub error: Error,
+    /// Original bytes and backing allocation, still owned by the caller.
+    pub frame: OwnedFrame,
+}
+
 struct Pending<'a> {
     operation: Operation<'a>,
     kind: Kind,
@@ -193,7 +202,9 @@ impl<'a> Client<'a> {
         let hard = Instant::now().checked_add(timeout).ok_or(Fault::Overflow)?;
         let now = self.admission_clock()?;
         let expires = now.checked_add(micros).ok_or(Fault::Overflow)?;
-        self.admit_submission(prepared, expires, hard, now)
+        let operation = self.reserve_submission(expires, hard, now)?;
+        self.publish_submission(prepared, operation, expires, hard);
+        Ok(operation)
     }
     /// Submit using the caller's original absolute source-clock target and
     /// native hard bound. Both must belong to this client's exact shared clock
@@ -207,6 +218,55 @@ impl<'a> Client<'a> {
         hard: Instant,
     ) -> Result<Operation<'a>, Error> {
         let prepared = self.prepare_submission(request)?;
+        let operation = self.reserve_bounded_submission(expires, hard)?;
+        self.publish_submission(prepared, operation, expires, hard);
+        Ok(operation)
+    }
+
+    /// Submit one original encoded IPC frame using the caller's unchanged
+    /// deadlines. The queue adopts the backing if it fits; spare capacity
+    /// that would exhaust the queue budget is compacted before admission.
+    ///
+    /// # Errors
+    /// The complete original frame is returned on refusal, including a clock
+    /// failure (which retires any prior work on this physical MQ).
+    pub fn submit_frame_bounded(
+        &mut self,
+        frame: OwnedFrame,
+        expires: u64,
+        hard: Instant,
+    ) -> Result<(Operation<'a>, Kind), RejectedFrame> {
+        let result = (|| {
+            let kind = Kind::from(ipc::Request::decode(frame.bytes())?);
+            self.check_submission_state(kind)?;
+            let free = self.submission_budget(frame.len())?;
+            let compact = if frame.retained_bytes() > free {
+                let compact = OwnedFrame::copy_from(frame.bytes())?;
+                if compact.retained_bytes() > free {
+                    return Err(Fault::WouldBlock.into());
+                }
+                Some(compact)
+            } else {
+                None
+            };
+            let operation = self.reserve_bounded_submission(expires, hard)?;
+            Ok((operation, kind, compact))
+        })();
+        match result {
+            Ok((operation, kind, compact)) => {
+                let frame = compact.unwrap_or(frame);
+                self.publish_submission(PreparedFrame { kind, frame }, operation, expires, hard);
+                Ok((operation, kind))
+            }
+            Err(error) => Err(RejectedFrame { error, frame }),
+        }
+    }
+
+    fn reserve_bounded_submission(
+        &mut self,
+        expires: u64,
+        hard: Instant,
+    ) -> Result<Operation<'a>, Error> {
         if expires == u64::MAX {
             return Err(Fault::InvalidInput.into());
         }
@@ -214,10 +274,28 @@ impl<'a> Client<'a> {
             return Err(Fault::Timeout.into());
         }
         let now = self.admission_clock()?;
-        self.admit_submission(prepared, expires, hard, now)
+        self.reserve_submission(expires, hard, now)
     }
+
     fn prepare_submission(&self, request: ipc::Request<'_>) -> Result<PreparedFrame, Error> {
         let kind = Kind::from(request);
+        self.check_submission_state(kind)?;
+        let len = request.encoded_len()?;
+        let free = self.submission_budget(len)?;
+        let mut buffer = Zeroizing::new(Vec::new());
+        buffer.try_reserve_exact(len).map_err(|_| Fault::Capacity)?;
+        if buffer.capacity() > free {
+            return Err(Fault::WouldBlock.into());
+        }
+        buffer.resize(len, 0);
+        request.encode(&mut buffer)?;
+        Ok(PreparedFrame {
+            kind,
+            frame: OwnedFrame::from_zeroizing(buffer),
+        })
+    }
+
+    fn check_submission_state(&self, kind: Kind) -> Result<(), Error> {
         let allowed = match self.phase {
             Phase::Attached => kind == Kind::Create,
             Phase::Active => kind != Kind::Create,
@@ -230,8 +308,11 @@ impl<'a> Client<'a> {
         if self.queue.len() >= self.limits.operations {
             return Err(Fault::WouldBlock.into());
         }
-        let n = request.encoded_len()?;
-        if n > self.limits.frame_bytes || n > self.limits.source_bytes {
+        Ok(())
+    }
+
+    fn submission_budget(&self, len: usize) -> Result<usize, Error> {
+        if len > self.limits.frame_bytes || len > self.limits.source_bytes {
             return Err(Fault::TooLarge.into());
         }
         let free = self
@@ -239,23 +320,10 @@ impl<'a> Client<'a> {
             .source_bytes
             .checked_sub(self.bytes)
             .ok_or(Fault::Conflict)?;
-        if n > free {
+        if len > free {
             return Err(Fault::WouldBlock.into());
         }
-        let mut buffer = Zeroizing::new(Vec::new());
-        buffer.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-        let charge = buffer.capacity();
-        if charge > free {
-            return Err(Fault::WouldBlock.into());
-        }
-        buffer.resize(n, 0);
-        request.encode(&mut buffer)?;
-        Ok(PreparedFrame {
-            kind,
-            frame: OwnedFrame::new(core::mem::take(&mut *buffer)),
-            len: n,
-            charge,
-        })
+        Ok(free)
     }
     fn admission_clock(&mut self) -> Result<u64, Error> {
         match self.clock.sample() {
@@ -267,9 +335,8 @@ impl<'a> Client<'a> {
             }
         }
     }
-    fn admit_submission(
+    fn reserve_submission(
         &mut self,
-        prepared: PreparedFrame,
         expires: u64,
         hard: Instant,
         now: u64,
@@ -283,27 +350,37 @@ impl<'a> Client<'a> {
             return Err(Fault::Timeout.into());
         }
         self.epoch.ok_or(Fault::NotReady)?;
-        let operation = self.scope.operation()?;
-        let kind = prepared.kind;
+        Ok(self.scope.operation()?)
+    }
+
+    fn publish_submission(
+        &mut self,
+        prepared: PreparedFrame,
+        operation: Operation<'a>,
+        expires: u64,
+        hard: Instant,
+    ) {
+        let PreparedFrame { kind, frame } = prepared;
+        let len = frame.len();
+        let charge = frame.retained_bytes();
         self.queue.push_back(Pending {
             operation,
             kind,
-            frame: Some(prepared.frame),
-            len: prepared.len,
-            charge: prepared.charge,
+            frame: Some(frame),
+            len,
+            charge,
             sent: 0,
             queued: false,
             expires,
             hard,
         });
-        self.bytes += prepared.charge;
+        self.bytes += charge;
         if kind == Kind::Create {
             self.phase = Phase::Creating;
         }
         if kind == Kind::Destroy {
             self.phase = Phase::Destroying;
         }
-        Ok(operation)
     }
     /// Explicit local cancellation stops the entire original physical MQ first.
     /// No operation CANCEL exists on wire. Every other affected frame and prefix

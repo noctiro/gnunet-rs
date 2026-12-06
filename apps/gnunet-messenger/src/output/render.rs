@@ -1,7 +1,7 @@
 //! Render only into bounded staging; enqueue is not a native write receipt.
 use super::Writer;
 use crate::Failure;
-use gnunet_messenger_host::{self as api, wire::body::Body};
+use gnunet_messenger_api_host::{self as api, wire::body::Body};
 use std::io::{self, Write};
 pub(crate) fn welcome(
     writer: &mut Writer,
@@ -14,7 +14,7 @@ pub(crate) fn welcome(
         return Ok(());
     }
     let mut encoded = [0; 103];
-    let n = gnunet_gnsrecord::encode_base32(room, &mut encoded).map_err(io::Error::other)?;
+    let n = gnunet_types::base32::encode(room, &mut encoded).map_err(io::Error::other)?;
     let mut out = writer.frame()?;
     out.write_all(if enter {
         b"* Entering room "
@@ -154,7 +154,7 @@ pub(crate) fn message<'id>(
 // Public identifiers only; never serialize encrypted key material, MACs or nonces.
 fn field(out: &mut impl Write, label: &[u8], value: &[u8]) -> io::Result<()> {
     let mut encoded = [0; 103];
-    let used = gnunet_gnsrecord::encode_base32(value, &mut encoded).map_err(io::Error::other)?;
+    let used = gnunet_types::base32::encode(value, &mut encoded).map_err(io::Error::other)?;
     out.write_all(label)?;
     out.write_all(&encoded[..used])
 }

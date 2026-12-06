@@ -11,7 +11,7 @@ gnunet-core-client-host.workspace = true
 gnunet-cadet-host.workspace = true
 gnunet-config.workspace = true
 gnunet-client-host.workspace = true
-gnunet-datastore-host.workspace = true
+gnunet-datastore-host = { workspace = true, features = ["client"] }
 gnunet-dht-client-host.workspace = true
 gnunet-fs = { workspace = true, features = ["alloc"] }
 gnunet-fs-host = { workspace = true, features = ["server"] }
@@ -19,7 +19,7 @@ gnunet-program-host = { workspace = true, features = ["runtime", "service-runtim
 gnunet-pils.workspace = true
 gnunet-pils-host = { workspace = true, features = ["client"] }
 gnunet-resolver-broker.workspace = true
-gnunet-service-runtime.workspace = true
+gnunet-service-runtime = { workspace = true, features = ["signals"] }
 gnunet-service-startup.workspace = true
 gnunet-types.workspace = true
 tokio = { workspace = true, features = ["rt", "signal"] }

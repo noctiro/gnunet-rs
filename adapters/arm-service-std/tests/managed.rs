@@ -1,9 +1,5 @@
 //! Shared native listener leases and actual private backlog bytes, without a child process.
 #![cfg(any(unix, windows))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert native queue and pure lease facts while propagating real setup and I/O failures"
-)]
 use gnunet_arm_core::wire::ArmAbi;
 use gnunet_arm_service_core::{ListenerSlot, Owner, OwnerScope, ServiceSlot, ServiceSpec};
 use gnunet_arm_service_host::{

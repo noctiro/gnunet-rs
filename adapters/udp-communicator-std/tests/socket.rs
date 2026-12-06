@@ -1,22 +1,15 @@
 //! Real Rust UDP socket/packet/journal composition. ACKs are deliberately applied
 //! through the public component API; this is not official IPC/backchannel credit.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite native socket and durable replay witnesses assert actual IO outcomes."
-)]
 #[path = "../src/test_support/directory.rs"]
 mod support;
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_service_runtime::network::IpFamily;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
     Identity,
     receive::{Policy as RxPolicy, Receiver},
-    send::{Mode, Sender},
+    send::{Mode, Policy, Sender},
 };
-use gnunet_udp_communicator_host::{
-    replay::Journal,
-    socket::{DatagramSocket, Profile},
-};
+use gnunet_udp_communicator_host::{replay::Journal, socket::DatagramSocket};
 use std::{
     future::Future,
     net::{SocketAddr, UdpSocket},
@@ -57,30 +50,34 @@ fn message(seq: u32) -> [u8; 8] {
     b[4..].copy_from_slice(&seq.to_be_bytes());
     b
 }
-async fn scenario(bind: SocketAddr, profile: Profile) -> Test {
+async fn scenario(bind: SocketAddr, family: IpFamily) -> Test {
     let scratch = Scratch::new()?;
     let a = Identity::from_seed([3; 32]);
     let b = Identity::from_seed([5; 32]);
     let mut outbound = DatagramSocket::bind(bind, Default::default())?;
     let mut inbound = DatagramSocket::bind(bind, Default::default())?;
-    assert_eq!(outbound.profile(), profile);
-    assert_eq!(inbound.profile(), profile);
+    assert_eq!(outbound.family(), family);
+    let layout = outbound.layout();
+    assert_eq!(inbound.family(), family);
+    assert_eq!(inbound.layout(), layout);
     assert_eq!(
-        profile.initial_mtu(),
-        if profile == Profile::Ipv4 { 1300 } else { 1080 }
+        layout.initial_mtu(),
+        if family == IpFamily::V4 { 1300 } else { 1080 }
     );
     assert_eq!(
-        profile.boxed_mtu(),
-        if profile == Profile::Ipv4 { 1404 } else { 1184 }
+        layout.boxed_mtu(),
+        if family == IpFamily::V4 { 1404 } else { 1184 }
     );
-    let mut policy = profile.sender_policy();
-    policy.secrets = 4;
     // This component profile deliberately selects one ordinary BOX, one REKEY
     // and exhaustion of the original master before the next BOX. Initial KX
     // bytes are not BOX-master traffic; ACK does not change the byte budget.
-    policy.maximum_secret_bytes = profile.datagram_bytes() as u64 * 2;
-    policy.rekey_after_bytes = profile.datagram_bytes() as u64;
-    let mut sender = Sender::new(a.peer(), b.peer(), policy, 100)?;
+    let policy = Policy {
+        secrets: 4,
+        maximum_secret_bytes: layout.datagram_bytes() as u64 * 2,
+        rekey_after_bytes: layout.datagram_bytes() as u64,
+        ..Policy::default()
+    };
+    let mut sender = Sender::new(a.peer(), b.peer(), layout, policy, 100)?;
     let mut receiver = Receiver::new(b.peer(), a.peer(), RxPolicy::default())?;
     let mut journal = Journal::open(&scratch.0, b.peer(), 4)?;
     let (time, _end) = journal.reserve_monotime(100, 64)?;
@@ -94,20 +91,20 @@ async fn scenario(bind: SocketAddr, profile: Profile) -> Test {
     let target = inbound.local_address();
     let original_source = outbound.local_address();
     outbound.queue(target, first).map_err(|r| r.reason)?;
-    let pending_hash = gnunet_crypto::hash256(outbound.pending().ok_or(Error::Stale)?.1.bytes());
+    let pending_hash = gnunet_hash::hash256(outbound.pending().ok_or(Error::Stale)?.1.bytes());
     // Merely constructing and dropping a send wait performs no syscall and leaves
     // precisely the same immutable bytes/operation at the original owner.
     drop(outbound.send());
     assert_eq!(
-        gnunet_crypto::hash256(outbound.pending().ok_or(Error::Stale)?.1.bytes()),
+        gnunet_hash::hash256(outbound.pending().ok_or(Error::Stale)?.1.bytes()),
         pending_hash
     );
     let sent = outbound.send().await?;
-    assert_eq!(sent.bytes, profile.datagram_bytes());
+    assert_eq!(sent.bytes, layout.datagram_bytes());
     assert!(outbound.is_quiescent());
     let receipt = inbound.receive().await?;
     assert_eq!(receipt.address(), original_source);
-    assert_eq!(receipt.len(), profile.datagram_bytes());
+    assert_eq!(receipt.len(), layout.datagram_bytes());
     let repeated = inbound.receive().await?;
     assert_eq!(receipt, repeated);
     let mut plain = vec![0xa5; 65536];
@@ -137,7 +134,11 @@ async fn scenario(bind: SocketAddr, profile: Profile) -> Test {
                 },
             }
         );
-        let expected = profile.datagram_bytes() + usize::from(seq == 3) * 36;
+        let expected = if seq == 3 {
+            layout.maximum_transmitted()
+        } else {
+            layout.datagram_bytes()
+        };
         assert_eq!(boxed.bytes().len(), expected);
         outbound.queue(target, boxed).map_err(|r| r.reason)?;
         assert_eq!(outbound.send().await?.bytes, expected);
@@ -176,7 +177,7 @@ async fn scenario(bind: SocketAddr, profile: Profile) -> Test {
 async fn actual_ipv4_initial_box_rekey_atomic_extent_and_durable_replay_restart() -> Test {
     tokio::time::timeout(
         Duration::from_secs(5),
-        scenario("127.0.0.1:0".parse()?, Profile::Ipv4),
+        scenario("127.0.0.1:0".parse()?, IpFamily::V4),
     )
     .await?
 }
@@ -184,7 +185,7 @@ async fn actual_ipv4_initial_box_rekey_atomic_extent_and_durable_replay_restart(
 async fn actual_ipv6_initial_box_rekey_atomic_extent_and_durable_replay_restart() -> Test {
     tokio::time::timeout(
         Duration::from_secs(5),
-        scenario("[::1]:0".parse()?, Profile::Ipv6),
+        scenario("[::1]:0".parse()?, IpFamily::V6),
     )
     .await?
 }
@@ -194,16 +195,16 @@ async fn native_refusal_returns_original_packet_and_cancellation_never_restores_
     let a = Identity::from_seed([3; 32]);
     let b = Identity::from_seed([5; 32]);
     let mut socket = DatagramSocket::bind("127.0.0.1:0".parse()?, Default::default())?;
-    let mut sender = Sender::new(a.peer(), b.peer(), socket.profile().sender_policy(), 100)?;
+    let mut sender = Sender::new(a.peer(), b.peer(), socket.layout(), Policy::default(), 100)?;
     let packet = sender.initial(&a, &message(1), 1, 100, &mut Random)?;
-    let hash = gnunet_crypto::hash256(packet.bytes());
+    let hash = gnunet_hash::hash256(packet.bytes());
     let operation = packet.operation();
     let refused = match socket.queue("[::1]:1".parse()?, packet) {
         Ok(()) => return Err(Error::Malformed.into()),
         Err(r) => r,
     };
     assert_eq!(refused.reason, Error::InvalidInput);
-    assert_eq!(gnunet_crypto::hash256(refused.value.bytes()), hash);
+    assert_eq!(gnunet_hash::hash256(refused.value.bytes()), hash);
     assert_eq!(refused.value.operation(), operation);
     socket
         .queue("127.0.0.1:1".parse()?, refused.value)
@@ -216,7 +217,7 @@ async fn native_refusal_returns_original_packet_and_cancellation_never_restores_
     assert_eq!(refused.reason, Error::Capacity);
     drop(refused.value);
     let (_, original) = socket.cancel_send().ok_or(Error::Stale)?;
-    assert_eq!(gnunet_crypto::hash256(original.bytes()), hash);
+    assert_eq!(gnunet_hash::hash256(original.bytes()), hash);
     assert!(socket.is_quiescent());
     socket.close();
     let refused = match socket.queue("127.0.0.1:1".parse()?, original) {

@@ -1,19 +1,16 @@
 //! Official direct-IP DHT datagrams. This owner adds no handshake, encryption,
 //! fragmentation, retry or acknowledgement. An incoming identity is a claim;
 //! a successful send is only the actual local datagram syscall result.
+use addresses::PeerEndpoint;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::core::PeerId as PeerIdentity;
 use receive::ReceiveLease;
-use std::{
-    cell::Cell,
-    fmt, io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-};
+use std::{cell::Cell, fmt, io, net::SocketAddr, sync::Arc};
 use tokio::time::Instant;
 mod addresses;
 mod client;
 mod receive;
+pub use addresses::BindAddress;
 pub use client::Client;
 pub(crate) const DATAGRAM_PREFIX_LEN: usize = size_of::<[u8; 32]>();
 /// Largest standard IPv6 UDP payload without jumbograms, including our envelope.
@@ -36,7 +33,7 @@ fn datagram_limit(endpoint: SocketAddr) -> usize {
 pub struct Config {
     /// None binds available IPv4/IPv6 wildcards, skipping only explicitly
     /// unsupported native families; Some strictly binds that numeric family.
-    pub bind: Option<IpAddr>,
+    pub bind: Option<BindAddress>,
     /// Official UDP_PORT; zero requests an actual ephemeral bound port.
     pub port: u16,
     /// Official configured IP network-size estimate, not a received NSE proof.
@@ -90,7 +87,7 @@ pub struct Peer<'id> {
     instance: &'id Instance,
     serial: u64,
     identity: PeerIdentity,
-    endpoint: SocketAddr,
+    endpoint: PeerEndpoint,
 }
 impl PartialEq for Peer<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -107,13 +104,13 @@ impl Peer<'_> {
     /// Original numeric native endpoint.
     #[must_use]
     pub const fn endpoint(self) -> SocketAddr {
-        self.endpoint
+        self.endpoint.socket_addr()
     }
     /// Maximum frame for this exact endpoint's real address family. IPv4-mapped
     /// addresses obey IPv4's smaller limit, independently of enabled sockets.
     #[must_use]
     pub fn frame_limit(self) -> usize {
-        datagram_limit(self.endpoint) - DATAGRAM_PREFIX_LEN
+        datagram_limit(self.endpoint()) - DATAGRAM_PREFIX_LEN
     }
     /// Local diagnostic generation, never wire authority.
     #[must_use]
@@ -145,6 +142,7 @@ impl SendId<'_> {
 pub struct Address {
     /// Original native address and actual bound port, retaining IPv6 scope.
     pub endpoint: SocketAddr,
+    link_interface: Option<Vec<u8>>,
     url: String,
 }
 impl Address {
@@ -192,6 +190,8 @@ pub enum DisconnectReason {
     Evicted,
     /// The same native address presented another identity claim.
     ClaimChanged,
+    /// The local link-address snapshot changed or became unavailable.
+    LinkChanged,
 }
 /// Original local datagram disposition. None asserts remote processing.
 #[derive(Clone, Debug)]
@@ -296,8 +296,4 @@ impl std::error::Error for Error {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Focused native loopback cases assert original datagram, generation, buffer and retirement facts; setup failures are returned"
-)]
 mod tests;

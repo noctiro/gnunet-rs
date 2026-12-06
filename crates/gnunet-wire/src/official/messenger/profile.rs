@@ -1,6 +1,10 @@
 //! Explicit serialization profile for actual host-order fields. This is not a
 //! C ABI/FFI dependency, negotiation message, or fallback compatibility mode.
 use gnunet_types::Error;
+
+/// Width of the serialized GNUNET_HashCode before a FILE name array.
+pub(super) const FILE_HASH_LEN: usize = 64;
+
 /// The pinned C member-reset IPC, padding footer and private-record scalar producers use native
 /// order. Callers explicitly choose the original producer's order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,12 +49,16 @@ impl Endian {
 /// are explicitly BE; endian affects padding, IPC member reset and private records.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Profile {
-    /// Original producer order for member-reset/padding/private-record scalar fields.
+    /// Original producer order for member resets, receive flags, padding and
+    /// private-record scalars.
     pub endian: Endian,
     /// Exact number of bytes in a FILE body name array.
     pub file_name_bytes: usize,
 }
 impl Profile {
+    /// Largest FILE name array that fits with its hash in the u16 body length domain.
+    pub const MAX_FILE_NAME_BYTES: usize = u16::MAX as usize - FILE_HASH_LEN;
+
     /// Current target's producer order with Unix NAME_MAX255. Remote service
     /// callers must explicitly select that service's actual producer profile.
     pub const NATIVE_255: Self = Self {
@@ -59,7 +67,7 @@ impl Profile {
         } else {
             Endian::Big
         },
-        file_name_bytes: 255,
+        ..Self::LITTLE_255
     };
     /// Normal supported little-endian NAME_MAX255 producer profile.
     pub const LITTLE_255: Self = Self {
@@ -69,14 +77,19 @@ impl Profile {
     /// Explicit big-endian NAME_MAX255 producer profile.
     pub const BIG_255: Self = Self {
         endian: Endian::Big,
-        file_name_bytes: 255,
+        ..Self::LITTLE_255
     };
     /// Reject a profile whose fixed FILE body cannot fit its u16 length domain.
     pub fn validate(self) -> Result<(), Error> {
-        if self.file_name_bytes == 0 || self.file_name_bytes > 65535 - 64 {
+        self.file_prefix_len().map(|_| ())
+    }
+
+    /// Serialized hash and name array, excluding the variable URI.
+    pub(super) const fn file_prefix_len(self) -> Result<usize, Error> {
+        if self.file_name_bytes == 0 || self.file_name_bytes > Self::MAX_FILE_NAME_BYTES {
             Err(Error::InvalidInput)
         } else {
-            Ok(())
+            Ok(FILE_HASH_LEN + self.file_name_bytes)
         }
     }
 }

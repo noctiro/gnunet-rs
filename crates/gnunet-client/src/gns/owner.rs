@@ -65,15 +65,12 @@ token!(
     "Original immutable request write attempt on one physical MQ."
 );
 
-/// Immutable official request retained through partial and canceled native I/O.
-/// Dropping it does not authorize recreating that attempt on the same MQ.
-#[must_use = "retain the original frame until full writing or retirement of its original MQ"]
+/// Identity of the official request held by the caller's output queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Outbound<'a> {
     epoch: Epoch<'a>,
-    query: QueryId<'a>,
-    attempt: AttemptId<'a>,
-    bytes: [u8; super::LOOKUP_HEADER_LEN + gnunet_gnsrecord::ZONE_WIRE_LEN + MAX_NAME_BYTES + 1],
-    len: usize,
+    query: u64,
+    attempt: u64,
 }
 impl<'a> Outbound<'a> {
     /// Original physical service connection.
@@ -84,17 +81,18 @@ impl<'a> Outbound<'a> {
     /// Original logical request, possibly canceled after admission.
     #[must_use]
     pub const fn query(&self) -> QueryId<'a> {
-        self.query
+        QueryId {
+            owner: self.epoch.owner,
+            serial: self.query,
+        }
     }
     /// Original local write completion capability.
     #[must_use]
     pub const fn attempt(&self) -> AttemptId<'a> {
-        self.attempt
-    }
-    /// Exact original frame; no local owner/generation fields are serialized.
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        AttemptId {
+            owner: self.epoch.owner,
+            serial: self.attempt,
+        }
     }
 }
 /// One validated response from an original physical service connection.
@@ -125,6 +123,60 @@ struct State<const N: usize> {
     name: [u8; N],
     len: usize,
     phase: Phase,
+}
+
+/// Oldest queued lookup selected for admission to the caller's output queue.
+/// Dropping the selection leaves the lookup queued.
+pub struct PendingOutbound<'slot, 'id> {
+    lookup: Lookup<'slot>,
+    phase: &'slot mut Phase,
+    last_attempt: &'slot mut u64,
+    origin: Outbound<'id>,
+}
+
+impl<'id> PendingOutbound<'_, 'id> {
+    /// Exact length of the original official frame.
+    #[must_use]
+    pub const fn encoded_len(&self) -> usize {
+        self.lookup.encoded_len()
+    }
+
+    /// Admit the original frame into caller-owned storage and then begin the write attempt.
+    ///
+    /// The caller encodes directly into its final storage and retains its original
+    /// identity through short writes, cancellation and connection loss.
+    ///
+    /// # Errors
+    /// A refusal from `enqueue` leaves the lookup queued without write debt.
+    pub fn admit<T>(
+        self,
+        enqueue: impl FnOnce(Outbound<'id>, Lookup<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let attempt = self.origin.attempt;
+        // The callback has seen this ID even if admission fails. Never reissue it.
+        *self.last_attempt = attempt;
+        let admitted = enqueue(self.origin, self.lookup)?;
+        *self.phase = Phase::Leased {
+            epoch: self.origin.epoch.serial,
+            attempt,
+        };
+        Ok(admitted)
+    }
+}
+
+/// Matched structural reply waiting for the caller to finish admitting it.
+/// Dropping this borrow leaves the original query live.
+pub struct PendingAnswer<'slot, 'id, const N: usize> {
+    slot: &'slot mut Option<State<N>>,
+    query: QueryId<'id>,
+}
+impl<'id, const N: usize> PendingAnswer<'_, 'id, N> {
+    /// Retire the original query after delivering or explicitly refusing the reply.
+    #[must_use]
+    pub fn retire(self) -> QueryId<'id> {
+        *self.slot = None;
+        self.query
+    }
 }
 /// Allocation-free bounded logical query owner with explicit physical attempts.
 ///
@@ -181,17 +233,6 @@ impl<'a, const R: usize, const N: usize> Client<'a, R, N> {
             owner: self.owner,
             serial,
         })
-    }
-    /// Exact next original request size, for fallible native storage preflight.
-    /// This neither leases an attempt nor allocates or changes query order.
-    #[must_use]
-    pub fn next_size(&self) -> Option<usize> {
-        self.slots
-            .iter()
-            .flatten()
-            .filter(|s| matches!(s.phase, Phase::Queued))
-            .min_by_key(|s| s.serial)
-            .map(|s| super::LOOKUP_HEADER_LEN + gnunet_gnsrecord::ZONE_WIRE_LEN + s.len + 1)
     }
     fn validate_epoch(&self, epoch: Epoch<'_>) -> Result<(), Error> {
         if core::ptr::eq(epoch.owner, self.owner) && self.epoch == Some(epoch.serial) {
@@ -264,50 +305,39 @@ impl<'a, const R: usize, const N: usize> Client<'a, R, N> {
         }
         Ok(())
     }
-    /// Lease the oldest queued lookup as one owned immutable frame.
-    /// A lost/dropped write cannot be regenerated until its MQ is retired.
-    pub fn outbound(&mut self, epoch: Epoch<'a>) -> Result<Option<Outbound<'a>>, Error> {
+    /// Select the oldest queued lookup without opening a write attempt.
+    ///
+    /// # Errors
+    /// Refuses a stale epoch or an exhausted attempt counter.
+    pub fn prepare_outbound(
+        &mut self,
+        epoch: Epoch<'a>,
+    ) -> Result<Option<PendingOutbound<'_, 'a>>, Error> {
         self.validate_epoch(epoch)?;
-        let index = self
+        let state = self
             .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                s.as_ref()
-                    .filter(|s| matches!(s.phase, Phase::Queued))
-                    .map(|s| (i, s.serial))
-            })
-            .min_by_key(|(_, s)| *s)
-            .map(|(i, _)| i);
-        let Some(index) = index else {
+            .iter_mut()
+            .flatten()
+            .filter(|state| matches!(state.phase, Phase::Queued))
+            .min_by_key(|state| state.serial);
+        let Some(state) = state else {
             return Ok(None);
         };
         let attempt = self.last_attempt.checked_add(1).ok_or(Error::Overflow)?;
-        let state = self.slots[index].as_ref().ok_or(Error::Stale)?;
-        let mut output = Outbound {
-            epoch,
-            query: QueryId {
-                owner: self.owner,
-                serial: state.serial,
+        Ok(Some(PendingOutbound {
+            lookup: Lookup {
+                id: state.wire,
+                parameters: state.parameters,
+                name: &state.name[..state.len],
             },
-            attempt: AttemptId {
-                owner: self.owner,
-                serial: attempt,
+            phase: &mut state.phase,
+            last_attempt: &mut self.last_attempt,
+            origin: Outbound {
+                epoch,
+                query: state.serial,
+                attempt,
             },
-            bytes: [0; super::LOOKUP_HEADER_LEN
-                + gnunet_gnsrecord::ZONE_WIRE_LEN
-                + MAX_NAME_BYTES
-                + 1],
-            len: 0,
-        };
-        output.len = Lookup::new(state.wire, state.parameters, &state.name[..state.len])?
-            .encode(&mut output.bytes)?;
-        self.slots[index].as_mut().ok_or(Error::Stale)?.phase = Phase::Leased {
-            epoch: epoch.serial,
-            attempt,
-        };
-        self.last_attempt = attempt;
-        Ok(Some(output))
+        }))
     }
     /// Report full local writing of exactly the original frame. This is not a
     /// resolution result, service acceptance or authenticated record observation.
@@ -347,27 +377,39 @@ impl<'a, const R: usize, const N: usize> Client<'a, R, N> {
         bytes: &'wire [u8],
         maximum_records: usize,
     ) -> Result<Received<'a, 'wire>, Error> {
+        Ok(match self.prepare_receive(epoch, bytes, maximum_records)? {
+            Some((answer, result)) => Received::Answer {
+                query: answer.retire(),
+                result,
+            },
+            None => Received::Unmatched,
+        })
+    }
+    /// Validate and match a reply without settling it before fallible delivery.
+    /// The match borrows the query slot independently of the reply bytes, so
+    /// the caller can move the frame before retiring the query.
+    pub fn prepare_receive<'wire>(
+        &mut self,
+        epoch: Epoch<'_>,
+        bytes: &'wire [u8],
+        maximum_records: usize,
+    ) -> Result<Option<(PendingAnswer<'_, 'a, N>, LookupResult<'wire>)>, Error> {
         self.validate_epoch(epoch)?;
         let result = LookupResult::decode(bytes, maximum_records)?;
-        let found = self.slots.iter().enumerate().find_map(|(i, s)| {
-            s.as_ref()
-                .filter(|s| {
-                    s.wire == result.id()
-                        && matches!(s.phase,Phase::Written { epoch:e } if e==epoch.serial)
-                })
-                .map(|s| (i, s.serial))
-        });
-        let Some((index, serial)) = found else {
-            return Ok(Received::Unmatched);
-        };
-        self.slots[index] = None;
-        Ok(Received::Answer {
-            query: QueryId {
+        let answer = self.slots.iter_mut().find_map(|slot| {
+            let state = slot.as_ref()?;
+            if state.wire != result.id()
+                || !matches!(state.phase, Phase::Written { epoch: e } if e == epoch.serial)
+            {
+                return None;
+            }
+            let query = QueryId {
                 owner: self.owner,
-                serial,
-            },
-            result,
-        })
+                serial: state.serial,
+            };
+            Some(PendingAnswer { slot, query })
+        });
+        Ok(answer.map(|answer| (answer, result)))
     }
     /// Retire exactly the lost physical MQ and its attempts; live logical lookups
     /// return to queued state. Canceled writes are discarded and never replayed.

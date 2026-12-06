@@ -3,14 +3,21 @@ use crate::{Error, Kind, LossCause, Notification, Progress};
 use gnunet_client_host::channel::ConnectionStep;
 use gnunet_service_runtime::{
     clock::Deadline,
-    framing::{Class, OwnedFrame, ReadStep},
+    framing::{Class, ReadStep, ReceiveLayout, ReceiveStorage},
 };
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::message_type;
 use std::{
     future::{Future, poll_fn},
     task::{Context, Poll},
 };
 use tokio::time::Instant;
+
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout::large(
+    message_type::MESSENGER_ROOM_RECV_MESSAGE,
+    0,
+)]);
+
 impl<'a> Client<'a> {
     fn initial_pending(&self) -> bool {
         matches!(
@@ -196,10 +203,11 @@ impl<'a> Client<'a> {
                     let frame = framed.frame().ok_or(Fault::NotReady)?;
                     crate::ipc::Response::decode(frame, self.limits.profile)?;
                     let notification = Notification {
-                        frame: OwnedFrame::copy_from(frame)?,
+                        frame: framed
+                            .try_take_frame(self.limits.frame_bytes)?
+                            .ok_or(Fault::NotReady)?,
                         profile: self.limits.profile,
                     };
-                    framed.release_frame();
                     self.input_hard = None;
                     return Poll::Ready(Ok(Progress::Notification {
                         epoch,
@@ -241,7 +249,10 @@ impl<'a> Client<'a> {
         }
         self.logical_alarm(cx)?;
         if self.phase == Phase::Connecting {
-            match self.channel.poll_connect(cx) {
+            match self
+                .channel
+                .poll_connect_with_receive_storage(cx, RECEIVE_STORAGE)
+            {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {

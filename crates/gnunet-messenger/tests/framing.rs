@@ -11,10 +11,6 @@ use gnunet_messenger::{
 use gnunet_types::Error;
 use gnunet_wire::official::AbsoluteTime;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The public noncrypto structural model asserts its protocol field boundaries"
-)]
 fn official_messenger_outer_and_coverage_model() -> Result<(), Error> {
     let key = [0; 64];
     let id = [0; 32];
@@ -99,6 +95,8 @@ fn official_messenger_outer_and_coverage_model() -> Result<(), Error> {
     };
     assert_eq!(flags, 0x80000001);
     assert_eq!(message.expose(), &encoded[..n]);
+    assert_eq!(&frame.expose()[324..328], &[1, 0, 0, 0x80]);
+    frame.encode_response(response, Profile::BIG_255)?;
     assert_eq!(&frame.expose()[324..328], &[0x80, 0, 0, 1]);
     assert!(matches!(
         frame.response(Profile::BIG_255)?,

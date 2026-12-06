@@ -1,6 +1,6 @@
 //! Admission for one original official STORE frame.
-use super::{Client, admission::Admission};
-use crate::{Error, Kind, Limits, Operation, SecretKey, Stored, ipc};
+use super::{Client, admission::Admission, reply::Expected};
+use crate::{Error, Limits, Operation, SecretKey, Stored, ipc};
 use gnunet_gnsrecord::RecordData;
 use gnunet_types::Error as Fault;
 
@@ -29,8 +29,6 @@ impl<'id> Client<'id> {
                 reserved: 0,
                 sets,
             },
-            Kind::Store,
-            None,
             until,
         )
     }
@@ -116,7 +114,7 @@ fn submit<'id>(
 ) -> Result<Stored<'id>, Error> {
     let zone = zone.view()?;
     let frame_bytes = frame.encoded_len();
-    let operation = admission.submit(frame_bytes, Kind::Store, None, |rid, output| {
+    let operation = admission.submit(frame_bytes, Expected::Store, |rid, output| {
         frame.encode(rid, zone, u16::from(single_tx), 0, output)
     })?;
     Ok(Stored {
@@ -133,10 +131,6 @@ mod tests {
     use gnunet_wire::official::identity::{KEY_LEN, KeyType};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Admission results are compared before driving any IO."
-    )]
     fn store_refuses_whole_batch_or_admits_prefix_under_shared_budget() -> Result<(), Error> {
         let instance = Instance::new();
         let endpoint = EndpointSource::unix("unused.sock".into());

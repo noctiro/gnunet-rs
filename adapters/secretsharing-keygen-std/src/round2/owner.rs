@@ -4,13 +4,11 @@ use super::{
     validator::{Input, Job, Start, Step},
 };
 use crate::{
-    Bounds, CompletedRound1, Error, SigningSession, Transcript,
+    Bounds, CompletedRound1, Error, Transcript,
     own::{OwnRevealBuilder, PreparedReveal, ValidationContext},
 };
-use gnunet_client_host::EndpointSource;
 use gnunet_consensus_client_host as consensus;
-use gnunet_pils::client::{self as pc, KeyTarget};
-use gnunet_pils_host::client as pils;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_secretsharing as math;
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
@@ -28,32 +26,34 @@ use tokio::time::Instant;
     clippy::large_enum_variant,
     reason = "Exclusive owned producer/signing/validation stages share fixed storage"
 )]
-enum Own<'id> {
-    Producing(OwnRevealBuilder),
-    Unsigned(PreparedReveal),
-    Signing {
+enum Own {
+    Producing {
+        builder: OwnRevealBuilder,
+        signer: Arc<EddsaPrivateKey>,
+    },
+    Unsigned {
         reveal: PreparedReveal,
-        target: pc::Identity<'id>,
+        signer: Arc<EddsaPrivateKey>,
     },
     Validating {
         transcript: Transcript,
-        job: Job<'id>,
+        job: Job,
     },
     Inserting {
         transcript: Transcript,
-        job: Job<'id>,
+        job: Job,
         insert: Option<consensus::InsertId>,
     },
     Complete(Transcript),
     Closed,
 }
-impl Own<'_> {
+impl Own {
+    const SIGNER_BYTES: usize = size_of::<EddsaPrivateKey>() + 2 * size_of::<usize>();
+
     fn view(&self) -> Result<ValidationContext<'_>, Error> {
         match self {
-            Self::Producing(builder) => builder.validation_context(),
-            Self::Unsigned(reveal) | Self::Signing { reveal, .. } => {
-                Ok(reveal.validation_context())
-            }
+            Self::Producing { builder, .. } => builder.validation_context(),
+            Self::Unsigned { reveal, .. } => Ok(reveal.validation_context()),
             Self::Validating { transcript, .. }
             | Self::Inserting { transcript, .. }
             | Self::Complete(transcript) => Ok(ValidationContext::from(transcript)),
@@ -62,13 +62,15 @@ impl Own<'_> {
     }
     fn heap(&self) -> Result<usize, Error> {
         match self {
-            Self::Producing(builder) => builder
+            Self::Producing { builder, .. } => builder
                 .retained_bytes()?
                 .checked_sub(size_of::<OwnRevealBuilder>())
+                .and_then(|n| n.checked_add(Self::SIGNER_BYTES))
                 .ok_or_else(|| Fault::Overflow.into()),
-            Self::Unsigned(reveal) | Self::Signing { reveal, .. } => reveal
+            Self::Unsigned { reveal, .. } => reveal
                 .retained_bytes()?
                 .checked_sub(size_of::<PreparedReveal>())
+                .and_then(|n| n.checked_add(Self::SIGNER_BYTES))
                 .ok_or_else(|| Fault::Overflow.into()),
             Self::Validating { transcript, job }
             | Self::Inserting {
@@ -86,7 +88,7 @@ impl Own<'_> {
     }
     fn cancel(&mut self) {
         match self {
-            Self::Producing(builder) => builder.cancel(),
+            Self::Producing { builder, .. } => builder.cancel(),
             Self::Validating { job, .. } | Self::Inserting { job, .. } => job.cancel(),
             _ => {}
         }
@@ -127,19 +129,17 @@ fn check_target(clock: &dyn RuntimeClock, bounds: Bounds, deadline: u64) -> Resu
     }
     Ok(now)
 }
-/// One actual second-round source with the same persistent original PILS owner.
-/// Local and remote statements share the exact validator and retain honest,
-/// distinct provenance. No local523 or replacement signer is synthesized.
-pub struct Round2<'id> {
+/// Second-round CONSENSUS owner. Local and remote statements share the same
+/// validator; only local statements carry the configured signer and INSERT receipt.
+pub struct Round2 {
     native: consensus::Client,
-    session: SigningSession<'id>,
     clock: Arc<dyn RuntimeClock>,
     bounds: Bounds,
     deadline: u64,
     limits: Limits,
-    candidates: Vec<Option<LocalContribution<'id>>>,
-    own: Own<'id>,
-    remote: Option<Job<'id>>,
+    candidates: Vec<Option<LocalContribution>>,
+    own: Own,
+    remote: Option<Job>,
     group: math::Group,
     random: crate::owner::Random,
     conclude_admitted: bool,
@@ -148,38 +148,31 @@ pub struct Round2<'id> {
     class: usize,
     fixed_reservation: usize,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
-    report: Option<Report<'id>>,
+    report: Option<Report>,
 }
-impl<'id> Round2<'id> {
-    /// Adopt the actual continuing signing source. Constructor refusal closes
-    /// its original owners and returns their real report without losing brands.
+impl Round2 {
+    /// Adopt the first-round transcript, signer and report. Constructor failure
+    /// preserves the report without starting a second-round CONSENSUS session.
     #[expect(
         clippy::result_large_err,
         reason = "Return original linear source facts without a cleanup allocation"
     )]
-    pub fn new(
-        completed: CompletedRound1<'id>,
-        source: EndpointSource,
-        limits: Limits,
-    ) -> Result<Self, BuildFailure<'id>> {
-        let (transcript, mut session) = completed.into_parts();
-        let mut native = None;
+    pub fn new(completed: CompletedRound1, limits: Limits) -> Result<Self, BuildFailure> {
+        let CompletedRound1 {
+            transcript,
+            signer,
+            consensus: source,
+            report: round1,
+        } = completed;
         let prepared = (|| -> Result<_, Error> {
             limits.validate()?;
             let clock = transcript.clock.clone();
-            if !Arc::ptr_eq(&clock, &source.clock())
-                || !Arc::ptr_eq(&clock, &session.client.clock())
-            {
-                return Err(Fault::InvalidInput.into());
-            }
             check_target(clock.as_ref(), transcript.bounds, transcript.deadline)?;
             if transcript.local >= transcript.roster.len() {
                 return Err(Fault::InvalidInput.into());
             }
-            if session.identity.peer().as_bytes() != &transcript.roster[transcript.local]
-                || session.client.epoch() != Some(session.identity.epoch())
-            {
-                return Err(Fault::StaleGeneration.into());
+            if signer.public_key().as_bytes() != &transcript.roster[transcript.local] {
+                return Err(Fault::Authentication.into());
             }
             crate::admission::round2_reveal_extent(
                 &transcript.roster,
@@ -199,12 +192,13 @@ impl<'id> Round2<'id> {
                 .ok_or(Fault::Overflow)?;
             let bounds = transcript.bounds;
             let deadline = transcript.deadline;
-            let source = source.fixed_endpoint()?;
             let source_bytes = source
                 .fixed_endpoint_storage_bytes()?
                 .ok_or(Fault::NotReady)?;
+            let round1_bytes = round1.retained_storage_bytes()?;
             let fixed_reservation = size_of::<Self>()
-                .checked_add(source_bytes)
+                .checked_add(round1_bytes)
+                .and_then(|n| n.checked_add(source_bytes))
                 .and_then(|n| n.checked_add(limits.consensus.retained_bytes))
                 .and_then(|n| {
                     limits
@@ -215,12 +209,12 @@ impl<'id> Round2<'id> {
                 })
                 .ok_or(Fault::Overflow)?;
             let outside = fixed_reservation
-                .checked_add(session.retained_bytes()?)
+                .checked_add(Own::SIGNER_BYTES)
                 .ok_or(Fault::Overflow)?;
             let count = transcript.roster.len();
             let input = transcript_heap(&transcript)?;
             let requested = count
-                .checked_mul(size_of::<Option<LocalContribution<'id>>>())
+                .checked_mul(size_of::<Option<LocalContribution>>())
                 .ok_or(Fault::Overflow)?;
             if outside
                 .checked_add(input)
@@ -236,26 +230,14 @@ impl<'id> Round2<'id> {
                 .map_err(|_| Fault::Capacity)?;
             let metadata = candidates
                 .capacity()
-                .checked_mul(size_of::<Option<LocalContribution<'id>>>())
+                .checked_mul(size_of::<Option<LocalContribution>>())
                 .ok_or(Fault::Overflow)?;
             let outside = outside.checked_add(metadata).ok_or(Fault::Overflow)?;
             if outside.checked_add(input).ok_or(Fault::Overflow)? > limits.retained_bytes {
                 return Err(Fault::Capacity.into());
             }
             candidates.resize_with(count, || None);
-            // Create/queue the real JOIN before any producer work; the first
-            // source turn drives it independently of potentially long proof jobs.
-            native = Some(consensus::Client::new(
-                source,
-                Join {
-                    session: transcript.session,
-                    start,
-                    deadline: transcript.deadline,
-                    peers: &transcript.roster,
-                },
-                limits.consensus,
-                bounds,
-            )?);
+            let session_id = transcript.session;
             let mut producer_limits = limits;
             producer_limits.retained_bytes = limits
                 .retained_bytes
@@ -264,7 +246,21 @@ impl<'id> Round2<'id> {
                 .ok_or(Fault::Capacity)?;
             let builder = OwnRevealBuilder::new(transcript, producer_limits)?;
             let group = math::Group::new()?;
+            // Finish all local admission before queuing JOIN. The first poll
+            // drives this SET-backed session before any proof generation.
+            let native = consensus::Client::new(
+                source,
+                Join {
+                    session: session_id,
+                    start,
+                    deadline,
+                    peers: builder.validation_context()?.roster,
+                },
+                limits.consensus,
+                bounds,
+            )?;
             Ok((
+                native,
                 clock,
                 bounds,
                 deadline,
@@ -275,28 +271,24 @@ impl<'id> Round2<'id> {
             ))
         })();
         match prepared {
-            Ok((clock, bounds, deadline, fixed_reservation, candidates, builder, group)) => {
-                let Some(native) = native.take() else {
-                    let round1 = session.close();
-                    let report = Report {
-                        round1,
-                        pils_idle: session.client.is_idle(),
-                        ..Report::default()
-                    };
-                    return Err(BuildFailure {
-                        error: Fault::Stale.into(),
-                        report,
-                    });
-                };
+            Ok((
+                native,
+                clock,
+                bounds,
+                deadline,
+                fixed_reservation,
+                candidates,
+                builder,
+                group,
+            )) => {
                 let owner = Self {
                     native,
-                    session,
                     clock,
                     bounds,
                     deadline,
                     limits,
                     candidates,
-                    own: Own::Producing(builder),
+                    own: Own::Producing { builder, signer },
                     remote: None,
                     group,
                     random: Default::default(),
@@ -306,17 +298,16 @@ impl<'id> Round2<'id> {
                     class: 0,
                     fixed_reservation,
                     timer: None,
-                    report: Some(Report::default()),
+                    report: Some(Report {
+                        round1: Some(round1),
+                        ..Report::default()
+                    }),
                 };
                 Ok(owner)
             }
             Err(error) => {
-                let loss = native.as_mut().map(consensus::Client::close);
-                let round1 = session.close();
                 let report = Report {
-                    loss,
-                    round1,
-                    pils_idle: session.client.is_idle(),
+                    round1: Some(round1),
                     ..Report::default()
                 };
                 Err(BuildFailure { error, report })
@@ -328,24 +319,23 @@ impl<'id> Round2<'id> {
         self.bounds
     }
     /// Actual source and signing facts, never a cloned secret result.
-    pub fn report(&self) -> Option<&Report<'id>> {
+    pub fn report(&self) -> Option<&Report> {
         self.report.as_ref()
     }
-    fn facts(&mut self) -> Result<&mut Report<'id>, Error> {
+    fn facts(&mut self) -> Result<&mut Report, Error> {
         self.report.as_mut().ok_or_else(|| Fault::Closed.into())
     }
     /// Actual retained input capacities plus finite native reservations.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
         let own = self.own.heap()?;
+        let slots = self
+            .candidates
+            .capacity()
+            .checked_mul(size_of::<Option<LocalContribution>>())
+            .ok_or(Fault::Overflow)?;
         let mut bytes = self
             .fixed_reservation
-            .checked_add(self.session.retained_bytes()?)
-            .and_then(|n| {
-                self.candidates
-                    .capacity()
-                    .checked_mul(size_of::<Option<LocalContribution<'id>>>())
-                    .and_then(|m| n.checked_add(m))
-            })
+            .checked_add(slots)
             .and_then(|n| n.checked_add(own))
             .ok_or(Fault::Overflow)?;
         for candidate in self.candidates.iter().flatten() {
@@ -394,21 +384,6 @@ impl<'id> Round2<'id> {
             return Err(Fault::Deadline.into());
         }
         let now = check_target(self.clock.as_ref(), self.bounds, self.deadline)?;
-        let current = self
-            .session
-            .client
-            .identity()
-            .ok_or(Fault::StaleGeneration)?;
-        let original = self.session.identity;
-        if current.epoch() != original.epoch()
-            || current.peer() != original.peer()
-            || current.address_hash() != original.address_hash()
-            || current.coverage() != original.coverage()
-            || original.expiration().as_micros() <= now
-            || current.expiration().as_micros() <= now
-        {
-            return Err(Fault::StaleGeneration.into());
-        }
         if !self.source_closed
             && let Some(loss) = self.native.poll_native_guard(cx)
         {
@@ -429,16 +404,7 @@ impl<'id> Round2<'id> {
             }
             self.source_closed = true;
         }
-        let round1 = self.session.close();
         if let Some(report) = &mut self.report {
-            report.round1 = round1;
-            report.pils_idle = self.session.client.is_idle();
-            report.signature_result_unknown = report.signature_operation.is_some_and(|operation| {
-                report
-                    .signature_completion
-                    .as_ref()
-                    .is_none_or(|completion| completion.operation() != operation)
-            });
             if let Some(error) = self.random.error.take() {
                 report.entropy_error.get_or_insert(error);
             }
@@ -456,8 +422,8 @@ impl<'id> Round2<'id> {
         self.timer = None;
         self.closed = true;
     }
-    /// Physically close both original sources before erasing all private work.
-    pub fn close(&mut self) -> Option<Report<'id>> {
+    /// Close CONSENSUS and erase all private work, including the signer reference.
+    pub fn close(&mut self) -> Option<Report> {
         if let Some(report) = &mut self.report
             && !self.closed
         {
@@ -467,18 +433,14 @@ impl<'id> Round2<'id> {
         self.report.take()
     }
     /// Transfer actual final facts once physical retirement has occurred.
-    pub fn take_report(&mut self) -> Option<Report<'id>> {
+    pub fn take_report(&mut self) -> Option<Report> {
         if self.closed {
             self.report.take()
         } else {
             None
         }
     }
-    fn reject(
-        &mut self,
-        peer: Option<[u8; 32]>,
-        reason: Rejection,
-    ) -> Result<Progress<'id>, Error> {
+    fn reject(&mut self, peer: Option<[u8; 32]>, reason: Rejection) -> Result<Progress, Error> {
         let report = self.facts()?;
         report.rejected = report.rejected.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(Progress::Rejected { peer, reason })
@@ -496,123 +458,28 @@ impl<'id> Round2<'id> {
         }
         error
     }
-    fn pils_event(&mut self, event: pils::Progress<'id, 1>) -> Result<bool, Error> {
-        match event {
-            pils::Progress::Inbound(pc::Inbound::Identity { identity, .. }) => {
-                if identity.epoch() != self.session.identity.epoch()
-                    || identity.peer() != self.session.identity.peer()
-                {
-                    return Err(Fault::StaleGeneration.into());
-                }
-            }
-            pils::Progress::Inbound(pc::Inbound::Complete(completion)) => {
-                let valid = (|| -> Result<(), Error> {
-                    if self.report.as_ref().and_then(|r| r.signature_operation)
-                        != Some(completion.operation())
-                    {
-                        return Err(Fault::StaleGeneration.into());
-                    }
-                    let Own::Signing { target, .. } = &self.own else {
-                        return Err(Fault::Stale.into());
-                    };
-                    let pc::Completion::Signature {
-                        peer,
-                        announced: Some(announced),
-                        ..
-                    } = &completion
-                    else {
-                        return Err(Fault::Authentication.into());
-                    };
-                    if *peer != target.peer()
-                        || announced.epoch() != target.epoch()
-                        || announced.peer() != target.peer()
-                    {
-                        return Err(Fault::StaleGeneration.into());
-                    }
-                    Ok(())
-                })();
-                self.facts()?.signature_completion = Some(completion);
-                valid?;
-            }
-            pils::Progress::Written(written) => {
-                if self.report.as_ref().and_then(|r| r.signature_operation)
-                    == Some(written.operation)
-                {
-                    if written.kind != pc::OperationKind::Sign || written.canceled {
-                        return Err(Fault::Cancelled.into());
-                    }
-                    self.facts()?.signature_written = Some(written);
-                }
-            }
-            pils::Progress::Lost {
-                epoch,
-                cause,
-                report,
-            } => {
-                self.facts()?.pils_loss = Some(crate::PilsLoss {
-                    epoch,
-                    cause,
-                    report,
-                });
-                return Err(Fault::Unavailable.into());
-            }
-            pils::Progress::ConnectRetry { error, .. } => {
-                self.facts()?.pils_retry.get_or_insert(error);
-            }
-            pils::Progress::Unavailable(error) => return Err(error.into()),
-            pils::Progress::Closed => return Err(Fault::Closed.into()),
-            pils::Progress::WaitDeadline => return Ok(false),
-            pils::Progress::Connected(epoch) => {
-                if epoch != self.session.identity.epoch() {
-                    return Err(Fault::StaleGeneration.into());
-                }
-            }
-            pils::Progress::Inbound(pc::Inbound::Ignored) | pils::Progress::Activity { .. } => {}
-        }
-        Ok(true)
-    }
-    fn own_step(&mut self, cx: &mut Context<'_>) -> Result<Option<Progress<'id>>, Error> {
+    fn own_step(&mut self, cx: &mut Context<'_>) -> Result<Option<Progress>, Error> {
         self.guard(cx)?;
         match &mut self.own {
-            Own::Producing(builder) => {
+            Own::Producing { builder, signer } => {
                 if builder.advance(&mut self.random, self.limits.math.units_per_turn)?
                     == math::Progress::Ready
                 {
-                    self.own = Own::Unsigned(builder.take_result()?);
+                    self.own = Own::Unsigned {
+                        reveal: builder.take_result()?,
+                        signer: signer.clone(),
+                    };
                 }
             }
-            Own::Unsigned(reveal) => {
-                let target = self
-                    .session
-                    .client
-                    .identity()
-                    .ok_or(Fault::StaleGeneration)?;
-                let operation = self
-                    .session
-                    .client
-                    .sign(reveal.signed_bytes(), KeyTarget::Exact(target))?;
-                self.facts()?.signature_operation = Some(operation);
-                let Own::Unsigned(reveal) = replace(&mut self.own, Own::Closed) else {
+            Own::Unsigned { .. } => {
+                let Own::Unsigned { reveal, signer } = replace(&mut self.own, Own::Closed) else {
                     return Err(Fault::Stale.into());
                 };
-                self.own = Own::Signing { reveal, target };
-            }
-            Own::Signing { .. } => {
-                let report = self.report.as_ref().ok_or(Fault::Closed)?;
-                let Some(written) = report.signature_written else {
-                    return Ok(None);
-                };
-                let Some(pc::Completion::Signature { signature, .. }) =
-                    report.signature_completion.as_ref()
-                else {
-                    return Ok(None);
-                };
-                let signature = *signature;
-                let operation = report.signature_operation.ok_or(Fault::Stale)?;
-                let Own::Signing { reveal, target } = replace(&mut self.own, Own::Closed) else {
-                    return Err(Fault::Stale.into());
-                };
-                let (transcript, bytes) = reveal.accept_signature(signature)?.into_parts();
+                let signing = OwnSignature::sign(&signer, reveal.signed_bytes())?;
+                drop(signer);
+                self.facts()?.signed = true;
+                let (transcript, bytes) =
+                    reveal.accept_signature(signing.signature())?.into_parts();
                 let base = self
                     .retained_bytes()?
                     .checked_add(transcript_heap(&transcript)?)
@@ -622,12 +489,6 @@ impl<'id> Round2<'id> {
                     .retained_bytes
                     .checked_sub(base)
                     .ok_or(Fault::Capacity)?;
-                let signing = OwnSignature {
-                    operation,
-                    identity: target,
-                    written,
-                    signature,
-                };
                 match Job::prepare(
                     Input::Own { bytes, signing },
                     &ValidationContext::from(&transcript),
@@ -665,7 +526,7 @@ impl<'id> Round2<'id> {
                 if insert.is_some() {
                     return Ok(None);
                 }
-                match self.native.insert(0, job.reveal_bytes()?) {
+                match self.native.insert(0, job.reveal_bytes()) {
                     Ok(id) => *insert = Some(id),
                     Err(error) if blocked(&error) => return Ok(None),
                     Err(error) => return Err(error.into()),
@@ -687,7 +548,7 @@ impl<'id> Round2<'id> {
         self.account()?;
         Ok(Some(Progress::Activity))
     }
-    fn remote_step(&mut self, cx: &mut Context<'_>) -> Result<Option<Progress<'id>>, Error> {
+    fn remote_step(&mut self, cx: &mut Context<'_>) -> Result<Option<Progress>, Error> {
         self.guard(cx)?;
         let Some(job) = &mut self.remote else {
             return Ok(None);
@@ -729,7 +590,7 @@ impl<'id> Round2<'id> {
             }
         }
     }
-    fn source(&mut self, cx: &mut Context<'_>) -> Result<Option<Progress<'id>>, Error> {
+    fn source(&mut self, cx: &mut Context<'_>) -> Result<Option<Progress>, Error> {
         if self.source_closed {
             return Ok(None);
         }
@@ -859,7 +720,7 @@ impl<'id> Round2<'id> {
         }
         Ok(Some(Progress::Activity))
     }
-    fn finish(&mut self) -> Result<Progress<'id>, Error> {
+    fn finish(&mut self) -> Result<Progress, Error> {
         let report = self.report.as_ref().ok_or(Fault::Closed)?;
         if self.remote.is_some()
             || !report.done
@@ -896,38 +757,20 @@ impl<'id> Round2<'id> {
         if self
             .report
             .as_ref()
-            .is_none_or(|r| !r.pils_idle || r.round1.is_none())
+            .is_none_or(|r| !r.signed || r.round1.is_none())
         {
             return Err(Fault::NotReady.into());
         }
         self.facts()?.completed = true;
         Ok(Progress::Complete(closed))
     }
-    /// Observe PILS first, then one fair producer/validator/source turn. All
-    /// native actions retain their original bounds and stable operation IDs.
-    pub fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress<'id>, Error>> {
+    /// Fairly drive one producer, validation or CONSENSUS turn under the
+    /// original bounds.
+    pub fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
         if self.closed {
             return Poll::Ready(Err(Fault::Closed.into()));
         }
-        let result = (|| -> Result<Option<Progress<'id>>, Error> {
-            self.guard(cx)?;
-            let clock = self.clock.clone();
-            let bounds = self.bounds;
-            let deadline = self.deadline;
-            let mut before_io = || {
-                check_target(clock.as_ref(), bounds, deadline)
-                    .map(|_| ())
-                    .map_err(Into::into)
-            };
-            let observed =
-                match self
-                    .session
-                    .client
-                    .poll_guarded(cx, Some(bounds.hard()), &mut before_io)
-                {
-                    Poll::Pending => false,
-                    Poll::Ready(event) => self.pils_event(event?)?,
-                };
+        let result = (|| -> Result<Option<Progress>, Error> {
             self.guard(cx)?;
             if self.report.as_ref().is_some_and(|r| r.done) {
                 return self.finish().map(Some);
@@ -944,7 +787,7 @@ impl<'id> Round2<'id> {
                     return Ok(progress);
                 }
             }
-            Ok(observed.then_some(Progress::Activity))
+            Ok(None)
         })();
         match result {
             Ok(Some(progress)) => Poll::Ready(Ok(progress)),
@@ -957,11 +800,11 @@ impl<'id> Round2<'id> {
     }
     /// A dropped wait retains original partial frames and jobs; explicit close
     /// is the only cancellation operation.
-    pub async fn drive(&mut self) -> Result<Progress<'id>, Error> {
+    pub async fn drive(&mut self) -> Result<Progress, Error> {
         poll_fn(|cx| self.poll_progress(cx)).await
     }
 }
-impl Drop for Round2<'_> {
+impl Drop for Round2 {
     fn drop(&mut self) {
         self.retire();
     }

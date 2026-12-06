@@ -3,7 +3,9 @@
 //! started by registration. New registrations retain source newest-first order.
 use crate::{
     logging::Logger,
-    program::{self, ConfigurationPreparation, Defaults, Environment, Failure, Stopped},
+    program::{
+        self, ConfigurationPreparation, Defaults, Environment, Failure, PreparationIo, Stopped,
+    },
     runtime::{Scope, TaskId, Work},
     shared_clock::SharedClock,
 };
@@ -230,87 +232,55 @@ pub enum Preparation {
 }
 /// Prepare the with_scheduler=true DAEMON path. Source cfg ownership is
 /// consumed, no task runs, and the parsed -d option still does not daemonize.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The helper preserves project/cfg ownership and explicit native initialization ports"
-)]
 pub fn prepare(
     project: Arc<ProjectData>,
     config: Option<Configuration>,
     arguments: impl IntoIterator<Item = OsString>,
     defaults: Defaults<'_>,
     environment: &Environment,
-    logger: &mut Logger<'_>,
-    clock: &SharedClock,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    mut io: PreparationIo<'_, '_, impl Write, impl Write>,
 ) -> Result<Preparation, Failure> {
     LoggingDiagnostics {
-        logger,
-        clock,
-        stderr,
+        logger: &mut *io.logger,
+        clock: io.clock,
+        stderr: &mut io.stderr,
     }
     .notice(Notice::Enter)?;
-    let callback_has_config = config.is_some();
-    Ok(
-        match program::conf_and_options(
-            project,
-            config,
-            arguments,
-            defaults,
-            environment,
-            logger,
-            clock,
-            stdout,
-            stderr,
-        )? {
-            ConfigurationPreparation::Ready(ready) => Preparation::Ready(Box::new(Prepared {
-                config: ready.config,
-                callback_has_config,
-            })),
-            ConfigurationPreparation::Stopped(stopped) => Preparation::Stopped(stopped),
-        },
-    )
+    prepare_configuration(project, config, arguments, defaults, environment, io)
 }
 /// Source PROGRAM_monolith_main preparation: parse/configure first, without
 /// entering DAEMON_main. Service registration and the sole DAEMON Enter happen
 /// only inside the successfully prepared monolith scheduler scope.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit native ports and consumed original config preserve monolith startup ordering"
-)]
 pub fn prepare_monolith(
     project: Arc<ProjectData>,
     config: Option<Configuration>,
     arguments: impl IntoIterator<Item = OsString>,
     defaults: Defaults<'_>,
     environment: &Environment,
-    logger: &mut Logger<'_>,
-    clock: &SharedClock,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    io: PreparationIo<'_, '_, impl Write, impl Write>,
 ) -> Result<Preparation, Failure> {
-    let callback_has_config = config.is_some();
+    prepare_configuration(project, config, arguments, defaults, environment, io)
+}
+
+fn prepare_configuration(
+    project: Arc<ProjectData>,
+    config: Option<Configuration>,
+    arguments: impl IntoIterator<Item = OsString>,
+    defaults: Defaults<'_>,
+    environment: &Environment,
+    io: PreparationIo<'_, '_, impl Write, impl Write>,
+) -> Result<Preparation, Failure> {
     Ok(
-        match program::conf_and_options(
-            project,
-            config,
-            arguments,
-            defaults,
-            environment,
-            logger,
-            clock,
-            stdout,
-            stderr,
-        )? {
+        match program::conf_and_options(project, config, arguments, defaults, environment, io)? {
             ConfigurationPreparation::Ready(ready) => Preparation::Ready(Box::new(Prepared {
                 config: ready.config,
-                callback_has_config,
+                callback_has_config: !ready.created,
             })),
             ConfigurationPreparation::Stopped(stopped) => Preparation::Stopped(stopped),
         },
     )
 }
+
 /// Service_main port used by monolith. Implementations must perform their actual
 /// in-process registration; success here never asserts that services are running.
 pub trait ServiceMain {

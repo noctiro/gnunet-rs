@@ -2,10 +2,6 @@
 use super::{Event, FileIdentity, ModelError, decode_event, encode_event};
 use crate::DirectorySync;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fixed local-format witnesses assert complete identities and unchanged native barrier observations"
-)]
 fn committed_event_keeps_unavailable_directory_barrier_and_refuses_old_format()
 -> Result<(), ModelError> {
     let identity = FileIdentity::unix(7, 9);

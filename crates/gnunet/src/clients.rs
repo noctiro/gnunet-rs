@@ -1,5 +1,7 @@
-//! Official service client APIs. Existing sans-I/O modules retain their paths.
-pub use gnunet_client::*;
+//! Official service client APIs.
+pub use gnunet_client::{
+    core, datastore, resolver, resolver_handle, statistics, statistics_handle, transport,
+};
 /// Optional IDENTITY monitor, CRUD and independent lookup MQs.
 #[cfg(all(feature = "official-identity-client", any(unix, windows)))]
 pub use gnunet_identity_client_host as identity;
@@ -9,26 +11,18 @@ pub use gnunet_namecache_client_host as namecache;
 /// Optional NAMESTORE operations and independent iterator/monitor sources.
 #[cfg(all(feature = "official-namestore-client", any(unix, windows)))]
 pub use gnunet_namestore_client_host as namestore;
-/// Optional native PILS client. `crate::pils::client` remains the pure core.
-/// Clock and CLIENT ports are public; no hidden process Resolver is constructed.
+/// Native PILS client and its request, identity and completion types.
 #[cfg(all(feature = "official-pils-client", any(unix, windows)))]
-pub mod pils {
-    pub use gnunet_pils::client::{
-        Completion, Epoch, Failure, FeedDisposition, Identity, Inbound, Instance, KeyTarget,
-        LocalKeyStatus, LossReport, LostFeed, OperationId, Secret, TransmitId, Written,
-    };
-    pub use gnunet_pils::{HelloLimits, MasterKey, Profile};
-    pub use gnunet_pils_host::client::*;
-}
+pub use gnunet_pils_host::client as pils;
 
-/// Optional caller-driven official DHT local MQ client.
-/// Runtime/clock/CLIENT ports stay caller-owned; no Resolver is created here.
-/// Results/paths remain unverified, and PUT completion is local writing only.
+/// DHT queries, publication, monitoring and HELLO observation.
+/// Enable `official-dht-hello-offer` to verify and submit HELLO URLs.
 #[cfg(all(feature = "official-dht-client", any(unix, windows)))]
 pub use gnunet_dht_client_host as dht;
 
 /// Official GNS query semantics; the optional native adapter uses explicit
 /// CLIENT/clock ports and does not create a Resolver or GNS service.
+#[cfg(feature = "gns-client")]
 pub mod gns {
     pub use gnunet_client::gns::*;
     /// Caller-driven native AF_UNIX/TCP GNS client with retained original framing.
@@ -66,12 +60,12 @@ pub use gnunet_regex_client_host as regex;
 #[cfg(all(feature = "official-reclaim-client", any(unix, windows)))]
 pub use gnunet_reclaim_client_host as reclaim;
 
+/// Optional higher-level native MESSENGER client composition and record providers.
+#[cfg(all(feature = "official-messenger-api", any(unix, windows)))]
+pub use gnunet_messenger_api_host as messenger_api;
 /// Optional original-source MESSENGER frames and asynchronous notifications.
 #[cfg(all(feature = "official-messenger-client", any(unix, windows)))]
 pub use gnunet_messenger_client_host as messenger;
-/// Optional higher-level native MESSENGER client composition and record providers.
-#[cfg(all(feature = "official-messenger-api", any(unix, windows)))]
-pub use gnunet_messenger_host as messenger_api;
 /// Optional single-operation original REVOCATION MQ client.
 #[cfg(all(feature = "official-revocation-client", any(unix, windows)))]
 pub use gnunet_revocation_client_host as revocation;

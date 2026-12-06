@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Run the archive-linked app on each selected Apple simulator."""
+
+import argparse
+from dataclasses import dataclass
+from enum import Enum
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from uuid import UUID, uuid4
+
+from gns_https import https_fixture
+from lifecycle import require_ok_receipt, validate_receipt
+
+
+DEVICE_PREFIX = "com.apple.CoreSimulator.SimDeviceType."
+RUNTIME_PREFIX = "com.apple.CoreSimulator.SimRuntime."
+PROBE_STATE = ("Library", "Caches", "gnunet-probe-state")
+PROBE_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+
+
+class NoCompatibleSimulator(ValueError):
+    """The inventory has no available runtime for a requested device family."""
+
+
+class Probe(Enum):
+    LIFECYCLE = "lifecycle"
+    HTTPS = "https"
+
+    def validate(self, text, token):
+        if self is Probe.LIFECYCLE:
+            return validate_receipt(text, token)
+        require_ok_receipt(text, token, "GNS HTTPS")
+
+
+@dataclass(frozen=True)
+class SimulatorPlatform:
+    sdk: str
+    bundle_platform: str
+    runtime_platform: str
+    environment: str
+    families: tuple[tuple[str, str], ...]
+    probe: Probe = Probe.LIFECYCLE
+
+    def selected_families(self, platform_name, device_type):
+        if device_type is None:
+            return self.families
+        families = tuple((family, prefix) for family, prefix in self.families
+                         if device_type.startswith(DEVICE_PREFIX + prefix))
+        if not families:
+            raise ValueError(f"Expected a {platform_name} device type, got {device_type!r}")
+        return families
+
+    def selectors(self):
+        return (os.environ.get(f"{self.environment}_RUNTIME"),
+                os.environ.get(f"{self.environment}_DEVICE_TYPE"))
+
+
+SIMULATOR_PLATFORMS = {
+    "iOS": SimulatorPlatform("iphonesimulator", "iPhoneSimulator", "iOS", "GNUNET_IOS_SIM", (
+        ("iPhone", "iPhone-"), ("iPad", "iPad-"),
+    )),
+    "visionOS": SimulatorPlatform("xrsimulator", "XRSimulator", "xrOS", "GNUNET_VISIONOS_SIM", (
+        ("visionOS", "Apple-Vision-"),
+    )),
+    "tvOS": SimulatorPlatform("appletvsimulator", "AppleTVSimulator", "tvOS", "GNUNET_TVOS_SIM", (
+        ("tvOS", "Apple-TV"),
+    )),
+    "watchOS": SimulatorPlatform("watchsimulator", "WatchSimulator", "watchOS", "GNUNET_WATCHOS_SIM", (
+        ("watchOS", "Apple-Watch-"),
+    ), probe=Probe.HTTPS),
+}
+
+
+def version(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", value):
+        raise ValueError(f"Invalid simulator OS version: {value!r}")
+    parts = value.split(".")
+    return tuple(map(int, parts)) + (0,) * (3 - len(parts))
+
+
+def select_simulators(runtimes, minimum, runtime_id=None, device_type=None, *, platform_name="iOS"):
+    floor = version(minimum)
+    profile = SIMULATOR_PLATFORMS[platform_name]
+    families = profile.selected_families(platform_name, device_type)
+    runtime_prefix = f"{RUNTIME_PREFIX}{profile.runtime_platform}-"
+    candidates = {family: [] for family, _ in families}
+    for runtime in runtimes:
+        identifier = runtime["identifier"]
+        if (runtime.get("isAvailable") is not True
+                or not identifier.startswith(runtime_prefix)
+                or (runtime_id is not None and identifier != runtime_id)):
+            continue
+        release = version(runtime["version"])
+        if release < floor:
+            continue
+        for family, prefix in families:
+            for device in runtime["supportedDeviceTypes"]:
+                model = device["identifier"]
+                if (model.startswith(DEVICE_PREFIX + prefix)
+                        and (device_type is None or model == device_type)):
+                    candidates[family].append((release, identifier, model))
+                    break  # Preserve CoreSimulator's ordering of supported models.
+    selected = []
+    for family, available in candidates.items():
+        if not available:
+            raise NoCompatibleSimulator(f"No compatible {family} simulator for {minimum}+ "
+                                        f"(runtime={runtime_id or 'any'}, device={device_type or 'any'})")
+        _, runtime, model = max(available)
+        selected.append((family, runtime, model))
+    return selected
+
+
+def run(log, *args, timeout=30):
+    print(f"$ {shlex.join(map(str, args))}", file=log, flush=True)
+    try:
+        result = subprocess.run(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
+            text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        if error.stdout:
+            print(error.stdout.decode(errors="replace"), end="", file=log, flush=True)
+        raise
+    if result.stdout:
+        print(result.stdout.rstrip("\r\n"), file=log, flush=True)
+    result.check_returncode()
+    return result.stdout.strip()
+
+
+def installed_simulators(log, simctl, platform_name, minimum):
+    profile = SIMULATOR_PLATFORMS[platform_name]
+    inventory = json.loads(run(log, *simctl, "list", "runtimes", "--json"))
+    return select_simulators(inventory["runtimes"], minimum, *profile.selectors(), platform_name=platform_name)
+
+
+def ensure_runtime(log, platform_name, minimum):
+    simctl = ("xcrun", "simctl")
+    profile = SIMULATOR_PLATFORMS[platform_name]
+    try:
+        installed_simulators(log, simctl, platform_name, minimum)
+    except NoCompatibleSimulator:
+        if any(selector is not None for selector in profile.selectors()):
+            raise  # A download must not override an explicit runtime or model.
+        run(log, "xcodebuild", "-downloadPlatform", platform_name,
+            "-architectureVariant", "arm64", timeout=900)
+        installed_simulators(log, simctl, platform_name, minimum)
+
+
+def launch(log, output, simctl, device, bundle, state, mode, argument_value, stage):
+    token = uuid4().hex
+    receipt = state / f"gnunet-{mode.value}-{token}.json"
+    if receipt.exists():
+        raise RuntimeError(f"Refusing an existing receipt for launch {stage}")
+    args = (*simctl, "launch", "--console", device, bundle,
+            f"--gnunet-{mode.value}-probe", token, state, argument_value)
+    print(f"$ {shlex.join(map(str, args))}", file=log, flush=True)
+    console_log = output / f"simulator-app-{stage}.log"
+    with console_log.open("w", encoding="utf-8") as console:
+        process = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=console, stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                status = process.poll()
+                if status is not None:
+                    raise RuntimeError(f"App launch {stage} exited early ({status}); see {console_log}")
+                if receipt.is_file():
+                    text = receipt.read_text(encoding="utf-8")
+                    (output / f"simulator-receipt-{stage}.json").write_text(text, encoding="utf-8")
+                    result = mode.validate(text, token)
+                    run(log, *simctl, "terminate", device, bundle)
+                    return result
+                time.sleep(0.25)
+            raise TimeoutError(f"App launch {stage} did not publish a receipt; see {console_log}")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+
+
+def prepare(app, log, scratch, platform_name):
+    profile = SIMULATOR_PLATFORMS[platform_name]
+    with (app / "Info.plist").open("rb") as plist:
+        info = plistlib.load(plist)
+    if info.get("CFBundleSupportedPlatforms") != [profile.bundle_platform]:
+        raise ValueError(f"{app}: expected an app built for the {platform_name} simulator")
+    # The already verified extensions are link evidence. Install the same app
+    # executable without the providers or any deployment entitlements.
+    staged = scratch / app.name
+    run(log, "ditto", app, staged)
+    if profile.probe is Probe.LIFECYCLE:
+        shutil.rmtree(staged / "PlugIns")
+    run(log, "codesign", "--force", "--sign", "-", staged)
+    run(log, "codesign", "--verify", "--strict", staged)
+    run(log, "xcodebuild", "-version")
+    devices = scratch / "Devices"
+    devices.mkdir(mode=0o700)
+    simctl = ("xcrun", "simctl", "--set", devices)
+    selected = installed_simulators(log, simctl, platform_name, info["MinimumOSVersion"])
+    return staged, info["CFBundleIdentifier"], simctl, selected
+
+
+def probe(log, output, staged, bundle, simctl, family, runtime, model, scratch, mode):
+    scratch.mkdir(mode=0o700)
+    device = str(UUID(run(log, *simctl, "create", f"GNUnet {family}", model, runtime))).upper()
+    try:
+        run(log, *simctl, "bootstatus", device, "-b", timeout=180)
+        run(log, *simctl, "install", device, staged, timeout=60)
+        container = Path(run(log, *simctl, "get_app_container", device, bundle, "data"))
+        if not container.is_absolute() or not container.is_dir():
+            raise RuntimeError("Simulator did not provide an app data container")
+        state = container.joinpath(*PROBE_STATE)
+        state.mkdir(mode=0o700, parents=True)
+        if mode is Probe.HTTPS:
+            with https_fixture(run, log, scratch) as (origin, root_certificate):
+                run(log, *simctl, "keychain", device, "add-root-cert", root_certificate)
+                launch(log, output, simctl, device, bundle, state, mode, origin, 1)
+            return None
+
+        # Darwin sockaddr_un.sun_path has 104 bytes including the terminator.
+        if len(os.fsencode(scratch / "transport")) >= 104:
+            raise RuntimeError("The private simulator IPC path is too long")
+        first = launch(log, output, simctl, device, bundle, state, mode, scratch, 1)
+        second = launch(log, output, simctl, device, bundle, state, mode, scratch, 2)
+        if first != second:
+            raise RuntimeError("The simulator restart changed GNUnet's peer identity")
+    finally:
+        probe_failed = sys.exc_info()[0] is not None
+        try:
+            run(log, *simctl, "shutdown", device, timeout=30)
+        except subprocess.SubprocessError as error:
+            # The device may already have shut down after a boot failure.
+            if not probe_failed:
+                raise
+            print(f"Simulator shutdown: {error}", file=log, flush=True)
+        finally:
+            cleanup_failed = sys.exc_info()[0] is not None
+            try:
+                run(log, *simctl, "delete", device, timeout=30)
+            except subprocess.SubprocessError as error:
+                if not cleanup_failed:
+                    raise
+                print(f"Simulator deletion: {error}", file=log, flush=True)
+    return first
+
+
+def interrupted(signum, _frame):
+    raise KeyboardInterrupt(f"Simulator probe interrupted by signal {signum}")
+
+
+def probe_simulators(app, output, scratch, platform_name):
+    mode = SIMULATOR_PLATFORMS[platform_name].probe
+    output.mkdir(mode=0o700, exist_ok=True)
+    setup_log = output / ("setup.log" if platform_name == "iOS" else f"setup-{platform_name.lower()}.log")
+    try:
+        with setup_log.open("x", encoding="utf-8") as log:
+            staged, bundle, simctl, selected = prepare(app, log, scratch, platform_name)
+    except (KeyError, *PROBE_ERRORS) as error:
+        raise RuntimeError(f"{error} (simulator setup log: {setup_log})") from error
+
+    failures = []
+    for family, runtime, model in selected:
+        device_output = output / family.lower()
+        device_output.mkdir(mode=0o700)
+        log_path = device_output / "simulator.log"
+        try:
+            with log_path.open("w", encoding="utf-8") as log:
+                peer = probe(log, device_output, staged, bundle, simctl, family, runtime, model,
+                             scratch / family.lower(), mode)
+            # The original app launches may have left receipts even if native
+            # simulator retirement failed. Publish the model result only once
+            # the app identity check, shutdown and deletion all succeeded.
+            with (device_output / "device.json").open("x", encoding="utf-8") as receipt:
+                report = {
+                    "schema": 1, "platform": platform_name, "family": family,
+                    "runtime": runtime, "device_type": model,
+                }
+                report.update({"operation": "gns-https"} if mode is Probe.HTTPS else {"peer": peer})
+                json.dump(report, receipt)
+                receipt.write("\n")
+        except PROBE_ERRORS as error:
+            failures.append(f"{family}: {error} (simulator command log: {log_path})")
+        else:
+            message = ("HTTPS record, empty response, unknown name and cancellation checks passed"
+                       if mode is Probe.HTTPS
+                       else "node ready and stopped twice with the same peer identity")
+            print(f"{family} simulator: {message}")
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("profiles", help="List the simulator SDKs and their platform names")
+    prepare_runtime = commands.add_parser("prepare", help="Install a missing simulator runtime")
+    prepare_runtime.add_argument("platform", choices=SIMULATOR_PLATFORMS)
+    prepare_runtime.add_argument("minimum")
+    prepare_runtime.add_argument("log", type=Path)
+    probe_app = commands.add_parser("run", help="Run the archive-linked application")
+    probe_app.add_argument("app", type=Path)
+    probe_app.add_argument("output_directory", type=Path)
+    probe_app.add_argument("--platform", choices=SIMULATOR_PLATFORMS, required=True)
+    args = parser.parse_args()
+    if args.command == "profiles":
+        for name, profile in SIMULATOR_PLATFORMS.items():
+            print(f"{profile.sdk}\t{name}")
+        return
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        raise SystemExit("The Apple simulator probe requires an arm64 macOS host")
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        if args.command == "prepare":
+            with args.log.open("x", encoding="utf-8") as log:
+                try:
+                    ensure_runtime(log, args.platform, args.minimum)
+                except PROBE_ERRORS as error:
+                    raise RuntimeError(f"{error} (simulator runtime log: {args.log})") from error
+        else:
+            with TemporaryDirectory(prefix="gnunet-sim.", dir="/private/tmp") as directory:
+                probe_simulators(args.app, args.output_directory / "simulator", Path(directory), args.platform)
+    except (*PROBE_ERRORS, KeyboardInterrupt) as error:
+        raise SystemExit(str(error)) from error
+
+
+if __name__ == "__main__":
+    main()

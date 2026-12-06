@@ -5,22 +5,27 @@ mod reservations;
 mod submissions;
 mod subscriptions;
 
-use crate::{
-    Limits,
-    client_io::ready::{ReadyClients, Registration},
-};
+use crate::Limits;
 use clients::Clients;
 use gnunet_types::Error;
 use gnunet_wire::official::{
     FrameInput, FrameStorage, MessageSequence,
     core::{
         self, ClassOrder, Direction, KxState, OwnedSendMessages, PeerClass, PeerId,
-        ReceivedRequest, Response,
+        ReceivedRequest, Response, SendInput,
     },
 };
+use outbox::TrafficBody;
 use reservations::{Budget, Claim};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, task::Waker};
 use submissions::{Admission, Plaintext, Submission, Submissions};
+
+/// Result of one decoded request before link policy is applied.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Dispatch {
+    Handled,
+    Unknown,
+}
 
 /// Application admission and output eligibility derived from one peer session.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -40,7 +45,7 @@ impl SendAccess {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct PeerState {
     pub(crate) class: PeerClass,
-    pub(crate) state: u32,
+    pub(crate) state: KxState,
     pub(crate) timeout: u64,
     pub(crate) access: SendAccess,
 }
@@ -49,7 +54,7 @@ impl PeerState {
     fn monitor_response(self, peer: PeerId) -> Response<'static> {
         Response::Monitor {
             peer,
-            state: KxState(self.state),
+            state: self.state,
             timeout: self.timeout,
         }
     }
@@ -80,11 +85,8 @@ impl Applications {
             budget: Budget::new(limits.max_reserved_bytes),
         }
     }
-    pub(crate) fn attach(&mut self, id: u64) -> Result<Registration, Error> {
-        self.clients.attach(id, self.limits.max_clients)
-    }
-    pub(crate) const fn ready(&self) -> &ReadyClients {
-        self.clients.ready()
+    pub(crate) fn attach(&mut self, id: u64, link: Waker) -> Result<(), Error> {
+        self.clients.attach(id, link)
     }
     pub(crate) fn alive(&self, id: u64) -> bool {
         self.clients.get(id).is_some()
@@ -109,14 +111,16 @@ impl Applications {
         }
         Some(frame)
     }
-    pub(crate) fn request(&mut self, id: u64, input: FrameInput<'_>) -> Result<(), Error> {
+    pub(crate) fn request(&mut self, id: u64, input: FrameInput<'_>) -> Result<Dispatch, Error> {
         if self.waiting_sends.contains_key(&id) {
             if self.submissions.is_full() {
                 return Err(Error::WouldBlock);
             }
             self.waiting_sends.remove(&id);
         }
-        let request = ReceivedRequest::decode(input)?;
+        let Some(request) = ReceivedRequest::decode_known(input)? else {
+            return Ok(Dispatch::Unknown);
+        };
         match request {
             ReceivedRequest::Init { options, types } => {
                 let client = self.clients.initialize(id, options, types)?;
@@ -173,7 +177,7 @@ impl Applications {
                         .get(&peer)
                         .is_some_and(|p| p.access.established())
                 {
-                    return Ok(());
+                    return Ok(Dispatch::Handled);
                 }
                 if peer != self.local && usize::from(size) > core::REMOTE_REQUEST_LIMIT {
                     return Err(Error::TooLarge);
@@ -205,7 +209,7 @@ impl Applications {
                     return Err(Error::Malformed);
                 }
                 let Some(reservation) = client.requests.for_send(&peer)? else {
-                    return Ok(());
+                    return Ok(Dispatch::Handled);
                 }; // legal old partial SEND after disconnect
                 let body = messages.messages();
                 let message_bytes = body.bytes().len();
@@ -213,31 +217,32 @@ impl Applications {
                     return Err(Error::Malformed);
                 }
                 if peer == self.local {
-                    self.budget.release(reservation.consume());
+                    reservation.consume(&mut self.budget, 0);
                     drop(edit);
-                    self.route_traffic(
-                        &[Direction::Outbound, Direction::Inbound],
-                        peer,
-                        body.sequence(),
-                    );
+                    self.loopback(messages);
                 } else {
-                    let admission = self.submissions.push(peer, priority, messages, || {
-                        self.peers
-                            .get(&peer)
-                            .is_some_and(|p| p.access == SendAccess::Ready)
-                    })?;
-                    if matches!(admission, Admission::Full) {
+                    let Admission::Queued { retained_bytes } = self.submissions.push(
+                        peer,
+                        priority,
+                        messages,
+                        reservation.backing_limit(&self.budget),
+                        || {
+                            self.peers
+                                .get(&peer)
+                                .is_some_and(|p| p.access == SendAccess::Ready)
+                        },
+                    )?
+                    else {
                         self.waiting_sends.insert(id, peer);
                         return Err(Error::WouldBlock);
-                    }
-                    // The queued body keeps its part of the original charge.
-                    self.budget.release(reservation.consume() - message_bytes);
+                    };
+                    reservation.consume(&mut self.budget, retained_bytes);
                     drop(edit);
                 }
                 self.solicit();
             }
         }
-        Ok(())
+        Ok(Dispatch::Handled)
     }
     pub(crate) fn solicit(&mut self) {
         self.clients
@@ -252,7 +257,7 @@ impl Applications {
     pub(crate) fn take_submission(&mut self, submission: Submission) -> Option<OwnedSendMessages> {
         let was_full = self.submissions.is_full();
         let frame = self.submissions.take(submission)?;
-        self.budget.release(frame.bytes().len());
+        self.budget.release(frame.retained_bytes());
         if was_full {
             self.retry_sends(true, None);
         }
@@ -331,7 +336,7 @@ impl Applications {
     }
     pub(crate) fn remove_peer(&mut self, peer: PeerId) {
         if let Some(mut state) = self.peers.get(&peer).copied() {
-            state.state = 10;
+            state.state = KxState::PEER_DISCONNECT;
             state.timeout = u64::MAX;
             state.access = SendAccess::Unconfirmed;
             self.set_peer(peer, state);
@@ -346,6 +351,63 @@ impl Applications {
     ) {
         self.route_traffic(&[direction], peer, messages);
     }
+
+    fn loopback(&mut self, messages: SendInput<'_>) {
+        let [outbound, inbound] = [Direction::Outbound, Direction::Inbound]
+            .map(|direction| self.clients.has_traffic_recipients(direction));
+        if !outbound && !inbound {
+            return;
+        }
+        let (header, input) = match messages.into_single_frame() {
+            Ok(single) => single,
+            Err(messages) => {
+                self.route_traffic(
+                    &[Direction::Outbound, Direction::Inbound],
+                    self.local,
+                    messages.messages().sequence(),
+                );
+                return;
+            }
+        };
+        if outbound && inbound {
+            // Outbound is observed first; only the final direction may detach.
+            self.notify_traffic(
+                Direction::Outbound,
+                self.local,
+                TrafficBody::Input {
+                    header,
+                    input: input.bytes().into(),
+                },
+            );
+        }
+        let direction = if inbound {
+            Direction::Inbound
+        } else {
+            Direction::Outbound
+        };
+        self.notify_traffic(direction, self.local, TrafficBody::Input { header, input });
+    }
+
+    pub(crate) fn sent(&mut self, peer: PeerId, messages: OwnedSendMessages) {
+        let direction = Direction::Outbound;
+        if !self.clients.has_traffic_recipients(direction) {
+            return;
+        }
+        match messages.into_single_frame() {
+            Ok((header, mut frame)) => {
+                self.notify_traffic(
+                    direction,
+                    peer,
+                    TrafficBody::Input {
+                        header,
+                        input: frame.input(),
+                    },
+                );
+            }
+            Err(messages) => self.traffic(direction, peer, messages.messages().sequence()),
+        }
+    }
+
     fn route_traffic(
         &mut self,
         directions: &[Direction],
@@ -360,13 +422,17 @@ impl Applications {
         }
         for frame in messages.frames() {
             for &direction in directions {
-                self.clients
-                    .traffic(direction, peer, frame, self.limits, |id, client| {
-                        self.waiting_sends.remove(&id);
-                        client.retire(&mut self.budget);
-                    });
+                self.notify_traffic(direction, peer, TrafficBody::Borrowed(frame));
             }
         }
+    }
+
+    fn notify_traffic(&mut self, direction: Direction, peer: PeerId, body: TrafficBody<'_>) {
+        self.clients
+            .traffic(direction, peer, body, self.limits, |id, client| {
+                self.waiting_sends.remove(&id);
+                client.retire(&mut self.budget);
+            });
     }
 
     pub(crate) fn clear(&mut self) {

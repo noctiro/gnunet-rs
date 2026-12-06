@@ -1,13 +1,17 @@
 //! Real indexed-source preparation and FileReader verification of type6 plans.
-use super::{Error, Limits, Payload, Position, Put};
-use crate::{BlockSink, BlockSource, Buffers, Control, Insert, Progress, ReadFile, Repository};
+use super::{Error, Limits, Payload, Position, Put, file, positions::Positions};
+use crate::{
+    BlockSink, BlockSource, Buffers, Control, Insert, Progress, ReadFile, Repository,
+    payload::payload_bytes_wide,
+};
 use gnunet_crypto::Hash512State;
 use gnunet_fs::{
     Content,
-    content::{self, EncodedNode, Layout, NodeRef, TAG_BYTES},
+    content::{self, EncodedNode, Layout, Node, NodeRef},
+    service::OnDemand,
 };
+use gnunet_wire::official::{datastore::MAX_VALUE_BYTES, fs::BlockType};
 use std::{
-    collections::HashMap,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     mem::size_of,
@@ -95,6 +99,15 @@ pub struct Prepared {
     /// Every exact ordered type6/full-IBLOCK PUT, including duplicate positions.
     pub puts: Vec<Put>,
 }
+
+fn payload_bytes(node: Node) -> usize {
+    if node.level() == 0 {
+        OnDemand::BYTES
+    } else {
+        node.encoded_bytes()
+    }
+}
+
 /// Check indexed geometry and actual stored-payload work without opening a source.
 /// This is a bound, not a claim that any source or payload was verified.
 pub fn budget(size: u64, limits: Limits) -> Result<(usize, u128), Error> {
@@ -104,12 +117,7 @@ pub fn budget(size: u64, limits: Limits) -> Result<(usize, u128), Error> {
             .ok_or(gnunet_types::Error::Overflow)
     })?;
     let count = usize::try_from(count).map_err(|_| Error::Limit)?;
-    let leaves = u128::from(layout.leaf_count());
-    let stored = layout
-        .encoded_tree_bytes()
-        .checked_sub(u128::from(size) + leaves * TAG_BYTES as u128)
-        .and_then(|n| n.checked_add(leaves * 72))
-        .ok_or(Error::Limit)?;
+    let stored = payload_bytes_wide(layout, true).map_err(|_| Error::Limit)?;
     if count > limits.max_puts
         || size > limits.file.max_file_bytes
         || layout.encoded_tree_bytes() > limits.file.max_encoded_bytes
@@ -126,24 +134,12 @@ pub fn budget(size: u64, limits: Limits) -> Result<(usize, u128), Error> {
         return Err(Error::Limit);
     }
     for level in 0..layout.levels() {
-        let bytes = if level == 0 {
-            72
-        } else {
-            layout.node(level, 0)?.plaintext_bytes() + TAG_BYTES
-        };
-        if bytes > limits.max_payload_bytes
-            || bytes > gnunet_wire::official::datastore::MAX_VALUE_BYTES
-        {
+        let bytes = payload_bytes(layout.node(level, 0)?);
+        if bytes > limits.max_payload_bytes || bytes > MAX_VALUE_BYTES {
             return Err(Error::Limit);
         }
     }
     Ok((count, stored))
-}
-fn descriptor(file_id: [u8; 64], offset: u64) -> [u8; 72] {
-    let mut value = [0; 72];
-    value[..64].copy_from_slice(&file_id);
-    value[64..].copy_from_slice(&offset.to_be_bytes());
-    value
 }
 struct Sink<'a> {
     repo: &'a mut Repository,
@@ -153,25 +149,24 @@ struct Sink<'a> {
 impl BlockSink for Sink<'_> {
     fn insert_block(&mut self, encoded: EncodedNode<'_>) -> crate::Result<Insert> {
         let node = encoded.node();
-        let block = encoded.block();
-        let descriptor = descriptor(self.file_id, node.range().start);
-        let (kind, bytes) = if node.level() == 0 {
-            (6, descriptor.as_slice())
-        } else {
-            (2, block.bytes())
+        if node.level() != 0 {
+            let (put, insert) = file::stage_block(self.repo, encoded)?;
+            self.rows.push(put);
+            return Ok(insert);
+        }
+        let descriptor = OnDemand {
+            file_id: self.file_id,
+            offset: node.range().start,
         };
-        let (hash, insert) = self.repo.insert_payload(bytes)?;
+        let (hash, insert) = self.repo.insert_payload(&descriptor.encode())?;
         self.rows.push(Put {
-            kind,
-            key: block.key().query,
+            kind: OnDemand::KIND,
+            key: encoded.block().key().query,
             payload: Payload {
                 hash,
-                bytes: bytes.len(),
+                bytes: OnDemand::BYTES,
             },
-            position: Some(Position {
-                level: node.level(),
-                index: node.ordinal(),
-            }),
+            position: Some(Position::from_node(node)),
         });
         Ok(insert)
     }
@@ -302,55 +297,22 @@ fn positions(
     content: Content,
     puts: &[Put],
     limits: Limits,
-) -> Result<HashMap<Position, usize>, Error> {
+) -> Result<Positions, Error> {
     source.validate(limits)?;
-    let layout = Layout::new(content.size);
-    let (count, stored) = budget(content.size, limits)?;
-    if source.stamp.bytes != content.size || puts.len() != count || stored > limits.max_stored_bytes
-    {
+    budget(content.size, limits)?;
+    if source.stamp.bytes != content.size {
         return Err(Error::Binding);
     }
-    let mut map = HashMap::new();
-    map.try_reserve(count).map_err(|_| Error::Limit)?;
-    for (index, put) in puts.iter().enumerate() {
-        let position = put.position.ok_or(Error::Binding)?;
-        let node = layout.node(position.level, position.index)?;
-        let expected = if node.level() == 0 {
-            72
+    Positions::check(puts, content, |put, node| {
+        let kind = if node.level() == 0 {
+            OnDemand::KIND
         } else {
-            node.plaintext_bytes() + TAG_BYTES
+            BlockType::IBLOCK.value()
         };
-        if put.kind != if node.level() == 0 { 6 } else { 2 }
-            || put.payload.bytes != expected
-            || put.payload.bytes > limits.max_payload_bytes
-            || put.payload.bytes > gnunet_wire::official::datastore::MAX_VALUE_BYTES
-            || (node.level() > 0 && put.payload.hash != put.key)
-            || map.insert(position, index).is_some()
-        {
-            return Err(Error::Binding);
-        }
-        for child in 0..node.child_count() {
-            let child = node.child(child)?;
-            if !map.contains_key(&Position {
-                level: child.level(),
-                index: child.ordinal(),
-            }) {
-                return Err(Error::Binding);
-            }
-        }
-    }
-    let root = layout.root();
-    let last = puts.last().ok_or(Error::Binding)?;
-    if last.position
-        != Some(Position {
-            level: root.level(),
-            index: 0,
-        })
-        || last.key != content.query
-    {
-        return Err(Error::Binding);
-    }
-    Ok(map)
+        put.kind == kind
+            && put.payload.bytes == payload_bytes(node)
+            && (node.level() == 0 || put.payload.hash == put.key)
+    })
 }
 /// Validate exact indexed shape/order/resource bounds without opening the source
 /// or claiming a genuine authenticated file receipt.
@@ -366,20 +328,17 @@ struct Reader<'a> {
     repo: &'a mut Repository,
     source: &'a mut SourceGuard,
     puts: &'a [Put],
-    map: HashMap<Position, usize>,
+    positions: Positions,
     seen: Vec<bool>,
-    descriptor: [u8; 72],
+    descriptor: [u8; OnDemand::BYTES],
     hash: Hash512State,
     hashed: u64,
     failure: Option<Error>,
 }
 impl BlockSource for Reader<'_> {
     fn read_block(&mut self, request: NodeRef, output: &mut [u8]) -> crate::Result<usize> {
-        let position = Position {
-            level: request.node().level(),
-            index: request.node().ordinal(),
-        };
-        let index = *self.map.get(&position).ok_or(crate::Error::Corrupt)?;
+        let node = request.node();
+        let index = self.positions.get(node).ok_or(crate::Error::Corrupt)?;
         let put = self.puts.get(index).ok_or(crate::Error::Corrupt)?;
         if put.key != request.key().query || self.seen[index] {
             self.failure = Some(Error::Binding);
@@ -389,24 +348,23 @@ impl BlockSource for Reader<'_> {
             self.failure = Some(error);
             crate::Error::SourceChanged
         })?;
-        let used = if position.level == 0 {
+        let used = if node.level() == 0 {
+            let offset = node.range().start;
+            let expected = OnDemand {
+                file_id: self.source.source.file_id,
+                offset,
+            };
             let n = self
                 .repo
                 .read_payload(&put.payload.hash, &mut self.descriptor)?;
-            if n != 72
-                || self.descriptor
-                    != descriptor(self.source.source.file_id, request.node().range().start)
-                || self.hashed != request.node().range().start
-            {
+            if OnDemand::decode(&self.descriptor[..n]) != Ok(expected) || self.hashed != offset {
                 self.failure = Some(Error::Binding);
                 return Err(crate::Error::Corrupt);
             }
-            self.source
-                .file
-                .seek(SeekFrom::Start(request.node().range().start))?;
-            let bytes = request.node().plaintext_bytes();
+            self.source.file.seek(SeekFrom::Start(offset))?;
+            let bytes = node.plaintext_bytes();
             let block = output
-                .get_mut(..bytes + content::TAG_BYTES)
+                .get_mut(..node.encoded_bytes())
                 .ok_or(crate::Error::Limit)?;
             self.source.file.read_exact(&mut block[..bytes])?;
             self.hash.update(&block[..bytes]);
@@ -449,7 +407,7 @@ pub fn verify(
     limits: Limits,
     mut control: impl FnMut(Progress) -> Control,
 ) -> Result<ReadFile, Error> {
-    let map = positions(source, content, puts, limits)?;
+    let positions = positions(source, content, puts, limits)?;
     let mut guard = SourceGuard::open(source)?;
     let mut seen = Vec::new();
     seen.try_reserve_exact(puts.len())
@@ -459,9 +417,9 @@ pub fn verify(
         repo,
         source: &mut guard,
         puts,
-        map,
+        positions,
         seen,
-        descriptor: [0; 72],
+        descriptor: [0; OnDemand::BYTES],
         hash: Hash512State::new(),
         hashed: 0,
         failure: None,

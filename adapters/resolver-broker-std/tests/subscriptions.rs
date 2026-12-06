@@ -1,9 +1,8 @@
 //! Distinct canonical waiter ownership in the integrated Broker/CLIENT graph.
-#[path = "../../ipc-unix/tests/support/clock_source.rs"]
-pub mod clock_source;
+use gnunet_test_fixtures::clock;
 #[cfg(test)]
 mod tests {
-    use super::clock_source::Adjustable as SharedClock;
+    use super::clock::AdjustableClock as SharedClock;
     use gnunet_config::Configuration;
     use gnunet_resolver_broker::{BrokerError, FamilyProfile, Limits, LiveConfiguration, broker};
     use gnunet_types::Error;
@@ -57,10 +56,6 @@ mod tests {
         )
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual public owner independent waker assertions"
-    )]
     fn actual_driver_and_two_provider_timers_all_wake_across_both_poll_orders()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -105,10 +100,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible bounded timer admission and exact credit release assertions"
-    )]
     fn timer_capacity_fails_atomically_then_drop_and_completion_each_return_only_their_credit()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -146,10 +137,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Failed constructor must not create a partially observable broker owner"
-    )]
     fn broker_requires_its_own_subscription_before_returning_any_owner() -> Result<(), Error> {
         let clock = clock(0)?;
         assert!(matches!(
@@ -160,10 +147,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Retirement and slot reuse cannot wake a retired owner"
-    )]
     fn dropping_driver_drops_its_stored_waker_while_retained_context_and_timer_keep_same_source()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -216,10 +199,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Canceling one drive Future must retain the driver's one listener and replace its own waker"
-    )]
     fn canceled_drive_future_preserves_original_driver_subscription_and_new_wait_replaces_only_its_waker()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -257,10 +236,6 @@ mod tests {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "An actual Provider timer source error must return its waiter credit without timeout success"
-)]
 fn provider_timer_poll_source_error_releases_only_original_waiter_even_if_future_is_retained()
 -> Result<(), Box<dyn std::error::Error>> {
     use gnunet_service_runtime::clock::{ClockSample, ClockSubscription, RuntimeClock};
@@ -273,7 +248,7 @@ fn provider_timer_poll_source_error_releases_only_original_waiter_even_if_future
         task::Context,
     };
     struct Source {
-        clock: clock_source::Adjustable,
+        clock: clock::AdjustableClock,
         failed: AtomicBool,
     }
     impl RuntimeClock for Source {
@@ -293,7 +268,7 @@ fn provider_timer_poll_source_error_releases_only_original_waiter_even_if_future
         .build()?;
     let _entered = runtime.enter();
     let source = Arc::new(Source {
-        clock: clock_source::Adjustable::frozen(1_000_000, 2)?,
+        clock: clock::AdjustableClock::frozen(1_000_000, 2)?,
         failed: AtomicBool::new(false),
     });
     let (context, driver) = gnunet_resolver_broker::broker::<2, 64>(

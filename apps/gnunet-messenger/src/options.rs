@@ -1,7 +1,7 @@
 //! Bounded official caller options; secrets never enter Debug or diagnostics.
 use crate::Failure;
 use gnunet_config::Configuration;
-use gnunet_messenger_host::{Limits, crypto, wire::profile::Profile};
+use gnunet_messenger_api_host::{Limits, crypto, wire::profile::Profile};
 use gnunet_program_host::{
     getopt::{self, Argument, Context, Definition, Output, Spec},
     helpers::{self, Target},
@@ -155,7 +155,7 @@ impl Selection {
         let door = take(self.door)?
             .map(|raw| {
                 let mut bytes = [0; 32];
-                if gnunet_gnsrecord::decode_base32(&raw, &mut bytes)? != bytes.len() {
+                if gnunet_types::base32::decode(&raw, &mut bytes)? != bytes.len() {
                     return Err(gnunet_types::Error::Malformed);
                 }
                 Ok(bytes)
@@ -163,7 +163,7 @@ impl Selection {
             .transpose()?;
         let mut secret = Zeroizing::new([0; 64]);
         if let Some(raw) = take(self.secret)?
-            && gnunet_gnsrecord::decode_base32(&raw, secret.as_mut())? != 64
+            && gnunet_types::base32::decode(&raw, secret.as_mut())? != 64
         {
             return Err("storage secret must encode exactly64 bytes".into());
         }
@@ -206,9 +206,7 @@ impl Selection {
         let public = self.public.get()? != 0;
         limits.automatic_epochs = !public;
         limits.group_keys = config
-            .get(b"messenger", b"MESSENGER_GROUP_KEYS")
-            .map(|_| config.get_yesno(b"messenger", b"MESSENGER_GROUP_KEYS"))
-            .transpose()?
+            .get_optional_yesno(b"messenger", b"MESSENGER_GROUP_KEYS")?
             .unwrap_or(limits.group_keys);
         limits.core.validate()?;
         Ok(Settings {
@@ -237,11 +235,11 @@ fn number(
     min: usize,
     max: usize,
 ) -> Result<usize, Failure> {
-    let value = if config.get(b"messenger-rust", key).is_some() {
-        usize::try_from(config.get_number(b"messenger-rust", key)?)?
-    } else {
-        default
-    };
+    let value = config
+        .get_optional_number(b"messenger-rust", key)?
+        .map(usize::try_from)
+        .transpose()?
+        .unwrap_or(default);
     if !(min..=max).contains(&value) {
         return Err("Messenger resource option outside its finite bound".into());
     }

@@ -41,16 +41,9 @@ impl Advertised {
 pub struct AddressPolicy {
     /// Expose loopback and IPv6 link-local observations to wildcard bindings.
     pub return_local_addresses: bool,
-    /// Suppress IPv6 notifications, regardless of binding or provider.
-    pub disable_v6: bool,
 }
 
 impl AddressPolicy {
-    /// Whether the address family is enabled for this registration.
-    pub const fn allows(self, address: SocketAddress) -> bool {
-        !self.disable_v6 || matches!(address, SocketAddress::V4 { .. })
-    }
-
     /// Project one interface or manual observation onto one original binding.
     ///
     /// The observation keeps its original class, nonzero port and IPv6 scope.
@@ -59,12 +52,7 @@ impl AddressPolicy {
     /// the effective set used to generate add/remove notifications.
     pub fn select(self, binding: SocketAddress, observation: Advertised) -> Option<Advertised> {
         let address = observation.address;
-        let same_family = matches!(
-            (binding, address),
-            (SocketAddress::V4 { .. }, SocketAddress::V4 { .. })
-                | (SocketAddress::V6 { .. }, SocketAddress::V6 { .. })
-        );
-        if !same_family || !self.allows(address) {
+        if !binding.same_family(address) {
             return None;
         }
         if binding.is_unspecified() {

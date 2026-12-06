@@ -1,8 +1,7 @@
 # Run GNUnet as a Windows service
 
 The Windows executable supports one own-process Service Control Manager (SCM)
-service named `gnunet-node`. It uses the same node options and peer protocol as
-the foreground executable. Set the options in the installed `ImagePath`.
+service named `gnunet-node`.
 
 ## Install and configure
 
@@ -14,29 +13,28 @@ that account, SYSTEM and Administrators. Keep the parent namespace protected
 against replacement by other users. For existing state, preserve the original
 account, ownership and key files.
 
-In elevated PowerShell, substitute the service account and provisioned paths.
-The example enables outbound TCP peering and local IPC.
+In elevated PowerShell, run the installed registration script with the
+service account and provisioned paths. It registers the executable from the
+same installation and selects outbound TCP peering by default.
 
 ```powershell
+$prefix = 'C:\Program Files\GNUnet'
 $account = Get-Credential "$env:COMPUTERNAME\gnunet"
-$command = '"C:\Program Files\GNUnet\bin\gnunet-node.exe" --windows-service --state-directory "C:\ProgramData\GNUnet\state" --ipc-directory "C:\ProgramData\GNUnet\run" --bootstrap-data-directory "C:\Program Files\GNUnet\share\gnunet" --outbound-tcp'
-New-Service -Name 'gnunet-node' -DisplayName 'GNUnet node' `
-    -BinaryPathName $command -Credential $account -StartupType Manual
+& "$prefix\share\gnunet\service\register-gnunet-node.ps1" `
+    -StateDirectory 'C:\ProgramData\GNUnet\state' `
+    -IpcDirectory 'C:\ProgramData\GNUnet\run' -Credential $account
 ```
 
-Keep the executable path quoted in `ImagePath`. Use `--config` with an absolute
-path readable by the service account for explicit GNUnet configuration.
-The bootstrap data directory supplies any staged `hellos`. Use
-`--dns-server ADDRESS:PORT` to specify an upstream DNS endpoint. For a listening
-node, use `--tcp-bind ADDRESS:PORT` or `--tcp-dual-stack PORT` with
-`--udp4-bind ADDRESS:PORT` and optional `--udp6-bind ADDRESS:PORT` in place of
-`--outbound-tcp`. Configure Windows Firewall separately for the selected binds.
-[Service registration](https://learn.microsoft.com/powershell/module/microsoft.powershell.management/new-service)
+`-BootstrapDataDirectory` overrides the installation's `share\gnunet` directory
+for bundled `hellos`. Use `-NodeArguments` to pass options individually, for
+example `@('--outbound-tcp', '--config', 'C:\ProgramData\GNUnet\node.conf')`.
+For a listening node, replace `--outbound-tcp` with a TCP bind and one or both
+UDP binds as described in the [node options](../../../apps/gnunet-node/README.md).
+Configure Windows Firewall separately for the selected
+binds.
 
-To query the embedded Resolver, run `gnunet-resolver.exe -c FILE --reverse 127.0.0.1`
-as the service account. Set `UNIXPATH = C:\ProgramData\GNUnet\run\resolver`
-in the file's `[resolver]` section, using the directory given to
-`--ipc-directory`.
+The [embedded Resolver](../../../apps/gnunet-node/README.md#query-the-embedded-resolver)
+uses `C:\ProgramData\GNUnet\run\resolver` in this recipe.
 
 The NAT reversal helpers use the service's existing token. Enable the helper
 directory option only for a deployment with permission to open Winsock raw

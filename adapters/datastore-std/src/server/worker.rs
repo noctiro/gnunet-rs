@@ -1,12 +1,12 @@
 //! One serialized backend owner. Borrowed pure identities never cross this port.
-use super::{Error, Limits};
+use super::{Error, Limits, request::ReceivedRequest};
 use gnunet_datastore::{
-    Config, Entropy, Fault, Instance, ReplyAction, ReplyBuffer, Service, WorkError,
+    Config, Entropy, Fault, Instance, ReplyAction, ReplyBuffer, ReplyKind, Service, WorkError,
     backend::{Backend, BackendError},
 };
 use gnunet_service_runtime::{clock::RuntimeClock, framing::OwnedFrame};
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::{AbsoluteTime, FrameBuffer, HEADER_LEN, datastore::Request};
+use gnunet_wire::official::{AbsoluteTime, FrameBuffer, HEADER_LEN, datastore::STATUS_LEN};
 use std::{
     collections::HashMap,
     future::Future,
@@ -28,8 +28,7 @@ pub(super) enum Command {
     Attach(u64),
     Request {
         client: u64,
-        frame: OwnedFrame,
-        tolerant: bool,
+        request: ReceivedRequest,
     },
     Detach(u64),
     Maintain,
@@ -37,11 +36,16 @@ pub(super) enum Command {
 }
 pub(super) enum Action {
     Attached,
-    Reply(OwnedFrame),
+    Reply(Reply),
     NoReply,
     Detached,
     Maintained,
     Stopped { dropped: bool },
+}
+pub(super) enum Reply {
+    Status([u8; STATUS_LEN]),
+    End([u8; HEADER_LEN]),
+    Owned(OwnedFrame),
 }
 pub(super) struct Answer {
     pub action: Result<Action, Arc<Error>>,
@@ -145,13 +149,13 @@ pub(super) struct Worker {
 }
 impl Worker {
     pub async fn start<B>(
-        backend: B,
         config: Config,
         limits: Limits,
         clock: Arc<dyn RuntimeClock>,
+        initialize: impl FnOnce() -> Result<B, B::Error> + Send + 'static,
     ) -> Result<Self, Arc<Error>>
     where
-        B: Backend + Send + 'static,
+        B: Backend,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
         let (sender, receiver) = mpsc::channel(limits.worker_queue);
@@ -162,7 +166,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("gnunet-datastore".to_owned())
             .spawn(move || {
-                let result = run(backend, config, limits, clock, receiver, started, stop);
+                let result = run(config, limits, clock, receiver, started, stop, initialize);
                 match exited.send(()) {
                     Ok(()) | Err(()) => {}
                 }
@@ -304,82 +308,124 @@ fn protocol_error(error: ProtocolError) -> Arc<Error> {
     Arc::new(Error::Protocol(error))
 }
 
-#[derive(Default)]
-struct ReplyFrame {
-    header: [u8; HEADER_LEN],
-    frame: Option<FrameBuffer>,
+enum ReplyFrame<'a> {
+    None,
+    Status(&'a mut Option<FrameBuffer>),
+    Query {
+        header: [u8; HEADER_LEN],
+        frame: Option<FrameBuffer>,
+    },
 }
 
-impl ReplyBuffer for ReplyFrame {
+impl ReplyBuffer for ReplyFrame<'_> {
     fn prepare(&mut self, length: usize) -> Result<&mut [u8], ProtocolError> {
-        if length <= self.header.len() {
-            self.frame = None;
-            return Ok(&mut self.header[..length]);
-        }
-        if self
-            .frame
+        let frame: &mut Option<FrameBuffer> = match self {
+            Self::None => {
+                return if length == 0 {
+                    Ok(&mut [])
+                } else {
+                    Err(ProtocolError::Conflict)
+                };
+            }
+            Self::Status(frame) => frame,
+            Self::Query { header, frame } if length <= HEADER_LEN => {
+                *frame = None;
+                return Ok(&mut header[..length]);
+            }
+            Self::Query { frame, .. } => frame,
+        };
+        if frame
             .as_ref()
             .is_none_or(|frame| frame.bytes().len() != length)
         {
-            self.frame = Some(FrameBuffer::zeroed(length, 0)?);
+            *frame = Some(FrameBuffer::zeroed(length, 0)?);
         }
-        self.frame
+        frame
             .as_mut()
             .map(FrameBuffer::bytes_mut)
-            .ok_or(ProtocolError::NotReady)
+            .ok_or(ProtocolError::Conflict)
     }
 }
 
-impl ReplyFrame {
-    fn freeze(self, length: usize) -> Result<OwnedFrame, ProtocolError> {
-        if length <= HEADER_LEN {
-            // A failed read can turn a prepared DATA into DATA_END. Release
-            // the discarded payload allocation before queuing the small reply.
-            let source = self
-                .frame
-                .as_ref()
-                .map_or(&self.header[..], FrameBuffer::bytes);
-            return OwnedFrame::copy_from(source.get(..length).ok_or(ProtocolError::Conflict)?);
+impl<'a> ReplyFrame<'a> {
+    fn new(kind: ReplyKind, status: &'a mut Option<FrameBuffer>) -> Self {
+        match kind {
+            ReplyKind::None => Self::None,
+            ReplyKind::Status => Self::Status(status),
+            ReplyKind::Query => Self::Query {
+                header: [0; HEADER_LEN],
+                frame: None,
+            },
         }
-        let mut frame = self.frame.ok_or(ProtocolError::Conflict)?.freeze();
+    }
+
+    fn finish(self, length: usize) -> Result<Reply, ProtocolError> {
+        let frame = match self {
+            Self::None => return Err(ProtocolError::Conflict),
+            Self::Status(frame) if length == STATUS_LEN => {
+                let bytes = frame.as_ref().ok_or(ProtocolError::Conflict)?.bytes();
+                return Ok(Reply::Status(reply_prefix(bytes)?));
+            }
+            Self::Status(frame) => frame.take(),
+            Self::Query { header, frame } if length == HEADER_LEN => {
+                // A failed DATA read may encode DATA_END in the owned frame's head.
+                let bytes = frame.as_ref().map_or(header.as_slice(), FrameBuffer::bytes);
+                return Ok(Reply::End(reply_prefix(bytes)?));
+            }
+            Self::Query { frame, .. } => frame,
+        };
+        let mut frame = frame.ok_or(ProtocolError::Conflict)?.freeze();
         if length != frame.len() {
             frame.retain_range(0..length, frame.retained_bytes())?;
         }
-        Ok(frame)
+        Ok(Reply::Owned(frame))
     }
 }
 
+fn reply_prefix<const N: usize>(bytes: &[u8]) -> Result<[u8; N], ProtocolError> {
+    bytes.first_chunk().copied().ok_or(ProtocolError::Conflict)
+}
+
 fn run<B>(
-    mut backend: B,
     config: Config,
     limits: Limits,
     clock: Arc<dyn RuntimeClock>,
     mut receiver: mpsc::Receiver<Job>,
     started: oneshot::Sender<Result<(), Arc<Error>>>,
     cancelled: Arc<AtomicBool>,
+    initialize: impl FnOnce() -> Result<B, B::Error>,
 ) -> Result<(), Arc<Error>>
 where
-    B: Backend + Send + 'static,
+    B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut instance = Instance::new();
-    let mut service =
-        match Service::new_growing(&mut instance, limits.clients, limits.reservations, config) {
-            Ok(service) => service,
-            Err(error) => {
-                let error = Arc::new(Error::Protocol(error));
-                match started.send(Err(error.clone())) {
-                    Ok(()) | Err(_) => {}
-                }
-                return Err(error);
+    let startup = Service::new_growing(&mut instance, limits.clients, limits.reservations, config)
+        .map_err(protocol_error)
+        .and_then(|service| {
+            if started.is_closed() {
+                return Err(protocol_error(ProtocolError::Cancelled));
             }
-        };
+            let backend = initialize().map_err(backend_error)?;
+            Ok((service, backend))
+        });
+    let (mut service, mut backend) = match startup {
+        Ok(owners) => owners,
+        Err(error) => {
+            match started.send(Err(error.clone())) {
+                Ok(()) | Err(_) => {}
+            }
+            return Err(error);
+        }
+    };
     let mut clients = HashMap::new();
+    let mut status = None;
     if started.send(Ok(())).is_err() {
-        return service
+        let outcome = service
             .shutdown(&mut backend)
             .map(|_| ())
             .map_err(work_error);
+        return outcome.and(backend.close().map_err(backend_error));
     }
     let mut random = Random { error: None };
     let mut first_fatal = None;
@@ -423,20 +469,12 @@ where
                 }
                 Ok(Action::Detached)
             }
-            Command::Request {
-                client,
-                frame,
-                tolerant,
-            } => {
+            Command::Request { client, request } => {
                 let client = clients
                     .get(&client)
                     .copied()
                     .ok_or_else(|| protocol_error(ProtocolError::Stale))?;
-                let request = match Request::decode(frame.bytes()) {
-                    Ok(request) => request,
-                    Err(ProtocolError::Unsupported) if tolerant => return Ok(Action::NoReply),
-                    Err(error) => return Err(Arc::new(Error::Protocol(error))),
-                };
+                let request = request.map_err(protocol_error)?;
                 let now = AbsoluteTime::from_micros(
                     clock
                         .sample()
@@ -444,9 +482,16 @@ where
                         .now
                         .as_micros(),
                 );
-                let mut output = ReplyFrame::default();
+                let mut output = ReplyFrame::new(request.reply(), &mut status);
                 let disposition = service
-                    .handle_buffer(client, request, &mut backend, &mut output, now, &mut random)
+                    .handle_buffer(
+                        client,
+                        request.borrow(),
+                        &mut backend,
+                        &mut output,
+                        now,
+                        &mut random,
+                    )
                     .map_err(protocol_error)?;
                 match disposition {
                     ReplyAction::Reply {
@@ -454,7 +499,7 @@ where
                         fault: notice,
                     } => {
                         diagnostic = notice.map(|error| fault(error, &mut random));
-                        Ok(Action::Reply(output.freeze(bytes).map_err(protocol_error)?))
+                        Ok(Action::Reply(output.finish(bytes).map_err(protocol_error)?))
                     }
                     ReplyAction::NoReply => Ok(Action::NoReply),
                     ReplyAction::Close { fault: error } => Err(fault(error, &mut random)),
@@ -491,19 +536,30 @@ where
             Ok(()) | Err(_) => {}
         }
         if stop {
-            return first_fatal.or(stop_error).map_or(Ok(()), Err);
+            let outcome = first_fatal.or(stop_error).map_or(Ok(()), Err);
+            return outcome.and(backend.close().map_err(backend_error));
         }
     }
     let shutdown = service
         .shutdown(&mut backend)
         .map(|_| ())
         .map_err(work_error);
-    first_fatal.map_or(shutdown, Err)
+    first_fatal
+        .map_or(shutdown, Err)
+        .and(backend.close().map_err(backend_error))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Answer, Command, Job, Pending, mpsc};
+    use super::{
+        AbsoluteTime, Action, Answer, Command, FrameBuffer, Job, Pending, Reply, STATUS_LEN, mpsc,
+    };
+    use crate::server::request;
+    use gnunet_wire::official::{
+        MessageHeader,
+        datastore::{DATA_LEN, DataHeader, Request},
+        message_type::DATASTORE_PUT,
+    };
     use std::task::{Context, Poll, Waker};
 
     fn complete(
@@ -536,15 +592,31 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert observable worker admission, FIFO order and exact response ownership"
-    )]
     fn a_full_queue_keeps_each_command_and_its_original_waiting_order()
     -> Result<(), Box<dyn std::error::Error>> {
         let (sender, mut receiver) = mpsc::channel(1);
+        let fields = DataHeader {
+            reservation: 3,
+            kind: 2,
+            priority: 5,
+            anonymity: 7,
+            replication: 11,
+            uid: 13,
+            expiration: AbsoluteTime::from_micros(17),
+            key: &[0x8e; 64],
+        };
+        let value = &[0x93; 8192];
+        let length = DATA_LEN + value.len();
+        let mut frame = FrameBuffer::copy_with_prefix(value, DATA_LEN, 0)?;
+        // The canonical PUT encoder zeros UID; exercise a noncanonical but
+        // accepted input so the handoff also checks preservation of that field.
+        fields.encode_response(frame.bytes_mut())?;
+        MessageHeader::from_total_size(DATASTORE_PUT, length)?.encode(frame.bytes_mut())?;
+        let value_address = frame.bytes()[DATA_LEN..].as_ptr();
+        let request = request::prepare(frame.input(), |_| Ok(()))?;
+        assert!(frame.is_empty(), "the original buffer moved into the job");
         let mut first = Pending::new(sender.clone(), Command::Attach(1));
-        let mut second = Pending::new(sender.clone(), Command::Attach(2));
+        let mut second = Pending::new(sender.clone(), Command::Request { client: 1, request });
         let mut third = Pending::new(sender, Command::Attach(3));
         let mut cx = Context::from_waker(Waker::noop());
 
@@ -573,7 +645,30 @@ mod tests {
             second.poll(&mut cx).is_pending(),
             "second response not sent"
         );
-        complete(&mut receiver, &mut second, 2, &mut cx)?;
+        let original = receiver.try_recv()?;
+        let Command::Request { client: 1, request } = original.command else {
+            return Err("the original PUT did not retain its queue position".into());
+        };
+        let original_put = request?;
+        let Request::Put(put) = original_put.borrow() else {
+            return Err("worker received a different request".into());
+        };
+        assert_eq!(put, fields.with_value(value));
+        assert_eq!(put.value.as_ptr(), value_address);
+        original
+            .response
+            .send(Answer {
+                action: Ok(Action::Reply(Reply::Status([0; STATUS_LEN]))),
+                diagnostic: None,
+            })
+            .map_err(|_| "the PUT lost its original response receiver")?;
+        assert!(matches!(
+            second.poll(&mut cx),
+            Poll::Ready(Ok(Answer {
+                action: Ok(Action::Reply(Reply::Status(_))),
+                ..
+            }))
+        ));
         assert!(third.poll(&mut cx).is_pending(), "third response not sent");
         complete(&mut receiver, &mut third, 3, &mut cx)?;
         Ok(())

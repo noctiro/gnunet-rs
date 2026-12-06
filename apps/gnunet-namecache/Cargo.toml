@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 gnunet-client-host.workspace = true
 gnunet-config.workspace = true
-gnunet-gnscrypto.workspace = true
+gnunet-gnscrypto = { workspace = true, features = ["payload"] }
 gnunet-gnsrecord.workspace = true
 gnunet-gnsrecord-text.workspace = true
 gnunet-idna.workspace = true

@@ -224,9 +224,20 @@ impl Issued<'_> {
         usize::from(self.reservations.claims[self.index].size)
     }
 
-    pub(super) fn consume(self) -> usize {
-        let size = self.reservations.remove_issued(self.index);
+    /// Room for a queued body after replacing the original promised charge.
+    pub(super) fn backing_limit(&self, budget: &Budget) -> usize {
+        self.size() + budget.available
+    }
+
+    /// Complete the issued claim with a body admitted within `backing_limit`.
+    /// Loopback keeps no plaintext in the submission queue and passes zero.
+    pub(super) fn consume(self, budget: &mut Budget, retained: usize) {
+        let promised = self.reservations.remove_issued(self.index);
         self.reservations.release_idle_storage();
-        size
+        if retained <= promised {
+            budget.release(promised - retained);
+        } else {
+            budget.available -= retained - promised;
+        }
     }
 }

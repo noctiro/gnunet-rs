@@ -1,8 +1,4 @@
 //! Canonical source refusals and independent generic-channel subscriptions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Original port causes and independently held clock subscriptions are asserted"
-)]
 use gnunet_gns_client_host::{
     BoundedClient, EndpointSource, Error, Instance, Limits, Progress,
     clock::{ClockSample, ClockSubscription, RuntimeClock},

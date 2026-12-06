@@ -1,14 +1,10 @@
 //! Real cached-content authentication with caller-controlled async backpressure.
 //! No socket or peer is created; destination acceptance is not durability.
 #![cfg(feature = "service")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible transfer fixtures assert cancellation, exact retained prefixes and authenticated completion"
-)]
 use gnunet_fs_host::{
     Buffers, Control, Limits, Progress, Repository,
     ipc::EndpointSource,
-    network::{DownloadOptions, Error},
+    network::{DownloadOptions, DownloadRequest, Error, range},
 };
 use gnunet_types::AbsoluteTime;
 use std::{
@@ -73,11 +69,13 @@ async fn finite_download_stops_a_partial_sink_even_when_its_source_clock_stalls(
     let started = tokio::time::Instant::now();
     let result = buffers
         .download(
-            source,
-            published.content,
+            DownloadRequest::new(
+                source,
+                published.content,
+                DownloadOptions::new(AbsoluteTime::from_micros(1_100_000)),
+            ),
             &mut output,
             Some(&mut cache),
-            DownloadOptions::new(AbsoluteTime::from_micros(1_100_000)),
             |_| Control::Continue,
         )
         .await;
@@ -99,6 +97,90 @@ async fn finite_download_stops_a_partial_sink_even_when_its_source_clock_stalls(
         output.flushes, 0,
         "an incomplete chunk must not reach destination completion"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn selected_range_keeps_original_deadline_and_reports_invalid_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = Directory::new()?;
+    let mut source = Repository::open(directory.0.join("cache"))?;
+    let mut buffers = Buffers::new();
+    let content = buffers
+        .publish(
+            &mut io::Cursor::new(b"content"),
+            7,
+            &mut source,
+            Limits::default(),
+            |_| Control::Continue,
+        )?
+        .content;
+    let endpoint = || {
+        EndpointSource::unix_with_clock(
+            directory.0.join("unused.sock"),
+            std::sync::Arc::new(FrozenClock),
+        )
+    };
+    let mut output = Vec::new();
+    let mut options = range::Options {
+        download: DownloadOptions::new(AbsoluteTime::from_micros(2_000_000)),
+        native_deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+    };
+    let read = buffers
+        .download_range(
+            DownloadRequest::new(endpoint(), &range::Request::new(content, 3..3), options),
+            &mut output,
+            None,
+            |_| Control::Continue,
+        )
+        .await?;
+    assert!(matches!(read.completion, range::Completion::EmptySelection));
+
+    let invalid = 6..8;
+    let read = buffers
+        .download_range(
+            DownloadRequest::new(
+                endpoint(),
+                &range::Request::new(content, invalid.clone()),
+                options,
+            ),
+            &mut output,
+            None,
+            |_| Control::Continue,
+        )
+        .await;
+    assert!(matches!(read, Err(error)
+        if matches!(error.cause, Error::Protocol(gnunet_types::Error::InvalidInput))
+            && error.report.content == content
+            && error.report.selection == invalid
+            && error.report.authenticated == Progress::default()
+            && !error.report.finish_started));
+
+    let originals = [
+        DownloadOptions {
+            native_deadline: Some(tokio::time::Instant::now()),
+            ..options.download
+        },
+        DownloadOptions {
+            deadline: AbsoluteTime::from_micros(1_000_000),
+            ..options.download
+        },
+    ];
+    for download in originals {
+        options.download = download;
+        let read = buffers
+            .download_range(
+                DownloadRequest::new(endpoint(), &range::Request::new(content, 3..3), options),
+                &mut output,
+                None,
+                |_| Control::Continue,
+            )
+            .await;
+        assert!(
+            matches!(read, Err(error) if matches!(error.cause, Error::Deadline { first_io: None }) && !error.report.finish_started)
+        );
+    }
+    assert!(output.is_empty());
     Ok(())
 }
 
@@ -205,7 +287,7 @@ fn stalled_write_flush_and_continued_partial_cursor_observe_original_control()
             // is already in this held repository and is still authenticated.
             let source = EndpointSource::unix(directory.0.join("unused.sock"));
             let options = DownloadOptions::new(AbsoluteTime::from_micros(source.clock().sample()?.now.as_micros() + 5_000_000));
-            let result = tokio::time::timeout(Duration::from_secs(2), buffers.download(source, published.content, &mut output, Some(&mut cache), options, |_| {
+            let result = tokio::time::timeout(Duration::from_secs(2), buffers.download(DownloadRequest::new(source, published.content, options), &mut output, Some(&mut cache), |_| {
                 if !observation.waiting.get() { return Control::Continue; }
                 if matches!(mode, Mode::Continue) {
                     observation.continued.set(observation.continued.get() + 1);

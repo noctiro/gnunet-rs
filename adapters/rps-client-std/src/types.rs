@@ -1,7 +1,7 @@
 use gnunet_client_host::ConnectError;
 use gnunet_service_runtime::framing::{Accounting, Budget, Limits as FrameLimits, OwnedFrame};
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::rps::ClientResponse;
+use gnunet_wire::official::rps::{ClientResponse, PEER_BYTES};
 use std::{fmt, io, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -13,7 +13,7 @@ pub enum Error {
     /// Exact bounded protocol/resource/deadline failure.
     Fault(Fault),
     /// Actual first entropy failure; no replacement entropy is supplied.
-    Entropy(getrandom::Error),
+    Entropy(gnunet_native::entropy::ProviderError),
 }
 impl From<gnunet_service_runtime::clock::BoundsError> for Error {
     fn from(error: gnunet_service_runtime::clock::BoundsError) -> Self {
@@ -54,9 +54,7 @@ impl std::error::Error for Error {
         match self {
             Self::Native(e) => Some(e),
             Self::Fault(e) => Some(e),
-            // getrandom is deliberately built without a std feature. The actual
-            // typed error remains available rather than replaced with text.
-            Self::Entropy(_) => None,
+            Self::Entropy(e) => Some(e),
         }
     }
 }
@@ -196,7 +194,7 @@ pub struct Loss {
     /// Actual same-MQ SubStop bytes written, including a possible partial frame.
     pub group_stop_bytes: usize,
     /// Actual first provider failure, independent of pure failure classification.
-    pub entropy_error: Option<getrandom::Error>,
+    pub entropy_error: Option<gnunet_native::entropy::ProviderError>,
 }
 impl fmt::Display for Loss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -222,12 +220,33 @@ impl std::error::Error for Loss {
         }
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) struct CheckedReply {
+    view_id: Option<[u8; 4]>,
+    peers_at: usize,
+}
+impl CheckedReply {
+    /// Derive the peer span from the exact frame just checked by the codec.
+    pub(crate) fn from_decoded(response: ClientResponse<'_>, frame_len: usize) -> Self {
+        Self {
+            view_id: match response {
+                ClientResponse::View { id, .. } => Some(id),
+                ClientResponse::Stream { .. } => None,
+            },
+            peers_at: frame_len - size_of_val(response.peers()),
+        }
+    }
+    pub(crate) fn peers(self, frame: &[u8]) -> &[[u8; PEER_BYTES]] {
+        frame[self.peers_at..].as_chunks::<PEER_BYTES>().0
+    }
+}
+
 /// One owned original view or explicitly biased stream frame.
 pub struct Observation {
     pub(crate) epoch: Epoch,
     pub(crate) ordinal: u64,
     pub(crate) frame: OwnedFrame,
-    pub(crate) profile: super::ReplyCountProfile,
+    pub(crate) reply: CheckedReply,
 }
 impl Observation {
     /// Borrow the actual admitted physical source identity.
@@ -240,9 +259,14 @@ impl Observation {
     pub const fn ordinal(&self) -> u64 {
         self.ordinal
     }
-    /// Decode only these original owned bytes with the explicitly selected ABI.
-    pub fn response(&self) -> Result<ClientResponse<'_>, Fault> {
-        ClientResponse::decode(self.bytes(), self.profile)
+    /// Borrow the checked peer list in original order without decoding again.
+    #[must_use]
+    pub fn response(&self) -> ClientResponse<'_> {
+        let peers = self.reply.peers(self.bytes());
+        match self.reply.view_id {
+            Some(id) => ClientResponse::View { id, peers },
+            None => ClientResponse::Stream { peers },
+        }
     }
     /// Actual complete original frame, including standard header.
     #[must_use]

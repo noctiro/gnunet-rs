@@ -1,9 +1,11 @@
 //! Public bounded policies and original wire/local observations.
 use crate::{
     Epoch, Error, Operation, WriteId,
-    ipc::{Envelope, Response},
+    ipc::{Envelope, RECORD_PREFIX, Response, START_PREFIX},
 };
-use gnunet_service_runtime::framing::{Accounting, Budget, Limits as FrameLimits, OwnedFrame};
+use gnunet_service_runtime::framing::{
+    Accounting, Budget, Limits as FrameLimits, MAX_MESSAGE_SIZE, OwnedFrame,
+};
 use gnunet_types::Error as ProtocolError;
 use std::{io, time::Duration};
 /// Explicit independent native/source limits, never new protocol fields.
@@ -28,13 +30,13 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             operations: 64,
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             source_bytes: 1024 * 1024,
             output: Budget {
                 frames: 64,
                 bytes: 1024 * 1024,
             },
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             retirement_grace_micros: 5_000_000,
         }
     }
@@ -52,8 +54,8 @@ impl Limits {
     pub(crate) fn validate(self) -> Result<(), ProtocolError> {
         self.framing().validate()?;
         if self.operations == 0
-            || self.frame_bytes < 60
-            || self.source_bytes < 48
+            || self.frame_bytes < RECORD_PREFIX
+            || self.source_bytes < START_PREFIX
             || self.retirement_grace_micros == 0
         {
             return Err(ProtocolError::Capacity);

@@ -3,10 +3,6 @@ use core::task::Poll;
 use gnunet_transport_quic::{Instance, Role, frame, h3, raw, tx};
 use gnunet_types::{Error, MonoInstant};
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions report model invariant failures; Result preserves actual fallible codec errors"
-)]
 fn raw_frames_and_original_leases() -> Result<(), Error> {
     let original = Instance::new();
     let mut slab = [0u8; 64];
@@ -45,10 +41,6 @@ fn raw_frames_and_original_leases() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check observable frame boundaries and read backpressure"
-)]
 fn raw_receive_holds_frames_and_preserves_the_next_read_suffix() -> Result<(), Error> {
     const NOW: MonoInstant = MonoInstant(1);
     const STREAM: u64 = raw::STREAM_ID;
@@ -186,10 +178,6 @@ fn http3_with_deferred_rows_and_bodies() -> Result<(), Error> {
     http3_frames_and_original_leases(&original, h3::SlotLoan::Deferred(reservation))
 }
 
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions report wire and loan lifecycle failures"
-)]
 fn http3_frames_and_original_leases<'id>(
     original: &'id Instance,
     loan: h3::SlotLoan<'id, '_, '_>,

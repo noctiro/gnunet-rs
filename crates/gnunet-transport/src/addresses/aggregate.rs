@@ -6,6 +6,54 @@ use gnunet_hello::{Address, address_to_prefix};
 use gnunet_types::Error;
 
 const URI_SEPARATOR: &[u8] = b"://";
+const OWNED_URI_OVERHEAD: usize = URI_SEPARATOR.len() - 1;
+// A one-byte scheme followed by '-' is the shortest valid native address.
+const MIN_NATIVE_BYTES: usize = 2;
+const MIN_ADDRESS_CHARGE: usize = 2 * MIN_NATIVE_BYTES + OWNED_URI_OVERHEAD;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AddressBudget {
+    records: usize,
+    owned_bytes: usize,
+}
+
+impl AddressBudget {
+    pub(crate) fn new(records: usize, owned_bytes: usize) -> Self {
+        Self {
+            records: records.min(owned_bytes / MIN_ADDRESS_CHARGE),
+            owned_bytes,
+        }
+    }
+
+    pub(crate) const fn records(self) -> usize {
+        self.records
+    }
+
+    pub(crate) fn maximum_native_bytes(self) -> Option<usize> {
+        (self.records != 0).then(|| (self.owned_bytes - OWNED_URI_OVERHEAD) / 2)
+    }
+
+    pub(crate) const fn total_native_bytes(self) -> usize {
+        if self.records == 0 {
+            0
+        } else {
+            self.owned_bytes / 2
+        }
+    }
+
+    /// An admitted address charges its native bytes and URI bytes. The packed
+    /// URI also includes a NUL; deduplication can only reduce the total.
+    pub(crate) fn maximum_serialized_bytes(self) -> Result<usize, Error> {
+        const EXTRA_PACKED_BYTES: usize = URI_SEPARATOR.len() - OWNED_URI_OVERHEAD / 2;
+        self.total_native_bytes()
+            .checked_add(
+                self.records
+                    .checked_mul(EXTRA_PACKED_BYTES)
+                    .ok_or(Error::Capacity)?,
+            )
+            .ok_or(Error::Capacity)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct NativeUri<'a> {
@@ -27,7 +75,7 @@ impl<'a> NativeUri<'a> {
         self.native
             .len()
             .checked_mul(2)
-            .and_then(|length| length.checked_add(URI_SEPARATOR.len() - 1))
+            .and_then(|length| length.checked_add(OWNED_URI_OVERHEAD))
             .ok_or(Error::Overflow)
     }
 
@@ -177,7 +225,7 @@ impl Aggregate {
     pub(super) fn release(&mut self, slot: usize) -> Option<(usize, bool)> {
         let value = self.values.get_mut(slot)?;
         value.owners -= 1;
-        let charge = 2 * value.native.len() + URI_SEPARATOR.len() - 1;
+        let charge = 2 * value.native.len() + OWNED_URI_OVERHEAD;
         Some((charge, value.owners == 0))
     }
 

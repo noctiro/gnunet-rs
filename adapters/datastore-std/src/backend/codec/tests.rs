@@ -1,11 +1,6 @@
 use super::*;
-use gnunet_crypto::hash256;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Checkpoint test asserts the decoded image after fallible I/O"
-)]
 fn checkpoint_checks_uid_order_across_blocks_and_rejects_partial_images() -> Result<(), CodecError>
 {
     let entries = SNAPSHOT_BATCH_ROWS as u64 + 1;
@@ -46,7 +41,7 @@ fn checkpoint_checks_uid_order_across_blocks_and_rejects_partial_images() -> Res
     // A duplicate UID must be rejected even when the whole image is sealed.
     put64(&mut encoded, last_row, entries - 1);
     let digest_position = encoded.len() - TRAILER_BYTES;
-    let digest = hash256(&encoded[..digest_position]);
+    let digest = Sha256::digest(&encoded[..digest_position]);
     encoded[digest_position..digest_position + digest.len()].copy_from_slice(&digest);
     assert!(matches!(
         read_snapshot(encoded.as_slice(), Limits::default()),

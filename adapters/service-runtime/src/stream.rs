@@ -2,7 +2,7 @@
 use std::{
     io,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -64,6 +64,24 @@ impl Stream {
             Self::Tcp(s) => s.try_write(bytes),
         }
     }
+
+    /// Prepare the write only when the original stream is writable. After a
+    /// stale readiness hint, rearm the reactor before returning Pending.
+    /// The callback must use this stream's `try_write` or `try_write_vectored`
+    /// so `WouldBlock` clears the observed readiness.
+    pub(crate) fn poll_send(
+        &self,
+        cx: &mut Context<'_>,
+        mut write: impl FnMut(&Self) -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            ready!(retry_interrupted(self.poll_write_ready(cx), cx))?;
+            match write(self) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return retry_interrupted(Poll::Ready(result), cx),
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -103,17 +121,20 @@ impl AsyncWrite for Stream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let stream = self.get_mut();
-        loop {
-            match retry_interrupted(stream.poll_write_ready(cx), cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
-            }
-            match stream.try_write(buf) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return retry_interrupted(Poll::Ready(result), cx),
-            }
+        self.poll_send(cx, |stream| stream.try_write(buf))
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        slices: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_send(cx, |stream| stream.try_write_vectored(slices))
+    }
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            #[cfg(any(unix, windows))]
+            Self::Unix(s) => s.is_write_vectored(),
+            Self::Tcp(s) => s.is_write_vectored(),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

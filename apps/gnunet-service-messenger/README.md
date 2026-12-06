@@ -6,17 +6,11 @@ history worker performs storage work outside socket polling.
 
 ## Startup and configuration
 
-The shared [native SERVICE driver](../../adapters/program-std/README.md#service-startup)
-provides standard options, selected diagnostics, configured process identity,
-listeners and original parent control/readiness. Unix prebinds inherited/TCP
-listeners before privilege changes, then completes local paths under the selected
-identity. Windows verifies the process token, imports native activation, and uses
-managed console detachment or qualified standalone re-exec.
+See [SERVICE startup](../../adapters/program-std/README.md#service-startup)
+for shared command options and native process setup.
 
 Missing Unix credential options default to UID=YES/GID=NO on Unix and NO/NO on
-Windows. Explicit Unix credential checks remain unsupported on Windows; native
-endpoint ACLs retain their separate policy. Validated settings transfer their
-layout policy directly into the server, without cloning source declarations.
+Windows. On Windows, use native endpoint ACLs.
 
 Node-wide `[PILS] PROFILE` selects `reference029` (also `reference-0.29.1`, the
 default) or official conditional `deterministic`. An optional `PILS_PROFILE`
@@ -40,6 +34,10 @@ identity, CADET attachment, live listeners and the initial/current committed
 history cut. The final stop check precedes output; the bounded notification wait
 also observes the same native/parent stop and selected diagnostics. Standard C SERVICE_OPTION_NONE gives immediate shutdown by default;
 an explicitly configured soft mode retains the existing finite grace path.
+
+Shutdown retires network connections before draining and joining the history
+worker. `accepted-cut-committed` in `STOPPED` records a successful final history
+commit. Volatile mode does not commit history.
 
 ## Durable history
 
@@ -111,21 +109,10 @@ decodes padding in its own host order, so cross-layout adaptation may require
 independent incoming/outgoing declarations. Relay connection identity is never
 substituted for every original author. Signed bytes/hash are never rewritten.
 
-An unchanged C local application still has its own FILE NAME_MAX assumptions;
-there is no IPC layout tag. The separate Rust high-level client's fully generic
-mixed-layout decryption/identifier handling is implemented by its separate M5
-`ClientLayout`/`Profiles` API, not by daemon private-key access. App SEND follows
-its bound OPEN principal's configured body layout and Core signature
-admission. The daemon can retain and relay explicit third-party originals and
-keeps their body layout through storage/recovery.
-
-READY requires PILS identity, CADET attachment and the initial/current
-durable cut, and reports generation/worker count. On normal/error
-exit all physical network owners stop first, then the final original cut drains
-and the explicit worker joins. Cancellation's emergency Drop joins any already
-admitted worker but does not claim a new unsubmitted final cut was durable. Finite MQ grace does not imply cancelable fsync; STOPPED preserves stored
-generation, cut status, original failures and independent cleanup. Remote
-application delivery/quiescence remain unclaimed.
+The C application still uses its own `NAME_MAX` for FILE bodies. The
+[Rust client's layout selection](../../adapters/messenger-api-std/README.md)
+handles mixed producers. SEND uses the bound OPEN principal's configured
+layout and verifies the original signature before admission.
 
 ## Official statistics
 
@@ -149,15 +136,3 @@ updates and signed counter deltas enter only the original bounded statistics
 owner. An admission error fences that owner; uncertain deltas are not replayed
 through a new owner. Its final best-effort processing barrier has a finite native
 cleanup bound and physical close; confirmation is not durable storage.
-
-`try_install_history(&mut pending)` checks the original domain/profile and all
-service preconditions before consuming the source-free History/Restored pair. An installation failure retains both original owners for explicit shutdown and
-join; normal/error exit still performs `finish_history`. Original business,
-final-cut, worker-join, native-close, Resolver, statistics, logger and output
-failures remain distinct retained causes, including concurrent failures. Emergency Drop closes original network owners and joins already admitted worker
-work; it cannot promise an unsubmitted final cut.
-
-At shutdown, `accepted-cut-committed` describes successful final history
-completion, independently of revoked live PILS authority. Explicit volatile mode
-reports no durable commit. Local write completion and normal process exit remain
-separate from remote delivery and remote-effect quiescence.

@@ -1,6 +1,6 @@
 //! Shared normal NAT, NAT-AUTO and NAT-test PROGRAM process entry.
 use super::{Inherited, Settings, scheduled};
-use crate::{manager::Failure, server::Mode};
+use crate::{Failure, server::Mode};
 use gnunet_program_host::{
     logging::Logger,
     policy::Level,
@@ -16,8 +16,10 @@ use std::{
 
 const fn binary(mode: Mode) -> &'static str {
     match mode {
+        #[cfg(feature = "service")]
         Mode::Nat => "gnunet-service-nat",
         Mode::Auto => "gnunet-service-nat-auto",
+        #[cfg(feature = "challenge")]
         Mode::Test => "gnunet-nat-server",
     }
 }
@@ -64,8 +66,7 @@ unsafe fn run(mode: Mode) -> Result<ExitCode, Failure> {
             defaults: Defaults::Native,
         },
         Default::default(), std::env::args_os(), &program::Environment::capture(),
-        &mut logger, &clock,
-        &mut io::stdout().lock(), &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     )?;
     let prepared = match prepared {
         Preparation::Ready(prepared) => *prepared,

@@ -1,14 +1,13 @@
 //! Generate and encode one local P-256 proxy CA with a checked lifetime.
 use crate::{Cause, budget::Budget};
-use base64ct::{Base64, Encoding};
-use gnunet_tls_crypto_host::certificate::P256Key;
+use gnunet_certificate_host::{P256Key, certificate_pem};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, DnValue, IsCa, KeyUsagePurpose,
 };
 use zeroize::Zeroizing;
 
 pub(super) struct Generated {
-    pub certificate: Zeroizing<String>,
+    pub certificate: String,
     pub private_key: Zeroizing<String>,
 }
 pub(super) async fn generate(budget: &Budget) -> Result<Generated, Cause> {
@@ -43,41 +42,13 @@ pub(super) async fn generate(budget: &Budget) -> Result<Generated, Cause> {
     budget.check().await?;
     let certificate = key.self_signed_with(params)?;
     budget.check().await?;
-    let private_der = key.pkcs8()?;
     let generated = Generated {
-        certificate: pem("CERTIFICATE", certificate.der().as_ref())?,
-        private_key: pem("PRIVATE KEY", private_der.as_bytes())?,
+        certificate: certificate_pem(&certificate)?,
+        private_key: key.pkcs8_pem()?,
     };
     if generated.certificate.len() > 16 * 1024 || generated.private_key.len() > 16 * 1024 {
         return Err("generated CA exceeds the local PEM profile".into());
     }
     budget.check().await?;
     Ok(generated)
-}
-
-// Encode only bounded DER using the already-admitted Base64 implementation.
-// Every private DER/Base64/PEM buffer we create has a zeroizing owner.
-fn pem(label: &str, der: &[u8]) -> Result<Zeroizing<String>, Cause> {
-    if der.len() > 16 * 1024 {
-        return Err("generated CA DER exceeds the local profile".into());
-    }
-    let encoded = Zeroizing::new(Base64::encode_string(der));
-    let capacity = encoded
-        .len()
-        .checked_add(encoded.len() / 64)
-        .and_then(|size| size.checked_add(128))
-        .ok_or("CA PEM size overflow")?;
-    let mut pem = Zeroizing::new(String::new());
-    pem.try_reserve_exact(capacity)?;
-    pem.push_str("-----BEGIN ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    for line in encoded.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(line)?);
-        pem.push('\n');
-    }
-    pem.push_str("-----END ");
-    pem.push_str(label);
-    pem.push_str("-----\n");
-    Ok(pem)
 }

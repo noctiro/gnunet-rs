@@ -1,20 +1,16 @@
 //! Source-independent safe-API authority regression; no network or C process.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Regression asserts exact authority results"
-)]
 use core::num::NonZeroUsize;
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_session_crypto::exchange::EcdheSecret;
 use gnunet_tcp_communicator_core::{
-    registry::{Registry, Slot},
+    registry::{NativeAddress, Registry, Slot},
     session::{
         Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Policy, REPLAY_CAPACITY,
         ReplaySlot, ResultKind, Scope, Session, Time,
     },
     wire,
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 struct NoEntropy;
 impl Entropy for NoEntropy {
     fn fill(&mut self, _: &mut [u8]) -> Result<(), Error> {
@@ -25,8 +21,8 @@ impl Entropy for NoEntropy {
 fn linear_admission_rejects_second_constructor_and_foreign_retirement() -> Result<(), Error> {
     let mut scope = Scope::new();
     let mut slots = [Slot::new()];
-    let mut registry = Registry::new(&mut scope, &mut slots, false);
-    let id = registry.accepted(b"tcp-127.0.0.1:80")?;
+    let mut registry = Registry::new(&mut scope, &mut slots);
+    let id = registry.accepted(&NativeAddress::new(([127, 0, 0, 1], 80).into())?)?;
     let key = EddsaPrivateKey::from_seed([1; 32]);
     let ex = EcdheSecret::from_eddsa_seed([1; 32]);
     let identity = Identity::new(&key, &ex)?;

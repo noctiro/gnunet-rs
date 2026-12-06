@@ -2,27 +2,17 @@
 //! Two-buffer C variants map to the same reentrant Rust operation; a returned
 //! value is never overwritten by a later call on this or another thread.
 use crate::logging::base32;
-use gnunet_types::AbsoluteTime;
+pub use gnunet_native::time_text::absolute_time;
+use sha2::{Digest, Sha512};
 use std::{
     io::{self, Write},
     net::{Ipv4Addr, Ipv6Addr},
 };
 
-/// Format `GNUNET_STRINGS_absolute_time_to_string` in the native local calendar.
-///
-/// # Errors
-/// Returns a native calendar or formatting failure.
-pub fn absolute_time(time: AbsoluteTime) -> io::Result<Vec<u8>> {
-    if time == AbsoluteTime::NEVER {
-        return Ok(b"end of time".to_vec());
-    }
-    let seconds = i64::try_from(time.as_micros() / 1_000_000).map_err(io::Error::other)?;
-    crate::native::Calendar::new(seconds, 0, false)?.format(b"%a %b %d %H:%M:%S %Y", 255)
-}
 /// GNUNET_b2s: SHA512 arbitrary bytes, then the first eight Crockford characters.
 #[must_use]
 pub fn bytes_short(bytes: &[u8]) -> Vec<u8> {
-    base32(&gnunet_crypto::hash512(bytes))[..8].to_vec()
+    base32(&Sha512::digest(bytes))[..8].to_vec()
 }
 /// GNUNET_h2s/h2s2: first eight characters of the already-computed hash.
 #[must_use]
@@ -37,7 +27,7 @@ pub fn hash_full(hash: &[u8; 64]) -> Vec<u8> {
 /// GNUNET_p2s/p2s2/e2s/e2s2: hash the complete32-byte public key, then six chars.
 #[must_use]
 pub fn public_key_short(key: &[u8; 32]) -> Vec<u8> {
-    base32(&gnunet_crypto::hash512(key))[..6].to_vec()
+    base32(&Sha512::digest(key))[..6].to_vec()
 }
 /// GNUNET_sh2s: first six encoded characters of a256-bit short hash.
 #[must_use]

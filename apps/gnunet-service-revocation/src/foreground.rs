@@ -152,12 +152,23 @@ fn stats_error(slot: &mut Option<Failure>, reports: &Reporter, error: statistics
 }
 fn stats_progress(reports: &Reporter, progress: statistics::Progress) {
     match progress {
-        statistics::Progress::Written { counter, delta } => reports.debug(
-            "revocation.statistics.written",
-            format_args!("revocation original statistics coordinate={counter} magnitude={delta} locally whole-written"),
+        statistics::Progress::Written { counter, value } => {
+            if let statistics::Value::Delta { amount, .. } = value {
+                let delta = amount.unsigned_abs();
+                reports.debug(
+                    "revocation.statistics.written",
+                    format_args!("revocation original statistics coordinate={counter} magnitude={delta} locally whole-written"),
+                );
+            }
+        }
+        statistics::Progress::Activity => reports.debug(
+            "revocation.statistics.activity",
+            format_args!("revocation original statistics activity"),
         ),
-        statistics::Progress::Activity => reports.debug("revocation.statistics.activity", format_args!("revocation original statistics activity")),
-        statistics::Progress::Closed => reports.debug("revocation.statistics.closed", format_args!("revocation original statistics owner physically closed")),
+        statistics::Progress::Closed => reports.debug(
+            "revocation.statistics.closed",
+            format_args!("revocation original statistics owner physically closed"),
+        ),
     }
 }
 pub(super) async fn run(
@@ -184,17 +195,9 @@ pub(super) async fn run(
     let mut signals = Signals::new(parent, reports.clone())?;
     let mut core = gnunet_core_client_host::Instance::new();
     let setu = gnunet_setu_client_host::Instance::new();
-    let mut stats_id = gnunet_ipc_unix::handle::Instance::new();
-    let (store, loaded) = gnunet_snapshot_host::backend::Store::open(
-        gnunet_snapshot_host::Namespace::Revocation,
+    let mut stats_id = gnunet_statistics_host::handle::Instance::new();
+    let server = Server::open(
         &settings.store,
-        gnunet_snapshot_host::backend::Limits {
-            body_bytes: settings.limits.snapshot_bytes,
-        },
-    )?;
-    let server = Server::recover(
-        store,
-        loaded,
         server::Instances {
             core: &mut core,
             setu: &setu,
@@ -202,13 +205,13 @@ pub(super) async fn run(
         server::Sources {
             core: EndpointSource::live(live.clone(), b"core", resolution.clone()),
             setu: EndpointSource::live(live.clone(), b"setu", resolution.clone()),
-            core_order: settings.core_order,
+            core_order: settings.runtime.core_order,
         },
-        settings.policy,
-        settings.limits,
+        settings.runtime.policy,
+        settings.runtime.limits,
         server::Ports {
-            options: settings.options.clone(),
-            unix: settings.unix,
+            options: settings.runtime.options.clone(),
+            unix: settings.runtime.unix,
             clock: runtime.clone(),
         },
     )?;
@@ -218,8 +221,7 @@ pub(super) async fn run(
         live,
         resolution,
         runtime,
-        server.metrics(),
-        settings.statistics,
+        statistics::configuration(server.metrics(), settings.statistics),
     ) {
         Ok(owner) => Some(owner),
         Err(error) => {
@@ -258,7 +260,7 @@ pub(super) async fn run(
         loop {
             if errors.statistics.is_none()
                 && let Some(stats) = &mut owners.statistics
-                && let Err(error) = stats.refresh(owners.server.metrics())
+                && let Err(error) = stats.refresh(statistics::snapshot(owners.server.metrics()))
             {
                 stats_error(&mut errors.statistics, &reports, error);
             }
@@ -341,7 +343,7 @@ pub(super) async fn run(
                 Ok(Turn::Stop(reason))
                     if stop_at.is_none()
                         && (matches!(reason, Stop::Diagnostic)
-                            || settings.options.shutdown == ShutdownMode::Soft) =>
+                            || settings.runtime.options.shutdown == ShutdownMode::Soft) =>
                 {
                     owners
                         .server
@@ -373,7 +375,10 @@ pub(super) async fn run(
         let result = if outcome.is_err() || resolver_failed {
             stats.abort()
         } else {
-            stats.begin_close(owners.server.metrics(), settings.statistics_grace)
+            stats.begin_close(
+                statistics::snapshot(owners.server.metrics()),
+                settings.statistics_grace,
+            )
         };
         if let Err(error) = result {
             stats_error(&mut errors.statistics, &reports, error);

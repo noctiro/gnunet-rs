@@ -1,0 +1,96 @@
+name: Android native SDK
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  consumer:
+    name: Build the Android SDK and run its Maven consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the Android Rust targets
+        id: android-profile
+        shell: bash
+        run: |
+          targets=$(bash platform/android/tools/build-sdk.sh --rust-targets)
+          printf 'targets=%s\n' "$(paste -sd, - <<< "$targets")" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-rust
+        with:
+          verification: 'true'
+          targets: ${{ steps.android-profile.outputs.targets }}
+      - name: Install the Android native SDK profile
+        shell: bash
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          printf 'JAVA_HOME=%s\n' "$JAVA_HOME" >> "$GITHUB_ENV"
+          printf '%s/bin\n' "$JAVA_HOME" >> "$GITHUB_PATH"
+          logs="$PWD/target/ci/node-sdk-android"
+          mkdir -p "$logs"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          sdk_packages=$(bash platform/android/tools/build-sdk.sh --sdk-packages)
+          mapfile -t packages <<< "$sdk_packages"
+          "$sdkmanager" --install "${packages[@]}" emulator </dev/null 2>&1 | tee "$logs/sdk-install.log"
+      - name: Enable acceleration for the managed Android emulator
+        shell: bash
+        run: |
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: Check image binaries, package the SDK and run its Maven consumer
+        id: sdk
+        shell: bash
+        env:
+          GNUNET_ANDROID_OUTPUT: ${{ github.workspace }}/target/ci/node-sdk-android
+          GNUNET_ANDROID_BUILD_JOBS: ${{ env.CARGO_BUILD_JOBS }}
+        run: |
+          bash platform/android/tools/build-sdk.sh --check-image-products --verify-consumer-runtime
+          publication="$GNUNET_ANDROID_OUTPUT/artifact.json"
+          consumer=$(jq -er '.consumer.path | select(test("^build\\.[A-Za-z0-9]+/consumer/evidence$"))' "$publication")
+          digest=$(jq -er '.consumer.sha256 | select(test("^[0-9a-f]{64}$"))' "$publication")
+          evidence="$GNUNET_ANDROID_OUTPUT/$consumer"
+          checksum=$(sha256sum < "$evidence/consumer.json")
+          test "${checksum%% *}" = "$digest"
+          revision=$(git rev-parse --verify HEAD)
+          jq -e --arg revision "$revision" --slurpfile publication "$publication" '
+            .schema == 2 and .kind == "android-sdk-consumer" and .mode == "runtime"
+            and .runtime.status == "passed"
+            and .source_revision == $revision and .aar_sha256 == $publication[0].sha256
+            and .maven == $publication[0].maven
+          ' "$evidence/consumer.json" >/dev/null
+          printf 'consumer=%s\n' "$evidence" >> "$GITHUB_OUTPUT"
+          printf 'Android consumer receipt SHA-256: `%s`\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-sdk-android
+          path: |
+            target/ci/node-sdk-android/gnunet-node-android.aar
+            target/ci/node-sdk-android/gnunet-node-android-maven.zip
+            target/ci/node-sdk-android/artifact.json
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-sdk-android-consumer
+          path: ${{ steps.sdk.outputs.consumer }}
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: node-sdk-android-logs
+          path: |
+            target/ci/node-sdk-android/*.log
+            target/ci/node-sdk-android/build.*/logs/*.log
+            target/ci/node-sdk-android/build.*/logs/*.libs
+            target/ci/node-sdk-android/build.*/consumer/build/outputs/androidTest-results/managedDevice
+            target/ci/node-sdk-android/build.*/consumer/build/outputs/managed_device_android_test_additional_output
+          if-no-files-found: ignore
+          retention-days: 7

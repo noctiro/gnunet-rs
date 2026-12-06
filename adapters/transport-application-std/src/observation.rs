@@ -5,10 +5,16 @@ pub use gnunet_client_host::EndpointSource;
 use gnunet_client_host::channel::{Channel, ConnectionStep};
 use gnunet_service_runtime::clock::Alarm;
 use gnunet_service_runtime::framing::{
-    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep,
+    Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout,
+    ReceiveStorage,
 };
 use gnunet_types::Error as Fault;
 pub use gnunet_wire::official::transport_monitor::{Request as Query, Response};
+use gnunet_wire::official::{
+    MAX_MESSAGE_SIZE,
+    message_type::{TRANSPORT_LINK_LIST_RESPONSE, TRANSPORT_MONITOR_DATA},
+    transport_monitor::REQUEST_BYTES,
+};
 use std::{
     fmt,
     future::poll_fn,
@@ -18,6 +24,26 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+
+const ALL_PEERS: [u8; 32] = [0; 32];
+
+const fn receive_storage(query: Query) -> ReceiveStorage {
+    const MONITOR: ReceiveStorage =
+        ReceiveStorage::TransferSelected(&[ReceiveLayout::exact(TRANSPORT_MONITOR_DATA)]);
+    const LINKS: ReceiveStorage =
+        ReceiveStorage::TransferSelected(&[ReceiveLayout::exact(TRANSPORT_LINK_LIST_RESPONSE)]);
+    match query {
+        Query::Monitor {
+            peer: ALL_PEERS, ..
+        } => MONITOR,
+        Query::Links {
+            peer: ALL_PEERS,
+            include_unconfirmed: true,
+        } => LINKS,
+        // Filtered rows may vary in size; keep a reusable buffer for them.
+        _ => ReceiveStorage::Reuse,
+    }
+}
 
 /// Original physical source epoch. Its numeric value is diagnostic only.
 #[derive(Clone, Debug)]
@@ -42,11 +68,11 @@ impl Eq for Epoch {}
 /// separately once and are never renewed by connect/retry/restart/progress.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Maximum whole standard frame, including header (40..=65535).
+    /// Maximum whole frame, from the request size to the standard wire maximum.
     pub frame_bytes: usize,
     /// Maximum bytes offered per actual nonblocking syscall.
     pub io_slice_bytes: usize,
-    /// Original connect plus complete40-byte START deadline.
+    /// Original deadline for connecting and writing the complete request.
     pub initial_timeout: Duration,
     /// First positive input byte through classification of that same frame.
     pub input_timeout: Duration,
@@ -54,8 +80,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             initial_timeout: Duration::from_secs(30),
             input_timeout: Duration::from_secs(10),
         }
@@ -63,7 +89,9 @@ impl Default for Limits {
 }
 impl Limits {
     fn framing(self) -> Result<FrameLimits, Error> {
-        if !(40..=65535).contains(&self.frame_bytes) || self.io_slice_bytes == 0 {
+        if !(REQUEST_BYTES..=MAX_MESSAGE_SIZE).contains(&self.frame_bytes)
+            || self.io_slice_bytes == 0
+        {
             return Err(Fault::InvalidInput.into());
         }
         for d in [self.initial_timeout, self.input_timeout] {
@@ -78,7 +106,7 @@ impl Limits {
             frame_bytes: self.frame_bytes,
             ordinary: Budget {
                 frames: 1,
-                bytes: 40,
+                bytes: REQUEST_BYTES,
             },
             reserved: Budget::default(),
             accounting: Accounting::Retained,
@@ -105,7 +133,7 @@ pub struct Loss {
     pub epoch: Option<Epoch>,
     /// Original local cancellation, actual EOF, or native/protocol/clock failure.
     pub cause: Cause,
-    /// Positive actual native bytes of this original40-byte request.
+    /// Positive actual native bytes of this original request.
     pub written: usize,
     /// Whether that complete original request really wrote locally.
     pub request_written: bool,
@@ -175,7 +203,7 @@ pub enum Progress {
         /// Actual error from this failed connection attempt.
         error: io::Error,
     },
-    /// The complete original40-byte query actually wrote locally.
+    /// The complete original query actually wrote locally.
     Written {
         /// Original source that wrote the query.
         epoch: Epoch,
@@ -198,6 +226,19 @@ pub enum Progress {
 struct Origin {
     epoch: u64,
 }
+
+enum FrameDecision {
+    Record,
+    Skip,
+    End,
+}
+
+impl FrameDecision {
+    fn for_row(selected: bool) -> Self {
+        if selected { Self::Record } else { Self::Skip }
+    }
+}
+
 /// A single retained original read-only query/subscription. Dropping an await
 /// future retains this owner's real connection, buffers, bounds and cursors.
 pub struct Client {
@@ -341,12 +382,16 @@ impl Client {
         if !self.request_written {
             return Ok(None);
         }
-        let Some(bytes) = self.channel.framing().and_then(|f| f.frame()) else {
+        let Some(framed) = self.channel.framing_mut() else {
             return Ok(None);
         };
-        let (end, selected) = match (self.query, Response::decode(bytes)?) {
+        let Some(bytes) = framed.frame() else {
+            return Ok(None);
+        };
+        let wire_bytes = bytes.len();
+        let decision = match (self.query, Response::decode(bytes)?) {
             (Query::Monitor { peer, .. }, Response::Monitor(row)) => {
-                (false, peer == [0; 32] || peer == row.peer)
+                FrameDecision::for_row(peer == ALL_PEERS || peer == row.peer)
             }
             (
                 Query::Links {
@@ -354,55 +399,47 @@ impl Client {
                     include_unconfirmed,
                 },
                 Response::Link(row),
-            ) => (
-                false,
-                (peer == [0; 32] || peer == row.target) && (include_unconfirmed || row.confirmed),
+            ) => FrameDecision::for_row(
+                (peer == ALL_PEERS || peer == row.target) && (include_unconfirmed || row.confirmed),
             ),
             (Query::Monitor { one_shot: true, .. }, Response::MonitorEnd)
-            | (Query::Links { .. }, Response::LinksEnd) => (true, true),
+            | (Query::Links { .. }, Response::LinksEnd) => FrameDecision::End,
             _ => return Err(Fault::Malformed.into()),
         };
-        let epoch = self.epoch.clone().ok_or(Fault::StaleGeneration)?;
-        if end {
-            self.channel
-                .framing_mut()
-                .ok_or(Fault::NotReady)?
-                .release_frame();
-            self.input = None;
-            self.input_bytes = 0;
-            self.initial = None;
-            let records = self.records;
-            self.channel.close();
-            self.closed = true;
-            self.complete = true;
-            return Ok(Some(Progress::Complete { epoch, records }));
-        }
-        if !selected {
-            self.channel
-                .framing_mut()
-                .ok_or(Fault::NotReady)?
-                .release_frame();
-            self.input = None;
-            self.input_bytes = 0;
-            return Ok(Some(Progress::Activity));
-        }
-        let next = self.records.checked_add(1).ok_or(Fault::Overflow)?;
-        let mut owned = crate::buffer(bytes.len())?;
-        owned.copy_from_slice(bytes);
-        self.channel
-            .framing_mut()
-            .ok_or(Fault::NotReady)?
-            .release_frame();
+        let epoch = self.epoch.as_ref().ok_or(Fault::StaleGeneration)?;
+        let progress = match decision {
+            FrameDecision::Record => {
+                let ordinal = self.records.checked_add(1).ok_or(Fault::Overflow)?;
+                // The observation can outlive its connection. Never retain more than this row.
+                let frame = framed.try_take_frame(wire_bytes)?.ok_or(Fault::NotReady)?;
+                self.initial = None;
+                self.records = ordinal;
+                self.channel.reset_backoff();
+                Progress::Record(Observation {
+                    epoch: epoch.clone(),
+                    ordinal,
+                    frame,
+                })
+            }
+            FrameDecision::Skip => {
+                framed.release_frame();
+                Progress::Activity
+            }
+            FrameDecision::End => {
+                framed.release_frame();
+                self.initial = None;
+                self.channel.close();
+                self.closed = true;
+                self.complete = true;
+                Progress::Complete {
+                    epoch: epoch.clone(),
+                    records: self.records,
+                }
+            }
+        };
         self.input = None;
         self.input_bytes = 0;
-        self.initial = None;
-        self.records = next;
-        self.channel.reset_backoff();
-        Ok(Some(Progress::Record(Observation {
-            epoch,
-            ordinal: next,
-            frame: OwnedFrame::new(owned),
-        })))
+        Ok(Some(progress))
     }
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
         self.guard(cx)?;
@@ -412,7 +449,10 @@ impl Client {
         }
         self.check()?;
         if self.epoch.is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, receive_storage(self.query))
+            {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                 Poll::Ready(Ok(ConnectionStep::Retry { error, .. })) => {
@@ -423,10 +463,10 @@ impl Client {
                     self.guard(cx)?;
                     self.check()?;
                     let next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
-                    let mut bytes = crate::buffer(40)?;
+                    let mut bytes = crate::buffer(REQUEST_BYTES)?;
                     self.query.encode(&mut bytes)?;
                     let framing = self.channel.framing_mut().ok_or(Fault::NotReady)?;
-                    framing.reserve(40, Class::Ordinary)?;
+                    framing.reserve(REQUEST_BYTES, Class::Ordinary)?;
                     if Instant::now() >= self.overall.bounds().hard()
                         || self
                             .initial

@@ -13,9 +13,12 @@ mod resolver;
 #[cfg(feature = "alloc")]
 mod resource;
 #[cfg(feature = "alloc")]
-pub use credential::{Credential, Principal, Time, issue};
+pub use credential::{Credential, Grant, Principal, Time, issue};
 #[cfg(feature = "alloc")]
-pub use resolver::{Action, Edges, Effect, Instance, Limits, LookupId, Outcome, Query, Record};
+pub use resolver::{
+    Action, Edges, Effect, Instance, Limits, LookupId, Outcome, Query, QueryTarget, Record,
+    Resolution,
+};
 
 #[cfg(all(test, feature = "alloc"))]
 mod tests;

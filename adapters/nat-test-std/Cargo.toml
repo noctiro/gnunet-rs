@@ -7,13 +7,14 @@ license.workspace = true
 
 [features]
 default = []
-program = ["dep:gnunet-service-startup", "dep:gnunet-program-host", "dep:gnunet-resolver-broker"]
+auto-command = ["dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-startup", "tokio/rt"]
+monitor-command = ["dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-startup", "dep:gnunet-nat-host", "tokio/rt"]
 
 [dependencies]
 gnunet-native.workspace = true
-socket2 = { workspace = true, features = ["all"] }
+socket2.workspace = true
 gnunet-nat-client-host.workspace = true
-gnunet-nat-host.workspace = true
+gnunet-nat-host = { workspace = true, features = ["stun"], optional = true }
 gnunet-nat.workspace = true
 gnunet-client-host.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
@@ -22,10 +23,12 @@ gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-config.workspace = true
 gnunet-service-startup = { workspace = true, optional = true }
-gnunet-program-host = { workspace = true, features = ["resolver-broker", "service-runtime"], optional = true }
+gnunet-program-host = { workspace = true, features = ["resolver-broker"], optional = true }
 gnunet-resolver-broker = { workspace = true, optional = true }
-getrandom.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "signal"] }
+tokio = { workspace = true, features = ["net", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "rt"] }
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
 //! Complete local JOIN and KEY transitions after recipient storage is admitted.
 
 use crate::{
-    Api, Error, MemberSession, PublicKey, clock::Span, crypto, domain, native,
+    Api, Error, MemberSession, PublicKey, clock::Span, crypto, domain, ipc,
     records::RecipientRecord,
 };
 use gnunet_types::Error as Fault;
@@ -163,7 +163,7 @@ fn defer_recipient(
     match error {
         Error::Local(Fault::WouldBlock | Fault::Capacity)
         | Error::Domain(domain::Error::Protocol(Fault::WouldBlock | Fault::Capacity))
-        | Error::Native(native::Error::Protocol(Fault::WouldBlock | Fault::Capacity)) => Ok(false),
+        | Error::Native(ipc::Error::Protocol(Fault::WouldBlock | Fault::Capacity)) => Ok(false),
         _ => Err(error),
     }
 }

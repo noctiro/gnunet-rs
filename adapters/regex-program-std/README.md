@@ -3,8 +3,8 @@
 `gnunet-regex-program-host` joins the REGEX IPC server/distributed Core,
 PILS purpose-18 signer, one shared Resolver, the caller's DHT provider and
 an independent bounded official STATISTICS publisher. It is a production library
-entry for a native caller implementing `Factory`. `NativeFactory` supplies the
-bounded DHT client/reader, and `gnunet-service-regex` is the standard
+entry for a native caller implementing `Factory`. `IpcFactory` supplies the
+bounded DHT IPC client, and `gnunet-service-regex` is the standard
 installed entry. No successful dummy backend is supplied.
 
 Node-wide `[PILS] PROFILE` is selected once by normal `Settings` and passed to
@@ -18,7 +18,7 @@ signing-job retirement contracts continue to apply.
 ## Native startup
 
 The process entry is `unsafe fn run<F: Factory>()`; the installed binary selects
-`NativeFactory`. It delegates to the shared
+`IpcFactory`. It delegates to the shared
 [native SERVICE driver](../program-std/README.md#service-startup), preserving
 pre-diagnostic failures and real process exit status. Capture is once-only at
 fresh executable startup. Factory storage/provider creation follows identity,

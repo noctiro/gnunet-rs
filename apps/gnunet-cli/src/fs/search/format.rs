@@ -6,7 +6,6 @@ use gnunet::{
 };
 use std::io::{self, Write};
 
-const ORIGINAL_NAME: u32 = 180;
 const MIME: u32 = 1;
 const EXTENSION: &[u8] = b".gnd";
 const MAX_FORMAT: usize = 4096;
@@ -54,14 +53,16 @@ impl Formats {
             out,
             remaining: MAX_RECORD_OUTPUT,
         };
-        let mut items = record.metadata().iter().map(|owned| owned.item());
+        let items = record.metadata().iter().map(|owned| owned.item());
         let mime = items
             .clone()
             .find_map(|item| (item.kind == MIME).then(|| item.text()).flatten());
         let directory = mime.is_some_and(|mime| mime.eq_ignore_ascii_case(directory::MIME));
-        let name = items
-            .find_map(|item| (item.kind == ORIGINAL_NAME).then(|| item.text()).flatten())
-            .unwrap_or(if directory { b"collection" } else { b"no-name" });
+        let name = directory::filename(items).unwrap_or(if directory {
+            b"collection"
+        } else {
+            b"no-name"
+        });
         let name = &name[..name
             .iter()
             .rposition(|&byte| byte != b'/')
@@ -130,7 +131,7 @@ impl Formats {
             .iter()
             .map(|owned| owned.item())
             .filter_map(|item| {
-                (item.kind != ORIGINAL_NAME)
+                (item.kind != metadata::GNUNET_ORIGINAL_FILENAME)
                     .then(|| item.text().map(|data| (item, data)))
                     .flatten()
             });

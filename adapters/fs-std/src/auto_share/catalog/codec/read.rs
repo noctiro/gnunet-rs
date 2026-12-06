@@ -1,18 +1,20 @@
 use super::{CHECKSUM_BYTES, Recovered};
 use crate::auto_share::catalog::{
-    EntryKind, Error, Limits, MAGIC, MetadataRef, Phase, Reply, TaskRef, Version, component,
-    metadata_relative,
+    EntryKind, Error, Limits, MAGIC, MetadataRef, Phase, Reply, TaskRef, Version,
+    check_wal_reservation, component, metadata_relative,
 };
+use crate::durable::store::ManifestBinding;
 use gnunet_crypto::Hash512State;
 use std::{
     collections::HashSet,
     io::{self, BufReader, Read},
+    num::NonZeroU64,
 };
 
 const READ_BYTES: usize = 8 * 1024;
 const NUMBER_BYTES: usize = size_of::<u64>();
 const VERSION_MIN: usize = 7 * NUMBER_BYTES + 64 + 2;
-const TASK_MIN: usize = 3 * NUMBER_BYTES + 32;
+const TASK_MIN: usize = 2 * NUMBER_BYTES + 32 + 64;
 const METADATA_MIN: usize = 4 * NUMBER_BYTES + 64;
 const REPLY_MIN: usize = 3 * NUMBER_BYTES + 64 + 1;
 
@@ -103,11 +105,14 @@ fn read_rows(
                 .ok_or(Error::Binding("catalog retained quota"))?;
             let uri = fields.blob(65535)?;
             let tasks = read_tasks(fields)?;
-            let metadata = read_metadata(fields, limits)?;
-            let replies = read_replies(fields, tasks.len())?;
             if matches!(phase, Phase::Ready | Phase::Complete) && tasks.is_empty() {
                 return Err(Error::Binding("ready version without original tasks"));
             }
+            if phase == Phase::Ready {
+                check_wal_reservation(&tasks, bytes)?;
+            }
+            let metadata = read_metadata(fields, limits)?;
+            let replies = read_replies(fields, tasks.len())?;
             Ok(Version {
                 id,
                 name,
@@ -143,14 +148,24 @@ fn read_rows(
 }
 
 fn read_tasks(fields: &mut Fields<'_, impl Read>) -> Result<Vec<TaskRef>, Error> {
+    let mut root = true;
     let tasks = fields.rows(4097, TASK_MIN, "task count bound", |fields| {
         let name = fields.blob(255)?;
         component(&name)?;
+        if root != (name == b"content") {
+            return Err(Error::Binding("catalog task order"));
+        }
+        root = false;
+        let manifest = ManifestBinding {
+            task_id: fields.fixed()?,
+            digest: fields.fixed()?,
+        };
+        let wal_capacity =
+            NonZeroU64::new(fields.number()?).ok_or(Error::Binding("zero task WAL capacity"))?;
         Ok(TaskRef {
             name,
-            id: fields.fixed()?,
-            uri: fields.blob(65535)?,
-            target: fields.blob(65535)?,
+            manifest,
+            wal_capacity,
         })
     })?;
     unique(

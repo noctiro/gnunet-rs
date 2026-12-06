@@ -87,7 +87,7 @@ fn queue_setup_and_send_callback_do_not_pump_retained_transmission_jobs() -> Res
     check(engine.jobs.len() == 1 && engine.output.is_empty() && engine.callbacks.is_empty())?;
     engine.routes.set_valid_until(0, 1000);
     engine.set_peer_connected(0, true);
-    engine.enqueue(None, peer, &message(64, 8)?, None, Traffic::Payload)?;
+    engine.enqueue(peer, &message(64, 8)?, None, Traffic::Payload)?;
     check(
         maintain(&mut engine, &owner, &callback(peer, 1)?, 12)? == Some(ReceiveOutcome::Accepted),
     )?;
@@ -118,7 +118,7 @@ fn queue_setup_reserves_its_challenge_before_installing_the_route() -> Result<()
     engine.ensure_peer(other, 10)?;
     let body = message(64, 4)?;
     for _ in 0..engine.limits.messages + engine.limits.control_messages {
-        engine.enqueue(None, other, &body, None, Traffic::Control)?;
+        engine.enqueue(other, &body, None, Traffic::Control)?;
     }
     let setup = queue(peer, 1, 8)?;
     let before = engine.snapshot();
@@ -135,10 +135,51 @@ fn queue_setup_reserves_its_challenge_before_installing_the_route() -> Result<()
             && engine.peers.len() == 2
             && engine.jobs.back().is_some_and(|job| {
                 engine.peers[job.peer_slot].id() == peer
-                    && job.route == Some(engine.routes[0].serial)
+                    && job.traffic.route() == Some(engine.routes[0].serial)
                     && Challenge::decode(&job.message).is_ok()
             }),
     )
+}
+
+#[test]
+fn queue_down_releases_exact_route_work_while_the_sibling_remains_usable() -> Result<(), Error> {
+    let (mut engine, owner) = registered()?;
+    let peer = PeerId([2; 32]);
+    for (id, now) in [(1, 11), (2, 12)] {
+        check(
+            maintain(&mut engine, &owner, &queue(peer, id, 8)?, now)?
+                == Some(ReceiveOutcome::Accepted),
+        )?;
+    }
+    let removed = PendingControl::Challenge(engine.routes[0].serial);
+    let sibling = PendingControl::Challenge(engine.routes[1].serial);
+    engine.routes.set_valid_until(1, 1000);
+    engine.set_peer_connected(0, true);
+    let flow = Flow {
+        sequence: 0,
+        inbound_window: p2p::DEFAULT_WINDOW,
+        outbound_sent: 0,
+        outbound_window: p2p::DEFAULT_WINDOW,
+        sender_time: 1,
+        rtt: 0,
+        sync_ready: false,
+    };
+    engine.enqueue(peer, &flow.encode(), None, Traffic::Flow)?;
+    let released = engine.jobs[0].charge();
+    let before = engine.buffered_bytes();
+    let room_after = engine.limits.bytes + engine.limits.control_bytes - before + released;
+    check(!engine.control_room(room_after))?;
+
+    let down = gnunet_wire::official::communicator::Request::QueueDown(1, peer.0);
+    let mut bytes = [0; 40];
+    down.encode(&mut bytes)?;
+    check(maintain(&mut engine, &owner, &bytes, 13)? == Some(ReceiveOutcome::Accepted))?;
+    check(engine.control_room(room_after) && !engine.jobs.has_control(removed))?;
+    check(engine.jobs.has_control(sibling) && engine.jobs.has_control(PendingControl::Flow(0)))?;
+
+    engine.pump(13, &mut FixedEntropy, false)?;
+    check(engine.jobs.is_empty() && engine.routes.len() == 1 && engine.routes[0].inflight == 2)?;
+    check(engine.peers[0].is_connected() && engine.buffered_bytes() == 0)
 }
 
 #[test]
@@ -285,10 +326,6 @@ fn start_core(engine: &mut Engine) -> Result<ClientId, Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Unit-test assertions report invariant failures while Result propagates fixture errors"
-)]
 fn output_pressure_retains_the_whole_liveness_notification() -> Result<(), Error> {
     let (mut engine, owner) = registered()?;
     let peer = PeerId([2; 32]);
@@ -353,10 +390,6 @@ fn output_pressure_retains_the_whole_liveness_notification() -> Result<(), Error
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Unit-test assertions report invariant failures while Result propagates fixture errors"
-)]
 fn output_pressure_retains_expired_send_credit() -> Result<(), Error> {
     let (mut engine, owner) = registered()?;
     let peer = PeerId([2; 32]);
@@ -365,13 +398,7 @@ fn output_pressure_retains_expired_send_credit() -> Result<(), Error> {
     engine.routes.set_valid_until(0, u64::MAX);
     engine.set_peer_connected(0, true);
     engine.peers[0].flow_next = u64::MAX;
-    engine.enqueue(
-        None,
-        peer,
-        &message(64, 8)?,
-        Some(core.clone()),
-        Traffic::Payload,
-    )?;
+    engine.enqueue(peer, &message(64, 8)?, Some(core.clone()), Traffic::Payload)?;
     let id = engine.jobs[0].id;
     let expires = engine.jobs[0].expires;
     engine.peers[0].last_inbound = expires;
@@ -580,6 +607,61 @@ fn malformed_remote(maintenance: bool, body: &[u8]) -> Result<(u64, Option<Remot
 }
 
 #[test]
+fn expired_held_dv_retains_original_flow_debt_until_ack_fits() -> Result<(), Error> {
+    use gnunet_wire::official::communicator::Response;
+
+    let (mut engine, owner) = registered()?;
+    let peer = PeerId([2; 32]);
+    let _setup = maintain(&mut engine, &owner, &queue(peer, 1, 0)?, 10)?;
+    let source = engine.dv_attach_source(NoSigning.identity())?;
+    let body = message(crate::dv::BOX_TYPE, 4)?;
+    let bytes = incoming(peer, &body)?;
+    // The route is not yet validated, so the original waits in Held.
+    check(
+        engine.receive_dv_maintenance_at(
+            dv_bridge::NativeInput {
+                source: &source,
+                owner: &owner,
+                frame: bytes.as_slice().into(),
+                until: MonoInstant(20),
+                absolute_until: times(20).absolute(),
+            },
+            times(11),
+            &mut NoSigning,
+            &mut FixedEntropy,
+        )? == Some(ReceiveOutcome::Accepted),
+    )?;
+    check(engine.held.len() == 1 && engine.dv_inbox().is_none())?;
+    let charge = engine.held.front().ok_or(Error::NotFound)?.message.charge();
+    let buffered = engine.buffered_other;
+    for _ in 0..engine.limits.messages + engine.limits.control_messages {
+        engine.emit(owner.clone(), message(99, 4)?)?;
+    }
+
+    engine.time_at(times(20))?;
+    check(engine.pump_held() == Err(Error::Capacity))?;
+    check(engine.buffered_other == buffered && engine.dv_source_debts(&source) == 1)?;
+    check(
+        engine
+            .held
+            .front()
+            .is_some_and(|held| held.message.bytes() == body),
+    )?;
+
+    check(engine.output().is_some())?;
+    engine.pump_held()?;
+    check(engine.buffered_other == buffered - charge && engine.dv_source_debts(&source) == 0)?;
+    let Some(Output::Frame { client, bytes }) = engine.output.pop_back() else {
+        return Err(Error::NotFound);
+    };
+    check(client == owner && bytes[..8] == [0, 48, 4, 179, 0, 0, 0, 0])?;
+    check(Response::decode(&bytes)? == Response::Received([7; 8], peer.0))?;
+    let remaining = engine.output.len();
+    engine.pump_held()?;
+    check(engine.output.len() == remaining)
+}
+
+#[test]
 fn malformed_remote_reliable_envelopes_keep_original_drop_and_fc_semantics() -> Result<(), Error> {
     let short = message(1216, 4)?;
     let mut nested = message(1216, 28)?;
@@ -597,7 +679,7 @@ fn malformed_remote_reliable_envelopes_keep_original_drop_and_fc_semantics() -> 
 #[test]
 fn validation_cannot_use_control_slots_above_the_ordinary_output_limit() -> Result<(), Error> {
     let (mut engine, owner) = registered()?;
-    let remote = gnunet_crypto::EddsaPrivateKey::from_seed([2; 32]);
+    let remote = gnunet_eddsa::EddsaPrivateKey::from_seed([2; 32]);
     let peer = PeerId(*remote.public_key().as_bytes());
     let _setup = maintain(&mut engine, &owner, &queue(peer, 1, 1)?, 10)?;
     let validity = 1_000_000;

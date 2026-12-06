@@ -1,6 +1,6 @@
 //! Actual monitor -> prepared tasks -> original DATASTORE/FS results -> catalog.
 use super::{
-    Error, Event, Limits, Options, Stop,
+    Error, Event, Limits, Location, Options, Stop,
     catalog::{Catalog, Phase, Reply},
     scan::{Entry, Snapshot},
     worker::{Group, Load, NamedTask, Prepare, Worker},
@@ -193,7 +193,7 @@ impl Owner {
         stop: Stop,
     ) -> Result<Self, Error> {
         Self::open_with_metadata(
-            directory,
+            Location::Inline(directory),
             fs,
             datastore,
             options,
@@ -202,10 +202,13 @@ impl Owner {
             crate::extraction::MetadataSettings::default(),
         )
     }
-    /// Same original coordinator with a pure owned metadata configuration. No
-    /// native provider exists until actual preparation inside the file worker.
+    /// Open the selected state and configure metadata for subsequent preparation.
+    /// External state must already be initialized for the watched directory.
+    ///
+    /// # Errors
+    /// Refuses invalid limits, mismatched service clocks, or unavailable state.
     pub fn open_with_metadata(
-        directory: &Path,
+        location: Location<'_>,
         fs: EndpointSource,
         datastore: EndpointSource,
         options: Options,
@@ -231,7 +234,7 @@ impl Owner {
         stable
             .try_reserve_exact(limits.entries)
             .map_err(|_| Error::Binding("auto-share observation capacity"))?;
-        let catalog = Catalog::open(directory, limits)?;
+        let catalog = Catalog::open(location, limits)?;
         let worker = Worker::new(stop.clone())?;
         Ok(Self {
             catalog,
@@ -334,6 +337,7 @@ impl Owner {
         observe: &mut impl FnMut(Event<'_>),
     ) -> Result<(), Error> {
         self.catalog.check_live()?;
+        self.catalog.require_durable_names()?;
         // A durable Preparing record precedes any native authorization. After restart
         // it is abandoned, never relabeled published or reused as a fresh path/version.
         let mut abandoned = Vec::new();
@@ -365,49 +369,42 @@ impl Owner {
             if self.stop.requested() {
                 return Ok(());
             }
-            let path = self.catalog.path(id);
-            match std::fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if self.catalog.version(id)?.phase == Phase::Complete {
-                        self.catalog.phase(id, Phase::Blocked, Vec::new())?;
-                    } else {
-                        self.catalog.account(id, 0)?;
-                    }
+            let directory = if self.catalog.version(id)?.phase == Phase::Complete {
+                let name = self.catalog.version(id)?.name.clone();
+                let Some(group) = self
+                    .load_or_fence(lease, id, &name, report, observe)
+                    .await?
+                else {
+                    continue;
+                };
+                if group
+                    .tasks
+                    .iter()
+                    .any(|t| t.phase != PublishPhase::Complete || t.uncertain)
+                {
+                    self.catalog.phase(id, Phase::Blocked, Vec::new())?;
+                    report.blocked = report.blocked.saturating_add(1);
+                    observe(Event::Blocked {
+                        version: id,
+                        path: &name,
+                        reason: "complete catalog lost original completed task states",
+                    });
+                    continue;
                 }
-                Err(error) => return Err(error.into()),
-                Ok(_) => {
-                    if self.catalog.version(id)?.phase == Phase::Complete {
-                        let name = self.catalog.version(id)?.name.clone();
-                        let Some(group) = self
-                            .load_or_fence(lease, id, &name, report, observe)
-                            .await?
-                        else {
-                            continue;
-                        };
-                        if group
-                            .tasks
-                            .iter()
-                            .any(|t| t.phase != PublishPhase::Complete || t.uncertain)
-                        {
-                            self.catalog.phase(id, Phase::Blocked, Vec::new())?;
-                            report.blocked = report.blocked.saturating_add(1);
-                            observe(Event::Blocked {
-                                version: id,
-                                path: &name,
-                                reason: "complete catalog lost original completed task states",
-                            });
-                            continue;
-                        }
-                    }
-                    let sizing = self.worker.size(path, self.limits);
-                    match lease.during(&self.stop, sizing).await {
-                        Ok(bytes) => self.catalog.account(id, bytes)?,
-                        Err(Error::Scan(super::ScanError::Stopped)) if self.stop.requested() => {
-                            return Ok(());
-                        }
-                        Err(error) => return Err(error),
-                    }
+                group.directory
+            } else if let Some(directory) = self.catalog.open_version(id)? {
+                directory
+            } else {
+                self.catalog.account(id, 0)?;
+                continue;
+            };
+            let sizing = self.worker.size(directory.clone(), self.limits);
+            match lease.during(&self.stop, sizing).await {
+                Ok(bytes) => self.catalog.account_directory(&directory, bytes)?,
+                Err(Error::Scan(super::ScanError::Stopped)) if self.stop.requested() => {
+                    return Ok(());
                 }
+                Err(error) => return Err(error),
             }
         }
         loop {
@@ -415,11 +412,7 @@ impl Owner {
                 return Ok(());
             }
             let began = Instant::now();
-            let scan = self.worker.scan(
-                self.catalog.root().to_path_buf(),
-                self.catalog.root_id,
-                self.limits.scan,
-            );
+            let scan = self.worker.scan(self.catalog.watch(), self.limits.scan);
             let snapshot = lease.during(&self.stop, scan).await;
             let stopped = self.stop.requested();
             let snapshot = match snapshot {
@@ -430,6 +423,7 @@ impl Owner {
             };
             let snapshot = match snapshot {
                 Ok(s) => s,
+                Err(error @ Error::Scan(super::ScanError::StateOverlap)) => return Err(error),
                 Err(error) => {
                     report.failures = report.failures.saturating_add(1);
                     observe(Event::Failed {
@@ -594,7 +588,8 @@ impl Owner {
             };
             (id, group)
         } else {
-            let id = self.catalog.reserve(entry)?;
+            let reserved = self.catalog.reserve(entry)?;
+            let id = reserved.id();
             let sample = self.clock.sample()?.now;
             let expiration = super::expiration(sample.as_micros(), self.options.content_lifetime)?;
             let blocks = crate::network::BlockOptions {
@@ -610,10 +605,10 @@ impl Owner {
             policy.metadata.creation_time = (!self.options.disable_creation_time)
                 .then_some(AbsoluteTime::from_micros(sample.as_micros()));
             let prepared = self.worker.prepare(Prepare {
-                root: self.catalog.root().to_path_buf(),
-                root_id: self.catalog.root_id,
+                watch: self.catalog.watch(),
                 entry: entry.clone(),
-                group: self.catalog.path(id),
+                group_path: self.catalog.path(id),
+                group: reserved.clone(),
                 blocks,
                 policy,
                 metadata: self.metadata.clone(),
@@ -629,6 +624,11 @@ impl Owner {
             };
             let group = match result {
                 Ok(g) => g,
+                Err(
+                    error @ (Error::Durability(_) | Error::Scan(super::ScanError::StateOverlap)),
+                ) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     report.failures = report.failures.saturating_add(1);
                     observe(Event::Failed {
@@ -643,10 +643,12 @@ impl Owner {
                         });
                     }
                     if !self.stop.requested() {
-                        let sizing = self.worker.size(self.catalog.path(id), self.limits);
+                        let sizing = self.worker.size(reserved.clone(), self.limits);
                         match lease.during(&self.stop, sizing).await {
                             Ok(bytes) => {
-                                if let Err(cleanup) = self.catalog.account(id, bytes) {
+                                if let Err(cleanup) =
+                                    self.catalog.account_directory(&reserved, bytes)
+                                {
                                     return Err(Error::WithCleanup {
                                         original: Box::new(error),
                                         cleanup: Box::new(cleanup),
@@ -674,7 +676,7 @@ impl Owner {
                 tasks.push(t.binding.clone());
             }
             self.catalog.prepared(
-                id,
+                &group.directory,
                 tasks,
                 group.metadata.clone(),
                 group.uri.clone(),
@@ -712,12 +714,13 @@ impl Owner {
         let mut alarm = std::pin::pin!(tokio::time::sleep_until(hard));
         let mut expired = false;
         let mut buffers = Buffers::new();
+        let directory = group.directory;
         let mut tasks = VecDeque::from(group.tasks);
         for index in 0..tasks.len() {
             if self.stop.requested() || expired || Instant::now() >= hard {
                 return Ok(());
             }
-            self.catalog.check_live()?;
+            self.catalog.check_version(&directory)?;
             let task = tasks
                 .pop_front()
                 .ok_or(Error::Binding("missing locked task"))?;
@@ -737,7 +740,8 @@ impl Owner {
             if self.stop.requested() || Instant::now() >= hard {
                 return Ok(());
             }
-            self.catalog.check_live()?;
+            self.catalog.check_version(&directory)?;
+            self.catalog.require_durable_names()?;
             let status = original.status();
             if uncertain(status) {
                 self.catalog.phase(id, Phase::Blocked, Vec::new())?;
@@ -832,9 +836,10 @@ impl Owner {
                     return Ok(());
                 }
             }
-            tasks.push_back(NamedTask::park(task.binding, original));
+            tasks.push_back(NamedTask::park(task.binding, original)?);
         }
         // Keep every original lock until the state of the whole group is committed.
+        self.catalog.check_version(&directory)?;
         self.catalog.phase(id, Phase::Complete, Vec::new())?;
         drop(tasks);
         let v = self.catalog.version(id)?;
@@ -845,10 +850,10 @@ impl Owner {
             uri: &v.uri,
         });
         if !self.stop.requested() {
-            let size = self.worker.size(self.catalog.path(id), self.limits);
+            let size = self.worker.size(directory.clone(), self.limits);
             let answer = lease.during(&self.stop, size).await;
             match answer {
-                Ok(bytes) => self.catalog.account(id, bytes)?,
+                Ok(bytes) => self.catalog.account_directory(&directory, bytes)?,
                 Err(Error::Scan(super::ScanError::Stopped)) if self.stop.requested() => {}
                 Err(error) => return Err(error),
             }
@@ -864,18 +869,33 @@ impl Owner {
         observe: &mut impl FnMut(Event<'_>),
     ) -> Result<Option<Group>, Error> {
         self.catalog.check_live()?;
+        let directory = match self.catalog.open_version(id) {
+            Ok(Some(directory)) => directory,
+            result => {
+                let error = result
+                    .err()
+                    .unwrap_or(Error::Binding("original version directory is missing"));
+                self.fence_load(id, name, report, observe, error)?;
+                return Ok(None);
+            }
+        };
         let version = self.catalog.version(id)?;
         let request = Load {
-            path: self.catalog.path(id),
+            directory,
             tasks: version.tasks.clone(),
             metadata: version.metadata.clone(),
             uri: version.uri.clone(),
             bytes: version.charged,
             limits: self.limits,
         };
-        match lease.during(&self.stop, self.worker.load(request)).await {
+        let group = lease.during(&self.stop, self.worker.load(request)).await;
+        match group.and_then(|group| {
+            self.catalog.check_version(&group.directory)?;
+            Ok(group)
+        }) {
             Ok(group) => Ok(Some(group)),
             Err(Error::Scan(super::ScanError::Stopped)) if self.stop.requested() => Ok(None),
+            Err(error @ Error::Durability(_)) => Err(error),
             Err(original) => {
                 self.fence_load(id, name, report, observe, original)?;
                 Ok(None)
@@ -1015,22 +1035,11 @@ fn pure_worker_stop(error: &Error) -> bool {
     }
 }
 fn pure_plan_stop(error: &publication::plan::Error) -> bool {
-    match error {
-        publication::plan::Error::Host(crate::Error::Cancelled) => true,
-        publication::plan::Error::Extraction(error) => pure_extraction_stop(error),
-        _ => false,
-    }
-}
-fn pure_extraction_stop(error: &crate::extraction::Error) -> bool {
-    match error {
-        crate::extraction::Error::Cancelled => true,
-        crate::extraction::Error::Extractor(failure)
-            if failure.cleanup.is_none() && failure.restore.is_none() =>
-        {
-            matches!(&failure.cause, gnunet_extractor_host::Cause::Caller(original) if pure_extraction_stop(original))
-        }
-        _ => false,
-    }
+    matches!(
+        error,
+        publication::plan::Error::Host(crate::Error::Cancelled)
+            | publication::plan::Error::MetadataCancelled(_)
+    )
 }
 pub(super) fn uncertain(status: publication::Status) -> bool {
     status.fenced

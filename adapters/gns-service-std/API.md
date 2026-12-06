@@ -51,9 +51,9 @@ still needs reply encoding/whole write on its original client connection.
 Source review and later static compilation are not
 runtime recovery or mixed-node interoperability acceptance.
 
-## Native IPC providers
+## Dependency providers
 
-`native::NativeProvider` adds the standard NAMECACHE, REVOCATION and DHT
+`dependencies::Backend` adds the standard NAMECACHE, REVOCATION and DHT
 clients. It requires an auxiliary `Provider` for DNS, system resolution and
 symbolic service mappings.
 
@@ -105,7 +105,7 @@ starting the next native step. That observation is still not GET completion.
 
 `auxiliary::Auxiliary` composes DNS-only recursion, shared Resolver forward
 subscriptions, and a protocol and service registry. The standard GNS service
-uses this auxiliary as part of `native::NativeProvider` under its existing
+uses this auxiliary as part of `dependencies::Backend` under its existing
 manager, clock, and Resolver broker.
 
 System redirection uses the original foreground `Context::ip_get`/`Query` and
@@ -185,8 +185,8 @@ verifier supports RSA/SHA-1, RSA/SHA-256, RSA/SHA-512, ECDSA/P-256,
 ECDSA/P-384 and Ed25519. RSA accepts 1024- to 8192-bit moduli and checks the
 complete PKCS#1 v1.5 encoding. Ed25519 rejects noncanonical encodings and
 small-order points. DS supports SHA-1, SHA-256 and SHA-384. NSEC3 uses bounded
-SHA-1. The interoperability limits for co-located security records are tracked
-in [implementation status](../../IMPLEMENTATION_STATUS.md).
+SHA-1. See the [upstream GNS2DNS limit](../../IMPLEMENTATION_STATUS.md#known-limits)
+for co-located security records.
 
 Standalone DNS QTYPE=RRSIG remains explicitly `Unsupported` in this
 required-security interface. [RFC 4035 section 2.2](https://www.rfc-editor.org/rfc/rfc4035.html#section-2.2)
@@ -223,7 +223,7 @@ immutable wire frame, which keeps the call slot until its last byte is written
 or the stream retires. The native guard indexes partial input, prepared replies
 and queued output, including a reply behind a partially written head.
 
-`native::diagnostics` consumes owned causes/reports into static diagnostics. It
+`dependencies::diagnostics` consumes owned causes/reports into static diagnostics. It
 erases only borrowed token authority into diagnostic serials; no static token,
 completion or cancellation authority is reconstructed. Whole service completion
 still requires the frontend's local Stopped plus separate original shared
@@ -236,17 +236,50 @@ selected Reporter and unconditional original-owner cleanup. It consumes the
 separately implemented validating DNS factory rather than a placeholder security
 success. Source construction/static checks do not constitute runtime acceptance.
 
+## Expiry checkpoint
+
+`Manager::new_with_expiry_checkpoint` restores the resolver's exact signed
+content witnesses before admitting a query. Updates share a bounded table and
+one [snapshot worker](../snapshot-std/README.md). A direct path has an existing,
+durable parent. `Manager::new_with_managed_expiry_checkpoint` prepares a managed
+path below a configured root. If the root's parent qualifies as a service
+namespace, the manager can create the root and synchronize its name on every
+open. Otherwise the root must already be provisioned. Either form refuses
+startup if a required native naming barrier cannot be established.
+The worker batches observations and
+checks the original write receipt before releasing dependent results or starting
+dependent cache inserts. Unrelated queries proceed while writes are pending.
+Checkpoint waits keep the original deadlines and are cancellable. Witnesses
+used by a query stay in the table until the manager hands off the result or
+discards it. A collision with a protected witness fails the affected operation.
+An optional refresh refuses a selected frame if its required witness was
+evicted before the cache write starts.
+
+A write failure reports its original cause in `ExpiryCheckpointFailed` and
+stops further commits. Work that needs an uncommitted witness fails with
+`Storage`. The official GNS IPC reply has no failure field and encodes this
+as zero records; DNS interception reports `SERVFAIL`. Orderly shutdown drains
+any final cut and joins the worker. This protects retained evidence across
+process restart. Power loss recovery depends on the filesystem and directory
+sync support; an accepted native barrier is not a guarantee about device caches.
+The checkpoint shares no files with NAMECACHE or the publisher nonce ledger.
+
 ## Background cache refresh
 
-`Manager::new_with_refresh` adds an independent near-expiry cache refresh owner. It never retains or completes an old caller QueryId/EffectId. A single optional
-pure hint feeds a preallocated table (default8, configurable through64), deduped
-by original query key including active retirement. Its native hard is fixed in
-the native-only guard before the next canonical sample; one new default30-second bound
-covers the original DHT GET, retirement and at most one NAMECACHE
-update. Canonical expiry is anchored at the authenticated cache receipt that
-created the hint; delayed consumption cannot obtain a fresh complete budget. Existing Provider Remote/CachePut effects reuse the same clients,
-clock and Resolver. A dropped wait, reconnect or phase transition never renews
-that budget. Only the old GET's Close::Closed permits cache admission.
+`Manager::new_with_refresh` enables background refresh of cache entries near
+expiry. One pending hint feeds a bounded table (8 jobs by default, up to 64),
+deduplicated by query key through retirement. Each refresh has its own identity.
+`RefreshProvider` admits only a borrowed DHT key or signed NAMECACHE frame and
+returns a separate operation type. The native provider uses the same drivers
+and token lifecycle as foreground effects, with no REVOCATION or auxiliary
+owner in a refresh row. The original DHT GET, its
+retirement and at most one NAMECACHE update share one budget (30 seconds by
+default). The canonical deadline starts at the authenticated cache receipt;
+the native deadline is set before the next canonical clock sample. Waiting,
+reconnecting and switching phases preserve both deadlines. The cache write
+can start only after `Close::Closed` on the original GET. If the deadline
+passes while the GET is closing, the candidate is released and the GET is
+retained until close is confirmed.
 
 A candidate must be correctly bound, signed, decrypted, fully record-framed and
 strictly later than the original authenticated expiration. Candidate work is
@@ -287,5 +320,4 @@ provider. Immediate escalation preserves an already queued source loss.
 Packet preparation reuses bounded shared DNS/IDNA codecs and GNS outcomes;
 local queue admission/full-write facts are not remote DNS delivery or DNSSEC
 verification. Native packet and privilege constraints are documented by the
-[DNS host](../dns-service-std/README.md); pending platform qualification is tracked
-in [Implementation status](../../IMPLEMENTATION_STATUS.md).
+[DNS host](../dns-service-std/README.md).

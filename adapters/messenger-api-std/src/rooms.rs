@@ -25,14 +25,14 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     fn room_source(
         &mut self,
         key: Hash,
-    ) -> Result<(usize, Room<'a>, Source<'a>, native::Epoch<'a>), Error> {
+    ) -> Result<(usize, Room<'a>, Source<'a>, ipc::Epoch<'a>), Error> {
         self.room_source_as(key, self.selected)
     }
     pub(crate) fn room_source_as(
         &mut self,
         key: Hash,
         identity: Identity,
-    ) -> Result<(usize, Room<'a>, Source<'a>, native::Epoch<'a>), Error> {
+    ) -> Result<(usize, Room<'a>, Source<'a>, ipc::Epoch<'a>), Error> {
         if !self.ready() || self.changing.is_some() {
             return Err(Fault::NotReady.into());
         }
@@ -179,7 +179,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     pub(crate) fn sending(
         &self,
         room: Room<'a>,
-    ) -> Result<(usize, Source<'a>, native::Epoch<'a>, MemberSession<'a>), Error> {
+    ) -> Result<(usize, Source<'a>, ipc::Epoch<'a>, MemberSession<'a>), Error> {
         let (i, source, epoch) = self.live_source(room)?;
         self.frontier_clear(room)?;
         if !matches!(self.core.phase(room)?, RoomPhase::Open | RoomPhase::Entered) {
@@ -235,18 +235,9 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         let (_, source, epoch, member) = self.sending(room)?;
         self.subscription_capacity(room, body)?;
         let operation = if crypto::message::permits_private(body.kind()) {
-            let (encrypted, rest) = self.buffers.split_first_mut().ok_or(Fault::Conflict)?;
-            let scratch = rest.first_mut().ok_or(Fault::Conflict)?;
-            match self.core.prepare_secret(
-                source,
-                member,
-                body,
-                encrypted,
-                scratch,
-                &mut self.entropy,
-                now,
-                span.logical,
-            ) {
+            let payload = ShortLayout::same(self.core.local_profile());
+            let composer = self.core.compose_send(source, member, now, span.logical)?;
+            match composer.secret(body, payload, &mut self.entropy) {
                 Ok(op) => op,
                 Err(domain::Error::Protocol(Fault::NotReady))
                     if self.core.room_capabilities(room)?.is_public() =>
@@ -317,8 +308,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             )?
             .message())
     }
-    /// Real HPKE private send to an actual advertised member session. Scratch
-    /// and entropy belong to this bounded owner; no recipient key is invented.
+    /// HPKE private send to an active member's advertised key.
     pub fn send_private(
         &mut self,
         room: Room<'a>,
@@ -391,20 +381,10 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         self.next_job
             .checked_add(needed as u64)
             .ok_or(Fault::Overflow)?;
-        let (encrypted, rest) = self.buffers.split_first_mut().ok_or(Fault::Conflict)?;
-        let scratch = rest.first_mut().ok_or(Fault::Conflict)?;
-        let message = self.core.prepare_private_profiled(
-            source,
-            member,
-            recipient,
-            body,
-            payload,
-            encrypted,
-            scratch,
-            &mut self.entropy,
-            now,
-            span.logical,
-        )?;
+        let message = self
+            .core
+            .compose_send(source, member, now, span.logical)?
+            .private(recipient, body, payload, &mut self.entropy)?;
         self.record_job(room, source, epoch, message, span, Intent::User)?;
         let original_layout = domain::ClientLayout {
             original: domain::OriginalLayout::same(self.core.local_profile()),
@@ -434,30 +414,21 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                 .find_map(|(b, _)| (b.operation() == message).then_some(*b.message()))
                 .ok_or(Fault::StaleGeneration)?;
             let recipient_public = *self.core.member_public(recipient)?;
-            let buffer = self.buffers.first_mut().ok_or(Fault::Conflict)?;
-            buffer.encode_transcript(
-                &original,
-                wire::PublicKey::new(&recipient_public)?,
-                body,
-                payload.body,
-            )?;
-            let owned = domain::OwnedBytes::copy_from(buffer.expose());
-            buffer.clear();
-            let owned = owned?;
-            let typed = Body::decode(Kind::TRANSCRIPT, owned.expose(), self.core.local_profile())?;
-            let (encrypted, rest) = self.buffers.split_first_mut().ok_or(Fault::Conflict)?;
-            let scratch = rest.first_mut().ok_or(Fault::Conflict)?;
-            let operation = self.core.prepare_private(
-                source,
-                member,
-                member,
-                typed,
-                encrypted,
-                scratch,
-                &mut self.entropy,
-                now,
-                span.logical,
-            )?;
+            let core = &mut self.core;
+            let entropy = &mut self.entropy;
+            let operation = self.workspace.with_cleared_scratch(|input| {
+                input.encode_transcript(
+                    &original,
+                    wire::PublicKey::new(&recipient_public)?,
+                    body,
+                    payload.body,
+                )?;
+                let profile = core.local_profile();
+                let typed = Body::decode(Kind::TRANSCRIPT, input.expose(), profile)?;
+                Ok(core
+                    .compose_send(source, member, now, span.logical)?
+                    .private(member, typed, ShortLayout::same(profile), entropy)?)
+            })?;
             self.record_job(room, source, epoch, operation, span, Intent::Transcript)?;
             self.leases
                 .iter_mut()
@@ -517,19 +488,10 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         }
         let (now, span) = self.admission(timeout)?;
         let (_, source, epoch, member) = self.sending(room)?;
-        let (encrypted, rest) = self.buffers.split_first_mut().ok_or(Fault::Conflict)?;
-        let scratch = rest.first_mut().ok_or(Fault::Conflict)?;
-        let operation = self.core.prepare_secret_profiled(
-            source,
-            member,
-            body,
-            payload,
-            encrypted,
-            scratch,
-            &mut self.entropy,
-            now,
-            span.logical,
-        )?;
+        let operation = self
+            .core
+            .compose_send(source, member, now, span.logical)?
+            .secret(body, payload, &mut self.entropy)?;
         self.record_job(room, source, epoch, operation, span, Intent::User)?;
         self.leases
             .iter_mut()

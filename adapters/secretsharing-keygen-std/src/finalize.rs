@@ -18,30 +18,30 @@ use tokio::time::Instant;
 
 /// Exact original dealer disposition after the real Round2 source closed.
 /// Rejected packets are not contributions and cannot mutate an accepted owner.
-pub enum Disposition<'id> {
+pub enum Disposition {
     /// No locally validated contribution was received for this original index.
     Missing,
     /// The local value checked, but some original recipients lacked Round1 keys.
     /// This contribution is excluded without shrinking the original roster.
     Incomplete {
         /// Actual original remote observation or local signing/insertion evidence.
-        evidence: ContributionEvidence<'id>,
+        evidence: ContributionEvidence,
         /// Actual completed original-recipient equation checks.
         equation_checks: usize,
         /// Exact original recipient indices without checked keys.
         missing: Vec<u16>,
     },
     /// All original recipients checked under their original Round1 keys.
-    Accepted(ContributionEvidence<'id>),
+    Accepted(ContributionEvidence),
 }
 
 #[expect(
     clippy::large_enum_variant,
     reason = "Move each unique arithmetic owner between inline stages without a new heap allocation"
 )]
-enum State<'id> {
+enum State {
     Selecting {
-        candidates: Vec<Option<LocalContribution<'id>>>,
+        candidates: Vec<Option<LocalContribution>>,
         contributions: Vec<AggregateContribution>,
         at: usize,
         coefficient_bytes: usize,
@@ -54,26 +54,26 @@ enum State<'id> {
 /// Caller-polled generation finalization. Its only constructor consumes the
 /// closed-source Round2 type; a boolean or a caller-selected list cannot stand
 /// in for real525. Original scalar owners are moved, never cloned.
-pub struct Finalization<'id> {
+pub struct Finalization {
     source: Option<ClosedSource>,
     session: [u8; 64],
     roster: Vec<[u8; 32]>,
     local: usize,
     threshold: usize,
-    dispositions: Vec<Disposition<'id>>,
+    dispositions: Vec<Disposition>,
     clock: Arc<dyn RuntimeClock>,
     bounds: Bounds,
     deadline: u64,
     math: math::Limits,
     maximum_bytes: usize,
-    state: State<'id>,
+    state: State,
 }
-impl<'id> Finalization<'id> {
+impl Finalization {
     /// Release unused Round1 polynomial/Paillier private material before making
     /// any new selection allocations. The requested and actual Vec capacities
     /// are preflighted against one enclosing reservation.
     pub fn new(
-        transcript: LocalTranscript<'id>,
+        transcript: LocalTranscript,
         math: math::Limits,
         maximum_bytes: usize,
     ) -> Result<Self, Error> {
@@ -112,7 +112,7 @@ impl<'id> Finalization<'id> {
             .checked_add(vector_bytes::<[u8; 32]>(roster.capacity())?)
             .and_then(|n| n.checked_add(input))
             .ok_or(Fault::Overflow)?;
-        let requested = vector_bytes::<Disposition<'id>>(count)?
+        let requested = vector_bytes::<Disposition>(count)?
             .checked_add(vector_bytes::<AggregateContribution>(count)?)
             .ok_or(Fault::Overflow)?;
         bounded(baseline, requested, maximum_bytes)?;
@@ -122,7 +122,7 @@ impl<'id> Finalization<'id> {
             .map_err(|_| Fault::Capacity)?;
         bounded(
             baseline,
-            vector_bytes::<Disposition<'id>>(dispositions.capacity())?
+            vector_bytes::<Disposition>(dispositions.capacity())?
                 .checked_add(vector_bytes::<AggregateContribution>(count)?)
                 .ok_or(Fault::Overflow)?,
             maximum_bytes,
@@ -133,7 +133,7 @@ impl<'id> Finalization<'id> {
             .map_err(|_| Fault::Capacity)?;
         bounded(
             baseline,
-            vector_bytes::<Disposition<'id>>(dispositions.capacity())?
+            vector_bytes::<Disposition>(dispositions.capacity())?
                 .checked_add(vector_bytes::<AggregateContribution>(
                     contributions.capacity(),
                 )?)
@@ -286,7 +286,7 @@ impl<'id> Finalization<'id> {
     /// Transfer the actual closed round result exactly once. This can be a
     /// standard insufficient/nonmember result; no usable decrypt roster or own
     /// signed reveal is inferred from it.
-    pub fn take_result(&mut self) -> Result<Finalized<'id>, Error> {
+    pub fn take_result(&mut self) -> Result<Finalized, Error> {
         if !matches!(self.state, State::Ready(_)) {
             return Err(Fault::NotReady.into());
         }
@@ -309,9 +309,7 @@ impl<'id> Finalization<'id> {
 
     fn outside_bytes(&self) -> Result<usize, Error> {
         let metadata = vector_bytes::<[u8; 32]>(self.roster.capacity())?
-            .checked_add(vector_bytes::<Disposition<'id>>(
-                self.dispositions.capacity(),
-            )?)
+            .checked_add(vector_bytes::<Disposition>(self.dispositions.capacity())?)
             .ok_or(Fault::Overflow)?;
         let mut bytes = size_of::<Self>()
             .checked_add(metadata)
@@ -361,15 +359,15 @@ impl<'id> Finalization<'id> {
 
 /// Actual round result. Its material is not automatically a usable Roster;
 /// callers must explicitly apply `Roster::check` before threshold decryption.
-pub struct Finalized<'id> {
+pub struct Finalized {
     source: ClosedSource,
     session: [u8; 64],
     roster: Vec<[u8; 32]>,
     local: usize,
-    dispositions: Vec<Disposition<'id>>,
+    dispositions: Vec<Disposition>,
     material: AggregateMaterial,
 }
-impl<'id> Finalized<'id> {
+impl Finalized {
     /// Original whole-write/525/physical-close source facts.
     pub const fn source(&self) -> &ClosedSource {
         &self.source
@@ -387,7 +385,7 @@ impl<'id> Finalized<'id> {
         self.local
     }
     /// Actual decision at an original dealer index.
-    pub fn disposition(&self, index: usize) -> Option<&Disposition<'id>> {
+    pub fn disposition(&self, index: usize) -> Option<&Disposition> {
         self.dispositions.get(index)
     }
     /// Actual aggregate, which can have fewer ready rows than its threshold.
@@ -403,7 +401,7 @@ impl<'id> Finalized<'id> {
         let bytes = size_of::<Self>()
             .checked_add(capacities)
             .ok_or(Fault::Overflow)?;
-        let metadata = vector_bytes::<Disposition<'id>>(self.dispositions.capacity())?
+        let metadata = vector_bytes::<Disposition>(self.dispositions.capacity())?
             .checked_add(evidence_bytes(&self.dispositions)?)
             .ok_or(Fault::Overflow)?;
         bytes
@@ -437,7 +435,7 @@ impl<'id> Finalized<'id> {
         .map_err(Error::from)
     }
     /// Move the unique aggregate and all original source evidence once.
-    pub fn into_parts(self) -> FinalizedParts<'id> {
+    pub fn into_parts(self) -> FinalizedParts {
         FinalizedParts {
             material: self.material,
             session: self.session,
@@ -450,7 +448,7 @@ impl<'id> Finalized<'id> {
 }
 /// Exclusive result owners and original metadata, including a nonmember's
 /// original local point which cannot be recovered from selected rows alone.
-pub struct FinalizedParts<'id> {
+pub struct FinalizedParts {
     /// Actual aggregate mathematics, not implicit usable-roster admission.
     pub material: AggregateMaterial,
     /// Original session identifier.
@@ -460,7 +458,7 @@ pub struct FinalizedParts<'id> {
     /// Complete original roster.
     pub roster: Vec<[u8; 32]>,
     /// Original-index dispositions and retained source frames.
-    pub dispositions: Vec<Disposition<'id>>,
+    pub dispositions: Vec<Disposition>,
     /// Actual closed-source facts.
     pub source: ClosedSource,
 }
@@ -476,7 +474,7 @@ fn check_target(bounds: Bounds, deadline: u64, clock: &dyn RuntimeClock) -> Resu
     Ok(())
 }
 
-fn evidence_bytes(dispositions: &[Disposition<'_>]) -> Result<usize, Error> {
+fn evidence_bytes(dispositions: &[Disposition]) -> Result<usize, Error> {
     let mut bytes = 0usize;
     for disposition in dispositions {
         let extra = match disposition {
@@ -507,10 +505,10 @@ fn bounded(base: usize, extra: usize, maximum: usize) -> Result<(), Error> {
     }
 }
 fn selection_bytes(
-    candidates: &[Option<LocalContribution<'_>>],
+    candidates: &[Option<LocalContribution>],
     capacity: usize,
 ) -> Result<usize, Error> {
-    let mut bytes = vector_bytes::<Option<LocalContribution<'_>>>(capacity)?;
+    let mut bytes = vector_bytes::<Option<LocalContribution>>(capacity)?;
     for candidate in candidates.iter().flatten() {
         bytes = bytes
             .checked_add(candidate.coefficients().retained_bytes()?)

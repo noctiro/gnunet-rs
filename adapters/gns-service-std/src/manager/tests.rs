@@ -4,13 +4,54 @@ use gnunet_gns::{Instance, Limits, Policy, RecordType, ZoneKey};
 use gnunet_gnsrecord::ZoneKeyType;
 use std::{future::poll_fn, task::Waker, time::Duration};
 
+mod durability;
 mod lifecycle;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check that a live timer wakes for the earlier original query without expiring its neighbor"
-)]
+fn checkpoint_wakes_only_queries_covered_by_the_confirmed_cut() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut manager = Manager::new(&mut instance, Idle, Limits::default())?;
+    let request = Lookup {
+        zone: ZoneKey::new(ZoneKeyType::Edkey, [7; 32]),
+        name: "host",
+        record_type: RecordType::A,
+        policy: Policy::LocalOnly,
+        recursion_limit: 1,
+    };
+    let now = AbsoluteTime::from_micros(0);
+    let until = AbsoluteTime::from_micros(60_000_000);
+    let bounds = Bounds::new(until, Instant::now() + Duration::from_secs(60))?;
+    let later = manager.lookup(request, bounds, now)?;
+    let earlier = manager.lookup(request, bounds, now)?;
+    for (query, revision) in [(later, 20), (earlier, 10)] {
+        manager.queries.await_checkpoint(
+            query,
+            CheckpointWait {
+                revision,
+                resume: Resume::CachePut,
+            },
+        )?;
+    }
+    manager
+        .queries
+        .schedule_checkpoint_waiters(WakeCutoff::Through(10));
+    if manager.queries.next_preparation() != Some(earlier)
+        || manager.queries.next_preparation().is_some()
+    {
+        return Err(Error::Conflict);
+    }
+    manager.cancel(later)?;
+    if manager.queries.next_preparation() != Some(later) {
+        return Err(Error::Conflict);
+    }
+    manager.queries.schedule_checkpoint_waiters(WakeCutoff::All);
+    if manager.queries.next_preparation().is_some() {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+#[test]
 fn native_alarm_wakes_for_an_earlier_admission() -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()

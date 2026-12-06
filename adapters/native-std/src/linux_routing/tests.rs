@@ -40,10 +40,6 @@ fn route(target: DirectDefault) -> io::Result<Vec<u8>> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the exact kernel dump completion contract"
-)]
 fn only_correlated_missing_table_is_a_vacancy() -> io::Result<()> {
     for family in [Family::Ipv4, Family::Ipv6] {
         let target = target(family);
@@ -66,10 +62,6 @@ fn only_correlated_missing_table_is_a_vacancy() -> io::Result<()> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact native route and conflict classification"
-)]
 fn exact_default_is_distinguished_from_unrelated_and_conflicting_routes() -> io::Result<()> {
     for family in [Family::Ipv4, Family::Ipv6] {
         let target = target(family);
@@ -110,10 +102,6 @@ fn exact_default_is_distinguished_from_unrelated_and_conflicting_routes() -> io:
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert one mutation's exact echoed ACK contract"
-)]
 fn native_rejection_is_distinct_from_lost_mutation_acknowledgment() -> io::Result<()> {
     let target = target(Family::Ipv6);
     let (request, wire) = change_request(target, RouteChange::Install, PORT)?;

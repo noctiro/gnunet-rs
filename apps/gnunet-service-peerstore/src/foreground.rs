@@ -57,7 +57,7 @@ pub(crate) async fn run(
         "peerstore.ready",
         format_args!(
             "PEERSTORE actual server ready: {}",
-            settings.directory.display()
+            settings.location.path().display()
         ),
     );
     let ready: Result<(), Failure> = async {
@@ -68,7 +68,9 @@ pub(crate) async fn run(
             let mut output = io::stdout().lock();
             writeln!(
                 output,
-                "READY peerstore backend=rust-wal persistence=fsync workers=1"
+                "READY peerstore backend={} persistence={} workers=1",
+                settings.location.name(),
+                settings.location.persistence()
             )?;
             output.flush()?;
         }

@@ -49,7 +49,7 @@ fn settle_rejection<'id>(
     Ok(())
 }
 
-impl<'id> Bridge<'id, '_> {
+impl<'id> Bridge<'id> {
     pub(super) fn listener_close(&mut self) {
         if let Some(mut listener) = self.listener.take() {
             self.listener_event = Some(set::ListenProgress::Lost(listener.close()));

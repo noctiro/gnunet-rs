@@ -2,9 +2,18 @@
 use super::*;
 type Test = Result<(), Box<dyn std::error::Error>>;
 
+fn dial(
+    endpoint: &mut Endpoint,
+    address: SocketAddr,
+    admit: impl FnOnce(ConnectionRoute) -> Result<(), Protocol>,
+) -> Result<Connecting, Failure> {
+    endpoint.dial(endpoint.peer(address)?, admit)
+}
+
 #[test]
 fn ipv6_endpoint_uses_one_native_family_and_refuses_unusable_dials() -> Test {
-    let wildcard = native::bind("[::]:0".parse()?)?;
+    use gnunet_service_runtime::network::listener_socket::{BindAddress, udp};
+    let (wildcard, _) = udp(BindAddress::new("[::]:0".parse()?)?, &Default::default())?;
     if !socket2::SockRef::from(&wildcard).only_v6()? {
         return Err("wildcard socket accepts IPv4-mapped traffic".into());
     }
@@ -15,7 +24,7 @@ fn ipv6_endpoint_uses_one_native_family_and_refuses_unusable_dials() -> Test {
         .build()?
         .block_on(async {
             let peer = tokio::net::UdpSocket::bind("[::1]:0").await?;
-            for profile in [crate::tls::Profile::Raw, crate::tls::Profile::Http3] {
+            for profile in [crate::Profile::Raw, crate::Profile::Http3] {
                 let mut endpoint = Endpoint::bind(
                     "[::1]:0".parse()?,
                     Tls::fresh(profile, vec!["gnunet".into()])?,
@@ -36,7 +45,7 @@ fn ipv6_endpoint_uses_one_native_family_and_refuses_unusable_dials() -> Test {
                     "[ff02::1]:1234",
                 ] {
                     if !matches!(
-                        endpoint.dial(address.parse()?, || Ok(())).err(),
+                        dial(&mut endpoint, address.parse()?, |_| Ok(())).err(),
                         Some(Failure::Protocol(
                             Protocol::InvalidInput | Protocol::Unsupported
                         ))
@@ -46,8 +55,7 @@ fn ipv6_endpoint_uses_one_native_family_and_refuses_unusable_dials() -> Test {
                         );
                     }
                 }
-                let connecting = endpoint
-                    .dial(peer.local_addr()?, || Ok(()))
+                let connecting = dial(&mut endpoint, peer.local_addr()?, |_| Ok(()))
                     .map_err(crate::Fault::from)?;
                 drop(connecting);
                 let _closed = endpoint.close();
@@ -62,7 +70,7 @@ fn canceling_original_connection_driver_preserves_endpoint_and_rejects_old_ticke
         .enable_all()
         .build()?
         .block_on(async {
-            let tls = Tls::fresh(crate::tls::Profile::Raw, vec!["gnunet".into()])?;
+            let tls = Tls::fresh(crate::Profile::Raw, vec!["gnunet".into()])?;
             let mut endpoint = Endpoint::bind(
                 "127.0.0.1:0".parse()?,
                 tls,
@@ -70,24 +78,24 @@ fn canceling_original_connection_driver_preserves_endpoint_and_rejects_old_ticke
                 Instant::now() + Duration::from_secs(30),
             )
             .map_err(|e| format!("{e:?}"))?;
-            let bound = endpoint.local_addr();
+            let bound = endpoint.listener.address();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
             if !matches!(
-                endpoint.dial(peer.local_addr()?, || Err(Protocol::Capacity)),
+                dial(&mut endpoint, peer.local_addr()?, |_| Err(Protocol::Capacity)),
                 Err(Failure::Protocol(Protocol::Capacity))
             ) || endpoint.drivers.retained() != 1
             {
                 return Err("refused connection admission retained a backend driver".into());
             }
-            let original = endpoint
-                .dial(peer.local_addr()?, || Ok(()))
+            let original = dial(&mut endpoint, peer.local_addr()?, |_| Ok(()))
                 .map_err(|e| format!("{e:?}"))?;
             let id = original.driver.clone();
             drop(original);
-            if endpoint
-                .cancel_driver(&endpoint.endpoint_driver.clone())
-                .is_ok()
-            {
+            let endpoint_driver = DriverId {
+                owner: endpoint.owner,
+                id: endpoint.endpoint_driver.clone(),
+            };
+            if endpoint.cancel_driver(&endpoint_driver).is_ok() {
                 return Err("endpoint driver was canceled as a connection".into());
             }
             if !endpoint.cancel_driver(&id).map_err(|e| format!("{e:?}"))?
@@ -96,12 +104,14 @@ fn canceling_original_connection_driver_preserves_endpoint_and_rejects_old_ticke
                 return Err("original driver did not actually retire".into());
             }
             endpoint.release_driver(&id).map_err(|e| format!("{e:?}"))?;
-            let fresh = endpoint
-                .dial(peer.local_addr()?, || Ok(()))
+            let fresh = dial(&mut endpoint, peer.local_addr()?, |_| Ok(()))
                 .map_err(|e| format!("{e:?}"))?;
             let next = fresh.driver.clone();
             drop(fresh);
-            if next == id || endpoint.cancel_driver(&id).is_ok() || endpoint.local_addr() != bound {
+            if next == id
+                || endpoint.cancel_driver(&id).is_ok()
+                || endpoint.listener.address() != bound
+            {
                 return Err("driver ticket or native endpoint was reused".into());
             }
             endpoint
@@ -121,7 +131,7 @@ fn expired_connection_driver_keeps_original_endpoint_and_fresh_driver_eligible()
         .enable_all()
         .build()?
         .block_on(async {
-            let tls = Tls::fresh(crate::tls::Profile::Http3, vec!["gnunet".into()])?;
+            let tls = Tls::fresh(crate::Profile::Http3, vec!["gnunet".into()])?;
             let mut endpoint = Endpoint::bind(
                 "127.0.0.1:0".parse()?,
                 tls,
@@ -132,10 +142,9 @@ fn expired_connection_driver_keeps_original_endpoint_and_fresh_driver_eligible()
                 Instant::now() + Duration::from_secs(30),
             )
             .map_err(|error| format!("{error:?}"))?;
-            let bound = endpoint.local_addr();
+            let bound = endpoint.listener.address();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-            let original = endpoint
-                .dial(peer.local_addr()?, || Ok(()))
+            let original = dial(&mut endpoint, peer.local_addr()?, |_| Ok(()))
                 .map_err(|error| format!("{error:?}"))?;
             let old = original.driver.clone();
             drop(original);
@@ -163,12 +172,11 @@ fn expired_connection_driver_keeps_original_endpoint_and_fresh_driver_eligible()
             endpoint
                 .release_driver(&old)
                 .map_err(|error| format!("{error:?}"))?;
-            let fresh = endpoint
-                .dial(peer.local_addr()?, || Ok(()))
+            let fresh = dial(&mut endpoint, peer.local_addr()?, |_| Ok(()))
                 .map_err(|error| format!("{error:?}"))?;
             let next = fresh.driver.clone();
             if next == old
-                || endpoint.local_addr() != bound
+                || endpoint.listener.address() != bound
                 || endpoint.retire_driver_at(&old, original_bound).is_ok()
             {
                 return Err(

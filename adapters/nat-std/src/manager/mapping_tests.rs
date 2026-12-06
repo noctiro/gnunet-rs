@@ -1,14 +1,14 @@
 //! Real loopback SOAP exchanges exercise the manager's original mutation debt.
 //! No SSDP, real gateway, interface enumeration or helper process is used.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Loopback ownership regressions assert actual requests and cleanup observations."
-)]
 use super::*;
 use gnunet_client_host::resolution::{AddressLookup, ResolutionContext, ResolutionTimer};
 use gnunet_service_runtime::{
     clock::{self, SystemClock},
     connection::ConnectionLease,
+};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -72,7 +72,6 @@ fn settings() -> Settings {
     Settings {
         enable_upnp: false,
         enable_ipscan: false,
-        disable_v6: false,
         return_local_addresses: false,
         interface_interval: Duration::from_secs(60),
         dyndns_interval: Duration::from_secs(60),
@@ -85,9 +84,153 @@ fn settings() -> Settings {
         jobs: 4,
         mappings: 4,
         interfaces: gnunet_native::interfaces::Limits::default(),
+        #[cfg(feature = "reversal")]
         helpers: None,
     }
 }
+
+#[test]
+fn interface_updates_only_queue_igd_for_registered_ipv4_endpoints() -> Result<(), Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?
+        .block_on(async {
+            let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+            let resolver: SharedResolution = Arc::new(LocalPorts(clock.clone()));
+            let mut manager = Manager::new(
+                Configuration::default(),
+                Settings {
+                    enable_upnp: true,
+                    ..settings()
+                },
+                state::Limits::default(),
+                resolver,
+                clock,
+                Default::default(),
+            )?;
+            let v6 = SocketAddress::V6 {
+                ip: [0; 16],
+                port: PORT + 1,
+                scope: 0,
+                flow: 0,
+            };
+            let wildcard = SocketAddress::V4 {
+                ip: [0; 4],
+                port: PORT,
+            };
+            let exact = SocketAddress::V4 {
+                ip: INTERNAL.octets(),
+                port: PORT + 2,
+            };
+            let mut register = |bindings: &[SocketAddress]| -> Result<Source, Failure> {
+                let source = manager.source_attached()?;
+                let mut storage = [0; nat::SOCKADDR_V6_BYTES + nat::SOCKADDR_V4_BYTES];
+                let profile = nat::Profile::linux(nat::Endian::Little);
+                let mut wire = nat::AddressWriter::new(&mut storage, profile);
+                for binding in bindings {
+                    wire.push(binding.wire())?;
+                }
+                manager.request(
+                    source,
+                    nat::Request::Register {
+                        flags: nat::ADDRESSES,
+                        protocol: 17,
+                        section: b"fixture",
+                        addresses: wire.addresses(),
+                    },
+                    &mut |_| {},
+                )?;
+                Ok(source)
+            };
+            let v6_only = register(&[v6])?;
+            let dual = register(&[v6, wildcard])?;
+            let v4_exact = register(&[exact])?;
+
+            assert_eq!(manager.jobs.len(), 1);
+            assert!(
+                !manager
+                    .clients
+                    .iter()
+                    .any(|client| client.source == v6_only && client.next_mapping.is_some())
+            );
+            let interface =
+                Advertised::interface(exact, AddressClass::LAN).ok_or(Fault::InvalidInput)?;
+            let now = manager.clock.sample()?.now.as_micros();
+            let mut observed = Vec::new();
+            for _ in 0..2 {
+                manager.apply_interfaces(&[interface], now, &mut |event| observed.push(event))?;
+            }
+            assert!(observed.is_empty());
+            let queued: Vec<_> = manager
+                .jobs
+                .iter()
+                .filter_map(|job| match job.job.kind {
+                    Kind::Discover {
+                        source,
+                        internal,
+                        port,
+                        protocol,
+                        ..
+                    } => Some((source, internal, port, protocol)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                queued,
+                [
+                    (v4_exact, INTERNAL, PORT + 2, Protocol::Udp),
+                    (dual, INTERNAL, PORT, Protocol::Udp)
+                ]
+            );
+            let manual = manager.core.provider_started(ProviderKind::Manual(dual))?;
+            let pinned = Advertised {
+                address: SocketAddress::V4 {
+                    ip: [203, 0, 113, 7],
+                    port: PORT,
+                },
+                class: AddressClass(AddressClass::GLOBAL.0 | AddressClass::MANUAL.0),
+            };
+            manager.core.publish_snapshot(manual, &[pinned], None, now)?;
+            let healthy = Advertised::interface(
+                SocketAddress::V4 {
+                    ip: [192, 168, 1, 20],
+                    port: 0,
+                },
+                AddressClass::LAN,
+            )
+            .ok_or(Fault::InvalidInput)?;
+            manager.apply_interfaces(&[interface, healthy], now, &mut |event| {
+                observed.push(event);
+            })?;
+            let healthy_job = manager
+                .jobs
+                .iter()
+                .find(|job| matches!(job.job.kind, Kind::Discover { internal, .. } if internal.octets() == [192, 168, 1, 20]))
+                .ok_or(Fault::NotReady)?
+                .job
+                .id;
+            while manager.take_notification().is_some() {}
+
+            manager.apply_interfaces(&[healthy], now, &mut |event| observed.push(event))?;
+            manager.queue_mapping_discovery(v4_exact, &mut |event| observed.push(event))?;
+            assert!(observed.is_empty());
+            assert_eq!(manager.jobs.len(), 1);
+            assert_eq!(manager.jobs[0].job.id, healthy_job);
+            assert!(manager.current(v4_exact));
+            assert!(manager.current(dual));
+            assert!(manager.advertised(dual, pinned));
+            assert!(manager.cleanup_queue.is_empty());
+
+            manager.apply_interfaces(&[interface, healthy], now, &mut |event| {
+                observed.push(event);
+            })?;
+            assert!(observed.is_empty());
+            assert_eq!(manager.jobs.len(), 3);
+            assert!(manager.jobs.iter().any(|job| job.job.id == healthy_job));
+            Ok(())
+        })
+}
+
 fn manager(device: Device) -> Result<(Manager, Source, Intent), Failure> {
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
     manager_with_clock(device, clock)
@@ -472,7 +615,43 @@ fn confirmed_mapping_retirement_verifies_ownership_and_handles_observed_absence(
             let mut events = Vec::new();
             drain(&mut manager, &mut events).await?;
             assert_eq!(manager.leases.len(), 1);
-            manager.source_stopped(source, &mut |event| events.push(event))?;
+            if absent {
+                let binding = SocketAddress::V4 {
+                    ip: INTERNAL.octets(),
+                    port: PORT,
+                };
+                let interface =
+                    Advertised::interface(binding, AddressClass::LAN).ok_or(Fault::InvalidInput)?;
+                let mapped = Advertised {
+                    address: SocketAddress::V4 {
+                        ip: [203, 0, 113, 1],
+                        port: PORT,
+                    },
+                    class: AddressClass::EXTERN,
+                };
+                assert!(manager.advertised(source, mapped));
+                let now = manager.clock.sample()?.now.as_micros();
+                manager.apply_interfaces(&[interface], now, &mut |event| events.push(event))?;
+                while manager.take_notification().is_some() {}
+                manager.refresh(0)?;
+                manager.apply_interfaces(&[], now, &mut |event| events.push(event))?;
+                assert!(manager.jobs.is_empty());
+                assert!(manager.leases.is_empty());
+                assert!(manager.current(source));
+                assert!(!manager.advertised(source, mapped));
+                assert!(
+                    std::iter::from_fn(|| manager.take_notification()).any(|event| {
+                        event.source == source
+                            && event.kind
+                                == state::EventKind::AddressChange {
+                                    added: false,
+                                    value: mapped,
+                                }
+                    })
+                );
+            } else {
+                manager.source_stopped(source, &mut |event| events.push(event))?;
+            }
             drain(&mut manager, &mut events).await?;
             let requests = router.await??;
             assert!(requests[2].contains("<u:GetSpecificPortMappingEntry "));
@@ -580,7 +759,7 @@ fn fully_received_add_and_delete_facts_survive_an_independent_post_response_cloc
                 intent,
                 Bounds::after(&*manager.clock, Duration::from_secs(5))?,
             )?;
-            let attempt = match &manager.jobs.first().ok_or("missing real Add job")?.kind {
+            let attempt = match &manager.jobs.first().ok_or("missing real Add job")?.job.kind {
                 Kind::Add { attempt, .. } => attempt.clone(),
                 _ => return Err("unexpected job kind".into()),
             };
@@ -646,7 +825,13 @@ fn fully_received_add_and_delete_facts_survive_an_independent_post_response_cloc
         // This turn admits only the already queued cleanup future. Record its
         // actual shared observation owner before allowing that future to run.
         poll_fn(|cx| manager.poll(cx, &mut |event| events.push(event))).await?;
-        let attempt = match &manager.jobs.first().ok_or("missing real cleanup job")?.kind {
+        let attempt = match &manager
+            .jobs
+            .first()
+            .ok_or("missing real cleanup job")?
+            .job
+            .kind
+        {
             Kind::Delete { attempt, .. } => attempt.clone(),
             _ => return Err("unexpected cleanup job kind".into()),
         };

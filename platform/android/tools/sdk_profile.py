@@ -9,6 +9,7 @@ PROFILE = Path(__file__).resolve().parents[1] / "sdk-profile.properties"
 SETTINGS = {
     "minSdk": r"[1-9][0-9]*",
     "compileSdk": r"[1-9][0-9]*",
+    "consumerApi": r"[1-9][0-9]*",
     "buildTools": r"[0-9]+\.[0-9]+\.[0-9]+",
     "ndk": r"[0-9]+\.[0-9]+\.[0-9]+",
     "cmake": r"[0-9]+\.[0-9]+\.[0-9]+",
@@ -40,6 +41,8 @@ def read_profile(path=PROFILE):
         raise ValueError("expected at least one Android ABI and one Rust target per ABI")
     if int(settings["minSdk"]) > int(settings["compileSdk"]):
         raise ValueError("Android minimum SDK exceeds the compile SDK")
+    if not int(settings["minSdk"]) <= int(settings["consumerApi"]) <= int(settings["compileSdk"]):
+        raise ValueError("Android managed consumer API is outside the SDK profile")
     return settings, targets
 
 

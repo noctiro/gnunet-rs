@@ -13,7 +13,7 @@ use crate::{
     storage::RetainedBudget,
 };
 use core::num::NonZeroU64;
-use gnunet_crypto::hash512;
+use gnunet_hash::hash512;
 use gnunet_types::Error as Fault;
 
 #[cfg(all(test, feature = "alloc"))]

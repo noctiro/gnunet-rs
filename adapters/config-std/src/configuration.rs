@@ -1,18 +1,19 @@
 //! Ordered official configuration state and filesystem loading.
-use crate::diagnostic::{Argument as A, Diagnostic, Level, Site};
+mod deserialize;
+mod edit;
+mod staging;
+mod typed;
+use crate::diagnostic::{Argument as A, Diagnostic, Level, Site, Syscall};
 use crate::{
     BinaryPathCache, CaseContext, CaseSnapshot, Environment, Error, Installation, PathKind,
-    ProcessEnvironment, ProjectData, bytes_path, glob, io_error, path_bytes, values,
+    ProcessEnvironment, ProjectData, bytes_path, glob, io_error, path_bytes,
 };
 use std::{
     collections::BTreeSet,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::AtomicU64},
 };
 
 /// Explicit resource limits for host-controlled configuration inputs.
@@ -299,33 +300,26 @@ impl Configuration {
             },
         );
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Source syscall, logical site and scoped observer are independent inputs"
-    )]
     pub(crate) fn syscall(
         &self,
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-        component: Option<&'static [u8]>,
-        site: Site,
-        level: Level,
-        operation: &[u8],
+        call: Syscall,
         path: &Path,
         error: &std::io::Error,
     ) {
         self.emit_to(
             observer,
             Diagnostic {
-                level,
-                component,
-                site,
+                level: call.level,
+                component: call.component,
+                site: call.site,
                 domain: Some(b"gnunet"),
                 template: b"`%s' failed on file `%s' at %s:%d with error: %s\n",
                 arguments: &[
-                    A::Bytes(operation),
+                    A::Bytes(call.operation),
                     A::Bytes(path.as_os_str().as_encoded_bytes()),
-                    A::Bytes(site.file),
-                    A::Signed(i64::from(site.line)),
+                    A::Bytes(call.site.file),
+                    A::Signed(i64::from(call.site.line)),
                     A::Error(error),
                 ],
             },
@@ -342,17 +336,11 @@ impl Configuration {
             observer(event);
         }
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Operation observer and source format operands remain separate"
-    )]
     pub(crate) fn note_to(
         &self,
         observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-        id: &'static str,
+        site: Site,
         level: Level,
-        function: &'static [u8],
-        line: u32,
         template: &'static [u8],
         arguments: &[A<'_>],
     ) {
@@ -361,42 +349,12 @@ impl Configuration {
             Diagnostic {
                 level,
                 component: Some(b"util"),
-                site: Site {
-                    id,
-                    file: b"configuration.c",
-                    function,
-                    line,
-                },
+                site,
                 domain: None,
                 template,
                 arguments,
             },
         );
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Source error and scoped observer retain independent borrowed inputs"
-    )]
-    fn syntax_report(
-        &self,
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-        source: Option<&Path>,
-        line: usize,
-        id: &'static str,
-        site_line: u32,
-        template: &'static [u8],
-        arguments: &[A<'_>],
-    ) -> Error {
-        self.note_to(
-            observer,
-            id,
-            Level::WARNING,
-            b"GNUNET_CONFIGURATION_deserialize",
-            site_line,
-            template,
-            arguments,
-        );
-        Self::syntax(source, line)
     }
     /// Official configuration creation: retain project data and insert the
     /// eight available installation PATHS in the C API's insertion order.
@@ -508,7 +466,7 @@ impl Configuration {
             }
             finished = true;
             if selected.inaccessible {
-                self.note_to(observer,"config.iterate.inaccessible",Level::WARNING,b"GNUNET_CONFIGURATION_iterate_section_values",2193,b"Section '%s' is marked as inaccessible, because a configuration file that contains the section can't be read.\n",&[A::Bytes(section)]);
+                self.note_to(observer,Site::configuration("config.iterate.inaccessible", b"GNUNET_CONFIGURATION_iterate_section_values", 2193),Level::WARNING,b"Section '%s' is marked as inaccessible, because a configuration file that contains the section can't be read.\n",&[A::Bytes(section)]);
             }
             None
         })
@@ -575,7 +533,7 @@ impl Configuration {
             .iter()
             .position(|v| self.case_equals(&v.key, key));
         if position.is_none() && self.sections[section_index].inaccessible {
-            self.note_to(observer,"config.find-entry.inaccessible",Level::WARNING,b"find_entry",738,b"Section '%s' is marked as inaccessible, because the configuration file that contains the section can't be read.  Attempts to use option '%s' will fail.\n",&[A::Bytes(section),A::Bytes(key)]);
+            self.note_to(observer,Site::configuration("config.find-entry.inaccessible", b"find_entry", 738),Level::WARNING,b"Section '%s' is marked as inaccessible, because the configuration file that contains the section can't be read.  Attempts to use option '%s' will fail.\n",&[A::Bytes(section),A::Bytes(key)]);
         }
         position.map(|index| &self.sections[section_index].entries[index])
     }
@@ -679,49 +637,6 @@ impl Configuration {
         );
         Ok(())
     }
-    /// Set an unsigned decimal setting.
-    pub fn set_number(&mut self, section: &[u8], key: &[u8], value: u64) -> Result<(), Error> {
-        self.set_number_observed(section, key, value, None)
-    }
-    /// Numeric setter through a local source diagnostic route.
-    pub fn set_number_observed(
-        &mut self,
-        section: &[u8],
-        key: &[u8],
-        value: u64,
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<(), Error> {
-        self.set_value_observed(section, key, Some(value.to_string().as_bytes()), observer)
-    }
-    /// Set a C-locale float using the upstream six fractional digits.
-    pub fn set_float(&mut self, section: &[u8], key: &[u8], value: f32) -> Result<(), Error> {
-        self.set_float_observed(section, key, value, None)
-    }
-    /// Float setter through the same local lookup diagnostic route.
-    pub fn set_float_observed(
-        &mut self,
-        section: &[u8],
-        key: &[u8],
-        value: f32,
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<(), Error> {
-        if let CaseSnapshot::CurrentThread(locale) = self.case_context.snapshot() {
-            let formatted = locale
-                .format_configuration_float(value)
-                .map_err(values::native_value_error)?;
-            return self.set_value_observed(section, key, Some(&formatted), observer);
-        }
-        let formatted = if value.is_nan() {
-            if value.is_sign_negative() {
-                "-nan".to_owned()
-            } else {
-                "nan".to_owned()
-            }
-        } else {
-            format!("{value:.6}")
-        };
-        self.set_value_observed(section, key, Some(formatted.as_bytes()), observer)
-    }
     /// Remove a whole section, including inaccessible metadata and tombstones.
     pub fn remove_section(&mut self, name: &[u8]) -> bool {
         let Some(index) = self.section_index(name) else {
@@ -737,411 +652,6 @@ impl Configuration {
             .map(|e| e.sources.len())
             .sum::<usize>();
         true
-    }
-    /// Decimal unsigned configuration value.
-    pub fn get_number(&self, section: &[u8], key: &[u8]) -> Result<u64, Error> {
-        self.get_number_observed(section, key, None)
-    }
-    /// Same typed conversion with a local source-lookup diagnostic route.
-    pub fn get_number_observed(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<u64, Error> {
-        values::parse_number_in(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            &self.case_context.snapshot(),
-        )
-    }
-    /// C-locale float, including hexadecimal, inf and NaN forms.
-    pub fn get_float(&self, section: &[u8], key: &[u8]) -> Result<f32, Error> {
-        self.get_float_observed(section, key, None)
-    }
-    /// Same typed conversion with a local source-lookup diagnostic route.
-    pub fn get_float_observed(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<f32, Error> {
-        values::parse_float(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            &self.case_context.snapshot(),
-        )
-    }
-    /// Official fancy-size conversion, in bytes.
-    pub fn get_size(&self, section: &[u8], key: &[u8]) -> Result<u64, Error> {
-        self.get_size_observed(section, key, None)
-    }
-    /// Same typed conversion with a local source-lookup diagnostic route.
-    pub fn get_size_observed(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<u64, Error> {
-        values::parse_size_in(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            &self.case_context.snapshot(),
-        )
-    }
-    /// Official relative time conversion, in microseconds.
-    pub fn get_time(&self, section: &[u8], key: &[u8]) -> Result<u64, Error> {
-        self.get_time_observed(section, key, None)
-    }
-    /// Local-observed time conversion. Malformed input is a safe Rust error;
-    /// the undefined C malformed-relative path is never executed as an oracle.
-    pub fn get_time_observed(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<u64, Error> {
-        let result = values::parse_relative_time_in(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            &self.case_context.snapshot(),
-        );
-        if result.is_err() {
-            // The source's malformed relative parser has an uninitialized read.
-            // This is a safe Rust error observation, never C-execution evidence.
-            self.emit_to(observer, Diagnostic {
-                level: Level::ERROR,
-                component: None,
-                site: Site {
-                    id: "common.config.invalid",
-                    file: b"common_logging.c",
-                    function: b"GNUNET_log_config_invalid",
-                    line: 1534,
-                },
-                domain: Some(b"gnunet"),
-                template:
-                    b"Configuration specifies invalid value for option `%s' in section `%s': %s\n",
-                arguments: &[
-                    A::Bytes(key),
-                    A::Bytes(section),
-                    A::Translated {
-                        domain: b"gnunet",
-                        message: b"Not a valid relative time specification",
-                    },
-                ],
-            });
-        }
-        result
-    }
-    /// Match a choice case-insensitively and return the caller's canonical bytes.
-    pub fn get_choice<'a>(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        choices: &[&'a [u8]],
-    ) -> Result<&'a [u8], Error> {
-        self.get_choice_observed(section, key, choices, None)
-    }
-    /// Same canonical choice lookup with local inaccessible/invalid diagnostics.
-    pub fn get_choice_observed<'a>(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        choices: &[&'a [u8]],
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<&'a [u8], Error> {
-        let value = self
-            .get_observed(section, key, observer)
-            .ok_or(Error::Missing)?;
-        let choice = choices.iter().find(|c| self.case_equals(c, value)).copied();
-        if let Some(choice) = choice {
-            return Ok(choice);
-        }
-        self.emit_to(observer, Diagnostic {
-            level: Level::ERROR,
-            component: Some(b"util"),
-            site: Site { id: "config.choice.invalid", file: b"configuration.c", function: b"GNUNET_CONFIGURATION_get_value_choice", line: 2621 },
-            domain: Some(b"gnunet"),
-            template: b"Configuration value '%s' for '%s' in section '%s' is not in set of legal choices\n",
-            arguments: &[A::Bytes(value), A::Bytes(key), A::Bytes(section)],
-        });
-        Err(Error::InvalidValue)
-    }
-    /// Only YES or NO, case-insensitive, are official boolean settings.
-    pub fn get_yesno(&self, section: &[u8], key: &[u8]) -> Result<bool, Error> {
-        self.get_yesno_observed(section, key, None)
-    }
-    /// Boolean choice with a local source diagnostic route.
-    pub fn get_yesno_observed(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<bool, Error> {
-        Ok(self.get_choice_observed(section, key, &[b"YES", b"NO"], observer)? == b"YES")
-    }
-    /// Decode the official Crockford byte-string setting into the exact output
-    /// size. As in C, unknown characters/size mismatch fail and low padding bits
-    /// are not required to be zero.
-    pub fn get_data(&self, section: &[u8], key: &[u8], output: &mut [u8]) -> Result<(), Error> {
-        self.get_data_observed(section, key, output, None)
-    }
-    /// Fixed-size data lookup with a local source diagnostic route.
-    pub fn get_data_observed(
-        &self,
-        section: &[u8],
-        key: &[u8],
-        output: &mut [u8],
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<(), Error> {
-        values::decode_data(
-            self.get_observed(section, key, observer)
-                .ok_or(Error::Missing)?,
-            output,
-        )
-    }
-
-    /// Parse a memory buffer. Includes require a real source filename. Accepted
-    /// earlier lines remain applied after a later syntax/include error, as in C.
-    pub fn deserialize(&mut self, input: &[u8], source: Option<&Path>) -> Result<(), Error> {
-        self.deserialize_observed(input, source, None)
-    }
-    /// Deserialize using a borrowed local observer. Some overrides persistent
-    /// observation for this operation and every nested include/secret file.
-    pub fn deserialize_observed(
-        &mut self,
-        input: &[u8],
-        source: Option<&Path>,
-        observer: Option<crate::diagnostic::BorrowedObserver<'_>>,
-    ) -> Result<(), Error> {
-        let mut load = Load::observed(observer);
-        self.admit_input(input.len(), &mut load)?;
-        self.deserialize_inner(input, source, None, &mut load)
-    }
-    fn syntax(source: Option<&Path>, line: usize) -> Error {
-        Error::Syntax {
-            source: source.map(Path::to_path_buf),
-            line,
-        }
-    }
-    fn admit_input(&self, size: usize, load: &mut Load<'_>) -> Result<(), Error> {
-        if size > self.limits.max_input_bytes {
-            return Err(Error::Capacity);
-        }
-        load.bytes = load.bytes.checked_add(size).ok_or(Error::Capacity)?;
-        if load.bytes > self.limits.max_loaded_bytes {
-            return Err(Error::Capacity);
-        }
-        Ok(())
-    }
-    fn deserialize_inner(
-        &mut self,
-        input: &[u8],
-        source: Option<&Path>,
-        restricted: Option<&[u8]>,
-        load: &mut Load<'_>,
-    ) -> Result<(), Error> {
-        let observer = load.observer;
-        let mut section: Option<Vec<u8>> = None;
-        for (nr, raw) in input.split(|b| *b == b'\n').enumerate() {
-            if raw.contains(&0) {
-                self.note_to(
-                    observer,
-                    "config.deserialize.nul",
-                    Level::WARNING,
-                    b"GNUNET_CONFIGURATION_deserialize",
-                    880,
-                    b"NUL byte in line %u\n",
-                    &[A::Unsigned((nr + 1) as u64)],
-                );
-                return Err(Error::InvalidInput);
-            }
-            if raw.is_empty() {
-                continue;
-            }
-            let line: Vec<u8> = raw
-                .iter()
-                .map(|b| if matches!(b, b'\t' | b'\r') { b' ' } else { *b })
-                .collect();
-            if line.iter().all(|b| *b == b' ') {
-                continue;
-            }
-            let profile = self.case_context.snapshot();
-            let value = profile.trim(&line);
-            if matches!(value.first(), Some(b'#' | b'%')) {
-                continue;
-            }
-            if value.starts_with(b"@") {
-                if let Some(section) = restricted {
-                    return Err(self.syntax_report(
-                        observer,
-                        source,
-                        nr + 1,
-                        "config.deserialize.restricted",
-                        918,
-                        b"Illegal directive in line %u (parsing restricted section %s)\n",
-                        &[A::Unsigned((nr + 1) as u64), A::Bytes(section)],
-                    ));
-                }
-                let end = value[1..]
-                    .iter()
-                    .position(|b| *b == b'@')
-                    .map(|n| n + 1)
-                    .ok_or_else(|| {
-                        self.syntax_report(
-                            observer,
-                            source,
-                            nr + 1,
-                            "config.deserialize.bad-directive",
-                            927,
-                            b"Bad directive in line %u\n",
-                            &[A::Unsigned((nr + 1) as u64)],
-                        )
-                    })?;
-                let directive = &value[1..end];
-                let args = profile.trim(&value[end + 1..]);
-                let (pattern, secret) = if self.case_equals(directive, b"INLINE-SECRET") {
-                    let space = args.iter().position(|b| *b == b' ').ok_or_else(|| {
-                        self.syntax_report(
-                            observer,
-                            source,
-                            nr + 1,
-                            "config.deserialize.bad-secret",
-                            983,
-                            b"Bad inline-secret directive in line %u\n",
-                            &[A::Unsigned((nr + 1) as u64)],
-                        )
-                    })?;
-                    (profile.trim(&args[space + 1..]), Some(&args[..space]))
-                } else if self.case_equals(directive, b"INLINE")
-                    || self.case_equals(directive, b"INLINE-MATCHING")
-                {
-                    (args, None)
-                } else {
-                    return Err(self.syntax_report(
-                        observer,
-                        source,
-                        nr + 1,
-                        "config.deserialize.unknown-directive",
-                        1006,
-                        b"Unknown or malformed directive '%s' in line %u\n",
-                        &[A::Bytes(directive), A::Unsigned((nr + 1) as u64)],
-                    ));
-                };
-                let source=source.ok_or_else(||{
-                    self.note_to(observer,"config.inline.no-source",Level::DEBUG,b"handle_inline",506,b"Refusing to parse inline configurations, not allowed without source filename!\n",&[]);
-                    Self::syntax(source,nr+1)
-                })?;
-                let pattern = bytes_path(pattern)?;
-                #[cfg(windows)]
-                let pattern = if !pattern.is_absolute()
-                    && matches!(
-                        pattern.components().next(),
-                        Some(std::path::Component::Prefix(_))
-                    ) {
-                    load.environment
-                        .absolute_path(&pattern)
-                        .map_err(|error| io_error(&pattern, error))?
-                } else {
-                    pattern
-                };
-                let path = if crate::absolute_filename(path_bytes(&pattern)?)? {
-                    pattern
-                } else {
-                    let canonical = fs::canonicalize(source).map_err(|e| {
-                        self.report_break(
-                            observer,
-                            Site {
-                                id: "config.inline.source-unresolved",
-                                file: b"configuration.c",
-                                function: b"handle_inline",
-                                line: 526,
-                            },
-                        );
-                        io_error(source, e)
-                    })?;
-                    canonical.parent().ok_or(Error::InvalidInput)?.join(pattern)
-                };
-                if let Some(secret) = secret {
-                    self.inline_secret(secret, &path, source, nr + 1, load)?;
-                } else if self.case_equals(directive, b"INLINE-MATCHING") {
-                    self.note_to(
-                        observer,
-                        "config.inline.glob",
-                        Level::DEBUG,
-                        b"handle_inline",
-                        547,
-                        b"processing config glob '%s'\n",
-                        &[A::Bytes(path_bytes(&path)?)],
-                    );
-                    for path in glob::matching_files(
-                        self,
-                        observer,
-                        &path,
-                        self.limits.max_glob_matches,
-                        self.limits.max_glob_scan_entries,
-                    )? {
-                        self.parse_inner(&path, load, None)?;
-                    }
-                } else {
-                    self.parse_inner(&path, load, None)?;
-                }
-                continue;
-            }
-            if value.starts_with(b"[") && value.ends_with(b"]") {
-                section = Some(value[1..value.len() - 1].to_vec());
-                continue;
-            }
-            let eq = value.iter().position(|b| *b == b'=').ok_or_else(|| {
-                self.syntax_report(
-                    observer,
-                    source,
-                    nr + 1,
-                    "config.deserialize.syntax",
-                    1084,
-                    b"Syntax error while deserializing in line %u\n",
-                    &[A::Unsigned((nr + 1) as u64)],
-                )
-            })?;
-            let section = section.as_deref().ok_or_else(|| {
-                self.syntax_report(
-                    observer,
-                    source,
-                    nr + 1,
-                    "config.deserialize.no-section",
-                    1034,
-                    b"Syntax error while deserializing in line %u (option without section)\n",
-                    &[A::Unsigned((nr + 1) as u64)],
-                )
-            })?;
-            let mut key = &value[..eq];
-            while key.len() > 1 && profile.is_space(key[key.len() - 1]) {
-                key = &key[..key.len() - 1];
-            }
-            let mut value = profile.trim(&value[eq + 1..]);
-            if value.starts_with(b"\"") && value.ends_with(b"\"") {
-                value = if value.len() == 1 {
-                    b""
-                } else {
-                    &value[1..value.len() - 1]
-                };
-            }
-            if self.diagnostics && self.definitions >= self.limits.max_definitions {
-                return Err(Error::Capacity);
-            }
-            self.set_value_observed(section, key, Some(value), load.observer)?;
-            if self.diagnostics {
-                let definition = Definition {
-                    value: value.to_vec(),
-                    filename: source.map_or_else(|| PathBuf::from("<input>"), Path::to_path_buf),
-                    line: nr + 1,
-                };
-                let (s, e) = self.entry_index(section, key).ok_or(Error::Missing)?;
-                self.sections[s].entries[e].sources.insert(0, definition);
-                self.definitions += 1;
-            }
-        }
-        Ok(())
     }
     /// Parse one official configuration file with bounded includes. Relative
     /// includes resolve against the canonical source target, including symlinks.
@@ -1187,10 +697,8 @@ impl Configuration {
         let observer = load.observer;
         self.note_to(
             observer,
-            "config.parse.asked",
+            Site::configuration("config.parse.asked", b"GNUNET_CONFIGURATION_parse", 1112),
             Level::DEBUG,
-            b"GNUNET_CONFIGURATION_parse",
-            1112,
             b"Asked to parse config file `%s'\n",
             &[A::Bytes(path_bytes(path)?)],
         );
@@ -1214,10 +722,12 @@ impl Configuration {
             if first + 1 == load.stack.len() {
                 self.note_to(
                     observer,
-                    "config.parse.cycle-direct",
+                    Site::configuration(
+                        "config.parse.cycle-direct",
+                        b"GNUNET_CONFIGURATION_parse",
+                        1141,
+                    ),
                     Level::ERROR,
-                    b"GNUNET_CONFIGURATION_parse",
-                    1141,
                     b"Forbidden direct cyclic configuration import (%s -> %s)\n",
                     &[A::Bytes(path_bytes(origin)?), A::Bytes(path_bytes(path)?)],
                 );
@@ -1225,10 +735,12 @@ impl Configuration {
                 let parent = load.stack.last().ok_or(Error::Cycle)?;
                 self.note_to(
                     observer,
-                    "config.parse.cycle-indirect",
+                    Site::configuration(
+                        "config.parse.cycle-indirect",
+                        b"GNUNET_CONFIGURATION_parse",
+                        1148,
+                    ),
                     Level::ERROR,
-                    b"GNUNET_CONFIGURATION_parse",
-                    1148,
                     b"Forbidden indirect cyclic configuration import (%s -> ... -> %s -> %s)\n",
                     &[
                         A::Bytes(path_bytes(origin)?),
@@ -1288,10 +800,12 @@ impl Configuration {
             );
             self.note_to(
                 observer,
-                "config.parse.file-size",
+                Site::configuration(
+                    "config.parse.file-size",
+                    b"GNUNET_CONFIGURATION_parse",
+                    1178,
+                ),
                 Level::WARNING,
-                b"GNUNET_CONFIGURATION_parse",
-                1178,
                 b"Error while determining the file size of `%s'\n",
                 &[A::Bytes(path.as_os_str().as_encoded_bytes())],
             );
@@ -1300,10 +814,12 @@ impl Configuration {
         if !fs::metadata(path).map_err(|e| io_error(path, e))?.is_file() {
             self.note_to(
                 observer,
-                "config.parse.file-size",
+                Site::configuration(
+                    "config.parse.file-size",
+                    b"GNUNET_CONFIGURATION_parse",
+                    1178,
+                ),
                 Level::WARNING,
-                b"GNUNET_CONFIGURATION_parse",
-                1178,
                 b"Error while determining the file size of `%s'\n",
                 &[A::Bytes(path_bytes(path)?)],
             );
@@ -1336,10 +852,8 @@ impl Configuration {
             }
             self.note_to(
                 observer,
-                "config.parse.read",
+                Site::configuration("config.parse.read", b"GNUNET_CONFIGURATION_parse", 1197),
                 Level::WARNING,
-                b"GNUNET_CONFIGURATION_parse",
-                1197,
                 b"Error while reading file `%s'\n",
                 &[A::Bytes(path.as_os_str().as_encoded_bytes())],
             );
@@ -1355,10 +869,8 @@ impl Configuration {
             .map_err(|e| {
                 self.note_to(
                     observer,
-                    "config.parse.read",
+                    Site::configuration("config.parse.read", b"GNUNET_CONFIGURATION_parse", 1197),
                     Level::WARNING,
-                    b"GNUNET_CONFIGURATION_parse",
-                    1197,
                     b"Error while reading file `%s'\n",
                     &[A::Bytes(path.as_os_str().as_encoded_bytes())],
                 );
@@ -1381,10 +893,12 @@ impl Configuration {
         let dirty = self.dirty;
         self.note_to(
             observer,
-            "config.parse.deserialize",
+            Site::configuration(
+                "config.parse.deserialize",
+                b"GNUNET_CONFIGURATION_parse",
+                1210,
+            ),
             Level::DEBUG,
-            b"GNUNET_CONFIGURATION_parse",
-            1210,
             b"Deserializing contents of file `%s'\n",
             &[A::Bytes(path_bytes(path)?)],
         );
@@ -1470,7 +984,7 @@ impl Configuration {
                 self.definitions += additional;
             }
         } else {
-            self.note_to(observer,"config.inline.secret-absent",Level::INFO,b"handle_inline",666,b"Configuration file '%s' loaded with @inline-secret@ does not contain section '%s'.\n",&[A::Bytes(path_bytes(path)?),A::Bytes(name)]);
+            self.note_to(observer,Site::configuration("config.inline.secret-absent", b"handle_inline", 666),Level::INFO,b"Configuration file '%s' loaded with @inline-secret@ does not contain section '%s'.\n",&[A::Bytes(path_bytes(path)?),A::Bytes(name)]);
         }
         Ok(())
     }
@@ -1500,20 +1014,7 @@ impl Configuration {
             observer,
         )?;
         let entries = fs::read_dir(&directory).map_err(|error| {
-            self.syscall(
-                observer,
-                Some(b"util-disk"),
-                Site {
-                    id: "config.disk.opendir",
-                    file: b"disk.c",
-                    function: b"GNUNET_DISK_directory_scan",
-                    line: 906,
-                },
-                Level::WARNING,
-                b"opendir",
-                &directory,
-                &error,
-            );
+            self.syscall(observer, Syscall::OPEN_DIRECTORY, &directory, &error);
             io_error(&directory, error)
         })?;
         let mut paths = Vec::new();
@@ -1660,10 +1161,12 @@ impl Configuration {
             {
                 self.note_to(
                     observer,
-                    "config.load.base-failed",
+                    Site::configuration(
+                        "config.load.base-failed",
+                        b"GNUNET_CONFIGURATION_load",
+                        3347,
+                    ),
                     Level::WARNING,
-                    b"GNUNET_CONFIGURATION_load",
-                    3347,
                     b"Failed to load base configuration from '%s'\n",
                     &[main.map_or(A::NullString, |path| {
                         A::Bytes(path.as_os_str().as_encoded_bytes())
@@ -1676,10 +1179,12 @@ impl Configuration {
             if let Err(error) = self.parse_observed(main, &ProcessEnvironment, observer) {
                 self.note_to(
                     observer,
-                    "config.load.main-failed",
+                    Site::configuration(
+                        "config.load.main-failed",
+                        b"GNUNET_CONFIGURATION_load",
+                        3361,
+                    ),
                     Level::WARNING,
-                    b"GNUNET_CONFIGURATION_load",
-                    3361,
                     b"Failed to load configuration from file '%s'\n",
                     &[A::Bytes(path_bytes(main)?)],
                 );
@@ -1915,7 +1420,14 @@ impl Configuration {
         let mut path =
             self.expand_filename_observed(path_bytes(path)?, &ProcessEnvironment, observer)?;
         self.create_directory_for_file(&path, observer)?;
-        if let Ok(canonical) = fs::canonicalize(&path) {
+        let canonical = fs::canonicalize(&path);
+        #[cfg(unix)]
+        let staging_mode = if expected.is_some() || canonical.is_ok() {
+            0o600
+        } else {
+            0o660
+        };
+        if let Ok(canonical) = canonical {
             path = canonical;
         }
         #[cfg(windows)]
@@ -1928,58 +1440,31 @@ impl Configuration {
             Err(error) => return Err(io_error(&path, error)),
         };
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let mut name = path.as_os_str().to_os_string();
-        name.push(format!(
-            ".{}.{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let temporary = PathBuf::from(name);
-        let mut created = false;
-        let result = (|| {
+        let (temporary, mut file) = staging::create(&path, &NEXT, |candidate| {
             #[cfg(not(windows))]
-            let opened = {
+            {
                 let mut options = fs::OpenOptions::new();
                 options.write(true).create_new(true);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o660);
+                    options.mode(staging_mode);
                 }
-                options.open(&temporary)
-            };
+                options.open(candidate)
+            }
             #[cfg(windows)]
-            let opened = gnunet_native::paths::create_private_file(&temporary);
-            let mut file = opened.map_err(|error| {
-                self.syscall(
-                    observer,
-                    Some(b"util-disk"),
-                    Site {
-                        id: "config.disk.open",
-                        file: b"disk.c",
-                        function: b"GNUNET_DISK_file_open",
-                        line: 1367,
-                    },
-                    Level::WARNING,
-                    b"open",
-                    &temporary,
-                    &error,
-                );
-                io_error(&temporary, error)
-            })?;
-            created = true;
+            gnunet_native::paths::create_private_file(candidate)
+        })
+        .inspect_err(|error| {
+            if let Error::Io { path, error } = error {
+                self.syscall(observer, Syscall::OPEN_FILE, path, error);
+            }
+        })?;
+        let result = (|| {
             file.write_all(contents).map_err(|error| {
                 self.syscall(
                     observer,
-                    None,
-                    Site {
-                        id: "config.write.write",
-                        file: b"configuration.c",
-                        function: b"write_buffer_atomic",
-                        line: 1748,
-                    },
-                    Level::WARNING,
-                    b"write",
+                    Syscall::atomic_write("config.write.write", 1748, b"write"),
                     &temporary,
                     &error,
                 );
@@ -1988,15 +1473,7 @@ impl Configuration {
             file.sync_all().map_err(|error| {
                 self.syscall(
                     observer,
-                    None,
-                    Site {
-                        id: "config.write.fsync",
-                        file: b"configuration.c",
-                        function: b"write_buffer_atomic",
-                        line: 1761,
-                    },
-                    Level::WARNING,
-                    b"fsync",
+                    Syscall::atomic_write("config.write.fsync", 1761, b"fsync"),
                     &temporary,
                     &error,
                 );
@@ -2011,15 +1488,7 @@ impl Configuration {
                     let error = std::io::Error::from_raw_os_error(error as i32);
                     self.syscall(
                         observer,
-                        None,
-                        Site {
-                            id: "config.write.close",
-                            file: b"configuration.c",
-                            function: b"write_buffer_atomic",
-                            line: 1772,
-                        },
-                        Level::WARNING,
-                        b"close",
+                        Syscall::atomic_write("config.write.close", 1772, b"close"),
                         &temporary,
                         &error,
                     );
@@ -2037,22 +1506,16 @@ impl Configuration {
                     fs::Permissions::from_mode(permissions.mode() & 0o777)
                 };
                 if let Err(error) = fs::set_permissions(&temporary, permissions) {
-                    // chmod is diagnostic-only in the source; publication is
-                    // still attempted after this warning.
+                    // Ordinary writes preserve the reference warning behavior.
                     self.syscall(
                         observer,
-                        None,
-                        Site {
-                            id: "config.write.chmod",
-                            file: b"configuration.c",
-                            function: b"write_buffer_atomic",
-                            line: 1790,
-                        },
-                        Level::WARNING,
-                        b"chmod",
+                        Syscall::atomic_write("config.write.chmod", 1790, b"chmod"),
                         &temporary,
                         &error,
                     );
+                    if expected.is_some() {
+                        return Err(io_error(&temporary, error));
+                    }
                 }
             }
             if let Some(expected) = expected
@@ -2062,10 +1525,8 @@ impl Configuration {
             {
                 self.note_to(
                     observer,
-                    "config.write.changed",
+                    Site::configuration("config.write.changed", b"write_buffer_atomic", 1798),
                     Level::ERROR,
-                    b"write_buffer_atomic",
-                    1798,
                     b"Configuration file `%s' changed while it was being cleaned\n",
                     &[A::Bytes(path_bytes(&path)?)],
                 );
@@ -2077,21 +1538,12 @@ impl Configuration {
             let published = {
                 // Native replacement can change names even on error. Never
                 // erase the surviving prepared file needed to recover it.
-                created = false;
                 gnunet_native::paths::publish_file(&temporary, &path, publication)
             };
             published.map_err(|error| {
                 self.syscall(
                     observer,
-                    None,
-                    Site {
-                        id: "config.write.rename",
-                        file: b"configuration.c",
-                        function: b"write_buffer_atomic",
-                        line: 1809,
-                    },
-                    Level::WARNING,
-                    b"rename",
+                    Syscall::atomic_write("config.write.rename", 1809, b"rename"),
                     &path,
                     &error,
                 );
@@ -2109,7 +1561,10 @@ impl Configuration {
                 }
             })
         })();
-        if result.is_err() && created {
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, Error::Publication(_)))
+        {
             match fs::remove_file(&temporary) {
                 Ok(()) | Err(_) => {}
             }
@@ -2145,15 +1600,16 @@ impl Configuration {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     self.syscall(
                         observer,
-                        Some(b"util-disk"),
-                        Site {
-                            id: "config.disk.file-stat",
-                            file: b"disk.c",
-                            function: b"file_test_internal",
-                            line: 531,
-                        },
-                        Level::DEBUG,
-                        b"stat",
+                        Syscall::disk(
+                            Site {
+                                id: "config.disk.file-stat",
+                                file: b"disk.c",
+                                function: b"file_test_internal",
+                                line: 531,
+                            },
+                            Level::DEBUG,
+                            b"stat",
+                        ),
                         path,
                         &error,
                     );
@@ -2176,15 +1632,16 @@ impl Configuration {
             let error = std::io::Error::from_raw_os_error(error as i32);
             self.syscall(
                 observer,
-                Some(b"util-disk"),
-                Site {
-                    id: "config.disk.file-access",
-                    file: b"disk.c",
-                    function: b"file_test_internal",
-                    line: 547,
-                },
-                Level::DEBUG,
-                b"access",
+                Syscall::disk(
+                    Site {
+                        id: "config.disk.file-access",
+                        file: b"disk.c",
+                        function: b"file_test_internal",
+                        line: 547,
+                    },
+                    Level::DEBUG,
+                    b"access",
+                ),
                 path,
                 &error,
             );
@@ -2194,15 +1651,16 @@ impl Configuration {
         if readable && let Err(error) = fs::File::open(path) {
             self.syscall(
                 observer,
-                Some(b"util-disk"),
-                Site {
-                    id: "config.disk.file-access",
-                    file: b"disk.c",
-                    function: b"file_test_internal",
-                    line: 547,
-                },
-                Level::DEBUG,
-                b"open",
+                Syscall::disk(
+                    Site {
+                        id: "config.disk.file-access",
+                        file: b"disk.c",
+                        function: b"file_test_internal",
+                        line: 547,
+                    },
+                    Level::DEBUG,
+                    b"open",
+                ),
                 path,
                 &error,
             );
@@ -2222,15 +1680,16 @@ impl Configuration {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     self.syscall(
                         observer,
-                        Some(b"util-disk"),
-                        Site {
-                            id: "config.disk.directory-stat",
-                            file: b"disk.c",
-                            function: b"GNUNET_DISK_directory_test",
-                            line: 478,
-                        },
-                        Level::WARNING,
-                        b"stat",
+                        Syscall::disk(
+                            Site {
+                                id: "config.disk.directory-stat",
+                                file: b"disk.c",
+                                function: b"GNUNET_DISK_directory_test",
+                                line: 478,
+                            },
+                            Level::WARNING,
+                            b"stat",
+                        ),
                         path,
                         &error,
                     );
@@ -2269,15 +1728,16 @@ impl Configuration {
                 let error = std::io::Error::from_raw_os_error(error as i32);
                 self.syscall(
                     observer,
-                    Some(b"util-disk"),
-                    Site {
-                        id: "config.disk.directory-access",
-                        file: b"disk.c",
-                        function: b"GNUNET_DISK_directory_test",
-                        line: 498,
-                    },
-                    Level::WARNING,
-                    b"access",
+                    Syscall::disk(
+                        Site {
+                            id: "config.disk.directory-access",
+                            file: b"disk.c",
+                            function: b"GNUNET_DISK_directory_test",
+                            line: 498,
+                        },
+                        Level::WARNING,
+                        b"access",
+                    ),
                     path,
                     &error,
                 );
@@ -2288,15 +1748,16 @@ impl Configuration {
         if let Err(error) = gnunet_native::paths::open_directory(path, readable) {
             self.syscall(
                 observer,
-                Some(b"util-disk"),
-                Site {
-                    id: "config.disk.directory-access",
-                    file: b"disk.c",
-                    function: b"GNUNET_DISK_directory_test",
-                    line: 498,
-                },
-                Level::WARNING,
-                b"CreateFileW",
+                Syscall::disk(
+                    Site {
+                        id: "config.disk.directory-access",
+                        file: b"disk.c",
+                        function: b"GNUNET_DISK_directory_test",
+                        line: 498,
+                    },
+                    Level::WARNING,
+                    b"CreateFileW",
+                ),
                 path,
                 &error,
             );
@@ -2356,15 +1817,16 @@ impl Configuration {
             {
                 self.syscall(
                     observer,
-                    Some(b"util-disk"),
-                    Site {
-                        id: "config.disk.mkdir",
-                        file: b"disk.c",
-                        function: b"GNUNET_DISK_directory_create",
-                        line: 649,
-                    },
-                    Level::ERROR,
-                    b"mkdir",
+                    Syscall::disk(
+                        Site {
+                            id: "config.disk.mkdir",
+                            file: b"disk.c",
+                            function: b"GNUNET_DISK_directory_create",
+                            line: 649,
+                        },
+                        Level::ERROR,
+                        b"mkdir",
+                    ),
                     directory,
                     &error,
                 );
@@ -2555,10 +2017,7 @@ impl Configuration {
         let mut metadata = fs::symlink_metadata(&selected).map_err(|error| {
             self.syscall(
                 observer,
-                Some(b"util-disk"),
-                size_site("config.disk.lstat", 164),
-                Level::DEBUG,
-                b"lstat",
+                Syscall::disk(size_site("config.disk.lstat", 164), Level::DEBUG, b"lstat"),
                 &selected,
                 &error,
             );
@@ -2568,10 +2027,11 @@ impl Configuration {
             selected = fs::canonicalize(path).map_err(|error| {
                 self.syscall(
                     observer,
-                    Some(b"util-disk"),
-                    size_site("config.disk.realpath", 178),
-                    Level::DEBUG,
-                    b"realpath",
+                    Syscall::disk(
+                        size_site("config.disk.realpath", 178),
+                        Level::DEBUG,
+                        b"realpath",
+                    ),
                     path,
                     &error,
                 );
@@ -2580,10 +2040,7 @@ impl Configuration {
             metadata = fs::symlink_metadata(&selected).map_err(|error| {
                 self.syscall(
                     observer,
-                    Some(b"util-disk"),
-                    size_site("config.disk.lstat", 164),
-                    Level::DEBUG,
-                    b"lstat",
+                    Syscall::disk(size_site("config.disk.lstat", 164), Level::DEBUG, b"lstat"),
                     &selected,
                     &error,
                 );
@@ -2599,20 +2056,7 @@ impl Configuration {
         }
         let mut file = open_regular(path).inspect_err(|error| {
             if let Error::Io { error, .. } = error {
-                self.syscall(
-                    observer,
-                    Some(b"util-disk"),
-                    Site {
-                        id: "config.disk.open",
-                        file: b"disk.c",
-                        function: b"GNUNET_DISK_file_open",
-                        line: 1367,
-                    },
-                    Level::WARNING,
-                    b"open",
-                    path,
-                    error,
-                );
+                self.syscall(observer, Syscall::OPEN_FILE, path, error);
             }
         })?;
         let mut contents = Vec::new();
@@ -2654,10 +2098,12 @@ impl Configuration {
         let Some(original) = original else {
             self.note_to(
                 observer,
-                "config.clean.not-parsed",
+                Site::configuration(
+                    "config.clean.not-parsed",
+                    b"GNUNET_CONFIGURATION_clean_file",
+                    1954,
+                ),
                 Level::ERROR,
-                b"GNUNET_CONFIGURATION_clean_file",
-                1954,
                 b"Configuration file `%s' was not parsed with diagnostics enabled\n",
                 &[A::Bytes(path_bytes(&path)?)],
             );
@@ -2672,10 +2118,8 @@ impl Configuration {
             };
             self.note_to(
                 observer,
-                id,
+                Site::configuration(id, b"GNUNET_CONFIGURATION_clean_file", line),
                 Level::ERROR,
-                b"GNUNET_CONFIGURATION_clean_file",
-                line,
                 b"Configuration file `%s' changed since it was parsed\n",
                 &[A::Bytes(path_bytes(&path)?)],
             );

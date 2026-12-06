@@ -2,15 +2,14 @@ use crate::{
     Failure,
     options::{Delay, Settings},
 };
-use gnunet_crypto::pow;
 use gnunet_nse::crypto;
-use gnunet_nse_host::proof::{self, Store};
+use gnunet_nse_proof_host::{self as proof, Store};
 use gnunet_program_host::{policy::Level, reporting::Reporter};
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_service_startup::{ParentControl, StopSignals};
 use gnunet_types::AbsoluteTime;
 use std::{
-    fmt, fs,
+    fmt,
     future::{Future, poll_fn},
     io::{self, Write},
     pin::Pin,
@@ -161,20 +160,8 @@ async fn prepare(
     guard: &mut Guard,
 ) -> Result<([u8; 32], Store, u64), Failure> {
     guard.check().await?;
-    let public = match fs::symlink_metadata(&settings.key) {
-        Ok(_) => {
-            let initial = gnunet_pils_host::identity::load_existing(&settings.key)?;
-            *initial.initial_public_key().as_bytes()
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let (initial, lease) = gnunet_pils_host::identity::load_or_create(&settings.key)?;
-            let public = *initial.initial_public_key().as_bytes();
-            drop(initial);
-            drop(lease);
-            public
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let public =
+        *gnunet_pils_host::identity::load_or_initialize_public_key(&settings.key)?.as_bytes();
     tokio::task::yield_now().await;
     guard.check().await?;
     let store = Store::open(settings.proof.clone())?;
@@ -315,10 +302,9 @@ async fn mine(
 ) -> Result<(), Failure> {
     guard.check().await?;
     let mut memory = Vec::new();
-    memory.try_reserve_exact(pow::MEMORY_BLOCKS)?;
-    for _ in 0..pow::MEMORY_BLOCKS {
-        memory.push(pow::Block::default());
-    }
+    let blocks = settings.bits.memory_blocks();
+    memory.try_reserve_exact(blocks)?;
+    memory.resize_with(blocks, crypto::ProofBlock::default);
     guard.check().await?;
     let mut round = 0;
     loop {

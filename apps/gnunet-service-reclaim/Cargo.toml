@@ -6,8 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 [dependencies]
 gnunet-config.workspace = true
-gnunet-client.workspace = true
-gnunet-reclaim = { workspace = true, features = ["alloc"] }
+gnunet-statistics-host.workspace = true
 gnunet-reclaim-host.workspace = true
 gnunet-program-host = { workspace = true, features = ["service-runtime", "resolver-broker"] }
 gnunet-resolver-broker.workspace = true

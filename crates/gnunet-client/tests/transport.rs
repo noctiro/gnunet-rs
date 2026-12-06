@@ -1,8 +1,4 @@
 //! Protocol framing, peer flow control and original-operation lifetime checks.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible tests assert protocol and original-operation resource invariants"
-)]
 use gnunet_client::transport::{
     ConnectionEpoch, Event, Instance, Peer, PeerId, Request, Response, SEND_PREFIX_LEN,
     SEND_WINDOW, SendOutcome, Start, TransportClient,

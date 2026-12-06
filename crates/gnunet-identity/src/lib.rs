@@ -18,8 +18,9 @@ mod names;
 mod tables;
 
 use core::fmt;
-use gnunet_crypto::{EddsaPrivateKey, Entropy, gns::PkeySecret};
-use gnunet_types::Error;
+use gnunet_crypto::gns::PkeySecret;
+use gnunet_eddsa::{EddsaPrivateKey, EddsaSignature};
+use gnunet_types::{Entropy, Error};
 pub use gnunet_wire::official::identity::{KEY_LEN, KeyType, SecretKeyView};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -175,12 +176,21 @@ impl SecretKey {
             kind: KeyType::Eddsa,
         }
     }
+    fn material(&self) -> Zeroizing<[u8; 32]> {
+        let mut raw = Zeroizing::new([0; 32]);
+        raw.copy_from_slice(&self.bytes[4..]);
+        raw
+    }
+    /// Sign the exact message bytes with an EdDSA ego. ECDSA egos return `None`.
+    pub fn sign_raw_eddsa(&self, message: &[u8]) -> Option<EddsaSignature> {
+        (self.kind == KeyType::Eddsa)
+            .then(|| EddsaPrivateKey::from_seed(*self.material()).sign_raw(message))
+    }
     /// Derive the official serialized public key. Import accepts the same raw
     /// keys as C; an invalid zero ECDSA scalar can therefore fail here later.
     /// Temporary secret copies and primitive secret owners erase on every path.
     pub fn public_key(&self) -> Result<[u8; KEY_LEN], Error> {
-        let mut raw = Zeroizing::new([0; 32]);
-        raw.copy_from_slice(&self.bytes[4..]);
+        let raw = self.material();
         let public = match self.kind {
             KeyType::Ecdsa => PkeySecret::from_bytes(*raw)?.public_key(),
             KeyType::Eddsa => *EddsaPrivateKey::from_seed(*raw).public_key().as_bytes(),

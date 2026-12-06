@@ -1,6 +1,7 @@
 //! Historical capability ledger and C API audit evidence checks.
 //! The canonical external release gate is in `external_contracts`.
 
+use crate::digest;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -134,7 +135,7 @@ pub(crate) fn evidence_inputs() -> CheckResult<()> {
         .parent()
         .and_then(Path::parent)
         .ok_or("workspace root absent")?;
-    let before = crate::inputs::fingerprint()?;
+    let before = crate::inputs::evidence_fingerprint()?;
     let ledger: Value =
         serde_json::from_slice(&fs::read(root.join("spec/gnunet/conformance.json"))?)?;
     let normative = crate::inputs::normative_fingerprint(root)?;
@@ -155,7 +156,7 @@ pub(crate) fn evidence_inputs() -> CheckResult<()> {
         }
     }
     if requirements.len() != SUBSYSTEMS.len() + FOUNDATIONS.len()
-        || crate::inputs::fingerprint()? != before
+        || crate::inputs::evidence_fingerprint()? != before
     {
         return Err("missing owner or changed inputs during evidence input capture".into());
     }
@@ -163,6 +164,7 @@ pub(crate) fn evidence_inputs() -> CheckResult<()> {
         io::stdout().lock(),
         "{}",
         serde_json::json!({"schema":1,"full_gnunet_conformance_claim":false,
+        "source_fingerprint_algorithm":crate::inputs::FINGERPRINT_ALGORITHM,
         "source_sha256":before.0,"spec_sha256":before.1,"normative_spec_sha256":normative,
         "requirements_algorithm":"gnunet-requirements-v1","requirements_sha256":requirements})
     )?;
@@ -178,7 +180,7 @@ pub(crate) fn check_legacy_conformance(strict: bool) -> CheckResult<()> {
         .parent()
         .and_then(Path::parent)
         .ok_or("workspace root absent")?;
-    let before = crate::inputs::fingerprint()?;
+    let before = crate::inputs::evidence_fingerprint()?;
     let ledger: Value =
         serde_json::from_slice(&fs::read(root.join("spec/gnunet/conformance.json"))?)?;
     let inventory = load_api_inventory(root)?;
@@ -187,7 +189,7 @@ pub(crate) fn check_legacy_conformance(strict: bool) -> CheckResult<()> {
     if let Some(reference) = &reference {
         validate_reference(&ledger, Path::new(reference))?;
     }
-    if crate::inputs::fingerprint()? != before {
+    if crate::inputs::evidence_fingerprint()? != before {
         return Err("implementation or specification changed during the conformance check".into());
     }
     writeln!(
@@ -229,12 +231,9 @@ pub(crate) fn check_api_inventory(strict: bool) -> CheckResult<()> {
 fn load_api_inventory(root: &Path) -> CheckResult<ApiInventory> {
     // Execute the fixed repository checker, never commands supplied by catalog data.
     let mut command = Command::new("python3");
-    command.current_dir(root).args([
-        "-B",
-        "tools/api_inventory/check.py",
-        "--json",
-        "--requirements",
-    ]);
+    command
+        .current_dir(root)
+        .args(["-B", "tools/api_inventory/check.py", "--json"]);
     if let Some(source) = env::var_os("GNUNET_REFERENCE_SOURCE") {
         command.arg("--source").arg(source);
     }
@@ -395,11 +394,38 @@ fn local_file(root: &Path, path: &str) -> CheckResult<PathBuf> {
     Ok(actual)
 }
 
+/// Check the current source index independently of historical runtime evidence.
+pub(crate) fn check_implementation_paths(root: &Path) -> CheckResult<()> {
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(root.join("spec/gnunet/conformance.json"))?)?;
+    for field in ["foundations", "required_subsystems"] {
+        for entry in array(&ledger, field)? {
+            implementation_paths(root, entry)?;
+        }
+    }
+    Ok(())
+}
+
+fn implementation_paths<'a>(root: &Path, entry: &'a Value) -> CheckResult<BTreeSet<&'a str>> {
+    let id = text(entry, "id")?;
+    let mut paths = BTreeSet::new();
+    for file in array(entry, "implementation_files")? {
+        let path = file
+            .as_str()
+            .ok_or("implementation path must be a string")?;
+        if !paths.insert(path) {
+            return Err(format!("duplicate implementation path for {id}: {path}").into());
+        }
+        let file = local_file(root, path).map_err(|error| format!("{id}: {path}: {error}"))?;
+        if fs::metadata(file)?.len() == 0 {
+            return Err(format!("empty implementation file for {id}: {path}").into());
+        }
+    }
+    Ok(paths)
+}
+
 fn digest(bytes: &[u8]) -> String {
-    gnunet_crypto::hash256(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    digest::hex(digest::sha256(&[bytes]))
 }
 
 fn source_entry(entry: &Value) -> CheckResult<&str> {
@@ -527,24 +553,18 @@ fn validate_inventory(
             {
                 return Err(format!("unsupported implementation status for {id}: {status}").into());
             }
-            let implementation = array(entry, "implementation_files")?;
+            let implementation = implementation_paths(root, entry)?;
             let commands = array(entry, "test_commands")?;
             if ["implemented", "verified"].contains(&status)
                 && (implementation.is_empty() || commands.is_empty())
             {
                 return Err(format!("implemented capability has no code/tests: {id}").into());
             }
-            for file in implementation {
-                let path = file
-                    .as_str()
-                    .ok_or("implementation path must be a string")?;
-                if !implementation_source_path(id, path)
-                    || fs::metadata(local_file(root, path)?)?.len() == 0
-                {
-                    return Err(format!(
-                        "implementation must identify nonempty allowed source code: {id}"
-                    )
-                    .into());
+            for path in implementation {
+                if !implementation_source_path(id, path) {
+                    return Err(
+                        format!("{id}: expected an implementation source file: {path}").into(),
+                    );
                 }
             }
             for command in commands {
@@ -1099,7 +1119,7 @@ mod tests {
     #[test]
     fn reference_tools_cannot_substitute_for_production_rust_services() -> CheckResult<()> {
         if !implementation_source_path("reference-harness", "tools/reference/statistics_daemons.py")
-            || !implementation_source_path("statistics", "adapters/ipc-unix/src/server.rs")
+            || !implementation_source_path("statistics", "adapters/statistics-std/src/server.rs")
             || implementation_source_path("statistics", "tools/reference/statistics_daemons.py")
             || implementation_source_path("statistics", "adapters/statistics.c")
             || implementation_source_path("reference-harness", "tools/reference/library.c")

@@ -4,7 +4,7 @@ use gnunet_client_host::{EndpointSource, LiveConfiguration};
 use gnunet_program_host::{program::Prepared, shared_clock::SharedClock};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_service_startup::{ClientStartup, StopSignals};
-use gnunet_topology_host::{Event, Progress, Runtime};
+use gnunet_topology_host::{Event, Instances, Progress, Runtime};
 use std::{
     cell::RefCell,
     future::{Future, poll_fn},
@@ -202,20 +202,12 @@ async fn run(input: Inputs) -> Result<(), Failure> {
     if Instant::now() >= startup {
         return Err("TOPOLOGY startup expired before provider construction".into());
     }
-    let mut core = gnunet_core_client_host::Instance::new();
-    let mut pils = gnunet_pils::client::Instance::new();
-    let mut peerstore = gnunet_peerstore_client_host::Instance::new();
-    let mut monitor = gnunet_peerstore_client_host::Instance::new();
-    let mut statistics_instance = gnunet_ipc_unix::handle::Instance::new();
+    let mut instances = Instances::new();
+    let mut statistics_instance = gnunet_statistics_host::handle::Instance::new();
     let source =
         |section: &'static [u8]| EndpointSource::live(live.clone(), section, resolution.clone());
     let runtime = Runtime::new(
-        gnunet_topology_host::Instances {
-            core: &mut core,
-            pils: &mut pils,
-            peerstore: &mut peerstore,
-            monitor: &mut monitor,
-        },
+        &mut instances,
         gnunet_topology_host::Sources {
             core: source(b"core"),
             pils: source(b"pils"),
@@ -223,6 +215,7 @@ async fn run(input: Inputs) -> Result<(), Failure> {
             transport: source(b"transport"),
         },
         settings.limits,
+        settings.lifetime,
     )?;
     let providers = Providers::new(runtime, reports.clone());
     let statistics = crate::statistics::Forwarder::new(

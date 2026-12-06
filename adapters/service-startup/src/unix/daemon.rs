@@ -5,6 +5,7 @@ use std::{
     fmt,
     fs::{File, OpenOptions},
     io::{self, Read},
+    mem::{self, DropGuard},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
 };
 
@@ -127,10 +128,15 @@ impl Parent {
         }
     }
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
+type StartupWriter = DropGuard<ReadyWriter, fn(ReadyWriter)>;
+
+fn signal(writer: StartupWriter, status: ReadyStatus) -> io::Result<()> {
+    DropGuard::dismiss(writer).signal(status)
+}
+
 enum ChildState {
     Foreground,
-    Waiting,
+    Waiting(StartupWriter),
     Ready,
     Failed,
 }
@@ -138,36 +144,42 @@ enum ChildState {
 /// real ready byte, but cannot send a second status or mint another child epoch.
 #[must_use = "pass ready to the actual Host callback, then finish the service result"]
 pub struct ChildReady {
-    writer: Option<ReadyWriter>,
     state: ChildState,
 }
 impl ChildReady {
+    fn waiting(writer: ReadyWriter) -> Self {
+        let writer = StartupWriter::new(writer, |writer| {
+            // Abandoning this writer reports a failed startup once.
+            let _actual = writer.signal(ReadyStatus::InitializationFailed);
+        });
+        Self {
+            state: ChildState::Waiting(writer),
+        }
+    }
+
     /// Whether this owner is the actual forked service child.
     #[must_use]
     pub fn is_daemon(&self) -> bool {
-        self.state != ChildState::Foreground
+        !matches!(self.state, ChildState::Foreground)
     }
     /// Signal only from the actual service/Host readiness callback. Consumes the
     /// original writer even if the native write fails. Subsequent true readiness
     /// events after a successful signal are no-ops, not parent notifications.
     pub fn ready(&mut self) -> io::Result<()> {
-        match self.state {
-            ChildState::Foreground | ChildState::Ready => Ok(()),
+        match mem::replace(&mut self.state, ChildState::Failed) {
+            state @ (ChildState::Foreground | ChildState::Ready) => {
+                self.state = state;
+                Ok(())
+            }
             ChildState::Failed => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "service startup status already failed",
             )),
-            ChildState::Waiting => {
-                let writer = self
-                    .writer
-                    .take()
-                    .ok_or_else(|| io::Error::other("missing original service status writer"))?;
-                let result = writer.signal(ReadyStatus::AcceptRegistered);
-                self.state = if result.is_ok() {
-                    ChildState::Ready
-                } else {
-                    ChildState::Failed
-                };
+            ChildState::Waiting(writer) => {
+                let result = signal(writer, ReadyStatus::AcceptRegistered);
+                if result.is_ok() {
+                    self.state = ChildState::Ready;
+                }
                 result
             }
         }
@@ -176,18 +188,23 @@ impl ChildReady {
     /// reporting startup status. A clean stop before daemon readiness is still
     /// failed startup ('S'); a later error after ready cannot retract that real
     /// historical readiness byte or pretend the parent is still waiting.
-    pub fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, CompletionFailure<E>> {
-        let not_ready = matches!(self.state, ChildState::Waiting | ChildState::Failed);
-        let status = self.writer.take().and_then(|writer| {
-            self.state = ChildState::Failed;
-            writer
-                .signal(if result.is_err() {
-                    ReadyStatus::InitializationFailed
-                } else {
-                    ReadyStatus::ServerNotStarted
-                })
-                .err()
-        });
+    pub fn finish<T, E>(self, result: Result<T, E>) -> Result<T, CompletionFailure<E>> {
+        let (not_ready, status) = match self.state {
+            ChildState::Waiting(writer) => (
+                true,
+                signal(
+                    writer,
+                    if result.is_err() {
+                        ReadyStatus::InitializationFailed
+                    } else {
+                        ReadyStatus::ServerNotStarted
+                    },
+                )
+                .err(),
+            ),
+            ChildState::Failed => (true, None),
+            ChildState::Foreground | ChildState::Ready => (false, None),
+        };
         match result {
             Err(original) => Err(CompletionFailure {
                 original: Some(original),
@@ -200,15 +217,6 @@ impl ChildReady {
                 not_ready: true,
             }),
             Ok(value) => Ok(value),
-        }
-    }
-}
-impl Drop for ChildReady {
-    fn drop(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            // A dropped/abandoned startup never becomes ready. On a failed byte
-            // write the parent's actual EOF/read/child observation remains fail.
-            let _actual = writer.signal(ReadyStatus::InitializationFailed);
         }
     }
 }
@@ -261,7 +269,6 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for CompletionFailure<E> {}
 pub unsafe fn split(daemonize: bool) -> Result<Branch, StartError> {
     if !daemonize {
         return Ok(Branch::Service(ChildReady {
-            writer: None,
             state: ChildState::Foreground,
         }));
     }
@@ -291,21 +298,14 @@ pub unsafe fn split(daemonize: bool) -> Result<Branch, StartError> {
         }));
     }
     drop(read);
-    let mut child = ChildReady {
-        writer: Some(ReadyWriter::from_owned(write)),
-        state: ChildState::Waiting,
-    };
+    let writer = ReadyWriter::from_owned(write);
     let setup = child_setup(&null);
     drop(null);
     if let Err(original) = setup {
-        let status = child
-            .writer
-            .take()
-            .and_then(|writer| writer.signal(ReadyStatus::InitializationFailed).err());
-        child.state = ChildState::Failed;
+        let status = writer.signal(ReadyStatus::InitializationFailed).err();
         return Err(StartError { original, status });
     }
-    Ok(Branch::Service(child))
+    Ok(Branch::Service(ChildReady::waiting(writer)))
 }
 #[expect(
     unsafe_code,
@@ -336,4 +336,35 @@ fn child_setup(null: &OwnedFd) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_pipe() -> io::Result<(File, ChildReady)> {
+        let (read, write) = nix::unistd::pipe().map_err(io::Error::from)?;
+        Ok((
+            File::from(read),
+            ChildReady::waiting(ReadyWriter::from_owned(write)),
+        ))
+    }
+
+    #[test]
+    fn a_ready_or_abandoned_child_sends_one_status() -> io::Result<()> {
+        let (mut read, child) = status_pipe()?;
+        drop(child);
+        let mut bytes = Vec::new();
+        read.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, [ReadyStatus::InitializationFailed.byte()]);
+
+        let (mut read, mut child) = status_pipe()?;
+        child.ready()?;
+        child.ready()?;
+        drop(child);
+        bytes.clear();
+        read.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, [ReadyStatus::AcceptRegistered.byte()]);
+        Ok(())
+    }
 }

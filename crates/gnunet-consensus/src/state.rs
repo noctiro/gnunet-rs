@@ -88,7 +88,7 @@ impl Pool {
             data: raw,
         }
         .fingerprint_prefix(abi.order)?;
-        let hash = gnunet_crypto::hash512_parts(&[&prefix, raw]);
+        let hash = gnunet_hash::hash512_parts(&[&prefix, raw]);
         let found = match self.index.binary_search_by_key(&hash, |e| e.0) {
             Ok(i) => {
                 let id = self.index[i].1;

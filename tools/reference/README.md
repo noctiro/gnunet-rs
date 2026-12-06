@@ -1,40 +1,43 @@
 # Official C reference programs
 
-These tools build and run isolated official GNUnet software for component and
-interoperability comparisons. The [compatibility policy](../../spec/gnunet/compatibility-policy.json)
-selects the source tag and commit. Specialized runners with version-specific
-fixtures declare their own reference identity and scope.
+Build and run official GNUnet programs for component and interoperability
+comparisons. The [compatibility policy](../../spec/gnunet/compatibility.md#reference-versions)
+selects the two reference sources; fixtures with their own pin document it in
+their guide. Run comparisons from a clean checkout and give each run a fresh
+output directory.
 
 ## Build prerequisites
 
 Linux requires a C compiler, Make, Git, Python with venv, curl, pkg-config,
 gettext and development libraries for ltdl, unistring, SQLite, curl, gcrypt, GMP,
-GnuTLS and IDN2. The [reference CI jobs](../../.github/workflows/quality.yml)
+GnuTLS and IDN2. The [reference CI jobs](../../.github/workflows/official-reference.yml)
 define the package setup.
 
 `bootstrap_dependencies.py` pins and verifies its dependency archives, builds
-private libraries and creates a local Meson/Ninja environment from the
-[hash-pinned wheel requirements](requirements-build.txt). Missing platform wheels
-fail explicitly; source-build tooling is not downloaded implicitly. It installs
-nothing into the system. On macOS, existing Homebrew libraries may supply the
-remaining headers and libraries. Compiler probes require the host's normal
-read-only system access.
+private libraries and, by default, creates a Meson/Ninja environment from the
+[hash-pinned wheel requirements](requirements-build.txt). On macOS, existing
+Homebrew libraries may supply the remaining headers and libraries. Compiler
+probes require the host's normal read-only system access.
 
-## Build STATISTICS
+On FreeBSD, supply existing native Meson and Ninja with `--meson` and
+`--ninja`, and make GNU `gmake` available on `PATH`. Pass the same tool paths
+to `build_reference.py` in place of the `venv/bin` paths below.
+
+## Build the reference programs
 
 Use new directories for each build:
 
 ```sh
+mkdir -p target
 gnunet_ref=$(mktemp -d "$PWD/target/reference.XXXXXX")
 python3 -B tools/reference/bootstrap_dependencies.py --output "$gnunet_ref/deps" --jobs 4
-gnunet_release=$(python3 -B tools/reference/build_reference.py --print-target release)
-gnunet_revision=$(python3 -B tools/reference/build_reference.py --print-target revision)
-git clone --depth 1 --branch "$gnunet_release" https://git.gnunet.org/gnunet.git "$gnunet_ref/source"
-test "$(git -C "$gnunet_ref/source" rev-parse HEAD)" = "$gnunet_revision"
-git -C "$gnunet_ref/source" -c url.https://git.gnunet.org/.insteadOf=git://git.gnunet.org/ submodule update --init --recursive
+python3 -B tools/reference/checkout.py --submodules "$gnunet_ref/source"
 python3 -B tools/reference/build_reference.py --source "$gnunet_ref/source" --output "$gnunet_ref/build" --prefix "$gnunet_ref/prefix" --deps-prefix "$gnunet_ref/deps/prefix" --meson "$gnunet_ref/deps/venv/bin/meson" --ninja "$gnunet_ref/deps/venv/bin/ninja" --jobs 4
 ```
 
+The checkout verifies the policy tag against its pinned commit. Component
+checks that do not need submodules can omit `--submodules`. For a fixture
+with an independent pin, pass its full commit with `--revision`.
 Set `CPPFLAGS` and `LDFLAGS` when using a non-default native dependency prefix.
 The builder selects normal Meson targets and retains source, configuration,
 compiler, library and executable identities in `build-result.json`.
@@ -54,21 +57,25 @@ python3 -B tools/reference/build_reference.py --published-inputs "$published_inp
   --ninja "$gnunet_ref/deps/venv/bin/ninja" --jobs 1
 ```
 
-The builder verifies the package digests and signer before extracting. It
-checks source paths, bytes, executable bits and symbolic links against the
-archive and confirms the version in the generated configuration. The receipt
-identifies the published package; it has no Git revision.
+Both origins accept the same profile flags, including `--with-all` for
+nonexperimental profiles. Pass the matching origin and build receipt to the
+runner. CI compares the signed package on manual dispatch and release tags.
+
+To reproduce a CI comparison, pass `--profile NAME` to both `build` and
+`compare` in [daemon_suite.py](../ci/reference/daemon_suite.py).
+See [release evidence](../external-contracts/README.md#release-evidence)
+for CI bundles and diagnostic logs.
 
 ## Compare STATISTICS clients and services
 
 ```sh
-GNUNET_REFERENCE_SOURCE="$gnunet_ref/source" \
 GNUNET_REFERENCE_BUILD="$gnunet_ref/build/build-result.json" \
 cargo xtask verify daemon-reference
 ```
 
-This builds `gnunet-statistics`, `gnunet-cli` and `gnunet-service-statistics`
-with the STATISTICS command feature and runs `statistics_daemons.py`. The
+This requires a receipt from the pinned Git build. It builds `gnunet-statistics`,
+`gnunet-cli` and `gnunet-service-statistics` with the STATISTICS command
+feature and passes Cargo's reported executables to `statistics_daemons.py`. The
 smaller `cargo xtask verify reference` group performs component comparisons.
 
 The daemon runner checks GET, SET and numeric WATCH updates in both directions,
@@ -84,62 +91,41 @@ expectations. A diagnostic timeout or intentional kill cannot satisfy a normal
 service-exit requirement.
 
 On Linux, add `--capture-linux-images` to a direct `statistics_daemons.py` run to
-retain the executable and file-backed code mappings of each owned daemon at
-readiness and before graceful shutdown, and of a WATCH client after its
-first observed value and before graceful shutdown. The report records the
-mapped device and inode, content hashes and capture failures. The
-`linux_image_capture` result reports which long-lived actors had matching
-observations and normal exits. It identifies one-shot clients without live
-image observations and excluded diagnostic actors separately. Anonymous and
-kernel-provided mappings are outside this scope.
-The behavioral suite and image capture have separate statuses.
+capture mapped executables at readiness and retirement. Read the separate
+`linux_image_capture` status for capture failures and actors that did not
+have a live image observation.
 
-The run retains all four normal daemon configurations, the reference build
-receipt, process transcripts and the exact persistence dumps used for
-cross-loading. These artifacts support the separate
-[external release review](../../spec/gnunet/external/RELEASE.md).
+See the [initial WATCH profile](../external-contracts/README.md#statistics-watch)
+for Linux capture and bundle assembly in both directions. To use a signed
+package receipt with `statistics_daemons.py`, select `--watch-initial` or
+`--normal-only`.
 
-For the initial WATCH notification alone, Linux can capture both participating
-processes:
-
-```sh
-python3 -B tools/reference/statistics_daemons.py \
-  --reference "$gnunet_ref/build/build-result.json" \
-  --rust-service /absolute/path/to/gnunet-service-statistics \
-  --watch-initial C-to-Rust --capture-linux-images \
-  --output target/statistics-watch-initial/new-run
-```
-
-The selected service loads a single public SET database frame. Its WATCH client
-reads the initial numeric value over the private Unix socket. To exercise the
-official C service, select `--watch-initial Rust-to-C` and supply the standalone
-Rust program with `--rust-statistics`.
-Use the full suite for updates, persistence restarts and cross-loading.
-[Release evidence bundle](../external-contracts/README.md#statistics-watch).
-
-To compare against the signed package, pass its receipt to
-`statistics_daemons.py` with `--watch-initial` or `--normal-only`. The release
-bundle retains the package's two initial WATCH slots separately from the Git
-slots.
-
-For Unix/TCP listeners, inherited descriptors, ACL denial, configuration discovery,
-long-path handling and restart without a database, run:
+To check Unix and loopback TCP listeners, run each client against the other
+implementation's daemon:
 
 ```sh
 python3 -B tools/reference/statistics_runtime.py \
-  --reference "$gnunet_ref/build/build-result.json" \
-  --rust-service /absolute/path/to/gnunet-service-statistics \
-  --output target/statistics-listeners/new-run
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --direction C-to-Rust --rust-service target/debug/gnunet-service-statistics \
+  --output target/statistics-listeners/C-to-Rust
+python3 -B tools/reference/statistics_runtime.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --direction Rust-to-C --rust-statistics target/debug/gnunet-statistics \
+  --output target/statistics-listeners/Rust-to-C
 ```
 
-Unavailable IPv6 is recorded as a skipped profile with its cause. See
+Use `--expect-origin published` with the signed package build receipt. Each
+direction exchanges values across Unix and TCP, both when the daemon binds
+and when it inherits nonconsecutive listening descriptors. Separate cases
+cover TCP ACL denial, XDG configuration discovery, long Unix paths and restart
+without a database. An unavailable IPv6 loopback is recorded as skipped. See
 [public-owner comparisons](STATISTICS_PUBLIC_OWNER.md) for callback/API scenarios
 and [clock/MQ comparisons](statistics-clock/README.md) for controlled timing and
 partial-write cases.
 
 ## Compare ARM clients and daemons
 
-Add `--with-arm` to the pinned Git reference build to stage the official
+Add `--with-arm` to the reference build to stage the official
 `gnunet-arm` and `gnunet-service-arm` in the same prefix. The Linux official
 daemon CI job builds the Rust CLI, daemon and `gnunet-arm-spawn-helper`, then
 runs `arm_daemons.py` with those programs and the native Rust STATISTICS daemon.
@@ -147,26 +133,38 @@ runs `arm_daemons.py` with those programs and the native Rust STATISTICS daemon.
 ```sh
 python3 -B tools/reference/arm_daemons.py \
   --reference "$gnunet_ref/build/build-result.json" \
-  --rust-arm target/debug/gnunet-arm --rust-service target/debug/gnunet-service-arm \
+  --rust-client target/debug/gnunet-arm --rust-service target/debug/gnunet-service-arm \
   --rust-helper target/debug/gnunet-arm-spawn-helper \
   --rust-statistics target/debug/gnunet-service-statistics \
   --output target/arm-reference/new-run
 ```
 
-Use a clean checkout and a new output directory. On private Unix sockets, each
-CLI lists, starts and stops STATISTICS under the other implementation's ARM
+On private Unix sockets, each CLI lists and controls STATISTICS under the other ARM
 daemon, and shuts down the daemon with a child still running. The runner checks
 the child executable and parent using Linux peer credentials and procfs, observes
 process retirement with pidfds, and verifies persistent STATISTICS across both
-child and ARM restarts. Results cover the pinned Git and explicit-start Linux
-profile. On-demand activation and installed service recipes have separate
-deployment checks.
+child and ARM restarts.
+
+Run `arm_activation.py` with the same inputs and add
+`--rust-statistics-client` pointing at the native `gnunet-statistics` binary.
+Each direction lists STATISTICS as dormant, then uses the other implementation's
+STATISTICS client to trigger the ARM-owned listener. The runner observes the same
+Linux listening inode in the managed child, stores a persistent value, and reads
+it on the first request after restarting ARM. The Linux comparison is separate
+from the native installation checks on each release target.
+
+Add `--capture-startup-failures` to also retain raw observations under
+`startup-failures/`. The two clients request an unconfigured service from the
+other implementation's manager, then use a STATISTICS GET to activate the
+original dormant listener and observe child retirement on shutdown. The CLIs
+and daemons also run directly with absent configuration paths in private
+environments. Use `--capture-linux-images` to retain the ARM managers and STATISTICS
+children at readiness and retirement.
 
 ## Compare NAT registration
 
-Add `--with-nat` to the pinned Git reference build to stage the official
-`gnunet-nat` and `gnunet-service-nat`. Use a clean checkout, native Linux actors
-and a new output directory:
+Add `--with-nat` to the reference build to stage the official
+`gnunet-nat` and `gnunet-service-nat`. Run on Linux:
 
 ```sh
 python3 -B tools/reference/nat_daemons.py \
@@ -175,39 +173,54 @@ python3 -B tools/reference/nat_daemons.py \
   --output target/nat-reference/new-run
 ```
 
-Each production client registers a loopback IPv4 binding over a private Unix
-socket with the other implementation's daemon. The daemon selects the configured
-`HOLE_EXTERNAL` for that registration and reports its exact endpoint and manual
-address class. The Linux CI run retains the observations and verifies graceful
-process and listener retirement. The configured address is a candidate; this
-profile does not test STUN, reachability, port mapping or connection reversal.
+The default profile registers an explicit IPv4 loopback binding over private
+Unix IPC. Run again with `--comparison-profile nat_ipv6` to register `[::1]`
+with IPv6 TCP listening disabled. Both directions check the `HOLE_EXTERNAL`
+announcement, its withdrawal at shutdown, and its return after restart.
+
+The Linux CI comparison retains both Cargo logs, the official C build receipt,
+and live images of the monitor and both daemon epochs in each direction. The
+one-shot client is checked for normal exit without registration; it has no live
+image capture. To collect the same candidate artifacts directly, pass
+`--capture-linux-images`, `--rust-client-build-log` and `--rust-service-build-log`
+with the two single-target Cargo JSON logs. Verify a retained comparison with
+`python3 -B tools/ci/reference/nat_result.py --output target/nat-reference/new-run --origin pinned`.
+Use `--origin published` for the signed package and `--comparison-profile nat_ipv6`
+for an IPv6 run. Candidate validation is separate from
+[release review](../../spec/gnunet/external/RELEASE.md).
 
 ## Compare NAT autoconfiguration
 
-Add `--with-nat-auto` to the pinned Git reference build. On Linux, run the Rust
-client against the official C service with an empty executable search path so
-that the service cannot find `upnpc`:
+Add `--with-nat-auto` to the reference build, then run both clients and services
+on private Linux sockets:
 
 ```sh
 python3 -B tools/reference/nat_auto.py \
   --reference "$gnunet_ref/build/build-result.json" \
-  --rust-client target/debug/gnunet-nat-auto \
+  --rust-client target/debug/gnunet-nat-auto --rust-service target/debug/gnunet-service-nat-auto \
   --output target/nat-auto-reference/new-run
 ```
 
-The runner checks that preview proposes `ENABLE_UPNP = NO` without changing the
-file, `--write` applies just that change, and a second `--write` leaves the file
-untouched. The [C client's endpoint selection](../../IMPLEMENTATION_STATUS.md#known-limits)
-blocks the opposite direction.
+With no `upnpc` on the search path, the Rust client must preview the C service's
+`ENABLE_UPNP = NO` proposal, write only that change, and leave the file untouched
+on a repeat. In the reverse direction, the official C callers reach the Rust
+service through an explicit `[nat]` endpoint. The runner builds a
+[C caller](nat_auto_client.c) against the reference libraries and checks the
+configuration returned to its callback: only `ENABLE_UPNP = YES` when initially
+disabled, and no changed values when already enabled. The stock C CLI must
+also decode a successful reply. Its preview must leave the file intact;
+`--write` may change only `ENABLE_UPNP`. An untouched file is recorded as
+`not-published`. See the
+[default-route and C publication limits](../../IMPLEMENTATION_STATUS.md#known-limits).
 
 ## Compare direct NAT tests
 
-Add `--with-nat-test` to the pinned Git reference build to stage the C
-`gnunet-nat-auto` client and `gnunet-nat-server` challenge server. Use a clean
-Linux checkout, the three Rust programs and a new output directory:
+Add `--with-nat-test` to the reference build to stage the C
+`gnunet-nat-auto` client and `gnunet-nat-server` challenge server. Run on Linux
+with the three Rust programs:
 
 ```sh
-python3 -B tools/reference/nat_test.py \
+sh tools/ci/reference/with-private-network.sh nat_test python3 -B tools/reference/nat_test.py \
   --reference "$gnunet_ref/build/build-result.json" \
   --rust-client target/debug/gnunet-nat-auto \
   --rust-service target/debug/gnunet-nat-server \
@@ -215,13 +228,13 @@ python3 -B tools/reference/nat_test.py \
   --output target/nat-test-reference/new-run
 ```
 
-Each production client uses the opposite implementation's challenge server
-for a direct nonzero-port UDP or TCP test. Both clients register through the
-same Rust NAT service. The services use private Unix sockets, and the
-challenge goes to `127.0.0.1`. The fixture supplies both NAT server section
-names used by C.
-This profile covers direct delivery only. It does not test public addresses,
-automatic configuration, or connection reversal.
+Each client uses the other implementation's challenge server at `127.0.0.1`
+and registers with the same Rust NAT service. Use the loopback namespace
+because the clients bind wildcard ports. The C client uses terminal stdout
+to retain its challenge callback even if it hangs. The runner records a timeout
+after that callback as `blocked` (nonzero exit) only once cleanup succeeds.
+See the [release criteria](../../spec/gnunet/external/RELEASE.md) for the
+distinction between delivery and natural exit.
 
 ## HELLO contracts
 
@@ -238,42 +251,386 @@ python3 -B tools/reference/hello_owner.py \
   --output target/hello-owner/new-run
 ```
 
-The output must be new. `--update-ledger` explicitly records the generated
-foundation report; without it, the ledger is unchanged. Normative changes require
-reviewing the acceptance map's requirement digest. A previous report does not
-certify changed inputs.
+Use `--update-ledger` to record the generated foundation report. Review the
+acceptance map's requirement digest when changing the requirements.
 
-## Compare RESOLVER hosts lookups
+## Compare RESOLVER lookups
 
-Add `--with-resolver` to the pinned Git reference build to stage the official
-`gnunet-resolver` and `gnunet-service-resolver`. Use a clean Linux checkout and
-a new output directory:
+Add `--with-resolver` to the reference build to stage the official
+`gnunet-resolver` and `gnunet-service-resolver`. Run on Linux:
 
 ```sh
-python3 -B tools/reference/resolver_daemons.py \
+sh tools/ci/reference/with-private-network.sh resolver \
+  python3 -B tools/reference/resolver_daemons.py --private-dns \
   --reference "$gnunet_ref/build/build-result.json" \
   --rust-client target/debug/gnunet-resolver --rust-service target/debug/gnunet-service-resolver \
   --output target/resolver-reference/new-run
 ```
 
-Each production CLI resolves one IPv4 and one IPv6 alias through the other
-implementation's daemon over a private Unix socket. The runner selects both
-aliases from the unmodified `/etc/hosts`, excludes numeric and built-in
-loopback lookups, and checks the exact addresses and listener retirement.
-Both alias families must be available. This profile covers forward hosts-file
-lookups; it does not cover PTR or upstream DNS.
+The Linux wrapper uses passwordless sudo to create private mount and network
+namespaces, mount the [hosts](../ci/reference/resolver.hosts) and resolver
+files read-only, and enable loopback. It runs the comparison as the original
+user. To run only forward lookups, call the Python command directly without
+`--private-dns`. The hosts file must contain a nonnumeric alias for each family
+beyond the CLI's built-in loopback names. See [RESOLVER evidence](../external-contracts/README.md#resolver-lookups)
+for the assertions and capture steps.
+
+## Compare local GNS publication and lookup
+
+Build the Linux reference with `--with-gns` or `--with-all`. The
+[runner](gns_daemons.py) uses private Unix sockets and a loopback namespace;
+select `--case C-to-Rust` or `--case Rust-to-C` for one direction.
+
+- Private address lookup: NAMESTORE receives A and AAAA records, a local ego
+  lookup with `NO_DHT` confirms their NAMECACHE projection, and the other
+  implementation's CLI resolves the same addresses by zone key. The daemon
+  suite's `gns_local` profile stops here.
+- Delegation: PKEY and EDKEY records in a separate parent lead to different
+  addresses at the same label. `--qualify-gns-local` adds an isolated
+  `gns_local_delegation` capture of the critical records and recursive A answers.
+- Withdrawal: in C-to-Rust, a relay delays an inventory row after restart or a
+  live monitor update while NAMESTORE deletes the label. The old row must not
+  populate NAMECACHE; releasing the withdrawal yields an acknowledged cache
+  write, an empty local lookup and no DHT PUT.
+- Replacement and retry: NAMESTORE replaces the public AAAA in a held mixed
+  row. The committed pair must round-trip through NAMECACHE before the public
+  projection enters DHT. When the relay drops the readback and closes the
+  cache connection, the publisher must retain its monitor and retry via a fresh
+  inventory and cache connection. Local `ANY` returns both records; the C
+  caller sees only the new AAAA when querying a GNS service with NAMECACHE disabled.
+
+## Compare GNS resolution across DHT peers
+
+The same runner uses `--case peer-C-to-Rust` and `--case peer-Rust-to-C` for
+two direct IPv4 DHT nodes. The publisher imports private A and public AAAA
+records in one group. Local GNS returns both records. The comparison observes
+the public block submitted to DHT and stops ZONEMASTER before the C node
+offers the Rust node's intact signed HELLO to establish the link.
+
+The requester must observe the original peer PUT. It then restarts its heap
+DHT and runs GNS with NAMECACHE disabled. A lookup must miss before the
+HELLO is offered again. After reconnection, the source must see the remote
+GET, and the requester must receive the original block in the matching
+RESULT. The same monitor that observes the requester's RESULT must observe
+no new PUT for that block after restart. The requester's ordinary `ANY` lookup must
+return only the public AAAA.
+
+For each direction, `peer-wire.json` retains the DHT frames, relay connection
+IDs and lookup phases. The `gns-direct-ipv4-dht/` bundles in the
+[release evidence artifact](../external-contracts/README.md#release-evidence)
+also include both requester lifetimes, the build receipts and command output.
+
+## Compare DHT commands and peers
+
+The Linux daemon suite uses `--with-dht` (or `--with-all`) to build the four
+official DHT commands, DHT and PILS services, and the heap, SQLite and block
+plugins.
+For each direction, the clients use the other implementation's DHT service
+over Unix IPC. PILS supplies that service's identity. The
+[runner](dht_daemons.py) requires the loopback-only network namespace created
+by `tools/ci/reference/with-private-network.sh dht` because the C IP underlay
+binds a wildcard socket.
+
+The case reads the public HELLO URL and observes a cache miss after a PUT
+requesting 17 replicas. It then stores a TEST block at the allowed limit of
+16 and reads back its visible text using a Unicode spelling of the same raw key.
+It checks the key, type and expiration on the PUT notification and requires
+normal process shutdown.
+
+The SQLite cases run each client against the other daemon in both memory and
+temporary modes. They check an exact TEST block lookup, restart DHT with the
+same configuration and identity, require a miss, then store and retrieve a
+block again. The temporary cases also check that the original SQLite backing
+file is retired. CI checks the retained exact-key GET transcripts, the
+restarted listener's monitor and HELLO, and the configuration and database
+identity against the original comparison and its reference build manifest.
+These cases do not cover approximate queries or explicit cancellation.
+To run a subset, pass repeatable `--case` options to the same runner, for
+example `--case C-to-Rust-sqlite-temporary`.
+
+The two-node case starts one C node and one Rust node with separate PILS
+identities, heap caches and IPC directories. Each uses the other implementation's
+CLI and publishes a different TEST block while isolated. After both remote
+misses, the Rust HELLO command submits the Rust node's signed IPv4 URL to the
+C service. Both nodes must read the other's value after the offer. These values
+can arrive as queued PUTs. For each direction the runner then publishes a fresh
+block, confirms the other daemon receives that peer PUT, and restarts only the
+recipient with its original identity and endpoint. After a cache miss and a new
+HELLO offer, the publisher's monitor must see the fresh GET. The requester must
+read the exact TEST block and see the corresponding monitor response. This
+exercises PUT, GET and RESULT traffic in both directions over direct IPv4 UDP.
+The C node does not advertise its IP endpoint; bootstrap is C to Rust and the
+case does not record routes.
+
+## Compare PILS clients and services
+
+Build the official reference with `--with-pils` or `--with-all`. On Linux,
+macOS and FreeBSD, run the public C API caller against the Rust service and
+the native Rust client against the C service. Set `TMPDIR` to a short native
+path such as `/tmp` on Linux and FreeBSD or `/private/tmp` on macOS. Each
+direction uses a fresh private peer key and checks the PID and UID of the
+connected Unix socket peer.
+The client verifies the announced peer's signature, matches both the ECDH and
+DHKEM secrets, and checks that the next HELLO contains the submitted TCP and UDP
+URIs for IPv4 and IPv6. The runner checks the peer independently with
+`gnunet-pils -1`. After the feeding client exits, a fresh session must receive
+the same peer and all four URIs.
+After a graceful daemon restart, a fresh session must receive the original
+peer with an empty address set. The configuration and key file stay unchanged.
+
+```sh
+cargo build --locked -p gnunet-service-pils --bin gnunet-service-pils
+cargo build --locked -p gnunet-pils-cli --bin gnunet-pils
+cargo build --locked -p gnunet-pils-host --features local-key --example pils-client
+python3 -B tools/reference/pils_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --rust-client target/debug/examples/pils-client --rust-service target/debug/gnunet-service-pils \
+  --rust-identity target/debug/gnunet-pils --output target/reference-daemons/pils-pinned
+```
+
+## Compare local CORE delivery
+
+Build the official reference with `--with-core` or `--with-all`. Run on Linux:
+
+```sh
+mkdir -p target/reference-daemons
+cargo build --locked -p gnunet-service-core --bin gnunet-service-core \
+  --message-format=json-render-diagnostics > target/reference-daemons/core-service.jsonl
+cargo build --locked -p gnunet-core-client-host --example native-core-probe \
+  --message-format=json-render-diagnostics > target/reference-daemons/core-client.jsonl
+python3 -B tools/reference/core_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --service-build-log target/reference-daemons/core-service.jsonl \
+  --client-build-log target/reference-daemons/core-client.jsonl \
+  --rust-service target/debug/gnunet-service-core \
+  --rust-client target/debug/examples/native-core-probe \
+  --output target/reference-daemons/core-pinned
+```
+
+The runner builds the C caller against the public CORE API and retains its build
+receipt separately from the upstream executables. See [CORE self delivery](../external-contracts/README.md#core-self-delivery)
+for the assertions and image capture. Use the [peer profile](#compare-direct-peers)
+for remote and encrypted carrier traffic.
+
+## Compare direct peers
+
+For performance measurements, use the
+[peer benchmarks](../performance/README.md#direct-peer-comparison). They
+accept `--with-peer-tcp` or `--with-peer-udp` builds.
+
+Use the same private Meson, Ninja and dependency prefix prepared above:
+
+```sh
+transport=tcp  # or udp
+python3 -B tools/reference/build_reference.py "--with-peer-$transport" \
+  --source "$gnunet_ref/source" --output "$gnunet_ref/$transport-build" \
+  --prefix "$gnunet_ref/$transport-prefix" --deps-prefix "$gnunet_ref/deps/prefix" \
+  --meson "$gnunet_ref/deps/venv/bin/meson" --ninja "$gnunet_ref/deps/venv/bin/ninja" --jobs 1
+```
+
+The raw QUIC diagnostic needs the experimental upstream target and a private
+libquiche build. On Linux with Rust, a C compiler, CMake, Clang and libclang available:
+
+```sh
+python3 -B tools/reference/quiche_provider.py --output "$gnunet_ref/quiche" --jobs 1
+python3 -B tools/reference/build_reference.py --with-peer-quic --build-type release \
+  --quiche-provider "$gnunet_ref/quiche/quiche-result.json" --source "$gnunet_ref/source" \
+  --output "$gnunet_ref/quic-build" --prefix "$gnunet_ref/quic-prefix" --deps-prefix "$gnunet_ref/deps/prefix" \
+  --meson "$gnunet_ref/deps/venv/bin/meson" --ninja "$gnunet_ref/deps/venv/bin/ninja" --jobs 1
+```
+
+The build receipt binds the selected provider and verifies the communicator's
+loader resolution in the staged prefix. `--with-all` leaves this profile
+opt-in for builds without libquiche.
+Pass that receipt to [the direct peer runner](../performance/compare/peer.py)
+with `--transport quic` when investigating the
+[upstream interoperability limits](../../IMPLEMENTATION_STATUS.md#known-limits).
+
+For the signed package, use `--published-inputs` instead of `--source` and new
+output and prefix directories. Pass the build receipt and its corresponding
+origin to the Linux comparison:
+
+```sh
+python3 -B tools/ci/reference/daemon_suite.py build --profile "peer_$transport" \
+  --target-dir target/daemon-reference-build --build-logs target/reference-daemons/peer-logs
+python3 -B tools/ci/reference/daemon_suite.py compare --profile "peer_$transport" --origin pinned \
+  --reference "$gnunet_ref/$transport-build/build-result.json" \
+  --build-logs target/reference-daemons/peer-logs --output target/reference-daemons/peers
+```
+
+Run as a non-root Linux user with access to the private network wrapper.
+The C build supplies the selected communicator, CORE
+and supporting services. Both profiles reuse the Rust `gnunet-node` and
+`gnunet-hello` builds. Each address family is tested with each side as the sole
+dialer. Two official CORE API clients check the exact payload in each direction.
+TCP records the directed circuit and its socket owners. UDP records the original
+socket bindings before and after delivery, together with the signed HELLO and
+process artifacts. To prepare release evidence, add
+`--record-build "peer_$transport"` to the Rust build command.
+
+## Compare DATASTORE clients and services
+
+Build the official reference with `--with-datastore` or `--with-all`. On Linux:
+
+```sh
+cargo build --locked -p gnunet-datastore-command -p gnunet-service-datastore
+python3 -B tools/reference/datastore_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --rust-client target/debug/gnunet-datastore --rust-service target/debug/gnunet-service-datastore \
+  --output target/reference-daemons/datastore-pinned
+```
+
+Each CLI uses the other implementation's SQLite service over private Unix IPC.
+The runner checks byte-for-byte backups before insertion, after inserting two
+records, and after restarting the same service. Each service uses its own
+configured database file. Official STATISTICS remains active across the two C
+DATASTORE starts.
+
+## Compare PEERSTORE clients and services
+
+Build the official reference with `--with-peerstore` or `--with-all`. On Linux,
+each public client uses the other implementation's normal daemon over a private
+Unix socket:
+
+```sh
+cargo build --locked -p gnunet-service-peerstore --bin gnunet-service-peerstore
+cargo build --locked -p gnunet-peerstore-client-host --example peerstore-client
+python3 -B tools/reference/peerstore_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --rust-client target/debug/examples/peerstore-client --rust-service target/debug/gnunet-service-peerstore \
+  --output target/reference-daemons/peerstore-pinned
+```
+
+Each client stores and reads back an initial value. A monitor on a dedicated
+connection receives the exact initial record, grants one NEXT and waits for
+SYNC. The probe then replaces the record from another connection, requires
+the successful commit and the exact live notification, and closes the monitor.
+It reads the replacement by iteration before and after a graceful daemon
+restart. Both daemons use SQLite with separate private files. The runner checks
+the configured database inode across restart and socket removal after shutdown.
+
+## Compare NAMECACHE clients and services
+
+Build the official reference with `--with-namecache` or `--with-all`. Run on Linux:
+
+```sh
+cargo build --locked -p gnunet-service-namecache
+cargo build --locked -p gnunet-namecache-client-host --example namecache-client
+python3 -B tools/reference/namecache_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --rust-client target/debug/examples/namecache-client --rust-service target/debug/gnunet-service-namecache \
+  --output target/reference-daemons/namecache-pinned
+```
+
+Each public client uses the other implementation's SQLite daemon over private
+Unix IPC. The C probe creates two signed blocks for the same query with
+increasing expiration. The runner checks the initial miss, exact signed hits,
+replacement across restart, and a miss after deletion and a second restart.
+The Rust client corroborates misses on the Rust service because the C API also
+returns a null result for an invalid signature. Each service uses its own
+database; the runner holds that file open and checks that all three daemon
+epochs reopen the same inode.
+
+## Compare NAMESTORE clients and services
+
+Build the official reference with `--with-namestore` or `--with-all`. On Linux,
+run both directions using the installed program targets:
+
+```sh
+cargo build --locked -p gnunet-cli --no-default-features --features namestore,identity \
+  --bin gnunet-namestore --bin gnunet-identity
+cargo build --locked -p gnunet-service-namestore -p gnunet-service-identity
+python3 -B tools/reference/namestore_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --rust-client target/debug/gnunet-namestore --rust-service target/debug/gnunet-service-namestore \
+  --rust-identity-cli target/debug/gnunet-identity --rust-identity-service target/debug/gnunet-service-identity \
+  --output target/reference-daemons/namestore-pinned
+```
+
+Each client creates a zone through its own IDENTITY service, then adds, lists
+and deletes private A records through the other implementation's NAMESTORE
+service. Both services restart in place; the client must recover the same
+zone and see exactly the retained records. Each implementation keeps its own
+storage. This profile uses private Unix IPC and does not exercise GNS
+publication or peer lookups.
+
+## Compare the DNS pre-resolution client
+
+Build the official reference with `--with-dns-caller` or `--with-all`. On Linux,
+the [runner](dns_daemons.py) links its caller to official `libgnunetdns` and
+registers it with the normal Rust service over Unix IPC. The caller answers an
+IPv4 DNS query at the pre-resolution phase. The runner matches its callback's
+transaction ID and exact A record against the checksummed reply on the service's
+helper pipe, verifies the reversed addresses and ports, and checks that shutdown
+closes the helper and removes the Unix listener.
+
+```sh
+cargo build --locked -p gnunet-service-dns --bin gnunet-service-dns
+sh tools/ci/reference/with-private-network.sh dns_caller python3 -B tools/reference/dns_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --rust-service target/debug/gnunet-service-dns --output target/reference-daemons/dns-caller-pinned
+```
+
+The wrapper creates a loopback-only namespace and drops privileges before
+starting the runner. A fixture relays the real helper framing over a private
+Unix socket; kernel capture and delivery are separate release checks. The
+[upstream helper launch defect](../../IMPLEMENTATION_STATUS.md#known-limits)
+blocks the Rust-client to C-service direction.
+
+## Compare direct FS publication metadata
+
+Build the official reference with `--with-fs-metadata` or `--with-all`. The Linux
+[runner](fs_metadata.py) uses the installed Rust `gnunet-publish -u` with native
+IDENTITY and SQLite DATASTORE over private Unix sockets. Its official C reader
+gets the KSK and SKS records through `libgnunetdatastore`, checks their signatures
+and encrypted target URIs, then decodes their compressed v2 metadata through
+`libgnunetfs`. It checks the different treatment of duplicate normalized filenames
+in the two records. This case covers Rust publication to a C reader; C publication,
+FS search, content transfers and peer routing are separate checks.
+
+For release evidence, supply the native Cargo JSON logs for all four Rust
+participants to capture the original Unix sockets and executable images.
+
+## Compare the FS directory scanner
+
+Build the official reference with `--with-fs-directory-scanner` or
+`--with-all`. The [runner](fs_directory_scanner.py) stages the Rust helper at
+the official libexec path in a private prefix. The C scanner must report
+completion and return the expected tree, including skipped children, empty
+directories and each file's metadata. The profile uses Rust's native extraction
+for the HTML fixture and separately checks helper exit when its stdout is closed.
+It does not start a peer or require GNU libextractor.
+
+A nested tree exceeds the helper's depth limit. The C API probe must receive
+the directory progress and one `INTERNAL_ERROR`, then abort without returning
+a partial tree. A separate run of the same installed Rust helper on the same
+tree retains its stdout and requires exactly one empty ERROR frame after the
+progress. The C API reports the same callback on EOF, so these are distinct
+wire and API observations.
+
+Linux comparison CI adds `--capture-images`. It captures the C API probe and
+its direct Rust child at kernel process stops, including their exec arguments
+and the official libraries loaded by the caller at fork and exit. CI checks
+the retained images, C outcome, actual exit status and signal sender as
+candidate evidence for `fs:optional-helper-ipc`.
+
+```sh
+cargo build --locked -p gnunet-helper-fs-publish
+python3 -B tools/reference/fs_directory_scanner.py \
+  --reference "$gnunet_ref/build/build-result.json" \
+  --rust-helper target/debug/gnunet-helper-fs-publish \
+  --output target/reference-daemons/fs-directory-scanner
+```
 
 ## Other profiles
 
 | Profile | Guide |
 | --- | --- |
-| Conversation reference build | [Build preparation](CONVERSATION_BUILD.md) |
-| Conversation process control | [Controller](CONVERSATION.md) |
-| STATISTICS component benchmark | [Workload and metrics](STATISTICS_BENCHMARK.md) |
+| Conversation | [Build and compare the C caller and Rust callee](CONVERSATION.md) |
 | Consensus public API | [CONSENSUS](CONSENSUS.md) |
 | DV peer observations | [DV](DV.md) |
-| DNS packet projections | [DNS packet observer](DNS_PACKET.md) |
-| SecretSharing singleton | [Public API caller](SS_SINGLETON.md) |
+| DNS packet projections | [DNS packet observer](dns/README.md) |
+| SecretSharing singleton | [C client generates, encrypts and decrypts with empty and explicit local rosters](SS_SINGLETON.md) |
 | Accepted streams | [Stream fixtures](accepted-stream/README.md) |
 | Service descriptor exhaustion | [EMFILE fixtures](service_emfile/README.md) |
 
@@ -302,24 +659,13 @@ counts as a failed run. If the guest itself hangs, discard it before another run
 
 ## Reference differences
 
-STATISTICS has two relevant baseline inconsistencies. Unknown message handling
-can leave the C client's `needs_continue` set and prevent soft shutdown; the
-runner records that diagnostic separately. The C server emits WATCH persistence
-in flags bit 2 while its client tests the VALUE UID high bit. Rust preserves the
-server wire format and reports the client discrepancy.
+An unknown message can leave the C STATISTICS client's `needs_continue` set
+and prevent soft shutdown; the runner records that diagnostic separately.
+See [public-owner differences](STATISTICS_PUBLIC_OWNER.md#reference-differences)
+for WATCH persistence and other client behavior.
 
 ## Results and cleanup
 
-Runners use owned processes, private directories and declared endpoints. They
-retain participant output and recheck input identities. Cleanup attempts every
-owned child and resource; cleanup failures remain separate from the initiating
-error and fail the report. Reports record actual reaping and removal outcomes.
-No report can guarantee cleanup after SIGKILL or host failure.
-
-A selected executable's hash identifies its bytes; a corresponding build record
-must establish which source produced it. Results apply only to the executed
-profiles under the [compatibility policy](../../spec/gnunet/compatibility.md).
-Generated logs, transcripts and receipts belong under `target/`.
-
-Harness unit controls are listed by `python3 -B tools/check_tools.py --list`.
-They validate the runners and are separate from their C/Rust observations.
+Keep logs, receipts and transcripts under `target/`. Check the run report for
+the comparison and cleanup results. Evidence tools that fingerprint source
+inputs require a tracked checkout.

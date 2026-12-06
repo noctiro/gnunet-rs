@@ -1,11 +1,11 @@
-use crate::{ClientReport, DecryptFacts, Error, Limits, Sources, generate};
+use crate::{ClientReport, Error, Limits, Sources, generate};
 use gnunet_secretsharing_decrypt_host as decrypt;
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
     framing::{Class, Framed, ReadStep},
 };
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::{Frame, MessageHeader, message_type as mt, secretsharing as ipc};
+use gnunet_wire::official::{Frame, message_type as mt, secretsharing as ipc};
 use std::{
     cell::{Cell, RefCell},
     future::{Future, poll_fn},
@@ -40,18 +40,24 @@ impl Control {
 pub(crate) struct Registry {
     operations: Cell<usize>,
     bytes: Cell<usize>,
+    idle_storage_limit: usize,
     failed: Cell<bool>,
     limits: Limits,
     waiter: RefCell<Option<Waker>>,
 }
 impl Registry {
     pub fn new(limits: Limits, fixed: usize) -> Result<Self, Error> {
-        if fixed > limits.total_retained_bytes {
+        let idle_storage_limit = limits
+            .total_retained_bytes
+            .checked_sub(limits.operation_bytes)
+            .ok_or(Fault::Capacity)?;
+        if fixed > idle_storage_limit {
             return Err(Fault::Capacity.into());
         }
         Ok(Self {
             operations: Cell::new(0),
             bytes: Cell::new(fixed),
+            idle_storage_limit,
             failed: Cell::new(false),
             limits,
             waiter: RefCell::new(None),
@@ -79,7 +85,14 @@ impl Registry {
         if !self.healthy() {
             return Err(Fault::NotReady.into());
         }
-        if total > self.limits.total_retained_bytes {
+        // Keep one operation possible even when all admitted clients are idle
+        // or queued. An active operation already accounts for that reservation.
+        let limit = if self.pending() == 0 {
+            self.idle_storage_limit
+        } else {
+            self.limits.total_retained_bytes
+        };
+        if total > limit {
             return Err(Fault::Capacity.into());
         }
         self.bytes.set(total);
@@ -261,17 +274,13 @@ impl Admission {
         Ok(Self { whole, first })
     }
 }
-#[expect(
-    clippy::large_enum_variant,
-    reason = "One bounded owned request is charged in the original client future; keep the existing private decrypt request inline without another heap allocation"
-)]
 enum Request {
-    Decrypt(decrypt::Request),
+    Decrypt(decrypt::Prepared),
     Generate(generate::Request),
 }
 struct Io {
     io: Framed<Origin>,
-    sources: Sources,
+    sources: Rc<Sources>,
     limits: Limits,
     registry: Rc<Registry>,
     control: Rc<Control>,
@@ -282,7 +291,6 @@ struct Io {
     partial: Option<Alarm>,
     output: Option<Alarm>,
     active: bool,
-    classified: bool,
     turn: bool,
     finished: bool,
     tolerant: bool,
@@ -294,14 +302,14 @@ enum Input {
 impl Io {
     fn new(
         io: Framed<Origin>,
-        sources: Sources,
+        sources: Rc<Sources>,
         limits: Limits,
         registry: Rc<Registry>,
         control: Rc<Control>,
         tolerant: bool,
         admission: Admission,
     ) -> Result<Self, Error> {
-        let clock = sources.clock();
+        let clock = sources.clock().clone();
         let whole = Alarm::new(admission.whole, clock.clone())?;
         let first = Some(Alarm::new(admission.first, clock)?);
         Ok(Self {
@@ -317,7 +325,6 @@ impl Io {
             partial: None,
             output: None,
             active: false,
-            classified: false,
             turn: false,
             finished: false,
             tolerant,
@@ -330,7 +337,7 @@ impl Io {
         if !self.registry.healthy() {
             return Err(Fault::NotReady.into());
         }
-        let clock = self.sources.clock.as_ref();
+        let clock = self.sources.clock().as_ref();
         self.whole.poll(cx, clock)?;
         for alarm in self
             .first
@@ -363,7 +370,7 @@ impl Io {
         }
         let candidate = if self.partial.is_none() {
             Some(
-                Targets::new(self.sources.clock.as_ref(), self.limits.partial_input)?
+                Targets::new(self.sources.clock().as_ref(), self.limits.partial_input)?
                     .capped(self.whole.targets),
             )
         } else {
@@ -389,7 +396,7 @@ impl Io {
                 if let Some(targets) = candidate
                     && bytes != 0
                 {
-                    self.partial = Some(Alarm::new(targets, self.sources.clock())?);
+                    self.partial = Some(Alarm::new(targets, self.sources.clock().clone())?);
                 }
                 self.guard(cx)?;
                 if complete {
@@ -402,82 +409,58 @@ impl Io {
             }
         }
     }
-    fn classify(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
+    fn prepare(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
         self.guard(cx)?;
-        let frame = self.io.frame().ok_or(Fault::NotReady)?;
-        let header = MessageHeader::decode(frame)?;
-        if !matches!(
-            header.message_type(),
-            mt::SECRETSHARING_CLIENT_GENERATE | mt::SECRETSHARING_CLIENT_DECRYPT
-        ) {
-            if self.tolerant {
+        let frame = Frame::decode(self.io.frame().ok_or(Fault::NotReady)?)?;
+        let (request, deadline) = match frame.header().message_type() {
+            mt::SECRETSHARING_CLIENT_GENERATE => {
+                let ipc::Request::Generate(raw) = ipc::Request::decode(frame)? else {
+                    return Err(Fault::Conflict.into());
+                };
+                self.report.generating = true;
+                let deadline = raw.deadline;
+                let request = generate::Request::new(raw, self.limits, self.sources.peer())?;
+                if !self.io.release_frame() {
+                    return Err(Fault::Conflict.into());
+                }
+                (Request::Generate(request), deadline)
+            }
+            mt::SECRETSHARING_CLIENT_DECRYPT => {
+                let frame = self
+                    .io
+                    .try_take_frame(self.limits.frame_bytes)?
+                    .ok_or(Fault::NotReady)?;
+                let request = decrypt::Request::from_owned_frame(
+                    frame,
+                    self.limits.index_order,
+                    self.limits.decrypt,
+                )?;
+                let deadline = request.deadline();
+                (Request::Decrypt(self.sources.bind(request)?), deadline)
+            }
+            _ if self.tolerant => {
                 if !self.io.release_frame() {
                     return Err(Fault::Conflict.into());
                 }
                 self.partial = None;
                 return Ok(false);
             }
-            return Err(Fault::Unsupported.into());
-        }
-        if !self.classified {
-            let deadline = match ipc::Request::decode(Frame::decode(frame)?)? {
-                ipc::Request::Decrypt { deadline, .. } => deadline,
-                ipc::Request::Generate(raw) => {
-                    if raw.start >= raw.deadline {
-                        return Err(Fault::InvalidInput.into());
-                    }
-                    raw.deadline
-                }
-            };
-            let target = self
-                .whole
-                .targets
-                .deadline(self.sources.clock.as_ref(), deadline)?;
-            self.whole = Alarm::new(target, self.sources.clock())?;
-            self.classified = true;
-            self.first = None;
-        }
-        self.guard(cx)?;
-        Ok(true)
-    }
-    fn prepare(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
-        self.guard(cx)?;
-        if self.request.is_some() {
-            return Ok(());
-        }
-        let frame = self.io.frame().ok_or(Fault::NotReady)?;
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes
-            .try_reserve_exact(frame.len())
-            .map_err(|_| Fault::Capacity)?;
-        if bytes.capacity() > self.limits.frame_bytes {
-            return Err(Fault::Capacity.into());
-        }
-        bytes.extend_from_slice(frame);
-        // Both exact capacities are already reserved. Erase Framed's used
-        // original before retaining one private queued Request. Socket EOF can
-        // now be observed even while waiting for the actual operation permit.
-        if !self.io.release_frame() {
-            return Err(Fault::Conflict.into());
-        }
-        self.partial = None;
-        let request = match MessageHeader::decode(&bytes)?.message_type() {
-            mt::SECRETSHARING_CLIENT_DECRYPT => Request::Decrypt(decrypt::Request::from_frame(
-                bytes,
-                self.limits.index_order,
-                self.limits.decrypt,
-            )?),
-            mt::SECRETSHARING_CLIENT_GENERATE => {
-                self.report.generating = true;
-                Request::Generate(generate::Request::from_frame(bytes, self.limits)?)
-            }
-            _ => return Err(Fault::Conflict.into()),
+            _ => return Err(Fault::Unsupported.into()),
         };
+        // The typed request owns its input and the read cursor is free to
+        // observe EOF while waiting for an operation permit.
+        let target = self
+            .whole
+            .targets
+            .deadline(self.sources.clock().as_ref(), deadline)?;
+        self.whole = Alarm::new(target, self.sources.clock().clone())?;
+        self.first = None;
+        self.partial = None;
         self.guard(cx)?;
         self.report.requests = 1;
         self.active = true;
         self.request = Some(request);
-        Ok(())
+        Ok(true)
     }
     fn claim(&mut self, cx: &mut Context<'_>) -> Result<Option<(Request, Permit)>, Error> {
         self.guard(cx)?;
@@ -493,25 +476,10 @@ impl Io {
         self.report.operation_admitted = true;
         Ok(Some((request, permit)))
     }
-    fn result(
-        &mut self,
-        plain: gnunet_secretsharing_decrypt_host::Progress,
-        cx: &mut Context<'_>,
-    ) -> Result<(), Error> {
+    fn result(&mut self, outcome: decrypt::Outcome, cx: &mut Context<'_>) -> Result<(), Error> {
         self.guard(cx)?;
-        let decrypt::Progress::Done(plain) = plain else {
-            return Err(Fault::Conflict.into());
-        };
-        // This branch alone owns a real mathematical result. Zeroizing stack
-        // copies exist only through the standard782 secure framing admission.
-        self.report.mathematical_done = true;
-        let encoded = plain.to_bytes();
-        let mut frame = Zeroizing::new([0u8; 136]);
-        ipc::Response::DecryptDone {
-            success: 1,
-            plaintext: &encoded,
-        }
-        .encode(frame.as_mut())?;
+        let mut frame = Zeroizing::new([0u8; ipc::DECRYPT_DONE_LEN]);
+        outcome.encode_response(frame.as_mut())?;
         self.response(frame.as_ref(), cx)
     }
     fn generated(
@@ -520,13 +488,12 @@ impl Io {
         cx: &mut Context<'_>,
     ) -> Result<(), Error> {
         self.guard(cx)?;
-        self.report.mathematical_done = true;
         self.response(generated.bytes(), cx)
     }
     fn response(&mut self, frame: &[u8], cx: &mut Context<'_>) -> Result<(), Error> {
-        let target = Targets::new(self.sources.clock.as_ref(), self.limits.output)?
+        let target = Targets::new(self.sources.clock().as_ref(), self.limits.output)?
             .capped(self.whole.targets);
-        self.output = Some(Alarm::new(target, self.sources.clock())?);
+        self.output = Some(Alarm::new(target, self.sources.clock().clone())?);
         self.guard(cx)?;
         self.io.enqueue_copy(frame, 1, Class::Ordinary)?;
         self.report.response = (frame.len(), 0);
@@ -633,7 +600,7 @@ struct Inputs {
 }
 pub(crate) fn session(
     io: Framed<Origin>,
-    sources: Sources,
+    sources: Rc<Sources>,
     limits: Limits,
     registry: Rc<Registry>,
     control: Rc<Control>,
@@ -646,20 +613,15 @@ pub(crate) fn session(
     };
     Ok(async move {
         let Inputs { mut io, spare } = input;
-        let mut instance = gnunet_pils::client::Instance::new();
-        let mut generation_instance = gnunet_pils::client::Instance::new();
         let mut owner = None;
         let mut generator = None;
         let mut permit = None;
         let result = async {
             let request = poll_fn(|cx| {
                 io.guard(cx)?;
-                if io.request.is_none() && io.io.frame().is_some() {
-                    if !io.classify(cx)? {
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    io.prepare(cx)?;
+                if io.request.is_none() && io.io.frame().is_some() && !io.prepare(cx)? {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
                 if io.request.is_some()
                     && let Some((request, admitted)) = io.claim(cx)?
@@ -677,14 +639,10 @@ pub(crate) fn session(
                 }
             })
             .await?;
-            io.whole.targets.check(io.sources.clock.as_ref())?;
+            io.whole.targets.check(io.sources.clock().as_ref())?;
             match request {
                 Request::Decrypt(request) => {
-                    let sources = io.sources.native()?;
-                    io.whole.targets.check(io.sources.clock.as_ref())?;
                     owner = Some(decrypt::Decrypt::new(
-                        &mut instance,
-                        sources,
                         request,
                         io.limits.decrypt,
                         io.whole.targets.bounds()?,
@@ -695,7 +653,7 @@ pub(crate) fn session(
                             match owner.as_mut().ok_or(Fault::NotReady)?.poll_progress(cx) {
                                 Poll::Pending => Poll::Pending,
                                 Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
-                                Poll::Ready(Ok(done @ decrypt::Progress::Done(_))) => {
+                                Poll::Ready(Ok(decrypt::Progress::Done(done))) => {
                                     Poll::Ready(Ok(Some(done)))
                                 }
                                 Poll::Ready(Ok(_)) => Poll::Ready(Ok(None)),
@@ -708,8 +666,8 @@ pub(crate) fn session(
                         .ok_or(Fault::NotReady)?
                         .take_report()
                         .ok_or(Fault::NotReady)?;
-                    let healthy = facts.completed && facts.pils_idle;
-                    io.report.decrypt = Some(DecryptFacts::from(facts));
+                    let healthy = facts.conclusion == Some(done.conclusion());
+                    io.report.decrypt = Some(facts);
                     drop(owner.take());
                     if !healthy {
                         io.report.undrained = io.report.undrained.saturating_add(1);
@@ -720,9 +678,8 @@ pub(crate) fn session(
                         .await?;
                 }
                 Request::Generate(request) => {
-                    generator = Some(generate::Owner::new(
-                        &mut generation_instance,
-                        &io.sources,
+                    generator = Some(generate::Singleton::new(
+                        io.sources.clock().clone(),
                         request,
                         io.limits,
                         io.whole.targets,
@@ -732,18 +689,7 @@ pub(crate) fn session(
                         io.work(cx, |cx| generator.as_mut().ok_or(Fault::NotReady)?.poll(cx))
                     })
                     .await?;
-                    let facts = generator
-                        .as_mut()
-                        .ok_or(Fault::NotReady)?
-                        .close()
-                        .ok_or(Fault::NotReady)?;
-                    let healthy = facts.completed && facts.pils_idle;
-                    io.report.generate = Some(facts);
-                    drop(generator.take());
-                    if !healthy {
-                        io.report.undrained = io.report.undrained.saturating_add(1);
-                        return Err(Fault::NotReady.into());
-                    }
+                    io.report.generate = Some(generator.take().ok_or(Fault::NotReady)?.close());
                     let mut done = Some(done);
                     poll_fn(|cx| {
                         Poll::Ready(io.generated(done.take().ok_or(Fault::NotReady)?, cx))
@@ -786,10 +732,7 @@ pub(crate) fn session(
         io.retire();
         if let Some(native) = &mut owner {
             if let Some(report) = native.close() {
-                if !report.pils_idle {
-                    io.report.undrained = io.report.undrained.saturating_add(1);
-                }
-                io.report.decrypt = Some(DecryptFacts::from(report));
+                io.report.decrypt = Some(report);
             } else {
                 io.report.undrained = io.report.undrained.saturating_add(1);
                 io.report
@@ -797,20 +740,19 @@ pub(crate) fn session(
                     .get_or_insert_with(|| Fault::NotReady.into());
             }
         }
-        if let Some(native) = &mut generator {
-            if let Some(report) = native.close() {
-                if !report.pils_idle {
-                    io.report.undrained = io.report.undrained.saturating_add(1);
-                }
-                io.report.generate = Some(report);
-            } else {
-                io.report.undrained = io.report.undrained.saturating_add(1);
-                io.report
-                    .cleanup
-                    .get_or_insert_with(|| Fault::NotReady.into());
-            }
+        if let Some(native) = generator.take() {
+            io.report.generate = Some(native.close());
         }
-        drop(generator.take());
+        io.report.mathematical_done = io
+            .report
+            .decrypt
+            .as_ref()
+            .is_some_and(|facts| facts.conclusion == Some(decrypt::Conclusion::Decrypted))
+            || io
+                .report
+                .generate
+                .as_ref()
+                .is_some_and(|facts| facts.completed);
         drop(owner.take());
         drop(permit);
         if let Err(error) = result {
@@ -827,4 +769,35 @@ pub(crate) fn future_bytes(
     std::mem::size_of_val(value)
         .checked_add(2 * size_of::<ClientReport>())
         .ok_or_else(|| Fault::Overflow.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Fault, Limits, Rc, Registry};
+
+    #[test]
+    fn queued_clients_cannot_consume_the_last_operation_reservation() -> Result<(), Error> {
+        let defaults = Limits::default();
+        let limits = Limits {
+            total_retained_bytes: defaults.operation_bytes + 64,
+            ..defaults
+        };
+        let registry = Rc::new(Registry::new(limits, 8)?);
+        let _first_client = registry.storage(40)?;
+        assert!(
+            matches!(registry.storage(17), Err(Error::Protocol(Fault::Capacity))),
+            "idle clients must leave room for at least one operation"
+        );
+
+        let active = registry.permit()?;
+        let _second_client = registry.storage(16)?;
+        assert!(
+            matches!(registry.storage(1), Err(Error::Protocol(Fault::Capacity))),
+            "an active operation already consumes the reserved capacity"
+        );
+
+        drop(active);
+        let _next_operation = registry.permit()?;
+        Ok(())
+    }
 }

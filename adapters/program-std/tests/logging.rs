@@ -13,10 +13,6 @@ fn site<'a>(component: Option<&'a [u8]>, line: i32) -> CallSite<'a> {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Source policy assertions now propagate actual native regex/locale boundary failures"
-)]
 fn source_levels_invalid_threshold_and_case_names_are_not_an_ordinal_enum() -> io::Result<()> {
     assert_eq!(Level::parse(None), Level::UNSPECIFIED);
     assert_eq!(Level::parse(Some(b"iNfO\0unused")), Level::INFO);
@@ -32,10 +28,6 @@ fn source_levels_invalid_threshold_and_case_names_are_not_an_ordinal_enum() -> i
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Source policy assertions now propagate actual native regex/locale boundary failures"
-)]
 fn forced_first_match_bre_is_parsed_once_and_ordinary_rules_yield_to_cli_threshold()
 -> io::Result<()> {
     let mut p = Policy::default();
@@ -59,10 +51,6 @@ fn forced_first_match_bre_is_parsed_once_and_ordinary_rules_yield_to_cli_thresho
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Source policy assertions now propagate actual native regex/locale boundary failures"
-)]
 fn native_bre_and_malformed_prefix_rules_preserve_source_quirks() -> io::Result<()> {
     let mut p = Policy::default();
     p.setup(
@@ -86,10 +74,6 @@ fn native_bre_and_malformed_prefix_rules_preserve_source_quirks() -> io::Result<
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent test assertions report a violated source contract; fallible setup uses Result"
-)]
 fn macro_cache_skip_debug_cull_and_nocheck_have_distinct_authority() -> io::Result<()> {
     let stamp = Stamp::controlled_utc(1_700_000_000, 123456)?;
     let mut logger = Logger::new(b"owned", 42, false)?;
@@ -153,10 +137,6 @@ fn macro_cache_skip_debug_cull_and_nocheck_have_distinct_authority() -> io::Resu
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent test assertions report a violated source contract; fallible setup uses Result"
-)]
 fn scope_journal_message_custom_order_and_stale_tokens_are_real_owner_operations() -> io::Result<()>
 {
     let stamp = Stamp::controlled_utc(1_700_000_000, 1)?;
@@ -198,10 +178,6 @@ fn scope_journal_message_custom_order_and_stale_tokens_are_real_owner_operations
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent test assertions report a violated source contract; fallible setup uses Result"
-)]
 fn bulk_threshold_is_strict_and_first_component_and_kind_survive_other_callers() -> io::Result<()> {
     let stamp = Stamp::controlled_utc(1_700_000_000, 0)?;
     let mut logger = Logger::new(b"owned", 42, true)?;
@@ -240,10 +216,6 @@ fn bulk_threshold_is_strict_and_first_component_and_kind_survive_other_callers()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Lazy macro ports must not evaluate message arguments or clock when disabled/skipped"
-)]
 fn lazy_macro_admission_suppresses_argument_and_time_side_effects() -> io::Result<()> {
     use std::cell::Cell;
     let messages = Cell::new(0);

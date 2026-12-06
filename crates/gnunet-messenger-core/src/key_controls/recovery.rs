@@ -6,7 +6,7 @@ use wire::envelope::Kind;
 enum Recovery {
     Access(Hash),
     Appeal(Hash),
-    Announce(ShortHash, Hash),
+    Announce(Hash),
 }
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     pub(crate) fn drive_historical_keys(
@@ -104,7 +104,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 {
                     return None;
                 }
-                Recovery::Announce(*identifier, *event)
+                Recovery::Announce(*event)
             } else if node.kind == Kind::SECRET
                 && node.phase == MessagePhase::AwaitingEpoch
                 && node.plaintext.is_none()
@@ -139,7 +139,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         .iter()
                         .any(|c| c.contact == local && c.verified_mac)
                 {
-                    Recovery::Announce(*identifier, event)
+                    Recovery::Announce(event)
                 } else {
                     return None;
                 }
@@ -179,8 +179,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             Recovery::Appeal(event) => {
                 self.prepare_appeal(source, member, event, 60_000_000, now, deadline)
             }
-            Recovery::Announce(id, event) => self.prepare_announcement_for_event(
-                source, member, id, event, 60_000_000, entropy, now, deadline,
+            Recovery::Announce(event) => self.prepare_announcement_for_event(
+                source,
+                member,
+                event,
+                AnnouncementTiming::refresh(now, deadline)?,
+                entropy,
             ),
         }
         .map(Some)

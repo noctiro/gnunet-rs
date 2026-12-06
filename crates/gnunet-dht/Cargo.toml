@@ -7,16 +7,36 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["gnunet-block/alloc", "dep:gnunet-hello", "dep:gnunet-resources", "gnunet-wire/alloc"]
+alloc = ["dep:gnunet-block", "dep:gnunet-resources", "gnunet-wire/alloc"]
+builtin-blocks = ["alloc", "gnunet-block/plugins"]
 shared-frame = ["alloc", "gnunet-wire/shared-frame"]
 
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
-gnunet-block = { workspace = true, optional = true }
-gnunet-hello = { workspace = true, optional = true }
+gnunet-eddsa.workspace = true
+gnunet-hash.workspace = true
+gnunet-block = { workspace = true, features = ["alloc"], optional = true }
 gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+gnunet-hello.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "identity_update"
+required-features = ["builtin-blocks"]
+
+[[test]]
+name = "local"
+required-features = ["builtin-blocks"]
+
+[[test]]
+name = "retries"
+required-features = ["builtin-blocks"]
+
+[[test]]
+name = "reverse_routes"
+required-features = ["builtin-blocks"]

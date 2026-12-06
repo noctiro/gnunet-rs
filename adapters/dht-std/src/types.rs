@@ -5,9 +5,11 @@ use gnunet_service_runtime::{
     accepted::SocketEvent,
     clock::RuntimeClock,
     credentials::UnixAccess,
+    framing::{self, Accounting, Budget},
     service::{PeerAddress, ServiceOptions},
 };
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 use std::{fmt, io, sync::Arc, time::Duration};
 
 /// Original instance storage. No constructor reads/creates a key or starts IO.
@@ -43,22 +45,27 @@ impl Default for Instances {
 /// Original PROGRAM/SERVICE-owned CLIENT selectors. They all use this exact
 /// clock Arc and the caller's actual Resolver context; none creates a Resolver.
 pub struct Ports {
-    /// Actual CORE application selector.
-    pub core: EndpointSource,
+    /// Enabled carriers and the actual service selectors they require.
+    pub underlays: Underlays<GnunetPorts>,
     /// Actual PILS selector; only public announcement/sign operations are used.
     pub pils: EndpointSource,
-    /// Actual NSE statistical subscription selector when that service is owned.
-    pub nse: Option<EndpointSource>,
-    /// Actual PEERSTORE HELLO monitor selector.
-    pub peerstore: EndpointSource,
-    /// Actual TRANSPORT application hint/suggestion selector.
-    pub transport: EndpointSource,
     /// Canonical shared source time.
     pub clock: Arc<dyn RuntimeClock>,
     /// Original canonical listener/admission/shutdown policy.
     pub options: ServiceOptions,
     /// Actual kernel Unix credential policy.
     pub unix: UnixAccess,
+}
+/// Selectors used when the authenticated GNUnet underlay is enabled.
+pub struct GnunetPorts {
+    /// Actual CORE application selector.
+    pub core: EndpointSource,
+    /// Actual NSE statistical subscription selector when that service is owned.
+    pub nse: Option<EndpointSource>,
+    /// Actual PEERSTORE HELLO monitor selector.
+    pub peerstore: EndpointSource,
+    /// Actual TRANSPORT application hint/suggestion selector.
+    pub transport: EndpointSource,
 }
 /// Real installed BLOCK registry and exact explicit HELLO/native group profile.
 pub struct Blocks {
@@ -72,17 +79,46 @@ pub struct Blocks {
 }
 /// Explicit official underlay selection; the algorithm and local cache stay shared.
 #[derive(Clone, Copy, Debug)]
-pub struct Underlays {
-    /// Enable the ordinary GNUnet CORE/NSE/TRANSPORT/PEERSTORE integration.
-    pub gnunet: bool,
-    /// Enable the official direct IP/UDP envelope with these native bounds.
-    pub ip: Option<crate::ip::Config>,
+pub enum Underlays<Gnunet = ()> {
+    /// Authenticated GNUnet underlay through CORE.
+    Gnunet(Gnunet),
+    /// Direct official IP/UDP underlay.
+    Ip(crate::ip::Config),
+    /// Both carriers feed the same logical DHT owner.
+    Both {
+        /// Authenticated GNUnet underlay through CORE.
+        gnunet: Gnunet,
+        /// Direct official IP/UDP underlay.
+        ip: crate::ip::Config,
+    },
 }
-impl Default for Underlays {
-    fn default() -> Self {
-        Self {
-            gnunet: true,
-            ip: None,
+impl<Gnunet> Underlays<Gnunet> {
+    /// Whether the authenticated GNUnet underlay was selected.
+    #[must_use]
+    pub const fn uses_gnunet(&self) -> bool {
+        matches!(self, Self::Gnunet(_) | Self::Both { .. })
+    }
+
+    /// Whether the direct official IP/UDP underlay was selected.
+    #[must_use]
+    pub const fn uses_ip(&self) -> bool {
+        matches!(self, Self::Ip(_) | Self::Both { .. })
+    }
+
+    #[cfg(feature = "startup")]
+    pub(crate) fn map_gnunet<T>(self, make: impl FnOnce(Gnunet) -> T) -> Underlays<T> {
+        match self {
+            Self::Gnunet(gnunet) => Underlays::Gnunet(make(gnunet)),
+            Self::Ip(ip) => Underlays::Ip(ip),
+            Self::Both { gnunet, ip } => Underlays::Both { gnunet: make(gnunet), ip },
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (Option<Gnunet>, Option<crate::ip::Config>) {
+        match self {
+            Self::Gnunet(gnunet) => (Some(gnunet), None),
+            Self::Ip(ip) => (None, Some(ip)),
+            Self::Both { gnunet, ip } => (Some(gnunet), Some(ip)),
         }
     }
 }
@@ -90,8 +126,6 @@ impl Default for Underlays {
 /// total lifetime; finite source renewals are actual newly admitted sources.
 #[derive(Clone, Copy)]
 pub struct Limits {
-    /// Actual enabled native underlays.
-    pub underlays: Underlays,
     /// Existing bounded cache/local request policy.
     pub local: gnunet_dht::service::Limits,
     /// Original peer/reverse-route/output policy.
@@ -110,10 +144,8 @@ pub struct Limits {
     pub pils_profile: gnunet_pils::Profile,
     /// Original native enum32 profile for CORE class fields.
     pub core_order: gnunet_core_client_host::ClassOrder,
-    /// Per-local-MQ retained immutable output frame cap.
-    pub client_frames: usize,
-    /// Per-local-MQ retained immutable output bytes.
-    pub client_bytes: usize,
+    /// Per-local-MQ frame and retained wire byte budget. It must fit one maximum frame.
+    pub client_output: Budget,
     /// Aggregate original handoffs across all underlays, at most64.
     pub native_sends: usize,
     /// Actual syscall slice cap.
@@ -130,8 +162,7 @@ pub struct Limits {
     pub retirement: Duration,
     /// Whole dedicated read-only HELLO monitor lifetime before actual renewal.
     pub discovery_lifetime: Duration,
-    /// Whether fresh HELLO address candidates request TRANSPORT validation.
-    /// Existing connected-peer preferences still follow actual CORE events.
+    /// Enable automatic peer discovery. Explicit local HELLO offers still request a dial.
     pub try_connect: bool,
     /// Total candidate HELLO/address records retained for validation hints.
     pub addresses: usize,
@@ -141,7 +172,6 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            underlays: Underlays::default(),
             local: gnunet_dht::service::Limits::default(),
             network: gnunet_dht::network::Limits {
                 put_frame_limit: gnunet_dht::network::PutFrameLimit::WIRE,
@@ -152,8 +182,8 @@ impl Default for Limits {
             nse: gnunet_nse_client_host::Limits::default(),
             peerstore: gnunet_peerstore_client_host::Limits::default(),
             hello: gnunet_hello::Limits {
-                maximum_input_bytes: 65535,
-                maximum_address_bytes: 65535,
+                maximum_input_bytes: MAX_MESSAGE_SIZE,
+                maximum_address_bytes: MAX_MESSAGE_SIZE,
                 maximum_addresses: 1024,
             },
             pils_profile: gnunet_pils::Profile::Reference029,
@@ -162,10 +192,12 @@ impl Default for Limits {
             } else {
                 gnunet_core_client_host::ClassOrder::Big
             },
-            client_frames: 32,
-            client_bytes: 1024 * 1024,
+            client_output: Budget {
+                frames: 32,
+                bytes: 1024 * 1024,
+            },
             native_sends: 64,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             initial: Duration::from_secs(60),
             source_lifetime: Duration::from_secs(86400),
             input_lifetime: Duration::from_secs(30),
@@ -176,6 +208,22 @@ impl Default for Limits {
             addresses: 1024,
             address_bytes: 4 * 1024 * 1024,
         }
+    }
+}
+impl Limits {
+    pub(crate) fn client_framing(&self) -> Result<framing::Limits, Fault> {
+        if self.client_output.bytes < MAX_MESSAGE_SIZE {
+            return Err(Fault::Capacity);
+        }
+        let framing = framing::Limits {
+            frame_bytes: MAX_MESSAGE_SIZE,
+            ordinary: self.client_output,
+            reserved: Budget::default(),
+            accounting: Accounting::Retained,
+            io_slice_bytes: self.io_slice_bytes,
+        };
+        framing.validate()?;
+        Ok(framing)
     }
 }
 /// Which original independently owned native source produced an observation.
@@ -195,6 +243,8 @@ pub enum Provider {
     Peerstore,
     /// Original TRANSPORT hint/suggestion MQ.
     Transport,
+    /// Optional external DATACACHE worker.
+    Cache,
 }
 /// Owned original cause. Reports/logging never include DHT packets or bodies.
 #[derive(Debug)]

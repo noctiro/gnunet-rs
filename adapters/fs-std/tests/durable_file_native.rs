@@ -2,10 +2,6 @@
 //! The peer serves real encoder outputs; it is a bounded protocol fixture, not
 //! a production FS daemon, original-C or P2P interoperability observation.
 #![cfg(all(any(unix, windows), feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The finite native flow asserts actual requests, authenticated bytes and original MQ retirement"
-)]
 use gnunet_crypto::EddsaPrivateKey;
 use gnunet_fs::{
     Content, Location, Uri,

@@ -1,7 +1,8 @@
 //! Publication and deletion policy over a checked serialized record set.
 
-use super::{absolute_expiry, contributes_public_expiry, tombstone_floor, visible};
-use gnunet_gnsrecord::{RECORD_HEADER_LEN, RecordData, RecordSet, RecordType};
+use super::{APEX, absolute_expiry, contributes_public_expiry, tombstone_floor, visible};
+use core::num::NonZeroU64;
+use gnunet_gnsrecord::{RECORD_HEADER_LEN, RecordData, RecordFlags, RecordSet, RecordType};
 use gnunet_types::Error;
 
 pub(crate) fn has_non_tombstone(records: RecordSet<'_>) -> Result<bool, Error> {
@@ -24,7 +25,7 @@ pub(crate) fn public_expiry(
     let bytes = records.record_bytes();
     let mut tail = bytes;
     let mut used = 0;
-    let mut floor = 0;
+    let mut tombstone = 0;
     while !tail.is_empty() {
         let offset = bytes.len() - tail.len();
         let (record, remaining) = RecordData::decode_prefix(tail)?;
@@ -32,13 +33,35 @@ pub(crate) fn public_expiry(
         if !visible(record, now) {
             continue;
         }
-        floor = tombstone_floor(record, now, floor);
+        tombstone = tombstone_floor(record, now, tombstone);
         if contributes_public_expiry(label, record) {
             *offsets.get_mut(used).ok_or(Error::Capacity)? = offset;
             used += 1;
         }
     }
-    Ok(expiration_at_offsets(bytes, &mut offsets[..used], now)?.max(floor))
+    Ok(expiration_at_offsets(bytes, &mut offsets[..used], now)?.max(tombstone))
+}
+
+/// Cached private data may outlive later STORE replacements. Compute the
+/// retention deadline from committed input only; it never sets a public floor.
+pub(crate) fn private_horizon(
+    label: &[u8],
+    records: RecordSet<'_>,
+    retained: Option<NonZeroU64>,
+    now: u64,
+) -> Result<Option<NonZeroU64>, Error> {
+    let mut deadline = retained.map_or(0, NonZeroU64::get);
+    for record in records.iter() {
+        let record = record?;
+        if record.flags.contains(RecordFlags::PRIVATE)
+            && !record.flags.contains(RecordFlags::MAINTENANCE)
+            && record.record_type != RecordType::TOMBSTONE
+            && !(label == APEX && record.record_type == RecordType::NICK)
+        {
+            deadline = deadline.max(absolute_expiry(record, now));
+        }
+    }
+    Ok(NonZeroU64::new(deadline).filter(|n| n.get() >= now))
 }
 
 pub(crate) fn expiration_at_offsets(

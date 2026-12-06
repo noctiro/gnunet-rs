@@ -1,9 +1,11 @@
 //! Active contrib CONSENSUS IPC and old SET round-context/wrapper formats.
 //! No inactive541–545 peer transport, private ACK or caller allocation is added.
-use super::{Frame, MessageHeader, MessageType, message_type as mt};
+use super::{Frame, HEADER_LEN, MessageHeader, MessageType, message_type as mt};
 use gnunet_types::Error;
 /// Actual common prefix of an IPC join.
 pub const JOIN_PREFIX: usize = 88;
+/// IPC header and element type shared by INSERT and RECEIVED_ELEMENT.
+pub const IPC_ELEMENT_PREFIX: usize = HEADER_LEN + size_of::<u16>();
 /// Public application type ceiling; larger values are reserved by CONSENSUS.
 pub const USER_TYPE_MAX: u16 = 0xfff0;
 /// Standard outer generic SET element type.
@@ -14,6 +16,17 @@ pub const ELEMENT_PREFIX: usize = 3;
 /// inside one CADET application message. Local INSERT IPC capacity is separate.
 pub const MAX_APPLICATION_ELEMENT_BYTES: usize =
     super::cadet::MAX_APPLICATION_MESSAGE_SIZE - super::set::UNION_ELEMENT_PREFIX - ELEMENT_PREFIX;
+
+/// Complete local JOIN frame extent for the given number of peers.
+pub fn join_encoded_len(peers: usize) -> Result<usize, Error> {
+    u32::try_from(peers).map_err(|_| Error::TooLarge)?;
+    let bytes = peers
+        .checked_mul(size_of::<[u8; 32]>())
+        .and_then(|n| n.checked_add(JOIN_PREFIX))
+        .ok_or(Error::Overflow)?;
+    size(mt::CONSENSUS_CLIENT_JOIN, bytes)
+}
+
 fn be16(b: &[u8], i: usize) -> Result<u16, Error> {
     Ok(u16::from_be_bytes(
         b.get(i..i + 2)
@@ -61,6 +74,61 @@ pub struct Join<'a> {
     /// Participants, optionally omitting the actual local identity.
     pub peers: &'a [[u8; 32]],
 }
+impl<'a> Join<'a> {
+    /// Separate the session metadata from the borrowed peer column.
+    #[must_use]
+    pub const fn into_parts(self) -> (JoinHeader, &'a [[u8; 32]]) {
+        (
+            JoinHeader {
+                session: self.session,
+                start: self.start,
+                deadline: self.deadline,
+            },
+            self.peers,
+        )
+    }
+}
+
+/// Fixed JOIN fields, independent of how the caller stores its peer roster.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JoinHeader {
+    /// Original application/session hash, independent of the derived global ID.
+    pub session: [u8; 64],
+    /// Original absolute UTC microseconds.
+    pub start: u64,
+    /// Original absolute UTC expiration, never renewed by a retry.
+    pub deadline: u64,
+}
+impl JoinHeader {
+    /// Write the official JOIN directly from borrowed peers in source order.
+    ///
+    /// # Errors
+    /// Rejects frame size or output capacity before writing. If the iterator
+    /// yields a different count from its reported length, its peer column may
+    /// be partially written, but the frame header is left unchanged.
+    pub fn encode<'a>(
+        self,
+        mut peers: impl ExactSizeIterator<Item = &'a [u8; 32]>,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let count = peers.len();
+        let n = join_encoded_len(count)?;
+        let frame = out.get_mut(..n).ok_or(Error::Capacity)?;
+        for dst in frame[JOIN_PREFIX..].as_chunks_mut::<32>().0 {
+            *dst = *peers.next().ok_or(Error::Malformed)?;
+        }
+        if peers.next().is_some() {
+            return Err(Error::Malformed);
+        }
+        begin(frame, mt::CONSENSUS_CLIENT_JOIN, n)?;
+        let count = u32::try_from(count).map_err(|_| Error::TooLarge)?;
+        frame[4..8].copy_from_slice(&count.to_be_bytes());
+        frame[8..72].copy_from_slice(&self.session);
+        frame[72..80].copy_from_slice(&self.start.to_be_bytes());
+        frame[80..JOIN_PREFIX].copy_from_slice(&self.deadline.to_be_bytes());
+        Ok(n)
+    }
+}
 /// Only normal active client requests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientRequest<'a> {
@@ -97,7 +165,7 @@ impl<'a> ClientRequest<'a> {
             }
             mt::CONSENSUS_CLIENT_INSERT => Ok(Self::Insert {
                 element_type: be16(input, 4)?,
-                data: input.get(6..).ok_or(Error::Truncated)?,
+                data: input.get(IPC_ELEMENT_PREFIX..).ok_or(Error::Truncated)?,
             }),
             mt::CONSENSUS_CLIENT_CONCLUDE if input.len() == 4 => Ok(Self::Conclude),
             _ => Err(Error::Unsupported),
@@ -106,20 +174,12 @@ impl<'a> ClientRequest<'a> {
     /// Actual standard complete frame size, checked before output mutation.
     pub fn encoded_len(self) -> Result<usize, Error> {
         match self {
-            Self::Join(j) => {
-                u32::try_from(j.peers.len()).map_err(|_| Error::TooLarge)?;
-                size(
-                    mt::CONSENSUS_CLIENT_JOIN,
-                    j.peers
-                        .len()
-                        .checked_mul(32)
-                        .and_then(|n| n.checked_add(JOIN_PREFIX))
-                        .ok_or(Error::Overflow)?,
-                )
-            }
+            Self::Join(j) => join_encoded_len(j.peers.len()),
             Self::Insert { data, .. } => size(
                 mt::CONSENSUS_CLIENT_INSERT,
-                data.len().checked_add(6).ok_or(Error::Overflow)?,
+                data.len()
+                    .checked_add(IPC_ELEMENT_PREFIX)
+                    .ok_or(Error::Overflow)?,
             ),
             Self::Conclude => Ok(4),
         }
@@ -127,30 +187,23 @@ impl<'a> ClientRequest<'a> {
     /// Encode exact source fields; unlike the C API's zero-filled INSERT omission,
     /// an explicitly supplied nonzero type is never silently discarded.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
-        let n = self.encoded_len()?;
-        let t = match self {
-            Self::Join(_) => mt::CONSENSUS_CLIENT_JOIN,
-            Self::Insert { .. } => mt::CONSENSUS_CLIENT_INSERT,
-            Self::Conclude => mt::CONSENSUS_CLIENT_CONCLUDE,
-        };
-        begin(out, t, n)?;
         match self {
-            Self::Join(j) => {
-                out[4..8].copy_from_slice(&(j.peers.len() as u32).to_be_bytes());
-                out[8..72].copy_from_slice(&j.session);
-                out[72..80].copy_from_slice(&j.start.to_be_bytes());
-                out[80..88].copy_from_slice(&j.deadline.to_be_bytes());
-                for (dst, p) in out[88..n].as_chunks_mut::<32>().0.iter_mut().zip(j.peers) {
-                    *dst = *p;
-                }
+            Self::Join(join) => {
+                let (header, peers) = join.into_parts();
+                header.encode(peers.iter(), out)
             }
             Self::Insert { element_type, data } => {
-                out[4..6].copy_from_slice(&element_type.to_be_bytes());
-                out[6..n].copy_from_slice(data);
+                let n = self.encoded_len()?;
+                begin(out, mt::CONSENSUS_CLIENT_INSERT, n)?;
+                out[HEADER_LEN..IPC_ELEMENT_PREFIX].copy_from_slice(&element_type.to_be_bytes());
+                out[IPC_ELEMENT_PREFIX..n].copy_from_slice(data);
+                Ok(n)
             }
-            Self::Conclude => {}
+            Self::Conclude => {
+                begin(out, mt::CONSENSUS_CLIENT_CONCLUDE, HEADER_LEN)?;
+                Ok(HEADER_LEN)
+            }
         }
-        Ok(n)
     }
 }
 /// Normal server output, with no fabricated failure/insert acknowledgement frame.
@@ -173,7 +226,7 @@ impl<'a> ClientResponse<'a> {
         match f.header().message_type() {
             mt::CONSENSUS_CLIENT_RECEIVED_ELEMENT => Ok(Self::Element {
                 element_type: be16(input, 4)?,
-                data: input.get(6..).ok_or(Error::Truncated)?,
+                data: input.get(IPC_ELEMENT_PREFIX..).ok_or(Error::Truncated)?,
             }),
             mt::CONSENSUS_CLIENT_CONCLUDE_DONE if input.len() == 4 => Ok(Self::Done),
             _ => Err(Error::Unsupported),
@@ -184,7 +237,9 @@ impl<'a> ClientResponse<'a> {
         match self {
             Self::Element { data, .. } => size(
                 mt::CONSENSUS_CLIENT_RECEIVED_ELEMENT,
-                data.len().checked_add(6).ok_or(Error::Overflow)?,
+                data.len()
+                    .checked_add(IPC_ELEMENT_PREFIX)
+                    .ok_or(Error::Overflow)?,
             ),
             Self::Done => Ok(4),
         }
@@ -201,8 +256,8 @@ impl<'a> ClientResponse<'a> {
             n,
         )?;
         if let Self::Element { element_type, data } = self {
-            out[4..6].copy_from_slice(&element_type.to_be_bytes());
-            out[6..n].copy_from_slice(data);
+            out[HEADER_LEN..IPC_ELEMENT_PREFIX].copy_from_slice(&element_type.to_be_bytes());
+            out[IPC_ELEMENT_PREFIX..n].copy_from_slice(data);
         }
         Ok(n)
     }

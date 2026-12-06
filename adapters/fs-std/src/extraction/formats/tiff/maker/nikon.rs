@@ -17,21 +17,6 @@ const NRW_SIGNATURE: &[u8] = b"NRW ";
 const ISO_INFO: u16 = 0x0025;
 const ISO_INFO_BYTES: u64 = 14;
 
-/// One checked embedded directory. External values must follow its rows.
-struct Records {
-    fields: Selection,
-    values_start: u64,
-}
-
-impl Records {
-    fn field(&self, tag: u16) -> Option<Row> {
-        self.fields.unique_complete(tag).filter(|row| {
-            row.external_offset()
-                .is_none_or(|offset| offset >= self.values_start)
-        })
-    }
-}
-
 pub(in crate::extraction::formats::tiff) enum Header {
     Bare,
     ParentRelative,
@@ -59,6 +44,16 @@ fn open_embedded<'reader, E, Read: FnMut(u64, &mut [u8]) -> Result<(), E>>(
     Tiff::open(section, ProfileKind::Embedded)
 }
 
+fn read_records<E>(
+    note: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
+    accepts: impl Fn(u16) -> bool,
+) -> Result<Option<Selection>, E> {
+    let Some(directory) = note.directory(note.first_offset())? else {
+        return Ok(None);
+    };
+    Selection::read_directory(note, directory.with_trailing_values(), accepts)
+}
+
 pub(super) fn visit_embedded<E>(
     tiff: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
     row: Row,
@@ -70,12 +65,7 @@ pub(super) fn visit_embedded<E>(
         return Ok(());
     };
     let fields = Fields::NikonAscii;
-    let first = note.first_offset();
-    let Some(directory) = note.directory(first)? else {
-        return Ok(());
-    };
-    let values_start = directory.encoded_end();
-    let Some(fields_read) = Selection::read_directory(&mut note, directory, |tag| {
+    let Some(records) = read_records(&mut note, |tag| {
         fields
             .field(tag)
             .is_some_and(|(kind, _)| kind != ISO_SPEED || !observed.iso)
@@ -87,26 +77,16 @@ pub(super) fn visit_embedded<E>(
     else {
         return Ok(());
     };
-    let records = Records {
-        fields: fields_read,
-        values_start,
-    };
-    emit_selection(
-        &mut note,
-        &records.fields,
-        fields,
-        limit,
-        &mut |kind, value| {
-            observed.observe(kind);
-            emit(kind, value)
-        },
-    )?;
+    emit_selection(&mut note, &records, fields, limit, &mut |kind, value| {
+        observed.observe(kind);
+        emit(kind, value)
+    })?;
 
     // Nikon's logarithmic ISOInfo reading is less precise than the direct
     // reading in EXIF or in the MakerNote. Its second reading is separate.
     if !observed.iso
         && let Some(info) = records
-            .field(ISO_INFO)
+            .unique_complete(ISO_INFO)
             .filter(|row| row.kind() == Kind::Undefined && row.count() == ISO_INFO_BYTES)
         && let Some([coded]) = note.read_field_range(&info, 0, 1)?
     {
@@ -157,16 +137,16 @@ pub(in crate::extraction::formats::tiff) fn raw_identity<E>(
             let Some(mut note) = open_embedded(tiff, row)? else {
                 return Ok(None);
             };
-            let offset = note.first_offset();
-            let Some(fields) = Selection::read(&mut note, offset, |tag| tag == NRW_DATA)? else {
+            let Some(fields) = read_records(&mut note, |tag| tag == NRW_DATA)? else {
                 return Ok(None);
             };
-            let Some(field) = fields.find(NRW_DATA).filter(|field| {
-                !field.duplicate && matches!(field.row.kind(), Kind::Undefined | Kind::Byte)
-            }) else {
+            let Some(row) = fields
+                .unique_complete(NRW_DATA)
+                .filter(|row| matches!(row.kind(), Kind::Undefined | Kind::Byte))
+            else {
                 return Ok(Some(RawIdentity::Nikon));
             };
-            let prefix = note.read_field_range(&field.row, 0, NRW_SIGNATURE.len())?;
+            let prefix = note.read_field_range(&row, 0, NRW_SIGNATURE.len())?;
             Ok(Some(if prefix == Some(NRW_SIGNATURE) {
                 RawIdentity::Nrw
             } else {

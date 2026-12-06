@@ -150,7 +150,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 self.prepare_authorization(source, member, wrapper, event, now, deadline)
             }
             GroupStep::Announce(id) => {
-                self.prepare_announcement(source, member, id, expires - now, entropy, now, deadline)
+                let timing = AnnouncementTiming::new(
+                    gnunet_types::AbsoluteTime::from_micros(now),
+                    gnunet_types::AbsoluteTime::from_micros(deadline),
+                    gnunet_types::RelativeTime::from_micros(expires - now),
+                )?;
+                self.prepare_announcement(source, member, id, timing, entropy)
             }
         }
         .map(Some)

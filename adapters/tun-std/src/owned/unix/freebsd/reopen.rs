@@ -1,11 +1,15 @@
 //! One-shot closure of a manual TUN FD followed by recoverable native open.
-use super::{AsyncTun, Epoch, FreeBsdRecovery, OwnedTun, platform, register, registration_refusal};
+use super::{
+    AsyncTun, Epoch, FreeBsdRecovery, Info, OwnedTun, PacketCandidate, PacketClose, ParkedTun,
+    platform, recreate::RecreateSource, register,
+};
 use std::{fmt, io};
 use tokio::time::Instant;
 
-enum Preflight {
-    Transient,
-    CloseAttempt(io::Result<()>),
+#[derive(Debug)]
+enum ReopenPacket {
+    Parked(ParkedTun),
+    Candidate(PacketCandidate),
 }
 
 /// A checkpointed manual TUN after confirmed retirement of its original FD.
@@ -13,7 +17,7 @@ enum Preflight {
 #[derive(Debug)]
 #[must_use]
 pub struct FreeBsdReopen {
-    tun: OwnedTun,
+    packet: ReopenPacket,
     original: Epoch,
     until: Instant,
 }
@@ -41,15 +45,15 @@ pub enum FreeBsdReopenStartError {
 #[derive(Debug)]
 #[must_use]
 pub struct FreeBsdUnconfirmedClose {
-    tun: OwnedTun,
+    parked: ParkedTun,
     original: Epoch,
     error: io::Error,
 }
 
 impl FreeBsdUnconfirmedClose {
-    pub(super) fn new(tun: OwnedTun, original: Epoch, error: io::Error) -> Self {
+    pub(super) fn new(parked: ParkedTun, original: Epoch, error: io::Error) -> Self {
         Self {
-            tun,
+            parked,
             original,
             error,
         }
@@ -70,7 +74,7 @@ impl FreeBsdUnconfirmedClose {
     /// No further FD close or administrative ioctl is attempted. The cleanup
     /// error holds the original interface and active checkpoint.
     pub fn defer_cleanup(self) -> (io::Error, io::Result<()>) {
-        (self.error, defer_cleanup(self.tun))
+        (self.error, self.parked.defer_cleanup())
     }
 }
 
@@ -184,46 +188,48 @@ impl FreeBsdRecovery {
         until: Instant,
     ) -> Result<FreeBsdReopen, FreeBsdReopenStartError> {
         let prepared = (|| {
-            let handle = self
-                .tun
-                .handle
-                .as_mut()
-                .ok_or(io::ErrorKind::NotConnected)?;
             check_deadline(until)?;
             let scope = platform::recovery::prepare_reopen_packet(
-                handle,
+                &mut self.tun.handle,
                 &self.tun.info,
                 self.original.route_table(),
             )?;
             check_deadline(until)?;
-            Ok::<_, io::Error>(match scope {
-                platform::recovery::ReopenScope::Transient => Preflight::Transient,
-                platform::recovery::ReopenScope::Manual => {
-                    Preflight::CloseAttempt(handle.close_packet_fd())
-                }
-            })
+            Ok(scope)
         })();
-        let FreeBsdRecovery { tun, original } = self;
         match prepared {
-            Err(error) => Err(FreeBsdReopenStartError::BeforeClose {
-                owner: Box::new(FreeBsdRecovery { tun, original }),
-                error,
-            }),
-            Ok(Preflight::Transient) => Err(FreeBsdReopenStartError::Transient(Box::new(
-                FreeBsdRecovery { tun, original },
-            ))),
-            Ok(Preflight::CloseAttempt(Err(error))) => Err(
-                FreeBsdReopenStartError::CloseUnconfirmed(Box::new(FreeBsdUnconfirmedClose {
-                    tun,
-                    original,
-                    error,
-                })),
-            ),
-            Ok(Preflight::CloseAttempt(Ok(()))) => Ok(FreeBsdReopen {
-                tun,
+            Err(error) => return Err(self.before_close(error)),
+            Ok(platform::recovery::ReopenScope::Transient) => {
+                return Err(FreeBsdReopenStartError::Transient(Box::new(self)));
+            }
+            Ok(platform::recovery::ReopenScope::Manual) => {}
+        }
+        let Self { tun, original } = self;
+        match tun.close_for_recovery() {
+            Ok(PacketClose {
+                parked,
+                result: Ok(()),
+            }) => Ok(FreeBsdReopen {
+                packet: ReopenPacket::Parked(parked),
                 original,
                 until,
             }),
+            Ok(PacketClose {
+                parked,
+                result: Err(error),
+            }) => Err(FreeBsdReopenStartError::CloseUnconfirmed(Box::new(
+                FreeBsdUnconfirmedClose::new(parked, original, error),
+            ))),
+            Err(tun) => {
+                Err(Self { tun, original }.before_close(io::ErrorKind::NotConnected.into()))
+            }
+        }
+    }
+
+    fn before_close(self, error: io::Error) -> FreeBsdReopenStartError {
+        FreeBsdReopenStartError::BeforeClose {
+            owner: Box::new(self),
+            error,
         }
     }
 }
@@ -236,16 +242,8 @@ impl FreeBsdReopen {
         self,
         keys: Vec<super::FreeBsdRouteKey>,
     ) -> Result<super::FreeBsdRecreate, super::FreeBsdRecreateStartError<Self>> {
-        let Self {
-            tun,
-            original,
-            until,
-        } = self;
-        super::recreate::begin(tun, original, keys, until, |tun, original| Self {
-            tun,
-            original,
-            until,
-        })
+        let until = self.until;
+        super::recreate::begin(self, keys, until)
     }
 
     /// Open and register the original unit. An already opened candidate FD is
@@ -255,45 +253,63 @@ impl FreeBsdReopen {
     /// Retains the original interface, checkpoint and any opened FD. Native
     /// operations cannot be preempted. Check the returned deadline again before
     /// exposing packet readiness.
-    pub fn open(mut self) -> Result<FreeBsdReopened, FreeBsdReopenError> {
-        if let Err(error) = check_deadline(self.until) {
-            return Err(self.refused(FreeBsdReopenStage::Deadline, error));
-        }
-        let Some(handle) = self.tun.handle.as_mut() else {
-            return Err(self.refused(FreeBsdReopenStage::Open, io::ErrorKind::NotConnected.into()));
-        };
-        let fib = self.original.route_table();
-        if handle.fd().is_err()
-            && let Err(error) =
-                platform::recovery::open_retained_packet(handle, &self.tun.info, fib)
-        {
-            return Err(self.refused(FreeBsdReopenStage::Open, error));
-        }
-        if let Err(error) = check_deadline(self.until) {
-            return Err(self.refused(FreeBsdReopenStage::Deadline, error));
-        }
-        if let Err(error) = platform::recovery::verify_retained_packet(handle, &self.tun.info, fib)
-        {
-            return Err(self.refused(FreeBsdReopenStage::Qualify, error));
-        }
+    pub fn open(self) -> Result<FreeBsdReopened, FreeBsdReopenError> {
         if let Err(error) = check_deadline(self.until) {
             return Err(self.refused(FreeBsdReopenStage::Deadline, error));
         }
         let Self {
-            tun,
+            packet,
             original,
             until,
         } = self;
-        match register(tun, &original) {
+        let fib = original.route_table();
+        let mut candidate = match packet {
+            ReopenPacket::Candidate(candidate) => candidate,
+            ReopenPacket::Parked(mut parked) => {
+                match platform::recovery::open_retained_packet(
+                    &mut parked.interface.lease,
+                    &parked.info,
+                    fib,
+                ) {
+                    Ok(fd) => parked.with_candidate(fd),
+                    Err(error) => {
+                        return Err(Self {
+                            packet: ReopenPacket::Parked(parked),
+                            original,
+                            until,
+                        }
+                        .refused(FreeBsdReopenStage::Open, error));
+                    }
+                }
+            }
+        };
+        let qualified = (|| {
+            check_deadline(until).map_err(|error| (FreeBsdReopenStage::Deadline, error))?;
+            platform::recovery::verify_retained_packet(&mut candidate.handle, &candidate.info, fib)
+                .map_err(|error| (FreeBsdReopenStage::Qualify, error))?;
+            check_deadline(until).map_err(|error| (FreeBsdReopenStage::Deadline, error))
+        })();
+        if let Err((stage, error)) = qualified {
+            return Err(Self {
+                packet: ReopenPacket::Candidate(candidate),
+                original,
+                until,
+            }
+            .refused(stage, error));
+        }
+        let tun = OwnedTun::verified(candidate.handle, candidate.info, candidate.limits, fib);
+        match register(tun) {
             Ok(source) => Ok(FreeBsdReopened {
                 source,
                 original,
                 until,
             }),
             Err(failure) => {
-                let (tun, error) = registration_refusal(*failure);
+                let (tun, error) = failure.into_parts();
                 Err(Self {
-                    tun,
+                    packet: ReopenPacket::Candidate(PacketCandidate::from_refused_registration(
+                        tun,
+                    )),
                     original,
                     until,
                 }
@@ -308,7 +324,10 @@ impl FreeBsdReopen {
     /// # Errors
     /// Returns the retained interface cleanup owner and any actual FD error.
     pub fn defer_cleanup(self) -> io::Result<()> {
-        defer_cleanup(self.tun)
+        match self.packet {
+            ReopenPacket::Parked(parked) => parked.defer_cleanup(),
+            ReopenPacket::Candidate(candidate) => candidate.defer_cleanup(),
+        }
     }
 
     fn refused(self, stage: FreeBsdReopenStage, error: io::Error) -> FreeBsdReopenError {
@@ -320,6 +339,43 @@ impl FreeBsdReopen {
     }
 }
 
+impl RecreateSource for FreeBsdReopen {
+    fn parts(&mut self) -> (&Info, Option<&mut platform::InterfaceLease>, &Epoch) {
+        let (info, lease) = match &mut self.packet {
+            ReopenPacket::Parked(parked) => (&parked.info, Some(&mut parked.interface.lease)),
+            ReopenPacket::Candidate(candidate) => {
+                (&candidate.info, candidate.handle.interface_mut())
+            }
+        };
+        (info, lease, &self.original)
+    }
+
+    fn close_packet(self) -> Result<(PacketClose, Epoch), Self> {
+        let Self {
+            packet,
+            original,
+            until,
+        } = self;
+        match packet {
+            ReopenPacket::Parked(parked) => Ok((
+                PacketClose {
+                    parked,
+                    result: Ok(()),
+                },
+                original,
+            )),
+            ReopenPacket::Candidate(candidate) => match candidate.close_for_recovery() {
+                Ok(close) => Ok((close, original)),
+                Err(candidate) => Err(Self {
+                    packet: ReopenPacket::Candidate(candidate),
+                    original,
+                    until,
+                }),
+            },
+        }
+    }
+}
+
 fn check_deadline(until: Instant) -> io::Result<()> {
     if Instant::now() >= until {
         return Err(io::ErrorKind::TimedOut.into());
@@ -327,45 +383,40 @@ fn check_deadline(until: Instant) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn defer_cleanup(mut tun: OwnedTun) -> io::Result<()> {
-    tun.defer_interface_cleanup();
-    tun.close()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DeviceHandle, Info, Limits, Mode, Stamp};
+    use crate::{
+        DeviceCleanupError, DeviceHandle, Limits, Mode,
+        recovery::{Journal, Record, State, test_fixture::PrivateCheckpoint},
+    };
+    use gnunet_native::filesystem::FileIdentity;
     use std::{
-        cell::Cell,
+        io::{Read, Write},
         os::fd::{AsRawFd, OwnedFd},
-        rc::Rc,
+        os::unix::net::UnixStream,
         time::Duration,
     };
 
-    fn owner() -> io::Result<FreeBsdRecovery> {
-        let fd = OwnedFd::from(std::fs::File::open("/dev/null")?);
-        let tun = OwnedTun {
-            handle: Some(DeviceHandle::from_fd(fd)),
-            info: Info {
+    fn owner(handle: DeviceHandle) -> FreeBsdRecovery {
+        OwnedTun::verified(
+            handle,
+            Info {
                 name: String::from("tun42"),
                 index: 42,
                 mode: Mode::FreeBsd,
             },
-            limits: Limits::default(),
-            epoch: Epoch(Rc::new(Stamp {
-                alive: Cell::new(true),
-                route_table: Some(0),
-            })),
-            next_effect: 0,
-        };
-        Ok(tun.retain_freebsd())
+            Limits::default(),
+            Some(0),
+        )
+        .retain_freebsd()
     }
 
     #[test]
     fn refused_preflight_keeps_the_original_fd() -> io::Result<()> {
-        let owner = owner()?;
-        let original_fd = owner.tun.descriptor()?.as_raw_fd();
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null")?);
+        let owner = owner(DeviceHandle::from_fd(fd));
+        let original_fd = owner.tun.descriptor().as_raw_fd();
         let original_epoch = owner.original_epoch().clone();
         let until = Instant::now() + Duration::from_secs(5);
         let Err(FreeBsdReopenStartError::BeforeClose { owner, .. }) = owner.begin_reopen(until)
@@ -376,7 +427,7 @@ mod tests {
         };
         if owner.original_epoch() != &original_epoch
             || original_epoch.current()
-            || owner.tun.descriptor()?.as_raw_fd() != original_fd
+            || owner.tun.descriptor().as_raw_fd() != original_fd
         {
             return Err(io::Error::other(
                 "preflight lost the original descriptor or epoch",
@@ -387,13 +438,14 @@ mod tests {
 
     #[test]
     fn physical_retry_preserves_an_existing_candidate_fd() -> io::Result<()> {
-        let FreeBsdRecovery { tun, original } = owner()?;
-        let candidate_fd = tun.descriptor()?.as_raw_fd();
+        let (fd, mut peer) = UnixStream::pair()?;
+        peer.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let FreeBsdRecovery { tun, original } = owner(DeviceHandle::from_fd(fd.into()));
         let until = Instant::now() + Duration::from_secs(5);
         // Model a previously opened candidate without a managed interface.
         // Qualification must fail before any attempt to close or reopen it.
         let reopen = FreeBsdReopen {
-            tun,
+            packet: ReopenPacket::Candidate(PacketCandidate::from_refused_registration(tun)),
             original,
             until,
         };
@@ -402,14 +454,93 @@ mod tests {
             .err()
             .ok_or_else(|| io::Error::other("unqualified candidate was accepted"))?;
         let (reopen, stage, _) = failure.into_parts();
+        let ReopenPacket::Candidate(candidate) = &reopen.packet else {
+            return Err(io::Error::other(
+                "qualification dropped the opened candidate",
+            ));
+        };
         if stage != FreeBsdReopenStage::Qualify
             || reopen.until != until
-            || reopen.tun.descriptor()?.as_raw_fd() != candidate_fd
+            || reopen.original.current()
         {
             return Err(io::Error::other(
-                "physical qualification replaced the candidate or extended the deadline",
+                "qualification changed the original epoch or deadline",
             ));
         }
-        reopen.defer_cleanup()
+        std::fs::File::from(candidate.handle.fd().try_clone()?).write_all(b"a")?;
+        let mut byte = [0];
+        peer.read_exact(&mut byte)?;
+        if byte != *b"a" {
+            return Err(io::Error::other(
+                "original candidate did not reach its peer",
+            ));
+        }
+        reopen.defer_cleanup()?;
+        if peer.read(&mut byte)? != 0 {
+            return Err(io::Error::other("candidate was not closed during cleanup"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_packet_close_keeps_the_original_checkpoint_locked() -> io::Result<()> {
+        let private = PrivateCheckpoint::new()?;
+        let path = private.path();
+        let mut journal = Journal::open(&path)?;
+        let intent = journal.begin(Some("tun42"))?;
+        let mut name = [0; 16];
+        name[..5].copy_from_slice(b"tun42");
+        let record = Record {
+            name,
+            device: name,
+            index: 42,
+            birth: intent.nonce,
+            file: FileIdentity::unix(1, 2),
+        };
+        journal.activate(record.clone())?;
+        let (packet, mut peer) = UnixStream::pair()?;
+        peer.set_read_timeout(Some(Duration::from_secs(1)))?;
+        // Exercise the ownership transition after successful native preflight
+        // with private descriptors and checkpoint; no native TUN is opened.
+        let control = std::fs::File::open("/dev/null")?.into();
+        let lease =
+            platform::InterfaceLease::with_test_checkpoint(control, record.clone(), journal);
+        let FreeBsdRecovery { tun, original } =
+            owner(DeviceHandle::with_interface(packet.into(), lease));
+        let PacketClose { parked, result } = tun
+            .close_for_recovery()
+            .map_err(|_| io::Error::other("managed packet close was refused"))?;
+        result?;
+        if peer.read(&mut [0])? != 0 || original.current() {
+            return Err(io::Error::other(
+                "packet close left the original source active",
+            ));
+        }
+        let Err(cleanup) = parked.defer_cleanup() else {
+            return Err(io::Error::other(
+                "defer claimed successful interface retirement",
+            ));
+        };
+        let (descriptor_error, Some(mut retained)) =
+            cleanup.downcast::<DeviceCleanupError>()?.into_parts()
+        else {
+            return Err(io::Error::other("defer lost the original cleanup owner"));
+        };
+        if descriptor_error.is_some()
+            || retained.recovery_record() != Some(&record)
+            || retained.reconcile_checkpoint()? != &State::Active(record.clone())
+            || !Journal::open(&path).is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        {
+            return Err(io::Error::other(
+                "cleanup did not retain the original locked checkpoint",
+            ));
+        }
+        drop(retained);
+        if Journal::open(&path)?.state() != Some(&State::Active(record)) {
+            return Err(io::Error::other(
+                "dropping the owner changed the active checkpoint",
+            ));
+        }
+        Ok(())
     }
 }

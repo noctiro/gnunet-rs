@@ -1,7 +1,7 @@
 //! Unix exec-helper and byte/descriptor budgets.
 use super::{Failure, number};
 use crate::process::ProcessLimits;
-use gnunet_config::{Configuration, ProcessEnvironment, ProjectData};
+use gnunet_config::{Configuration, ProcessEnvironment};
 use std::path::PathBuf;
 pub(super) fn process(c: &Configuration, services: usize) -> Result<ProcessLimits, Failure> {
     let mut process = crate::process::ProcessLimits::default();
@@ -44,7 +44,8 @@ pub(super) fn helper(c: &Configuration) -> Result<PathBuf, Failure> {
         if sibling.is_file() {
             sibling
         } else {
-            ProjectData::default().libexec_binary_path(b"gnunet-arm-spawn-helper")?
+            c.project_data()
+                .libexec_binary_path(b"gnunet-arm-spawn-helper")?
         }
     };
     Ok(helper)

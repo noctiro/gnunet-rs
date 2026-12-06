@@ -1,24 +1,26 @@
 //! Real native advertisements, persistent mandatory matches and source reauthentication.
 //! Local Rust peers; this is not original-C or P2P acceptance.
 #![cfg(all(any(unix, windows), feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible task tests assert genuine advertisements, history and refusal boundaries"
-)]
 use gnunet_crypto::{EddsaPublicKey, gns::EdkeySecret};
 use gnunet_fs::{Content, Keyword, Keywords, Namespace, Uri, metadata as md, ublock};
 use gnunet_fs_host::{
-    durable::store::{self, Store},
+    OutputDir,
+    durable::{
+        self, RootMode,
+        store::{self, Store},
+    },
     ipc,
+    network::{DownloadOptions, tree_download::TreeDownloadOptions},
     search::{
         self, Options, Step,
-        task::{Cause, Control, Event, Limits, Phase, StopReason, Task},
+        task::{Cause, Control, DownloadPlan, Event, Limits, Phase, StopReason, Task},
     },
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 use gnunet_wire::official::fs::{BlockType, ClientPut, Request, Response};
 use std::{
     io,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -197,7 +199,7 @@ fn required_keyword_pending_match_survives_reopen_and_duplicate_hit_adds_no_raw_
         let second_run=task.run(source.duplicate()?,deadline(&source)?,|progress,event|{
             if progress.replayed_observations==1&&progress.results==1&&progress.visible_results==0 {historical_pending=true;}
             match event {
-                Event::Live{step:Step::Native{step:ipc::Step::Ignored,..},..}=>{ignored.store(true,Ordering::SeqCst);Control::Continue}
+                Event::Live{step:Step::Native{progress:ipc::Progress::Ignored,..},..}=>{ignored.store(true,Ordering::SeqCst);Control::Continue}
                 Event::Live{step:Step::Result{..},record:Some(record),..}=>{
                     assert!(historical_pending);assert!(ignored.load(Ordering::SeqCst));assert_eq!(progress.recorded_observations,2);
                     assert_eq!(progress.new_observations,1);assert_eq!(progress.new_visible_results,1);assert_eq!(record.mandatory_missing(),0);
@@ -248,7 +250,7 @@ fn expired_sks_history_replays_without_endpoint_and_fresh_crc_cannot_forge_ciphe
         assert!(absent.clock().sample()?.now.as_micros()>expiry.as_micros());
         let mut task=Task::open(&path,store::Limits::default())?;let mut restored=0usize;
         let replay=task.run(absent.duplicate()?,deadline(&absent)?,|progress,event|{
-            if let Event::Restored{result,record,query,continuation}=event {
+            if let Event::Restored{result,record,query,continuation,..}=event {
                 assert_eq!(progress.replayed_observations,2);assert_eq!(progress.new_observations,0);
                 assert_eq!(progress.visible_results,2);assert_eq!(progress.queries,2);
                 assert!(query.is_some());let Some(query)=query else {return Control::Cancel;};
@@ -291,6 +293,185 @@ fn expired_sks_history_replays_without_endpoint_and_fresh_crc_cannot_forge_ciphe
         assert!(!current_result);assert!(matches!(failure.cause,Some(Cause::Search(search::Error::Block(_)))));
         assert!(failure.query_failures.is_empty());assert_eq!(failure.progress.replayed_observations,0);
         assert_eq!(failure.progress.recorded_observations,2);assert_eq!(corrupt.status().phase,Phase::Failed);
+        Ok(())
+    })
+}
+
+#[test]
+fn reopened_search_recovers_exact_download_and_cancel_leaves_it_standalone() -> TestResult {
+    runtime()?.block_on(async {
+        let temporary = Temporary::new()?;
+        let socket = temporary.0.join("associated.sock");
+        let listener = Listener::bind(&socket).await?;
+        let source = ipc::EndpointSource::unix(socket);
+        let search_path = temporary.0.join("search-task");
+        let child_path = temporary.0.join("download-task");
+        let replacement_path = temporary.0.join("replacement-task");
+        let secret = EdkeySecret::from_seed([0x31; 32]);
+        let label = b"associated";
+        let query = Uri::Namespace(Namespace::new(
+            EddsaPublicKey::from_bytes(secret.public_key()),
+            label,
+        )?);
+        let content = Content {
+            key: [91; 64],
+            query: [92; 64],
+            size: 45,
+        };
+        let title = b"Original result title\0";
+        let (lookup, wire) = namespace(&secret, label, b"", content, title)?;
+        let plan = |task_directory| DownloadPlan {
+            task_directory,
+            destination: Path::new("selected.bin"),
+            mode: RootMode::File {
+                selection: 0..content.size,
+            },
+            options: TreeDownloadOptions::new(DownloadOptions::new(AbsoluteTime::NEVER)),
+            storage: store::Limits::default(),
+        };
+        let mut search = Task::create(&search_path, query, options(&source)?, Limits::default())?;
+        let peer = async {
+            let (mut stream, _) = listener.accept().await?;
+            assert_eq!(search_query(&mut stream).await?, lookup);
+            reply(&mut stream, &wire, AbsoluteTime::NEVER).await?;
+            closed(&mut stream).await
+        };
+        let mut created = None;
+        let live = search.run_with_downloads(
+            source.duplicate()?,
+            deadline(&source)?,
+            |_, event, downloads| {
+                let Some(offer) = event.download_offer() else {
+                    return Control::Continue;
+                };
+                created = Some((|| -> TestResult<_> {
+                    let selected = offer.select()?;
+                    assert_eq!(selected.content(), content);
+                    Ok(downloads.create(&selected, plan(&child_path))?)
+                })());
+                Control::Pause
+            },
+        );
+        let (paused, ()) = timeout(WAIT, async {
+            tokio::try_join!(async { Ok(live.await?) }, peer)
+        })
+        .await??;
+        assert_eq!(paused.reason, StopReason::CallerPause);
+        let mut child = created.ok_or("live downloadable result missing")??;
+        let child_id = child.task_id()?;
+        // Original child output and lifecycle state must survive reconstruction.
+        child.attach(&mut OutputDir::open(&temporary.0)?)?;
+        let attached = child.status()?;
+        assert!(attached.root.is_some());
+        drop(child);
+        drop(search);
+        drop(listener);
+
+        let mut search = Task::open(&search_path, store::Limits::default())?;
+        let mut restored = None;
+        let replay = search.run_with_downloads(
+            source.duplicate()?,
+            deadline(&source)?,
+            |_, event, downloads| {
+                let Event::Restored {
+                    download: Some(offer),
+                    ..
+                } = event
+                else {
+                    return Control::Continue;
+                };
+                restored = Some((|| -> TestResult<_> {
+                    let key = offer.key();
+                    let recovered = downloads
+                        .open(key, store::Limits::default())?
+                        .ok_or("original download association missing after search replay")?;
+                    Ok((offer.select()?, recovered))
+                })());
+                Control::Pause
+            },
+        );
+        assert_eq!(
+            timeout(WAIT, replay).await??.reason,
+            StopReason::CallerPause
+        );
+        let (restored, mut recovered) =
+            restored.ok_or("reauthenticated downloadable result missing")??;
+        assert_eq!(recovered.task_id()?, child_id);
+        let status = recovered.status()?;
+        assert_eq!(status.root, attached.root);
+        assert_eq!(status.phase, attached.phase);
+        assert_eq!(status.state_records, attached.state_records);
+        let manifest = recovered.manifest()?;
+        assert_eq!(manifest.root_content()?, content);
+        let metadata = manifest
+            .search_metadata()
+            .ok_or("selected metadata missing")?;
+        assert!(metadata.iter().any(|item| {
+            let item = item.item();
+            item.kind == 4 && item.format == md::Format::CString && item.data == title
+        }));
+        let key = restored.key();
+        let mut foreign = Task::create(
+            temporary.0.join("other-search"),
+            query,
+            options(&source)?,
+            Limits::default(),
+        )?;
+        assert!(matches!(
+            foreign.downloads().linked(key),
+            Err(search::task::AssociationError::Search(Cause::Protocol(
+                ProtocolError::Stale
+            )))
+        ));
+        let original = search
+            .downloads()
+            .linked(key)?
+            .ok_or("missing original link")?;
+        assert_eq!(original.child_id(), child_id);
+        recovered.request_cancel()?;
+        let child_cancel = recovered.status()?;
+        drop(recovered);
+        assert!(
+            search
+                .downloads()
+                .open(key, store::Limits::default())?
+                .is_none()
+        );
+        assert!(search.downloads().linked(key)?.is_none());
+        // Cancellation frees the result for another child, even before output
+        // cleanup. A saved link can never detach a replacement task.
+        let replacement = search
+            .downloads()
+            .create(&restored, plan(&replacement_path))?;
+        let replacement_id = replacement.task_id()?;
+        let replacement_records = replacement.status()?.state_records;
+        assert!(matches!(
+            search.downloads().detach(original),
+            Err(search::task::AssociationError::Search(Cause::Protocol(
+                ProtocolError::Stale
+            )))
+        ));
+        drop(replacement);
+
+        search.request_cancel()?;
+        assert_eq!(search.settle_cancel()?.reason, StopReason::Cancelled);
+        drop(search);
+        let mut cancelled = Task::open(&search_path, store::Limits::default())?;
+        assert!(
+            cancelled
+                .downloads()
+                .open(key, store::Limits::default())?
+                .is_none()
+        );
+        let standalone = durable::Task::open(&child_path, store::Limits::default())?;
+        assert_eq!(standalone.task_id()?, child_id);
+        let status = standalone.status()?;
+        assert_eq!(status.root, attached.root);
+        assert_eq!(status.phase, durable::Phase::CancelRequested);
+        assert_eq!(status.state_records, child_cancel.state_records);
+        let replacement = durable::Task::open(&replacement_path, store::Limits::default())?;
+        assert_eq!(replacement.task_id()?, replacement_id);
+        assert_eq!(replacement.status()?.state_records, replacement_records);
         Ok(())
     })
 }

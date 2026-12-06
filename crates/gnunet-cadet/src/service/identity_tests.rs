@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Identity-cut models assert original port, channel, output and peer-debt ownership"
-)]
 use super::*;
 const PORT: [u8; 64] = [3; 64];
 

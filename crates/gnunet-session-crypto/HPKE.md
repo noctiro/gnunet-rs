@@ -147,7 +147,7 @@ dependency; [DEPENDENCIES.md](DEPENDENCIES.md) describes GCM's dependencies.
 
 Checks cover the allocation-free target, secret Clone/Debug refusal, exporter
 lifetime, consumed-key reuse and positive borrow controls. Normal-library oracles
-are ignored in default tests and require fresh supplied C observations. Each
+are ignored by ordinary Rust test runs; the verifier supplies fresh C observations. Each
 helper optimization profile links the same normal C library; it is not a separate
 optimized library build. Random C sender outputs are checked by Rust receiver
 setup and decryption rather than deterministic encapsulation equality.

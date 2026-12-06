@@ -23,6 +23,32 @@ struct NativeConfig {
     provider: NativeMetadataConfiguration,
     limits: NativeMetadataLimits,
 }
+
+/// Bound raw provider observations before FS coalesces and serializes them.
+/// A repeated callback consumes native work and storage, but no new FS item.
+fn provider_limits(
+    mut limits: NativeMetadataLimits,
+    content_file_bytes: u64,
+) -> NativeMetadataLimits {
+    limits.source_bytes = limits.source_bytes.min(content_file_bytes);
+    limits.memory_input_bytes = limits
+        .memory_input_bytes
+        .min(usize::try_from(limits.source_bytes).unwrap_or(usize::MAX));
+    limits
+}
+
+/// Charge this file against the space left by live directory frames.
+pub(super) fn reserve_output(
+    budget: &mut super::Budget,
+    configured: usize,
+) -> Result<usize, Error> {
+    let bytes = configured.min(budget.limit.checked_sub(budget.used).ok_or(Error::Limit)?);
+    if bytes < size_of::<gnunet_extractor_host::Item>() {
+        return Err(Error::Limit);
+    }
+    budget.add(bytes)?;
+    Ok(bytes)
+}
 #[derive(Clone, Default)]
 enum PdfRecipientAccess {
     #[default]
@@ -141,8 +167,8 @@ impl MetadataSettings {
             NativeMetadataLimits::default(),
         )
     }
-    /// Same pure owned configuration with explicit native limits. Actual
-    /// per-operation content/metadata/group bounds further restrict these.
+    /// Same pure owned configuration with explicit native limits. The file
+    /// size and remaining group memory further bound each operation.
     pub fn new_with_limits(
         disabled: bool,
         configured: Option<&[u8]>,
@@ -322,29 +348,7 @@ impl MetadataSettings {
         let authorization = self.authorization.as_ref().ok_or_else(|| {
             Error::MetadataSettings(gnunet_extractor_host::NativeError::AuthorizationRequired)
         })?;
-        let mut limits = c.limits;
-        limits.source_bytes = limits.source_bytes.min(content_file_bytes);
-        limits.memory_input_bytes = limits
-            .memory_input_bytes
-            .min(usize::try_from(limits.source_bytes).unwrap_or(usize::MAX));
-        limits.items = limits.items.min(policy.max_metadata_items);
-        limits.callbacks = limits.callbacks.min(policy.max_metadata_items);
-        limits.value_bytes = limits.value_bytes.min(policy.max_metadata_bytes);
-        limits.name_bytes = limits
-            .name_bytes
-            .min(policy.max_metadata_bytes.saturating_sub(1));
-        limits.output_bytes = limits.output_bytes.min(policy.max_metadata_bytes);
-        let remaining = {
-            let budget = context.budget.borrow();
-            budget.limit.checked_sub(budget.used).ok_or(Error::Limit)?
-        };
-        limits.output_bytes = limits.output_bytes.min(remaining);
-        limits.items = limits
-            .items
-            .min(limits.output_bytes / std::mem::size_of::<gnunet_extractor_host::Item>());
-        if limits.items == 0 {
-            return Err(Error::Limit);
-        }
+        let limits = provider_limits(c.limits, content_file_bytes);
         context.check()?;
         let provider =
             Provider::open(authorization, limits, || context.check()).map_err(Error::from)?;
@@ -371,3 +375,47 @@ pub(super) fn finish<T>(provider: Option<Provider>, result: Result<T, Error>) ->
 }
 
 mod snapshot;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_observations_have_their_own_record_and_byte_budgets() -> Result<(), Error> {
+        let native = NativeMetadataLimits {
+            items: 64,
+            callbacks: 300,
+            output_bytes: 96 * 1024,
+            ..Default::default()
+        };
+        let limits = provider_limits(native, 4096);
+        assert_eq!(limits.callbacks, 300);
+        assert_eq!(limits.items, 64);
+        assert_eq!(limits.output_bytes, 96 * 1024);
+        assert_eq!(limits.source_bytes, 4096);
+        assert_eq!(limits.memory_input_bytes, 4096);
+        limits.validate().map_err(Error::MetadataSettings)
+    }
+
+    #[test]
+    fn native_record_storage_fits_remaining_memory_or_refuses() -> Result<(), Error> {
+        let slot = size_of::<gnunet_extractor_host::Item>();
+        let configured = 4 * slot;
+        let mut budget = super::super::Budget {
+            limit: configured,
+            used: 3 * slot + 1,
+        };
+        assert!(matches!(
+            reserve_output(&mut budget, configured),
+            Err(Error::Limit)
+        ));
+        budget.replace(1, 0)?;
+        let reserved = reserve_output(&mut budget, configured)?;
+        assert_eq!(reserved, slot);
+        assert_eq!(budget.used, configured);
+        budget.replace(reserved, 0)?;
+        budget.replace(3 * slot, 0)?;
+        assert_eq!(reserve_output(&mut budget, configured)?, configured);
+        Ok(())
+    }
+}

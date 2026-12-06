@@ -1,7 +1,20 @@
 //! FreeBSD native operations on the original directory descriptor.
 use super::{Directory, unix::leaf};
 use nix::NixPath;
-use std::{ffi::OsStr, io, os::fd::AsRawFd, sync::OnceLock};
+use std::{ffi::OsStr, fs::File, io, os::fd::AsRawFd, sync::OnceLock};
+
+pub(super) fn require_comparable_identity(file: &File) -> io::Result<()> {
+    let filesystem = nix::sys::statfs::fstatfs(file)?;
+    // The numeric filesystem type may come from the lower mount.
+    let kind = filesystem.filesystem_type_name();
+    if matches!(kind, "nullfs" | "unionfs") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{kind} does not expose a comparable backing identity"),
+        ));
+    }
+    Ok(())
+}
 
 type RenameAt2 = unsafe extern "C" fn(
     libc::c_int,

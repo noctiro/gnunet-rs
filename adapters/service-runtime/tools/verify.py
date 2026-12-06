@@ -15,8 +15,8 @@ PACKAGE = Path(__file__).resolve().parents[1]
 TOOLS = PACKAGE.parents[1] / "tools"
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 SOURCES = ["Cargo.toml", "README.md", "PROCESS.md", "tools/activation_process.py", "tools/verify.py", "tools/process_verify.py"] + sorted(str(path.relative_to(PACKAGE)) for directory in ["src", "tests", "examples"] for path in (PACKAGE/directory).rglob('*') if path.is_file())
 REQUIRED_RUST_TESTS = {
     "accepted::tests::injected_fatal_initialization_closes_only_actual_accepted_owner",
@@ -78,21 +78,21 @@ def main():
         stage(repository, generated, source_snapshot)
         cargo = ["cargo", "+" + rust_channel(repository, args.toolchain)]
         manifest = generated / PACKAGE.relative_to(repository) / "Cargo.toml"
-        base = ["--manifest-path", manifest, "--offline", "--locked", "-p", "gnunet-service-runtime"]
+        base = ["--manifest-path", manifest, "--offline", "--locked", "-p", "gnunet-service-runtime", "--all-features"]
         metadata = json.loads(run("metadata", cargo + ["metadata", "--manifest-path", manifest, "--offline", "--locked", "--format-version", "1"]).stdout)
         actual = json.loads(run("workspace-metadata", cargo + ["metadata", "--manifest-path", repository / "Cargo.toml", "--offline", "--locked", "--format-version", "1"]).stdout)
         if contracts(actual, repository) != contracts(metadata, generated):
             raise ValueError("staged workspace package/dependency/feature contracts differ")
-        inputs = [PACKAGE / relative for relative in SOURCES] + [repository / "Cargo.toml", repository / "Cargo.lock", repository / "rust-toolchain.toml", TOOLS / "cargo_artifacts.py", TOOLS / "rust_toolchain.py", args.reference.resolve()]
+        inputs = [PACKAGE / relative for relative in SOURCES] + [repository / "Cargo.toml", repository / "Cargo.lock", repository / "rust-toolchain.toml", ARTIFACTS_SOURCE, TOOLCHAIN_SOURCE, args.reference.resolve()]
         # The real helper is a thin binary in the ARM package. Bind its producer
         # and every reachable local source/settings input, independently from
         # the isolated runtime's dependency graph.
-        helper_tools = repository / "adapters/arm-std/tools"
+        helper_tools = repository / "adapters/arm-client-std/tools"
         sys.path.insert(0, str(helper_tools))
         from _common import local_snapshot
         helper_metadata = json.loads(run("helper-metadata", cargo + ["metadata", "--manifest-path",
             repository / "Cargo.toml", "--locked", "--offline", "--format-version", "1"]).stdout)
-        _, helper_inputs = local_snapshot(helper_metadata, repository / "adapters/arm-std", helper_tools)
+        _, helper_inputs = local_snapshot(helper_metadata, repository / "adapters/arm-client-std", helper_tools)
         inputs.extend(Path(path) for path in helper_inputs)
         for package in metadata["packages"]:
             if package["source"] is None:
@@ -115,8 +115,8 @@ def main():
         # the shared runtime entry. Build it freshly in this exact output target;
         # no second native implementation or test-only success path is introduced.
         helper_build = run("shared-process-helper", cargo + ["build", "--manifest-path", generated / "Cargo.toml",
-            "-p", "gnunet-arm-host", "--bin", "gnunet-arm-spawn-helper", "--locked", "--offline", "--message-format=json"])
-        helper = CargoArtifacts(helper_build.stdout).binary("gnunet-arm-spawn-helper", generated / "adapters/arm-std/Cargo.toml")
+            "-p", "gnunet-arm-client-host", "--bin", "gnunet-arm-spawn-helper", "--locked", "--offline", "--message-format=json"])
+        helper = CargoArtifacts(helper_build.stdout).binary("gnunet-arm-spawn-helper", generated / "adapters/arm-client-std/Cargo.toml")
         helper_before = digest(helper)
         tests = run("tests", cargo + ["test", *base, "--lib", "--test", "listeners", "--test", "readiness", "--test", "tcp", "--", "--test-threads=1"],
                     extra={"GNUNET_TEST_ARM_SPAWN_HELPER": str(helper)})
@@ -128,7 +128,7 @@ def main():
         activation = json.loads((output / "activation/result.json").read_text())
         assert activation["status"] == "passed" and activation["inputs_unchanged"] and activation["actual_shared_runtime_tested"]
         after = identity(inputs)
-        _, helper_after = local_snapshot(helper_metadata, repository / "adapters/arm-std", helper_tools)
+        _, helper_after = local_snapshot(helper_metadata, repository / "adapters/arm-client-std", helper_tools)
         assert helper_inputs == helper_after, "shared helper producer source/file set changed"
         assert digest(helper) == helper_before, "shared process helper changed"
         generated_after = identity([p for p in generated.rglob("*") if p.is_file()])

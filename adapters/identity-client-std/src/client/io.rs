@@ -715,10 +715,6 @@ mod late_poll_tests {
     use crate::{Instance, Limits};
     use gnunet_client_host::EndpointSource;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert the expired partial-cursor state transition; no socket is opened"
-    )]
     fn newly_due_retirement_closes_in_first_late_turn() -> Result<(), Box<dyn std::error::Error>> {
         let instance = Instance::new();
         let source = EndpointSource::unix("/unused-public-model-socket".into());

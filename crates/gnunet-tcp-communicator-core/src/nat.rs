@@ -1,7 +1,7 @@
 //! Official local NAT-service messages and clear TCP reversal probe. Native
 //! sockaddr layouts are explicit host profiles, not an added network protocol.
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_types::Error;
 use gnunet_wire::official::message_type as mt;
 /// Native Unix-domain IPC ABI used by the actual NAT service.

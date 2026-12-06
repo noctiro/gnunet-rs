@@ -99,27 +99,34 @@ impl Buffers {
         }
     }
     pub(crate) fn prepare(&mut self, size: u64, limits: Limits) -> Result<()> {
+        self.reserve_layout(Self::checked_layout(size, limits)?)
+    }
+
+    #[cfg(feature = "network")]
+    pub(crate) fn prepare_frontier(&mut self, size: u64, limits: Limits) -> Result<()> {
+        self.reserve_frontier(Self::checked_layout(size, limits)?)
+    }
+
+    fn checked_layout(size: u64, limits: Limits) -> Result<Layout> {
         let layout = Layout::new(size);
         if size > limits.max_file_bytes || layout.encoded_tree_bytes() > limits.max_encoded_bytes {
             return Err(Error::Limit);
         }
-        self.reserve_layout(layout)
+        Ok(layout)
     }
 
     pub(crate) fn reserve_layout(&mut self, layout: Layout) -> Result<()> {
-        let keys = self.keys.len().max(layout.required_keys());
-        crate::resize(&mut self.keys, keys, BlockKey::default())?;
+        self.reserve_frontier(layout)?;
         let bytes = layout.size().min(BLOCK_BYTES as u64) as usize + TAG_BYTES;
         let bytes = self.block.len().max(bytes);
         crate::resize(&mut self.block, bytes, 0)
     }
 
-    pub(crate) fn prepare_record(&mut self) -> Result<()> {
-        if self.record.is_empty() {
-            crate::resize(&mut self.record, 4096, 0)?;
-        }
-        Ok(())
+    fn reserve_frontier(&mut self, layout: Layout) -> Result<()> {
+        let keys = self.keys.len().max(layout.required_keys());
+        crate::resize(&mut self.keys, keys, BlockKey::default())
     }
+
     /// Stream exactly size bytes into real data/index blocks and retain each in
     /// the selected backend. A failure may leave independently useful blocks;
     /// a completed file root is returned only after all blocks and exact EOF.

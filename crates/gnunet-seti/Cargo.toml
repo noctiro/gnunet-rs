@@ -10,9 +10,9 @@ alloc = []
 
 [dependencies]
 gnunet-block.workspace = true
-gnunet-crypto.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

@@ -4,8 +4,11 @@ use gnunet_client_host::{
     channel::{Channel, ConnectionStep},
 };
 use gnunet_service_runtime::clock::Alarm;
-use gnunet_service_runtime::framing::{Class, OwnedFrame, ReadStep};
+use gnunet_service_runtime::framing::{Class, OwnedFrame, ReadStep, ReceiveLayout, ReceiveStorage};
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::message_type::{
+    ABD_COLLECT_RESULT, ABD_INTERMEDIATE_RESULT, ABD_VERIFY_RESULT,
+};
 use std::{
     future::poll_fn,
     sync::Arc,
@@ -13,6 +16,12 @@ use std::{
 };
 use tokio::time::Instant;
 use zeroize::Zeroizing;
+
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
+    ReceiveLayout::large(ABD_VERIFY_RESULT, 0),
+    ReceiveLayout::large(ABD_COLLECT_RESULT, 0),
+    ReceiveLayout::large(ABD_INTERMEDIATE_RESULT, 0),
+]);
 
 /// One original official request MQ. Call only from an entered Tokio IO/time
 /// runtime. No task is spawned. Canceling an observation future preserves every
@@ -238,22 +247,12 @@ impl Client {
             {
                 return Poll::Ready(Err(Fault::Capacity.into()));
             }
-            let mut owned = Zeroizing::new(Vec::new());
-            owned
-                .try_reserve_exact(frame.len())
-                .map_err(|_| Fault::Capacity)?;
-            if owned.capacity() > self.limits.frame_bytes {
-                return Poll::Ready(Err(Fault::Capacity.into()));
-            }
-            owned.extend_from_slice(frame);
             let observation = Observation {
-                frame: OwnedFrame::new(std::mem::take(&mut *owned)),
+                frame: framed
+                    .try_take_frame(self.limits.frame_bytes)?
+                    .ok_or(Fault::Conflict)?,
             };
-            let released = framed.release_frame();
-            if !released {
-                return Poll::Ready(Err(Fault::Conflict.into()));
-            }
-            // Shape validation/allocation cannot grant a later result after a
+            // Validation and retention cannot grant a later result after a
             // known original native or canonical bound has expired.
             if self.expired(cx) {
                 return Poll::Ready(Err(Fault::Deadline.into()));
@@ -318,7 +317,10 @@ impl Client {
         }
         self.check()?;
         if self.epoch.is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, RECEIVE_STORAGE)
+            {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
                 Poll::Ready(Ok(ConnectionStep::Unavailable(e))) => Poll::Ready(Err(e.into())),

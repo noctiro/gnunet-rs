@@ -1,7 +1,8 @@
 //! Authenticated nodes and caller-driven bounded depth-first range traversal.
 use super::{
-    BlockKey, CHK_BYTES, Content, Layout, MAX_TREE_LEVELS, Node, TAG_BYTES, open_data,
-    open_data_in_place, read_key,
+    BlockKey, CHK_BYTES, Content, Encoded, HashedCiphertext, Layout, MAX_TREE_LEVELS, Node,
+    open_data, open_data_in_place, open_hashed_data, plaintext_target, read_key,
+    reencode_data_in_place,
 };
 use core::ops::Range;
 use gnunet_types::Error;
@@ -40,6 +41,19 @@ impl NodeRef {
     pub const fn key(self) -> BlockKey {
         self.key
     }
+
+    /// Rebuild this node's ciphertext and tag from retained plaintext in the
+    /// same buffer. The position sets the plaintext length and required space.
+    /// A plaintext mismatch leaves the buffer unchanged. A query mismatch
+    /// leaves the generated ciphertext in the buffer but returns `None`.
+    /// Bytes after the node are untouched.
+    ///
+    /// # Errors
+    /// Returns [`Error::Capacity`] if there is no room for the node and tag.
+    pub fn reencode_in_place(self, block: &mut [u8]) -> Result<Option<Encoded<'_>>, Error> {
+        reencode_data_in_place(self.key, block, self.node.plaintext_bytes())
+    }
+
     /// Verify exact size-derived shape, query, tag and plaintext key. Failure
     /// follows open_data's capacity/framing preservation and authentication wipe.
     /// A successful parent authenticates child references, not child contents.
@@ -50,6 +64,22 @@ impl NodeRef {
     ) -> Result<OpenedNode<'a>, Error> {
         self.check_size(ciphertext.len())?;
         let plaintext = open_data(self.key, ciphertext, output)?;
+        Ok(OpenedNode {
+            reference: self,
+            plaintext,
+        })
+    }
+
+    /// Open the exact previously hashed bytes without recomputing their query.
+    /// Shape, expected query, AEAD tag and plaintext hash are still checked.
+    pub fn open_hashed<'a>(
+        self,
+        ciphertext: &HashedCiphertext<'_>,
+        output: &'a mut [u8],
+    ) -> Result<OpenedNode<'a>, Error> {
+        self.check_size(ciphertext.bytes().len())?;
+        let target = plaintext_target(ciphertext.bytes(), output)?;
+        let plaintext = open_hashed_data(self.key, ciphertext, target)?;
         Ok(OpenedNode {
             reference: self,
             plaintext,
@@ -68,7 +98,7 @@ impl NodeRef {
     }
 
     fn check_size(self, len: usize) -> Result<(), Error> {
-        if len != self.node.plaintext_bytes() + TAG_BYTES {
+        if len != self.node.encoded_bytes() {
             return Err(Error::Malformed);
         }
         Ok(())

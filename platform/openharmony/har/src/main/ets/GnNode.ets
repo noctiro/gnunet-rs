@@ -1,13 +1,14 @@
 import { ErrorEvent, MessageEvents, worker } from '@kit.ArkTS';
 import { vpnExtension } from '@kit.NetworkKit';
 import nativeNode from 'libgnunet_node.so';
-import type { NodeOptions, NodeSnapshot } from 'libgnunet_node.so';
+import type { NativeNodeOptions, NodeSnapshot } from 'libgnunet_node.so';
 import { Command, Reply, Request, VpnRequest } from './NodeMessages';
 import { DefaultNetworkObserver, DefaultNetworkDnsOptions } from './DefaultNetworkDns';
+import { NodeOptions, nativeOptions } from './NodeOptions';
 import { NodeVpn, VpnNodeOptions } from './NodeVpn';
 import { VpnResources } from './VpnResources';
 
-export type { NodeOptions, NodeSnapshot } from 'libgnunet_node.so';
+export type { NodeListener, NodeSnapshot } from 'libgnunet_node.so';
 export type { DefaultNetworkDnsOptions } from './DefaultNetworkDns';
 export type { VpnNodeOptions } from './NodeVpn';
 export { IncludedHellos } from './IncludedHellos';
@@ -18,6 +19,19 @@ export enum NodePhase {
   Stopping,
   Stopped,
   Failed
+}
+
+// Values of GNUNET_NODE_LISTENER_* in the C ABI.
+export enum NodeListenerTransport {
+  Tcp = 1,
+  Udp = 2,
+  Quic = 3,
+  Http3 = 4
+}
+
+export enum NodeListenerFamily {
+  Ipv4 = 4,
+  Ipv6 = 6
 }
 
 enum WorkerState {
@@ -129,9 +143,10 @@ export class GnNode {
 
   // Launch resolves once the Rust owner exists. Poll snapshot for actual readiness.
   static async launch(options: NodeOptions): Promise<GnNode> {
+    const settings = nativeOptions(options);
     const owner = await GnNode.connect();
     try {
-      await owner.exchange(Command.Start, options);
+      await owner.exchange(Command.Start, settings);
       return owner;
     } catch (error) {
       const failure = error as Error;
@@ -147,6 +162,7 @@ export class GnNode {
    */
   static async launchVpn(options: NodeOptions, context: vpnExtension.VpnExtensionContext,
     vpnOptions: VpnNodeOptions): Promise<GnNode> {
+    const settings = nativeOptions(options, vpnOptions.upstreamNetwork?.allowUnencryptedDns === true ? '' : undefined);
     nativeNode.reserveVpnProcess();
     let resources: VpnResources | undefined;
     let owner: GnNode | undefined;
@@ -159,19 +175,14 @@ export class GnNode {
         (command: Command, request?: VpnRequest): Promise<Reply> => {
           return node.exchange(command, undefined, undefined, request);
         },
+        (): boolean => node.workerState === WorkerState.Running &&
+          node.stopping === undefined && node.closing === undefined,
         (): Promise<void> => node.workerState === WorkerState.Running ? Promise.resolve() : node.workerExited
       );
       node.vpn = vpn;
       const maximumPacket = vpnOptions.maximumPacket;
-      const nodeOptions: NodeOptions = {
-        stateDir: options.stateDir, ipcDir: options.ipcDir, configFile: options.configFile,
-        bootstrapDataDir: options.bootstrapDataDir, tcpBind: options.tcpBind,
-        udp4Bind: options.udp4Bind, udp6Bind: options.udp6Bind,
-        dnsServers: vpnOptions.upstreamNetwork?.allowUnencryptedDns === true ? '' : options.dnsServers,
-        startupTimeoutMs: options.startupTimeoutMs, drainTimeoutMs: options.drainTimeoutMs
-      };
       await protectedResources.protectProcess();
-      await node.exchange(Command.Start, nodeOptions, undefined, { maximumPacket: maximumPacket });
+      await node.exchange(Command.Start, settings, undefined, { maximumPacket: maximumPacket });
       node.vpnPump = vpn.run().then((): Error | undefined => vpn.error(), (error: Error): Error => error);
       await node.followDefaultNetwork(vpnOptions.upstreamNetwork ?? {
         allowUnencryptedDns: false,
@@ -361,7 +372,7 @@ export class GnNode {
     return this.vpnRetirement;
   }
 
-  private exchange(command: Command, options?: NodeOptions, dnsServers?: string, vpn?: VpnRequest): Promise<Reply> {
+  private exchange(command: Command, options?: NativeNodeOptions, dnsServers?: string, vpn?: VpnRequest): Promise<Reply> {
     const retirement = command === Command.Stop || command === Command.Close ||
       command === Command.VpnNext || command === Command.VpnComplete || command === Command.VpnRevoke;
     const requiredState = command === Command.Probe ? WorkerState.Connecting : WorkerState.Running;

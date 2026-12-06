@@ -10,15 +10,18 @@ default = []
 
 [dependencies]
 gnunet-resolver-broker.workspace = true
-gnunet-program-host = { workspace = true, features = ["service-runtime"] }
-gnunet-service-runtime.workspace = true
-gnunet-arm-host.workspace = true
+gnunet-program-host = { workspace = true, features = ["runtime", "runtime-clock"] }
+gnunet-service-runtime = { workspace = true, features = ["signals"] }
+gnunet-arm-client-host.workspace = true
 gnunet-arm-core.workspace = true
 gnunet-config.workspace = true
 gnunet-client-host.workspace = true
 gnunet-types.workspace = true
 gnunet-native.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "signal", "sync"] }
+
+[dev-dependencies]
+gnunet-test-fixtures.workspace = true
 
 [lints]
 workspace = true

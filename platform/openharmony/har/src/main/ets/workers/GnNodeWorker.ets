@@ -42,7 +42,7 @@ function handle(request: Request): Reply {
         throw new Error('GNUnet VPN worker requires the original route completion');
       }
       if (completion.fd !== undefined && completion.outcome === undefined) {
-        node.vpnInstalled(completion.token, completion.fd);
+        return { id: request.id, vpnInstalled: node.vpnInstalled(completion.token, completion.fd) };
       } else if (completion.outcome !== undefined && completion.fd === undefined) {
         node.vpnComplete(completion.token, completion.outcome);
       } else {

@@ -1,6 +1,6 @@
 //! Real Quinn/Rustls TLS configuration. Caller owns trust and certificate input;
 //! neither TLS completion nor a raw32 PID proposal becomes GNUnet authentication.
-pub use crate::tls::Profile;
+use crate::Profile;
 use gnunet_types::Error;
 use std::sync::Arc;
 /// Real configured Quinn endpoint TLS, with no raw key getter/secret Debug.
@@ -45,17 +45,16 @@ impl Tls {
         mut server: rustls::ServerConfig,
         profile: Profile,
     ) -> Result<Self, Failure> {
-        let alpn: Vec<Vec<u8>> = match profile {
-            Profile::Raw => gnunet_transport_quic::raw::ALPNS
-                .iter()
-                .map(|v| v.to_vec())
-                .collect(),
-            Profile::Http3 => vec![b"h3".to_vec()],
-        };
+        let alpn: Vec<_> = profile
+            .alpns()
+            .iter()
+            .map(|protocol| protocol.to_vec())
+            .collect();
         client.alpn_protocols = alpn.clone();
         client.enable_early_data = false;
         client.resumption = rustls::client::Resumption::disabled();
         server.alpn_protocols = alpn;
+        server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         server.max_early_data_size = 0;
         server.send_tls13_tickets = 0;
         let client = crate::quic_tls::Client::new(client).map_err(Failure::Rustls)?;
@@ -76,7 +75,7 @@ impl Tls {
     /// shared Rust TLS provider. Profile policy governs client verification.
     #[cfg(feature = "fresh-tls")]
     pub fn fresh(profile: Profile, names: Vec<String>) -> Result<Self, Failure> {
-        use gnunet_tls_crypto_host::certificate::P256Key;
+        use gnunet_rustls_provider::certificate::P256Key;
         if names.is_empty() || names.len() > 16 || names.iter().any(|n| n.len() > 253) {
             return Err(Failure::Protocol(Error::InvalidInput));
         }
@@ -89,11 +88,11 @@ impl Tls {
     pub(super) fn from_generated(
         profile: Profile,
         certificate: rustls::pki_types::CertificateDer<'static>,
-        key: gnunet_tls_crypto_host::certificate::P256Key,
+        key: gnunet_rustls_provider::certificate::P256Key,
     ) -> Result<Self, Failure> {
-        let provider = gnunet_tls_crypto_host::provider();
-        let client = crate::tls::client(Arc::clone(&provider), profile).map_err(Failure::Rustls)?;
-        let server = crate::tls::server_with_generated_key(provider, certificate, key, profile)
+        let provider = gnunet_rustls_provider::provider();
+        let client = crate::tls::client(Arc::clone(&provider)).map_err(Failure::Rustls)?;
+        let server = crate::tls::server_with_generated_key(provider, certificate, key)
             .map_err(Failure::Rustls)?;
         Self::from_configs(client, server, profile)
     }

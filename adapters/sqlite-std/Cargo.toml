@@ -1,0 +1,14 @@
+[package]
+name = "gnunet-sqlite-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gnunet-native.workspace = true
+gnunet-types.workspace = true
+rusqlite = { workspace = true, features = ["bundled", "cache", "limits"] }
+
+[lints]
+workspace = true

@@ -46,6 +46,28 @@ class ImageControls(unittest.TestCase):
             self.assertEqual(image, source.read_bytes())
             self.assertEqual(hashlib.sha256(image).hexdigest(), reference["sha256"])
 
+    def test_reusing_store_does_not_rewrite_images_or_reset_its_budget(self):
+        with tempfile.TemporaryDirectory() as temporary, patch("linux_images.CAPTURE_BYTES", 5):
+            output = Path(temporary)
+            first, second = output / "image-1", output / "image-2"
+            first.write_bytes(b"123")
+            second.write_bytes(b"456")
+
+            def retain(store, path):
+                with path.open("rb") as stream:
+                    return store._retain(stream, identity(os.fstat(stream.fileno())), 5)
+
+            reference = retain(Images(output), first)
+            observer = Images(output, reuse=True)
+            with patch("linux_images.tempfile.NamedTemporaryFile", side_effect=AssertionError):
+                self.assertEqual(retain(observer, first), reference)
+            self.assertEqual(observer.retained_bytes, 3)
+            with self.assertRaisesRegex(ValueError, "run byte bound"):
+                retain(observer, second)
+            (observer.directory / "uncommitted").write_bytes(b"123")
+            with self.assertRaisesRegex(ValueError, "unexpected file"):
+                Images(output, reuse=True)
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux /proc")
     def test_actual_process_executable_and_mapped_files(self):
         class Running:

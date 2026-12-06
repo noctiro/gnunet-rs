@@ -10,7 +10,10 @@ use gnunet_types::Error as Fault;
 use triomphe::{Arc, UniqueArc};
 use zeroize::Zeroize;
 #[cfg(feature = "alloc")]
-use {crate::OwnedBytes, alloc::vec::Vec, zeroize::Zeroizing};
+use {
+    crate::OwnedBytes,
+    gnunet_wire::official::{FrameBuffer, OwnedFrame},
+};
 
 #[cfg_attr(feature = "alloc", derive(Default))]
 pub(crate) enum ByteStore<'id> {
@@ -119,7 +122,7 @@ impl RetainedFrame {
         if sharing > budget || bytes.len() <= sharing.saturating_add(segment_bytes) {
             return 0;
         }
-        let empty = || OwnedBytes::new(Zeroizing::new(Vec::new()));
+        let empty = || OwnedBytes::from_buffer(FrameBuffer::default());
         let Ok(mut slot) = UniqueArc::try_new(empty()) else {
             return 0;
         };
@@ -182,7 +185,67 @@ impl IncomingFrame for &[u8] {
     }
 }
 
+#[cfg(feature = "alloc")]
+pub(crate) struct IncomingWireRange<'a> {
+    frame: &'a mut OwnedFrame,
+    start: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> IncomingWireRange<'a> {
+    /// Select the nonempty encoded message after its native envelope.
+    pub(crate) fn new(frame: &'a mut OwnedFrame, start: usize) -> Result<Self, Error> {
+        if start >= frame.len() {
+            return Err(Fault::Truncated.into());
+        }
+        Ok(Self { frame, start })
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl IncomingFrame for IncomingWireRange<'_> {
+    fn bytes(&self) -> &[u8] {
+        &self.frame.bytes()[self.start..]
+    }
+
+    fn heap_charge(&self) -> usize {
+        // Before admission, a compact copy would only require the payload.
+        self.bytes().len()
+    }
+
+    fn adopt(self, budget: usize) -> Result<OwnedBytes, (Error, Self)> {
+        // Moving a small message out of a large transport envelope would pin
+        // more unrelated bytes than payload. Let the wire owner copy in that
+        // case, or when the original allocation does not fit the actual budget.
+        let limit = budget.min(self.bytes().len().saturating_mul(2));
+        let range = self.start..self.frame.len();
+        if let Err(error) = self.frame.retain_range(range, limit) {
+            return Err((error.into(), self));
+        }
+        let retained = core::mem::replace(self.frame, FrameBuffer::default().freeze());
+        Ok(OwnedBytes::from_frame(retained))
+    }
+}
+
 impl ByteStore<'_> {
+    /// Edit only an exclusively owned resident work frame, without moving it
+    /// or changing its length, charge, or pool generation.
+    pub fn expose_mut<'a>(
+        &'a mut self,
+        frame: &'a mut RetainedFrame,
+    ) -> Result<&'a mut [u8], Error> {
+        match (self, frame) {
+            #[cfg(feature = "alloc")]
+            (Self::Heap, RetainedFrame::Heap(HeapFrame::Owned(bytes))) => Ok(bytes.expose_mut()),
+            (Self::Fixed(pool), RetainedFrame::Fixed { id, .. }) => {
+                pool.expose_mut(pool.bind_local(*id)?)
+            }
+            (_, RetainedFrame::Archived(_)) => Err(Fault::NotReady.into()),
+            #[cfg(feature = "alloc")]
+            _ => Err(Fault::StaleGeneration.into()),
+        }
+    }
+
     #[cfg(feature = "alloc")]
     pub fn take_owned(&mut self, frame: &mut Option<RetainedFrame>) -> Result<OwnedBytes, Error> {
         match frame.take() {
@@ -294,14 +357,12 @@ impl ByteStore<'_> {
         match self {
             #[cfg(feature = "alloc")]
             Self::Heap => {
-                let mut bytes = Zeroizing::new(Vec::new());
-                bytes.try_reserve_exact(len).map_err(|_| Fault::Capacity)?;
-                if bytes.capacity() > budget {
+                let mut bytes = FrameBuffer::zeroed(len, 0)?;
+                if bytes.retained_bytes() > budget {
                     return Err(Fault::Capacity.into());
                 }
-                bytes.resize(len, 0);
-                let result = write(&mut bytes)?;
-                Ok((RetainedFrame::from(OwnedBytes::new(bytes)), result))
+                let result = write(bytes.bytes_mut())?;
+                Ok((RetainedFrame::from(OwnedBytes::from_buffer(bytes)), result))
             }
             Self::Fixed(pool) => {
                 let (id, result) = pool.write_with(len, write)?;

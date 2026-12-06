@@ -32,10 +32,10 @@ pub(crate) trait Connector {
 }
 /// Original browser origin and actual LEHO/upstream origin. Hosts are bare
 /// ASCII names or numeric addresses; port belongs to both selected origins.
-#[derive(Clone, Debug)]
-pub(crate) struct View {
-    pub browser_host: String,
-    pub upstream_host: String,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct View<'a> {
+    pub browser_host: &'a str,
+    pub upstream_host: &'a str,
     pub port: u16,
     pub tls: bool,
 }
@@ -767,7 +767,7 @@ impl Body for ResponseBody {
 async fn exchange(
     mut request: Request<Incoming>,
     connector: Rc<dyn Connector>,
-    view: Rc<View>,
+    origins: Rc<rewrite::Origins>,
     limits: Limits,
     budget: Budget,
     observer: Observer,
@@ -775,7 +775,7 @@ async fn exchange(
     let result: Result<Response<ResponseBody>, Error> = async {
         budget.check()?;
         observer.update(|report| add(&mut report.requests, &mut report.counter_overflow, 1));
-        let names = rewrite::request(&mut request, &view, limits)?;
+        let names = rewrite::request(&mut request, &origins, limits)?;
         let (parts, input) = request.into_parts();
         let body = RequestBody(SourceBody::new(
             input,
@@ -836,7 +836,7 @@ async fn exchange(
             return Err(Fault::Unsupported.into());
         }
         let (mut parts, incoming) = response.into_parts();
-        let names = rewrite::response(&mut parts.headers, &view, limits)?;
+        let names = rewrite::response(&mut parts.headers, &origins, limits)?;
         let source = SourceBody::new(
             incoming,
             true,
@@ -874,7 +874,7 @@ async fn exchange(
 pub(crate) async fn serve(
     browser: Io,
     connector: Rc<dyn Connector>,
-    view: View,
+    view: View<'_>,
     limits: Limits,
     budget: Budget,
     observer: Observer,
@@ -892,16 +892,16 @@ pub(crate) async fn serve(
     let _active = Active(observer.clone());
     let result: Result<(), Error> = async {
         limits.validate()?;
-        rewrite::validate(&view, limits)?;
+        let origins = rewrite::Origins::new(view, limits)?;
         budget.check()?;
-        let view = Rc::new(view);
+        let origins = Rc::new(origins);
         let service_observer = observer.clone();
         let service_budget = budget.clone();
         let service = service_fn(move |request| {
             exchange(
                 request,
                 connector.clone(),
-                view.clone(),
+                origins.clone(),
                 limits,
                 service_budget.clone(),
                 service_observer.clone(),

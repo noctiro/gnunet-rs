@@ -2,23 +2,36 @@ use super::{
     Control, Mailbox, Output, Permit, QueryReport, Registry, StorageLease, Targets, query,
 };
 use crate::{ClientReport, Error, Limits, Sources};
-use gnunet_service_runtime::framing::{Class, Framed, OwnedFrame, ReadStep};
+use gnunet_service_runtime::{
+    connection::Connection,
+    framing::{
+        Accounting, Budget, Class, Framed, Limits as Framing, OwnedFrame, ReadStep, ReceiveLayout,
+        ReceiveStorage,
+    },
+};
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{MessageHeader, abd as ipc, message_type as mt};
 use std::{
     cell::RefCell,
     collections::VecDeque,
     future::Future,
-    mem::{size_of, size_of_val},
+    mem::size_of,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
 };
 use tokio::time::Sleep;
-use zeroize::Zeroizing;
+
+#[cfg(test)]
+mod tests;
+
+const REQUESTS: ReceiveStorage = ReceiveStorage::TransferSelected(&[
+    ReceiveLayout::exact(mt::ABD_VERIFY),
+    ReceiveLayout::exact(mt::ABD_COLLECT),
+]);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct Origin {
+struct Origin {
     query: u64,
     terminal: bool,
 }
@@ -59,7 +72,7 @@ pub(crate) struct Session {
 }
 impl Session {
     pub fn new(
-        io: Framed<Origin>,
+        connection: Connection,
         sources: Sources,
         limits: Limits,
         registry: Rc<Registry>,
@@ -68,6 +81,23 @@ impl Session {
         first: Targets,
     ) -> Result<Self, Error> {
         first.check(sources.clock.as_ref())?;
+        let io = Framed::with_receive_storage(
+            connection,
+            Framing {
+                frame_bytes: limits.frame_bytes,
+                ordinary: Budget {
+                    frames: limits.queries_per_client,
+                    bytes: limits
+                        .queries_per_client
+                        .checked_mul(limits.frame_bytes)
+                        .ok_or(Fault::Overflow)?,
+                },
+                reserved: Budget::default(),
+                accounting: Accounting::Retained,
+                io_slice_bytes: limits.io_slice_bytes,
+            },
+            REQUESTS,
+        )?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(limits.queries_per_client)
             .map_err(|_| Fault::Capacity)?;
@@ -195,98 +225,97 @@ impl Session {
             .saturating_add(report.collection_writes);
         self.report.undrained = self.report.undrained.saturating_add(report.undrained);
     }
+    fn admit_query<F: Future<Output = QueryReport> + 'static>(
+        &mut self,
+        run: impl FnOnce(OwnedFrame, Sources, Limits, Targets, Rc<Control>, Mailbox) -> F,
+    ) -> Result<bool, Error> {
+        let frame = self.io.frame().ok_or(Fault::NotReady)?;
+        let targets = match self.admission {
+            Some(original) => original,
+            None => {
+                let original = Targets::new(self.sources.clock.as_ref(), self.limits.operation)?;
+                self.admission = Some(original);
+                original
+            }
+        };
+        targets.check(self.sources.clock.as_ref())?;
+        let header = MessageHeader::decode(frame)?;
+        if header.message_type() != mt::ABD_VERIFY && header.message_type() != mt::ABD_COLLECT {
+            if self.tolerant {
+                let released = self.io.release_frame();
+                if !released {
+                    return Err(Fault::Conflict.into());
+                }
+                self.partial = None;
+                self.admission = None;
+                return Ok(true);
+            }
+            return Err(Fault::Unsupported.into());
+        }
+        let rid = match ipc::Request::decode(frame)? {
+            ipc::Request::Verify { id, .. } | ipc::Request::Collect { id, .. } => id,
+        };
+        if self.rows.iter().flatten().any(|r| r.rid == rid) {
+            return Err(Fault::Conflict.into());
+        }
+        let Some(index) = self.rows.iter().position(Option::is_none) else {
+            return Ok(false);
+        };
+        let permit = match self.registry.reserve() {
+            Ok(v) => v,
+            Err(Error::Protocol(Fault::Capacity)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let overhead = self
+            .limits
+            .frame_bytes
+            .max(self.limits.gns.frame_bytes)
+            .max(self.limits.namestore.frame_bytes)
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(256 * 1024))
+            .ok_or(Fault::Overflow)?;
+        if size_of::<F>()
+            .checked_add(self.limits.core.retained_bytes)
+            .and_then(|n| n.checked_add(overhead))
+            .is_none_or(|n| n > self.limits.query_bytes)
+        {
+            return Err(Fault::Capacity.into());
+        }
+        let sources = self.sources.duplicate()?;
+        let mailbox = Rc::new(RefCell::new(None));
+        let clock = self.sources.clock.as_ref();
+        let (raw, ()) = self
+            .io
+            .try_retain_frame(self.limits.frame_bytes, |_, _| targets.check(clock))?
+            .ok_or(Fault::NotReady)?;
+        let future = run(
+            raw,
+            sources,
+            self.limits,
+            targets,
+            self.control.clone(),
+            mailbox.clone(),
+        );
+        self.rows[index] = Some(Row {
+            permit,
+            rid,
+            targets,
+            mailbox,
+            future: Some(Box::pin(future)),
+            report: None,
+            pending: None,
+        });
+        self.first = None;
+        self.partial = None;
+        self.admission = None;
+        self.report.queries = self.report.queries.saturating_add(1);
+        Ok(true)
+    }
+
     fn incoming(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
         self.guard()?;
-        if let Some(frame) = self.io.frame() {
-            let targets = match self.admission {
-                Some(original) => original,
-                None => {
-                    let original =
-                        Targets::new(self.sources.clock.as_ref(), self.limits.operation)?;
-                    self.admission = Some(original);
-                    original
-                }
-            };
-            targets.check(self.sources.clock.as_ref())?;
-            let header = MessageHeader::decode(frame)?;
-            if header.message_type() != mt::ABD_VERIFY && header.message_type() != mt::ABD_COLLECT {
-                if self.tolerant {
-                    let released = self.io.release_frame();
-                    if !released {
-                        return Err(Fault::Conflict.into());
-                    }
-                    self.partial = None;
-                    self.admission = None;
-                    return Ok(true);
-                }
-                return Err(Fault::Unsupported.into());
-            }
-            let rid = match ipc::Request::decode(frame)? {
-                ipc::Request::Verify { id, .. } | ipc::Request::Collect { id, .. } => id,
-            };
-            if self.rows.iter().flatten().any(|r| r.rid == rid) {
-                return Err(Fault::Conflict.into());
-            }
-            let Some(index) = self.rows.iter().position(Option::is_none) else {
-                return Ok(false);
-            };
-            let permit = match self.registry.reserve() {
-                Ok(v) => v,
-                Err(Error::Protocol(Fault::Capacity)) => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            let mut copied = Zeroizing::new(Vec::new());
-            copied
-                .try_reserve_exact(frame.len())
-                .map_err(|_| Fault::Capacity)?;
-            if copied.capacity() > self.limits.frame_bytes {
-                return Err(Fault::Capacity.into());
-            }
-            copied.extend_from_slice(frame);
-            let raw = OwnedFrame::new(std::mem::take(&mut *copied));
-            targets.check(self.sources.clock.as_ref())?;
-            let mailbox = Rc::new(RefCell::new(None));
-            let future = query::run(
-                raw,
-                self.sources.duplicate()?,
-                self.limits,
-                targets,
-                self.control.clone(),
-                mailbox.clone(),
-            );
-            let overhead = self
-                .limits
-                .frame_bytes
-                .max(self.limits.gns.frame_bytes)
-                .max(self.limits.namestore.frame_bytes)
-                .checked_mul(8)
-                .and_then(|n| n.checked_add(256 * 1024))
-                .ok_or(Fault::Overflow)?;
-            if size_of_val(&future)
-                .checked_add(self.limits.core.retained_bytes)
-                .and_then(|n| n.checked_add(overhead))
-                .is_none_or(|n| n > self.limits.query_bytes)
-            {
-                return Err(Fault::Capacity.into());
-            }
-            self.rows[index] = Some(Row {
-                permit,
-                rid,
-                targets,
-                mailbox,
-                future: Some(Box::pin(future)),
-                report: None,
-                pending: None,
-            });
-            let released = self.io.release_frame();
-            if !released {
-                return Err(Fault::Conflict.into());
-            }
-            self.first = None;
-            self.partial = None;
-            self.admission = None;
-            self.report.queries = self.report.queries.saturating_add(1);
-            return Ok(true);
+        if self.io.frame().is_some() {
+            return self.admit_query(query::run);
         }
         match self.io.poll_read(cx) {
             Poll::Pending => Ok(false),
@@ -586,16 +615,4 @@ impl Drop for Session {
             let _retired = self.finish(Some(Fault::Cancelled.into()));
         }
     }
-}
-
-pub(crate) fn session(
-    io: Framed<Origin>,
-    sources: Sources,
-    limits: Limits,
-    registry: Rc<Registry>,
-    control: Rc<Control>,
-    tolerant: bool,
-    first: Targets,
-) -> Result<Session, Error> {
-    Session::new(io, sources, limits, registry, control, tolerant, first)
 }

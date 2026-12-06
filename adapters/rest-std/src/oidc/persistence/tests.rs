@@ -1,8 +1,4 @@
 //! Private-store recovery and the boundary between queued and admitted changes.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert transaction and recovery behavior while propagating fixture errors"
-)]
 
 use super::{Change, KeySource, Options, Progress, backend, wall_now};
 use crate::{

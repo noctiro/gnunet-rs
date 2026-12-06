@@ -1,17 +1,22 @@
 //! Caller-supplied publication of observations from the original CADET owner.
 use super::reports::Reports;
-use crate::startup::foreground::{Failures, Stage};
-pub use gnunet_cadet::statistics::{COUNT, GAUGES, NAMES, Snapshot};
-pub use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
-pub use gnunet_service_runtime::clock::RuntimeClock;
+use crate::startup::drive::{Failures, Stage};
+use gnunet_cadet::statistics::Snapshot;
 use std::{
     error::Error,
     fmt,
-    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
+#[cfg(feature = "program")]
+use {
+    gnunet_client_host::{LiveConfiguration, resolution::SharedResolution},
+    gnunet_config::Configuration,
+    gnunet_service_runtime::clock::RuntimeClock,
+    std::sync::Arc,
+};
 /// Sources of one diagnostic publisher, supplied when the Resolver has been constructed.
+#[cfg(feature = "program")]
 pub struct PublisherContext {
     /// Live configuration used by the original service and Resolver.
     pub live: LiveConfiguration,
@@ -47,8 +52,35 @@ pub trait Publisher {
     fn report(&self) -> Box<dyn fmt::Debug>;
 }
 
-pub(super) type Factory<'id> =
-    Box<dyn FnOnce(PublisherContext) -> Result<Box<dyn Publisher + 'id>, Box<dyn Error>> + 'id>;
+#[cfg(feature = "program")]
+pub(super) struct Policy {
+    pub(super) operation: Duration,
+    pub(super) shutdown_grace: Duration,
+}
+
+#[cfg(feature = "program")]
+impl Policy {
+    pub(super) fn read(config: &Configuration) -> Result<Self, Box<dyn Error>> {
+        let time = |key: &[u8]| {
+            let value = config
+                .get_optional_time(b"cadet-rust", key)?
+                .unwrap_or(5_000_000);
+            if value == 0 || value == u64::MAX {
+                return Err("CADET statistics timeout must be finite and positive".into());
+            }
+            Ok::<_, Box<dyn Error>>(Duration::from_micros(value))
+        };
+        Ok(Self {
+            operation: time(b"STATISTICS_TIMEOUT")?,
+            shutdown_grace: time(b"STATISTICS_SHUTDOWN_GRACE")?,
+        })
+    }
+}
+
+struct Publication<'id> {
+    owner: Box<dyn Publisher + 'id>,
+    shutdown_grace: Duration,
+}
 
 #[derive(Debug)]
 struct Errors {
@@ -72,7 +104,7 @@ impl Error for Errors {
     }
 }
 pub(super) struct Owner<'id> {
-    publisher: Option<Box<dyn Publisher + 'id>>,
+    publisher: Option<Publication<'id>>,
     last: Snapshot,
     first: Option<Box<dyn Error>>,
     cleanup: Option<Box<dyn Error>>,
@@ -89,15 +121,22 @@ impl<'id> Owner<'id> {
         }
     }
 
+    #[cfg(feature = "program")]
     pub(super) fn new(
-        publisher: Factory<'id>,
+        publisher: impl FnOnce(PublisherContext) -> Result<Box<dyn Publisher + 'id>, Box<dyn Error>>,
         context: PublisherContext,
+        shutdown_grace: Duration,
         reporter: Reports,
     ) -> Self {
         let mut owner = Self::disabled(reporter);
         owner.last = context.initial;
         match publisher(context) {
-            Ok(publisher) => owner.publisher = Some(publisher),
+            Ok(publisher) => {
+                owner.publisher = Some(Publication {
+                    owner: publisher,
+                    shutdown_grace,
+                })
+            }
             Err(error) => owner.failure(error),
         }
         owner
@@ -121,7 +160,12 @@ impl<'id> Owner<'id> {
         self.last = self.last.with_native_clients(clients);
     }
     pub(super) fn native_guard(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        let Some(owner) = self.publisher.as_mut().filter(|p| !p.is_closed()) else {
+        let Some(owner) = self
+            .publisher
+            .as_mut()
+            .map(|p| &mut p.owner)
+            .filter(|p| !p.is_closed())
+        else {
             return Poll::Pending;
         };
         match owner.poll_native_guard(cx) {
@@ -138,7 +182,12 @@ impl<'id> Owner<'id> {
         if self.native_guard(cx).is_ready() {
             return Poll::Ready(());
         }
-        let Some(owner) = self.publisher.as_mut().filter(|p| !p.is_closed()) else {
+        let Some(owner) = self
+            .publisher
+            .as_mut()
+            .map(|p| &mut p.owner)
+            .filter(|p| !p.is_closed())
+        else {
             return Poll::Pending;
         };
         if let Err(error) = owner.refresh(self.last) {
@@ -154,20 +203,20 @@ impl<'id> Owner<'id> {
             Poll::Pending => Poll::Pending,
         }
     }
-    pub(super) fn begin_close(&mut self, grace: Duration, force: bool) {
+    pub(super) fn begin_close(&mut self, force: bool) {
         if force {
             self.abort();
             return;
         }
         if let Some(owner) = &mut self.publisher
-            && let Err(error) = owner.begin_close(self.last, grace)
+            && let Err(error) = owner.owner.begin_close(self.last, owner.shutdown_grace)
         {
             self.failure(error)
         }
     }
     pub(super) fn abort(&mut self) {
         if let Some(owner) = &mut self.publisher
-            && let Err(error) = owner.abort()
+            && let Err(error) = owner.owner.abort()
             && self.cleanup.is_none()
         {
             self.reporter.warning(
@@ -178,10 +227,10 @@ impl<'id> Owner<'id> {
         }
     }
     pub(super) fn is_closed(&self) -> bool {
-        self.publisher.as_ref().is_none_or(|p| p.is_closed())
+        self.publisher.as_ref().is_none_or(|p| p.owner.is_closed())
     }
     pub(super) fn finish(&mut self, failures: &mut Failures) {
-        let report = self.publisher.as_ref().map(|p| p.report());
+        let report = self.publisher.as_ref().map(|p| p.owner.report());
         self.reporter.debug(
             "cadet.statistics.report",
             format_args!(

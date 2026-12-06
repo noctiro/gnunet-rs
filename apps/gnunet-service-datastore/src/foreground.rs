@@ -1,11 +1,23 @@
 //! Original DATASTORE server and dedicated worker settlement.
-use crate::{Failure, aggregate, control::Control, reporting::Reports, settings::Settings};
+use crate::{
+    Failure, aggregate,
+    control::Control,
+    reporting::Reports,
+    settings::{ServiceSettings, Settings, Storage},
+};
+use gnunet_datastore::backend::Backend;
+#[cfg(feature = "postgres")]
+use gnunet_datastore_host::backend::postgres::Postgres;
+#[cfg(feature = "sqlite")]
+use gnunet_datastore_host::backend::sqlite::Sqlite;
 use gnunet_datastore_host::{
-    backend::Store,
+    backend::{Heap, Store},
     server::{self, Progress, Server},
 };
 use gnunet_program_host::policy::Level;
-use gnunet_service_runtime::{BoundListeners, clock::RuntimeClock, service::ShutdownMode};
+use gnunet_service_runtime::{
+    BoundListeners, clock::RuntimeClock, private_parents, service::ShutdownMode,
+};
 use gnunet_service_startup::ControlReceiver;
 use std::{
     error::Error,
@@ -30,11 +42,31 @@ impl Error for ServiceFailure {
 pub(crate) struct Inputs<'a, 'route, 'log> {
     pub(crate) bound: &'a BoundListeners,
     pub(crate) parent: Option<ControlReceiver>,
-    pub(crate) backend: Store,
-    pub(crate) settings: &'a Settings,
+    pub(crate) settings: Settings,
     pub(crate) clock: Arc<dyn RuntimeClock>,
     pub(crate) reports: &'a Reports<'route, 'log>,
 }
+
+async fn start_server<B: Backend>(
+    settings: ServiceSettings,
+    clock: Arc<dyn RuntimeClock>,
+    initialize: impl FnOnce() -> Result<B, B::Error> + Send + 'static,
+) -> Result<Server, Failure>
+where
+    B::Error: Error + Send + Sync + 'static,
+{
+    Server::new_with(
+        settings.core,
+        settings.native,
+        settings.options,
+        settings.access,
+        clock,
+        initialize,
+    )
+    .await
+    .map_err(|error| Box::new(ServiceFailure(error)) as Failure)
+}
+
 pub(crate) async fn run<Ready: Future<Output = Result<(), Failure>>>(
     input: Inputs<'_, '_, '_>,
     ready: impl FnOnce() -> Ready,
@@ -42,35 +74,39 @@ pub(crate) async fn run<Ready: Future<Output = Result<(), Failure>>>(
     let Inputs {
         bound,
         parent,
-        backend,
         settings,
         clock,
         reports,
     } = input;
     let mut control = Control::new(parent)?;
-    let mut server = Server::new(
-        backend,
-        settings.service,
-        settings.native,
-        settings.options.clone(),
-        settings.access,
-        clock,
-    )
-    .await
-    .map_err(|error| Box::new(ServiceFailure(error)) as Failure)?;
+    reports.startup_check()?;
+    let Settings { storage, service } = settings;
+    let storage_label = storage.to_string();
+    let mut server = match storage {
+        Storage::Heap(limits) => start_server(service, clock, move || Heap::new(limits)).await?,
+        #[cfg(feature = "sqlite")]
+        Storage::Sqlite { filename, limits } => {
+            start_server(service, clock, move || Sqlite::open(&filename, limits)).await?
+        }
+        #[cfg(feature = "postgres")]
+        Storage::Postgres { connection, limits } => {
+            start_server(service, clock, move || Postgres::open(&connection, limits)).await?
+        }
+        Storage::Durable { directory, limits } => {
+            private_parents(&directory)?;
+            start_server(service, clock, move || Store::open(directory, limits)).await?
+        }
+    };
     reports.message(
         Level::INFO,
         "datastore.ready",
-        format_args!(
-            "DATASTORE actual server and original worker ready: {}",
-            settings.directory.display()
-        ),
+        format_args!("DATASTORE actual server and original worker ready: {storage_label}"),
     );
     let outcome = async {
         reports.startup_check()?;
         {
             let mut out = io::stdout().lock();
-            writeln!(out, "READY datastore {}", settings.directory.display())?;
+            writeln!(out, "READY datastore {storage_label}")?;
             out.flush()?;
         }
         ready().await?;

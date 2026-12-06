@@ -3,4 +3,5 @@
 //! The isolated GNS client remains in `gnunet-gns-client-host`; this layer owns
 //! name routing, configuration and IDENTITY-to-GNS query composition.
 
-pub mod tld;
+/// Lookup using a public-key, configured, or IDENTITY suffix.
+pub mod lookup;

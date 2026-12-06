@@ -461,10 +461,6 @@ mod tests {
 
     #[cfg(feature = "alloc")]
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert exact first-write values after growth"
-    )]
     fn growth_preserves_first_writes_and_an_uncommitted_insert_is_invisible() -> Result<(), Error> {
         let mut owned = AliasBuckets::owned(8)?;
         let one_bucket = AliasBuckets::required_bytes(1)?;
@@ -501,7 +497,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::panic_in_result_fn, reason = "Check partition reuse")]
     fn fixed_storage_is_reclaimed() -> Result<(), Error> {
         let mut cells = [const { EpochAliasCell::empty() }; 4];
         let mut fixed = AliasBuckets::fixed(&mut cells);

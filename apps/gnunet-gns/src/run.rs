@@ -4,11 +4,11 @@ use crate::{
     budget::Budget,
     control::Control,
     options::Settings,
-    output::{Output, Projection},
+    output::{LookupTimer, Output, Projection},
 };
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
+use gnunet_gns_api_host::lookup;
 use gnunet_gns_client_host as gns;
-use gnunet_gns_host::tld;
 use gnunet_identity_client_host as identity;
 use gnunet_program_host::reporting::Reporter;
 use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver, DriverEvent};
@@ -25,7 +25,6 @@ use std::{
     sync::Arc,
     task::Poll,
 };
-use tokio::time::Instant;
 
 pub(super) struct Inputs {
     pub settings: Settings,
@@ -42,8 +41,8 @@ pub(super) struct Inputs {
 #[derive(Default, Debug)]
 pub(super) struct Report {
     pub code: u8,
-    lookup: Option<tld::Diagnostics>,
-    close: Option<tld::Diagnostics>,
+    lookup: Option<lookup::Diagnostics>,
+    close: Option<lookup::Diagnostics>,
     projection: Projection,
     output: Option<(usize, usize)>,
     output_complete: bool,
@@ -63,7 +62,7 @@ pub(super) struct Report {
 #[derive(Default, Debug)]
 struct Errors {
     original: Option<Cause>,
-    lookup: Option<tld::Cause>,
+    lookup: Option<LookupFailure>,
     signal: Option<gnunet_service_startup::StopError>,
     output: Option<io::Error>,
     resolver: Option<BrokerError>,
@@ -72,11 +71,31 @@ struct Errors {
     resolver_unavailable: bool,
     logging: Option<io::Error>,
 }
+#[derive(Debug)]
+enum LookupFailure {
+    Start(lookup::Cause),
+    Active(lookup::Cause),
+}
+impl LookupFailure {
+    fn cause(&self) -> &lookup::Cause {
+        match self {
+            Self::Start(cause) | Self::Active(cause) => cause,
+        }
+    }
+    fn exit_code(&self) -> u8 {
+        match self.cause() {
+            lookup::Cause::NativeDeadline | lookup::Cause::LogicalDeadline => 3,
+            _ if matches!(self, Self::Start(_)) => 2,
+            _ => 1,
+        }
+    }
+}
 impl Errors {
     fn failed(&self) -> bool {
-        self.original.is_some()
-            || self.lookup.is_some()
-            || self.signal.is_some()
+        self.original.is_some() || self.lookup.is_some() || self.runtime_failed()
+    }
+    fn runtime_failed(&self) -> bool {
+        self.signal.is_some()
             || self.output.is_some()
             || self.resolver.is_some()
             || self.disconnect.is_some()
@@ -86,9 +105,26 @@ impl Errors {
     }
 }
 #[derive(Debug)]
-struct Failed {
+pub(super) struct Failed {
     report: Report,
     errors: Errors,
+}
+impl Failed {
+    pub(super) fn exit_code(&self) -> u8 {
+        if self.errors.runtime_failed()
+            || self.report.lookup.as_ref().is_some_and(cleanup_failed)
+            || self.report.close.as_ref().is_some_and(cleanup_failed)
+        {
+            return 1;
+        }
+        // The CLI owns the total budget, while the lookup owner enforces the
+        // same deadline during admission and subsequent service activity.
+        match (self.errors.original.as_deref(), self.errors.lookup.as_ref()) {
+            (Some(error), None) if error.downcast_ref::<Fault>() == Some(&Fault::Deadline) => 3,
+            (None, Some(lookup)) => lookup.exit_code(),
+            _ => 1,
+        }
+    }
 }
 impl fmt::Display for Failed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -104,7 +140,7 @@ impl Error for Failed {
         self.errors
             .original
             .as_deref()
-            .or_else(|| self.errors.lookup.as_ref().map(|e| e as &dyn Error))
+            .or_else(|| self.errors.lookup.as_ref().map(|e| e.cause() as &dyn Error))
             .or_else(|| self.errors.signal.as_ref().map(|e| e as &dyn Error))
             .or_else(|| self.errors.output.as_ref().map(|e| e as &dyn Error))
             .or_else(|| self.errors.resolver.as_ref().map(|e| e as &dyn Error))
@@ -118,7 +154,7 @@ impl Error for Failed {
             .or_else(|| self.errors.logging.as_ref().map(|e| e as &dyn Error))
     }
 }
-fn cleanup_failed(report: &tld::Diagnostics) -> bool {
+fn cleanup_failed(report: &lookup::Diagnostics) -> bool {
     report.gns_cancel_error.is_some() || report.identity_cancel_error.is_some()
 }
 fn retry(error: io::Error, report: &mut Report) {
@@ -167,7 +203,7 @@ fn observe(event: DriverEvent, cell: &Cell<Observed>, reporter: &Reporter) {
 }
 #[derive(Default)]
 struct Turn<'gns, 'id> {
-    lookup: Option<Result<tld::Progress<'gns, 'id>, tld::Failure<'gns, 'id>>>,
+    lookup: Option<Result<lookup::Progress<'gns, 'id>, lookup::Failure<'gns, 'id>>>,
     output: Option<io::Result<usize>>,
     resolver: Option<Result<gnunet_resolver_broker::Progress, BrokerError>>,
     signal: Option<Result<(), gnunet_service_startup::StopError>>,
@@ -183,7 +219,7 @@ impl Turn<'_, '_> {
     }
 }
 struct Ports<'a> {
-    settings: &'a Settings,
+    timer: Option<LookupTimer<'a>>,
     budget: &'a mut Budget,
     control: &'a mut Control,
     output: &'a mut Output,
@@ -192,9 +228,9 @@ struct Ports<'a> {
     report: &'a mut Report,
     errors: &'a mut Errors,
 }
-async fn query(owner: &mut tld::Lookup<'_, '_>, ports: Ports<'_>) {
+async fn query(owner: &mut lookup::Lookup<'_, '_>, ports: Ports<'_>) {
     let Ports {
-        settings,
+        timer,
         budget,
         control,
         output,
@@ -204,7 +240,6 @@ async fn query(owner: &mut tld::Lookup<'_, '_>, ports: Ports<'_>) {
         errors,
     } = ports;
     let events = Cell::new(Observed::default());
-    let started = Instant::now();
     let mut terminal = false;
     let mut cursor = 0;
     loop {
@@ -215,7 +250,9 @@ async fn query(owner: &mut tld::Lookup<'_, '_>, ports: Ports<'_>) {
         events.set(Observed::default());
         let turn = {
             let mut driving = std::pin::pin!(
-                resolver.drive_waiting(budget.hard, |event| observe(event, &events, reporter))
+                resolver.drive_waiting(budget.bounds.hard(), |event| observe(
+                    event, &events, reporter
+                ))
             );
             poll_fn(|cx| {
                 let mut turn = Turn::default();
@@ -265,7 +302,7 @@ async fn query(owner: &mut tld::Lookup<'_, '_>, ports: Ports<'_>) {
                     }
                     if matches!(
                         &turn.lookup,
-                        Some(Err(_) | Ok(tld::Progress::Finished(_) | tld::Progress::Closed))
+                        Some(Err(_) | Ok(lookup::Progress::Finished(_) | lookup::Progress::Closed))
                     ) || matches!(&turn.resolver, Some(Err(_)))
                         || matches!(&turn.output, Some(Err(_)))
                     {
@@ -306,10 +343,10 @@ async fn query(owner: &mut tld::Lookup<'_, '_>, ports: Ports<'_>) {
             match result {
                 Err(failure) => {
                     let (cause, diagnostics) = failure.into_diagnostics();
-                    errors.lookup = Some(cause);
+                    errors.lookup = Some(LookupFailure::Active(cause));
                     report.lookup = Some(diagnostics);
                 }
-                Ok(tld::Progress::Finished(tld::Outcome::Answer {
+                Ok(lookup::Progress::Finished(lookup::Outcome::Answer {
                     answer,
                     report: retired,
                 })) => {
@@ -321,17 +358,16 @@ async fn query(owner: &mut tld::Lookup<'_, '_>, ports: Ports<'_>) {
                         && !reporter.failed()
                         && let Err(error) = output.answer(
                             &answer,
-                            settings.raw,
+                            timer.as_ref(),
                             reporter,
                             &mut report.projection,
-                            started.elapsed(),
-                            budget.hard,
+                            budget.bounds.hard(),
                         )
                     {
                         errors.original = Some(error);
                     }
                 }
-                Ok(tld::Progress::Finished(tld::Outcome::NotGns { report: retired })) => {
+                Ok(lookup::Progress::Finished(lookup::Outcome::NotGns { report: retired })) => {
                     report.not_gns = true;
                     report.code = 4;
                     report.lookup = Some(retired.into_diagnostics());
@@ -341,14 +377,14 @@ async fn query(owner: &mut tld::Lookup<'_, '_>, ports: Ports<'_>) {
                         format_args!("Actual user-name routing returned NotGns"),
                     );
                 }
-                Ok(tld::Progress::Closed) => {
+                Ok(lookup::Progress::Closed) => {
                     errors.original = Some(
                         "original GNS owner closed without a transferred terminal outcome".into(),
                     );
                 }
                 Ok(
-                    tld::Progress::Gns(gns::Progress::ConnectRetry { error, .. })
-                    | tld::Progress::Identity(identity::Progress::ConnectRetry { error, .. }),
+                    lookup::Progress::Gns(gns::Progress::ConnectRetry { error, .. })
+                    | lookup::Progress::Identity(identity::Progress::ConnectRetry { error, .. }),
                 ) => retry(error, report),
                 Ok(_) => reporter.debug(
                     "gns.lookup.activity",
@@ -391,7 +427,7 @@ pub(super) async fn run(inputs: Inputs) -> Result<Report, Cause> {
         }
         // Capture the finite native target before the first canonical sample.
         // The official FOREVER profile has neither a MAX timer nor a new budget.
-        let mut budget = Budget::new(source, settings.timeout)?;
+        let mut budget = Budget::new(Arc::clone(&source), settings.timeout)?;
         let checked = poll_fn(|cx| {
             budget.poll(cx).map_err(|error| Box::new(error) as Cause)?;
             Poll::Ready(Ok::<_, Cause>(control.poll(cx)))
@@ -402,38 +438,41 @@ pub(super) async fn run(inputs: Inputs) -> Result<Report, Cause> {
             result?;
             return Ok(());
         }
-        let bounds = tld::Bounds {
-            until: budget.until.as_micros(),
-            hard: budget.hard,
-        };
         let resolution = context.resolution_context();
-        let sources = tld::Sources {
+        let sources = lookup::Sources {
             gns: EndpointSource::live(live.clone(), b"gns", resolution.clone()),
             identity: EndpointSource::live(live, b"identity", resolution),
         };
         let mut gns_instance = gns::Instance::new();
         let identity_instance = identity::Instance::new();
-        let mut owner = tld::Lookup::new(
+        let mut owner = match lookup::Lookup::new(
             &mut gns_instance,
             &identity_instance,
             sources,
             &configuration,
-            tld::Request {
-                name: &settings.name,
-                record_type: settings.record_type,
-                options: gns::LocalOptions::DEFAULT,
-                recursion_depth: 128,
-            },
-            bounds,
-            tld::Limits::default(),
-        )?;
+            lookup::Request::new(
+                &settings.name,
+                settings.record_type,
+                gns::LocalOptions::DEFAULT,
+            ),
+            budget.bounds,
+            lookup::Limits::default(),
+        ) {
+            Ok(owner) => owner,
+            Err(cause) => {
+                errors.lookup = Some(LookupFailure::Start(cause));
+                return Ok(());
+            }
+        };
         // From this point every fallible branch reaches the same owner's cancel.
         let body = async {
             output.looking(&settings)?;
             query(
                 &mut owner,
                 Ports {
-                    settings: &settings,
+                    timer: (!settings.raw)
+                        .then(|| LookupTimer::start(source.as_ref()))
+                        .transpose()?,
                     budget: &mut budget,
                     control: &mut control,
                     output: &mut output,
@@ -447,7 +486,7 @@ pub(super) async fn run(inputs: Inputs) -> Result<Report, Cause> {
             Ok::<(), Cause>(())
         }
         .await;
-        report.close = owner.cancel().map(tld::Report::into_diagnostics);
+        report.close = owner.cancel().map(lookup::Report::into_diagnostics);
         drop(owner);
         body
     }

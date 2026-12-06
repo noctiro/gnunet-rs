@@ -13,6 +13,8 @@ use std::{
 };
 type Failure = Box<dyn Error>;
 const BODY: [u8; 5] = [0, 0xff, 10, 13, 0x1a];
+const SINGLE: &[&[u8]] = &[&BODY];
+const VARIED: &[&[u8]] = &[&BODY, b"larger record\0\xff", b"", b"\x01"];
 fn check(value: bool, message: &'static str) -> io::Result<()> {
     if value {
         Ok(())
@@ -71,29 +73,37 @@ impl Drop for Process {
         }
     }
 }
-fn backup() -> Vec<u8> {
+fn backup(bodies: &[&[u8]]) -> Result<Vec<u8>, Failure> {
     let mut data = b"GNUNETDATASTORE1".to_vec();
-    for word in [5_u32, 42, 7, 2, 5] {
-        data.extend_from_slice(&word.to_be_bytes());
+    for body in bodies {
+        for word in [u32::try_from(body.len())?, 42, 7, 2, 5] {
+            data.extend_from_slice(&word.to_be_bytes());
+        }
+        data.extend_from_slice(&u64::MAX.to_be_bytes());
+        data.extend_from_slice(&[0x4d; 64]);
+        data.extend_from_slice(body);
     }
-    data.extend_from_slice(&u64::MAX.to_be_bytes());
-    data.extend_from_slice(&[0x4d; 64]);
-    data.extend_from_slice(&BODY);
-    data
+    Ok(data)
 }
-fn value(kind: u16, uid: u64) -> Vec<u8> {
-    let mut frame = vec![0; 112 + BODY.len()];
-    let length = u16::try_from(frame.len()).unwrap_or(0);
+fn value(kind: u16, uid: u64, body: &[u8]) -> Result<Vec<u8>, Failure> {
+    let mut frame = vec![0; 112 + body.len()];
+    let length = u16::try_from(frame.len())?;
     frame[..2].copy_from_slice(&length.to_be_bytes());
     frame[2..4].copy_from_slice(&kind.to_be_bytes());
-    for (offset, word) in [(8, 5_u32), (12, 42), (16, 7), (20, 2), (24, 5)] {
+    for (offset, word) in [
+        (8, u32::try_from(body.len())?),
+        (12, 42),
+        (16, 7),
+        (20, 2),
+        (24, 5),
+    ] {
         frame[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
     }
     frame[32..40].copy_from_slice(&uid.to_be_bytes());
     frame[40..48].copy_from_slice(&u64::MAX.to_be_bytes());
     frame[48..112].copy_from_slice(&[0x4d; 64]);
-    frame[112..].copy_from_slice(&BODY);
-    frame
+    frame[112..].copy_from_slice(body);
+    Ok(frame)
 }
 fn frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut head = [0; 4];
@@ -115,6 +125,11 @@ enum Mode {
     Truncated,
 }
 fn run(mode: Mode) -> Result<(), Failure> {
+    let bodies = if matches!(mode, Mode::Insert) {
+        VARIED
+    } else {
+        SINGLE
+    };
     let directory = Directory::new()?;
     let defaults = directory.0.join("defaults");
     fs::create_dir(&defaults)?;
@@ -174,7 +189,7 @@ fn run(mode: Mode) -> Result<(), Failure> {
         .stderr(Stdio::piped());
     let mut process = Process(Some(command.spawn()?));
     if matches!(mode, Mode::Insert | Mode::Truncated) {
-        let mut bytes = backup();
+        let mut bytes = backup(bodies)?;
         if matches!(mode, Mode::Truncated) {
             bytes.pop();
         }
@@ -242,7 +257,7 @@ fn run(mode: Mode) -> Result<(), Failure> {
                 "dump UID cursor or request changed",
             )?;
             if uid == 0 {
-                for chunk in value(100, 42).chunks(7) {
+                for chunk in value(100, 42, &BODY)?.chunks(7) {
                     stream.write_all(chunk)?;
                 }
             } else {
@@ -251,14 +266,16 @@ fn run(mode: Mode) -> Result<(), Failure> {
         }
     }
     if matches!(mode, Mode::Insert | Mode::Roundtrip) {
-        check(
-            frame(&mut stream)? == value(95, 0),
-            "binary backup record or PUT bytes changed",
-        )?;
         let mut status = [0; 16];
         status[..4].copy_from_slice(&[0, 16, 0, 94]);
         status[4..8].copy_from_slice(&1_i32.to_be_bytes());
-        stream.write_all(&status)?;
+        for body in bodies {
+            check(
+                frame(&mut stream)? == value(95, 0, body)?,
+                "binary backup record or PUT bytes changed",
+            )?;
+            stream.write_all(&status)?;
+        }
     }
     check(
         stream.read(&mut [0])? == 0,
@@ -273,9 +290,12 @@ fn run(mode: Mode) -> Result<(), Failure> {
         .into());
     }
     match mode {
-        Mode::Dump => check(output.stdout == backup(), "stdout bytes were converted")?,
+        Mode::Dump => check(
+            output.stdout == backup(bodies)?,
+            "stdout bytes were converted",
+        )?,
         Mode::Roundtrip => check(
-            fs::read(file)? == backup(),
+            fs::read(file)? == backup(bodies)?,
             "file bytes or dump-before-insert order changed",
         )?,
         _ => check(

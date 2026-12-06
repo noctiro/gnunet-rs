@@ -57,20 +57,18 @@ impl ControlReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
     use std::future::poll_fn;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual pipe byte order and physical EOF retirement are independent ownership assertions"
-    )]
     fn original_control_bytes_survive_canceled_wait_and_eof_closes_the_registration()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            let (reader, writer) = gnunet_service_runtime::process::pipe()?;
-            let mut receiver = ControlReceiver::from_owned(reader).map_err(|e| e.error)?;
+            let (reader, writer) = io::pipe()?;
+            fcntl(&reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+            let mut receiver = ControlReceiver::from_owned(reader.into()).map_err(|e| e.error)?;
             assert_eq!(nix::unistd::write(&writer, &[15])?, 1);
             // No reactor tick or unrelated future is needed for bytes already
             // queued on this original nonblocking pipe.

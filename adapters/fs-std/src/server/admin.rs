@@ -1,5 +1,82 @@
 //! Native FS admin transitions over original owners.
+use super::index_worker::ListEntry;
 use super::*;
+
+pub(super) struct Admin<'id> {
+    client: ClientId<'id>,
+    phase: Phase,
+}
+
+enum Phase {
+    Next(Option<[u8; 64]>),
+    Waiting(Work),
+    Ready(Completion),
+}
+
+enum Work {
+    Register(Pending<()>),
+    Remove(Pending<()>),
+    List(Pending<Option<ListEntry>>),
+}
+
+enum Completion {
+    Registered,
+    Removed,
+    List(Option<ListEntry>),
+    RegistrationFailed(Arc<Error>),
+    Failed(Arc<Error>),
+}
+
+impl Work {
+    fn admitted(&self) -> bool {
+        match self {
+            Self::Register(job) | Self::Remove(job) => job.admitted(),
+            Self::List(job) => job.admitted(),
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Completion> {
+        match self {
+            Self::Register(job) => job.poll(cx).map(|result| match result {
+                Ok(()) => Completion::Registered,
+                Err(error) if !error.fatal() => Completion::RegistrationFailed(error),
+                Err(error) => Completion::Failed(error),
+            }),
+            Self::Remove(job) => job.poll(cx).map(|result| match result {
+                Ok(()) => Completion::Removed,
+                Err(error) => Completion::Failed(error),
+            }),
+            Self::List(job) => job.poll(cx).map(|result| match result {
+                Ok(entry) => Completion::List(entry),
+                Err(error) => Completion::Failed(error),
+            }),
+        }
+    }
+}
+
+impl<'id> Admin<'id> {
+    pub(super) fn register(client: ClientId<'id>, job: Pending<()>) -> Self {
+        Self {
+            client,
+            phase: Phase::Waiting(Work::Register(job)),
+        }
+    }
+
+    pub(super) fn remove(client: ClientId<'id>, job: Pending<()>) -> Self {
+        Self {
+            client,
+            phase: Phase::Waiting(Work::Remove(job)),
+        }
+    }
+
+    pub(super) fn list(client: ClientId<'id>) -> Self {
+        Self {
+            client,
+            phase: Phase::Next(None),
+        }
+    }
+}
+
 impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
     Server<'id, 'slots, 'seen, S, L, R>
 {
@@ -8,93 +85,127 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         cx: &mut Context<'_>,
         observe: &mut impl FnMut(Event),
     ) -> Poll<()> {
-        let Some(mut admin) = self.admin.take() else {
+        let Some(Admin { client, phase }) = self.admin.take() else {
             return Poll::Pending;
         };
-        if (self.closing || !self.clients.contains(admin.client))
-            && admin.output.is_none()
-            && admin.pending.as_ref().is_none_or(|job| !job.admitted())
-        {
-            // A parsed IPC request is not an admitted filesystem mutation.
-            // Retire a capacity waiter without registering/removing after stop.
-            return Poll::Ready(());
-        }
-        if let Some(job) = &mut admin.pending {
-            match job.poll(cx) {
-                Poll::Pending => {
-                    self.admin = Some(admin);
+        let connected = self.clients.contains(client);
+        let retiring = self.closing || !connected;
+        let output = match phase {
+            Phase::Next(after) => {
+                if retiring {
+                    return Poll::Ready(());
+                }
+                if !self.ready(client) {
+                    self.admin = Some(Admin {
+                        client,
+                        phase: Phase::Next(after),
+                    });
                     return Poll::Pending;
                 }
-                Poll::Ready(output) => {
-                    admin.pending = None;
-                    admin.output = Some(output);
-                }
-            }
-        }
-        if !self.clients.contains(admin.client) {
-            if let Some(Err(error)) = admin.output {
-                self.fault(Some(admin.client.value()), error, observe);
-            }
-            return Poll::Ready(());
-        }
-        if !self.ready(admin.client) {
-            self.admin = Some(admin);
-            return Poll::Pending;
-        }
-        if let Some(output) = admin.output.take() {
-            let result = match output {
-                Err(error) => {
-                    if matches!(admin.kind, AdminKind::Register) && !error.fatal() {
-                        let message = match error.as_ref() {
-                            Error::Index(e) => e.message(),
-                            _ => b"index registration refused",
-                        };
-                        self.fault(Some(admin.client.value()), error, observe);
-                        encode(Response::IndexFailed { message })
-                            .and_then(|frame| self.queue(admin.client, frame))
-                            .map(|()| false)
-                    } else {
-                        Err(error)
+                match self.worker.next(after) {
+                    Ok(job) => {
+                        self.admin = Some(Admin {
+                            client,
+                            phase: Phase::Waiting(Work::List(job)),
+                        });
+                        cx.waker().wake_by_ref();
+                    }
+                    Err(error) => {
+                        self.fault(Some(client.value()), error, observe);
+                        self.close_client(client, observe);
                     }
                 }
-                Ok(Output::Registered) => encode(Response::IndexStarted)
-                    .and_then(|f| self.queue(admin.client, f))
-                    .map(|()| false),
-                Ok(Output::Removed) => encode(Response::Unindexed)
-                    .and_then(|f| self.queue(admin.client, f))
-                    .map(|()| false),
-                Ok(Output::Entry { file_id, frame }) => {
-                    admin.after = Some(file_id);
-                    self.queue(admin.client, frame).map(|()| true)
+                return Poll::Ready(());
+            }
+            Phase::Waiting(mut work) => {
+                // A parsed IPC request is not an admitted filesystem mutation.
+                if retiring && !work.admitted() {
+                    return Poll::Ready(());
                 }
-                Ok(Output::End(frame)) => self.queue(admin.client, frame).map(|()| false),
-                Ok(Output::Resolved(_) | Output::Maintained) => {
-                    Err(Arc::new(Error::Protocol(ProtocolError::Malformed)))
+                match work.poll(cx) {
+                    Poll::Ready(output) => output,
+                    Poll::Pending => {
+                        self.admin = Some(Admin {
+                            client,
+                            phase: Phase::Waiting(work),
+                        });
+                        return Poll::Pending;
+                    }
                 }
-            };
-            match result {
-                Ok(true) => self.admin = Some(admin),
-                Ok(false) => self.clients.end_control(admin.client),
-                Err(error) => {
-                    self.fault(Some(admin.client.value()), error, observe);
-                    self.close_client(admin.client, observe);
-                }
+            }
+            Phase::Ready(output) => output,
+        };
+
+        if !connected {
+            if let Completion::Failed(error) | Completion::RegistrationFailed(error) = output {
+                self.fault(Some(client.value()), error, observe);
             }
             return Poll::Ready(());
         }
-        match self.worker.submit(Task::Next(admin.after)) {
-            Ok(job) => {
-                admin.pending = Some(job);
-                self.admin = Some(admin);
-                cx.waker().wake_by_ref();
-            }
-            Err(error) => {
-                self.fault(Some(admin.client.value()), error, observe);
-                self.close_client(admin.client, observe);
-            }
+        if !self.ready(client) {
+            self.admin = Some(Admin {
+                client,
+                phase: Phase::Ready(output),
+            });
+            return Poll::Pending;
         }
+
+        let response = match output {
+            Completion::Registered => Response::IndexStarted,
+            Completion::Removed => Response::Unindexed,
+            Completion::List(None) => Response::IndexEnd,
+            Completion::List(Some(entry)) => {
+                match self.queue(client, entry.frame) {
+                    Ok(()) => {
+                        self.admin = Some(Admin {
+                            client,
+                            phase: Phase::Next(Some(entry.file_id)),
+                        })
+                    }
+                    Err(error) => {
+                        self.fault(Some(client.value()), error, observe);
+                        self.close_client(client, observe);
+                    }
+                }
+                return Poll::Ready(());
+            }
+            Completion::RegistrationFailed(error) => {
+                let message = match error.as_ref() {
+                    Error::Index(error) => error.message(),
+                    _ => b"index registration refused",
+                };
+                self.fault(Some(client.value()), error, observe);
+                Response::IndexFailed { message }
+            }
+            Completion::Failed(error) => {
+                self.fault(Some(client.value()), error, observe);
+                self.close_client(client, observe);
+                return Poll::Ready(());
+            }
+        };
+        self.queue_control_response(client, response, observe);
         Poll::Ready(())
     }
+
+    fn queue_control_response(
+        &mut self,
+        client: ClientId<'id>,
+        response: Response<'_>,
+        observe: &mut impl FnMut(Event),
+    ) {
+        match self.clients.encode_response(client, response) {
+            Ok(()) => self.clients.end_control(client),
+            Err(error) => {
+                self.fault(
+                    Some(client.value()),
+                    Arc::new(Error::Protocol(error)),
+                    observe,
+                );
+                self.close_client(client, observe);
+            }
+        }
+    }
+
     pub(super) fn poll_sign(
         &mut self,
         cx: &mut Context<'_>,
@@ -128,19 +239,15 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             return Poll::Pending;
         };
         self.sign_client = None;
-        let result = encode(Response::LocSignature {
-            expiration: location.expiration(),
-            signature: *location.signature().as_bytes(),
-            peer: *location.peer().as_bytes(),
-        })
-        .and_then(|f| self.queue(client, f));
-        match result {
-            Ok(()) => self.clients.end_control(client),
-            Err(error) => {
-                self.fault(Some(client.value()), error, observe);
-                self.close_client(client, observe);
-            }
-        }
+        self.queue_control_response(
+            client,
+            Response::LocSignature {
+                expiration: location.expiration(),
+                signature: *location.signature().as_bytes(),
+                peer: *location.peer().as_bytes(),
+            },
+            observe,
+        );
         Poll::Ready(())
     }
 }

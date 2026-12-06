@@ -4,7 +4,7 @@ use crate::{
     Error,
     packet_source::{OriginalInput, PacketExposure, Retirement, SourceEvent, Write},
 };
-use gnunet_native::dns_proxy::{Read, ReadDatagram};
+use gnunet_apple_dns_proxy::{Read, ReadDatagram};
 use gnunet_types::Error as Fault;
 use std::{
     future::Future,
@@ -68,16 +68,10 @@ fn poll_group<'id>(
 }
 
 impl<'id> Flows<'id> {
-    fn poll_output(&mut self, slot: usize, cx: &mut Context<'_>) -> Poll<SourceEvent<'id>> {
-        let Some(entry) = &mut self.entries[slot] else {
-            return Poll::Pending;
-        };
+    fn poll_output(entry: &mut Entry<'id>, cx: &mut Context<'_>) -> Poll<SourceEvent<'id>> {
         let Some(effect) = entry.state.pending().map(|output| output.effect) else {
             return Poll::Pending;
         };
-        if entry.state.expire(Instant::now()) {
-            entry.close_io();
-        }
         let Poll::Ready(Some(result)) = entry.flow.poll_write(cx) else {
             return Poll::Pending;
         };
@@ -106,27 +100,27 @@ impl<'id> Flows<'id> {
         }
     }
     pub fn poll_guard(&mut self, cx: &mut Context<'_>) -> Poll<SourceEvent<'id>> {
-        let capacity = self.entries.len();
-        for offset in 0..capacity {
-            let slot = (self.cursor + offset) % capacity;
-            if let Poll::Ready(event) = self.poll_output(slot, cx) {
-                self.cursor = (slot + 1) % capacity;
-                return Poll::Ready(event);
-            }
-            let Some(entry) = &mut self.entries[slot] else {
+        let mut wake = None;
+        let mut round = self.entries.round_from(self.cursor);
+        while let Some(slot) = round.next(&self.entries) {
+            let Some(entry) = self.entries.get_mut(slot) else {
                 continue;
             };
             if entry.state.expire(Instant::now()) {
                 entry.close_io();
             }
+            if let Poll::Ready(event) = Self::poll_output(entry, cx) {
+                self.cursor = slot.after();
+                return Poll::Ready(event);
+            }
             if let Poll::Ready(event) =
                 poll_group(entry, self.report.as_mut(), GroupMode::Guard, cx)
             {
-                self.cursor = (slot + 1) % capacity;
+                self.cursor = slot.after();
                 return Poll::Ready(event);
             }
             if let Some(reason) = entry.state.notify_closed() {
-                self.cursor = (slot + 1) % capacity;
+                self.cursor = slot.after();
                 return Poll::Ready(SourceEvent::FlowStopped {
                     flow: entry.flow.id(),
                     reason: reason.into(),
@@ -140,62 +134,63 @@ impl<'id> Flows<'id> {
                     && let Poll::Ready(report) = entry.flow.poll_retirement(cx)
                 {
                     self.record_retirement(report);
-                    self.entries[slot] = None;
-                    self.cursor = (slot + 1) % capacity;
+                    self.remove_retired(slot);
+                    self.cursor = slot.after();
                     return Poll::Ready(SourceEvent::Activity);
                 }
             }
-        }
-        let wake = self
-            .entries
-            .iter()
-            .flatten()
-            .flat_map(|entry| {
-                [
-                    entry.state.deadline(),
+            wake = wake
+                .into_iter()
+                .chain(entry.state.deadline())
+                .chain(
                     entry
                         .multicast
                         .as_ref()
                         .and_then(multicast::Exchange::deadline),
-                ]
-            })
-            .flatten()
-            .min();
+                )
+                .min();
+        }
         if let Some(wake) = wake {
-            self.timer.as_mut().reset(wake);
+            if self.timer.deadline() != wake {
+                self.timer.as_mut().reset(wake);
+            }
             if self.timer.as_mut().poll(cx).is_ready() {
                 cx.waker().wake_by_ref();
             }
         }
         Poll::Pending
     }
-    pub fn poll(
+    pub fn poll_admission(
         &mut self,
         cx: &mut Context<'_>,
         accepts_new_input: bool,
     ) -> Poll<SourceEvent<'id>> {
         if self.closing {
-            return self.poll_retirement(cx).map(SourceEvent::Retired);
+            return Poll::Pending;
         }
-        if let Poll::Ready(event) = self.poll_guard(cx) {
-            return Poll::Ready(event);
-        }
-        let capacity = self.entries.len();
-        for offset in 0..capacity {
-            let slot = (self.cursor + offset) % capacity;
-            let Some(entry) = &mut self.entries[slot] else {
+        let mut round = self.entries.round_from(self.cursor);
+        while let Some(slot) = round.next(&self.entries) {
+            let Some(entry) = self.entries.get_mut(slot) else {
                 continue;
             };
+            // Gateway already drove callbacks and native deadlines, but its
+            // other work may have advanced time before this admission pass.
+            if entry.state.expire(Instant::now()) {
+                entry.close_io();
+                self.cursor = slot.after();
+                return Poll::Ready(SourceEvent::Activity);
+            }
             match entry.state.phase() {
                 Phase::Closing { .. } => continue,
                 Phase::Opening { .. } => match entry.flow.poll_open(cx) {
                     Poll::Ready(Some(Ok(()))) => {
                         entry.state.opened();
-                        self.cursor = (slot + 1) % capacity;
+                        self.cursor = slot.after();
                         return Poll::Ready(SourceEvent::Activity);
                     }
                     Poll::Ready(Some(Err(error))) => {
                         entry.stop(Fault::Closed, false);
+                        self.cursor = slot.after();
                         self.failure(error);
                         return Poll::Ready(SourceEvent::Activity);
                     }
@@ -208,12 +203,12 @@ impl<'id> Flows<'id> {
             if let Poll::Ready(event) =
                 poll_group(entry, self.report.as_mut(), GroupMode::Admit, cx)
             {
-                self.cursor = (slot + 1) % capacity;
+                self.cursor = slot.after();
                 return Poll::Ready(event);
             }
             if !entry.buffered.is_empty() {
                 if accepts_new_input && let Some(datagram) = entry.take_read() {
-                    self.cursor = (slot + 1) % capacity;
+                    self.cursor = slot.after();
                     return Poll::Ready(match datagram {
                         ReadDatagram::Unicast(datagram) => {
                             SourceEvent::Input(OriginalInput::flow(datagram))
@@ -256,6 +251,7 @@ impl<'id> Flows<'id> {
                     Ok(()) => entry.reading = true,
                     Err(error) => {
                         entry.stop(Fault::Closed, false);
+                        self.cursor = slot.after();
                         self.failure(error);
                         return Poll::Ready(SourceEvent::Activity);
                     }
@@ -269,7 +265,7 @@ impl<'id> Flows<'id> {
                     if let Some(report) = &mut self.report {
                         report.refused = report.refused.saturating_add(refused as u64);
                     }
-                    self.cursor = (slot + 1) % capacity;
+                    self.cursor = slot.after();
                     return Poll::Ready(match error {
                         Some(error) => SourceEvent::Refused(error.into()),
                         None => SourceEvent::Activity,
@@ -277,10 +273,12 @@ impl<'id> Flows<'id> {
                 }
                 Poll::Ready(Some(Ok(Read::End))) => {
                     entry.stop(Fault::Closed, false);
+                    self.cursor = slot.after();
                     return Poll::Ready(SourceEvent::Activity);
                 }
                 Poll::Ready(Some(Err(error))) => {
                     entry.stop(Fault::Closed, false);
+                    self.cursor = slot.after();
                     self.failure(error);
                     return Poll::Ready(SourceEvent::Activity);
                 }
@@ -301,7 +299,7 @@ impl<'id> Flows<'id> {
         }
         Ok(())
     }
-    fn record_retirement(&mut self, receipt: gnunet_native::dns_proxy::Retirement) {
+    fn record_retirement(&mut self, receipt: gnunet_apple_dns_proxy::Retirement) {
         if let Some(report) = &mut self.report {
             report.retired = report.retired.saturating_add(1);
             if receipt.has_failure() {
@@ -316,8 +314,9 @@ impl<'id> Flows<'id> {
         if !self.closing {
             return Poll::Pending;
         }
-        for slot in 0..self.entries.len() {
-            let Some(entry) = &mut self.entries[slot] else {
+        let mut round = self.entries.round_from(0);
+        while let Some(slot) = round.next(&self.entries) {
+            let Some(entry) = self.entries.get_mut(slot) else {
                 continue;
             };
             if poll_group(entry, self.report.as_mut(), GroupMode::Guard, cx).is_ready() {
@@ -332,10 +331,10 @@ impl<'id> Flows<'id> {
                 && let Poll::Ready(report) = entry.flow.poll_retirement(cx)
             {
                 self.record_retirement(report);
-                self.entries[slot] = None;
+                self.remove_retired(slot);
             }
         }
-        if self.entries.iter().any(Option::is_some) {
+        if !self.entries.is_empty() {
             return Poll::Pending;
         }
         self.report.take().map_or(Poll::Pending, |report| {

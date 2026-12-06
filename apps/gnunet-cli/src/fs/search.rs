@@ -116,10 +116,7 @@ fn error_value(error: &search::Error) -> Value {
     };
     json!({"kind":kind,"error":error.to_string()})
 }
-fn query_value<F, const N: usize>(session: &Session<'_, F, N>, id: QueryId) -> Value
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+fn query_value<const N: usize>(session: &Session<'_, N>, id: QueryId) -> Value {
     match session.query(id) {
         Some(query) => json!({
             "query_id":id.index(),"label":std::str::from_utf8(query.label).ok(),"label_hex":hex(query.label),
@@ -130,16 +127,13 @@ where
         None => json!({"query_id":id.index(),"retained":false}),
     }
 }
-fn result_value<F, const N: usize>(
-    session: &Session<'_, F, N>,
+fn result_value<const N: usize>(
+    session: &Session<'_, N>,
     id: ResultId,
     event: &str,
     mandatory: usize,
     optional: usize,
-) -> Result<Value, Cause>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+) -> Result<Value, Cause> {
     let record = session
         .result(id)
         .ok_or(Cause::State("native search result disappeared"))?;
@@ -170,23 +164,21 @@ where
         "metadata":metadata,
     }))
 }
-fn native_value(step: &ipc::Step) -> Value {
-    match step {
-        ipc::Step::Connected => json!({"kind":"connected"}),
-        ipc::Step::Written { bytes, complete } => {
-            json!({"kind":"written","bytes":bytes,"complete":complete})
-        }
-        ipc::Step::Read { bytes } => json!({"kind":"read","bytes":bytes}),
-        // Session consumes ordinary Block events before native projection.
-        ipc::Step::Event(_) => json!({"kind":"native_event"}),
-        ipc::Step::Ignored => json!({"kind":"ignored"}),
-        ipc::Step::Retry { cause, retry_after } => {
+fn unavailable_value(progress: &ipc::Progress) -> Option<Value> {
+    Some(match progress {
+        ipc::Progress::Retry { cause, retry_after } => {
             json!({"kind":"retry","cause":cause.to_string(),"retry_after":{"seconds":retry_after.as_secs(),"nanoseconds":retry_after.subsec_nanos()}})
         }
-        ipc::Step::Unavailable(cause) => json!({"kind":"unavailable","cause":cause.to_string()}),
-        ipc::Step::WaitDeadline => json!({"kind":"observation_timeout"}),
-        ipc::Step::Finished => json!({"kind":"query_finished"}),
-    }
+        ipc::Progress::Unavailable(cause) => {
+            json!({"kind":"unavailable","cause":cause.to_string()})
+        }
+        ipc::Progress::Connected
+        | ipc::Progress::Written { .. }
+        | ipc::Progress::Read { .. }
+        | ipc::Progress::Ignored
+        | ipc::Progress::WaitDeadline
+        | ipc::Progress::Finished => return None,
+    })
 }
 fn max_visible(
     raw: Option<&impl AsRef<OsStr>>,
@@ -431,10 +423,6 @@ fn export_value(value: &search_export::Report) -> Value {
         "directory_sync":value.write.stage.directory_sync().map(|sync|match sync {gnunet::fs_host::DirectorySync::Synchronized=>"synchronized",gnunet::fs_host::DirectorySync::Unavailable=>"unavailable"}),
         "partial_search":true,"complete_visible_records_only":true,"metadata_omissions":0})
 }
-#[expect(
-    clippy::large_enum_variant,
-    reason = "One bounded poll observation retains the actual step or error on the stack without allocating for each search callback."
-)]
 enum Observation {
     Step(Result<Step, search::Error>),
     Stop,
@@ -523,7 +511,7 @@ async fn execute(
         _ => return Err("fs search requires a KSK or SKS URI".into()),
     };
     let limits = search::Limits::default();
-    let mut export = output.map(search_export::Target::open).transpose()?;
+    let export = output.map(search_export::Target::open).transpose()?;
     // Capture the immutable native bound before any canonical sample; callbacks,
     // local output and wait cancellation never renew this original operation.
     let hard = interval
@@ -573,7 +561,7 @@ async fn execute(
         let mut visible=vec![false;limits.results];
         let mut terminal=Vec::new();
         terminal.try_reserve_exact(QUERIES).map_err(io::Error::other)?;
-        let mut session=Session::<_,KNOWN>::new(query,&mut identities,||source.duplicate(),options)?;
+        let mut session=Session::<KNOWN>::new(query,&mut identities,source.duplicate()?,options)?;
         let mut visible_count=0usize;
         let mut native_steps=0usize;
         let mut rejected=0usize;
@@ -633,10 +621,10 @@ async fn execute(
                         rejected=rejected.checked_add(1).ok_or(Cause::State("rejected-advertisement counter overflow"))?;
                         if matches!(style, Style::Json) { row(out,&json!({"event":"fs_search_rejected","query":query_value(&session,query),"cause":error_value(&cause)})).map_err(Cause::Output)?; }
                     }
-                    Step::Native{query,step}=> {
+                    Step::Native{query,progress}=> {
                         native_steps=native_steps.checked_add(1).ok_or(Cause::State("native-step counter overflow"))?;
-                        if matches!(style, Style::Json) && matches!(step,ipc::Step::Retry{..}|ipc::Step::Unavailable(_)) {
-                            row(out,&json!({"event":"fs_search_unavailable","query":query_value(&session,query),"step":native_value(&step)})).map_err(Cause::Output)?;
+                        if matches!(style, Style::Json) && let Some(step) = unavailable_value(&progress) {
+                            row(out,&json!({"event":"fs_search_unavailable","query":query_value(&session,query),"step":step})).map_err(Cause::Output)?;
                         }
                     }
                     Step::Failed{query,cause}=> {
@@ -658,7 +646,7 @@ async fn execute(
         // C also archives on timeout/interrupt/shutdown, not only a successful
         // search. Preserve this actual session's current visible union after
         // cancel, including an empty observation; never restart to fill an archive.
-        let archived=export.as_mut().map(|target|target.write(session.results()));
+        let archived=export.map(|target|target.write(session.results()));
         let (archive,export_failure)=match archived {
             None=>(None,None),Some(Ok(report))=>(Some(report),None),
             Some(Err(failure))=>(Some(failure.report),Some(failure)),

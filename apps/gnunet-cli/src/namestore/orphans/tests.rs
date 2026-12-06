@@ -1,7 +1,10 @@
 //! Real local AF_UNIX peers exercise the normal command router. These fixtures
 //! prove local IPC behavior, not official C interoperability or remote deletion.
 use super::super::{RecordData, RecordFlags, RecordType, SecretKey, gnsrecord};
-use gnunet::wire::{MessageHeader, identity as id, namestore as ns};
+use gnunet::{
+    clients::namestore::ipc as ns,
+    wire::{MessageHeader, identity as id},
+};
 #[cfg(unix)]
 use std::os::unix::{
     fs::DirBuilderExt,

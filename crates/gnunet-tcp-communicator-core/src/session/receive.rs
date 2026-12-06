@@ -1,7 +1,7 @@
 //! Synchronous consumption and settlement of the original TCP BOX.
 
 use super::{Kind, ResultKind, Session, Ticket, completions::SlotId, wire};
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_types::Error;
 
 /// What the local TRANSPORT owner did with one authenticated BOX.

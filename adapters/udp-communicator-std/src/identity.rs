@@ -4,6 +4,7 @@ use gnunet_pils::{
     EncodedStorage,
     client::{ByteStorage, Client, Identity as Observation, LocalKeyStatus},
 };
+use gnunet_pils_host::client::Client as NativeClient;
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::{Identity, PeerId};
 use gnunet_wire::official::AbsoluteTime;
@@ -14,6 +15,22 @@ pub struct IdentityEpoch<'a> {
     binding: Observation<'a>,
     identity: Option<Identity>,
 }
+
+/// A UDP identity epoch paired with a borrowed native PILS connection.
+/// The pair grants no key access until the current observation is checked.
+pub struct NativeIdentity<'borrow, 'epoch, const O: usize> {
+    binding: &'borrow IdentityEpoch<'epoch>,
+    source: &'borrow NativeClient<'epoch, O>,
+}
+
+impl<'borrow, const O: usize> NativeIdentity<'borrow, '_, O> {
+    /// Borrow the key while the native source still matches and has not expired.
+    pub fn current(self, now: AbsoluteTime) -> Result<&'borrow Identity, Error> {
+        self.binding
+            .current(self.source.identity(), self.source.local_key_status(), now)
+    }
+}
+
 impl<'a> IdentityEpoch<'a> {
     fn checked(
         binding: Observation<'a>,
@@ -166,14 +183,16 @@ impl<'a> IdentityEpoch<'a> {
     ) -> Result<&'borrow Identity, Error> {
         self.current(source.identity(), source.local_key_status(), now)
     }
-    /// Borrow against the actual native PILS owner; cancellation or physical MQ
-    /// replacement cannot be represented by a cached public peer or revision.
-    pub fn current_native<'borrow, const O: usize>(
+    /// Pair this epoch with the native source for an operation. The caller
+    /// checks the pair at the point of use against the current UTC sample.
+    pub const fn native_source<'borrow, const O: usize>(
         &'borrow self,
-        source: &'borrow gnunet_pils_host::client::Client<'a, O>,
-        now: AbsoluteTime,
-    ) -> Result<&'borrow Identity, Error> {
-        self.current(source.identity(), source.local_key_status(), now)
+        source: &'borrow NativeClient<'a, O>,
+    ) -> NativeIdentity<'borrow, 'a, O> {
+        NativeIdentity {
+            binding: self,
+            source,
+        }
     }
     /// Cached public peer for namespace/teardown diagnostics only. It does not
     /// prove that a current signer, UDP address, queue or IPC connection exists.

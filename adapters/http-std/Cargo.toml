@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-tls-crypto-host.workspace = true
+gnunet-rustls-provider = { workspace = true, features = ["tls12"] }
 gnunet-types.workspace = true
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
@@ -17,10 +17,13 @@ hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http-body-util.workspace = true
 bytes.workspace = true
-tokio-rustls.workspace = true
+tokio-rustls = { workspace = true, features = ["tls12"] }
 rustls.workspace = true
 webpki-roots.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+gnunet-rustls-provider = { workspace = true, features = ["certificate"] }
 
 [lints]
 workspace = true

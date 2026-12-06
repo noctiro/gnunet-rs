@@ -1,9 +1,5 @@
 //! Native socket fixtures; these do not claim original-C acceptance.
 #![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible fixtures assert actual acknowledgements, source-change receipt and exact raw metadata"
-)]
 use gnunet_client_host::EndpointSource;
 use gnunet_fs::{Content, Uri, content::NodeRef, directory as dir, metadata as md};
 use gnunet_fs_host::input_tree::{InputDir, SourceError};
@@ -11,7 +7,7 @@ use gnunet_fs_host::{
     BlockSource, Buffers, Control, Limits,
     network::{
         BlockOptions, PublishOptions,
-        tree_publish::{TreePublishCause, TreePublishOptions, TreeStage},
+        tree_publish::{TreeBudget, TreePublishCause, TreePublishOptions, TreeStage},
     },
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
@@ -240,6 +236,29 @@ fn nested_tree_publishes_real_postorder_chks_and_raw_filename_metadata() -> Test
         })
         .await
     })??;
+    Ok(())
+}
+
+#[test]
+fn frame_record_limit_preserves_discovered_entries_without_acknowledgements() -> TestResult {
+    let temporary = Temporary::new()?;
+    let path = temporary.0.join("input");
+    fs::create_dir(&path)?;
+    fs::write(path.join("source"), b"payload")?;
+    let input = InputDir::open(path)?;
+    let source = EndpointSource::unix(temporary.0.join("unused.sock"));
+    let mut policy = options(&source)?;
+    policy.limits.max_total_record_bytes = 0;
+
+    let outcome = runtime()?
+        .block_on(Buffers::new().store_tree(&input, source, policy, |_| Control::Continue));
+    let failure = outcome.err().ok_or(ProtocolError::Malformed)?;
+    assert!(matches!(
+        failure.cause,
+        TreePublishCause::Limit(TreeBudget::Records)
+    ));
+    assert_eq!(failure.progress.entries, 1);
+    assert_eq!(failure.progress.acknowledged.blocks, 0);
     Ok(())
 }
 

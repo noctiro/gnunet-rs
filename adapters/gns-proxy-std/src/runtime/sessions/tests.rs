@@ -37,10 +37,6 @@ fn dormant(stop: Stop, polls: Rc<Cell<usize>>) -> impl Future<Output = SessionRe
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check per-session wake and expiry outcomes"
-)]
 fn a_ready_session_does_not_poll_its_parked_neighbour() -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

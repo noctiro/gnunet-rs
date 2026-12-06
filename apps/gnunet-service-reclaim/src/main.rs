@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 mod foreground;
 mod settings;
+mod statistics;
 use gnunet_program_host::service::native::{self, Application, Context};
 use std::error::Error;
 type Failure = Box<dyn Error>;

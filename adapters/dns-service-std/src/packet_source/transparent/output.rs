@@ -1,9 +1,10 @@
 use super::{
     AdmittedDatagram, Open, REPLY_SOCKETS, ReplyOwner, ReplySocket, State, Transparent,
-    probes::Lane,
+    probes::Lane, topology,
 };
 use crate::packet_source::{PacketExposure, PendingOutput, ReplyPermit, SourceEvent, Write};
 use crate::{Error, core};
+use gnunet_native::transparent_dns::exclusion::{ConfiguredIngresses, ReplyQualification};
 use gnunet_service_runtime::{framing::OwnedFrame, readiness::RegisteredIo};
 use gnunet_types::Error as Fault;
 use std::{
@@ -127,20 +128,31 @@ impl<'id> Transparent<'id> {
                 cx.waker().wake_by_ref();
             }
         }
-        let open = &mut active.open;
-        match open.poll_watch(cx, &session.interfaces) {
-            Poll::Ready(super::topology::Event::IngressRetired) => {
-                open.replies.retain(|reply| reply.io.descriptor().active());
+        let observation = active.open.poll_watch(cx, &session.interfaces);
+        self.poll_topology(cx, observation)
+    }
+
+    fn poll_topology(
+        &mut self,
+        cx: &mut Context<'_>,
+        observation: Poll<topology::Event>,
+    ) -> Poll<SourceEvent<'id>> {
+        match observation {
+            Poll::Ready(topology::Event::IngressRetired) => {
+                if let State::Active(active) = &mut self.state {
+                    active
+                        .open
+                        .replies
+                        .retain(|reply| reply.io.descriptor().active());
+                }
                 Poll::Ready(SourceEvent::IngressRetired)
             }
-            Poll::Ready(super::topology::Event::Lost(error)) => {
-                Poll::Ready(self.topology_lost(error))
-            }
-            Poll::Ready(super::topology::Event::Failed(error)) => {
-                Poll::Ready(SourceEvent::Failed(error))
-            }
-            Poll::Ready(super::topology::Event::Returning) => {
-                active.refresh_requested = true;
+            Poll::Ready(topology::Event::Lost(error)) => Poll::Ready(self.topology_lost(error)),
+            Poll::Ready(topology::Event::Failed(error)) => Poll::Ready(SourceEvent::Failed(error)),
+            Poll::Ready(topology::Event::Returning) => {
+                if let State::Active(active) = &mut self.state {
+                    active.refresh_requested = true;
+                }
                 self.poll_refresh(cx)
             }
             Poll::Pending => self.poll_refresh(cx),
@@ -148,6 +160,9 @@ impl<'id> Transparent<'id> {
     }
 
     pub(super) fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<SourceEvent<'id>> {
+        let Some(session) = &self.session else {
+            return Poll::Pending;
+        };
         let State::Active(active) = &mut self.state else {
             return Poll::Pending;
         };
@@ -171,6 +186,7 @@ impl<'id> Transparent<'id> {
         }
         let event = match open.send(
             cx,
+            &session.interfaces,
             endpoint,
             output.body.bytes(),
             output.until,
@@ -179,6 +195,13 @@ impl<'id> Transparent<'id> {
             Poll::Pending => {
                 active.output = Some(output);
                 return Poll::Pending;
+            }
+            Poll::Ready(Ok(Submission::Topology(event))) => {
+                // Let the source handle retirement and loss with the original
+                // output still intact. This attempt has not submitted bytes.
+                active.output = Some(output);
+                cx.waker().wake_by_ref();
+                return self.poll_topology(cx, Poll::Ready(event));
             }
             Poll::Ready(Err(error))
                 if matches!(
@@ -225,12 +248,14 @@ pub(super) struct RegisteredReply {
 enum Submission {
     Expired,
     Sent(usize),
+    Topology(topology::Event),
 }
 
 impl Open {
     fn send(
         &mut self,
         cx: &mut Context<'_>,
+        configured: &ConfiguredIngresses,
         admitted: &AdmittedDatagram,
         bytes: &[u8],
         until: Instant,
@@ -260,23 +285,20 @@ impl Open {
         if Instant::now() >= until {
             return Poll::Ready(Ok(Submission::Expired));
         }
-        if present.is_none() {
-            self.ingress.ensure_current_namespace()?;
-        }
         let qualification = self.ingress.finish_reply(admitted, receipt)?;
-        let socket = if let Some(index) = present {
-            self.replies
-                .remove(index)
-                .ok_or_else(|| io::Error::other("missing UDP reply socket"))?
-        } else {
-            if self.replies.len() == REPLY_SOCKETS {
-                self.replies.pop_front();
-            }
-            let reply = ReplySocket::bind(&qualification, self.bypass_mark)?;
-            let io = RegisteredIo::from_descriptor(reply).map_err(|(_, error)| error)?;
-            RegisteredReply { io }
-        };
-        self.replies.push_back(socket);
+        self.prepare_reply_socket(present, &qualification)?;
+
+        // Binding and registration can expose new link notifications. Read the
+        // original watch again before spending this single-attempt proof.
+        if let Poll::Ready(event) = self.watch.poll(cx, &mut self.ingress, configured) {
+            return Poll::Ready(Ok(Submission::Topology(event)));
+        }
+        if self.watch.backlogged() {
+            return Poll::Pending;
+        }
+        if !self.ingress.retains(admitted.ingress()) {
+            return Poll::Ready(Err(io::ErrorKind::NotFound.into()));
+        }
         let socket = self
             .replies
             .back()
@@ -288,5 +310,27 @@ impl Open {
             }
             reply.send(qualification, bytes).map(Submission::Sent)
         })
+    }
+
+    fn prepare_reply_socket(
+        &mut self,
+        cached: Option<usize>,
+        qualification: &ReplyQualification<'_>,
+    ) -> io::Result<()> {
+        let socket = if let Some(index) = cached {
+            self.replies
+                .remove(index)
+                .ok_or_else(|| io::Error::other("missing UDP reply socket"))?
+        } else {
+            self.ingress.ensure_current_namespace()?;
+            if self.replies.len() == REPLY_SOCKETS {
+                self.replies.pop_front();
+            }
+            let reply = ReplySocket::bind(qualification, self.bypass_mark)?;
+            let io = RegisteredIo::from_descriptor(reply).map_err(|(_, error)| error)?;
+            RegisteredReply { io }
+        };
+        self.replies.push_back(socket);
+        Ok(())
     }
 }

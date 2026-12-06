@@ -1,7 +1,6 @@
 use super::*;
 use gnunet_transport::dv_bridge::DirectQueue;
 use gnunet_types::MonoInstant;
-#[path = "runtime/admission.rs"]
 mod admission;
 #[path = "runtime/cancellation.rs"]
 mod cancellation;
@@ -33,6 +32,7 @@ mod test_queues;
 #[must_use = "close native source and drain/join original durable worker explicitly"]
 pub struct Runtime<'id, 'source, 'pils, 'slots, 'out, J, const N: usize = 32> {
     instance: &'id Instance,
+    epoch: EpochId<'id>,
     source: &'source Source<'id>,
     guard: Task<'source, 'id>,
     // Immutable source/material anchor, not the latest Exact-admission token.
@@ -135,49 +135,15 @@ fn clock_adjusted(previous: &mut u64, observed: u64) -> bool {
 impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     Runtime<'id, 'source, 'pils, 'slots, 'out, J, N>
 {
-    /// Adopt the ALREADY physically attached/verified real PILS client and its
-    /// caller-minted source for this exact local identity/epoch. Does not inspect
-    /// keys, open files, connect MQs or create a worker. Provider was explicitly
-    /// opened by caller in its independent marked TransportDv namespace.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit independent caller resource owners; no hidden constructor effects"
-    )]
-    pub fn new(
-        instance: &'id Instance,
-        source: &'source Source<'id>,
-        route_instance: &'id dv::routes::Instance,
-        client: Client<'pils, N>,
-        provider: store::Provider<'id>,
-        clock: Arc<dyn RuntimeClock>,
-        storage: Storage<'slots, 'source, 'id, 'out>,
-        limits: Limits,
-    ) -> Result<Self, Error> {
-        let mut provider = Some(provider);
-        Self::try_new(
-            instance,
-            source,
-            route_instance,
-            client,
-            &mut provider,
-            clock,
-            storage,
-            limits,
-        )
-    }
-    /// Fallible native adoption with worker ownership retained on failure. Only
-    /// a fully prepared runtime takes the original Provider from this Option.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Independent explicit original resource owners"
-    )]
-    pub fn try_new(
+    /// Adopt an attached PILS client and the caller's source for the same peer.
+    /// The client's clock supplies all canonical samples. The caller keeps the
+    /// already opened provider on failure so it can join the original worker.
+    pub fn adopt(
         instance: &'id Instance,
         source: &'source Source<'id>,
         route_instance: &'id dv::routes::Instance,
         client: Client<'pils, N>,
         provider: &mut Option<store::Provider<'id>>,
-        clock: Arc<dyn RuntimeClock>,
         storage: Storage<'slots, 'source, 'id, 'out>,
         limits: Limits,
     ) -> Result<Self, Error> {
@@ -189,8 +155,6 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             || limits.neighbours == 0
             || limits.quantum == 0
             || limits.bytes == 0
-            || limits.frame_bytes < dv::BOX_PREFIX + dv::PAYLOAD_PREFIX + 4
-            || limits.frame_bytes > u16::MAX as usize
             || limits.operation.0 == 0
             || limits.native_operation.is_zero()
             || limits.source.is_zero()
@@ -202,11 +166,11 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             || N == 0
             || storage.send.is_empty()
             || storage.receive.is_empty()
-            || !storage.receive_buffers.matches(limits.frame_bytes)
+            || !storage.receive_buffers.supports_ceiling(limits.frame_bytes)
         {
             return Err(Protocol::InvalidInput.into());
         }
-        if !client.is_idle() || !Arc::ptr_eq(&clock, &client.clock()) {
+        if !client.is_idle() {
             return Err(Protocol::Conflict.into());
         }
         let identity = client.identity().ok_or(Protocol::NotReady)?;
@@ -215,6 +179,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         {
             return Err(Protocol::Stale.into());
         }
+        let clock = client.clock();
         let sample = clock.sample()?;
         let now = sample.now.as_micros();
         let guard = source.task(0, now, identity.expiration().as_micros())?;
@@ -248,9 +213,11 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         retiring
             .try_reserve_exact(N)
             .map_err(|_| Protocol::Capacity)?;
+        let epoch = EpochId::new(instance)?;
         let provider = provider.take().ok_or(Protocol::NotReady)?;
         Ok(Self {
             instance,
+            epoch,
             source,
             guard,
             identity,
@@ -356,6 +323,11 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             absolute.map(gnunet_wire::official::AbsoluteTime::from_micros),
         )
     }
+    /// Local identity of this runtime allocation, independent of PILS identity.
+    pub const fn epoch_id(&self) -> EpochId<'id> {
+        self.epoch
+    }
+
     /// Original verified local public source; no key bytes or signing power.
     pub const fn identity(&self) -> Identity<'pils> {
         self.identity
@@ -417,24 +389,6 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         }
         Ok(actual)
     }
-    fn output_room(&self) -> Result<usize, Protocol> {
-        if self.outputs.is_full() {
-            Err(Protocol::Capacity)
-        } else {
-            Ok(self.packet_bytes.room())
-        }
-    }
-    fn output_buffer(&self, length: usize) -> Result<FrameBuffer, Protocol> {
-        let room = self.output_room()?;
-        let spare = room.checked_sub(length).ok_or(Protocol::Capacity)?;
-        let prefix = gnunet_transport::communicator::SEND_PREFIX_LEN;
-        let headroom = if spare >= prefix { prefix } else { 0 };
-        let frame = FrameBuffer::zeroed(length, headroom)?;
-        if frame.retained_bytes() > room {
-            return Err(Protocol::Capacity);
-        }
-        Ok(frame)
-    }
     /// Register a queue from the Engine's current validated view. The caller
     /// must detach it on queue loss. A later registration gets a new Actor lease.
     pub fn attach(
@@ -473,98 +427,6 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             }
         }
         Ok(())
-    }
-    /// Accept exactly one physical original DV frame after fallible bounded copy.
-    /// `origin` stays with this row until explicitly taken; no FC/CORE callback is
-    /// sent here. Only actual direct queue identity is used for LEARN source checks.
-    /// Refusal handling comes from its actual admission stage, never an error list.
-    pub fn receive(
-        &mut self,
-        n: &Neighbour<'id>,
-        origin: J,
-        bytes: &[u8],
-    ) -> Result<Token<'id>, InputRefused<J>> {
-        self.receive_inner(n, origin, bytes.into(), None)
-    }
-    /// Actual bridge entry when original Engine/native admission predates this
-    /// actor call. A fitting backing allocation moves only on acceptance. A
-    /// refused input keeps its original bytes and both supplied time bounds.
-    pub fn receive_with_budget(
-        &mut self,
-        n: &Neighbour<'id>,
-        origin: J,
-        frame: FrameInput<'_>,
-        original: Budget,
-    ) -> Result<Token<'id>, InputRefused<J>> {
-        self.receive_inner(n, origin, frame, Some(original))
-    }
-    fn receive_inner(
-        &mut self,
-        n: &Neighbour<'id>,
-        origin: J,
-        frame: FrameInput<'_>,
-        original: Option<Budget>,
-    ) -> Result<Token<'id>, InputRefused<J>> {
-        let admission: Result<_, admission::Failure> = (|| {
-            self.live().map_err(admission::Failure::source)?;
-            if let Some(original) = original {
-                original
-                    .check_native()
-                    .map_err(|_| admission::Failure::expired())?;
-            }
-            if !self.has_neighbour(n) {
-                return Err(admission::Failure::rejected(Protocol::Stale));
-            }
-            let bytes = frame.bytes();
-            if bytes.len() > self.limits.frame_bytes {
-                return Err(admission::Failure::rejected(Protocol::TooLarge));
-            }
-            let room = self.packet_bytes.room();
-            if bytes.len() > room || self.inputs.is_full() {
-                return Err(admission::Failure::deferred(Protocol::Capacity));
-            }
-            let state = match admission::inspect(bytes, self.source.local(), n.peer())? {
-                admission::Shape::Learn => InputState::Learn,
-                admission::Shape::Box => InputState::Box,
-            };
-            // A Clock can return the same numeric error as a remote decoder or
-            // a capacity refusal. Its failure still belongs to this Actor source.
-            let now = self.now().map_err(admission::Failure::source)?;
-            self.admission_identity(now)
-                .map_err(admission::Failure::source)?;
-            let mut bounds = self.bound(now).map_err(admission::Failure::source)?;
-            if let Some(original) = original {
-                bounds.until = bounds.until.min(original.until.as_micros());
-                bounds.hard = bounds.hard.min(original.hard);
-            }
-            admission::check_bounds(&bounds, original, now)?;
-            self.inputs
-                .reserve()
-                .map_err(admission::Failure::deferred)?;
-            let token = self.instance.token().map_err(admission::Failure::source)?;
-            let bytes = admission::retain(frame, room)?;
-            Ok((state, bounds, bytes, token))
-        })();
-        match admission {
-            Err(failure) => Err(failure.with_origin(origin)),
-            Ok((state, bounds, bytes, token)) => {
-                self.inputs.push(InputRow {
-                    token,
-                    neighbour: n.clone(),
-                    origin: Some(origin),
-                    bytes: self.packet_bytes.retain(bytes),
-                    received: std::time::Instant::now(),
-                    bounds,
-                    state,
-                    forwards: 0,
-                    planning: true,
-                    disposition: Disposition::Dropped,
-                    debt: None,
-                });
-                self.inputs_changed();
-                Ok(token)
-            }
-        }
     }
     /// Register that caller has finished selecting LEARN forwards. A processed
     /// input remains retained until all its original selected outputs terminate.
@@ -806,8 +668,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         self.inputs_changed();
         Ok(Finished {
             origin: r.origin.ok_or(Protocol::Conflict)?,
-            disposition: r.disposition,
-            disk_debt: r.debt,
+            completion: InputCompletion::new(r.disposition, r.debt),
         })
     }
     /// Synchronously hand off only this terminated output's external origin.

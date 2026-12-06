@@ -1,16 +1,12 @@
-//! One real IPC ownership model. The actor emits only actual failure results;
-//! it does not compute or fabricate a successful union or peer identity.
+//! SETU client ownership and result delivery over private Unix sockets.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Asserts original byte framing, generations and cancellation without weakening wire outcomes"
-)]
 use gnunet_setu_client_host::{
-    Client, Command, EndpointSource, Incoming, Instance, Limits, Reason, Step, Submission,
+    Client, Command, EndpointSource, Error as ClientError, Incoming, Instance, Limits, Reason,
+    Step, Submission,
     clock::SystemClock,
     ipc::{self, Request, Response},
 };
-use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
+use std::{error::Error, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
@@ -24,6 +20,8 @@ const ABI: ipc::Abi = ipc::Abi {
     align64: 8,
 };
 const CONTEXT: [u8; 4] = [0, 4, 0, 1];
+const ELEMENT: [u8; 8192] = [0xa5; 8192];
+const CURRENT_SIZE: u64 = 0x0102_0304_0506_0708;
 const LARGE_CONTEXT: [u8; 8192] = {
     let mut context = [0x5a; 8192];
     let [high, low] = 8192_u16.to_be_bytes();
@@ -33,22 +31,6 @@ const LARGE_CONTEXT: [u8; 8192] = {
     context[3] = 1;
     context
 };
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self, Failure> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gsetu-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
@@ -117,18 +99,18 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
         })
     );
     let first = match Request::decode(&frame(&mut set).await?, ABI)? {
-        Request::Evaluate {
+        Request::Evaluate(ipc::Evaluate {
             request,
             peer: PEER,
             app: APP,
             options,
             context: Some(context),
-        } if context == CONTEXT && options == operation_options() => request,
+        }) if context.as_bytes() == CONTEXT && options == operation_options() => request,
         _ => return Err("first original EVALUATE missing".into()),
     };
     failure(&mut set, first).await?;
     let second = match Request::decode(&frame(&mut set).await?, ABI)? {
-        Request::Evaluate { request, .. } => request,
+        Request::Evaluate(evaluate) => evaluate.request,
         _ => return Err("second original EVALUATE missing".into()),
     };
     assert_ne!(first, second);
@@ -210,12 +192,114 @@ async fn incoming<'id>(client: &mut Client<'id>, until: Instant) -> Result<Incom
         }
     }
 }
+
+async fn checked_result_frames(
+    listener: UnixListener,
+    abi: ipc::Abi,
+) -> Result<(u32, [Vec<u8>; 2]), Failure> {
+    let (mut set, _) = listener.accept().await?;
+    assert_eq!(
+        Request::decode(&frame(&mut set).await?, abi)?,
+        Request::Create
+    );
+    let evaluate = frame(&mut set).await?;
+    let Request::Evaluate(evaluate) = Request::decode(&evaluate, abi)? else {
+        return Err("original EVALUATE missing".into());
+    };
+    let request = evaluate.request;
+    let mut frames = [Vec::new(), Vec::new()];
+    for (bytes, (status, kind, data)) in frames.iter_mut().zip([
+        (ipc::Status::AddLocal, 0x1234, ELEMENT.as_slice()),
+        (
+            ipc::Status::Done,
+            0x4321,
+            b"unused terminal bytes".as_slice(),
+        ),
+    ]) {
+        let value = Response::Result {
+            current_size: CURRENT_SIZE,
+            request,
+            status,
+            element: ipc::Element { kind, data },
+        };
+        bytes.resize(value.encoded_len(abi)?, 0);
+        value.encode(abi, bytes)?;
+        set.write_all(bytes).await?;
+    }
+    Ok((request, frames))
+}
+
+#[test]
+fn result_borrows_the_original_payload_under_each_alignment() -> Result<(), Failure> {
+    let directory = gnunet_test_fixtures::private_directory()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            for align64 in [4, 8] {
+                let abi = ipc::Abi { align64, ..ABI };
+                let socket = directory.path().join(format!("setu-{align64}.sock"));
+                let actor = tokio::spawn(checked_result_frames(UnixListener::bind(&socket)?, abi));
+                let source = EndpointSource::unix_with_clock(socket, Arc::new(SystemClock));
+                let until = source
+                    .clock()
+                    .sample()?
+                    .now
+                    .as_micros()
+                    .checked_add(5_000_000)
+                    .ok_or("deadline overflow")?;
+                let end = Instant::now() + Duration::from_secs(4);
+                let instance = Instance::new();
+                let mut client = Client::new_set(
+                    &instance,
+                    source,
+                    Limits {
+                        abi,
+                        ..Limits::default()
+                    },
+                    until,
+                )?;
+                written(&mut client, Command::Create, end).await?;
+                let operation = client.evaluate(PEER, APP, ipc::Options::default(), None, until)?;
+                let mut results = Vec::new();
+                while results.len() < 2 {
+                    match client.drive(Some(end)).await? {
+                        Step::Result(record) => results.push(record),
+                        Step::WaitDeadline | Step::Closed | Step::Lost(..) => {
+                            return Err("original result missing".into());
+                        }
+                        _ => {}
+                    }
+                }
+                let (request, frames) = tokio::time::timeout_at(end, actor).await???;
+                let [added, done] = results.as_slice() else {
+                    return Err("expected one element and one terminal result".into());
+                };
+                for (result, frame) in results.iter().zip(frames) {
+                    assert_eq!(result.operation(), operation);
+                    assert_eq!(result.request_id(), request);
+                    assert_eq!(result.current_size(), CURRENT_SIZE);
+                    assert_eq!(result.bytes(), frame);
+                }
+                assert_eq!(added.status(), ipc::Status::AddLocal);
+                let element = added.element().ok_or("original element missing")?;
+                let tail = &added.bytes()[abi.result_len()..];
+                assert_eq!(element.kind, 0x1234);
+                assert_eq!(element.data, &ELEMENT);
+                assert_eq!(element.data.as_ptr(), tail.as_ptr());
+                assert_eq!(done.status(), ipc::Status::Done);
+                assert!(done.element().is_none());
+            }
+            Ok(())
+        })
+}
+
 #[test]
 fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(), Failure> {
-    let directory = Directory::new()?;
+    let directory = gnunet_test_fixtures::private_directory()?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         tokio::time::timeout(Duration::from_secs(8), async {
-            let socket = directory.0.join("setu.sock");
+            let socket = directory.path().join("setu.sock");
             let actor = tokio::spawn(actor(UnixListener::bind(&socket)?));
             let clock = Arc::new(SystemClock);
             let source = || EndpointSource::unix_with_clock(socket.clone(), clock.clone());
@@ -232,13 +316,18 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
             assert!(set.initialized());
             set.add(0x1234, b"opaque\0element", until)?;
             written(&mut set, Command::Add, end).await?;
+            assert!(matches!(
+                set.evaluate(PEER, APP, operation_options(), Some(&CONTEXT[..3]), until),
+                Err(ClientError::Protocol(gnunet_types::Error::Truncated))
+            ));
             let first = set.evaluate(PEER, APP, operation_options(), Some(&CONTEXT), until)?;
             loop {
                 match set.drive(Some(end)).await? {
                     Step::Result(result) => {
                         assert_eq!(result.operation(), first);
-                        assert_eq!(result.bytes().len(), 24);
-                        assert!(matches!(result.response()?, Response::Result {status:ipc::Status::Failure,..}));
+                        assert_eq!(result.bytes().len(), ABI.result_len());
+                        assert_eq!(result.status(), ipc::Status::Failure);
+                        assert!(result.element().is_none());
                         break;
                     }
                     Step::WaitDeadline | Step::Lost(..) => return Err("actual failure reply missing".into()),
@@ -280,14 +369,19 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
                 }
             }
             let mut accepted = accepted.ok_or("retained suggestion missing")?;
-            assert_eq!(accepted.request()?,Response::Incoming {incoming:8,peer:PEER,context:Some(&LARGE_CONTEXT)});
+            assert_eq!(accepted.accept_id(), 8);
+            assert_eq!(accepted.peer(), PEER);
+            let context = accepted.context().ok_or("original context missing")?;
+            let tail = &accepted.bytes()[ipc::INCOMING_PREFIX..];
+            assert_eq!(context, &LARGE_CONTEXT);
+            assert_eq!(context.as_ptr(), tail.as_ptr());
             let third = set.accept(&mut accepted, ipc::Options::default(), until)?;
             assert!(!accepted.pending()); drop(accepted);
             loop {
                 match set.drive(Some(end)).await? {
                     Step::Result(result) => {
                         assert_eq!(result.operation(), third);
-                        assert!(matches!(result.response()?, Response::Result {status:ipc::Status::Failure,..}));
+                        assert_eq!(result.status(), ipc::Status::Failure);
                         break;
                     }
                     Step::WaitDeadline | Step::Lost(..) => return Err("accepted operation reply missing".into()),

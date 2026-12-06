@@ -17,13 +17,15 @@ mod configured;
 mod control;
 #[cfg(feature = "did")]
 mod did;
-#[cfg(any(feature = "statistics", feature = "transport"))]
+#[cfg(all(any(unix, windows), any(feature = "statistics", feature = "transport")))]
 mod foreground;
 #[cfg(feature = "fs")]
 mod fs;
 mod help;
 #[cfg(feature = "identity")]
 mod identity;
+#[cfg(any(feature = "identity", feature = "namestore"))]
+mod key_output;
 #[cfg(feature = "namestore")]
 mod namestore;
 #[cfg(any(

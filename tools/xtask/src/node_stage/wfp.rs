@@ -2,7 +2,7 @@
 mod catalog;
 
 use super::{Platform, Result, Target};
-use gnunet_crypto::Hash512State;
+use sha2::{Digest, Sha512};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -130,7 +130,7 @@ impl Source {
 
 fn read_exact_content(source: &mut File, bytes: u64, mut sink: impl Write) -> io::Result<[u8; 64]> {
     source.rewind()?;
-    let mut hash = Hash512State::new();
+    let mut hash = Sha512::new();
     let mut input = source.take(bytes + 1);
     let mut remaining = bytes;
     let mut buffer = [0; 16 * 1024];
@@ -148,7 +148,7 @@ fn read_exact_content(source: &mut File, bytes: u64, mut sink: impl Write) -> io
     if remaining != 0 {
         return Err(io::Error::other("WFP package file shrank while reading"));
     }
-    Ok(hash.finish())
+    Ok(hash.finalize().into())
 }
 
 fn pe_image(file: &mut File, architecture: &Architecture, bytes: u64) -> Result<()> {

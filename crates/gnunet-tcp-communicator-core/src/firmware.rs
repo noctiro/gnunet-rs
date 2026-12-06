@@ -9,8 +9,10 @@ use crate::{
     stream::{self, Pump, Ready, Scratch, Stream, WaitStream},
 };
 use core::num::NonZeroU64;
-use gnunet_crypto::{EddsaPublicKey, Entropy};
-use gnunet_types::{AbsoluteTime, Duration, Error, MonoInstant, Rejected, monotime::Window};
+use gnunet_eddsa::EddsaPublicKey;
+use gnunet_types::{
+    AbsoluteTime, Duration, Entropy, Error, MonoInstant, Rejected, monotime::Window,
+};
 use gnunet_wire::official::FrameParts;
 
 pub use crate::session::receive::Delivery;

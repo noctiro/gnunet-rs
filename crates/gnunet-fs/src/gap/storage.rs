@@ -9,7 +9,7 @@ use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::{
     AbsoluteTime, RelativeTime,
     datastore::Data,
-    fs::BlockType,
+    fs::{BlockType, OnDemand},
     fs_gap::{MigrationStop, Put},
 };
 /// Official active incoming cache lifetime cap: one GNUnet year (365 days).
@@ -233,6 +233,13 @@ impl Default for Limits {
             selection_interval_us: 100_000,
             busy_pause_us: 5_000_000,
         }
+    }
+}
+impl Limits {
+    /// Whether cache writes or replication selections require a DATASTORE port.
+    #[must_use]
+    pub const fn uses_datastore(self) -> bool {
+        self.caching || self.pushing
     }
 }
 /// Explicit non-admission of an optional local cache write; no peer result.
@@ -780,17 +787,17 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
         value: &[u8],
         time: Time,
     ) -> Result<(), Error> {
-        if original.kind != 6 || original.value.len() != 72 {
+        if original.kind != OnDemand::KIND || original.value.len() != OnDemand::BYTES {
             return Err(Error::Malformed);
         }
         self.selected_source(
             token,
             Some(Data {
-                kind: 1,
+                kind: BlockType::DBLOCK.value(),
                 value,
                 ..original
             }),
-            6,
+            OnDemand::KIND,
             time,
         )
     }

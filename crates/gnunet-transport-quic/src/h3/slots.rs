@@ -4,6 +4,7 @@ use gnunet_types::Error;
 
 #[cfg(feature = "alloc")]
 use {
+    crate::ClaimedPeer,
     alloc::vec::Vec,
     core::num::NonZeroU16,
     gnunet_resources::{try_reserve_bounded, validate_array_capacity},
@@ -28,7 +29,7 @@ impl SlotReservation {
         let count = u16::try_from(slots).map_err(|_| Error::InvalidInput)?;
         let slots = NonZeroU16::new(count).ok_or(Error::InvalidInput)?;
         let body = u16::try_from(max_body).map_err(|_| Error::InvalidInput)?;
-        if body < 32 {
+        if usize::from(body) < ClaimedPeer::WIRE_BYTES {
             return Err(Error::InvalidInput);
         }
         validate_array_capacity::<Slot<'_, '_>>(usize::from(count))?;

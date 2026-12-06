@@ -3,19 +3,19 @@
 //! reservations have retired.
 use crate::{
     Failure, Failures,
-    foreground::{Entropy, Signals},
+    foreground::Signals,
     generation::{Reservations, retirement},
     owner::{self, Owner, Sources},
     settings::Settings,
     statistics::Publisher,
     time::Clock,
 };
+use gnunet_native::entropy::NativeEntropy;
 use gnunet_service_runtime::service::Listener;
 use std::{
     future::{Future, poll_fn},
     task::Poll,
 };
-use tokio::time::Instant;
 /// Actual source-session exit, carrying no native token into a replacement.
 pub(crate) enum End {
     /// Original process shutdown request; no replacement source is admitted.
@@ -37,20 +37,20 @@ pub(crate) enum End {
     },
 }
 /// Shared process ports; no listener, Resolver, clock or worker is replaced here.
-pub(crate) struct Inputs<'a, 'listen, 'stats> {
+pub(crate) struct Inputs<'a, 'listen, 'stats, 'ready> {
     pub sources: &'a Sources,
     pub settings: &'a Settings,
     pub listeners: &'a [Listener<'listen>],
     pub resolver: &'a mut gnunet_resolver_broker::Driver<64, 1024>,
     pub clock: Clock,
     pub generation: &'a mut Reservations,
-    pub signals: &'a mut Signals,
+    pub signals: &'a mut Signals<'ready>,
     pub statistics: &'a mut Publisher<'stats>,
     pub foreign_base: u64,
 }
 /// A new set of actual allocation brands is created for this call and cannot
 /// escape through End. All callbacks are consumed while their brands still live.
-pub(crate) async fn run(input: Inputs<'_, '_, '_>) -> End {
+pub(crate) async fn run(input: Inputs<'_, '_, '_, '_>) -> End {
     let Inputs {
         sources,
         settings,
@@ -62,9 +62,8 @@ pub(crate) async fn run(input: Inputs<'_, '_, '_>) -> End {
         statistics,
         foreign_base,
     } = input;
-    let started = Instant::now();
     let mut pils_id = gnunet_pils::client::Instance::new();
-    let mut validated_id = gnunet_peerstore_client_host::Instance::new();
+    let mut address_cache_id = gnunet_peerstore_client_host::Instance::new();
     let mut publication_id = gnunet_peerstore_client_host::Instance::new();
     let mut hello_id = gnunet_peerstore_client_host::Instance::new();
     let mut query_id = gnunet_peerstore_client_host::Instance::new();
@@ -83,9 +82,9 @@ pub(crate) async fn run(input: Inputs<'_, '_, '_>) -> End {
             peerstore: sources.peerstore.duplicate()?,
             nat: sources.nat.duplicate()?,
         };
-        Ok((monitors, sources, Entropy::new(), Entropy::new()))
+        Ok((monitors, sources))
     })();
-    let (mut monitor_ids, sources, entropy, mut dv_entropy) = match constructing {
+    let (mut monitor_ids, sources) = match constructing {
         Ok(v) => v,
         Err(failure) => {
             return End::Failed {
@@ -103,10 +102,17 @@ pub(crate) async fn run(input: Inputs<'_, '_, '_>) -> End {
             };
         }
     };
+    let reports = signals.reports();
+    let entropy = |port: &'static str| {
+        let reports = &reports;
+        NativeEntropy::with_reporter(move |cause| {
+            reports.diagnostic(format_args!("TRANSPORT {port} entropy provider: {cause}"));
+        })
+    };
     let owner = Owner::new(
         owner::Instances {
             pils: &mut pils_id,
-            validated: &mut validated_id,
+            address_cache: &mut address_cache_id,
             publications: &mut publication_id,
             hello: &mut hello_id,
             queries: &mut query_id,
@@ -116,7 +122,7 @@ pub(crate) async fn run(input: Inputs<'_, '_, '_>) -> End {
         sources,
         clock,
         settings,
-        entropy,
+        entropy("IPC"),
     );
     let mut owner = match owner {
         Ok(o) => o,
@@ -127,7 +133,6 @@ pub(crate) async fn run(input: Inputs<'_, '_, '_>) -> End {
             };
         }
     };
-    let reports = signals.reports();
     let mut service = crate::dv_control::Service::new(
         settings,
         listeners,
@@ -136,6 +141,7 @@ pub(crate) async fn run(input: Inputs<'_, '_, '_>) -> End {
         statistics,
         foreign_base,
     );
+    let mut dv_entropy = entropy("DV");
     let served = crate::dv_program::serve(
         &mut service,
         &mut owner,
@@ -144,12 +150,11 @@ pub(crate) async fn run(input: Inputs<'_, '_, '_>) -> End {
         &mut dv_entropy,
     )
     .await;
-    let ever_ready = service.ever_ready;
+    let stable = service.stable_at_failure();
     drop(service);
     let outcome = served.result;
     let mut observing = |event| reports.observe(event);
     let mut restart = outcome.is_err() && served.allow_restart && owner.native_restart_requested();
-    let stable = ever_ready && started.elapsed() >= settings.recovery;
     let mut cleanup = owner.stop(&mut observing);
     let foreign_failures = owner.statistics().foreign_address_failures;
     // Actual worker completion is mandatory even when its old publication is

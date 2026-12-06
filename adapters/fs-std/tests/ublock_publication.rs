@@ -1,10 +1,6 @@
 //! Real native DATASTORE exchanges for signed UBLOCK publication.
 //! The socket peer is a focused Rust test fixture, not official C acceptance.
 #![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible publication tests assert original wire/status, multiplicity and uncertain outcomes"
-)]
 use gnunet_crypto::gns::EdkeySecret;
 use gnunet_datastore_host::{
     Client, Instance, Limits as NativeLimits, ProtocolClient, ProtocolLimits, Slot,
@@ -15,6 +11,7 @@ use gnunet_fs::{
 };
 use gnunet_fs_host::{
     Buffers, Control,
+    namespace::Publication,
     network::{
         BlockOptions, Error as TransferError,
         ublock::{FailureCause, UblockOptions},
@@ -177,7 +174,7 @@ fn ksk_multiplicity_and_namespace_updates_publish_real_blocks_and_statuses() -> 
   let result=timeout(Duration::from_secs(3),buffers.store_keywords(native,keywords,content().uri(),Some(&plan),options,|_|Control::Continue)).await??;
   assert_eq!(result.progress.accepted,3);assert_eq!(result.progress.last_query,Some(*Context::keyword(b"beta",ArtifactLimits::default())?.query()));assert_eq!(result.metadata_selection,Some(plan.report()));assert!(result.cleanup.is_none());assert!(matches!(result.last_response()?,Some(Response::Status(value)) if value.code==1 && value.min_expiration==AbsoluteTime::from_micros(17)));
   let mut instance=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];let native=client(&mut instance,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;let secret=EdkeySecret::from_seed([17;32]);
-  let ns=timeout(Duration::from_secs(3),buffers.store_namespace(native,&secret,b"\xffid",b"\xfenext",content().uri(),Some(&plan),options,|_|Control::Continue)).await??;
+  let ns=timeout(Duration::from_secs(3),buffers.store_namespace(native,&secret,Publication { identifier: b"\xffid", update: b"\xfenext", uri: content().uri(), metadata: Some(&plan) },options,|_|Control::Continue)).await??;
   assert_eq!(ns.progress.accepted,1);assert!(ns.cleanup.is_none());
   let(bytes,nsbytes)=timeout(Duration::from_secs(3),peer).await??.map_err(|e|io::Error::other(e.to_string()))?;
   assert_eq!(result.progress.wire_bytes,bytes as u128);assert_eq!(ns.progress.wire_bytes,nsbytes as u128);

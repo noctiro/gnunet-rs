@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 pub mod assigned;
 mod boxed;
+mod expiry;
 /// Fixed allocation-free GNS authentication and dependency ownership.
 pub mod fixed;
 pub use gnunet_gnscrypto::MAX_WIRE_BLOCK_SIZE;
@@ -33,5 +34,13 @@ pub use records::{Record, address_literal};
 #[cfg(feature = "alloc")]
 pub use resolver::{
     CACHE_REFRESH_THRESHOLD, CacheRefresh, DnsAttempt, DnsQuestion, Effect, EffectId, EffectKind,
-    Instance, Limits, QueryId, Resolver,
+    Instance, Limits, QueryId, RefreshCandidate, Resolver,
 };
+
+fn check_time(now: u64) -> Result<(), Error> {
+    if now == u64::MAX {
+        Err(Error::TimeUncertain)
+    } else {
+        Ok(())
+    }
+}

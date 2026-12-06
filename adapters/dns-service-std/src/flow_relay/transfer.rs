@@ -1,6 +1,6 @@
 //! Original byte cursors and independent TCP half-close propagation.
-use super::{ApplicationWrite, Chunk, TcpRelay};
-use gnunet_native::dns_proxy::TcpRead;
+use super::{ApplicationDelivery, ApplicationWrite, Opening, Phase, TcpRelay};
+use gnunet_apple_dns_proxy::{MAX_TCP_CHUNK_BYTES, TcpRead};
 use std::{
     io,
     num::NonZeroUsize,
@@ -37,25 +37,34 @@ impl TcpRelay {
             }
             return Ok(false);
         }
-        if self.opening {
-            if !self.flow_opened
-                && let Poll::Ready(Some(result)) = self.flow.poll_open(cx)
-            {
-                result?;
-                self.flow_opened = true;
-            }
-            let upstream_ready = match self.upstream.poll_ready(cx) {
-                Poll::Ready(result) => {
-                    result?;
-                    true
+        if let Phase::Opening(opening, open_until) = self.phase {
+            if matches!(opening, Opening::Application) {
+                match self.flow.poll_open(cx) {
+                    Poll::Ready(Some(result)) => {
+                        result?;
+                        self.phase = Phase::Opening(Opening::Upstream, open_until);
+                    }
+                    Poll::Ready(None) => {
+                        return Err(io::Error::other("missing TCP open completion"));
+                    }
+                    Poll::Pending if Instant::now() < open_until => return Ok(false),
+                    Poll::Pending => return Err(timeout("native TCP flow opening expired")),
                 }
-                Poll::Pending => false,
-            };
-            if Instant::now() >= self.open_until {
+            }
+            if Instant::now() >= open_until {
+                if self.upstream.next_binding_check().is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "TCP flow's original application interface was not supplied before the opening deadline",
+                    ));
+                }
                 return Err(timeout("native TCP flow opening expired"));
             }
-            if self.flow_opened && upstream_ready {
-                self.opening = false;
+            if let Poll::Ready(result) = self.upstream.poll_open(&mut self.flow, open_until, cx) {
+                result?;
+                if Instant::now() >= open_until {
+                    return Err(timeout("native TCP flow opening expired"));
+                }
                 self.activity();
                 return Ok(true);
             }
@@ -76,7 +85,7 @@ impl TcpRelay {
             return Ok(true);
         }
         let now = Instant::now();
-        if now >= self.idle_until
+        if now >= self.phase.deadline()
             || self
                 .application_write
                 .is_some_and(|write| now >= write.until)
@@ -113,23 +122,17 @@ impl TcpRelay {
     fn application_to_upstream(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         if let Some(chunk) = &mut self.from_flow {
             let stream = &mut self.upstream;
-            match stream.poll_write(cx, &chunk.bytes[chunk.written..]) {
+            match chunk.poll_write(self.limits.buffer_bytes, |bytes| {
+                stream.poll_write(cx, bytes)
+            }) {
                 Poll::Pending => return Ok(false),
                 Poll::Ready(Err(error)) => return Err(error),
-                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                 Poll::Ready(Ok(bytes)) => {
-                    chunk.written = chunk
-                        .written
-                        .checked_add(bytes)
-                        .ok_or_else(|| io::Error::other("TCP write cursor overflow"))?;
-                    if chunk.written > chunk.bytes.len() {
-                        return Err(io::Error::other("TCP write exceeded original chunk"));
-                    }
                     self.report.application_to_upstream = self
                         .report
                         .application_to_upstream
                         .saturating_add(bytes as u64);
-                    if chunk.written == chunk.bytes.len() {
+                    if chunk.is_drained() {
                         self.from_flow = None;
                     }
                     self.activity();
@@ -156,7 +159,9 @@ impl TcpRelay {
             };
         }
         if !self.reading_flow {
-            self.flow.begin_read(self.limits.buffer_bytes)?;
+            // Apple controls this read's delivered length. Bound the native
+            // delivery separately from the smaller upstream write windows.
+            self.flow.begin_read(MAX_TCP_CHUNK_BYTES)?;
             self.reading_flow = true;
         }
         match self.flow.poll_read(cx) {
@@ -168,7 +173,7 @@ impl TcpRelay {
                         self.flow.close_read();
                     }
                     TcpRead::Data(bytes) => {
-                        self.from_flow = Some(Chunk {
+                        self.from_flow = Some(ApplicationDelivery {
                             bytes,
                             written: 0,
                             until: Instant::now() + self.limits.write_timeout,

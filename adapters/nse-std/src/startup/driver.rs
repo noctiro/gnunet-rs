@@ -1,6 +1,6 @@
 //! Caller-driven NSE, Resolver and statistics lifetime with one readiness phase.
 use super::{
-    AdmissionFailure, LocalEndpoints, Report,
+    AdmissionDiagnostics, AdmissionFailure, ForegroundHooks, LocalEndpoints, Report,
     embedded::settings as embedded_settings,
     reporting::{ForegroundFailures, StatisticsErrors, abort_statistics},
     settings, unix_access,
@@ -75,17 +75,14 @@ pub(super) struct Foreground<'a> {
     pub(super) sources: Sources<'a>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Original readiness, cancellation, diagnostics and publisher stay independently owned"
-)]
 pub(super) async fn run_foreground<F: StatisticsFactory>(
     input: Foreground<'_>,
-    mut ready: impl FnMut(&BoundListeners, [u8; 32]) -> io::Result<()>,
-    shutdown: impl Future<Output = io::Result<()>>,
-    mut observe: impl FnMut(SocketEvent),
-    mut diagnostic: impl FnMut(AdmissionFailure) -> Result<(), Box<dyn Error>>,
-    diagnostic_failed: impl Fn() -> bool,
+    hooks: ForegroundHooks<
+        impl FnMut(&BoundListeners, [u8; 32]) -> io::Result<()>,
+        impl Future<Output = io::Result<()>>,
+        impl FnMut(SocketEvent),
+        impl AdmissionDiagnostics,
+    >,
     statistics_factory: F,
     notification: Option<impl Future<Output = Result<(), Box<dyn Error>>>>,
 ) -> Result<Report<F::Report>, Box<dyn Error>> {
@@ -96,6 +93,12 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
         clock,
         sources,
     } = input;
+    let ForegroundHooks {
+        mut ready,
+        shutdown,
+        observe_socket: mut observe,
+        mut diagnostics,
+    } = hooks;
     let embedded = matches!(&sources, Sources::Embedded { .. });
     let mut shutdown = std::pin::pin!(shutdown);
     if embedded
@@ -194,7 +197,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
     let outcome = loop {
         // Refresh observes real domain coordinates only; it performs no new IO
         // and never extends an already admitted original mutation/hard target.
-        if diagnostic_failed() {
+        if diagnostics.failed() {
             abort_statistics(&mut statistics, &mut statistics_errors);
             break Ok(());
         }
@@ -220,7 +223,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
                 {
                     statistics_errors.record(error);
                 }
-                if diagnostic_failed() {
+                if diagnostics.failed() {
                     abort_statistics(&mut statistics, &mut statistics_errors);
                     return Poll::Ready(Ok(None));
                 }
@@ -254,7 +257,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
                         Poll::Pending => {}
                     }
                 }
-                if diagnostic_failed() {
+                if diagnostics.failed() {
                     abort_statistics(&mut statistics, &mut statistics_errors);
                     return Poll::Ready(Ok(None));
                 }
@@ -262,7 +265,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
                 // The host observer may have failed during this exact poll.
                 // Preserve an actual owned admission/error cause before the
                 // stop gate, but never run a later class or Ready callback.
-                if diagnostic_failed() {
+                if diagnostics.failed() {
                     abort_statistics(&mut statistics, &mut statistics_errors);
                     return match result {
                         Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -303,7 +306,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
                     };
                     let mut alarm = std::pin::pin!(tokio::time::sleep_until(deadline));
                     let acknowledged = poll_fn(|cx| {
-                        if diagnostic_failed() {
+                        if diagnostics.failed() {
                             return Poll::Ready(Err(Box::new(io::Error::other(
                                 "NSE diagnostic failed during readiness",
                             ))
@@ -336,7 +339,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
                 }
             }
             Ok(Some(Progress::AdmissionFailed { peer, error })) => {
-                if let Err(output) = diagnostic(AdmissionFailure { peer, error }) {
+                if let Err(output) = diagnostics.report(AdmissionFailure { peer, error }) {
                     break Err(output);
                 }
             }
@@ -355,7 +358,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
     let host_report = host.report();
     let final_metrics = host.metrics();
     let mut resolver_drain = None;
-    if outcome.is_err() || closed.is_err() || diagnostic_failed() {
+    if outcome.is_err() || closed.is_err() || diagnostics.failed() {
         abort_statistics(&mut statistics, &mut statistics_errors);
     } else if let Some(publisher) = statistics.as_mut()
         && !publisher.is_closed()
@@ -372,7 +375,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
             {
                 statistics_errors.record(error);
             }
-            if diagnostic_failed() {
+            if diagnostics.failed() {
                 abort_statistics(&mut statistics, &mut statistics_errors);
             }
             if statistics.as_ref().is_none_or(Statistics::is_closed) {
@@ -389,7 +392,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
                     Poll::Pending => {}
                 }
             }
-            if diagnostic_failed() {
+            if diagnostics.failed() {
                 abort_statistics(&mut statistics, &mut statistics_errors);
             }
             if statistics.as_ref().is_none_or(Statistics::is_closed) {
@@ -410,7 +413,7 @@ pub(super) async fn run_foreground<F: StatisticsFactory>(
                 Poll::Ready(Ok(_)) => changed = true,
                 Poll::Pending => {}
             }
-            if diagnostic_failed() {
+            if diagnostics.failed() {
                 abort_statistics(&mut statistics, &mut statistics_errors);
             }
             if changed {

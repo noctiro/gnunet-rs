@@ -9,7 +9,8 @@ default = []
 alloc = []
 [dependencies]
 gnunet-types.workspace = true
-gnunet-crypto.workspace = true
+gnunet-eddsa.workspace = true
+gnunet-hash.workspace = true
 [dev-dependencies]
 gnunet-block.workspace = true
 [lints]

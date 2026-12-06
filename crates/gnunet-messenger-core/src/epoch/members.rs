@@ -118,6 +118,33 @@ struct FixedMembers<'id> {
     used: usize,
 }
 
+impl FixedMembers<'_> {
+    fn compact(&mut self, epochs: &mut BoundedTable<'_, EpochRow, EpochCell>) -> Result<(), Error> {
+        let mut read = 0;
+        let mut write = 0;
+        while let Some(span) = epochs
+            .iter_mut()
+            .filter_map(|(_, epoch)| match &mut epoch.members.as_mut()?.0 {
+                Members::Fixed(span) if span.start >= read => Some(span),
+                _ => None,
+            })
+            .min_by_key(|span| span.start)
+        {
+            if span.start >= span.end || span.end > self.used {
+                return Err(Fault::Conflict.into());
+            }
+            read = span.end;
+            let end = write + span.len();
+            self.cells.copy_within(span.clone(), write);
+            *span = write..end;
+            write = end;
+        }
+        self.cells[write..self.used].fill(EpochMemberCell::empty());
+        self.used = write;
+        Ok(())
+    }
+}
+
 impl Drop for FixedMembers<'_> {
     fn drop(&mut self) {
         self.cells[..self.used].fill(EpochMemberCell::empty());
@@ -216,33 +243,11 @@ impl<'id> MemberArena<'id> {
         &mut self,
         epochs: &mut BoundedTable<'_, EpochRow, EpochCell>,
     ) -> Result<(), Error> {
-        let fixed = match &mut self.0 {
+        match &mut self.0 {
             #[cfg(feature = "alloc")]
-            MemberStorage::Owned => return Ok(()),
-            MemberStorage::Fixed(fixed) => fixed,
-        };
-        let mut read = 0;
-        let mut write = 0;
-        while let Some(span) = epochs
-            .iter_mut()
-            .filter_map(|(_, epoch)| match &mut epoch.members.as_mut()?.0 {
-                Members::Fixed(span) if span.start >= read => Some(span),
-                _ => None,
-            })
-            .min_by_key(|span| span.start)
-        {
-            if span.start >= span.end || span.end > fixed.used {
-                return Err(Fault::Conflict.into());
-            }
-            read = span.end;
-            let end = write + span.len();
-            fixed.cells.copy_within(span.clone(), write);
-            *span = write..end;
-            write = end;
+            MemberStorage::Owned => Ok(()),
+            MemberStorage::Fixed(fixed) => fixed.compact(epochs),
         }
-        fixed.cells[write..fixed.used].fill(EpochMemberCell::empty());
-        fixed.used = write;
-        Ok(())
     }
 
     pub fn restore(
@@ -509,10 +514,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert shared member capacity and reclamation"
-    )]
     fn rejected_epoch_does_not_consume_members_needed_by_a_later_snapshot() -> Result<(), Error> {
         let mut cells = [EpochMemberCell::empty(); 4];
         let mut arena = MemberArena::fixed(&mut cells);

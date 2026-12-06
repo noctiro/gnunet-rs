@@ -10,6 +10,10 @@ transaction code runs on Linux, macOS, FreeBSD and Windows through
 
 ```text
 Store::open(namespace, directory, backend::Limits) -> (Store, Loaded)
+Store::open_durable(namespace, directory, limits) -> (Store, Loaded)
+Store::open_durable_under(namespace, base, directory, limits) -> (Store, Loaded)
+Store::open_durable_with_provisioning(namespace, root, directory, limits) -> (Store, Loaded)
+Continuity::with_durable / with_provisioning(..., |update, loaded| ...)
 Store::open_decoded(namespace, directory, backend::Limits, decoder) -> (Store, Loaded<Option<T>>)
 Store::commit(expected_generation, body) -> Committed
 Store::open_selected_decoded(namespace, directory, limits, object_limits, decoder)
@@ -22,9 +26,19 @@ Worker::submit / submit_cut / poll / request_stop / shutdown / poll_join
 gets a bounded reader only when the image exists. Its result is provisional
 until the store validates the whole body, even if the decoder stops early.
 Both receipts report the original namespace, generation and `directory_sync`
-capability. The optional worker admits one bounded outstanding command/result;
-its job and completion bind the original worker and checked serial. A caller may
-instead run synchronous commits from its existing owned worker.
+capability. Enable the `worker` feature for the bounded command and result
+channel. Its job and completion bind the original worker and checked serial.
+Synchronous callers can use `Store` without this feature or a Tokio dependency.
+
+`Continuity` is for a live caller that needs to release the writer lease between
+updates. It retains the original directory, marker and lock file identities
+through open handles and remembers the last verified image stamp. Each
+transaction locks the original file independently. Continued recovery does not
+create missing names and refuses an absent, older or divergent same-generation
+image before retiring pending files. A verified later generation is remembered
+even if the caller declines to commit. The writer lease ends with the
+transaction, and continuity never retains the body. This does not prove
+ancestry of an unseen higher generation or detect rollback across restarts.
 
 `Body::encoded` takes a repeatable encoder of the same immutable state. The
 store writes and hashes the body with bounded, zeroizing scratch space, rejects
@@ -50,7 +64,7 @@ checking the original commit receipt.
 | TransportDv | `.transport-rust-dv-store` | `transport-dv.snapshot` | `.transport-rust-dv.lock` | `GNDVST01` |
 | TransportTcp | `.tcp-rust-replay-store` | `tcp-replay.snapshot` | `.tcp-rust-replay.lock` | `GNTCPS02` |
 | GnsPublication | `.gns-publication-rust-store` | `gns-publication.snapshot` | `.gns-publication-rust.lock` | `GNGNSP01` |
-
+| GnsResolutionExpiry | `.gns-resolution-expiry-rust-store` | `gns-resolution-expiry.snapshot` | `.gns-resolution-expiry-rust.lock` | `GNGNSE01` |
 
 Markers and pending names are fixed per namespace. Known foreign markers are
 refused before interpreting private bytes or creating this namespace's lock.
@@ -82,8 +96,8 @@ An object edit completes with the exact newly selected object ID in its receipt.
 
 ## Initialization and transaction contracts
 
-The parent must exist; `TransportTcp` additionally requires a private parent to
-protect replay-ledger naming authority. `Store::open` prepares a private sibling
+Direct opens require an existing parent; `TransportTcp` additionally requires
+a private parent to protect replay-ledger naming authority. Initialization prepares a private sibling
 containing the complete flushed marker and writer file, then publishes the whole
 directory without replacing an existing entry. Unix holds the writer lock across
 the rename. Windows retains an exclusive directory link claim while closing the
@@ -102,10 +116,11 @@ effective owner/mode; Windows checks the process-user owner and restrictive DACL
 Final symlinks and name-surrogate reparse points are refused.
 
 Commit requires the expected generation, a bounded pending write and an actual
-file flush and writer close before replacement. Commit and contiguous recovery
-compare the exact header and body through the retained read-only file. Streaming
-recovery compares the exact header and checks the complete body against the
-checksum selected before sync, using 8 KiB of erased scratch space. Unix completes
+file flush and writer close before replacement. Commit compares the exact header
+and body through the retained read-only file. Recovery rechecks the original
+header after sync and verifies the entire body against its checksum. Contiguous
+recovery reads directly into the returned allocation; streaming recovery uses
+8 KiB of erased scratch space. Unix completes
 directory synchronization. Windows requests the directory barrier when the
 filesystem supports it. Otherwise it flushes the renamed original through a
 separate identity-checked handle and reports `DirectorySync::Unavailable`.
@@ -113,6 +128,16 @@ Recovery combines its store and parent directory barrier results. An attempted
 publication or lost fence reports `Unknown` and permanently stops this writer.
 The first cause and independent cleanup error are retained, with any unresolved
 original file.
+
+`open_durable` requires synchronized parent and store names on recovery and a
+store naming barrier on every commit. A lost barrier after replacement fences
+the writer without a commit receipt. `open_durable_under` also prepares missing
+parents below a provisioned root and synchronizes each existing or created
+ancestor name. Traversal uses original directory handles and rejects symlinks
+and name surrogates on those edges. The caller supplies a durable root path.
+`open_durable_with_provisioning` includes the root itself when its parent
+qualifies as a namespace. This lets a service create the root on first use
+and reestablish that same naming barrier after an interrupted initialization.
 
 Namespace administration must be serialized by cooperating owners. Linux and
 macOS use kernel no-replacement rename; Windows uses captured-handle rename.

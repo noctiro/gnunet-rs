@@ -1,10 +1,11 @@
 //! Exact v0.29.1 local service framing used by the TCP communicator.
 //! IDs described as opaque stay byte arrays; no network protocol is invented.
 use crate::session::{ADDRESS_VALIDITY_US, ReplayKind, Role};
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    communicator::{INCOMING_PREFIX, IncomingHeader},
+    Frame, HEADER_LEN,
+    communicator::{INCOMING_PREFIX, IncomingHeader, QueueCreate},
     message_type as mt,
 };
 /// Source PEERSTORE subsystem, without its terminating NUL.
@@ -17,16 +18,14 @@ pub const MAX_REPLAY_FRAME_BYTES: usize =
     REPLAY_STORE_PREFIX + SUBSYSTEM.len() + 1 + ReplayKind::Acknowledgement.key().len() + 1 + 8;
 /// Longest address that fits a QUEUE_SETUP with its C string terminator.
 pub const MAX_QUEUE_ADDRESS_BYTES: usize = u16::MAX as usize - QUEUE_SETUP_PREFIX - 1;
-fn frame(input: &[u8]) -> Result<u16, Error> {
-    if input.len() < 4 {
-        return Err(Error::Truncated);
-    }
-    if input.len() > u16::MAX as usize
-        || u16::from_be_bytes([input[0], input[1]]) as usize != input.len()
-    {
-        return Err(Error::Malformed);
-    }
-    Ok(u16::from_be_bytes([input[2], input[3]]))
+fn frame(input: &[u8]) -> Result<Frame<'_>, Error> {
+    Frame::decode(input).map_err(|_| {
+        if input.len() < HEADER_LEN {
+            Error::Truncated
+        } else {
+            Error::Malformed
+        }
+    })
 }
 fn prepare(out: &mut [u8], size: usize, kind: u16) -> Result<&mut [u8], Error> {
     if size > u16::MAX as usize {
@@ -160,7 +159,7 @@ pub enum Peerstore<'a> {
 impl<'a> Peerstore<'a> {
     /// Validate complete registered layouts and string extents before borrowing.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
-        let kind = frame(input)?;
+        let kind = frame(input)?.header().message_type().value();
         if kind == mt::PEERSTORE_ITERATE_END.value() || kind == mt::PEERSTORE_STORE_RESULT.value() {
             if input.len() != 12 {
                 return Err(Error::Malformed);
@@ -343,18 +342,17 @@ pub enum Transport<'a> {
 impl<'a> Transport<'a> {
     /// Validate exact registered fixed/boxed/string framing. No transport admission.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
-        let k = frame(input)?;
-        if k == mt::TRANSPORT_QUEUE_CREATE.value() {
-            if input.len() < 41 {
-                return Err(Error::Truncated);
-            }
+        let envelope = frame(input)?;
+        let k = envelope.header().message_type();
+        if k == mt::TRANSPORT_QUEUE_CREATE {
+            let command = QueueCreate::from_frame(envelope)?;
             return Ok(Self::Create(
-                input[4..8].try_into().map_err(|_| Error::Truncated)?,
-                peer(input, 8)?,
-                cstr(&input[40..])?,
+                command.request_id(),
+                EddsaPublicKey::from_bytes(command.peer()),
+                command.address(),
             ));
         }
-        if k == mt::TRANSPORT_SEND_MSG.value() {
+        if k == mt::TRANSPORT_SEND_MSG {
             if input.len() < 52 {
                 return Err(Error::Truncated);
             }
@@ -366,7 +364,7 @@ impl<'a> Transport<'a> {
                 &input[48..],
             ));
         }
-        if k == mt::TRANSPORT_INCOMING_MSG_ACK.value() {
+        if k == mt::TRANSPORT_INCOMING_MSG_ACK {
             if input.len() != 48 {
                 return Err(Error::Malformed);
             }
@@ -375,14 +373,14 @@ impl<'a> Transport<'a> {
                 peer(input, 16)?,
             ));
         }
-        if k == mt::TRANSPORT_COMMUNICATOR_BACKCHANNEL_INCOMING.value() {
+        if k == mt::TRANSPORT_COMMUNICATOR_BACKCHANNEL_INCOMING {
             if input.len() < 44 {
                 return Err(Error::Truncated);
             }
             frame(&input[40..])?;
             return Ok(Self::Backchannel(peer(input, 8)?, &input[40..]));
         }
-        if k == mt::TRANSPORT_START_BURST.value() {
+        if k == mt::TRANSPORT_START_BURST {
             if input.len() < 45 {
                 return Err(Error::Truncated);
             }
@@ -392,7 +390,7 @@ impl<'a> Transport<'a> {
                 cstr(&input[44..])?,
             ));
         }
-        Ok(Self::Unknown(k))
+        Ok(Self::Unknown(k.value()))
     }
 }
 /// Reply to an original CREATE request. Accepted means real connect admission,
@@ -473,7 +471,7 @@ pub struct Pils<'a> {
 impl<'a> Pils<'a> {
     /// Parse the registered peer-id message; unrelated types return Unsupported.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
-        if frame(input)? != mt::PILS_PEER_ID.value() {
+        if frame(input)?.header().message_type() != mt::PILS_PEER_ID {
             return Err(Error::Unsupported);
         }
         if input.len() < 72 {
@@ -507,10 +505,29 @@ impl<'a> Pils<'a> {
     }
     /// Derive the active key from the actual stored32-byte IKM and announced hash.
     /// Caller must verify the HELLO signature and matching public key before use.
-    pub fn derive(self, seed: &[u8; 32]) -> Result<gnunet_crypto::EddsaPrivateKey, Error> {
+    pub fn derive(self, seed: &[u8; 32]) -> Result<gnunet_eddsa::EddsaPrivateKey, Error> {
         let prk = gnunet_session_crypto::hkdf_extract(&self.hash, &[seed]);
         let mut key = zeroize::Zeroizing::new([0; 32]);
         prk.expand(&[b"gnunet-pils-ephemeral-peer-key"], key.as_mut())?;
-        Ok(gnunet_crypto::EddsaPrivateKey::from_seed(*key))
+        Ok(gnunet_eddsa::EddsaPrivateKey::from_seed(*key))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn queue_create_dispatch_requires_one_final_terminator() -> Result<(), Error> {
+    let command = QueueCreate::new([0x51, 0, 0xff, 0xc3], [7; 32], b"tcp-127.0.0.1:42")?;
+    let mut buffer = [0; 64];
+    let n = command.encode(&mut buffer)?;
+    assert_eq!(
+        Transport::decode(&buffer[..n])?,
+        Transport::Create(
+            command.request_id(),
+            EddsaPublicKey::from_bytes(command.peer()),
+            command.address(),
+        )
+    );
+    buffer[n - 2] = 0;
+    assert_eq!(Transport::decode(&buffer[..n]), Err(Error::Malformed));
+    Ok(())
 }

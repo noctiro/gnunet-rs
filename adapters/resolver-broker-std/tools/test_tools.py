@@ -3,7 +3,7 @@
 import json,pathlib,tempfile,unittest,subprocess,sys
 from common import disjoint,observed_tests,check_actor_result,sha,compile_source,workspace_files,workspace_contract,normalized_metadata
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[3]/'tools'))
-from cargo_artifacts import CargoArtifacts
+from rust_build.artifacts import CargoArtifacts
 
 def broker_library(stdout):
  return CargoArtifacts(stdout).rlib('gnunet_resolver_broker','/private/tmp/wanted/Cargo.toml',package_id='wanted')

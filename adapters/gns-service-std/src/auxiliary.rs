@@ -1,7 +1,7 @@
 //! Actual ordinary DNS, shared system Resolver and registry effects.
 use crate::{
     Bounds, Close, Operation, Provider, Shared, Value,
-    native::{Error, Report},
+    dependencies::{Error, Report},
 };
 use gnunet_gns::EffectKind;
 use gnunet_types::{AbsoluteTime, Error as Fault};

@@ -6,7 +6,7 @@ use gnunet_types::Error;
 #[cfg(feature = "alloc")]
 use zeroize::Zeroize;
 
-pub(crate) type RecordStorage<'a> = Storage<'a, u8, { crate::wire::MAX_RECORD }>;
+pub(crate) type RecordBacking<'a> = Storage<'a, u8, { crate::wire::MAX_RECORD }>;
 
 /// Per-direction cache budget at an idle record boundary.
 #[cfg(feature = "alloc")]

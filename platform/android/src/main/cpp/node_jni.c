@@ -127,7 +127,7 @@ static struct SocketProtection *create_protection(JNIEnv *env, jobject target) {
 JNIEXPORT jint JNICALL Java_org_gnunet_sdk_NativeNode_start(
     JNIEnv *env, jobject receiver, jbyteArray state_dir, jbyteArray ipc_dir,
     jbyteArray config_file, jbyteArray bootstrap_data_dir, jbyteArray tcp_bind, jbyteArray udp4_bind,
-    jbyteArray udp6_bind, jbyteArray dns_servers, jint startup_timeout_ms,
+    jbyteArray udp6_bind, jbyteArray dns_servers, jboolean listen_for_peers, jint startup_timeout_ms,
     jint drain_timeout_ms, jobject protector, jint maximum_packet, jlongArray handle_out) {
     (void)receiver;
     const int vpn_enabled = protector != NULL;
@@ -140,6 +140,8 @@ JNIEXPORT jint JNICALL Java_org_gnunet_sdk_NativeNode_start(
     }
 
     GnNodeOptions options = {
+        .peer_mode = listen_for_peers == JNI_TRUE
+            ? GNUNET_NODE_PEERS_LISTENING : GNUNET_NODE_PEERS_OUTBOUND_TCP,
         .startup_timeout_ms = (uint32_t)startup_timeout_ms,
         .drain_timeout_ms = (uint32_t)drain_timeout_ms,
     };
@@ -164,7 +166,9 @@ JNIEXPORT jint JNICALL Java_org_gnunet_sdk_NativeNode_start(
         }
         const GnSocketProtection protection = {owner, protect_socket, release_protection};
         const GnVpnOptions vpn_options = {
-            GNUNET_VPN_PEERS_LISTENING, GNUNET_VPN_UNIX_DESCRIPTOR, (uint16_t)maximum_packet, 0
+            .packet_source = GNUNET_VPN_UNIX_DESCRIPTOR,
+            .maximum_packet = (uint16_t)maximum_packet,
+            .ingress_packets = 0,
         };
         /* The Rust entry takes the context even on configuration failure. */
         status = gnunet_node_start_with_protected_vpn(&options, &vpn_options, &protection, &node, &vpn);
@@ -235,6 +239,13 @@ JNIEXPORT jint JNICALL Java_org_gnunet_sdk_NativeNode_vpnInstalled(
     (void)env;
     (void)receiver;
     return gnunet_vpn_install_descriptor(vpn_from_handle(handle), route_token(epoch, revision), fd);
+}
+
+JNIEXPORT jint JNICALL Java_org_gnunet_sdk_NativeNode_vpnCheckSubmission(
+    JNIEnv *env, jobject receiver, jlong handle, jlong epoch, jlong revision) {
+    (void)env;
+    (void)receiver;
+    return gnunet_vpn_check_submission(vpn_from_handle(handle), route_token(epoch, revision));
 }
 
 JNIEXPORT jint JNICALL Java_org_gnunet_sdk_NativeNode_vpnComplete(
@@ -309,24 +320,104 @@ JNIEXPORT jint JNICALL Java_org_gnunet_sdk_NativeNode_setDnsServers(
 JNIEXPORT jint JNICALL Java_org_gnunet_sdk_NativeNode_snapshot(
     JNIEnv *env, jobject receiver, jlong handle, jintArray values, jbyteArray peer) {
     (void)receiver;
-    if (values == NULL || peer == NULL || (*env)->GetArrayLength(env, values) != 8 ||
-        (*env)->GetArrayLength(env, peer) != 32) {
+    GnNodeSnapshot snapshot;
+    const jsize peer_length = (jsize)sizeof(snapshot.peer);
+    if (values == NULL || peer == NULL || (*env)->GetArrayLength(env, peer) != peer_length) {
         return GNUNET_NODE_INVALID;
     }
-    GnNodeSnapshot snapshot;
     jint status = gnunet_node_snapshot(node_from_handle(handle), &snapshot);
     if (status != GNUNET_NODE_OK) {
         return status;
     }
-    const jint fields[] = {(jint)snapshot.phase, (jint)snapshot.has_ready,
-                          (jint)snapshot.tcp_port, (jint)snapshot.udp4_port,
-                          (jint)snapshot.udp6_port, (jint)snapshot.quic_port,
-                          (jint)snapshot.http3_port, (jint)snapshot.unix_mtu};
-    (*env)->SetIntArrayRegion(env, values, 0, 8, fields);
+    if (snapshot.listener_count > INT32_MAX) {
+        return GNUNET_NODE_INVALID;
+    }
+    const jint fields[] = {
+        (jint)snapshot.phase, (jint)snapshot.has_ready,
+        (jint)snapshot.unix_mtu, (jint)snapshot.listener_count,
+    };
+    const jsize field_count = (jsize)(sizeof(fields) / sizeof(fields[0]));
+    if ((*env)->GetArrayLength(env, values) != field_count) {
+        return GNUNET_NODE_INVALID;
+    }
+    (*env)->SetIntArrayRegion(env, values, 0, field_count, fields);
     if (!(*env)->ExceptionCheck(env) && snapshot.has_ready != 0) {
-        (*env)->SetByteArrayRegion(env, peer, 0, 32, (const jbyte *)snapshot.peer);
+        (*env)->SetByteArrayRegion(env, peer, 0, peer_length, (const jbyte *)snapshot.peer);
     }
     return status;
+}
+
+static jobject listener_value(JNIEnv *env, jclass type, jmethodID constructor,
+                              const GnNodeListener *listener) {
+    jsize length;
+    switch (listener->family) {
+        case 4: length = 4; break;
+        case 6: length = (jsize)sizeof(listener->address); break;
+        default:
+            throw_error(env, "java/lang/IllegalStateException", "Unknown GNUnet listener address family");
+            return NULL;
+    }
+    jbyteArray address = (*env)->NewByteArray(env, length);
+    if (address == NULL) {
+        return NULL;
+    }
+    (*env)->SetByteArrayRegion(env, address, 0, length, (const jbyte *)listener->address);
+    jobject value = NULL;
+    if (!(*env)->ExceptionCheck(env)) {
+        value = (*env)->NewObject(env, type, constructor,
+                                  (jint)listener->transport, (jint)listener->family, (jint)listener->port,
+                                  (jlong)listener->scope_id, (jlong)listener->flow_info, address);
+    }
+    (*env)->DeleteLocalRef(env, address);
+    return value;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_org_gnunet_sdk_NativeNode_listeners(
+    JNIEnv *env, jobject receiver, jlong handle, jint count) {
+    (void)receiver;
+    const GnNode *node = node_from_handle(handle);
+    GnNodeSnapshot snapshot;
+    // The initial inventory is immutable. Check the exact size because the C
+    // copy API also accepts a larger buffer and leaves its extra slots untouched.
+    if (count <= 0 || (size_t)count > SIZE_MAX / sizeof(GnNodeListener) ||
+        gnunet_node_snapshot(node, &snapshot) != GNUNET_NODE_OK || snapshot.has_ready == 0 ||
+        snapshot.listener_count != (size_t)count) {
+        throw_error(env, "java/lang/IllegalStateException", "Invalid GNUnet listener inventory size");
+        return NULL;
+    }
+    jclass type = (*env)->FindClass(env, "org/gnunet/sdk/NativeListener");
+    if (type == NULL) {
+        return NULL;
+    }
+    jmethodID constructor = (*env)->GetMethodID(env, type, "<init>", "(IIIJJ[B)V");
+    if (constructor == NULL) {
+        return NULL;
+    }
+    GnNodeListener *listeners = malloc((size_t)count * sizeof(*listeners));
+    if (listeners == NULL) {
+        throw_error(env, "java/lang/OutOfMemoryError", "GNUnet listener inventory");
+        return NULL;
+    }
+    jobjectArray result = NULL;
+    if (gnunet_node_listeners(node, listeners, (size_t)count) == GNUNET_NODE_OK) {
+        result = (*env)->NewObjectArray(env, count, type, NULL);
+        for (jsize i = 0; result != NULL && i < count; ++i) {
+            jobject listener = listener_value(env, type, constructor, &listeners[i]);
+            if (listener == NULL) {
+                result = NULL;
+                break;
+            }
+            (*env)->SetObjectArrayElement(env, result, i, listener);
+            (*env)->DeleteLocalRef(env, listener);
+            if ((*env)->ExceptionCheck(env)) {
+                result = NULL;
+            }
+        }
+    } else {
+        throw_error(env, "java/lang/IllegalStateException", "Could not copy GNUnet listener inventory");
+    }
+    free(listeners);
+    return result;
 }
 
 JNIEXPORT jbyteArray JNICALL Java_org_gnunet_sdk_NativeNode_error(

@@ -1,14 +1,13 @@
 //! Owned real Unix CORE/PILS/subscriber composition; scripted CORE is not a remote peer.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Real effect witnesses assert actual bytes, signer, native ownership and cleanup."
-)]
 use gnunet_client_host::{
     EndpointSource,
     resolution::{AddressLookup, ResolutionContext, ResolutionTimer},
 };
 use gnunet_core_client_host::{ClassOrder, PeerClass, PeerId};
-use gnunet_nse::{crypto::WorkBits, owner};
+use gnunet_nse::{
+    crypto::{ProofBlock, WorkBits},
+    owner,
+};
 use gnunet_nse_host::{Host, Instances, Limits, Ports, Progress, proof};
 use gnunet_pils::{Action, HelloLimits, MasterKey, Profile, Service};
 use gnunet_service_runtime::{
@@ -276,7 +275,7 @@ async fn composition_profile(
     let mut activated_tx = Some(activated_tx);
     let forwarded = Arc::new(AtomicU64::new(0));
     let forwarded_count = forwarded.clone();
-    let remote_key = gnunet_crypto::EddsaPrivateKey::from_seed([0x11; 32]);
+    let remote_key = gnunet_eddsa::EddsaPrivateKey::from_seed([0x11; 32]);
     let mut remote_fields = nse::flood::Fields {
         hops: 2,
         timestamp: official::AbsoluteTime::from_micros(
@@ -345,10 +344,9 @@ async fn composition_profile(
         let mut sends = 0;
         let mut refuse_next = reject_first;
         let mut memory = Vec::new();
-        memory.try_reserve_exact(gnunet_crypto::pow::MEMORY_BLOCKS)?;
-        for _ in 0..gnunet_crypto::pow::MEMORY_BLOCKS {
-            memory.push(gnunet_crypto::pow::Block::default());
-        }
+        let blocks = WorkBits::default().memory_blocks();
+        memory.try_reserve_exact(blocks)?;
+        memory.resize_with(blocks, ProofBlock::default);
         while let Some(bytes) = core_frame(&mut stream, &core_armed, &core_cut).await? {
             match Request::decode(&bytes)? {
                 Request::SendRequest {
@@ -1061,14 +1059,14 @@ async fn rotating_composition(backend_failure: bool) -> Result<(), Failure> {
                     return Err("missing actual new signer result".into());
                 };
                 assert_eq!(peer, new_key);
-                let signature = gnunet_crypto::EddsaSignature::from_bytes(signature);
-                gnunet_crypto::EddsaPublicKey::from_bytes(new_key).verify(
+                let signature = gnunet_eddsa::EddsaSignature::from_bytes(signature);
+                gnunet_eddsa::EddsaPublicKey::from_bytes(new_key).verify(
                     nse::flood::SIGNATURE_PURPOSE,
                     region,
                     &signature,
                 )?;
                 assert!(
-                    gnunet_crypto::EddsaPublicKey::from_bytes(old_key)
+                    gnunet_eddsa::EddsaPublicKey::from_bytes(old_key)
                         .verify(nse::flood::SIGNATURE_PURPOSE, region, &signature)
                         .is_err()
                 );
@@ -1084,10 +1082,9 @@ async fn rotating_composition(backend_failure: bool) -> Result<(), Failure> {
     let core_task = tokio::spawn(async move {
         let mut counts = [0; 2];
         let mut memory = Vec::new();
-        memory.try_reserve_exact(gnunet_crypto::pow::MEMORY_BLOCKS)?;
-        for _ in 0..gnunet_crypto::pow::MEMORY_BLOCKS {
-            memory.push(gnunet_crypto::pow::Block::default());
-        }
+        let blocks = WorkBits::default().memory_blocks();
+        memory.try_reserve_exact(blocks)?;
+        memory.resize_with(blocks, ProofBlock::default);
         for (epoch, key) in [old_key, if backend_failure { old_key } else { new_key }]
             .into_iter()
             .enumerate()

@@ -12,7 +12,11 @@ use std::{
 };
 use tokio::io::{AsyncRead, ReadBuf};
 
+// Retain a short preamble or unread tail in the space already needed by a Vec.
+const INLINE_INPUT_BYTES: usize = mem::size_of::<Vec<u8>>();
+
 enum Storage {
+    Inline([u8; INLINE_INPUT_BYTES]),
     Compact(Vec<u8>),
     Window { bytes: Vec<u8>, compactable: bool },
 }
@@ -23,26 +27,36 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    pub(crate) fn prefix(bytes: &[u8]) -> Result<Option<Self>, Error> {
+    pub(crate) fn retain(bytes: &[u8]) -> Result<Option<Self>, Error> {
         if bytes.is_empty() {
             return Ok(None);
         }
         if bytes.len() > MAX_RECORD {
             return Err(Error::Capacity);
         }
-        let mut storage = Vec::new();
-        storage
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| Error::Capacity)?;
-        storage.extend_from_slice(bytes);
+        let storage = if bytes.len() <= INLINE_INPUT_BYTES {
+            let mut inline = [0; INLINE_INPUT_BYTES];
+            inline[..bytes.len()].copy_from_slice(bytes);
+            Storage::Inline(inline)
+        } else {
+            let mut compact = Vec::new();
+            compact
+                .try_reserve_exact(bytes.len())
+                .map_err(|_| Error::Capacity)?;
+            compact.extend_from_slice(bytes);
+            Storage::Compact(compact)
+        };
         Ok(Some(Self {
-            storage: Storage::Compact(storage),
+            storage,
             unread: 0..bytes.len(),
         }))
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
-        let (Storage::Compact(storage) | Storage::Window { bytes: storage, .. }) = &self.storage;
+        let storage: &[u8] = match &self.storage {
+            Storage::Inline(bytes) => bytes,
+            Storage::Compact(bytes) | Storage::Window { bytes, .. } => bytes,
+        };
         &storage[self.unread.clone()]
     }
 
@@ -65,10 +79,10 @@ impl Pending {
         if !*compactable || self.unread.len() > bytes.capacity() / 2 {
             return;
         }
-        // Allocate once per retained window. Refusal keeps the full original
+        // Try to compact once per retained window. Refusal keeps the original
         // cursor and repeated blocked polls do not retry the allocation.
         *compactable = false;
-        if let Ok(Some(compact)) = Self::prefix(&bytes[self.unread.clone()]) {
+        if let Ok(Some(compact)) = Self::retain(&bytes[self.unread.clone()]) {
             scratch.recycle(mem::take(bytes));
             *self = compact;
         }
@@ -138,13 +152,29 @@ mod tests {
     use std::{future::poll_fn, time::Duration};
     use tokio::io::AsyncWriteExt;
 
+    #[test]
+    fn preamble_stays_inline_until_its_original_bytes_are_consumed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pending = Pending::retain(b"head")?.ok_or("missing preamble")?;
+        let mut scratch = Scratch::default();
+        assert!(matches!(&pending.storage, Storage::Inline(_)));
+        assert_eq!(pending.bytes(), b"head");
+        assert!(!pending.consume(1, &mut scratch));
+        pending.trim_idle(&mut scratch);
+        assert_eq!(pending.bytes(), b"ead");
+        assert!(pending.consume(3, &mut scratch));
+        assert!(pending.bytes().is_empty());
+        assert!(scratch.0.is_none());
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn blocked_peer_keeps_only_its_unread_tail_and_returns_the_window()
     -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut window = allocate_window()?;
             let original = window.as_ptr();
-            let read = b"previous recordoriginal suffix";
+            let read = b"previous recordoriginal suffix retained after one record";
             window[..read.len()].copy_from_slice(read);
             let mut pending = Pending {
                 storage: Storage::Window { bytes: window, compactable: true },
@@ -155,7 +185,7 @@ mod tests {
                 return Err("the input must still have a buffered suffix".into());
             }
             pending.trim_idle(&mut scratch);
-            let tail = b"original suffix";
+            let tail = b"original suffix retained after one record";
             if !matches!(&pending.storage, Storage::Compact(bytes) if bytes.capacity() == tail.len())
                 || pending.bytes() != tail
             {

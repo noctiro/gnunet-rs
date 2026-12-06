@@ -219,10 +219,6 @@ fn activated_loopback_service_persists_and_restarts() -> Result<()> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert refusal and unchanged native socket identity after an actual database load attempt"
-)]
 fn database_loading_refuses_an_actual_local_socket_node() -> Result<()> {
     use gnunet_statistics_store::{Limits, Stage, Store};
     let directory = Directory::new()?;

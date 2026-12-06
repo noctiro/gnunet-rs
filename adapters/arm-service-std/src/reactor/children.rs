@@ -26,24 +26,20 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         mode: process::ControlMode,
         #[cfg(windows)] profile: Option<gnunet_native::process::AccountProfile>,
     ) -> Result<SpawnResult, Error> {
-        let services = self.registry.services();
+        let services = self.state.registry.services();
         let entry = services.get(index).ok_or(Error::Mapping)?;
         // This must succeed before the native registry can admit a child.
         try_reserve_bounded(&mut self.state.children, services.len(), 1)
             .map_err(|_| Error::AdmissionCapacity)?;
         let mut listeners = Vec::new();
-        for i in 0..self.managed.len() {
-            if self.managed.service_index(i) == Some(index) {
-                let id = self.managed.id(i).ok_or(Error::Mapping)?;
-                #[cfg(unix)]
-                let listener = self.managed.descriptor(id);
-                #[cfg(windows)]
-                let listener = self.managed.launch_listener(id);
-                let listener = listener.ok_or(Error::Mapping)?;
-                try_reserve_bounded(&mut listeners, self.managed.len(), 1)
-                    .map_err(|_| Error::AdmissionCapacity)?;
-                listeners.push(listener);
-            }
+        for listener in self.managed.for_launch(index) {
+            let listener = listener.map_err(|_| Error::Mapping)?;
+            try_reserve_bounded(&mut listeners, self.managed.len(), 1)
+                .map_err(|_| Error::AdmissionCapacity)?;
+            #[cfg(unix)]
+            listeners.push(std::os::fd::AsFd::as_fd(listener));
+            #[cfg(windows)]
+            listeners.push(std::sync::Arc::clone(listener));
         }
         #[cfg(windows)]
         if profile.is_some() {
@@ -76,32 +72,38 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     }
     #[cfg(windows)]
     fn prepare_account(
-        &mut self,
+        &self,
+        account: &mut Option<process::AccountPreparation>,
         index: usize,
         cx: &mut Context<'_>,
     ) -> Result<Poll<io::Result<Option<gnunet_native::process::AccountProfile>>>, Error> {
-        let entry = self.registry.services().get(index).ok_or(Error::Mapping)?;
+        let entry = self
+            .state
+            .registry
+            .services()
+            .get(index)
+            .ok_or(Error::Mapping)?;
         let crate::registry::WindowsAccount::Dedicated { sid, credential } = &entry.account else {
             return Ok(Poll::Ready(Ok(None)));
         };
         if self.state.shutdown_requested {
-            self.state.pending_account = None;
+            *account = None;
             return Ok(Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Windows service account preparation canceled by ARM shutdown",
             ))));
         }
-        if self.state.pending_account.is_none() {
-            match process::AccountPreparation::begin(sid, credential) {
-                Ok(preparation) => self.state.pending_account = Some(preparation),
+        let preparation = match account {
+            Some(preparation) => preparation,
+            None => match process::AccountPreparation::begin(sid, credential) {
+                Ok(preparation) => account.insert(preparation),
                 Err(error) => return Ok(Poll::Ready(Err(error))),
-            }
-        }
-        let preparation = self.state.pending_account.as_mut().ok_or(Error::State)?;
+            },
+        };
         match preparation.poll(cx) {
             Poll::Pending => Ok(Poll::Pending),
             Poll::Ready(result) => {
-                self.state.pending_account = None;
+                *account = None;
                 Ok(Poll::Ready(result.map(Some)))
             }
         }
@@ -109,103 +111,112 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     pub(super) fn native(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
         self.state.native_waiting = false;
         if self.state.pending_native.is_none() {
-            self.state.pending_native = self.owner.take_native()?.map(|effect| match effect {
-                NativeEffect::Spawn {
-                    ticket,
-                    child,
-                    service,
-                    pipe_control,
-                    ..
-                } => Native::Spawn {
-                    ticket,
-                    child,
-                    service,
-                    pipe: pipe_control,
-                },
-                NativeEffect::Term { ticket, child } => Native::Term { ticket, child },
-            });
+            self.state.pending_native = self.owner.take_native()?.map(Native::from);
         }
-        let Some(effect) = self.state.pending_native else {
+        let Some(mut effect) = self.state.pending_native.take() else {
             return Ok(false);
         };
+        let result = self.advance_native(&mut effect, cx);
+        if !matches!(result, Ok(true)) {
+            self.state.pending_native = Some(effect);
+        }
+        result
+    }
+    fn advance_native(
+        &mut self,
+        effect: &mut Native<'scope>,
+        cx: &mut Context<'_>,
+    ) -> Result<bool, Error> {
         match effect {
             Native::Spawn {
                 ticket,
                 child,
                 service,
                 pipe,
+                stage,
             } => {
-                if !self.owner.native_current(ticket) {
+                if !self.owner.native_current(*ticket) {
                     return Err(Error::Mapping);
                 }
-                if self.state.spawn_outcome.is_none() {
-                    let index = self.owner.service_index(service).ok_or(Error::Mapping)?;
-                    let mode = if pipe {
-                        process::ControlMode::Pipe
-                    } else {
-                        process::ControlMode::Native
-                    };
-                    #[cfg(unix)]
-                    let launched = self.spawn_service(index, mode);
-                    #[cfg(windows)]
-                    let launched = match self.prepare_account(index, cx)? {
-                        Poll::Pending => {
-                            self.state.native_waiting = true;
-                            return Ok(false);
-                        }
-                        Poll::Ready(Ok(profile)) => self.spawn_service(index, mode, profile),
-                        Poll::Ready(Err(error)) => Ok(SpawnResult::Refused { error: Some(error) }),
-                    };
-                    match launched {
-                        Ok(SpawnResult::Admitted(receipt)) => {
-                            self.state.children.push(Child {
-                                core: child,
-                                original: receipt.child,
-                                control: receipt.control,
-                                service: index,
-                            });
-                            if let Some(error) = receipt.diagnostic {
-                                self.state.diagnostic(Diagnostic::Startup(error));
+                let outcome = match stage {
+                    SpawnStage::Acknowledging(outcome) => *outcome,
+                    SpawnStage::Preparing {
+                        #[cfg(windows)]
+                        account,
+                    } => {
+                        let index = self.owner.service_index(*service).ok_or(Error::Mapping)?;
+                        let mode = if *pipe {
+                            process::ControlMode::Pipe
+                        } else {
+                            process::ControlMode::Native
+                        };
+                        #[cfg(unix)]
+                        let launched = self.spawn_service(index, mode);
+                        #[cfg(windows)]
+                        let launched = match self.prepare_account(account, index, cx)? {
+                            Poll::Pending => {
+                                self.state.native_waiting = true;
+                                return Ok(false);
                             }
-                            self.state.spawn_outcome = Some(SpawnOutcome::Admitted);
-                            self.state.counters.spawned =
-                                self.state.counters.spawned.saturating_add(1);
-                        }
-                        Ok(SpawnResult::Refused { error }) => {
-                            self.state.spawn_outcome = Some(SpawnOutcome::Failed);
-                            self.state.counters.spawn_refused =
-                                self.state.counters.spawn_refused.saturating_add(1);
-                            self.state.diagnostic(Diagnostic::Spawn(error));
-                        }
-                        Err(error @ Error::AdmissionCapacity) => {
-                            // A real no-child resource/preparation refusal is a
-                            // visible host profile, never a retry that blocks
-                            // original child cleanup or a manufactured admission.
-                            self.state.spawn_outcome = Some(SpawnOutcome::Failed);
-                            self.state.counters.spawn_refused =
-                                self.state.counters.spawn_refused.saturating_add(1);
-                            self.state.diagnostic(Diagnostic::Admission(error));
-                        }
-                        Err(error) => return Err(error),
+                            Poll::Ready(Ok(profile)) => self.spawn_service(index, mode, profile),
+                            Poll::Ready(Err(error)) => {
+                                Ok(SpawnResult::Refused { error: Some(error) })
+                            }
+                        };
+                        let outcome = match launched {
+                            Ok(SpawnResult::Admitted(receipt)) => {
+                                self.state.children.push(Child {
+                                    core: *child,
+                                    original: receipt.child,
+                                    control: receipt.control,
+                                    service: index,
+                                });
+                                if let Some(error) = receipt.diagnostic {
+                                    self.state.diagnostic(Diagnostic::Startup(error));
+                                }
+                                self.state.counters.spawned =
+                                    self.state.counters.spawned.saturating_add(1);
+                                SpawnOutcome::Admitted
+                            }
+                            Ok(SpawnResult::Refused { error }) => {
+                                self.state.counters.spawn_refused =
+                                    self.state.counters.spawn_refused.saturating_add(1);
+                                self.state.diagnostic(Diagnostic::Spawn(error));
+                                SpawnOutcome::Failed
+                            }
+                            Err(error @ Error::AdmissionCapacity) => {
+                                // A real no-child resource/preparation refusal is a
+                                // visible host profile, never a retry that blocks
+                                // original child cleanup or a manufactured admission.
+                                self.state.counters.spawn_refused =
+                                    self.state.counters.spawn_refused.saturating_add(1);
+                                self.state.diagnostic(Diagnostic::Admission(error));
+                                SpawnOutcome::Failed
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        *stage = SpawnStage::Acknowledging(outcome);
+                        outcome
                     }
-                }
+                };
                 let utc = self.utc()?;
-                let outcome = self.state.spawn_outcome.ok_or(Error::State)?;
-                let report = self.owner.spawned(ticket, outcome, utc)?;
-                self.state.spawn_outcome = None;
-                self.state.pending_native = None;
+                let report = self.owner.spawned(*ticket, outcome, utc)?;
                 let _closures = report.resource_closures;
             }
-            Native::Term { ticket, child } => {
-                if !self.owner.native_current(ticket) {
+            Native::Term {
+                ticket,
+                child,
+                attempted,
+            } => {
+                if !self.owner.native_current(*ticket) {
                     return Err(Error::Mapping);
                 }
-                if !self.state.term_attempted {
+                if !*attempted {
                     let index = self
                         .state
                         .children
                         .iter()
-                        .position(|owned| owned.core == child)
+                        .position(|owned| owned.core == *child)
                         .ok_or(Error::Mapping)?;
                     let owned = &mut self.state.children[index];
                     if !self.children.owns(&owned.original) {
@@ -230,13 +241,11 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
                     if let Err(error) = result {
                         self.state.diagnostic(Diagnostic::Signal(error));
                     }
-                    self.state.term_attempted = true;
+                    *attempted = true;
                     self.state.counters.term_attempts =
                         self.state.counters.term_attempts.saturating_add(1);
                 }
-                self.owner.term_attempted(ticket)?;
-                self.state.term_attempted = false;
-                self.state.pending_native = None;
+                self.owner.term_attempted(*ticket)?;
             }
         }
         Ok(true)
@@ -249,12 +258,12 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             // Driver construction checked all live originals. This exclusive
             // borrow keeps the registry matched throughout consuming waits.
             process::reap_completed(self.children)?;
-            if let Some((event, usage)) = self.children.take_completed_with_usage() {
-                self.state.pending_reap = Some(event);
-                self.state.pending_usage = usage;
-            }
+            self.state.pending_reap = self
+                .children
+                .take_completed_with_usage()
+                .map(|(event, usage)| ChildCompletion { event, usage });
         }
-        let Some(reap) = self.state.pending_reap.as_ref() else {
+        let Some(ChildCompletion { event: reap, usage }) = self.state.pending_reap.as_mut() else {
             return Ok(false);
         };
         let Some(index) = self
@@ -265,11 +274,12 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         else {
             // Preserve the actual observation as an explicit error capability;
             // never silently count it as this formal daemon's successful reap.
-            let event = self.state.pending_reap.take().ok_or(Error::State)?;
+            let ChildCompletion { event, .. } =
+                self.state.pending_reap.take().ok_or(Error::State)?;
             return Err(Error::ForeignCompletion(event));
         };
         let id = self.state.children[index].core;
-        if let Some(usage) = self.state.pending_usage.take() {
+        if let Some(usage) = usage.take() {
             self.state.resource_event = Some(ResourceEvent {
                 service: self.state.children[index].service,
                 event: reap.clone(),
@@ -330,6 +340,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
                                 self.state.counters.startup_ready =
                                     self.state.counters.startup_ready.saturating_add(1)
                             }
+                            process::ControlEvent::ReadinessUnreported => {}
                             process::ControlEvent::RetirementRequested => {
                                 self.state.counters.preparation_retired =
                                     self.state.counters.preparation_retired.saturating_add(1)

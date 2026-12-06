@@ -109,7 +109,7 @@ impl<'buf> Decoder<'buf> {
             return Err(Error::TooLarge);
         }
         #[cfg(feature = "alloc")]
-        self.storage.materialize(self.limit)?;
+        self.storage.prepare_frame(size.get(), self.limit)?;
         self.expected = Some(size);
         Ok(size.get() <= buffered)
     }
@@ -194,11 +194,43 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check the receive boundary, allocation reuse and retirement"
-    )]
-    fn deferred_slot_allocates_at_the_first_valid_header() -> Result<(), Error> {
+    fn header_only_frames_leave_the_slab_deferred() -> Result<(), Error> {
+        const HEADER_ONLY: [u8; HEADER_LEN] = [0, 4, 0, 1];
+        const BODY_FRAME: [u8; HEADER_LEN + 1] = [0, 5, 0, 2, 42];
+        let mut decoder = Decoder::new_in(&mut Some(Slot::lazy()), 12)?;
+
+        for _ in 0..2 {
+            assert!(decoder.push(&HEADER_ONLY)?.ready);
+            assert!(matches!(decoder.storage, Storage::Header(_)));
+            assert_eq!(decoder.frame()?, HEADER_ONLY);
+            assert_eq!(decoder.release()?, HEADER_LEN);
+        }
+
+        let mut input = BODY_FRAME.into_iter().chain(HEADER_ONLY);
+        let mut read = |window: &mut [u8]| {
+            let mut count = 0;
+            for (out, byte) in window.iter_mut().zip(&mut input) {
+                *out = byte;
+                count += 1;
+            }
+            Poll::Ready(Ok::<_, Error>(count))
+        };
+        assert!(matches!(
+            decoder.poll_read(&mut read),
+            Poll::Ready(Ok(Some(_)))
+        ));
+        assert!(matches!(decoder.storage, Storage::Owned(_)));
+        assert!(matches!(decoder.poll_read(read), Poll::Ready(Ok(Some(_)))));
+        assert_eq!(decoder.frame()?, BODY_FRAME);
+        assert_eq!(decoder.release()?, BODY_FRAME.len());
+        assert_eq!(decoder.buffered(), HEADER_LEN);
+        assert!(decoder.push(&[])?.ready);
+        assert_eq!(decoder.frame()?, HEADER_ONLY);
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_slot_allocates_when_a_header_admits_a_body() -> Result<(), Error> {
         const LIMIT: usize = 12;
         let mut loan = Some(Slot::lazy());
         let mut decoder = Decoder::new_in(&mut loan, LIMIT)?;

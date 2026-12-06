@@ -27,12 +27,7 @@ pub struct RecordData<'a> {
 impl<'a> RecordData<'a> {
     /// Exact unpadded size of this record, refusing a value not representable on wire.
     pub fn encoded_len(&self) -> Result<usize, Error> {
-        if self.data.len() > usize::from(u16::MAX) {
-            return Err(Error::TooLarge);
-        }
-        RECORD_HEADER_LEN
-            .checked_add(self.data.len())
-            .ok_or(Error::Overflow)
+        record_len(self.data.len())
     }
 
     /// Validate the fixed-length A/AAAA/PKEY/EDKEY schemas only.
@@ -81,6 +76,21 @@ impl<'a> RecordData<'a> {
             },
             &input[end..],
         ))
+    }
+
+    /// Decode consecutive records in exactly the supplied bytes, without padding.
+    /// A malformed record ends the stream with its framing error. For a counted
+    /// or padded wire field, use [`RecordSet`] to check its full extent first.
+    pub fn iter_unpadded(
+        mut input: &'a [u8],
+    ) -> impl core::iter::FusedIterator<Item = Result<Self, Error>> + Clone {
+        core::iter::from_fn(move || (!input.is_empty()).then(|| Self::advance(&mut input))).fuse()
+    }
+
+    fn advance(input: &mut &'a [u8]) -> Result<Self, Error> {
+        let (record, tail) = Self::decode_prefix(core::mem::take(input))?;
+        *input = tail;
+        Ok(record)
     }
 
     /// Write one unpadded record; refusal leaves all output unchanged.
@@ -170,6 +180,29 @@ fn unpadded_len(records: &[RecordData<'_>]) -> Result<usize, Error> {
     Ok(length)
 }
 
+/// Canonical serialized size of one record whose value will be written in place.
+///
+/// # Errors
+/// Rejects a value length that does not fit the official 16-bit field.
+pub fn serialized_record_len(kind: RecordType, value_bytes: usize) -> Result<usize, Error> {
+    padded_len(kind, record_len(value_bytes)?)
+}
+
+fn record_len(value_bytes: usize) -> Result<usize, Error> {
+    let size = u16::try_from(value_bytes).map_err(|_| Error::TooLarge)?;
+    RECORD_HEADER_LEN
+        .checked_add(usize::from(size))
+        .ok_or(Error::Overflow)
+}
+
+fn padded_len(first: RecordType, unpadded: usize) -> Result<usize, Error> {
+    if first.is_zone_delegation() {
+        Ok(unpadded)
+    } else {
+        unpadded.checked_next_power_of_two().ok_or(Error::Overflow)
+    }
+}
+
 /// Reference `records_get_size`: pad to a power of two unless the **first**
 /// record is PKEY or EDKEY. An empty set has size zero.
 ///
@@ -188,17 +221,13 @@ where
         return Ok(0);
     };
     let first = first.borrow();
-    let unpadded = first.record_type.is_zone_delegation();
     let mut length = first.encoded_len()?;
     for record in records {
         length = length
             .checked_add(record.borrow().encoded_len()?)
             .ok_or(Error::Overflow)?;
     }
-    if unpadded {
-        return Ok(length);
-    }
-    length.checked_next_power_of_two().ok_or(Error::Overflow)
+    padded_len(first.record_type, length)
 }
 
 /// Write the reference implementation's canonical padded size, returning bytes
@@ -277,7 +306,7 @@ impl<'a> RecordSet<'a> {
     /// returns zero on failure. The entire padding suffix must be zero. This
     /// cannot discover an all-zero record; use [`Self::parse`] when count is known.
     pub fn parse_padded(input: &'a [u8], maximum_records: usize) -> Result<Self, Error> {
-        let (record_bytes, count) = Self::padded_bounds(input, maximum_records)?;
+        let (record_bytes, count) = Self::padded_bounds(input, maximum_records, |_| ())?;
         Ok(Self {
             wire: input,
             record_bytes,
@@ -285,18 +314,20 @@ impl<'a> RecordSet<'a> {
         })
     }
 
-    /// Validate a padded buffer and return it exclusively on failure.
+    /// Visit records during framing and return the buffer exclusively on failure.
     ///
     /// This lets a decryption owner erase rejected plaintext without parsing the
-    /// buffer twice or exposing any bytes from an invalid record set.
+    /// buffer twice. A visitor can accumulate provisional metadata; commit it
+    /// only after success, since a later record or the padding can be malformed.
     ///
     /// # Errors
     /// Returns the framing error and the unchanged input buffer.
-    pub fn parse_padded_mut(
+    pub fn parse_padded_mut_with(
         input: &'a mut [u8],
         maximum_records: usize,
+        visit: impl FnMut(RecordData<'_>),
     ) -> Result<Self, Rejected<&'a mut [u8]>> {
-        let (record_bytes, count) = match Self::padded_bounds(input, maximum_records) {
+        let (record_bytes, count) = match Self::padded_bounds(input, maximum_records, visit) {
             Ok(bounds) => bounds,
             Err(reason) => {
                 return Err(Rejected {
@@ -312,7 +343,11 @@ impl<'a> RecordSet<'a> {
         })
     }
 
-    fn padded_bounds(input: &[u8], maximum_records: usize) -> Result<(usize, usize), Error> {
+    fn padded_bounds(
+        input: &[u8],
+        maximum_records: usize,
+        mut visit: impl FnMut(RecordData<'_>),
+    ) -> Result<(usize, usize), Error> {
         let mut tail = input;
         let mut count = 0_usize;
         while !tail.is_empty() {
@@ -331,7 +366,8 @@ impl<'a> RecordSet<'a> {
             if count == maximum_records {
                 return Err(Error::Capacity);
             }
-            let (_, remaining) = RecordData::decode_prefix(tail)?;
+            let (record, remaining) = RecordData::decode_prefix(tail)?;
+            visit(record);
             tail = remaining;
             count = count.checked_add(1).ok_or(Error::Overflow)?;
         }
@@ -373,6 +409,7 @@ impl<'a> RecordSet<'a> {
 }
 
 /// Bounded borrowed iteration over the records of a validated [`RecordSet`].
+#[derive(Clone)]
 pub struct RecordIter<'a> {
     remaining: &'a [u8],
     count: usize,
@@ -386,17 +423,11 @@ impl<'a> Iterator for RecordIter<'a> {
             return None;
         }
         self.count -= 1;
-        match RecordData::decode_prefix(self.remaining) {
-            Ok((record, tail)) => {
-                self.remaining = tail;
-                Some(Ok(record))
-            }
-            Err(error) => {
-                self.remaining = &[];
-                self.count = 0;
-                Some(Err(error))
-            }
+        let record = RecordData::advance(&mut self.remaining);
+        if record.is_err() {
+            self.count = 0;
         }
+        Some(record)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

@@ -1,22 +1,28 @@
-use crate::{MachineInputs, NatHelperPrograms, SystemDns};
+#[cfg(feature = "system-dns")]
+use crate::SystemDns;
+use crate::{CommunicatorSelection, MachineInputs, NatReversal, communicators, names};
 use gnunet_config::Configuration;
-use gnunet_native::{filesystem::Directory, os_bytes};
+use gnunet_native::{
+    filesystem::{Directory, FileIdentity},
+    os_bytes,
+};
 use gnunet_service_runtime::network::{SocketPolicy, shorten_unixpath};
-use gnunet_tcp_communicator_runtime::startup::PeerMode;
-use gnunet_transport_runtime::startup::IncludedHellos;
+use gnunet_transport_peerstore_runtime::startup::{ConfiguredLimits, IncludedHellos};
 use gnunet_vpn_host::startup::{ApplicationSettings, DiscoveryEndpoint, LocalEndpoints};
 use std::{
     error::Error,
     io,
-    net::{SocketAddr, SocketAddrV4, SocketAddrV6},
-    num::{NonZeroU16, NonZeroU64},
+    num::NonZeroU64,
     path::{Component, Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const IPC_SERVICES: &[&str] = &[
     "pils",
     "resolver",
+    names::NAMECACHE,
+    names::REVOCATION,
+    names::GNS,
     "transport",
     "peerstore",
     "core",
@@ -24,6 +30,7 @@ const IPC_SERVICES: &[&str] = &[
     "nse",
     "dht",
     "cadet",
+    "setu",
 ];
 
 /// Application-selected directories. Both must exist and be private to the
@@ -35,46 +42,20 @@ pub struct Paths {
     pub ipc: PathBuf,
 }
 
-/// Numeric listener selection for the peer-facing TCP communicator.
-pub enum TcpBind {
-    /// Bind this address. Port zero selects an ephemeral port.
-    Address(SocketAddr),
-    /// Bind both enabled IP families on an explicit shared port.
-    DualStack(NonZeroU16),
-}
-
-/// Numeric listener addresses for the peer-facing UDP communicator.
-pub struct UdpBind {
-    /// IPv4 bind address. Port zero selects an ephemeral port.
-    pub ipv4: SocketAddrV4,
-    /// Optional native IPv6 bind. Port zero selects an ephemeral port.
-    pub ipv6: Option<SocketAddrV6>,
-}
-
-/// The allowed Internet-facing communicator bindings for this node.
-pub enum PeerTransport {
-    /// Ordinary TCP and UDP bindings, with the optional configured communicators.
-    Listening {
-        /// Numeric external TCP bind selection.
-        tcp: TcpBind,
-        /// Numeric external UDP bind selection.
-        udp: UdpBind,
-    },
-    /// Dial peers using the original TCP communicator without listening on a
-    /// peer-facing socket. Local service IPC remains available.
-    OutboundTcp,
-}
-
-/// Nonzero start and drain budgets for one native node owner.
+/// Startup deadline and TRANSPORT drain budget for one native node attempt.
+#[derive(Debug)]
 pub struct Timing {
-    pub(crate) startup: Duration,
+    pub(crate) startup_deadline: Instant,
     pub(crate) transport_drain: NonZeroU64,
 }
 
 impl Timing {
-    /// Accept a finite startup interval and a TRANSPORT grace interval that
-    /// has a positive duration representable in whole microseconds.
-    pub fn new(startup: Duration, transport_drain: Duration) -> io::Result<Self> {
+    /// Begin the startup budget before preparing the node and its host resources.
+    ///
+    /// # Errors
+    /// Returns an error if either interval is zero or cannot be represented
+    /// as a deadline or a whole-microsecond TRANSPORT grace interval.
+    pub fn start(startup: Duration, transport_drain: Duration) -> io::Result<Self> {
         if startup.is_zero() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -83,15 +64,19 @@ impl Timing {
             .and_then(NonZeroU64::new)
             .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(Self {
-            startup,
+            startup_deadline: Instant::now()
+                .checked_add(startup)
+                .ok_or(io::ErrorKind::InvalidInput)?,
             transport_drain,
         })
     }
 
-    /// Time available for node startup.
+    /// Time left for startup, or `None` once the deadline has elapsed.
     #[must_use]
-    pub const fn startup(&self) -> Duration {
-        self.startup
+    pub fn startup_remaining(&self) -> Option<Duration> {
+        self.startup_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
     }
 
     /// Grace period for draining outbound TRANSPORT work.
@@ -106,6 +91,8 @@ pub enum ResolverInputs {
     /// Hosts, upstream datagrams and application-owned network updates.
     Datagram(MachineInputs),
     /// System policy with its original DNS, search and cache authority.
+    /// A node that requires application socket protection must use datagrams.
+    #[cfg(feature = "system-dns")]
     System(SystemDns),
 }
 
@@ -118,8 +105,8 @@ pub struct Settings {
     pub bootstrap_data_dir: Option<PathBuf>,
     /// Private persistent state and local IPC directories.
     pub paths: Paths,
-    /// Internet peer transport and listener policy.
-    pub peers: PeerTransport,
+    /// Independent peer communicator and listener choices.
+    pub communicators: CommunicatorSelection,
     /// An explicitly supplied, independently owned application packet provider.
     /// Its host ensures that upstream networking bypasses its own VPN routes.
     pub vpn: Option<Box<dyn crate::VpnProvider + Send>>,
@@ -128,8 +115,8 @@ pub struct Settings {
     pub socket_policy: SocketPolicy,
     /// Original Resolver backend.
     pub resolver: ResolverInputs,
-    /// Deployment-selected native NAT reversal programs.
-    pub nat_helpers: Option<NatHelperPrograms>,
+    /// Deployment-selected authority for raw NAT reversal.
+    pub nat_reversal: NatReversal,
     /// Startup and transport drain budgets.
     pub timing: Timing,
 }
@@ -139,20 +126,21 @@ pub struct Settings {
 pub struct Node {
     pub(crate) config: Configuration,
     pub(crate) resolver: ResolverInputs,
-    pub(crate) nat_helpers: Option<NatHelperPrograms>,
+    pub(crate) nat_reversal: NatReversal,
     pub(crate) state: PathBuf,
     pub(crate) ipc: PathBuf,
     pub(crate) key: PathBuf,
+    pub(crate) gns_endpoint: PathBuf,
     pub(crate) timing: Timing,
-    pub(crate) tcp_mode: PeerMode,
+    pub(crate) communicators: communicators::Prepared,
     pub(crate) vpn: Option<ApplicationVpn>,
     pub(crate) socket_policy: SocketPolicy,
+    pub(crate) transport: ConfiguredLimits,
+    pub(crate) topology: gnunet_topology_host::Limits,
+    pub(crate) setu: gnunet_setu_host::startup::Settings,
     pub(crate) included_hellos: Option<IncludedHellos>,
-    pub(crate) quic: crate::quic::Communicators,
-    #[cfg(unix)]
-    pub(crate) unix: Option<crate::unix::Configured>,
-    _state_directory: Directory,
-    _ipc_directory: Directory,
+    state_directory: Directory,
+    ipc_directory: Directory,
 }
 
 pub(crate) struct ApplicationVpn {
@@ -189,13 +177,21 @@ impl Node {
             mut config,
             bootstrap_data_dir,
             paths,
-            peers,
+            communicators,
             vpn,
             socket_policy,
             resolver,
-            nat_helpers,
+            nat_reversal,
             timing,
         } = settings;
+        #[cfg(feature = "system-dns")]
+        if socket_policy.is_protected() && matches!(resolver, ResolverInputs::System(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "system DNS cannot apply the application's socket protection",
+            )
+            .into());
+        }
         let state_directory = private_directory(&paths.state, open_directory)?;
         let ipc_directory = private_directory(&paths.ipc, open_directory)?;
 
@@ -208,17 +204,13 @@ impl Node {
         }
         let key = paths.state.join("peer.key");
         set_path(&mut config, b"peer", b"PRIVATE_KEY", &key)?;
-        config.set_value(b"communicator-tcp", b"USERNAME", None)?;
-        let tcp_mode = match peers {
-            PeerTransport::Listening { tcp, udp } => {
-                configure_listeners(&mut config, tcp, udp)?;
-                PeerMode::Listening
-            }
-            PeerTransport::OutboundTcp => {
-                qualify_outbound(&config)?;
-                PeerMode::OutboundOnly
-            }
-        };
+        if config.get(b"PILS", b"PROFILE").is_none() {
+            config.set_value(
+                b"PILS",
+                b"PROFILE",
+                Some(gnunet_pils::Profile::default().configuration_label()),
+            )?;
+        }
         let vpn = vpn
             .map(|provider| -> Result<_, Box<dyn Error>> {
                 let settings = ApplicationSettings::read(&config)?;
@@ -238,14 +230,19 @@ impl Node {
                 })
             })
             .transpose()?;
-        let quic = crate::quic::Communicators::read(&config)?;
+        let transport = ConfiguredLimits::read(&config, Default::default())?;
+        let topology = gnunet_topology_host::Limits::for_node(
+            &config,
+            transport.identity(),
+            transport.discovery(),
+        )?;
+        let setu = gnunet_setu_host::startup::Settings::read(&config)?;
         let included_hellos = match bootstrap_data_dir {
             Some(directory) => Some(IncludedHellos::in_data_directory(&directory, &config)?),
             None => IncludedHellos::configured(&config)?,
         };
-        #[cfg(unix)]
-        let unix = crate::unix::read(
-            &config,
+        let communicators = communicators.prepare(
+            &mut config,
             &paths.ipc,
             services.chain(
                 vpn.as_ref()
@@ -253,32 +250,46 @@ impl Node {
                     .then_some("regex"),
             ),
         )?;
-        #[cfg(not(unix))]
-        if config.get(b"communicator-unix", b"UNIXPATH").is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the UNIX communicator requires native AF_UNIX datagrams",
-            )
-            .into());
-        }
         Ok(Self {
             config,
             resolver,
-            nat_helpers,
+            nat_reversal,
             state: paths.state,
+            gns_endpoint: paths.ipc.join(names::GNS),
             ipc: paths.ipc,
             key,
             timing,
-            tcp_mode,
+            communicators,
             vpn,
             socket_policy,
+            transport,
+            topology,
+            setu,
             included_hellos,
-            quic,
-            #[cfg(unix)]
-            unix,
-            _state_directory: state_directory,
-            _ipc_directory: ipc_directory,
+            state_directory,
+            ipc_directory,
         })
+    }
+
+    /// Require separate persistent state and IPC directories for a deployment.
+    /// Compares the open directories, so aliases of one directory are rejected
+    /// and a distinct IPC directory inside the state directory is accepted.
+    pub fn require_separate_directories(&self) -> io::Result<()> {
+        if FileIdentity::of(self.state_directory.as_file())?
+            == FileIdentity::of(self.ipc_directory.as_file())?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "state and IPC directories must be distinct",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Private GNS client endpoint, usable after the node announces readiness.
+    #[must_use]
+    pub fn gns_endpoint(&self) -> &Path {
+        &self.gns_endpoint
     }
 
     /// Configuration that local official IPC clients use for this node.
@@ -295,7 +306,7 @@ fn configure_ipc(
 ) -> Result<PathBuf, Box<dyn Error>> {
     let section = name.as_bytes();
     let endpoint = directory.join(name);
-    if shorten_unixpath(&endpoint)? != endpoint {
+    if shorten_unixpath(endpoint.as_path().into())?.as_ref() != endpoint {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "GNUnet IPC requires a shorter private socket directory",
@@ -306,64 +317,8 @@ fn configure_ipc(
     config.set_value(section, b"PORT", None)?;
     config.set_value(section, b"USERNAME", None)?;
     config.set_value(section, b"UNIX_MATCH_GID", Some(b"NO"))?;
-    config.set_value(
-        section,
-        b"UNIX_MATCH_UID",
-        Some(if cfg!(unix) { b"YES" } else { b"NO" }),
-    )?;
+    config.set_value(section, b"UNIX_MATCH_UID", Some(b"YES"))?;
     Ok(endpoint)
-}
-
-fn configure_listeners(
-    config: &mut Configuration,
-    tcp: TcpBind,
-    udp: UdpBind,
-) -> Result<(), Box<dyn Error>> {
-    let bindto = match tcp {
-        TcpBind::Address(address) => address.to_string(),
-        TcpBind::DualStack(port) => port.to_string(),
-    };
-    config.set_value(b"communicator-tcp", b"BINDTO", Some(bindto.as_bytes()))?;
-    config.set_value(b"communicator-tcp", b"DISABLE_V6", Some(b"NO"))?;
-    let section = b"communicator-udp";
-    config.set_value(section, b"USERNAME", None)?;
-    config.set_value(section, b"BINDTO", Some(udp.ipv4.to_string().as_bytes()))?;
-    if udp
-        .ipv6
-        .is_some_and(|address| address.ip().to_ipv4_mapped().is_some())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "UDP IPv6 bind requires a native IPv6 address",
-        )
-        .into());
-    }
-    let bind_v6 = udp.ipv6.map(|address| address.to_string());
-    config.set_value(section, b"BINDTO6", bind_v6.as_deref().map(str::as_bytes))?;
-    config.set_value(
-        section,
-        b"DISABLE_V6",
-        Some(if bind_v6.is_some() { b"NO" } else { b"YES" }),
-    )?;
-    Ok(())
-}
-
-fn qualify_outbound(config: &Configuration) -> Result<(), Box<dyn Error>> {
-    let mut listeners = config.get(b"communicator-unix", b"UNIXPATH").is_some();
-    for section in [b"communicator-quic".as_slice(), b"communicator-http3"] {
-        listeners |= config.get(section, b"BINDTO").is_some();
-    }
-    if config.get(b"dhtu-ip", b"ENABLED").is_some() {
-        listeners |= config.get_yesno(b"dhtu-ip", b"ENABLED")?;
-    }
-    if listeners {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "outbound TCP mode requires the listening communicators and IP DHTU to be disabled",
-        )
-        .into());
-    }
-    Ok(())
 }
 
 fn private_directory(
@@ -394,4 +349,31 @@ fn set_path(
 ) -> Result<(), gnunet_config::Error> {
     let bytes = os_bytes::encode(path.as_os_str());
     config.set_value(section, key, Some(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gnunet_service_runtime::{LocalListenerAccess, credentials::UnixAccess};
+
+    #[test]
+    fn generated_ipc_requires_the_owner() -> Result<(), Box<dyn Error>> {
+        let mut config = Configuration::default();
+        let section = b"resolver";
+        config.set_value(section, b"UNIX_MATCH_UID", Some(b"NO"))?;
+        config.set_value(section, b"UNIX_MATCH_GID", Some(b"YES"))?;
+        let directory = Path::new(if cfg!(windows) {
+            r"C:\gnunet-ipc"
+        } else {
+            "/gnunet-ipc"
+        });
+
+        configure_ipc(&mut config, directory, "resolver")?;
+
+        let access = UnixAccess::from_config(&config, section)?.map(LocalListenerAccess::from);
+        if access == Some(LocalListenerAccess::Owner) {
+            return Ok(());
+        }
+        Err(format!("expected owner-only node IPC access, got {access:?}").into())
+    }
 }

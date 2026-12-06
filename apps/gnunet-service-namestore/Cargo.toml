@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["sqlite", "postgres"]
+postgres = ["gnunet-namestore-host/postgres"]
+sqlite = ["gnunet-namestore-host/sqlite"]
+
 [target.'cfg(any(unix, windows))'.dependencies]
 gnunet-config.workspace = true
 gnunet-namestore = { workspace = true, features = ["alloc"] }

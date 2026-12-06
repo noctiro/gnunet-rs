@@ -1,10 +1,6 @@
 //! One controlled real Unix IPC model, not a REGEX/DHT interoperability profile.
 //! Synthetic result bytes exercise original paths/cursors/source fencing only.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The one bounded native ownership model asserts exact original protocol observations"
-)]
 use gnunet_regex_client_host::{
     Announcement, AnnouncementRequest, Deadlines, EndCause, EndpointSource, Instance, Limits,
     Progress, RelativeTime, Search, Submission,
@@ -15,7 +11,6 @@ use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::MessageHeader;
 use std::{
     error::Error,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -29,22 +24,6 @@ use tokio::{
     time::Instant,
 };
 type Failure = Box<dyn Error + Send + Sync>;
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, Failure> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("grxc-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 struct FaultClock {
     fail: AtomicBool,
 }
@@ -70,35 +49,39 @@ async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
     stream.read_exact(&mut bytes[4..]).await?;
     Ok(bytes)
 }
-fn result(peer: u8, paths: bool) -> Result<Vec<u8>, Failure> {
-    let get = [[8; 32]];
-    let put = [[9; 32]];
+fn result(peer: u8, get_path: &[[u8; 32]], put_path: &[[u8; 32]]) -> Result<Vec<u8>, Failure> {
     let response = SearchResult {
         peer: [peer; 32],
-        get_path: if paths { &get } else { &[] },
-        put_path: if paths { &put } else { &[] },
+        get_path,
+        put_path,
     };
     let mut bytes = vec![0; response.encoded_len()?];
     response.encode(&mut bytes)?;
     Ok(bytes)
 }
+
+const RESTORED_GET: [[u8; 32]; 128] = [[14; 32]; 128];
+const RESTORED_PUT: [[u8; 32]; 1] = [[15; 32]];
+
 async fn actor(listener: UnixListener, resume: oneshot::Receiver<()>) -> Result<(), Failure> {
     let (mut search, _) = listener.accept().await?;
     let bytes = frame(&mut search).await?;
     assert!(
         matches!(Request::decode(&bytes)?, Request::Search { string } if string.bytes() == b"original-search" && string.is_canonical())
     );
-    let first = result(7, true)?;
+    let first = result(7, &[[8; 32]], &[[9; 32]])?;
     search.write_all(&first[..5]).await?;
     resume.await?;
     for part in first[5..].chunks(3) {
         search.write_all(part).await?;
     }
-    search.write_all(&result(10, false)?).await?;
+    search.write_all(&result(10, &[], &[])?).await?;
     drop(search); // EOF must restore the retained search, never report DONE.
     let (mut restored, _) = listener.accept().await?;
     assert_eq!(frame(&mut restored).await?, bytes);
-    restored.write_all(&result(13, false)?).await?;
+    restored
+        .write_all(&result(13, &RESTORED_GET, &RESTORED_PUT)?)
+        .await?;
     let mut byte = [0; 1];
     assert_eq!(restored.read(&mut byte).await?, 0); // Cancel fences the replacement MQ.
     let (mut announce, _) = listener.accept().await?;
@@ -156,8 +139,8 @@ fn original_intent_restores_search_and_announcement_without_renewal() -> Result<
         .build()?;
     runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(8), async {
-            let scratch = Scratch::new()?;
-            let path = scratch.0.join("r");
+            let scratch = gnunet_test_fixtures::private_directory()?;
+            let path = scratch.path().join("r");
             let listener = UnixListener::bind(&path)?;
             let clock = Arc::new(FaultClock {
                 fail: AtomicBool::new(false),
@@ -267,16 +250,19 @@ fn original_intent_restores_search_and_announcement_without_renewal() -> Result<
                     } => {
                         assert_eq!(job, original_job);
                         assert_ne!(epoch, original_epoch);
-                        assert_eq!(
-                            search
-                                .result()?
-                                .ok_or("restored result absent")?
-                                .result
-                                .peer,
-                            [13; 32]
-                        );
+                        let view = search.result()?.ok_or("restored result absent")?;
+                        assert_eq!(view.result.peer, [13; 32]);
+                        let original_paths = view.result.get_path.as_ptr();
+                        let large = search.take_result()?.ok_or("large result absent")?;
+                        let view = large.view();
+                        assert_eq!(view.result.get_path.as_ptr(), original_paths);
+                        assert_eq!(view.result.get_path, &RESTORED_GET);
+                        assert_eq!(view.result.put_path, &RESTORED_PUT);
+                        assert_eq!(view.epoch, epoch);
                         assert_eq!(owned.view().epoch, original_epoch);
-                        search.release_result()?;
+                        assert_eq!(owned.view().result.get_path, &[[8; 32]]);
+                        assert_eq!(owned.view().result.put_path, &[[9; 32]]);
+                        assert!(search.result()?.is_none());
                         break;
                     }
                     Progress::WaitDeadline | Progress::Ended(_) => {

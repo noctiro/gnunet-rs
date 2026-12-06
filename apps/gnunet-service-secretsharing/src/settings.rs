@@ -7,29 +7,36 @@ use gnunet_service_runtime::{
     service::{ServiceOptions, ShutdownMode},
     service_options,
 };
+use gnunet_wire::official::secretsharing::IndexOrder;
 use std::time::Duration;
 const POLICY: &[u8] = b"secretsharing-service-rust";
+const COOPERATIVE_DECRYPTION: &[u8] = b"COOPERATIVE_DECRYPTION";
+
+fn yesno(
+    c: &Configuration,
+    section: &[u8],
+    key: &[u8],
+    default: bool,
+) -> Result<bool, gnunet_config::Error> {
+    c.get_optional_yesno(section, key)
+        .map(|value| value.unwrap_or(default))
+}
+
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(POLICY, key)
-        .map(|_| c.get_number(POLICY, key))
-        .transpose()?
+    Ok(c.get_optional_number(POLICY, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn bytes(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(POLICY, key)
-        .map(|_| c.get_size(POLICY, key))
-        .transpose()?
+    Ok(c.get_optional_size(POLICY, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn time(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Cause> {
     let us = c
-        .get(POLICY, key)
-        .map(|_| c.get_time(POLICY, key))
-        .transpose()?
+        .get_optional_time(POLICY, key)?
         .unwrap_or(u64::try_from(default.as_micros())?);
     let value = Duration::from_micros(us);
     if us == 0 || us == u64::MAX || std::time::Instant::now().checked_add(value).is_none() {
@@ -39,17 +46,15 @@ fn time(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Ca
 }
 pub(super) struct Settings {
     pub native: Limits,
-    pub resolver: gnunet_resolver_broker::Limits,
+    pub cooperative_resolver: Option<gnunet_resolver_broker::Limits>,
     pub access: UnixAccess,
     pub options: ServiceOptions,
     pub shutdown_grace: Duration,
 }
 impl Settings {
     pub fn read(c: &Configuration, mode: Mode) -> Result<Self, Cause> {
-        let profile = gnunet_pils::Profile::configured(c.get(b"PILS", b"PROFILE"), None)?;
         let d = Limits::default();
         let mut decrypt = d.decrypt;
-        decrypt.profile = profile;
         let frame_bytes = bytes(c, b"FRAME_BYTES", d.frame_bytes)?;
         decrypt.frame_bytes = frame_bytes;
         decrypt.peers = number(c, b"MAX_PEERS", decrypt.peers)?;
@@ -63,15 +68,9 @@ impl Settings {
             usize::from(decrypt.math.units_per_turn),
         )?)?;
         let index_order = match c.get(POLICY, b"INDEX_ORDER").unwrap_or(b"native") {
-            v if v.eq_ignore_ascii_case(b"native") => {
-                gnunet_secretsharing_decrypt_host::IndexOrder::native()
-            }
-            v if v.eq_ignore_ascii_case(b"little") => {
-                gnunet_secretsharing_decrypt_host::IndexOrder::Little
-            }
-            v if v.eq_ignore_ascii_case(b"big") => {
-                gnunet_secretsharing_decrypt_host::IndexOrder::Big
-            }
+            v if v.eq_ignore_ascii_case(b"native") => IndexOrder::native(),
+            v if v.eq_ignore_ascii_case(b"little") => IndexOrder::Little,
+            v if v.eq_ignore_ascii_case(b"big") => IndexOrder::Big,
             _ => return Err("INDEX_ORDER must explicitly select native, little or big".into()),
         };
         let native = Limits {
@@ -89,23 +88,26 @@ impl Settings {
             decrypt,
         };
         native.validate()?;
-        let rd = gnunet_resolver_broker::Limits::default();
-        let yes = |key: &[u8]| {
-            c.get(mode.section(), key)
-                .map(|_| c.get_yesno(mode.section(), key))
-                .transpose()
-                .map(|v| v.unwrap_or(cfg!(unix)))
+        let cooperative_resolver = if yesno(c, POLICY, COOPERATIVE_DECRYPTION, true)? {
+            let defaults = gnunet_resolver_broker::Limits::default();
+            Some(gnunet_resolver_broker::Limits {
+                max_frame_bytes: bytes(c, b"RESOLVER_FRAME_BYTES", defaults.max_frame_bytes)?,
+                io_chunk_bytes: bytes(c, b"RESOLVER_IO_SLICE_BYTES", defaults.io_chunk_bytes)?,
+                max_queued_frames: number(
+                    c,
+                    b"RESOLVER_OUTPUT_FRAMES",
+                    defaults.max_queued_frames,
+                )?,
+            })
+        } else {
+            None
         };
         Ok(Self {
             native,
-            resolver: gnunet_resolver_broker::Limits {
-                max_frame_bytes: bytes(c, b"RESOLVER_FRAME_BYTES", rd.max_frame_bytes)?,
-                io_chunk_bytes: bytes(c, b"RESOLVER_IO_SLICE_BYTES", rd.io_chunk_bytes)?,
-                max_queued_frames: number(c, b"RESOLVER_OUTPUT_FRAMES", rd.max_queued_frames)?,
-            },
+            cooperative_resolver,
             access: UnixAccess {
-                match_uid: yes(b"UNIX_MATCH_UID")?,
-                match_gid: yes(b"UNIX_MATCH_GID")?,
+                match_uid: yesno(c, mode.section(), b"UNIX_MATCH_UID", cfg!(unix))?,
+                match_gid: yesno(c, mode.section(), b"UNIX_MATCH_GID", cfg!(unix))?,
             },
             options: service_options(c, mode.section(), ShutdownMode::Immediate)?,
             shutdown_grace: time(c, b"SHUTDOWN_GRACE", Duration::from_secs(10))?,
@@ -114,32 +116,39 @@ impl Settings {
 }
 
 #[cfg(test)]
-mod profile_tests {
+mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare the shared normal generation/decryption policy before any request exists"
-    )]
-    fn generation_and_decryption_inherit_one_node_profile() -> Result<(), Cause> {
+    fn cooperative_decryption_defaults_to_enabled_and_requires_yes_or_no() -> Result<(), Cause> {
         let mut config = Configuration::default();
-        assert_eq!(
-            Settings::read(&config, Mode)?.native.decrypt.profile,
-            gnunet_pils::Profile::Reference029
+        assert!(
+            Settings::read(&config, Mode)?
+                .cooperative_resolver
+                .is_some()
         );
-        config.set_value(b"PILS", b"PROFILE", Some(b"deterministic"))?;
-        assert_eq!(
-            Settings::read(&config, Mode)?.native.decrypt.profile,
-            gnunet_pils::Profile::ReferenceDeterministic
+        config.set_value(POLICY, COOPERATIVE_DECRYPTION, Some(b"no"))?;
+        config.set_value(POLICY, b"RESOLVER_OUTPUT_FRAMES", Some(b"invalid"))?;
+        assert!(
+            Settings::read(&config, Mode)?
+                .cooperative_resolver
+                .is_none()
         );
-        config.set_value(b"PILS", b"PROFILE", Some(b"unknown"))?;
+        config.set_value(POLICY, COOPERATIVE_DECRYPTION, Some(b"YES"))?;
+        assert!(Settings::read(&config, Mode).is_err());
+        config.set_value(POLICY, b"RESOLVER_OUTPUT_FRAMES", None)?;
+        assert!(
+            Settings::read(&config, Mode)?
+                .cooperative_resolver
+                .is_some()
+        );
+        config.set_value(POLICY, COOPERATIVE_DECRYPTION, Some(b"true"))?;
         let error = Settings::read(&config, Mode)
             .err()
-            .ok_or("unknown SECRETSHARING source profile admitted")?;
-        assert_eq!(
-            error.downcast_ref::<gnunet_types::Error>(),
-            Some(&gnunet_types::Error::InvalidInput)
-        );
+            .ok_or("invalid cooperative decryption setting admitted")?;
+        assert!(matches!(
+            error.downcast_ref::<gnunet_config::Error>(),
+            Some(gnunet_config::Error::InvalidValue)
+        ));
         Ok(())
     }
 }

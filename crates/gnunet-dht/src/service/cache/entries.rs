@@ -1,85 +1,56 @@
 //! Stable rows with one compact key and expiration order.
 
-use super::{Entry, reserve_rows};
+use super::{Admission, Entry, Payloads, ValidatedBlock};
 use crate::routing;
+use crate::service::reserve_rows;
 use alloc::vec::Vec;
-use core::{alloc::Layout, cmp::Reverse};
+use core::{cmp::Reverse, ops::ControlFlow};
+use gnunet_resources::{PackedEntry, PackedSlot, PackedSlots, reclaim_sparse};
 use gnunet_types::Error;
+use gnunet_wire::official::dht::{PATH_ELEMENT_LEN, PathElement, RouteOptions};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) struct Slot(u32);
-
-impl Slot {
-    fn index(self) -> usize {
-        self.0 as usize
-    }
-}
+pub(super) type Slot = PackedSlot;
 
 pub(super) struct Stored {
     pub entry: Entry,
     pub serial: u64,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Cache rows stay contiguous and a vacant row reuses the same storage for its free link"
-)]
-enum Cell {
-    Occupied(Stored),
-    Vacant(Option<Slot>),
-}
-
-impl Cell {
-    fn stored(&self) -> Option<&Stored> {
-        match self {
-            Self::Occupied(stored) => Some(stored),
-            Self::Vacant(_) => None,
-        }
-    }
-}
-
-#[derive(Default)]
 pub(super) struct Entries {
-    cells: Vec<Cell>,
+    rows: PackedSlots<Stored>,
     by_key: Vec<Slot>,
-    free: Option<Slot>,
 }
 
 impl Entries {
-    pub(super) fn check_limit(limit: usize) -> Result<(), Error> {
-        u32::try_from(limit).map_err(|_| Error::Capacity)?;
-        Layout::array::<Cell>(limit).map_err(|_| Error::Capacity)?;
-        Ok(())
-    }
-
-    pub(super) fn reserve(&mut self, limit: usize) -> Result<(), Error> {
-        if self.free.is_none() {
-            let needed = self.cells.len() + 1;
-            reserve_rows(&mut self.cells, needed, limit)?;
-        }
-        let needed = self.by_key.len() + 1;
-        reserve_rows(&mut self.by_key, needed, limit)
+    pub(super) fn new(limit: usize) -> Result<Self, Error> {
+        Ok(Self {
+            rows: PackedSlots::new(limit)?,
+            by_key: Vec::new(),
+        })
     }
 
     pub(super) fn len(&self) -> usize {
-        self.by_key.len()
+        self.rows.len()
     }
 
     pub(super) fn get(&self, slot: Slot) -> Option<&Stored> {
-        self.cells[slot.index()].stored()
+        self.rows.get(slot)
     }
 
+    /// Unordered live rows. Search results use the separate key index.
     pub(super) fn iter(&self) -> impl Iterator<Item = (Slot, &Stored)> {
-        self.by_key
-            .iter()
-            .filter_map(|&slot| self.get(slot).map(|value| (slot, value)))
+        self.rows.iter()
     }
 
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
-        self.cells.iter_mut().filter_map(|cell| match cell {
-            Cell::Occupied(stored) => Some(&mut stored.entry),
-            Cell::Vacant(_) => None,
-        })
+    pub(super) fn truncate_paths(&mut self) {
+        for stored in self.rows.values_mut() {
+            let entry = &mut stored.entry;
+            if let Some(last) = entry.put_path.last_chunk::<PATH_ELEMENT_LEN>() {
+                entry.truncated_peer = Some(*PathElement::from_bytes(last).signer());
+                entry.options |= u32::from(RouteOptions::TRUNCATED.bits());
+            }
+            entry.put_path = Vec::new();
+        }
     }
 
     pub(super) fn exact(&self, key: &[u8; 64]) -> &[Slot] {
@@ -94,16 +65,20 @@ impl Entries {
         &rest[..end]
     }
 
-    pub(super) fn nearest(&self, target: &[u8; 64], mut visit_key: impl FnMut(&[Slot]) -> bool) {
-        self.visit(self.by_key.as_slice(), target, &mut visit_key);
+    pub(super) fn nearest<B>(
+        &self,
+        target: &[u8; 64],
+        mut visit_key: impl FnMut(&[Slot]) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        self.visit(self.by_key.as_slice(), target, &mut visit_key)
     }
 
-    fn visit(
+    fn visit<B>(
         &self,
         mut range: &[Slot],
         target: &[u8; 64],
-        visit_key: &mut impl FnMut(&[Slot]) -> bool,
-    ) -> bool {
+        visit_key: &mut impl FnMut(&[Slot]) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         while let Some((first, last)) = range.first().zip(range.last()) {
             if first == last {
                 return visit_key(range);
@@ -127,58 +102,105 @@ impl Entries {
             } else {
                 (one, zero)
             };
-            if !self.visit(near, target, visit_key) {
-                return false;
-            }
+            self.visit(near, target, visit_key)?;
             range = far;
         }
-        true
+        ControlFlow::Continue(())
     }
 
-    /// Reservation for a growing population precedes any mutation. An eviction
-    /// also leaves a reusable row and an index cell for the admitted replacement.
-    pub(super) fn insert(&mut self, stored: Stored) {
-        let slot = if let Some(slot) = self.free
-            && let Cell::Vacant(next) = &self.cells[slot.index()]
-        {
-            self.free = *next;
-            self.cells[slot.index()] = Cell::Occupied(stored);
-            slot
-        } else {
-            // Construction validates the maximum row count for this slot width.
-            let slot = Slot(self.cells.len() as u32);
-            self.cells.push(Cell::Occupied(stored));
-            slot
-        };
-        self.link(slot);
-    }
-
-    pub(super) fn edit(&mut self, slot: Slot, edit: impl FnOnce(&mut Entry)) {
-        self.unlink(slot);
-        if let Cell::Occupied(stored) = &mut self.cells[slot.index()] {
-            edit(&mut stored.entry);
-            self.link(slot);
+    /// Reserve a growing row, or reuse a row vacated by the eviction plan.
+    /// Release old payloads before installing the new payload interest.
+    pub(super) fn commit(
+        &mut self,
+        admission: Admission<'_>,
+        victims: &[Slot],
+        block: &ValidatedBlock<'_, ()>,
+        path: Vec<u8>,
+        pool: &mut Payloads,
+    ) -> Result<Option<u64>, Error> {
+        match admission {
+            Admission::Insert { body, serial } => {
+                let placement = if let Some(&first) = victims.first() {
+                    // A live victim guarantees both a vacant row and key index capacity.
+                    self.rows.get(first).ok_or(Error::Stale)?;
+                    self.evict(victims, pool);
+                    self.replacement_entry()
+                } else {
+                    reserve_rows(&mut self.by_key, self.rows.len() + 1, self.rows.limit())?;
+                    self.rows.reserve_entry_with_floor(1)?
+                };
+                let slot = placement.insert(Stored {
+                    entry: Entry::new(block, body.commit(pool), path),
+                    serial,
+                });
+                self.link(slot);
+                Ok(Some(serial))
+            }
+            Admission::Refresh(slot) => {
+                if victims.contains(&slot) {
+                    return Err(Error::Conflict);
+                }
+                self.refresh(slot, block, path)?;
+                self.evict(victims, pool);
+                Ok(None)
+            }
         }
     }
 
-    pub(super) fn remove(&mut self, slots: &[Slot], mut removed: impl FnMut(Entry)) {
-        match slots {
-            [] => {}
-            [slot] => {
-                self.unlink(*slot);
-                if let Some(entry) = Self::vacate(&mut self.cells, &mut self.free, *slot) {
-                    removed(entry);
-                }
+    #[expect(
+        clippy::expect_used,
+        reason = "The eviction committed a live victim and retained its row and locator allocations"
+    )]
+    fn replacement_entry(&mut self) -> PackedEntry<'_, Stored> {
+        self.rows
+            .reserved_entry()
+            .expect("live eviction leaves a reusable cache row")
+    }
+
+    fn refresh(
+        &mut self,
+        slot: Slot,
+        block: &ValidatedBlock<'_, ()>,
+        path: Vec<u8>,
+    ) -> Result<(), Error> {
+        let previous = self.order(slot).ok_or(Error::Stale)?;
+        let at = self
+            .by_key
+            .binary_search_by_key(&Some(previous), |&old| self.order(old))
+            .map_err(|_| Error::Conflict)?;
+        let updated = (previous.0, Reverse(block.reply.expiration), previous.2);
+        let destination = self
+            .by_key
+            .partition_point(|&old| self.order(old) < Some(updated));
+
+        let entry = &mut self.rows.get_mut(slot).ok_or(Error::Stale)?.entry;
+        entry.expiration = block.reply.expiration;
+        entry.options = block.reply.options;
+        entry.put_path = path;
+        entry.truncated_peer = block.reply.truncated.copied();
+
+        // Only the affected part of this key's index moves. A later destination
+        // includes the original slot in the partition, so it is exclusive.
+        if destination < at {
+            self.by_key[destination..=at].rotate_right(1);
+        } else if destination > at + 1 {
+            self.by_key[at..destination].rotate_left(1);
+        }
+        Ok(())
+    }
+
+    /// Keep the row and index reservations even if admission evicts every row.
+    fn evict(&mut self, slots: &[Slot], pool: &mut Payloads) {
+        if let [slot] = slots {
+            self.unlink(*slot);
+        }
+        for &slot in slots {
+            if let Some(stored) = self.rows.remove_retaining_capacity(slot, usize::MAX) {
+                pool.release(stored.entry.payload);
             }
-            _ => {
-                for &slot in slots {
-                    if let Some(entry) = Self::vacate(&mut self.cells, &mut self.free, slot) {
-                        removed(entry);
-                    }
-                }
-                self.by_key
-                    .retain(|slot| self.cells[slot.index()].stored().is_some());
-            }
+        }
+        if slots.len() > 1 {
+            self.by_key.retain(|&slot| self.rows.get(slot).is_some());
         }
     }
 
@@ -188,26 +210,39 @@ impl Entries {
         mut removed: impl FnMut(Entry),
     ) {
         self.by_key.retain(|&slot| {
-            if self.cells[slot.index()]
-                .stored()
+            if self
+                .rows
+                .get(slot)
                 .is_some_and(|stored| keep(&stored.entry))
             {
                 true
             } else {
-                if let Some(entry) = Self::vacate(&mut self.cells, &mut self.free, slot) {
-                    removed(entry);
+                if let Some(stored) = self.rows.remove(slot) {
+                    removed(stored.entry);
                 }
                 false
             }
         });
     }
 
+    pub(super) fn reclaim_sparse_capacity(&mut self) {
+        self.rows.reclaim_sparse_capacity();
+        reclaim_sparse(&mut self.by_key);
+    }
+
     pub(super) fn clear(&mut self, mut removed: impl FnMut(Entry)) {
-        for cell in core::mem::take(self).cells {
-            if let Cell::Occupied(stored) = cell {
+        while let Some(slot) = self.rows.last_slot() {
+            if let Some(stored) = self.rows.remove(slot) {
                 removed(stored.entry);
             }
         }
+        self.rows.clear();
+        self.by_key = Vec::new();
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_capacity(&self) -> usize {
+        self.rows.row_capacity()
     }
 
     fn key(&self, slot: Slot) -> Option<&[u8; 64]> {
@@ -236,17 +271,6 @@ impl Entries {
             .binary_search_by(|&old| self.order(old).cmp(&order))
         {
             self.by_key.remove(at);
-        }
-    }
-
-    fn vacate(cells: &mut [Cell], free: &mut Option<Slot>, slot: Slot) -> Option<Entry> {
-        let cell = &mut cells[slot.index()];
-        cell.stored()?;
-        let previous = core::mem::replace(cell, Cell::Vacant(*free));
-        *free = Some(slot);
-        match previous {
-            Cell::Occupied(stored) => Some(stored.entry),
-            Cell::Vacant(_) => None,
         }
     }
 }

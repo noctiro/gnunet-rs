@@ -17,12 +17,37 @@ peer policy. `USERNAME` selects the Unix process account; Windows verifies the
 account under which the supervisor launched the process. Configured and
 inherited listeners use the shared native runtime.
 
-`[namecache-rust] BACKEND` defaults to `files`, which saves ciphertext under
-`DIRECTORY` (default `${GNUNET_DATA_HOME}/namecache-rust`). Use a dedicated
-private directory per service instance. The service restores unexpired entries
-before startup acknowledgement. `BACKEND = memory` selects a cache cleared at
-restart. Both modes serve the same NAMECACHE requests and responses.
-Set `DIRECTORY` only in file mode.
+`[namecache] DATABASE` selects storage:
+
+| Value | Settings |
+| --- | --- |
+| `sqlite` (default) | `[namecache-sqlite] FILENAME`, default `${GNUNET_DATA_HOME}/namecache/sqlite.db` |
+| `flat` | `[namecache-flat] FILENAME`, default `${GNUNET_DATA_HOME}/namecache/flat.db` |
+| `postgres` | `[namecache-postgres] CONFIG` |
+| `memory` | Volatile storage |
+
+Use a dedicated private directory and file for each local persistent cache.
+The service restores unexpired entries before startup acknowledgement. SQLite
+and flat files use Rust's own storage schemas; use separate files when running
+the C service. Flat saves changes during normal shutdown; SQLite and PostgreSQL
+commit each change before replying.
+
+Set the official selector for PostgreSQL:
+
+```ini
+[namecache]
+DATABASE = postgres
+
+[namecache-postgres]
+CONFIG = postgres:///gnunet
+```
+
+The default build includes SQLite and PostgreSQL. Builds without the
+`sqlite` feature must explicitly select another available backend.
+PostgreSQL uses the
+[shared connection settings](../../adapters/postgres-std/README.md) and owns
+the `gnunet_rust_namecache_v1` schema. Give the PostgreSQL role permission to
+create the schema on first run and read and write its table afterwards.
 
 ## Resource limits
 
@@ -74,3 +99,11 @@ drives the shared host and uses PROGRAM's shared bounded acknowledgement.
 `control.rs`, `settings.rs` and `lifecycle.rs` own stop subscriptions, configuration
 and independent cleanup errors. `tests/normal_process.rs` exercises native IPC
 and real child shutdown through platform process adapters.
+
+Run the PostgreSQL restart test against a disposable database:
+
+```sh
+GNUNET_TEST_POSTGRES_DSN='postgres://user:password@127.0.0.1/test' \
+  cargo test --locked -p gnunet-service-namecache --test normal_process \
+  postgres_cache_survives_restart_and_preserves_deletion -- --ignored --exact
+```

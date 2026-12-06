@@ -10,7 +10,7 @@ use std::{
 };
 mod fence;
 mod format;
-use format::{Record, Snapshot};
+use format::Snapshot;
 mod staging;
 use gnunet_native::{
     DirectorySync,
@@ -27,8 +27,6 @@ const LOCK: &str = ".gnunet-udp-replay-owner.lock";
 const DATA: &str = ".gnunet-udp-replay-v1";
 const TEMP: &str = ".gnunet-udp-replay-new-";
 const MAX_PEERS: usize = 4096;
-const HEADER: usize = 48;
-const CHECKSUM: usize = 32;
 /// Exact native persistence boundary of the original failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stage {
@@ -204,10 +202,7 @@ impl Journal {
             namespace: None,
             local,
             maximum,
-            snapshot: Snapshot {
-                highwater: 0,
-                records: Vec::new(),
-            },
+            snapshot: Snapshot::default(),
             pending: None,
             current: None,
             commits: 0,
@@ -275,13 +270,7 @@ impl Journal {
             None if fresh => {
                 // Establish canonical state before any packet or stamp can use
                 // this namespace. An old fence without it is never an empty DB.
-                journal.persist(
-                    Snapshot {
-                        highwater: 0,
-                        records: Vec::new(),
-                    },
-                    || {},
-                )?;
+                journal.persist(Snapshot::default(), || {})?;
                 journal.commits = 0;
             }
             None => {
@@ -337,7 +326,7 @@ impl Journal {
                 "UDP replay object is not an independent private file",
             ));
         }
-        let bound = HEADER + CHECKSUM + self.maximum * 40;
+        let bound = Snapshot::encoded_len_for(self.maximum)?;
         if before.bytes > bound as u64
             || !self
                 .owner
@@ -373,7 +362,7 @@ impl Journal {
                 )),
             ));
         }
-        let bytes_hash = gnunet_crypto::hash256(&bytes);
+        let bytes_hash = gnunet_hash::hash256(&bytes);
         let original = PrivateFileSnapshot::with_sha256(before, bytes_hash)
             .confirm_read(&self.owner.parent, OsStr::new(DATA), file)
             .map_err(|cause| native(Stage::Read, Outcome::Unknown, cause))?;
@@ -416,12 +405,7 @@ impl Journal {
     /// active namespace/fence. Unknown outcomes expose no ready admission state.
     pub fn latest(&self, peer: PeerId) -> Result<Option<u64>, JournalError> {
         self.ready()?;
-        Ok(self
-            .snapshot
-            .records
-            .binary_search_by_key(&peer, |r| r.peer)
-            .ok()
-            .map(|at| self.snapshot.records[at].monotonic))
+        Ok(self.snapshot.latest(peer))
     }
     /// Check actual writer authority and the original pending replacement.
     pub fn quiescent(&self) -> Result<bool, JournalError> {
@@ -453,21 +437,7 @@ impl Journal {
         if local != self.local {
             return Err(Error::Authentication.into());
         }
-        let mut next = self.snapshot.duplicate(self.maximum)?;
-        match next.records.binary_search_by_key(&peer, |r| r.peer) {
-            Ok(at) => {
-                if monotonic <= next.records[at].monotonic {
-                    return Err(Error::Replay.into());
-                }
-                next.records[at].monotonic = monotonic;
-            }
-            Err(at) => {
-                if next.records.len() == self.maximum {
-                    return Err(Error::Capacity.into());
-                }
-                next.records.insert(at, Record { peer, monotonic });
-            }
-        }
+        let next = self.snapshot.advance_peer(peer, monotonic, self.maximum)?;
         self.persist(next, after_rename)
     }
     /// Reserve a never-reused local outgoing monotime interval under this same
@@ -478,26 +448,15 @@ impl Journal {
         span: u64,
     ) -> Result<(u64, u64), JournalError> {
         self.ready()?;
-        if span == 0 {
-            return Err(Error::InvalidInput.into());
-        }
-        let first = minimum.max(
-            self.snapshot
-                .highwater
-                .checked_add(1)
-                .ok_or(Error::Overflow)?,
-        );
-        let end = first.checked_add(span - 1).ok_or(Error::Overflow)?;
-        let mut next = self.snapshot.duplicate(self.maximum)?;
-        next.highwater = end;
+        let (next, interval) = self.snapshot.reserve_monotime(minimum, span)?;
         self.persist(next, || {})?;
-        Ok((first, end))
+        Ok(interval)
     }
     fn persist(&mut self, next: Snapshot, after_rename: impl FnOnce()) -> Result<(), JournalError> {
         let commits = self.commits.checked_add(1).ok_or(Error::Overflow)?;
         let bytes = next.encode(self.local)?;
         let expected_bytes = u64::try_from(bytes.len()).map_err(|_| Error::Overflow)?;
-        let bytes_hash = gnunet_crypto::hash256(&bytes);
+        let bytes_hash = gnunet_hash::hash256(&bytes);
         let mut stage = Staging::new(self.owner.clone())?;
         let prepared = (|| {
             let file = stage.file.as_mut().ok_or(Error::Stale)?;
@@ -517,6 +476,8 @@ impl Journal {
             }
             Ok(())
         })();
+        // Readback allocates its own image; only the written length and digest remain needed.
+        drop(bytes);
         if let Err(mut failure) = prepared {
             if let JournalError::Native(original) = &mut failure {
                 original.cleanup = stage.discard().err();

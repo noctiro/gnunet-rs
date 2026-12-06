@@ -1,7 +1,11 @@
-use crate::{Error, Fault};
+use crate::{Error, Fault, limits::MAX_SOAP_BODY_BYTES, transport::copy};
 use bytes::Bytes;
 use std::{cell::Cell, fmt, rc::Rc};
 use zeroize::Zeroizing;
+
+mod uri;
+pub(crate) use uri::resolve_redirect;
+pub use uri::validate_uri;
 
 /// Caller-owned allocation domain. Slots may reuse it without reviving an old job.
 pub struct Instance {
@@ -70,7 +74,7 @@ impl Method {
         }
     }
 }
-/// Explicit safe-method redirect policy. POST rejects Follow at construction.
+/// Explicit redirect policy for GET or HEAD.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Redirects {
     /// Return the original actual response, including redirect status/body.
@@ -84,75 +88,56 @@ impl AsRef<[u8]> for Body {
         &self.0
     }
 }
-pub(crate) struct Data {
-    pub job: Job,
-    pub uri: Zeroizing<Vec<u8>>,
-    pub until: u64,
-    pub method: Method,
-    pub redirects: Redirects,
-    pub action: Option<Zeroizing<Vec<u8>>>,
-    pub body: Bytes,
-    pub admitted: Cell<bool>,
+enum Operation {
+    Get(Redirects),
+    Head(Redirects),
+    Soap {
+        action: Zeroizing<Vec<u8>>,
+        body: Bytes,
+    },
+}
+
+struct Data {
+    job: Job,
+    uri: Zeroizing<Vec<u8>>,
+    until: u64,
+    operation: Operation,
+    admitted: Cell<bool>,
 }
 /// Immutable bounded original request. Clone shares exactly one zeroizing body,
 /// URI and allocation identity; it does not replay or renew the original request.
 #[derive(Clone)]
-pub struct Request(pub(crate) Rc<Data>);
+pub struct Request(Rc<Data>);
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpRequest")
             .field("job", &self.0.job)
-            .field("method", &self.0.method)
+            .field("method", &self.method())
             .field("until", &self.0.until)
             .field("uri", &"[redacted]")
-            .field("body_bytes", &self.0.body.len())
+            .field("body_bytes", &self.body_len())
             .finish()
     }
-}
-fn copy(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(input.len())
-        .map_err(|_| Fault::Capacity)?;
-    data.extend_from_slice(input);
-    Ok(Zeroizing::new(data))
 }
 impl Request {
     fn build(
         instance: &Instance,
         uri: &[u8],
         until: u64,
-        method: Method,
-        redirects: Redirects,
-        soap: Option<(&[u8], &[u8])>,
+        operation: impl FnOnce() -> Result<Operation, Error>,
     ) -> Result<Self, Error> {
         if until == u64::MAX {
             return Err(Fault::InvalidInput.into());
         }
-        crate::validate_uri(uri)?;
-        let (action, body) = if let Some((action, body)) = soap {
-            if action.is_empty()
-                || action.len() > 256
-                || !action
-                    .iter()
-                    .all(|b| b.is_ascii_graphic() && *b != b'"' && *b != b'\\')
-                || body.len() > 1024 * 1024
-            {
-                return Err(Fault::InvalidInput.into());
-            }
-            (Some(copy(action)?), Bytes::from_owner(Body(copy(body)?)))
-        } else {
-            (None, Bytes::new())
-        };
+        validate_uri(uri)?;
+        let operation = operation()?;
         let uri = copy(uri)?;
         let job = instance.allocate()?;
         Ok(Self(Rc::new(Data {
             job,
             uri,
             until,
-            method,
-            redirects,
-            action,
-            body,
+            operation,
             admitted: Cell::new(false),
         })))
     }
@@ -163,7 +148,7 @@ impl Request {
         until: u64,
         redirects: Redirects,
     ) -> Result<Self, Error> {
-        Self::build(instance, uri, until, Method::Get, redirects, None)
+        Self::build(instance, uri, until, || Ok(Operation::Get(redirects)))
     }
     /// New actual HEAD intent, with the same explicit safe redirect policy.
     pub fn head(
@@ -172,7 +157,7 @@ impl Request {
         until: u64,
         redirects: Redirects,
     ) -> Result<Self, Error> {
-        Self::build(instance, uri, until, Method::Head, redirects, None)
+        Self::build(instance, uri, until, || Ok(Operation::Head(redirects)))
     }
     /// New SOAP POST intent. The exact original action/body are copied once into
     /// zeroizing owners. Even a 307/308 response cannot authorize automatic replay.
@@ -183,14 +168,22 @@ impl Request {
         action: &[u8],
         body: &[u8],
     ) -> Result<Self, Error> {
-        Self::build(
-            instance,
-            uri,
-            until,
-            Method::SoapPost,
-            Redirects::None,
-            Some((action, body)),
-        )
+        Self::build(instance, uri, until, || {
+            const MAX_ACTION_BYTES: usize = 256;
+            if action.is_empty()
+                || action.len() > MAX_ACTION_BYTES
+                || !action
+                    .iter()
+                    .all(|b| b.is_ascii_graphic() && *b != b'"' && *b != b'\\')
+                || body.len() > MAX_SOAP_BODY_BYTES
+            {
+                return Err(Fault::InvalidInput.into());
+            }
+            Ok(Operation::Soap {
+                action: copy(action)?,
+                body: Bytes::from_owner(Body(copy(body)?)),
+            })
+        })
     }
     /// Original allocation identity.
     pub fn job(&self) -> &Job {
@@ -206,10 +199,32 @@ impl Request {
     }
     /// Actual immutable method.
     pub fn method(&self) -> Method {
-        self.0.method
+        match self.0.operation {
+            Operation::Get(_) => Method::Get,
+            Operation::Head(_) => Method::Head,
+            Operation::Soap { .. } => Method::SoapPost,
+        }
     }
     /// Explicit safe-method redirect policy.
     pub fn redirects(&self) -> Redirects {
-        self.0.redirects
+        match self.0.operation {
+            Operation::Get(redirects) | Operation::Head(redirects) => redirects,
+            Operation::Soap { .. } => Redirects::None,
+        }
+    }
+    pub(crate) fn soap_parts(&self) -> Option<(&[u8], &Bytes)> {
+        match &self.0.operation {
+            Operation::Soap { action, body } => Some((action, body)),
+            Operation::Get(_) | Operation::Head(_) => None,
+        }
+    }
+    pub(crate) fn body_len(&self) -> usize {
+        self.soap_parts().map_or(0, |(_, body)| body.len())
+    }
+    pub(crate) fn claim(&self) -> Result<(), Error> {
+        if self.0.admitted.replace(true) {
+            return Err(Fault::StaleGeneration.into());
+        }
+        Ok(())
     }
 }

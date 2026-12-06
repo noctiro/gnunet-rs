@@ -1,7 +1,7 @@
 use super::{Driver, Failure, Limits, Progress};
 use crate::{
     Limits as ServerLimits, Ports, Server,
-    dht::{Native, NativeLimits, Provider},
+    dht::{IpcLimits, IpcProvider, Provider},
     pils::Signer,
 };
 use gnunet_dht_client_host::EndpointSource;
@@ -23,10 +23,6 @@ fn full_tracking_tables_can_retire_and_readmit() -> Result<(), Failure> {
         })
 }
 
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check exact provider and Core lifecycle at both limits"
-)]
 fn check_refusal(driver_limit: usize, provider_limit: usize) -> Result<(), Failure> {
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
     let source = |name: &str| EndpointSource::unix_with_clock(name.into(), clock.clone());
@@ -51,12 +47,12 @@ fn check_refusal(driver_limit: usize, provider_limit: usize) -> Result<(), Failu
         },
     )?;
     let mut dht_instance = gnunet_dht_client_host::Instance::new();
-    let provider = Native::new(
+    let provider = IpcProvider::new(
         &mut dht_instance,
         source("dht-unused"),
-        NativeLimits {
+        IpcLimits {
             operations: provider_limit,
-            ..NativeLimits::default()
+            ..IpcLimits::default()
         },
         Instant::now() + Duration::from_secs(30),
     )?;

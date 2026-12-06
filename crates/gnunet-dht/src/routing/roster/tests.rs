@@ -1,7 +1,6 @@
 use super::{INLINE_WORDS, WORD_BITS};
-use crate::routing::{Candidate, Estimate, PeerBloom, Selection, SliceRoster};
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use crate::routing::{Candidate, Estimate, Forwarding, PeerBloom, Selection, SliceRoster};
+use gnunet_types::{Entropy, Error};
 
 struct Draws(core::array::IntoIter<u64, 2>);
 
@@ -23,10 +22,6 @@ fn key(bit: u8) -> [u8; 64] {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact selection and filter effects in both fallible planners."
-)]
 fn both_roster_sizes_prune_the_same_bloom_collision_between_choices() -> Result<(), Error> {
     const INLINE_ROWS: usize = INLINE_WORDS * WORD_BITS;
     let local = key(0);
@@ -74,9 +69,11 @@ fn both_roster_sizes_prune_the_same_bloom_collision_between_choices() -> Result<
         let plan = Selection::new(&local, &last).plan(
             &roster,
             visited,
-            Estimate::new(1.0)?,
-            0,
-            2,
+            Forwarding {
+                estimate: Estimate::new(1.0)?,
+                hop: 0,
+                replication: 2,
+            },
             &mut entropy,
         )?;
         assert!(plan.selected().eq([1, 2]), "roster length {span}");

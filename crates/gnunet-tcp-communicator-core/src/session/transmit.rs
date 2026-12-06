@@ -187,10 +187,6 @@ mod tests {
 
     #[cfg(feature = "alloc")]
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check idle storage and original partial and staged ciphertext"
-    )]
     fn idle_transmit_releases_large_storage_only_after_the_last_byte() -> Result<(), Error> {
         let mut tx = Transmit::new(Storage::growable(), &[]);
         tx.append_with(CIPHERTEXT_CAPACITY, |bytes| {
@@ -238,10 +234,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check exact storage positions before and after a short native write"
-    )]
     fn short_writes_keep_the_tail_in_place_until_append_needs_space() -> Result<(), Error> {
         let mut bytes = [0; 12];
         let mut tx = Transmit::new(Storage::Borrowed(&mut bytes), b"abcdefgh");
@@ -269,10 +261,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Verify the BOX uses its original address and that retirement erases it"
-    )]
     fn sealing_reuses_the_staged_tail_and_retirement_erases_it() -> Result<(), Error> {
         let mut bytes = [0; 12];
         let base = bytes.as_ptr();

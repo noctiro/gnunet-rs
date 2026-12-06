@@ -1,46 +1,129 @@
-//! Strict private v1 search records; large observations borrow the original WAL.
-use super::model::{Counts, Event, Manifest, ModelError, Observation, Phase};
-use crate::{ipc, search};
+//! Strict private search records; large observations borrow the original WAL.
+use super::{
+    association::{Link, MAX_PATH_BYTES},
+    model::{Counts, Event, Manifest, ModelError, Observation, Phase, Query},
+};
+use crate::{
+    FileIdentity, durable::store::ManifestBinding, ipc, keyword_list::OwnedKeywords, search,
+};
 use gnunet_fs::{metadata, ublock};
+use gnunet_native::os_bytes;
 use gnunet_types::AbsoluteTime;
+use std::path::PathBuf;
 
 /// Independent hard local record-body cap, separate from Store policy.
 pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
-/// Hard original URI byte cap, before applying caller URI limits.
-pub const MAX_URI_BYTES: usize = 16_384;
-const VERSION: u16 = 1;
+/// Hard original query input cap, independent of the recorded caller limits.
+pub(super) const MAX_QUERY_BYTES: usize = 16_384;
+/// Leave room for term headers when an equivalent URI used one-byte separators.
+pub(super) const MAX_KEYWORD_LIST_BYTES: usize = 3 * MAX_QUERY_BYTES;
+const VERSION: u16 = 2;
 const MANIFEST: u16 = 1;
 const OBSERVATION: u16 = 2;
 const PHASE: u16 = 3;
-const MAGIC: &[u8; 8] = b"GFSSQ001";
+const LINK: u16 = 4;
+const UNLINK: u16 = 5;
+// Version, result digest, physical identity, manifest binding, path length.
+pub(super) const MIN_LINK_BYTES: usize = 2 + 64 + 32 + size_of::<ManifestBinding>() + 4;
+const MAGIC: &[u8; 8] = b"GFSSQ002";
+
+// Version, query index, kind, namespace, lookup key, two times, label length.
+const OBSERVATION_PREFIX_BYTES: usize = 2 + 8 + 1 + 32 + 64 + 8 + 8 + 4;
+
+/// The small encoded fields own their bytes; the original label and block remain borrowed.
+pub(super) struct ObservationParts<'a> {
+    prefix: [u8; OBSERVATION_PREFIX_BYTES],
+    label: &'a [u8],
+    wire_length: [u8; 4],
+    wire: &'a [u8],
+}
+
+impl ObservationParts<'_> {
+    pub(super) const fn kind(&self) -> u16 {
+        OBSERVATION
+    }
+
+    pub(super) const fn parts(&self) -> [&[u8]; 4] {
+        [&self.prefix, self.label, &self.wire_length, self.wire]
+    }
+}
+
+/// Prepare the bounded v2 observation without staging another UBLOCK allocation.
+pub(super) fn observation_parts(
+    observation: Observation<'_>,
+) -> Result<ObservationParts<'_>, ModelError> {
+    let label_len = u32::try_from(observation.label.len()).map_err(|_| ModelError::Limit)?;
+    let wire_len = u32::try_from(observation.wire.len()).map_err(|_| ModelError::Limit)?;
+    let wire_length = wire_len.to_be_bytes();
+    if OBSERVATION_PREFIX_BYTES
+        .checked_add(observation.label.len())
+        .and_then(|len| len.checked_add(wire_length.len()))
+        .and_then(|len| len.checked_add(observation.wire.len()))
+        .is_none_or(|len| len > MAX_EVENT_BYTES)
+    {
+        return Err(ModelError::Limit);
+    }
+    let query_id = u64::try_from(observation.query_id).map_err(|_| ModelError::Limit)?;
+    let kind = match observation.kind {
+        ublock::Kind::Keyword => 0,
+        ublock::Kind::Namespace => 1,
+    };
+    let mut prefix = [0; OBSERVATION_PREFIX_BYTES];
+    let mut destination = prefix.as_mut_slice();
+    for field in [
+        VERSION.to_be_bytes().as_slice(),
+        &query_id.to_be_bytes(),
+        &[kind],
+        observation.namespace,
+        observation.lookup_key,
+        &observation.expiration.as_micros().to_be_bytes(),
+        &observation.observed_at.as_micros().to_be_bytes(),
+        &label_len.to_be_bytes(),
+    ] {
+        let (head, tail) = destination
+            .split_at_mut_checked(field.len())
+            .ok_or(ModelError::Format)?;
+        head.copy_from_slice(field);
+        destination = tail;
+    }
+    Ok(ObservationParts {
+        prefix,
+        label: observation.label,
+        wire_length,
+        wire: observation.wire,
+    })
+}
+
 /// Encode complete checked private bytes. The runtime deadline is omitted.
 pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
-    let mut writer = Writer(Vec::new());
-    writer.u16(VERSION)?;
-    let kind = match event {
-        Event::Manifest(manifest) => {
+    match event {
+        Event::Manifest(manifest) => encode_body(MANIFEST, |writer| {
             manifest.validate()?;
             writer.raw(MAGIC)?;
-            put_options(&mut writer, manifest.options)?;
+            put_options(writer, manifest.options)?;
             writer.usize(manifest.max_observations)?;
-            writer.blob(&manifest.query_uri, MAX_URI_BYTES)?;
-            MANIFEST
-        }
+            match &manifest.query {
+                Query::Keywords(terms) => {
+                    writer.u8(0)?;
+                    writer.blob(terms.as_encoded(), MAX_KEYWORD_LIST_BYTES)?;
+                }
+                Query::Namespace { key, identifier } => {
+                    writer.u8(1)?;
+                    writer.raw(key)?;
+                    writer.blob(identifier, MAX_QUERY_BYTES)?;
+                }
+            }
+            Ok(())
+        }),
         Event::Observation(observation) => {
-            writer.usize(observation.query_id)?;
-            writer.u8(match observation.kind {
-                ublock::Kind::Keyword => 0,
-                ublock::Kind::Namespace => 1,
-            })?;
-            writer.raw(observation.namespace)?;
-            writer.raw(observation.lookup_key)?;
-            writer.u64(observation.expiration.as_micros())?;
-            writer.u64(observation.observed_at.as_micros())?;
-            writer.blob(observation.label, MAX_EVENT_BYTES)?;
-            writer.blob(observation.wire, MAX_EVENT_BYTES)?;
-            OBSERVATION
+            let observation = observation_parts(*observation)?;
+            let mut writer = Writer(Vec::new());
+            for part in observation.parts() {
+                writer.raw(part)?;
+            }
+            Ok((observation.kind(), writer.0))
         }
-        Event::Phase { phase, counts } => {
+        Event::Phase { phase, counts } => encode_body(PHASE, |writer| {
             writer.u8(phase_tag(*phase))?;
             for value in [
                 counts.observations,
@@ -50,9 +133,29 @@ pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
             ] {
                 writer.usize(value)?;
             }
-            PHASE
-        }
-    };
+            Ok(())
+        }),
+        Event::Link(link) => encode_body(LINK, |writer| {
+            writer.raw(&link.result)?;
+            writer.raw(link.physical.as_bytes())?;
+            writer.raw(&link.manifest.task_id)?;
+            writer.raw(&link.manifest.digest)?;
+            writer.blob(&os_bytes::encode(link.path.as_os_str()), MAX_PATH_BYTES)
+        }),
+        Event::Unlink { result, child } => encode_body(UNLINK, |writer| {
+            writer.raw(result)?;
+            writer.raw(child)
+        }),
+    }
+}
+
+fn encode_body(
+    kind: u16,
+    write: impl FnOnce(&mut Writer) -> Result<(), ModelError>,
+) -> Result<(u16, Vec<u8>), ModelError> {
+    let mut writer = Writer(Vec::new());
+    writer.u16(VERSION)?;
+    write(&mut writer)?;
     Ok((kind, writer.0))
 }
 /// Decode one exact bounded record. Observations borrow raw encrypted bodies.
@@ -71,9 +174,22 @@ pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
             }
             let options = get_options(&mut reader)?;
             let max_observations = reader.usize()?;
-            let query_uri = copy(reader.blob(MAX_URI_BYTES)?)?;
+            let query = match reader.u8()? {
+                0 => {
+                    let limits = Query::keyword_limits(options);
+                    Query::Keywords(OwnedKeywords::from_encoded(
+                        reader.blob(limits.max_encoded_bytes())?,
+                        limits,
+                    )?)
+                }
+                1 => Query::Namespace {
+                    key: reader.array()?,
+                    identifier: copy(reader.blob(Query::identifier_limit(options))?)?,
+                },
+                _ => return Err(ModelError::Format),
+            };
             let manifest = Manifest {
-                query_uri,
+                query,
                 options,
                 max_observations,
             };
@@ -114,6 +230,22 @@ pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
             };
             Event::Phase { phase, counts }
         }
+        LINK => {
+            let result = reader.array()?;
+            let physical =
+                FileIdentity::from_bytes(reader.array()?).map_err(|_| ModelError::Format)?;
+            let manifest = ManifestBinding {
+                task_id: reader.array()?,
+                digest: reader.array()?,
+            };
+            let path = os_bytes::decode_owned(copy(reader.blob(MAX_PATH_BYTES)?)?)
+                .map_err(|_| ModelError::Format)?;
+            Event::Link(Link::new(result, PathBuf::from(path), physical, manifest)?)
+        }
+        UNLINK => Event::Unlink {
+            result: reader.array()?,
+            child: reader.array()?,
+        },
         _ => return Err(ModelError::Version),
     };
     if !reader.0.is_empty() {
@@ -242,7 +374,7 @@ fn get_phase(tag: u8) -> Result<Phase, ModelError> {
         _ => Err(ModelError::Format),
     }
 }
-fn copy(bytes: &[u8]) -> Result<Vec<u8>, ModelError> {
+pub(super) fn copy(bytes: &[u8]) -> Result<Vec<u8>, ModelError> {
     let mut output = Vec::new();
     output
         .try_reserve_exact(bytes.len())
@@ -331,5 +463,47 @@ impl<'a> Reader<'a> {
             return Err(ModelError::Limit);
         }
         self.raw(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_parts_preserve_v2_bytes_and_borrow_the_original_payload()
+    -> Result<(), ModelError> {
+        let namespace = [0x71; 32];
+        let lookup_key = [0x83; 64];
+        let label = b"\xfflabel";
+        let wire = b"\x92\x43\x66";
+        let prepared = observation_parts(Observation {
+            query_id: 9,
+            kind: ublock::Kind::Namespace,
+            namespace: &namespace,
+            label,
+            lookup_key: &lookup_key,
+            wire,
+            expiration: AbsoluteTime::from_micros(257),
+            observed_at: AbsoluteTime::from_micros(42),
+        })?;
+        let parts = prepared.parts();
+        assert!(std::ptr::eq(parts[1], label.as_slice()));
+        assert!(std::ptr::eq(parts[3], wire.as_slice()));
+        let expected = [
+            // Version, query index, namespace kind.
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 9, 1].as_slice(),
+            &namespace,
+            &lookup_key,
+            // Expiration, observation time, and label length.
+            &[0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 6],
+            label,
+            &[0, 0, 0, 3],
+            wire,
+        ]
+        .concat();
+        assert_eq!(prepared.kind(), 2);
+        assert_eq!(parts.concat(), expected);
+        Ok(())
     }
 }

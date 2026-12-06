@@ -82,14 +82,23 @@ pub struct PrivateFileSnapshot {
 impl PrivateFileSnapshot {
     /// Capture an original observation and its already verified bytes.
     pub fn new(info: FileInfo, bytes: &[u8]) -> Self {
+        Self::from_verified_parts(info, &[bytes])
+    }
+
+    /// Capture an observation whose verified bytes are held in ordered slices.
+    pub fn from_verified_parts(info: FileInfo, parts: &[&[u8]]) -> Self {
         #[cfg(target_os = "freebsd")]
         {
             use sha2::{Digest, Sha256};
-            Self::with_sha256(info, Sha256::digest(bytes).into())
+            let mut hash = Sha256::new();
+            for part in parts {
+                hash.update(part);
+            }
+            Self::with_sha256(info, hash.finalize().into())
         }
         #[cfg(not(target_os = "freebsd"))]
         {
-            let _ = bytes;
+            let _ = parts;
             Self { info }
         }
     }

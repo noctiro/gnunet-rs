@@ -1,7 +1,10 @@
 //! Independent original service, cleanup and publisher observations.
 use crate::{Report as HostReport, statistics::Statistics};
 use gnunet_service_runtime::service::PeerAddress;
-use std::{error::Error, io};
+use std::{
+    error::Error,
+    io::{self, Write},
+};
 /// Independent real NSE and statistics-source observations. No field is a
 /// remote-delivery, proof durability or STATISTICS disk acknowledgement.
 #[derive(Clone, Copy, Debug)]
@@ -120,4 +123,39 @@ pub struct AdmissionFailure {
     pub peer: PeerAddress,
     /// Actual original credential/resource cause, never a fabricated IO error.
     pub error: crate::Error,
+}
+
+/// Admission reporting and the failure state of its diagnostics destination.
+pub trait AdmissionDiagnostics {
+    /// Report a refused subscriber. An error stops the service and is retained
+    /// alongside its independent cleanup failures.
+    fn report(&mut self, failure: AdmissionFailure) -> Result<(), Box<dyn Error>>;
+
+    /// Whether the diagnostics destination has failed permanently. This stays
+    /// true after taking the stored error. Destinations that report all failures
+    /// synchronously through `report` can return false here.
+    fn failed(&self) -> bool;
+}
+
+pub(super) enum DefaultDiagnostics {
+    Stderr,
+    Silent,
+}
+
+impl AdmissionDiagnostics for DefaultDiagnostics {
+    fn report(&mut self, failure: AdmissionFailure) -> Result<(), Box<dyn Error>> {
+        if matches!(self, Self::Stderr) {
+            writeln!(
+                io::stderr().lock(),
+                "nse unadmitted subscriber {:?}: {}",
+                failure.peer,
+                failure.error
+            )?;
+        }
+        Ok(())
+    }
+
+    fn failed(&self) -> bool {
+        false
+    }
 }

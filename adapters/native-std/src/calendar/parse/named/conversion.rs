@@ -166,10 +166,6 @@ impl Conversion {
     }
 }
 #[cfg(test)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent civil-date fixtures assert actual Windows calendar conversion and era-boundary rejection"
-)]
 mod tests {
     use super::*;
     use crate::calendar_fields::Time;

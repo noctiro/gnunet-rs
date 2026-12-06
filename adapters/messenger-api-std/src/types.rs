@@ -1,6 +1,6 @@
 //! Original public progress/failures and finite internal source/job metadata.
 use crate::clock::Span;
-use gnunet_messenger_client_host as native;
+use gnunet_messenger_client_host as ipc;
 use gnunet_messenger_core::{self as domain, Binding, MemberSession, Operation, Room, Source};
 use gnunet_types::Error as Fault;
 use std::fmt;
@@ -8,7 +8,7 @@ use std::fmt;
 /// an invented successful callback or an unrelated later cleanup failure.
 pub enum Error {
     /// Actual original native endpoint/socket/framing refusal.
-    Native(native::Error),
+    Native(ipc::Error),
     /// Actual retained room/member/message/crypto refusal.
     Domain(domain::Error),
     /// Actual canonical clock/source port refusal.
@@ -32,8 +32,8 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
-impl From<native::Error> for Error {
-    fn from(e: native::Error) -> Self {
+impl From<ipc::Error> for Error {
+    fn from(e: ipc::Error) -> Self {
         Self::Native(e)
     }
 }
@@ -116,7 +116,7 @@ impl<'r, 'id> JobReport<'r, 'id> {
         self.lease.binding
     }
     /// Original native operation, never rebound to a later epoch.
-    pub const fn native_operation(&self) -> Option<native::Operation<'id>> {
+    pub const fn native_operation(&self) -> Option<ipc::Operation<'id>> {
         self.lease.native
     }
     /// Exact original admitted/written exposure observation.
@@ -135,22 +135,22 @@ impl fmt::Debug for JobReport<'_, '_> {
 /// Actual original CREATE/DESTROY control exposure at physical source stop.
 #[derive(Clone, Copy, Debug)]
 pub struct ControlReport<'a> {
-    pub(crate) operation: native::Operation<'a>,
-    pub(crate) epoch: native::Epoch<'a>,
-    pub(crate) kind: native::Kind,
+    pub(crate) operation: ipc::Operation<'a>,
+    pub(crate) epoch: ipc::Epoch<'a>,
+    pub(crate) kind: ipc::Kind,
     pub(crate) exposure: Exposure,
 }
 impl<'a> ControlReport<'a> {
     /// Original actual operation.
-    pub const fn operation(&self) -> native::Operation<'a> {
+    pub const fn operation(&self) -> ipc::Operation<'a> {
         self.operation
     }
     /// Original actual source epoch.
-    pub const fn epoch(&self) -> native::Epoch<'a> {
+    pub const fn epoch(&self) -> ipc::Epoch<'a> {
         self.epoch
     }
     /// Exact control family.
-    pub const fn kind(&self) -> native::Kind {
+    pub const fn kind(&self) -> ipc::Kind {
         self.kind
     }
     /// Real local prefix/whole-write only, never a service acknowledgement.
@@ -164,7 +164,7 @@ pub struct Loss<'id> {
     pub(crate) layout: Option<crate::LayoutNeed<'id>>,
     pub(crate) control: Option<ControlReport<'id>>,
     pub(crate) records: Option<crate::RecordLoss<'id>>,
-    pub(crate) original: Box<native::Loss<'id>>,
+    pub(crate) original: Box<ipc::Loss<'id>>,
     pub(crate) cause: StopCause<'id>,
     // Exact stopped internally admitted established-subscription effect only.
     pub(crate) subscription_deadline: bool,
@@ -178,7 +178,7 @@ pub struct Loss<'id> {
 /// None of these diagnostic facts grants quiescence, authentication or replay.
 pub struct LossParts<'id> {
     /// Original native source retirement and each original pending prefix.
-    pub native: native::Loss<'id>,
+    pub native: ipc::Loss<'id>,
     /// Actual high-level physical-stop reason.
     pub cause: StopCause<'id>,
     /// Original CREATE/DESTROY local exposure, without a remote ACK.
@@ -225,7 +225,7 @@ impl<'id> Loss<'id> {
         self.records.as_ref()
     }
     /// Actual original low-level cause and every retained native partial prefix.
-    pub fn native(&self) -> &native::Loss<'id> {
+    pub fn native(&self) -> &ipc::Loss<'id> {
         &self.original
     }
     /// Actual higher source-stop cause, independent of native transport cause.
@@ -297,30 +297,30 @@ pub enum Progress<'id> {
     /// invented wire ACK and retains its original finite deadline/physical MQ.
     LayoutNeeded(crate::LayoutNeed<'id>),
     /// Actual native attachment; no CREATE ACK is implied.
-    Attached(native::Epoch<'id>),
+    Attached(ipc::Epoch<'id>),
     /// Actual local whole CREATE write permits room requests on this epoch.
-    Ready(native::Epoch<'id>),
+    Ready(ipc::Epoch<'id>),
     /// Actual original immutable native frame entered its source queue.
     Queued {
         /// Original actual epoch.
-        epoch: native::Epoch<'id>,
+        epoch: ipc::Epoch<'id>,
         /// Exact original native frame token.
-        native: native::Operation<'id>,
+        native: ipc::Operation<'id>,
         /// Original domain binding, absent for CREATE/DESTROY.
         binding: Option<Binding<'id>>,
         /// Exact official frame family.
-        kind: native::Kind,
+        kind: ipc::Kind,
     },
     /// Actual original whole local write, without a fabricated service ACK.
     Written {
         /// Original actual epoch.
-        epoch: native::Epoch<'id>,
+        epoch: ipc::Epoch<'id>,
         /// Exact original native frame token.
-        native: native::Operation<'id>,
+        native: ipc::Operation<'id>,
         /// Original domain work binding.
         binding: Option<Binding<'id>>,
         /// Actual official frame family.
-        kind: native::Kind,
+        kind: ipc::Kind,
         /// Complete actual local-write length.
         bytes: usize,
     },
@@ -383,12 +383,12 @@ pub(crate) struct Lease<'id> {
     pub operation: Operation<'id>,
     pub room: Room<'id>,
     pub source: Source<'id>,
-    pub epoch: native::Epoch<'id>,
+    pub epoch: ipc::Epoch<'id>,
     pub span: Span,
     pub binding: Option<Binding<'id>>,
-    pub native: Option<native::Operation<'id>>,
+    pub native: Option<ipc::Operation<'id>>,
     pub native_serial: Option<u64>,
-    pub kind: Option<native::Kind>,
+    pub kind: Option<ipc::Kind>,
     pub queued: bool,
     pub exposure: Exposure,
     pub intent: Intent,
@@ -406,7 +406,7 @@ pub(crate) struct LiveRoom<'id> {
     pub source: Option<Source<'id>>,
     pub frontier: Option<crate::frontier::Frontier<'id>>,
     pub frontier_required: bool,
-    pub epoch: Option<native::Epoch<'id>>,
+    pub epoch: Option<ipc::Epoch<'id>>,
     pub signer: crate::Identity,
     pub join: Option<Join>,
     pub auto_epoch: bool,
@@ -424,9 +424,8 @@ pub(crate) struct HeldNotification<'id> {
     pub layout: Option<domain::ClientLayout>,
     pub need: Option<crate::LayoutNeed<'id>>,
     pub need_reported: bool,
-    pub epoch: native::Epoch<'id>,
-    pub notification: native::Notification,
+    pub epoch: ipc::Epoch<'id>,
+    pub notification: ipc::Notification,
     pub span: Span,
     pub job_span: Span,
-    pub applied: bool,
 }

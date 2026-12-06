@@ -1,8 +1,9 @@
 # CADET tunnel crypto and control
 
-The `no_std` tunnel core uses `gnunet-crypto` and `gnunet-session-crypto`
-for identity conversion, SHA512(X25519), GNUnet HKDF, HMAC-SHA512 and detached
-XChaCha20-Poly1305. Callers can supply fixed storage or opt into owned storage
+The `no_std` tunnel core uses [EdDSA](../gnunet-eddsa/README.md) for peer
+signatures, [GNUnet HKDF and HMAC](../gnunet-hash/README.md) for its key
+schedule, and [session exchange and AEAD](../gnunet-session-crypto/README.md)
+for hashed X25519 and detached XChaCha20-Poly1305. Callers can supply fixed storage or opt into owned storage
 with the `alloc` feature.
 
 - Role is the bytewise identity order: lower Alice, higher Betty, self invalid. The local identity owner must derive exactly the Context's local public peer. Incoming peer/ephemeral/ratchet contributions are checked by the existing contributory DH primitives.

@@ -37,19 +37,13 @@ pub(super) struct Definitions {
     options: Options,
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_number(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_number(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Failure> {
-    let micros = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .unwrap_or(default);
+    let micros = c.get_optional_time(LOCAL, key)?.unwrap_or(default);
     let delay = Duration::from_micros(micros);
     if micros == 0 || micros == u64::MAX || std::time::Instant::now().checked_add(delay).is_none() {
         return Err("REGEX native lifetime/send/retry bound must be finite and nonzero".into());

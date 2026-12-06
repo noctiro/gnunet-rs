@@ -1,6 +1,10 @@
 # NAT protocols and registration state
 
-Pinned official production sources: v0.29.1 commit346358e26d4dcc2dc4f51bef5d52dca29c7d8165; see the implementation public-source-inputs.json. Default no_std/noalloc supplies native-sockaddr NAT/NAT-auto/test IPC, standard STUN, and exact GNUnet ICMP traversal packets. The alloc feature supplies a bounded service registration/address owner. Native service, registration/auto clients, finite reachability-test caller, privileged helpers and ordinary commands are integrated separately in the native adapters. This pure crate does not itself perform those effects.
+`gnunet-nat` implements NAT address policy, STUN and GNUnet ICMP traversal
+without `std` or allocation. The `alloc` feature adds registration and provider
+state. [gnunet-wire](../gnunet-wire/) owns the NAT, NAT-AUTO and test IPC
+formats; the [native host](../../adapters/nat-std/) owns interface scans and
+network I/O.
 
 ## Wire profiles
 
@@ -22,7 +26,25 @@ the registration when the observation has no port. An explicitly zoned IPv6
 link-local binding matches observations only on its own zone. Service owners
 deduplicate projected addresses and publish their effective add/remove changes.
 
-state::Core owns original accepted Source and discovery Provider generations, registrations, effective addresses, provider snapshots, original freshness deadlines, and a finite notification queue. All snapshot changes preflight a bounded plan and downstream capacity before committed address mutation. Provider outputs require their original handle; source loss retires only its own bindings/providers/events. Native host ownership must be retained until close/cancel cleanup, must expire before draining notifications, and must stop resources on native/canonical clock failure. A provider intent or a sent packet never installs an address. STUN observations are unauthenticated server claims. Raw ICMP reversal observations are unauthenticated and remain subject to the original helper/interface/source lifetime.
+The external IPv4 monitor advertises a port-zero address to registrations
+with a private or wildcard IPv4 binding. Its scope is `EXTERN | LAN` for
+a private result and `EXTERN | GLOBAL` otherwise. A configured
+`HOLE_EXTERNAL=AUTO` also supplies a separate `GLOBAL | MANUAL` endpoint
+for each matching binding. Passive STUN reports always use `EXTERN | GLOBAL`;
+identical hints remain advertised until their last provider withdraws them.
+
+`state::Core` commits a provider snapshot, its expiry and the affected
+registrations together. Each registration queues at most two deltas per
+effective-address slot: a withdrawal of a previously delivered address and an
+addition for its current snapshot. A withdrawal cancels an undelivered addition.
+Global hints and reversals share a separate recipient budget; repeated
+observations remain distinct. The host can drain one source at a time or take
+the oldest event across sources. Disconnecting drops that source's queued
+output and retires its scoped providers.
+
+The native host expires providers before draining notifications and stops
+resources on clock failure. STUN and raw ICMP observations are unauthenticated;
+a provider intent or a sent packet never installs an address.
 
 The supported API provides register/snapshot/expire/provider retirement/source retirement, effective-set add/removes, scoped manual/AUTO/STUN/UPnP observations, and IPv4 reversal plans/notifications. Actual OS enumeration, Resolver DNS, UDP transactions, IGD/UPnP, helper processes, service/client MQ, PROGRAM/foreground, and NAT-auto orchestration live in gnunet-nat-host, gnunet-nat-client-host, gnunet-nat-test-host and gnunet-nat-helper-host, with separate true IO receipts. The pure endpoint plausibility predicate compares full Internet endpoints; a native client must retain raw native bytes to reproduce C GNUNET_NAT_test_address's exact sockaddr memcmp including padding.
 

@@ -22,12 +22,12 @@ pub use listener::{
     Decision, Incoming, ListenProgress, Listener, ListenerLoss, RejectFailure, RejectId,
 };
 pub use prepared::{CopyTicket, Prepared};
-pub use result::ResultValue;
+pub use result::{ElementOwned, ResultValue};
 pub use session::TransportLoss;
 pub use set::{CommitFailure, IterCancelDisposition, Set};
 pub use types::{
-    Cause, CopyId, ElementOwned, Epoch, Error, IterationId, Limits, LossOrigin, MutationId,
-    OperationId, OperationType, ResultMode, Status,
+    Cause, CopyId, Epoch, Error, IterationId, Limits, LossOrigin, MutationId, OperationId,
+    OperationType, ResultMode, Status,
 };
 fn encode(request: gnunet_wire::official::set::ClientRequest<'_>) -> Result<Vec<u8>, Error> {
     let size = request.encoded_len()?;

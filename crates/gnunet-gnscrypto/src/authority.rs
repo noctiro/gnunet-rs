@@ -2,7 +2,7 @@
 
 #[cfg(feature = "alloc")]
 use super::LabelBuf;
-use super::{Block, Label, LabelStorage, Material, VerifiedBlock, VerifiedStorage};
+use super::{Block, Label, LabelStorage};
 use gnunet_crypto::{gns, hash512};
 use gnunet_gnsrecord::ZoneKey;
 use gnunet_types::Error;
@@ -112,21 +112,25 @@ impl<'label> PreparedAuthority<'label> {
         hash512(&self.signer)
     }
 
-    /// Check this exact authority and the signature before allowing record opening.
-    ///
-    /// # Errors
-    /// Refuses an incorrect key type, signer or signature.
-    pub fn verify<'block>(&self, block: Block<'block>) -> Result<VerifiedBlock<'block>, Error> {
-        Ok(VerifiedBlock {
-            storage: VerifiedStorage::Borrowed(block),
-            material: self.verify_bound(block)?,
-        })
+    /// Original public zone used to derive the signing key.
+    #[must_use]
+    pub const fn zone(&self) -> ZoneKey {
+        self.zone
     }
 
-    pub(super) fn verify_bound(&self, block: Block<'_>) -> Result<Material, Error> {
+    /// Normalized label used to derive the signing key.
+    #[must_use]
+    pub const fn label(&self) -> Label<'label> {
+        self.label
+    }
+
+    /// Verify the expected signing key and signature without deriving payload keys.
+    ///
+    /// # Errors
+    /// Rejects an incorrect zone type, derived key or signature.
+    pub fn verify_signature(&self, block: Block<'_>) -> Result<(), Error> {
         self.check_binding(block)?;
-        block.verify_signature()?;
-        self.material(block.expiration()?)
+        block.verify_signature()
     }
 
     pub(super) fn check_binding(&self, block: Block<'_>) -> Result<(), Error> {
@@ -134,10 +138,6 @@ impl<'label> PreparedAuthority<'label> {
             return Err(Error::Authentication);
         }
         Ok(())
-    }
-
-    pub(super) fn material(&self, expiration: u64) -> Result<Material, Error> {
-        Material::derive(self.zone, self.label, expiration)
     }
 }
 

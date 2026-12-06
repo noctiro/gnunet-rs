@@ -60,10 +60,6 @@ fn limits(packet: usize, payload: usize) -> Limits {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Reject insufficient output capacity before any modeled VPN effect is observable"
-)]
 fn insufficient_reply_capacity_is_refused_before_vpn_allocation_work() -> Result<(), Error> {
     let packet = response();
     let instance = Instance::new();
@@ -107,10 +103,6 @@ fn transformed_reply_must_fit_the_original_source_before_allocating() -> Result<
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact-capacity dual-stack transformation keeps original jobs, bytes and callback identity"
-)]
 fn exact_reserved_capacity_completes_all_sections_and_releases_on_original_write()
 -> Result<(), Error> {
     let packet = response();
@@ -224,10 +216,6 @@ fn translated(address: Address) -> Address {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Compression into rewritten RDATA must drop before any answer can be queued"
-)]
 fn a_compression_alias_cannot_skip_final_output_validation() -> Result<(), Error> {
     let mut packet = vec![
         0x12, 0x34, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 1, 0, 1,
@@ -262,10 +250,6 @@ fn a_compression_alias_cannot_skip_final_output_validation() -> Result<(), Error
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Source replacement must retire old allocation authority while releasing its reserved memory"
-)]
 fn source_replacement_reuses_storage_without_reusing_old_allocation_authority() -> Result<(), Error>
 {
     let packet = response();

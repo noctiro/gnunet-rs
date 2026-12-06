@@ -1,9 +1,5 @@
 //! Official semantic, authority, resource and malformed-input boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible boundary tests assert complete refusal and independent C semantics."
-)]
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_hello::{
     AbsoluteTime, AddAddress, Hello, HelloBuilder, Limits, SignatureCoverage, SignatureProfile,
     address_to_prefix, default_expiration, message_expiration,

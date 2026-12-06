@@ -39,7 +39,7 @@ impl Operation for Query {
     }
 }
 
-impl Provider for Gated {
+impl crate::Provider for Gated {
     type Operation = Query;
 
     fn start(&mut self, effect: &EffectKind, _: Bounds) -> Result<Query, Fault> {
@@ -63,6 +63,14 @@ impl Provider for Gated {
 
     fn is_closed(&self) -> bool {
         true
+    }
+}
+
+impl crate::RefreshProvider for Gated {
+    type RefreshOperation = Query;
+
+    fn start_refresh(&mut self, _: crate::RefreshEffect<'_>, _: Bounds) -> Result<Query, Fault> {
+        Err(Fault::Unavailable)
     }
 }
 
@@ -97,10 +105,6 @@ async fn send_lookup(socket: &mut TcpStream, wire: WireId) -> Result<usize, Erro
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check real client ownership and the order of credit release"
-)]
 fn held_frames_resume_after_the_original_reply_releases_credit()
 -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {

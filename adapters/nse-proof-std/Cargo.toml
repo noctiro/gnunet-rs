@@ -1,0 +1,15 @@
+[package]
+name = "gnunet-nse-proof-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gnunet-native.workspace = true
+
+[dev-dependencies]
+gnunet-test-fixtures.workspace = true
+
+[lints]
+workspace = true

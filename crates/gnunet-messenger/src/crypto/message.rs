@@ -2,7 +2,6 @@
 //! XChaCha20Poly1305 SECRET. Plaintext stays in caller-selected erased storage.
 use super::{AeadKey, EcdhePublic, EcdheSecret, Entropy, Error, group::HPKE_INFO, signature};
 use crate::{SensitiveBuffer, wire};
-use gnunet_crypto::hash512;
 use gnunet_session_crypto::{aead, hpke};
 use gnunet_types::Error as Fault;
 use subtle::ConstantTimeEq;
@@ -14,6 +13,9 @@ use wire::{
     padding,
     profile::Profile,
 };
+mod seal;
+pub use seal::{PrivateSeal, SecretSeal};
+
 /// Exact official PRIVATE/transcript eligibility: INVITE/TEXT/FILE/TICKET/
 /// TRANSCRIPT/TAG/TALK. Service kinds and nested PRIVATE/SECRET are excluded by
 /// is_service_message; epoch SECRET wrapping has its own caller state policy.
@@ -42,131 +44,30 @@ fn outer_fits(body_len: usize) -> Result<(), Error> {
     }
     Ok(())
 }
-fn short_size(body: Body<'_>, profile: Profile, overhead: usize) -> Result<(usize, usize), Error> {
-    let plain = envelope::SHORT_PREFIX
-        .checked_add(body.encoded_len(profile)?)
-        .ok_or(Fault::Overflow)?;
-    let packet = padding::rounded_length(plain, overhead, profile)?;
-    Ok((plain, packet.checked_sub(overhead).ok_or(Fault::Overflow)?))
-}
-// Padding bytes are written directly into the caller's erased plaintext owner,
-// avoiding a second padding-sized scratch allocation. The exact marker/count
-// and rounding come from the same explicit wire profile/length functions.
-fn padded_short(
-    body: Body<'_>,
-    profiles: ShortProfiles,
-    overhead: usize,
-    output: &mut [u8],
-    entropy: &mut impl Entropy,
-) -> Result<usize, Error> {
-    let (unpadded, total) = short_size(body, profiles.body, overhead)?;
-    if output.len() < total {
-        return Err(Fault::Capacity.into());
-    }
-    let count = total.checked_sub(unpadded).ok_or(Fault::Overflow)?;
-    if count < padding::MIN_PADDING {
-        return Err(Fault::InvalidInput.into());
-    }
-    let footer = profiles
-        .padding
-        .endian
-        .write_u16(u16::try_from(count).map_err(|_| Fault::TooLarge)?);
-    let result = (|| {
-        wire::message::encode_short(
-            &[0; 64],
-            body,
-            profiles.body,
-            padding::Encode::Absent,
-            output,
-        )?;
-        output[unpadded] = 0;
-        if count > padding::MIN_PADDING {
-            entropy
-                .fill(&mut output[unpadded + 1..total - 2])
-                .map_err(|_| Fault::Entropy)?;
-        }
-        output[total - 2..total].copy_from_slice(&footer);
-        let digest = hash512(&output[64..total]);
-        output[..64].copy_from_slice(&digest);
-        Ok(total)
-    })();
-    if result.is_err() {
-        gnunet_crypto::erase(&mut output[..total]);
-    }
-    result
-}
 impl<const N: usize> SensitiveBuffer<N> {
-    /// Actually hash/pad/encrypt an eligible original body into a PRIVATE
-    /// ciphertext-only body. Explicit scratch holds only the short plaintext and
-    /// is erased on success/failure. Select both capacities from caller budgets.
-    /// The returned bytes need an actual outer signature and room admission.
-    pub fn seal_private<const M: usize>(
+    /// Hash and pad an eligible short message, then seal it in place into a
+    /// PRIVATE body. An admitted failure erases the buffer. The resulting
+    /// ciphertext still needs an outer signature and room admission.
+    pub fn seal_private(
         &mut self,
         recipient: EcdhePublic,
         body: Body<'_>,
         profile: Profile,
-        scratch: &mut SensitiveBuffer<M>,
         entropy: &mut impl Entropy,
     ) -> Result<(), Error> {
-        self.seal_private_profiled(
-            recipient,
-            body,
-            ShortProfiles::same(profile),
-            scratch,
-            entropy,
-        )
+        self.seal_private_profiled(recipient, body, ShortProfiles::same(profile), entropy)
     }
     /// Seal the real original short using explicit body and padding encoders.
     /// This does not normalize an existing signed body or reuse a relay footer.
-    pub fn seal_private_profiled<const M: usize>(
+    pub fn seal_private_profiled(
         &mut self,
         recipient: EcdhePublic,
         body: Body<'_>,
         profiles: ShortProfiles,
-        scratch: &mut SensitiveBuffer<M>,
         entropy: &mut impl Entropy,
     ) -> Result<(), Error> {
-        profiles.validate()?;
-        if !permits_private(body.kind()) {
-            return Err(Fault::InvalidInput.into());
-        }
-        let (_, plain) = short_size(body, profiles.body, wire::keys::HPKE_OVERHEAD)?;
-        let total = plain
-            .checked_add(wire::keys::HPKE_OVERHEAD)
-            .ok_or(Fault::Overflow)?;
-        outer_fits(total)?;
-        if plain > M || total > N {
-            return Err(Fault::Capacity.into());
-        }
-        self.clear();
-        scratch.clear();
-        let result = (|| {
-            scratch.len = padded_short(
-                body,
-                profiles,
-                wire::keys::HPKE_OVERHEAD,
-                &mut *scratch.bytes,
-                entropy,
-            )?;
-            let lengths = hpke::seal_oneshot(
-                recipient,
-                HPKE_INFO,
-                &[],
-                scratch.expose(),
-                &mut *self.bytes,
-                entropy,
-            )?;
-            if lengths.total_written != total {
-                return Err(Fault::Conflict.into());
-            }
-            self.len = total;
-            Ok(())
-        })();
-        scratch.clear();
-        if result.is_err() {
-            self.clear();
-        }
-        result
+        let seal = PrivateSeal::new(recipient, body, profiles)?;
+        self.replace_exact(seal.encoded_len(), |output| seal.encode(output, entropy))
     }
     /// Authenticate/decrypt exact official PRIVATE with info="messenger" and
     /// empty AAD, then check the carried short hash before releasing a view.
@@ -200,80 +101,42 @@ impl<const N: usize> SensitiveBuffer<N> {
         if n < envelope::SHORT_PREFIX {
             return Err(Fault::Truncated.into());
         }
-        if n > N {
-            return Err(Fault::Capacity.into());
-        }
-        self.clear();
-        let result = hpke::open_oneshot(recipient, HPKE_INFO, &[], data.expose(), &mut *self.bytes);
-        let written = match result {
-            Ok(n) => n,
-            Err(error) => {
-                self.clear();
-                return Err(error.into());
-            }
-        };
-        self.finish_open(written, body_profile, padding_profile)
+        self.open_short(n, body_profile, padding_profile, |output| {
+            Ok(hpke::open_oneshot(
+                recipient,
+                HPKE_INFO,
+                &[],
+                data.expose(),
+                output,
+            )?)
+        })
     }
     /// Actually hash/pad/encrypt one body into the complete raw SECRET body:
     /// identifier32/nonce24/mac16/ciphertext. New nonce and filler come only from
-    /// the caller's entropy. State must authorize the selected epoch identifier.
-    pub fn seal_secret<const M: usize>(
+    /// the caller's entropy. Padding and encryption reuse the output buffer.
+    /// State must authorize the selected epoch identifier.
+    pub fn seal_secret(
         &mut self,
         identifier: &[u8; 32],
         key: &AeadKey,
         body: Body<'_>,
         profile: Profile,
-        scratch: &mut SensitiveBuffer<M>,
         entropy: &mut impl Entropy,
     ) -> Result<(), Error> {
-        self.seal_secret_profiled(
-            identifier,
-            key,
-            body,
-            ShortProfiles::same(profile),
-            scratch,
-            entropy,
-        )
+        self.seal_secret_profiled(identifier, key, body, ShortProfiles::same(profile), entropy)
     }
     /// Seal the real original short using explicit body and padding encoders.
     /// This does not normalize an existing signed body or reuse a relay footer.
-    pub fn seal_secret_profiled<const M: usize>(
+    pub fn seal_secret_profiled(
         &mut self,
         identifier: &[u8; 32],
         key: &AeadKey,
         body: Body<'_>,
         profiles: ShortProfiles,
-        scratch: &mut SensitiveBuffer<M>,
         entropy: &mut impl Entropy,
     ) -> Result<(), Error> {
-        profiles.validate()?;
-        let (_, plain) = short_size(body, profiles.body, 0)?;
-        let total = plain.checked_add(72).ok_or(Fault::Overflow)?;
-        u16::try_from(total).map_err(|_| Fault::TooLarge)?;
-        outer_fits(total)?;
-        if plain > M || total > N {
-            return Err(Fault::Capacity.into());
-        }
-        self.clear();
-        scratch.clear();
-        let result = (|| {
-            let mut nonce = [0; 24];
-            entropy.fill(&mut nonce).map_err(|_| Fault::Entropy)?;
-            scratch.len = padded_short(body, profiles, 0, &mut *scratch.bytes, entropy)?;
-            self.bytes[72..total].copy_from_slice(scratch.expose());
-            let mac =
-                aead::xchacha20poly1305_seal(&key.0, &nonce, &[], &mut self.bytes[72..total])?;
-            self.bytes[..32].copy_from_slice(identifier);
-            self.bytes[32..56].copy_from_slice(&nonce);
-            self.bytes[56..72].copy_from_slice(&mac);
-            self.len = total;
-            Ok(())
-        })();
-        scratch.clear();
-        if result.is_err() {
-            self.clear();
-        }
-        result
+        let seal = SecretSeal::new(identifier, key, body, profiles)?;
+        self.replace_exact(seal.encoded_len(), |output| seal.encode(output, entropy))
     }
     /// Check the original expected epoch identifier, actual AEAD tag and carried
     /// short hash before publishing decrypted fields. Empty AAD follows C; the
@@ -314,41 +177,35 @@ impl<const N: usize> SensitiveBuffer<N> {
         if !bool::from(identifier.ct_eq(expected_identifier)) {
             return Err(Fault::Authentication.into());
         }
-        if data.len() > N {
-            return Err(Fault::Capacity.into());
-        }
-        self.clear();
-        self.bytes[..data.len()].copy_from_slice(data.expose());
-        if let Err(error) =
-            aead::xchacha20poly1305_open(&key.0, nonce, &[], &mut self.bytes[..data.len()], mac)
-        {
-            self.clear();
-            return Err(error.into());
-        }
-        self.finish_open(data.len(), body_profile, padding_profile)
+        self.open_short(data.len(), body_profile, padding_profile, |output| {
+            let payload = aead::Payload::separate(data.expose(), output)?;
+            Ok(aead::open_xchacha(&key.0, nonce, &[], payload, mac)?.len())
+        })
     }
     // Validate once without returning a borrow, allowing error erasure. The
     // final cheap body view is reparsed without a second SHA512/ciphertext copy.
     // Both actual encrypted producers always pad their short payload; require
     // that footer rather than ambiguously guessing an unpadded binary suffix.
-    fn finish_open(
+    fn open_short(
         &mut self,
-        n: usize,
+        len: usize,
         body_profile: Profile,
         padding_profile: Profile,
+        open: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
     ) -> Result<signature::HashCheckedShort<'_>, Error> {
-        let result = signature::decode_short_with_profiles(
-            &self.bytes[..n],
-            body_profile,
-            padding_profile,
-            padding::Decode::Required,
-        )
-        .map(|_| ());
-        if let Err(error) = result {
-            self.clear();
-            return Err(error);
-        }
-        self.len = n;
+        self.replace_exact(len, |output| -> Result<_, Error> {
+            let written = open(output)?;
+            if written != output.len() {
+                return Err(Fault::Conflict.into());
+            }
+            signature::decode_short_with_profiles(
+                output,
+                body_profile,
+                padding_profile,
+                padding::Decode::Required,
+            )?;
+            Ok(written)
+        })?;
         let short = Short::decode_with_profiles(
             self.expose(),
             body_profile,
@@ -370,35 +227,20 @@ impl<const N: usize> SensitiveBuffer<N> {
         if !permits_private(body.kind()) {
             return Err(Fault::InvalidInput.into());
         }
-        let short = envelope::SHORT_PREFIX
-            .checked_add(body.encoded_len(profile)?)
-            .ok_or(Fault::Overflow)?;
-        let n = 100usize.checked_add(short).ok_or(Fault::Overflow)?;
-        u16::try_from(n).map_err(|_| Fault::TooLarge)?;
-        outer_fits(n)?;
-        if n > N {
-            return Err(Fault::Capacity.into());
-        }
-        self.clear();
-        let result = (|| {
-            wire::message::encode_short(
-                &[0; 64],
-                body,
-                profile,
-                padding::Encode::Absent,
-                &mut self.bytes[100..n],
-            )?;
-            let digest = hash512(&self.bytes[164..n]);
-            self.bytes[100..164].copy_from_slice(&digest);
-            self.bytes[..64].copy_from_slice(original_hash);
-            self.bytes[64..100].copy_from_slice(recipient.as_bytes());
-            self.len = n;
-            Ok(())
-        })();
-        if result.is_err() {
-            self.clear();
-        }
-        result
+        let pad = padding::Encode::Absent;
+        let short_len = wire::message::short_encoded_len(body, profile, pad)?;
+        let recipient_key = recipient.as_bytes();
+        let prefix_len = original_hash.len() + recipient_key.len();
+        let len = prefix_len.checked_add(short_len).ok_or(Fault::Overflow)?;
+        outer_fits(len)?;
+        self.replace_exact(len, |output| {
+            let (prefix, short) = output.split_at_mut(prefix_len);
+            let written = signature::encode_hashed_short(body, profile, pad, short)?;
+            let (hash, key) = prefix.split_at_mut(original_hash.len());
+            hash.copy_from_slice(original_hash);
+            key.copy_from_slice(recipient_key);
+            Ok(prefix_len + written)
+        })
     }
 }
 /// Read the actual TRANSCRIPT short payload with real hash verification. It is
@@ -421,3 +263,6 @@ pub fn private_body<const N: usize>(owner: &SensitiveBuffer<N>) -> Body<'_> {
         data: SensitiveBytes::new(owner.expose()),
     }
 }
+
+#[cfg(test)]
+mod tests;

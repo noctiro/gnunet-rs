@@ -2,15 +2,16 @@
 //! results; dedicated monitor credit never shares its rid-less MQ with stores.
 use crate::{Core, Error, Fault, HelloFrame, Job};
 use gnunet_client_host::EndpointSource;
-use gnunet_peerstore_client_host as ps;
+use gnunet_peerstore_client_host::{
+    self as ps,
+    ipc::{HELLO_KEY, HELLO_SUBSYSTEM},
+};
 use std::{
     future::Future,
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::time::Instant;
-const SUBSYSTEM: &[u8] = b"peerstore";
-const KEY: &[u8] = b"peerstore-peer-hello-uri";
 /// Exact hello-add terminal outcome. Local writes are never named stored.
 #[derive(Clone, Copy, Debug)]
 pub enum AddStatus {
@@ -233,8 +234,8 @@ impl<'id> Port<'id> {
             self.monitor_op = Some(self.monitor.monitor(
                 ps::Filter {
                     peer: None,
-                    subsystem: Some(SUBSYSTEM),
-                    key: Some(KEY),
+                    subsystem: Some(HELLO_SUBSYSTEM),
+                    key: Some(HELLO_KEY),
                 },
                 true,
                 until,
@@ -256,8 +257,8 @@ impl<'id> Port<'id> {
         let scan = match self.general.iterate(
             ps::Filter {
                 peer: Some(frame.peer()),
-                subsystem: Some(SUBSYSTEM),
-                key: Some(KEY),
+                subsystem: Some(HELLO_SUBSYSTEM),
+                key: Some(HELLO_KEY),
             },
             until,
         ) {
@@ -382,8 +383,8 @@ impl<'id> Port<'id> {
                     ps::Record {
                         peer: add.frame.peer(),
                         expiry: add.frame.expires(),
-                        subsystem: Some(SUBSYSTEM),
-                        key: Some(KEY),
+                        subsystem: Some(HELLO_SUBSYSTEM),
+                        key: Some(HELLO_KEY),
                         value: add.frame.bytes(),
                     },
                     1,
@@ -434,8 +435,8 @@ impl<'id> Port<'id> {
                 }
                 let stored = record.record()?.record;
                 if stored.peer != add.frame.peer()
-                    || stored.subsystem != Some(SUBSYSTEM)
-                    || stored.key != Some(KEY)
+                    || stored.subsystem != Some(HELLO_SUBSYSTEM)
+                    || stored.key != Some(HELLO_KEY)
                 {
                     return Err(Fault::Malformed.into());
                 }
@@ -556,7 +557,7 @@ impl<'id> Port<'id> {
                     return Err(Fault::Stale.into());
                 }
                 let stored = record.record()?.record;
-                if stored.subsystem != Some(SUBSYSTEM) || stored.key != Some(KEY) {
+                if stored.subsystem != Some(HELLO_SUBSYSTEM) || stored.key != Some(HELLO_KEY) {
                     return Err(Fault::Malformed.into());
                 }
                 if stored.value.is_empty() {

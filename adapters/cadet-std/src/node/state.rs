@@ -7,16 +7,13 @@ use gnunet_cadet::{
     peer::{self, ChannelOwner},
     service as app,
     tunnel::{
-        context,
+        RatchetOnSend, context,
         controller::{self, Controller, QueuedControl},
         identity_dh,
     },
 };
-use gnunet_crypto::Entropy;
-use gnunet_types::{Error as ProtocolError, MonoInstant};
-use gnunet_wire::official::cadet_peer::{
-    ChannelMessage, ENCRYPTED_PREFIX, KX_AUTH_LEN, MAC_LEN, PathPeers, PeerMessage,
-};
+use gnunet_types::{Entropy, Error as ProtocolError, MonoInstant};
+use gnunet_wire::official::cadet_peer::{ChannelMessage, KX_AUTH_LEN, PathPeers, PeerMessage};
 use std::{num::NonZeroU64, time::Duration};
 use tokio::time::Instant;
 
@@ -62,9 +59,81 @@ pub(super) struct Tunnel<'node, 'store, 'book> {
     pub(super) closing: bool,
 }
 
-impl Tunnel<'_, '_, '_> {
+struct RatchetPlan<'node> {
+    generation: Option<controller::Generation<'node>>,
+    next: MonoInstant,
+    policy: RatchetOnSend,
+    pending: bool,
+}
+
+impl<'node> Tunnel<'node, '_, '_> {
     fn idle_deadline(&self, idle_micros: u64) -> Option<MonoInstant> {
         self.used.0.checked_add(idle_micros).map(MonoInstant)
+    }
+    fn plan_ratchet(
+        &self,
+        limits: Limits,
+        now: MonoInstant,
+    ) -> Result<RatchetPlan<'node>, ProtocolError> {
+        let next = MonoInstant(
+            now.0
+                .checked_add(limits.ratchet_micros)
+                .ok_or(ProtocolError::Overflow)?,
+        );
+        let owner = self.owner.as_ref().ok_or(ProtocolError::NotReady)?;
+        let generation = owner.snapshot().confirmed;
+        let same_generation = generation == self.ratchet_generation;
+        let crypto = owner.crypto_snapshot();
+        let request = crypto.is_some_and(|snapshot| {
+            snapshot.ratchet_allowed
+                && !snapshot.ratchet_pending
+                && (snapshot.sent.saturating_add(1) >= limits.ratchet_messages
+                    || (same_generation && now >= self.ratchet_at))
+        });
+        Ok(RatchetPlan {
+            generation,
+            next,
+            policy: if request {
+                RatchetOnSend::IfAllowed
+            } else {
+                RatchetOnSend::IfPending
+            },
+            pending: crypto.is_some_and(|snapshot| snapshot.ratchet_pending),
+        })
+    }
+
+    fn initialize_ratchet(&mut self, plan: &RatchetPlan<'node>) {
+        if plan.generation.is_some() && self.ratchet_generation != plan.generation {
+            self.ratchet_generation = plan.generation;
+            self.ratchet_at = plan.next;
+        }
+    }
+
+    fn prepare_ratchet(
+        &mut self,
+        limits: Limits,
+        now: MonoInstant,
+    ) -> Result<RatchetPlan<'node>, ProtocolError> {
+        let plan = self.plan_ratchet(limits, now)?;
+        self.initialize_ratchet(&plan);
+        if plan.policy == RatchetOnSend::IfAllowed {
+            let owner = self.owner.as_mut().ok_or(ProtocolError::NotReady)?;
+            owner.request_ratchet(owner.scope())?;
+        }
+        Ok(plan)
+    }
+
+    fn ratchet_sealed(&mut self, plan: RatchetPlan<'node>) {
+        self.initialize_ratchet(&plan);
+        if (plan.pending || plan.policy == RatchetOnSend::IfAllowed)
+            && self
+                .owner
+                .as_ref()
+                .and_then(Controller::crypto_snapshot)
+                .is_some_and(|snapshot| !snapshot.ratchet_pending)
+        {
+            self.ratchet_at = plan.next;
+        }
     }
 }
 
@@ -180,7 +249,6 @@ pub(super) struct State<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'stor
     pub(super) monotime_notice: bool,
     pub(super) monotime_needed: bool,
     plaintext: &'store mut [u8],
-    outgoing_plaintext: &'store mut [u8],
     held: Option<Held<'book>>,
     pub(super) entropy: E,
     pub(super) source: identity_dh::Source<'node>,
@@ -263,7 +331,6 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             monotime_notice: false,
             monotime_needed: false,
             plaintext: storage.plaintext,
-            outgoing_plaintext: storage.outgoing_plaintext,
             held: None,
             entropy,
             source,
@@ -356,12 +423,12 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         self.report.tunnels = self.report.tunnels.saturating_add(1);
         Ok(index)
     }
-    fn ensure_route<const P: usize>(
+    fn open_route<const P: usize>(
         &mut self,
         index: usize,
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<Option<connection::Route<'book>>, ProtocolError> {
         let peer = self.tunnels[index]
             .peer
             .ok_or(ProtocolError::StaleGeneration)?;
@@ -395,52 +462,51 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             if path[count - 1] != peer {
                 return Err(ProtocolError::Authentication);
             }
-            return self.ensure_path(index, book, &path[..count], now, None);
+            return self.open_path(index, book, &path[..count], now, None);
         }
         if book.select(peer).is_some() {
-            return Ok(true);
+            return Ok(None);
         }
         if self.tunnels[index].route.is_some_and(|route| {
             book.route_info(route)
                 .is_ok_and(|info| info.phase != connection::Phase::Retired)
         }) {
-            return Ok(false);
+            return Ok(None);
         }
         if book.current_neighbor(peer).is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         let path = [self.server.local_peer(), peer];
-        self.ensure_path(index, book, &path, now, None)
+        self.open_path(index, book, &path, now, None)
     }
-    fn ensure_path<const P: usize>(
+    fn open_path<const P: usize>(
         &mut self,
         index: usize,
         book: &mut Book<'book, '_, '_, P>,
         path: &[[u8; 32]],
         now: MonoInstant,
         deadline: Option<MonoInstant>,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<Option<connection::Route<'book>>, ProtocolError> {
         let peer = self.tunnels[index]
             .peer
             .ok_or(ProtocolError::StaleGeneration)?;
         self.refresh_reset(index)?;
         let requested_reset = self.tunnels[index].reset.pending();
         if !requested_reset && book.select(peer).is_some() {
-            return Ok(true);
+            return Ok(None);
         }
         let previous_route = match self.tunnels[index].reset {
             SignedReset::Opening { route, .. } => Some(route),
             SignedReset::Needed { .. } => None,
             SignedReset::Idle => self.tunnels[index].route,
         };
-        if previous_route.is_some_and(|r| {
-            book.route_info(r)
-                .is_ok_and(|i| i.phase != connection::Phase::Retired)
-        }) {
-            return Ok(false);
-        }
-        if requested_reset && book.available_routes() == 0 {
-            return Ok(false);
+        if book.available_routes() == 0
+            || previous_route.is_some_and(|r| {
+                book.route_info(r)
+                    .is_ok_and(|i| i.phase != connection::Phase::Retired)
+            })
+        {
+            return Ok(None);
         }
         let owner = self.tunnels[index]
             .owner
@@ -450,11 +516,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             requested_reset || owner.scope().local() > peer && owner.snapshot().confirmed.is_none();
         let sign_slot = if reset {
             let Some(slot) = self.signs.iter().position(Option::is_none) else {
-                return if requested_reset {
-                    Ok(false)
-                } else {
-                    Err(ProtocolError::Capacity)
-                };
+                return Ok(None);
             };
             Some(slot)
         } else {
@@ -466,7 +528,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                     self.monotime_notice = true;
                     self.monotime_needed = true;
                 }
-                return Ok(false);
+                return Ok(None);
             };
             match range.take_next() {
                 Ok(value) => connection::Authentication::Monotime(value),
@@ -476,7 +538,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                         self.monotime_notice = true;
                         self.monotime_needed = true;
                     }
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         } else {
@@ -491,13 +553,19 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                     .ok_or(ProtocolError::Overflow)?,
             ),
         };
-        let opened = book.open_with_deadline(
+        let opened = match book.open_with_deadline(
             PathPeers::new(path),
             cid,
             authentication,
             now,
             Some(expires),
-        )?;
+        ) {
+            Ok(opened) => opened,
+            // No route was published. The open or repair keeps its deadline
+            // while waiting for a CREATE slot or a live hop.
+            Err(ProtocolError::Capacity | ProtocolError::NotReady) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         self.tunnels[index].route = Some(opened.route);
         if requested_reset {
             let previous = match self.tunnels[index].reset {
@@ -514,7 +582,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         if let (Some(slot), Some(request)) = (sign_slot, opened.sign) {
             self.signs[slot] = Some(Signing { request, expires });
         }
-        Ok(false)
+        Ok(Some(opened.route))
     }
     fn drive_initial(&mut self, index: usize, now: MonoInstant) -> Result<(), ProtocolError> {
         let owner = self.tunnels[index]
@@ -599,46 +667,6 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         self.tunnels[number.tunnel].used = now;
         self.report.channels = self.report.channels.saturating_add(1);
     }
-    fn prepare_ratchet(
-        &mut self,
-        index: usize,
-        now: MonoInstant,
-    ) -> Result<MonoInstant, ProtocolError> {
-        let next = MonoInstant(
-            now.0
-                .checked_add(self.limits.ratchet_micros)
-                .ok_or(ProtocolError::Overflow)?,
-        );
-        let tunnel = &mut self.tunnels[index];
-        let owner = tunnel.owner.as_mut().ok_or(ProtocolError::NotReady)?;
-        let Some(generation) = owner.snapshot().confirmed else {
-            return Ok(next);
-        };
-        if tunnel.ratchet_generation != Some(generation) {
-            tunnel.ratchet_generation = Some(generation);
-            tunnel.ratchet_at = next;
-        }
-        if let Some(snapshot) = owner.crypto_snapshot()
-            && snapshot.ratchet_allowed
-            && !snapshot.ratchet_pending
-            && (snapshot.sent.saturating_add(1) >= self.limits.ratchet_messages
-                || now >= tunnel.ratchet_at)
-        {
-            owner.request_ratchet(owner.scope())?;
-        }
-        Ok(next)
-    }
-    fn ratchet_sealed(&mut self, index: usize, was_pending: bool, next: MonoInstant) {
-        if was_pending
-            && self.tunnels[index]
-                .owner
-                .as_ref()
-                .and_then(|o| o.crypto_snapshot())
-                .is_some_and(|s| !s.ratchet_pending)
-        {
-            self.tunnels[index].ratchet_at = next;
-        }
-    }
     fn queue_rejection<const P: usize>(
         &mut self,
         number: Number,
@@ -651,13 +679,12 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             .position(Option::is_none)
             .ok_or(ProtocolError::Capacity)?;
         let tunnel = number.tunnel;
-        let next_ratchet = self.prepare_ratchet(tunnel, now)?;
+        let plan = self.tunnels[tunnel].prepare_ratchet(self.limits, now)?;
         let owner = self.tunnels[tunnel]
             .owner
             .as_mut()
             .filter(|owner| owner.scope().allocation() == number.allocation)
             .ok_or(ProtocolError::StaleGeneration)?;
-        let ratchet = owner.crypto_snapshot().is_some_and(|s| s.ratchet_pending);
         self.ctns.begin_rejection(number)?;
         let frame =
             match owner.reject_channel(owner.scope(), number.wire, book, now, &mut self.entropy) {
@@ -667,7 +694,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                     return Err(error);
                 }
             };
-        self.ratchet_sealed(tunnel, ratchet, next_ratchet);
+        self.tunnels[tunnel].ratchet_sealed(plan);
         self.pending[slot] = Some(Pending {
             effect: Effect::Rejection { number, frame },
             started: false,
@@ -1034,7 +1061,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         self.install_channel(slot, number, owner, endpoint, now);
         self.ctns.insert_channel(number, slot, Direction::Outgoing);
         self.drive_initial(number.tunnel, now)?;
-        let _ready = self.ensure_route(number.tunnel, book, now)?;
+        let _opened = self.open_route(number.tunnel, book, now)?;
         Ok(true)
     }
     fn application(&mut self, now: MonoInstant) -> Result<bool, ProtocolError> {
@@ -1285,8 +1312,8 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             return Ok(false);
         }
         let number = channel.number.ok_or(ProtocolError::StaleGeneration)?;
-        let tunnel = number.tunnel;
-        let Some(controller) = self.tunnels[tunnel].owner.as_ref() else {
+        let tunnel = &mut self.tunnels[number.tunnel];
+        let Some(controller) = tunnel.owner.as_ref() else {
             return Ok(false);
         };
         let scope = controller.scope();
@@ -1308,81 +1335,42 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             owner.tunnel_up(now)?;
             channel.crypto_epoch = Some(epoch);
         }
-        if !book.payload_capacity(
-            route,
-            super::channel_plaintext_bytes(self.limits.channel.payload_bytes)?
-                .checked_add(ENCRYPTED_PREFIX + MAC_LEN)
-                .ok_or(ProtocolError::Overflow)?,
-        )? {
-            return Ok(false);
-        }
         let Some(slot) = self.pending.iter().position(Option::is_none) else {
             return Ok(false);
         };
-        let next_ratchet = self.prepare_ratchet(tunnel, now)?;
-        let application = self.channels[index]
-            .endpoint
-            .as_ref()
-            .map(Endpoint::channel);
-        let owner = self.channels[index]
-            .owner
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?;
-        let plain = &mut *self.outgoing_plaintext;
-        let Some(prepared) = owner.prepare_next(now, plain)? else {
+        let Some(next) = owner.next_output(now)? else {
             return Ok(false);
         };
-        let attempt = prepared.attempt();
-        let used = prepared.bytes().len();
-        let kind = prepared.bytes().get(2..4).ok_or(ProtocolError::Malformed)?;
-        if let Some(application) = application
+        let header = next.header();
+        if !book.encrypted_capacity(route, header.size())? {
+            return Ok(false);
+        }
+        if let Some(application) = channel.endpoint.as_ref().map(Endpoint::channel)
             && self
                 .server
-                .consume_peer_drop(application, [kind[0], kind[1]])?
+                .consume_peer_drop(application, header.message_type())?
         {
-            // No cipher/nonce, Book frame, CORE prefix or peer ACK exists.
-            // Consume this original attempt only; reliable DATA/OPEN retains
-            // its existing payload/MID and bounded retry clock.
-            owner.settle(attempt, peer::Emission::Dropped, now)?;
-            plain[..used].fill(0);
+            next.discard_for_diagnostic()?;
             self.report.diagnostic_drops = self.report.diagnostic_drops.saturating_add(1);
             return Ok(true);
         }
-        let controller = self.tunnels[tunnel]
-            .owner
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?;
-        let ratchet = controller
-            .crypto_snapshot()
-            .is_some_and(|s| s.ratchet_pending);
-        let queued = match controller.queue_channel(
-            controller.scope(),
-            owner,
-            prepared,
-            book,
-            now,
-            &mut self.entropy,
-        ) {
-            Ok(s) => s,
-            Err(controller::RejectedChannel { reason, prepared }) => {
-                owner.discard_attempt(prepared.attempt())?;
-                plain[..used].fill(0);
-                return if matches!(
-                    reason,
-                    ProtocolError::NotReady | ProtocolError::WouldBlock | ProtocolError::Capacity
-                ) {
-                    Ok(false)
-                } else {
-                    Err(reason)
-                };
-            }
-        };
-        plain[..used].fill(0);
-        self.ratchet_sealed(tunnel, ratchet, next_ratchet);
+        let plan = tunnel.plan_ratchet(self.limits, now)?;
+        let controller = tunnel.owner.as_mut().ok_or(ProtocolError::NotReady)?;
+        let queued =
+            match controller.queue_channel(next, book, route, &mut self.entropy, plan.policy) {
+                Ok(queued) => queued,
+                Err(
+                    ProtocolError::NotReady | ProtocolError::WouldBlock | ProtocolError::Capacity,
+                ) => {
+                    return Ok(false);
+                }
+                Err(reason) => return Err(reason),
+            };
+        tunnel.ratchet_sealed(plan);
         self.pending[slot] = Some(Pending {
             effect: Effect::Channel {
                 slot: index,
-                attempt,
+                attempt: queued.attempt,
                 frame: queued.frame,
                 route: queued.route,
             },
@@ -1411,12 +1399,11 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         if !book.payload_capacity(route, KX_AUTH_LEN)? {
             return Ok(false);
         }
-        let next_ratchet = self.prepare_ratchet(index, now)?;
+        let plan = self.tunnels[index].prepare_ratchet(self.limits, now)?;
         let owner = self.tunnels[index]
             .owner
             .as_mut()
             .ok_or(ProtocolError::NotReady)?;
-        let ratchet = owner.crypto_snapshot().is_some_and(|s| s.ratchet_pending);
         let mut control = [0; KX_AUTH_LEN];
         let Some(prepared) =
             owner.prepare(owner.scope(), book, now, &mut control, &mut self.entropy)?
@@ -1447,7 +1434,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 return Err(reason);
             }
         };
-        self.ratchet_sealed(index, ratchet, next_ratchet);
+        self.tunnels[index].ratchet_sealed(plan);
         self.pending[slot] = Some(Pending {
             effect: Effect::Control {
                 tunnel: index,
@@ -1462,43 +1449,22 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         book: &Book<'book, '_, '_, P>,
         kind: crate::management::Kind,
     ) -> Result<crate::management::Snapshot, ProtocolError> {
-        let mut directory =
-            crate::management::Directory::new(self.server.local_peer(), self.limits.management)?;
-        for peer in book.known_neighbors() {
-            directory.path(&[peer])?;
-        }
-        for route in book.retained_routes() {
-            let info = book.route_info(route)?;
-            if info.phase == connection::Phase::Retired {
-                continue;
-            }
-            let path = book.route_peers(route)?;
-            if info.position > 0 {
-                let mut oriented = Vec::new();
-                oriented
-                    .try_reserve_exact(info.position)
-                    .map_err(|_| ProtocolError::Capacity)?;
-                oriented.extend(path[..info.position].iter().rev().copied());
-                directory.path(&oriented)?;
-            }
-            if info.position + 1 < path.len() {
-                directory.path(&path[info.position + 1..])?;
-            }
-            if let Some(peer) = info.expected_peer {
-                directory.connection(peer)?;
-            }
-        }
-        for (index, tunnel) in self.tunnels.iter().enumerate() {
-            if let Some(owner) = tunnel.owner.as_ref() {
-                let channels = self.ctns.endpoint_count(index);
-                directory.tunnel(
-                    owner.scope().peer(),
-                    u32::try_from(channels).map_err(|_| ProtocolError::Overflow)?,
-                    owner.management_state(),
-                )?;
-            }
-        }
-        directory.snapshot(kind)
+        use crate::management::{Directory, capture};
+
+        let directory = Directory::new(self.server.local_peer(), self.limits.management)?;
+        let tunnels = self
+            .tunnels
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tunnel)| {
+                let owner = tunnel.owner.as_ref()?;
+                Some(capture::Tunnel {
+                    peer: owner.scope().peer(),
+                    channels: self.ctns.endpoint_count(index),
+                    encryption: owner.management_state(),
+                })
+            });
+        capture::snapshot(book, directory, kind, tunnels)
     }
     pub(super) fn native_deferred(&mut self, frame: Frame<'book>) {
         if let Some(p) = self
@@ -1517,7 +1483,6 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         }
         self.clear_held();
         self.plaintext.fill(0);
-        self.outgoing_plaintext.fill(0);
         for slot in self.channel_slots.occupied_from(0) {
             let c = &mut self.channels[slot];
             c.closing = true;
@@ -1789,7 +1754,12 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                             .tick(scope, now)?;
                         if self.tunnels[i].reset.pending() || self.ctns.channel_count(i) != 0 {
                             self.drive_initial(i, now)?;
-                            let _ready = self.ensure_route(i, book, now)?;
+                            if self.open_route(i, book, now)?.is_some() {
+                                // Give the separately polled signer a turn even
+                                // if the new route has no frame ready for CORE.
+                                worked = true;
+                                break;
+                            }
                         }
                         if self.drive_repair(i, book, now)? {
                             worked = true;
@@ -1904,7 +1874,6 @@ impl<
         &mut self,
         _source: bridge::Source<'core, 'book>,
         event: connection::Event<'book, 'message>,
-        wire: &'message [u8],
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
     ) {
@@ -1953,8 +1922,7 @@ impl<
                                 self.fail(peer, None, ProtocolError::Capacity);
                                 return Ok(());
                             }
-                            let received =
-                                owner.open(owner.scope(), input, wire, self.plaintext)?;
+                            let received = owner.open(owner.scope(), input, self.plaintext)?;
                             let length = received.opened.bytes().len();
                             let allocation = received.opened.scope().allocation();
                             self.held = Some(Held {

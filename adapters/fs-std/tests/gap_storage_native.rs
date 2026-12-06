@@ -2,20 +2,19 @@
 //! CORE peer announcements are explicit pure fixtures; no remote replica,
 //! datastore backend, type6 worker or complete FS daemon acceptance is claimed.
 #![cfg(all(unix, feature = "server"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The single model asserts actual original Unix requests/replies, copied metadata, uncertain mutation retirement and no replay"
-)]
 use gnunet_datastore_host::{self as ds, EndpointSource, Outcome};
 use gnunet_fs::{
     content::encode_data,
     gap::{self, storage as pure},
 };
-use gnunet_fs_host::server::gap::storage::{Datastore, Driver, Failure, Terminal};
+use gnunet_fs_host::server::{
+    gap::storage::{Driver, Setup},
+    ports::maintenance_store::{Datastore, Failure, Terminal},
+};
 use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
 use gnunet_types::{Duration as Timeout, Error};
 use gnunet_wire::official::{
-    AbsoluteTime,
+    AbsoluteTime, RelativeTime,
     datastore::{Data, Request, Response, Status},
     fs::BlockType,
     fs_gap::Put,
@@ -86,6 +85,93 @@ async fn next(
         driver.poll(cx, now, &mut Entropy)
     })
     .await
+}
+
+#[test]
+fn gap_peer_control_needs_no_datastore_when_both_queues_are_disabled() -> Result<(), Failure> {
+    let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+    let mut gap_instance = gap::Instance::new();
+    let mut neighbors = [gap::NeighborSlot::default(); 2];
+    let mut route_bytes = [0; 256];
+    let mut routes = [gap::RouteSlot::new(&mut route_bytes)];
+    let mut paths = [gap::PathSlot::default(); 2];
+    let mut output = [0; 256];
+    let mut router = gap::Router::new(
+        &mut gap_instance,
+        &mut neighbors,
+        &mut routes,
+        &mut paths,
+        &mut output,
+        gap::Limits::default(),
+    )?;
+    let peer = router.attach([1; 32])?;
+    let mut storage_instance = pure::Instance::new();
+    let mut peers = [pure::PeerSlot::new(); 2];
+    let mut cache = [];
+    let mut migration = [];
+    let mut driver = Driver::new(
+        Setup {
+            instance: &mut storage_instance,
+            peers: &mut peers,
+            cache: &mut cache,
+            migration: &mut migration,
+            limits: pure::Limits {
+                caching: false,
+                pushing: false,
+                ..pure::Limits::default()
+            },
+            port: None,
+            resolver: None,
+        },
+        &clock,
+    )?;
+    driver.attach(peer, [1; 32])?;
+    let mut encrypted = [0; 128];
+    let content = encode_data(b"unsolicited block", &mut encrypted)?;
+    let mut incoming = [0; 256];
+    let n = Put {
+        block_type: BlockType::DBLOCK,
+        expiration: AbsoluteTime::NEVER,
+        block: content.bytes(),
+    }
+    .encode(&mut incoming)?;
+    let checked = gap::CheckedPut::decode(&incoming[..n])?;
+    driver.receive(
+        peer,
+        checked,
+        gap::CacheInterest {
+            priority: 0,
+            requested: true,
+        },
+        100,
+    )?;
+    assert!(driver.next_stop(100)?.is_none());
+    driver.receive(
+        peer,
+        checked,
+        gap::CacheInterest {
+            priority: 0,
+            requested: false,
+        },
+        101,
+    )?;
+    assert!(driver.report().first_rejected.is_none());
+    let stop = driver.next_stop(101)?.ok_or(Error::NotReady)?;
+    assert_eq!(stop.neighbor, peer);
+    assert_eq!(
+        stop.message.duration,
+        RelativeTime::from_micros(pure::Limits::default().busy_pause_us)
+    );
+    driver.stop_sent(stop.token, true)?;
+    assert!(
+        driver
+            .poll(&mut Context::from_waker(Waker::noop()), 102, &mut Entropy)
+            .is_pending()
+    );
+    driver.request_shutdown()?;
+    assert!(driver.quiesced());
+    driver.close(102)?;
+    Ok(())
 }
 
 #[test]
@@ -239,14 +325,18 @@ fn original_native_store_put_replication_and_exposed_loss_are_not_replayed() -> 
             pure::MigrationSlot::new(&mut selected_a),
             pure::MigrationSlot::new(&mut selected_b),
         ];
-        let owner = pure::Owner::new(
-            &mut storage_instance,
-            &mut peers,
-            &mut caches,
-            &mut selected,
-            pure::Limits::default(),
+        let mut driver = Driver::new(
+            Setup {
+                instance: &mut storage_instance,
+                peers: &mut peers,
+                cache: &mut caches,
+                migration: &mut selected,
+                limits: pure::Limits::default(),
+                port: Some(Box::new(port)),
+                resolver: None,
+            },
+            &clock,
         )?;
-        let mut driver = Driver::new(owner, Box::new(port), None, clock.clone())?;
         driver.attach(peer, [0x42; 32])?;
         driver.receive(
             peer,

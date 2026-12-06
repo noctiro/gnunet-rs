@@ -1,6 +1,6 @@
 use super::*;
 use crate::{HostError, test_support::pair};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_hello::{HelloBuilder, Limits as HelloLimits};
 use gnunet_pils::MasterKey;
 use gnunet_pils::{Action, Service};
@@ -38,10 +38,6 @@ fn configured_foreground_polls_stop_before_startup() -> Result<(), Box<dyn StdEr
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The finite Unix component checks verified actual source announcements and rejects a mismatched profile without fallback"
-)]
 async fn configured_deterministic_core_feed_adopts_address_changes_without_default_fallback()
 -> Result<(), Box<dyn StdError>> {
     // Actual pure PILS generation/EdDSA and native Unix framing. This is

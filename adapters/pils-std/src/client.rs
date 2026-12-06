@@ -13,11 +13,14 @@ use gnunet_client_host::{
     resolution::{PortError, ResolutionTimer},
 };
 use gnunet_hello::{AddressSet, Scratch, Workspace};
-use gnunet_pils::{
-    ActiveIdentity, HelloLimits, MasterKey, Profile,
+#[cfg(feature = "local-key")]
+pub use gnunet_pils::MasterKey;
+use gnunet_pils::client::{Outbound, SharedClient as Core};
+pub use gnunet_pils::{
+    HelloLimits, Profile,
     client::{
-        Announcement, Epoch, Identity, Inbound, Instance, KeyTarget, LocalKeyStatus, LossReport,
-        OperationId, Outbound, SharedClient as Core, Written,
+        Announcement, Completion, Epoch, Failure, FeedDisposition, Identity, Inbound, Instance,
+        KeyTarget, LocalKeyStatus, LossReport, LostFeed, OperationId, Secret, TransmitId, Written,
     },
 };
 /// Canonical clock and subscription types for caller-defined process ports.
@@ -58,6 +61,8 @@ impl Default for Limits {
         }
     }
 }
+#[cfg(feature = "local-key")]
+mod local_key;
 mod loss;
 pub use loss::{ConnectionLoss, LossCause};
 
@@ -306,23 +311,6 @@ impl<'a, const O: usize> Client<'a, O> {
     #[must_use]
     pub fn local_key_status(&self) -> LocalKeyStatus {
         self.core.local_key_status()
-    }
-    /// Borrow only the current matched local key, preventing concurrent mutation.
-    #[must_use]
-    pub fn local_key(&self) -> Option<&ActiveIdentity> {
-        self.core.local_key()
-    }
-    /// Enable existing persisted IKM without file creation or a writer claim.
-    pub fn enable_local_key(&mut self, master: MasterKey) -> Result<LocalKeyStatus, Error> {
-        Ok(self.core.enable_local_key(master)?)
-    }
-    /// Retire local key/IKM access without changing public service requests.
-    pub fn disable_local_key(&mut self) {
-        self.core.disable_local_key();
-    }
-    /// Explicitly construct a separate matched key owner; outer Node owns its epochs.
-    pub fn with_active_seed<T>(&self, construct: impl FnOnce(&[u8; 32]) -> T) -> Result<T, Error> {
-        Ok(self.core.with_active_seed(construct)?)
     }
     /// Admit original exact purpose bytes. Driver failures do not revoke this ID.
     pub fn sign(&mut self, region: &[u8], target: KeyTarget<'a>) -> Result<OperationId<'a>, Error> {

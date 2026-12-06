@@ -1,21 +1,26 @@
 //! Client key-provider jobs and checked epoch record access.
 
-use crate::{engine::Core, operation::OperationDraft, state::*, *};
+use crate::{
+    engine::{Core, SHARED_KEY_COMPLETION_EVENTS},
+    operation::OperationDraft,
+    state::*,
+    *,
+};
 use gnunet_types::Error as Fault;
 use wire::body::Body;
 
+enum KeyGeneration {
+    Shared { identifier: ShortHash },
+    Ephemeral { valid_until: u64 },
+}
+
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "original source, member, crypto workspace and finite deadline remain explicit"
-    )]
     fn key_operation(
         &mut self,
         source: Source<'id>,
         member: MemberSession<'id>,
         epoch: Hash,
-        id: ShortHash,
-        ephemeral_until: Option<u64>,
+        generation: KeyGeneration,
         now: u64,
         deadline: u64,
     ) -> Result<Operation<'id>, Error> {
@@ -37,102 +42,112 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             return Err(Error::Permission);
         }
-        let g = if ephemeral_until.is_some() {
-            None
-        } else {
-            let order = self
-                .known_identifier_order(source.room, &id)?
-                .unwrap_or(self.profile.endian);
-            let (group, level) = crate::epoch::identifier_order(order, &id);
-            if group && level != 0 {
-                let admitted = e.groups.iter().find_map(|(slot, group)| {
-                    (group.identifier == id && group.proposal.is_some()).then_some(slot)
-                });
-                let Some(admitted) = admitted else {
-                    let reason = if row.group_proposal_position(es, &id).is_ok() {
-                        Fault::Timeout
-                    } else {
-                        Fault::NotReady
-                    };
-                    return Err(reason.into());
-                };
-                Some(admitted)
-            } else {
-                Some(self.ensure_group(source.room, es, id)?)
-            }
-        };
-        if let Some(until) = ephemeral_until
-            && (until <= now || until == u64::MAX)
-        {
-            return Err(Fault::InvalidInput.into());
-        }
-        let row = self.rooms.get(source.room)?;
-        let e = row.epochs.get(es)?;
-        if ephemeral_until.is_none() && row.derivation.pending() {
-            return Err(Fault::WouldBlock.into());
-        }
-        let mut deadline = deadline;
-        let message = if let Some(g) = g {
-            let group = e.groups.get(g)?;
-            if !group.valid || group.key.is_some() || group.phase == KeyPhase::Generating {
-                return Err(Fault::Conflict.into());
-            }
-            if crate::epoch::identifier_order(group.identifier_order, &id).0
-                && crate::epoch::identifier_order(group.identifier_order, &id).1 > 0
-            {
-                let p = group.proposal.ok_or(Fault::NotReady)?;
-                let n = row.history.get(row.find_node(&p).ok_or(Fault::NotReady)?)?;
-                if !n.local_sent || n.auth.and_then(|a| a.owner).map(|o| o.contact) != Some(contact)
-                {
-                    return Err(Error::Permission);
-                }
-                deadline = deadline.min(self.group_proposal_deadline(source.room, es, id, p)?);
-                if now >= deadline {
-                    return Err(Fault::Timeout.into());
-                }
-                p
-            } else {
-                [0; 64]
-            }
-        } else {
-            if e.ephemeral_at(now).is_some()
-                || row.operations.iter().any(|(_, o)| {
-                    o.binding.epoch == epoch
-                        && matches!(&o.job, Job::EphemeralKey { .. })
-                        && !matches!(
-                            o.phase,
-                            OperationPhase::Complete
-                                | OperationPhase::Failed
-                                | OperationPhase::Cancelled
-                        )
-                })
-            {
-                return Err(Fault::Conflict.into());
-            }
-            [0; 64]
-        };
-        let binding = OperationBinding {
+        let bind = |identifier, message, epoch_revision| OperationBinding {
             source: source.slot,
             member: Some(member.slot),
             message,
             epoch,
-            identifier: id,
-            epoch_revision: e.revision,
+            identifier,
+            epoch_revision,
         };
-        let job = if let Some(valid_until) = ephemeral_until {
-            Job::EphemeralKey { valid_until }
-        } else {
-            Job::SharedKey
+        let (binding, job, group, deadline) = match generation {
+            KeyGeneration::Shared { identifier } => {
+                let order = self
+                    .known_identifier_order(source.room, &identifier)?
+                    .unwrap_or(self.profile.endian);
+                let (is_group, level) = crate::epoch::identifier_order(order, &identifier);
+                let group_slot = if is_group && level != 0 {
+                    let admitted = e.groups.iter().find_map(|(slot, group)| {
+                        (group.identifier == identifier && group.proposal.is_some()).then_some(slot)
+                    });
+                    let Some(admitted) = admitted else {
+                        let reason = if row.group_proposal_position(es, &identifier).is_ok() {
+                            Fault::Timeout
+                        } else {
+                            Fault::NotReady
+                        };
+                        return Err(reason.into());
+                    };
+                    admitted
+                } else {
+                    self.ensure_group(source.room, es, identifier)?
+                };
+                let row = self.rooms.get(source.room)?;
+                let e = row.epochs.get(es)?;
+                if row.derivation.pending() {
+                    return Err(Fault::WouldBlock.into());
+                }
+                let group = e.groups.get(group_slot)?;
+                if !group.valid || group.key.is_some() || group.phase == KeyPhase::Generating {
+                    return Err(Fault::Conflict.into());
+                }
+                let (is_group, level) =
+                    crate::epoch::identifier_order(group.identifier_order, &identifier);
+                let (message, deadline) = if is_group && level > 0 {
+                    let proposal = group.proposal.ok_or(Fault::NotReady)?;
+                    let node = row
+                        .history
+                        .get(row.find_node(&proposal).ok_or(Fault::NotReady)?)?;
+                    if !node.local_sent
+                        || node.auth.and_then(|a| a.owner).map(|o| o.contact) != Some(contact)
+                    {
+                        return Err(Error::Permission);
+                    }
+                    let deadline = deadline.min(self.group_proposal_deadline(
+                        source.room,
+                        es,
+                        identifier,
+                        proposal,
+                    )?);
+                    if now >= deadline {
+                        return Err(Fault::Timeout.into());
+                    }
+                    (proposal, deadline)
+                } else {
+                    ([0; 64], deadline)
+                };
+                (
+                    bind(identifier, message, e.revision),
+                    Job::SharedKey,
+                    Some(group_slot),
+                    deadline,
+                )
+            }
+            KeyGeneration::Ephemeral { valid_until } => {
+                if valid_until <= now || valid_until == u64::MAX {
+                    return Err(Fault::InvalidInput.into());
+                }
+                if e.ephemeral_at(now).is_some()
+                    || row.operations.iter().any(|(_, o)| {
+                        o.binding.epoch == epoch
+                            && matches!(&o.job, Job::EphemeralKey { .. })
+                            && !matches!(
+                                o.phase,
+                                OperationPhase::Complete
+                                    | OperationPhase::Failed
+                                    | OperationPhase::Cancelled
+                            )
+                    })
+                {
+                    return Err(Fault::Conflict.into());
+                }
+                (
+                    bind([0; 32], [0; 64], e.revision),
+                    Job::EphemeralKey { valid_until },
+                    None,
+                    deadline,
+                )
+            }
         };
         let operation = self
             .queue_provider_operation(source.room, OperationDraft::new(binding, job, deadline))?;
-        if let Some(g) = g {
+        if let Some(group) = group {
             self.rooms
                 .get_mut(source.room)?
                 .epochs
                 .get_mut(es)?
                 .groups
-                .get_mut(g)?
+                .get_mut(group)?
                 .phase = KeyPhase::Generating;
         }
         Ok(operation)
@@ -147,7 +162,14 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         now: u64,
         deadline: u64,
     ) -> Result<Operation<'id>, Error> {
-        self.key_operation(source, member, epoch, id, None, now, deadline)
+        self.key_operation(
+            source,
+            member,
+            epoch,
+            KeyGeneration::Shared { identifier: id },
+            now,
+            deadline,
+        )
     }
     /// Prepare one actual ephemeral-key-provider job with its original expiry.
     pub fn request_ephemeral_key(
@@ -163,8 +185,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             source,
             member,
             epoch,
-            [0; 32],
-            Some(valid_until),
+            KeyGeneration::Ephemeral { valid_until },
             now,
             deadline,
         )
@@ -229,7 +250,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         if !matches!(&self.check_binding(binding)?.job, Job::SharedKey) {
             return Err(Fault::Conflict.into());
         }
-        self.reserve_events(3)?;
+        self.reserve_events(SHARED_KEY_COMPLETION_EVENTS)?;
         let (g, local_only) = self
             .rooms
             .get(binding.source.room)?

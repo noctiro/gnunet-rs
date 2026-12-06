@@ -1,5 +1,5 @@
 //! DNS PRE_RESOLUTION callbacks resolved by the service's GNS manager.
-use crate::{Bounds, Manager, Provider, manager};
+use crate::{Bounds, Manager, RefreshProvider, manager};
 use callbacks::{Callbacks, Delivery, QueryNotice, State};
 use gnunet_config::Configuration;
 use gnunet_dns::MAX_NATIVE_NAME_BYTES;
@@ -29,7 +29,7 @@ pub use dns::{Cause as SourceCause, Progress as SourceProgress};
 pub struct Limits {
     /// Original callbacks, including queued output and retiring GNS operations.
     pub requests: usize,
-    /// Maximum DNS payload;16 further bytes belong to the native DNS IPC frame.
+    /// Maximum DNS payload before adding the official IPC frame prefix.
     pub packet_bytes: usize,
     /// Maximum parsed/projected records for one packet.
     pub records: usize,
@@ -50,11 +50,12 @@ pub struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
+        let resolver = crate::Limits::default();
         Self {
             requests: 64,
             packet_bytes: 65507,
-            records: 2048,
-            record_bytes: 64512,
+            records: resolver.records,
+            record_bytes: resolver.record_bytes,
             arena_bytes: 2 * 1024 * 1024,
             work: 8 * 1024 * 1024,
             source_bytes: 4 * 1024 * 1024,
@@ -74,12 +75,12 @@ impl Limits {
             work: self.work,
         }
     }
-    fn validate(self) -> Result<(), Fault> {
+    pub(crate) fn validate(self) -> Result<(), Fault> {
         self.packet().validate()?;
         if self.requests == 0
             || self.requests > 4096
-            || self.packet_bytes > 65519
-            || self.source_bytes < 16
+            || self.packet_bytes > dns::ipc::ReplyLimit::MAXIMUM.answer_bytes()
+            || self.source_bytes < dns::ipc::CLIENT_MESSAGE_PREFIX_BYTES
             || self.source_bytes > 64 * 1024 * 1024
         {
             return Err(Fault::InvalidInput);
@@ -227,15 +228,16 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         if !Arc::ptr_eq(clock, &source.clock()) {
             return Err(Fault::Conflict.into());
         }
+        let frame_bytes = limits.packet_bytes + dns::ipc::CLIENT_MESSAGE_PREFIX_BYTES;
         let client = dns::Client::new(
             domain,
             source,
             dns::ipc::PRE_RESOLUTION,
             dns::Limits {
                 requests: limits.requests,
-                frame_bytes: limits.packet_bytes + 16,
+                frame_bytes,
                 source_bytes: limits.source_bytes,
-                io_slice_bytes: limits.packet_bytes + 16,
+                io_slice_bytes: frame_bytes,
                 request_timeout: limits.timeout,
                 input_timeout: limits.input_timeout,
                 drain_grace: limits.drain_grace,
@@ -276,13 +278,13 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         }
     }
 
-    fn invalidate<P: Provider>(&mut self, manager: &mut Manager<'q, P>) {
+    fn invalidate<P: RefreshProvider>(&mut self, manager: &mut Manager<'q, P>) {
         self.callbacks
             .end_source(Delivery::Gone, |query| manager.cancel(query));
     }
     /// Fence new work and cancel only original lookups. Soft drains admitted
     /// decisions; immediate physically closes this MQ before discarding suffixes.
-    pub(super) fn begin_close<P: Provider>(
+    pub(super) fn begin_close<P: RefreshProvider>(
         &mut self,
         manager: &mut Manager<'q, P>,
         immediate: bool,
@@ -304,7 +306,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
                 .end_source(Delivery::Drop, |query| manager.cancel(query));
         }
     }
-    fn source<P: Provider>(
+    fn source<P: RefreshProvider>(
         &mut self,
         progress: SourceProgress<'d>,
         manager: &mut Manager<'q, P>,
@@ -348,7 +350,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         Event::Source(progress)
     }
     /// Original DNS native deadlines precede any canonical clock capability use.
-    pub(super) fn poll_native_guard<P: Provider>(
+    pub(super) fn poll_native_guard<P: RefreshProvider>(
         &mut self,
         cx: &mut Context<'_>,
         manager: &mut Manager<'q, P>,
@@ -399,7 +401,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         })
     }
     /// One fair source or business turn; the server routes manager observations.
-    pub(super) fn poll<P: Provider>(
+    pub(super) fn poll<P: RefreshProvider>(
         &mut self,
         cx: &mut Context<'_>,
         manager: &mut Manager<'q, P>,

@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Focused ownership/credit model asserts original tokens and exact official bytes"
-)]
 use super::*;
 #[derive(Clone, Copy)]
 struct Entry {
@@ -98,6 +94,54 @@ fn consume<'id>(
     service.exposed(output)?;
     service.written(output)
 }
+
+fn monitor_start(iterate_first: bool) -> Monitor<'static> {
+    Monitor {
+        rid: 7,
+        filter: Filter {
+            peer: Some([9; 32]),
+            subsystem: Some(b"t"),
+            key: Some(b"k"),
+        },
+        iterate_first,
+    }
+}
+
+fn store_and_ack<'id>(
+    service: &mut Service<'id, '_, '_>,
+    writer: Client<'id>,
+    storage: &mut Memory,
+    rid: u32,
+    value: &[u8],
+) -> Result<(), Error> {
+    service.receive(
+        writer,
+        Request::Store(Envelope {
+            rid,
+            options: 0,
+            reserved: 0,
+            record: record(value),
+        }),
+        storage,
+    )?;
+    consume(service, writer, |response| {
+        assert_eq!(response, Response::StoreResult { rid, result: 1 });
+    })
+}
+
+fn consume_monitor_record<'id>(
+    service: &mut Service<'id, '_, '_>,
+    monitor: Client<'id>,
+    value: &[u8],
+) -> Result<(), Error> {
+    consume(service, monitor, |response| {
+        assert_eq!(
+            response,
+            Response::Record(record_envelope(0, record(value)))
+        );
+    })
+}
+
 #[test]
 fn official_credit_cancel_original_scan_and_lost_store_are_distinct() -> Result<(), Error> {
     let stop = Request::IterateStop { rid: 0x1234_5678 };
@@ -136,7 +180,10 @@ fn official_credit_cancel_original_scan_and_lost_store_are_distinct() -> Result<
         &mut instance,
         &mut clients,
         &mut operations,
-        Limits { record_bytes: 256 },
+        Limits {
+            record_bytes: 256,
+            ..Limits::default()
+        },
     )?;
     let writer = service.attach()?;
     let watcher = service.attach()?;
@@ -307,67 +354,252 @@ fn official_credit_cancel_original_scan_and_lost_store_are_distinct() -> Result<
 }
 
 #[test]
-fn pending_initial_sync_never_emits_a_live_record_or_spends_its_credit() -> Result<(), Error> {
+fn live_credit_accepts_a_burst_in_order_behind_the_original_output() -> Result<(), Error> {
+    fn exercise(mut service: Service<'_, '_, '_>) -> Result<(), Error> {
+        let writer = service.attach()?;
+        let monitor = service.attach()?;
+        let mut storage = Memory {
+            rows: [None; 4],
+            next: 0,
+        };
+        service.receive_control(monitor, Request::MonitorStart(monitor_start(false)))?;
+        service.receive_control(monitor, Request::MonitorNext { limit: 2 })?;
+
+        // The first live notification arrives before its initial SYNC crosses IPC.
+        store_and_ack(&mut service, writer, &mut storage, 1, b"a")?;
+        service.progress()?;
+        consume(&mut service, monitor, |response| {
+            assert_eq!(response, Response::MonitorSync);
+        })?;
+
+        let prepared = service.output(monitor)?.ok_or(Error::NotReady)?;
+        let first = prepared.output;
+        let mut bytes = [0; 256];
+        let len = prepared.frame.encode(&mut bytes)?;
+        assert_eq!(
+            Response::decode(&bytes[..len])?,
+            Response::Record(record_envelope(0, record(b"a")))
+        );
+        service.queued(first)?;
+        service.exposed(first)?;
+        store_and_ack(&mut service, writer, &mut storage, 2, b"b")?;
+        store_and_ack(&mut service, writer, &mut storage, 3, b"c")?;
+        store_and_ack(&mut service, writer, &mut storage, 4, b"skip")?;
+
+        assert_eq!(service.fault(), None);
+        assert_eq!(
+            service.output(monitor)?.ok_or(Error::NotReady)?.output,
+            first
+        );
+        assert_eq!(
+            service.take_ready_output()?,
+            None,
+            "the first write still owns the source"
+        );
+        service.written(first)?;
+        assert_eq!(service.take_ready_output()?, Some(monitor));
+        assert_eq!(service.written(first), Err(Error::StaleGeneration));
+        consume_monitor_record(&mut service, monitor, b"b")?;
+        assert_eq!(service.take_ready_output()?, Some(monitor));
+        consume_monitor_record(&mut service, monitor, b"c")?;
+        assert!(service.output(monitor)?.is_none());
+        assert_eq!(service.take_ready_output()?, None);
+        assert_eq!(
+            storage.next, 4,
+            "no-credit notification was skipped, not the commit"
+        );
+        Ok(())
+    }
+
+    let limits = Limits {
+        record_bytes: 256,
+        monitor_queue: MonitorQueueLimits {
+            records: 2,
+            bytes: 512,
+        },
+    };
     let mut instance = Instance::new();
-    #[cfg(not(feature = "alloc"))]
-    let mut filter_bytes = [[0; 32]; 2];
-    #[cfg(not(feature = "alloc"))]
-    let mut operations = filter_bytes.each_mut().map(|b| OperationSlot::new(b));
-    #[cfg(not(feature = "alloc"))]
-    let mut frames = [[0; 256]; 2];
-    #[cfg(not(feature = "alloc"))]
-    let mut clients = frames.each_mut().map(|b| ClientSlot::new(b));
-    #[cfg(feature = "alloc")]
-    let mut operations = [const { OperationSlot::lazy(32) }; 2];
-    #[cfg(feature = "alloc")]
-    let mut clients = [const { ClientSlot::lazy(256) }; 2];
-    let mut service = Service::new(
+    let mut writer_bytes = [0; 256];
+    let mut monitor_bytes = [0; 256];
+    let mut backlog_bytes = [[0; 256]; 2];
+    let mut backlog = backlog_bytes
+        .each_mut()
+        .map(|bytes| MonitorSlot::new(bytes));
+    let mut clients = [
+        ClientSlot::new(&mut writer_bytes),
+        ClientSlot::with_monitor_queue(&mut monitor_bytes, &mut backlog),
+    ];
+    let mut filter = [0; 32];
+    let mut operations = [OperationSlot::new(&mut filter)];
+    exercise(Service::new(
         &mut instance,
         &mut clients,
         &mut operations,
-        Limits { record_bytes: 256 },
-    )?;
+        limits,
+    )?)?;
+    #[cfg(feature = "alloc")]
+    {
+        let mut instance = Instance::new();
+        exercise(Service::new_growing(&mut instance, 2, 1, 32, limits)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn blocked_monitor_promotion_keeps_the_original_fifo_and_budget() -> Result<(), Error> {
+    let first = record_envelope(0, record(b"first"));
+    let second = record_envelope(0, record(b"second"));
+    let length = |record| Response::Record(record).encoded_len();
+    let limits = MonitorQueueLimits {
+        records: 2,
+        bytes: length(first)? + length(second)?,
+    };
+    let mut queue = MonitorQueue::growing();
+    for envelope in [first, second] {
+        queue.push(&mut Notice::new(envelope.record)?, limits, limits.bytes)?;
+    }
+
+    let mut active = RecordBytes::lazy(limits.bytes);
+    let occupied = record_envelope(0, record(b"occupied"));
+    active.retain_record(&occupied.prepare_record()?)?;
+    assert!(matches!(queue.promote(&mut active), Err(Error::Conflict)));
+    assert_eq!(
+        Response::decode(active.as_slice())?,
+        Response::Record(occupied)
+    );
+
+    active.clear();
+    assert!(matches!(queue.promote(&mut active)?, ReplyBody::Record));
+    assert_eq!(
+        Response::decode(active.as_slice())?,
+        Response::Record(first)
+    );
+    queue.push(&mut Notice::new(first.record)?, limits, limits.bytes)?;
+    for expected in [second, first] {
+        active.clear();
+        assert!(matches!(queue.promote(&mut active)?, ReplyBody::Record));
+        assert_eq!(
+            Response::decode(active.as_slice())?,
+            Response::Record(expected)
+        );
+    }
+    assert!(queue.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn a_full_monitor_backlog_faults_only_its_own_source() -> Result<(), Error> {
+    let encoded_bytes = Response::Record(record_envelope(0, record(b"b"))).encoded_len()?;
+    for monitor_queue in [
+        MonitorQueueLimits {
+            records: 1,
+            bytes: 512,
+        },
+        MonitorQueueLimits {
+            records: 3,
+            bytes: encoded_bytes,
+        },
+    ] {
+        let mut instance = Instance::new();
+        let mut service = Service::new_growing(
+            &mut instance,
+            3,
+            2,
+            32,
+            Limits {
+                record_bytes: 256,
+                monitor_queue,
+            },
+        )?;
+        let writer = service.attach()?;
+        let slow = service.attach()?;
+        let healthy = service.attach()?;
+        let mut storage = Memory {
+            rows: [None; 4],
+            next: 0,
+        };
+        for monitor in [slow, healthy] {
+            service.receive_control(monitor, Request::MonitorStart(monitor_start(false)))?;
+            assert!(service.progress()?);
+            consume(&mut service, monitor, |response| {
+                assert_eq!(response, Response::MonitorSync)
+            })?;
+            service.receive_control(monitor, Request::MonitorNext { limit: 3 })?;
+        }
+        for (rid, value) in [(1, b"a"), (2, b"b")] {
+            store_and_ack(&mut service, writer, &mut storage, rid, value)?;
+            consume_monitor_record(&mut service, healthy, value)?;
+            assert_eq!(service.fault(), None);
+        }
+        let old = service.output(slow)?.ok_or(Error::NotReady)?.output;
+        service.queued(old)?;
+        service.exposed(old)?;
+        store_and_ack(&mut service, writer, &mut storage, 3, b"c")?;
+        consume_monitor_record(&mut service, healthy, b"c")?;
+        assert_eq!(service.fault(), Some((slow, Error::Capacity)));
+        let loss = service.detach(slow)?;
+        assert_eq!(loss.pending, Some(old));
+        assert!(loss.exposed);
+        let replacement = service.attach()?;
+        assert_eq!(replacement.slot_offset(), slow.slot_offset());
+        assert_eq!(service.written(old), Err(Error::StaleGeneration));
+        service.receive_control(replacement, Request::MonitorStart(monitor_start(false)))?;
+        assert!(service.progress()?);
+        consume(&mut service, replacement, |response| {
+            assert_eq!(response, Response::MonitorSync)
+        })?;
+        assert!(service.output(replacement)?.is_none());
+
+        store_and_ack(&mut service, writer, &mut storage, 4, b"d")?;
+        consume_monitor_record(&mut service, replacement, b"d")?;
+        consume_monitor_record(&mut service, healthy, b"d")?;
+        assert_eq!(storage.next, 4);
+        assert_eq!(service.fault(), None);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn a_live_notification_does_not_spend_an_admitted_snapshot_credit() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut service = Service::new_growing(&mut instance, 2, 1, 32, Limits::default())?;
     let writer = service.attach()?;
-    let watcher = service.attach()?;
+    let monitor = service.attach()?;
     let mut storage = Memory {
         rows: [None; 4],
         next: 0,
     };
-    service.receive_control(
-        watcher,
-        Request::MonitorStart(Monitor {
-            rid: 7,
-            filter: Filter {
-                peer: Some([9; 32]),
-                subsystem: Some(b"t"),
-                key: Some(b"k"),
-            },
-            iterate_first: false,
-        }),
-    )?;
-    // Deliberately leave the original SYNC unprepared. Native must call
-    // progress before its worker class; the core independently refuses to
-    // emit a live record if that original barrier still remains blocked.
-    service.receive(
-        writer,
-        Request::Store(Envelope {
-            rid: 19,
-            options: 0,
-            reserved: 0,
-            record: record(b"a"),
-        }),
-        &mut storage,
-    )?;
-    consume(&mut service, writer, |response| {
-        assert_eq!(response, Response::StoreResult { rid: 19, result: 1 });
-    })?;
-    assert!(service.output(watcher)?.is_none());
-    assert_eq!(service.fault(), Some((watcher, Error::Capacity)));
+    storage.store(record(b"snapshot"), false)?;
+    let start = monitor_start(true);
+    service.receive_control(monitor, Request::MonitorStart(start))?;
+    let scan = service.scan_request().ok_or(Error::NotReady)?.scan;
+    service.scan_started(scan)?;
     assert_eq!(
-        service.receive_control(watcher, Request::MonitorNext { limit: 1 }),
-        Err(Error::Cancelled)
+        service.begin_store(monitor, record_envelope(3, record(b"unadmitted"))),
+        Err(Error::WouldBlock)
     );
-    assert!(!service.progress()?);
+    store_and_ack(&mut service, writer, &mut storage, 1, b"skip")?;
+    assert!(service.output(monitor)?.is_none());
+    assert_eq!(service.fault(), None);
+
+    service.receive_control(monitor, Request::MonitorNext { limit: 1 })?;
+    store_and_ack(&mut service, writer, &mut storage, 2, b"live")?;
+    assert!(
+        service.output(monitor)?.is_none(),
+        "the original scan owns the next output"
+    );
+    let row = storage.next(start.filter, scan.after())?;
+    service.complete_scan(scan, Ok(row))?;
+    consume_monitor_record(&mut service, monitor, b"snapshot")?;
+    consume_monitor_record(&mut service, monitor, b"live")?;
+    assert!(
+        service.scan_request().is_none(),
+        "both original credits were spent"
+    );
+    assert_eq!(service.fault(), None);
     Ok(())
 }
 
@@ -382,7 +614,10 @@ fn a_busy_source_does_not_hide_other_scans_or_lose_its_own_cursor() -> Result<()
         &mut instance,
         &mut clients,
         &mut operations,
-        Limits { record_bytes: 256 },
+        Limits {
+            record_bytes: 256,
+            ..Limits::default()
+        },
     )?;
     assert_eq!(service.attach_at(1), Err(Error::Conflict));
     let busy = service.attach_at(0)?;
@@ -481,7 +716,10 @@ fn admitted_scan_keeps_its_selector_after_slot_reuse() -> Result<(), Error> {
         Ok(())
     }
 
-    let limits = Limits { record_bytes: 256 };
+    let limits = Limits {
+        record_bytes: 256,
+        ..Limits::default()
+    };
     let mut growing = Instance::new();
     exercise(Service::new_growing(&mut growing, 2, 2, 32, limits)?)?;
     let mut fixed = Instance::new();

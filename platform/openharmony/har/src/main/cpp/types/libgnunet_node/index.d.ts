@@ -1,15 +1,30 @@
-export interface NodeOptions {
+/** Plain startup record passed from the facade to its native Worker. */
+export interface NativeNodeOptions {
   stateDir: string;
   ipcDir: string;
   configFile?: string;
   /** Optional immutable app-private generation containing a hellos directory. */
   bootstrapDataDir?: string;
-  tcpBind: string;
-  udp4Bind: string;
+  peerMode: string;
+  tcpBind?: string;
+  udp4Bind?: string;
   udp6Bind?: string;
   dnsServers?: string;
   startupTimeoutMs: number;
   drainTimeoutMs: number;
+}
+
+export interface NodeListener {
+  /** A value from NodeListenerTransport. */
+  readonly transport: number;
+  /** A value from NodeListenerFamily. */
+  readonly family: number;
+  readonly port: number;
+  /** IP octets in network order: four for IPv4 or sixteen for IPv6. */
+  readonly address: Uint8Array;
+  /** IPv6 scope and flow information; both zero for IPv4. */
+  readonly scopeId: number;
+  readonly flowInfo: number;
 }
 
 export interface NodeSnapshot {
@@ -17,11 +32,8 @@ export interface NodeSnapshot {
   hasReady: boolean;
   /** The verified peer identity at initial readiness. */
   peer: Uint8Array;
-  tcpPort: number;
-  udp4Port: number;
-  udp6Port: number;
-  quicPort: number;
-  http3Port: number;
+  /** All IP endpoints at initial readiness, retained across shutdown. */
+  readonly listeners: ReadonlyArray<NodeListener>;
   unixMtu: number;
   error?: string;
 }
@@ -33,7 +45,8 @@ export interface NativeNode {
   /** Whitespace-separated numeric endpoints; an empty string clears the upstreams. */
   setDnsServers(servers: string): void;
   vpnNext(): VpnCommand | undefined;
-  vpnInstalled(token: VpnRouteToken, fd: number): void;
+  /** False if the native installation retired without enabling forwarding. */
+  vpnInstalled(token: VpnRouteToken, fd: number): boolean;
   vpnComplete(token: VpnRouteToken, outcome: number): void;
   vpnRevoke(routesAbsent: boolean): void;
   close(): void;
@@ -59,9 +72,11 @@ export interface VpnCommand extends VpnRouteToken {
 }
 
 interface NativeModule {
-  start(options: NodeOptions): NativeNode;
+  start(options: NativeNodeOptions): NativeNode;
   /** Worker entry, after the ability has reserved and protected the process. */
-  startVpn(options: NodeOptions, maximumPacket: number): NativeNode;
+  startVpn(options: NativeNodeOptions, maximumPacket: number): NativeNode;
+  /** Check the original Worker claim synchronously before creating the VPN. */
+  checkVpnSubmission(token: VpnRouteToken): boolean;
   reserveVpnProcess(): void;
   releaseVpnProcess(): void;
   /** Resolve the callback's interface name; zero means unavailable or invalid. */

@@ -1,8 +1,4 @@
 //! Variable-width pooled storage; all backing data is caller-owned, no I/O.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Pool ownership tests assert exact bytes, generation refusal and unchanged errors."
-)]
 use gnunet_resolver_service_core::pool::{BlobSlot, BlobStorage, BytePool, ByteStorage};
 use gnunet_types::Error;
 #[test]

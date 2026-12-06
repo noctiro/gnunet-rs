@@ -144,13 +144,16 @@ TUN/routing jobs, CADET channels and discovery work remain coordinator-owned.
 Use `Device::from_provider` when an application owns the system packet source
 and route settings. The [application provider contract](COORDINATOR.md#application-providers)
 defines the original install, removal and packet write receipts.
+Linux callers that launch an official helper enable `helper-process` to use
+`Device::start_helper`. Application providers and transferred descriptors
+use the base API.
 
 On Windows, `Device::from_wintun` consumes an actual explicitly provisioned
 session. The first session of a Created adapter permits configuration; restarted
 and Opened sessions use unchanged-plan verification. The
 [shared Wintun reactor](../tun-std/WINDOWS.md)
 provides whole packets, actual native administrative returns, route queries and
-DAD samples. Unix helper variants remain specific to their process/pipe backend.
+DAD samples.
 The [coordinator recovery contract](COORDINATOR.md#session-recovery) preserves
 the original route scope when replacing a packet session on the same adapter.
 

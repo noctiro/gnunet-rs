@@ -189,7 +189,7 @@ impl Link {
         };
         io.with_frame_input(|mut input| {
             input.skip_prefix(prefix)?;
-            let (body, ()) = input.try_retain(MAX_MESSAGE_SIZE, |_| Ok(()))?;
+            let body = input.try_retain(MAX_MESSAGE_SIZE)?;
             Ok(body)
         })
         .ok_or(Error::NotReady)?

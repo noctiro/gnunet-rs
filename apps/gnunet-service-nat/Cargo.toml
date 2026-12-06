@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-nat-host = { workspace = true, features = ["program"] }
+gnunet-nat-host = { workspace = true, features = ["program", "service", "reversal"] }
 
 [lints]
 workspace = true

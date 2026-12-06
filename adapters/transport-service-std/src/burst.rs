@@ -5,14 +5,13 @@ use gnunet_transport::{
     Times,
     burst::{self, Id, Stage},
 };
-use gnunet_transport_host::Server;
-use gnunet_transport_host::discovery::VisitControl;
+use gnunet_transport_ipc_host::Server;
+use gnunet_transport_ipc_host::discovery::{DiscoveryCursor, VisitControl};
 use gnunet_types::Error;
 use gnunet_wire::official::AbsoluteTime;
 use std::{
     fmt::{self, Write},
     future::Future,
-    num::NonZeroUsize,
     pin::Pin,
     str::FromStr,
     task::Context,
@@ -21,7 +20,7 @@ use tokio::time::{Instant, Sleep};
 struct Original {
     id: Id,
     hard: Instant,
-    cursor: usize,
+    cursor: DiscoveryCursor,
 }
 /// One bounded actual port. Original native targets use the process's shared
 /// fixed Clock anchor, not a newly computed duration on each poll/retry.
@@ -59,7 +58,7 @@ impl Port {
             self.original = Some(Original {
                 id: request.id.clone(),
                 hard: clock.native_bound(request.until)?,
-                cursor: 0,
+                cursor: DiscoveryCursor::START,
             });
             self.alarm = None;
             changed = true;
@@ -103,9 +102,7 @@ impl Port {
         cx: &mut Context<'_>,
     ) -> Result<(bool, Option<burst::Outcome>), Failure> {
         let mut changed = self.native_guard(server, clock, cx)?;
-        if !server.persistence_pending() {
-            changed |= server.drive_burst(times)?;
-        }
+        changed |= server.drive_burst(times)?;
         changed |= self.native_guard(server, clock, cx)?;
         if let Some(outcome) = server.take_burst_outcome() {
             return Ok((true, Some(outcome)));
@@ -114,14 +111,14 @@ impl Port {
             return Ok((changed, None));
         };
         let mut now = times;
-        if request.stage == Stage::Lookup && !server.persistence_pending() {
+        if request.stage == Stage::Lookup {
             let original = self.original.as_mut().ok_or(Error::Stale)?;
             let mut hint = None;
             let visit = match source.visit_hello(
                 request.peer,
                 times.absolute().as_micros(),
                 original.cursor,
-                NonZeroUsize::new(16).ok_or(Error::InvalidInput)?,
+                discovery::CANDIDATE_SCAN_QUANTUM,
                 &mut |candidate| {
                     if hint.is_some() {
                         return Ok(VisitControl::Pause);
@@ -178,9 +175,7 @@ impl Port {
                 changed = true;
             }
         }
-        if !server.persistence_pending() {
-            changed |= server.drive_burst(now)?;
-        }
+        changed |= server.drive_burst(now)?;
         changed |= self.native_guard(server, clock, cx)?;
         Ok((changed, server.take_burst_outcome()))
     }

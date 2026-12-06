@@ -83,14 +83,11 @@ pub(crate) fn join(left: &str, right: &str, max: usize) -> Result<String, Error>
     Ok(result)
 }
 pub(crate) fn rewrite(record: &mut Record, zone: ZoneKey, max: usize) -> Result<(), Error> {
-    let width = crate::rdata::rewrite_capacity(record.record_type, &record.data)?;
-    if width == 0 {
+    let Some(rewrite) = crate::rdata::Rewrite::plan(record.record_type, &record.data, max)? else {
         return Ok(());
-    }
-    let mut output = filled(width, 0_u8)?;
-    let len =
-        crate::rdata::rewrite_into(record.record_type, &record.data, zone, max, &mut output)?.len();
-    output.truncate(len);
+    };
+    let mut output = filled(rewrite.encoded_len(), 0_u8)?;
+    rewrite.write(zone, &mut output)?;
     record.data = output;
     Ok(())
 }

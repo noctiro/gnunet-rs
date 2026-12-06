@@ -1,21 +1,17 @@
 //! Pure-owner inputs and real path signatures, not native PILS/FIFO receipts.
-#![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible cases inspect retained original capabilities and independently verified path bytes"
-)]
 use gnunet_block::{
     bloom::NativeEndian,
     plugins::{Context, Plugin, Work as BlockWork},
 };
-use gnunet_crypto::{EddsaPrivateKey, Entropy, hash512};
 use gnunet_dht::{
     network::{JobKind, NetworkOwner, Outcome as NetworkOutcome, Peer, Policy, Signed, Work},
     path,
     routing::{Estimate, PeerBloom, bucket, peer_key},
     service::{BuiltinBlocks, Instance, Limits, LocalOwner, Outcome},
 };
-use gnunet_types::Error;
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_hash::hash512;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::{
     AbsoluteTime,
     dht::{
@@ -85,6 +81,52 @@ fn local_put(key: &[u8; 64], payload: &[u8], tracked: bool) -> Result<Vec<u8>, E
     }
     .encode(&mut bytes)?;
     Ok(bytes)
+}
+
+#[test]
+fn address_discovery_obeys_current_bucket_and_logical_peer_limits() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut owner = NetworkOwner::new(
+        LocalOwner::new(&mut instance, Limits::default())?,
+        [0; 32],
+        gnunet_dht::network::Limits {
+            peers: 2,
+            bucket_size: 1,
+            ..Default::default()
+        },
+        Policy {
+            estimate: Estimate::new(1.0)?,
+        },
+    )?;
+    let first = [3; 32];
+    let same_bucket = [6; 32];
+    let other_bucket = [1; 32];
+    assert!(!owner.wants_peer_address(&[0; 32]));
+    assert!(owner.wants_peer_address(&first));
+    let connected = owner.connect_peer(first)?;
+    assert!(owner.has_routing_slot(connected)?);
+    assert!(owner.wants_peer_address(&first));
+    assert!(!owner.wants_peer_address(&same_bucket));
+    assert!(owner.wants_peer_address(&other_bucket));
+
+    owner.update_identity([2; 32])?;
+    assert!(owner.wants_peer_address(&same_bucket));
+    owner.update_identity([0; 32])?;
+    // An incoming connection still exists even when it has no forwarding slot.
+    let overflow = owner.connect_peer(same_bucket)?;
+    assert!(!owner.has_routing_slot(overflow)?);
+    assert!(owner.wants_peer_address(&same_bucket));
+    assert!(!owner.wants_peer_address(&other_bucket));
+    owner.disconnect_peer(connected)?;
+    assert_eq!(owner.has_routing_slot(connected), Err(Error::Stale));
+    assert!(owner.has_routing_slot(overflow)?);
+    assert!(owner.wants_peer_address(&other_bucket));
+    assert!(!owner.wants_peer_address(&first));
+    owner.disconnect_peer(overflow)?;
+    assert!(owner.wants_peer_address(&first));
+    owner.close();
+    assert!(!owner.wants_peer_address(&first));
+    Ok(())
 }
 
 #[test]
@@ -503,15 +545,21 @@ fn rotation_truncates_cached_old_recipient_chain_before_real_new_key_signature()
     assert!(result.put_path.is_empty() && result.get_path.is_empty());
     assert_eq!(result.truncated_peer, Some(sender.public_key().as_bytes()));
     path::verify_incoming(
-        result.payload,
-        expiration,
-        20,
-        result.truncated_peer,
-        result.put_path,
-        result.get_path,
-        new.public_key().as_bytes(),
-        requester.public_key().as_bytes(),
-        result.sender_signature.ok_or(Error::NotFound)?,
+        &path::TrackedPath {
+            payload: result.payload,
+            expiration: result.expiration,
+            recorded: path::RecordedPath {
+                truncated: result.truncated_peer,
+                put: result.put_path,
+                get: result.get_path,
+            },
+            sender_signature: result.sender_signature.ok_or(Error::NotFound)?,
+        },
+        path::ReceiveContext {
+            sender: new.public_key().as_bytes(),
+            recipient: requester.public_key().as_bytes(),
+            now: AbsoluteTime::from_micros(20),
+        },
     )?;
     Ok(())
 }

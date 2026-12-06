@@ -1,8 +1,4 @@
 //! Service JOIN authority follows the committed membership snapshot.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert signed service transitions"
-)]
 
 #[cfg(feature = "std")]
 use crate::archive::{ArchiveOriginalCell, ArchiveOriginals};

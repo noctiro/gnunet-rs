@@ -205,6 +205,7 @@ pub(crate) fn run() -> Result<()> {
         b"gnunet-did",
         b"Manage Decentralized Identities (DIDs)",
         arguments.options(),
+        Default::default(),
     )?
     else {
         return Ok(());

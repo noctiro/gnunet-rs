@@ -2,11 +2,26 @@ use crate::{
     Ciphertext, Element, Entropy, Error, Group, Limits, Progress, Scalar, Subgroup,
     field::{G, Pow, Pow1, Q, Sampler, encode, mul},
 };
-use crypto_bigint::U1024;
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature, hash512};
-use gnunet_wire::official::secretsharing::{
-    DECRYPT_ELEMENT_BYTES, DECRYPTION_PURPOSE, DecryptionFields, SignedElement,
+use crypto_bigint::{U512, U1024};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
+use gnunet_wire::official::{
+    MAX_MESSAGE_SIZE,
+    secretsharing::{
+        DECRYPT_ELEMENT_BYTES, DECRYPTION_PURPOSE, DecryptionFields, FIELD_BYTES, SignedElement,
+    },
 };
+use sha2::{Digest, Sha512};
+
+/// A roster row whose original polynomial point is `original_index + 1`.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Participant {
+    /// Original consensus and signing identity.
+    pub peer: [u8; 32],
+    /// Original polynomial index, independent of the current roster position.
+    pub original_index: u16,
+    /// Checked subgroup commitment to the participant's scalar.
+    pub sigma: Subgroup,
+}
 
 /// Authenticate the exact complete purpose21/22/23 region with the expected
 /// original roster peer. Wire shape decoding is separate; signature validity
@@ -17,36 +32,36 @@ pub fn authenticate_element(
     limits: Limits,
 ) -> Result<(), Error> {
     limits.validate()?;
-    if element.bytes().len() > limits.retained_bytes.min(65535) {
+    if element.bytes().len() > limits.retained_bytes.min(MAX_MESSAGE_SIZE) {
         return Err(Error::Capacity);
     }
-    if element.peer().map_err(Error::Source)? != expected_peer {
+    verify_signature(element, expected_peer)
+}
+
+fn verify_signature(element: &SignedElement<'_>, expected_peer: &[u8; 32]) -> Result<(), Error> {
+    if element.peer()? != expected_peer {
         return Err(Error::Roster);
     }
     EddsaPublicKey::from_bytes(*expected_peer)
         .verify(
             element.purpose(),
             element.signed_bytes(),
-            &EddsaSignature::from_bytes(*element.signature().map_err(Error::Source)?),
+            &EddsaSignature::from_bytes(*element.signature()?),
         )
         .map_err(Error::Source)
 }
 
 fn challenge(bytes: &[u8]) -> U1024 {
-    let hash = hash512(bytes);
-    let mut padded = [0; 128];
-    padded[64..].copy_from_slice(&hash);
-    U1024::from_be_slice(&padded)
+    U512::from_be_slice(&Sha512::digest(bytes)).resize()
 }
-/// Completed original public proof awaiting its real original peer signature.
-/// It is intentionally not a signed/verified element. This permits a native
-/// owner to use its original PILS signing operation without importing a seed.
+/// Completed public proof awaiting the original peer's signature. This lets
+/// a protocol owner use a separate signer without importing its private key.
 pub struct UnsignedPartial {
     bytes: [u8; DECRYPT_ELEMENT_BYTES],
-    peer: [u8; 32],
+    partial: VerifiedPartial,
 }
 impl UnsignedPartial {
-    /// Exact purpose23 region for the original native signing operation.
+    /// Exact purpose-23 region to sign.
     #[must_use]
     pub fn signed_bytes(&self) -> &[u8] {
         &self.bytes[64..]
@@ -54,19 +69,37 @@ impl UnsignedPartial {
     /// Exact required original signing identity.
     #[must_use]
     pub const fn peer(&self) -> &[u8; 32] {
-        &self.peer
+        self.partial.peer()
     }
-    /// Verify and attach only a real signature for the original region/peer.
-    /// A PILS local write, timeout or unrelated key can never substitute for it.
-    pub fn accept_signature(
-        mut self,
-        signature: EddsaSignature,
-    ) -> Result<[u8; DECRYPT_ELEMENT_BYTES], Error> {
-        EddsaPublicKey::from_bytes(self.peer)
+    /// Verify and attach the signature against the original region and peer.
+    pub fn accept_signature(self, signature: EddsaSignature) -> Result<SignedPartial, Error> {
+        EddsaPublicKey::from_bytes(*self.peer())
             .verify(DECRYPTION_PURPOSE, self.signed_bytes(), &signature)
             .map_err(Error::Source)?;
+        Ok(self.attach(&signature))
+    }
+
+    fn attach(mut self, signature: &EddsaSignature) -> SignedPartial {
         self.bytes[..64].copy_from_slice(signature.as_bytes());
-        Ok(self.bytes)
+        SignedPartial {
+            bytes: self.bytes,
+            partial: self.partial,
+        }
+    }
+}
+
+/// Locally constructed proof and its corresponding signed wire element.
+pub struct SignedPartial {
+    bytes: [u8; DECRYPT_ELEMENT_BYTES],
+    partial: VerifiedPartial,
+}
+
+impl SignedPartial {
+    /// Separate the publication bytes from the checked contribution to retain
+    /// for interpolation. This does not establish a publication receipt.
+    #[must_use]
+    pub fn into_parts(self) -> ([u8; DECRYPT_ELEMENT_BYTES], VerifiedPartial) {
+        (self.bytes, self.partial)
     }
 }
 /// Original partial decryption and Chaum–Pedersen proof. The caller supplies
@@ -76,8 +109,7 @@ pub struct PartialProver {
     group: Group,
     limits: Limits,
     cipher: Ciphertext,
-    peer: [u8; 32],
-    sigma: Subgroup,
+    member: Participant,
     share: Option<Scalar>,
     beta: Option<Scalar>,
     sampler: Sampler,
@@ -86,7 +118,7 @@ pub struct PartialProver {
     partial: Option<Subgroup>,
     commit1: Option<Subgroup>,
     commit2: Option<Subgroup>,
-    result: Option<[u8; DECRYPT_ELEMENT_BYTES]>,
+    result: Option<UnsignedPartial>,
     failure: Option<Error>,
     taken: bool,
 }
@@ -95,8 +127,7 @@ impl PartialProver {
     pub fn new(
         group: &Group,
         cipher: Ciphertext,
-        peer: [u8; 32],
-        sigma: Subgroup,
+        member: Participant,
         share: Scalar,
         limits: Limits,
     ) -> Result<Self, Error> {
@@ -106,8 +137,7 @@ impl PartialProver {
             group: group.clone(),
             limits,
             cipher,
-            peer,
-            sigma,
+            member,
             share: Some(share),
             beta: None,
             sampler: Sampler::new(limits),
@@ -132,7 +162,8 @@ impl PartialProver {
             return Ok(());
         }
         if self.phase == 5 {
-            let partial = self.partial.ok_or(Error::NotReady)?.to_bytes();
+            let value = self.partial.take().ok_or(Error::NotReady)?;
+            let partial = value.to_bytes();
             let c1 = self.commit1.ok_or(Error::NotReady)?.to_bytes();
             let c2 = self.commit2.ok_or(Error::NotReady)?.to_bytes();
             let cipher = self.cipher.to_bytes();
@@ -141,7 +172,7 @@ impl PartialProver {
             DecryptionFields {
                 signature: &[0; 64],
                 ciphertext: &cipher,
-                peer: &self.peer,
+                peer: &self.member.peer,
                 partial: &partial,
                 commitment1: &c1,
                 commitment2: &c2,
@@ -149,13 +180,21 @@ impl PartialProver {
             }
             .encode(&mut bytes)
             .map_err(Error::Source)?;
-            let e = challenge(&bytes[72..744]);
+            let element = SignedElement::decryption(&bytes)?;
+            let e = challenge(element.decryption_challenge_bytes()?);
             let share = self.share.take().ok_or(Error::NotReady)?;
             let beta = self.beta.take().ok_or(Error::NotReady)?;
             let product = self.group.mul_q(&e, &share.0);
             let response = self.group.add_q(&product, &beta.0);
-            bytes[744..].copy_from_slice(&encode(&response));
-            self.result = Some(bytes);
+            bytes[DECRYPT_ELEMENT_BYTES - FIELD_BYTES..].copy_from_slice(&encode(&response));
+            self.result = Some(UnsignedPartial {
+                bytes,
+                partial: VerifiedPartial {
+                    member: self.member,
+                    cipher: self.cipher,
+                    value,
+                },
+            });
             self.phase = 6;
             return Ok(());
         }
@@ -165,7 +204,7 @@ impl PartialProver {
         let value = self.pow.take().ok_or(Error::NotReady)?.finish()?;
         match self.phase {
             0 => {
-                if *value != self.sigma.0 {
+                if *value != self.member.sigma.0 {
                     return Err(Error::InvalidProof);
                 }
                 let share = self.share.as_ref().ok_or(Error::NotReady)?;
@@ -226,28 +265,22 @@ impl PartialProver {
     }
     /// Sign exactly the completed original purpose23 region with the supplied
     /// real EdDSA peer key. An unrelated/rotated identity does not consume it.
-    pub fn take_signed(
-        &mut self,
-        signer: &EddsaPrivateKey,
-    ) -> Result<[u8; DECRYPT_ELEMENT_BYTES], Error> {
+    pub fn take_signed(&mut self, signer: &EddsaPrivateKey) -> Result<SignedPartial, Error> {
         if let Some(e) = self.failure {
             return Err(e);
         }
-        if signer.public_key().as_bytes() != &self.peer {
+        if signer.public_key().as_bytes() != &self.member.peer {
             return Err(Error::Roster);
         }
-        let bytes = self.result.as_mut().ok_or(if self.taken {
+        let unsigned = self.result.as_ref().ok_or(if self.taken {
             Error::Finished
         } else {
             Error::NotReady
         })?;
         let signature = signer
-            .sign(DECRYPTION_PURPOSE, &bytes[64..])
+            .sign(DECRYPTION_PURPOSE, unsigned.signed_bytes())
             .map_err(Error::Source)?;
-        bytes[..64].copy_from_slice(signature.as_bytes());
-        let out = self.result.take().ok_or(Error::NotReady)?;
-        self.taken = true;
-        Ok(out)
+        Ok(self.take_unsigned()?.attach(&signature))
     }
     /// Transfer exactly one completed original unsigned transcript to the
     /// caller's actual signing owner. No IO/signature/peer acceptance is implied.
@@ -255,16 +288,13 @@ impl PartialProver {
         if let Some(e) = self.failure {
             return Err(e);
         }
-        let bytes = self.result.take().ok_or(if self.taken {
+        let result = self.result.take().ok_or(if self.taken {
             Error::Finished
         } else {
             Error::NotReady
         })?;
         self.taken = true;
-        Ok(UnsignedPartial {
-            bytes,
-            peer: self.peer,
-        })
+        Ok(result)
     }
     /// Erase all owned original secret work and any not-yet-signed result.
     pub fn cancel(&mut self) {
@@ -273,14 +303,12 @@ impl PartialProver {
         }
     }
 }
-/// Actually verified original peer/cipher/sigma/index association. No public
-/// constructor, Clone, signature flag or native receipt can fabricate this type.
+/// Authenticated partial with a checked roster and ciphertext association.
+/// Produced by local construction with the matching key or by remote verification.
 pub struct VerifiedPartial {
-    pub(crate) peer: [u8; 32],
-    pub(crate) index: u16,
-    pub(crate) sigma: Subgroup,
-    pub(crate) cipher: Ciphertext,
-    pub(crate) value: Subgroup,
+    member: Participant,
+    cipher: Ciphertext,
+    value: Subgroup,
 }
 impl VerifiedPartial {
     /// Original exact ciphertext whose partial decryption was verified.
@@ -291,22 +319,27 @@ impl VerifiedPartial {
     /// Original checked share commitment bound to this authenticated partial.
     #[must_use]
     pub const fn share_commitment(&self) -> Subgroup {
-        self.sigma
+        self.member.sigma
     }
     /// Actual authenticated original roster peer.
     #[must_use]
     pub const fn peer(&self) -> &[u8; 32] {
-        &self.peer
+        &self.member.peer
     }
     /// Original DKG polynomial index, never the reduced roster's array offset.
     #[must_use]
     pub const fn original_index(&self) -> u16 {
-        self.index
+        self.member.original_index
     }
     /// Actually checked partial decryption.
     #[must_use]
     pub const fn value(&self) -> Subgroup {
         self.value
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) const fn member(&self) -> &Participant {
+        &self.member
     }
 }
 /// Real signature, three membership checks and both DLEQ equations for the
@@ -315,9 +348,7 @@ pub struct PartialVerifier {
     group: Group,
     limits: Limits,
     cipher: Ciphertext,
-    peer: [u8; 32],
-    index: u16,
-    sigma: Subgroup,
+    member: Participant,
     points: [U1024; 3],
     response: U1024,
     challenge: U1024,
@@ -334,26 +365,15 @@ impl PartialVerifier {
     pub fn new(
         group: &Group,
         cipher: Ciphertext,
-        peer: [u8; 32],
-        index: u16,
-        sigma: Subgroup,
-        bytes: &[u8; DECRYPT_ELEMENT_BYTES],
+        member: Participant,
+        element: &SignedElement<'_>,
         limits: Limits,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        let element = SignedElement::decryption(bytes).map_err(Error::Source)?;
-        if element.peer().map_err(Error::Source)? != &peer
-            || element.ciphertext().map_err(Error::Source)? != &cipher.to_bytes()
-        {
+        if element.ciphertext()? != &cipher.to_bytes() {
             return Err(Error::Roster);
         }
-        EddsaPublicKey::from_bytes(peer)
-            .verify(
-                DECRYPTION_PURPOSE,
-                element.signed_bytes(),
-                &EddsaSignature::from_bytes(*element.signature().map_err(Error::Source)?),
-            )
-            .map_err(Error::Source)?;
+        verify_signature(element, &member.peer)?;
         let mut points = [U1024::ZERO; 3];
         for (i, point) in points.iter_mut().enumerate() {
             let bytes = element
@@ -385,9 +405,7 @@ impl PartialVerifier {
             group: group.clone(),
             limits,
             cipher,
-            peer,
-            index,
-            sigma,
+            member,
             points,
             response,
             challenge,
@@ -420,7 +438,7 @@ impl PartialVerifier {
             3 => {
                 self.left = Some(*value);
                 self.pow = Some(Pow::new(
-                    &self.sigma.0,
+                    &self.member.sigma.0,
                     &self.challenge,
                     1024,
                     &self.group.p,
@@ -458,9 +476,7 @@ impl PartialVerifier {
                 }
                 self.left = None;
                 self.result = Some(VerifiedPartial {
-                    peer: self.peer,
-                    index: self.index,
-                    sigma: self.sigma,
+                    member: self.member,
                     cipher: self.cipher,
                     value: Subgroup(self.points[0]),
                 });

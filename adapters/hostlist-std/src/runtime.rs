@@ -45,13 +45,13 @@ pub struct Sources {
     /// Actual STATISTICS service.
     pub statistics: EndpointSource,
 }
-/// Native caller input; binding and TLS config creation are explicit foreground effects.
+/// Native listeners, advertised identity and outbound connection policy.
 pub struct Options {
     /// Actual bound public listeners (none for client-only mode).
     pub listeners: Vec<TcpListener>,
     /// Explicit configured external claim, never reachability proof.
     pub advertised: Option<Uri>,
-    /// Caller-owned verified TLS configuration.
+    /// Trust policy for outbound HTTPS connections.
     pub tls: Tls,
     /// Explicit proxy only; environment proxies are never consulted.
     pub proxy: Option<Arc<Proxy>>,
@@ -451,7 +451,7 @@ impl<'id> Runtime<'id> {
         let server = if modes.provide {
             Some(Server::new(
                 options.listeners,
-                publisher.view.clone(),
+                publisher.view(),
                 clock.clone(),
                 crate::server::Options {
                     limits: limits.http,
@@ -757,13 +757,11 @@ impl<'id> Runtime<'id> {
                     _ => {}
                 }
             }
-            core::Progress::Finished {
-                epoch,
-                peer,
-                send,
-                payload,
-                completion,
-            } => {
+            core::Progress::Finished(finished) => {
+                let (payload, completion) = finished.into_parts();
+                let epoch = payload.epoch();
+                let peer = payload.peer();
+                let send = payload.send();
                 if let Some(index) = self.sends.iter().position(|p| p.send == send) {
                     self.sends.swap_remove(index);
                 }
@@ -815,12 +813,7 @@ impl<'id> Runtime<'id> {
             match self.publisher.publish(&self.core, now) {
                 Ok(true) => {
                     self.rebuild_at = now.saturating_add(micros(self.limits.rebuild)?);
-                    let bytes = self
-                        .publisher
-                        .view
-                        .borrow()
-                        .as_ref()
-                        .map_or(0, |p| p.binary.len());
+                    let bytes = self.publisher.binary_len();
                     self.stats.set(Metric::PublishedBytes, bytes as u64);
                     return Ok(true);
                 }
@@ -840,7 +833,7 @@ impl<'id> Runtime<'id> {
         }
         if self.core.modes().advertise
             && self.server.as_ref().is_some_and(|s| s.listeners() != 0)
-            && self.publisher.view.borrow().is_some()
+            && self.publisher.revision().is_some()
             && self.sends.len() < 32
             && self.ready
             && let Some(index) = self.links.iter().position(|l| !l.attempted)
@@ -1467,13 +1460,11 @@ impl<'id> Runtime<'id> {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         for _ in 0..128 {
             match self.client.poll(&mut cx, None) {
-                Poll::Ready(Ok(core::Progress::Finished {
-                    epoch,
-                    peer,
-                    send,
-                    payload,
-                    completion,
-                })) => {
+                Poll::Ready(Ok(core::Progress::Finished(finished))) => {
+                    let (payload, completion) = finished.into_parts();
+                    let epoch = payload.epoch();
+                    let peer = payload.peer();
+                    let send = payload.send();
                     if let Some(index) = self.sends.iter().position(|s| s.send == send) {
                         self.sends.swap_remove(index);
                     }

@@ -1,7 +1,7 @@
 //! Plaintext storage for the original UDP receive step.
-use crate::socket::{Profile, Receipt};
+use crate::socket::Receipt;
 use gnunet_types::Error;
-use gnunet_udp_communicator_core::wire;
+use gnunet_udp_communicator_core::{send::DatagramLayout, wire};
 use zeroize::Zeroizing;
 
 pub(super) struct Scratch {
@@ -10,10 +10,10 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    pub(super) fn new(profiles: impl IntoIterator<Item = Profile>) -> Self {
-        let normal_bytes = profiles
+    pub(super) fn new(layouts: impl IntoIterator<Item = DatagramLayout>) -> Self {
+        let normal_bytes = layouts
             .into_iter()
-            .map(|profile| profile.maximum_transmitted() - wire::PREFIX)
+            .map(|layout| layout.maximum_transmitted() - wire::PREFIX)
             .max()
             .unwrap_or_default();
         Self {

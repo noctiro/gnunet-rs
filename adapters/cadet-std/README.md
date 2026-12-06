@@ -1,4 +1,15 @@
-# Native CADET application IPC
+# Native CADET clients and services
+
+This adapter hosts the [CADET protocol](../../crates/gnunet-cadet/) on native
+streams. Select the owner your application drives:
+
+| Feature | Owner and dependencies |
+| --- | --- |
+| Default | Application `Client` and management `Inspector` over the caller's CLIENT endpoint. |
+| `service` | Application IPC `Server`, access checks and management replies. Remote channel work goes to a caller-supplied peer coordinator. |
+| `peer-engine` | `service` plus a peer coordinator backed by CORE connections, authenticated tunnels and PILS identity operations. |
+| `startup` | Embeds the peer engine, owns startup and retirement, and uses the configured DHT and TRANSPORT endpoints for discovery and connection requests. |
+| `program` | Runs that service as a standalone process with Resolver, parent control and diagnostics. |
 
 ## Application client
 
@@ -33,20 +44,21 @@ service has no GetChannel handler, so no working operation is fabricated for it.
 `cadet_block_loopback` is a test/example driver for two Rust clients through an
 unchanged official v0.29.1 CADET daemon's own-peer path. It exchanges official FS
 140/141 frames, authenticates a DBLOCK and checks management END records.
-Cross-peer qualification is tracked in [implementation status](../../IMPLEMENTATION_STATUS.md).
 
 ## Application server
 
 The `startup` feature exposes `startup::serve_embedded` for a node that owns
 its private IPC endpoints and persistent monotime path. It uses the daemon's
 same CADET coordinator and enables client admission after the original PILS
-identity matches CORE's reply. Provide a local DHT endpoint to enable DHT
-path discovery. Complete the stop future and drive the service to return before
+identity matches CORE's reply. Provide a local DHT endpoint to publish the
+local peer's HELLO and discover paths. All embedded dependencies use the supplied
+local paths. Complete the stop future and drive the service to return before
 retiring its dependencies or releasing the IPC directory.
 
-The standalone daemon supplies its own STATISTICS publisher to
-`startup::serve_process`. The shared foreground drives its original deadlines
-and retirement on the Resolver and clock of that invocation.
+The standalone daemon selects `program` for native signals, parent readiness,
+configured endpoint resolution and diagnostics. It supplies its STATISTICS
+publisher to `startup::program::serve`; the coordinator drives publication and
+retires it on the invocation's original Resolver and clock.
 
 `server::Server` drives the independent application SERVICE core over actual
 accepted streams. The caller supplies configured listeners, admission policy,
@@ -56,6 +68,11 @@ and partial cursors across canceled waits. Positive output and complete writes
 update the pure owner before observation;
 physical retirement precedes detach. Local loopback uses port ownership,
 send credit and application receive_done.
+
+Owned peer receive slots reserve space for the LOCAL_DATA header. After queue
+preflight the service writes the header in place and moves the allocation into
+the native send queue. The writer charges its retained capacity and compacts
+only if needed to fit. Fixed receive slots encode into separate output storage.
 
 An explicit Destroy with accepted outgoing work reserves its drain row before
 the channel stops accepting new data. The server polls only active drains and
@@ -102,11 +119,11 @@ CORE. A relay can reuse the receive allocation for the next hop if it fits the
 chosen slot, including the hidden CORE notification prefix. Small frames and
 fixed caller buffers are copied. The routing and CORE byte limits still apply
 independently.
-Only actual write receipts record byte exposure. Committed input effects use
-mandatory synchronous callbacks;
-transactional capacity refusal returns the original input as explicit packet
-loss. Discovery, signing, KX/channel orchestration and connection timers remain
-the containing coordinator's work.
+Only actual write receipts record byte exposure. Input effects use synchronous
+callbacks; capacity refusal reports loss of the original packet. The Book binds
+the decoded endpoint packet to its original CORE source, and the tunnel uses
+that receipt for authentication. Discovery, signing, KX/channel orchestration
+and connection timers remain the coordinator's work.
 
 `Bridge::report` and `Node::connection_report` retain bounded cumulative counts
 of exposed sends returned without a whole-write fact, including the subset
@@ -148,14 +165,18 @@ explicit `[cadet-rust] PEER_CORE=NO` selects its local-only profile.
 ## Management
 
 `management` supplies bounded PEERS/TUNNELS/PATH snapshots. Node captures actual
-Book/controller/channel state and binds the completed snapshot to the original
-MQ/query. The explicit local-only service captures an empty peer domain.
-Private management and application output origins remain separate. Partial writes retain the original frame and report; only matching full END
-writes complete a stream. Another management MQ or ordinary application can
-continue while one inspector is slow. Server without an explicit provider keeps
-management Unsupported. GetChannel remains Unsupported, matching the pinned C
-service's absence of a registered handler. These metadata snapshots are not
-authentication or peer-processing receipts.
+Book/controller/channel state for the selected request and binds the completed
+snapshot to the original MQ/query. Tunnel lists use no path storage. Path queries
+retain only matching indirect paths and emit them by increasing offset. The
+explicit local-only service captures an empty peer domain.
+The snapshot budget includes reserved buffer capacity. The send queue copies a
+snapshot frame into its final storage; backpressure leaves the snapshot cursor
+in place. Partial writes retain the original query and frame. Only a complete
+matching END write finishes the query. Another management MQ or ordinary
+application can continue while one inspector is slow. A server without a
+provider returns Unsupported for management. The pinned C service has no
+GetChannel handler. These metadata snapshots do not attest peer processing or
+authentication.
 
 ## Peer coordinator and signing
 
@@ -197,6 +218,15 @@ changed-key or changed-epoch sources keep their original refusal/close behavior.
 
 ## Discovery
 
+CADET publishes the current signed PILS HELLO through the configured DHT.
+`[cadet] ID_ANNOUNCE_TIME` controls the refresh interval (default one hour);
+changes to the HELLO schedule a new publication. PUT and GET request recorded
+routes with `[cadet] DHT_REPLICATION_LEVEL` (default three) and use SHA-512 of
+the peer identity, the key required by the DHT HELLO block plugin. See the
+[C CADET discovery limitation](../../IMPLEMENTATION_STATUS.md#known-limits).
+Only one publication can be outstanding. Replacement, expiry and shutdown
+cancel unissued work or retire the stream carrying an unfinished stale PUT.
+
 Node issues a discovery ticket for a pending application open or for an
 authenticated tunnel with an established channel that loses its last endpoint
 path. Temporary CORE send backpressure does not invalidate an existing path.
@@ -206,10 +236,12 @@ is pending. If the opening fails, the same GET resumes candidate selection,
 trying unused paths first. A confirmed path, canceled demand, or the original
 lookup deadline ends the GET.
 
-The service verifies DHT HELLO and path signatures before admission. Node checks
-the original ticket, both deadline bounds, the path endpoints and uniqueness,
-and the current first-hop neighbor. Each CREATE and its retries use one share of
-the original lookup budget, leaving time for alternatives.
+The service verifies DHT HELLO and path signatures before admission. While one
+GET is live, a UTC rollback cannot renew a signed proof, even after its slot is
+replaced or DHT reconnects. An admitted CREATE and its retries use a fixed
+elapsed deadline capped by the earlier DHT and HELLO expiry, one share of the
+lookup budget, and the original ticket. Node checks that ticket, the path
+endpoints and uniqueness, and the current first-hop neighbor.
 CORE cancels an unwritten CREATE on expiry and drains any original exposed
 suffix. A replacement path uses the existing CADET handshake, and a confirmed
 tunnel retains its keys and established channels during lookup.

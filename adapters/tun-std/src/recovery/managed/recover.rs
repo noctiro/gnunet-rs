@@ -63,7 +63,7 @@ pub(super) fn restore(mut journal: Journal) -> Result<Journal, OpenError> {
         }
         Observation::Ready(cleanup) => cleanup.into_handle(),
     };
-    if let Some(lease) = handle.interface.as_mut() {
+    if let Some(lease) = handle.interface_mut() {
         lease.checkpoint = Some(Box::new(journal));
     } else {
         let cleanup = handle.close().err();

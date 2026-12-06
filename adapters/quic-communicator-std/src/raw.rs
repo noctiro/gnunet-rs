@@ -1,4 +1,5 @@
 //! Actual Quinn stream4 IO. No transport-node/TCP/UDP business dependency.
+use crate::{SendId, application::Step, ipc::SendBody};
 use gnunet_transport_quic::{Instance, Role, frame, raw as profile};
 use gnunet_types::{Error as Protocol, MonoInstant};
 use std::{
@@ -7,12 +8,11 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::Instant;
-use zeroize::Zeroizing;
+
+mod send;
+use send::Sending;
 
 const READ_SLICE: usize = 1024;
-/// Exact original local send token, minted by the communicator's MQ owner.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SendId(pub(crate) u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FrameId<'id> {
     epoch: gnunet_transport_quic::Epoch<'id>,
@@ -21,12 +21,6 @@ pub(crate) struct FrameId<'id> {
 pub(crate) struct FrameView<'a, 'id> {
     pub(crate) id: FrameId<'id>,
     pub(crate) bytes: &'a [u8],
-}
-struct Sending {
-    id: SendId,
-    bytes: Zeroizing<Vec<u8>>,
-    at: usize,
-    hard: Instant,
 }
 type Streams = (quinn::SendStream, quinn::RecvStream);
 type Opening = Pin<Box<dyn Future<Output = Result<Streams, quinn::ConnectionError>> + Send>>;
@@ -51,23 +45,6 @@ impl From<Protocol> for Failure {
     fn from(e: Protocol) -> Self {
         Self::Protocol(e)
     }
-}
-/// Actual provider progress only; accepted plaintext is never a UDP-byte receipt.
-pub(crate) enum Step {
-    Pending,
-    Activity {
-        read: usize,
-    },
-    StreamsReady,
-    Claim([u8; 32]),
-    Frame,
-    IdentityAccepted(usize),
-    ProviderAccepted {
-        id: SendId,
-        bytes: usize,
-        complete: bool,
-    },
-    Fin,
 }
 /// One actual QUIC connection with its original receive slot and identity.
 /// The otherwise-unused stream0 is retained without FIN/reset/STOP; C closes
@@ -153,7 +130,7 @@ impl<'id, 'buf> Link<'id, 'buf> {
     pub(crate) fn queue(
         &mut self,
         id: SendId,
-        bytes: Zeroizing<Vec<u8>>,
+        bytes: SendBody,
         hard: Instant,
         now: MonoInstant,
     ) -> Result<(), Failure> {
@@ -166,28 +143,17 @@ impl<'id, 'buf> Link<'id, 'buf> {
         if Instant::now() >= hard {
             return Err(Protocol::Deadline.into());
         }
-        gnunet_wire::official::Frame::decode(&bytes)?;
         if bytes.len() > profile::ADVERTISED_MTU {
             return Err(Protocol::TooLarge.into());
         }
-        self.tx = Some(Sending {
-            id,
-            bytes,
-            at: 0,
-            hard,
-        });
+        self.tx = Some(Sending::new(id, bytes, hard));
         Ok(())
     }
     /// Whole provider acceptance retains original metadata until the concrete
     /// communicator's original Sent callback bookkeeping actually takes it.
     pub(crate) fn take_accepted(&mut self, id: SendId) -> Result<(), Failure> {
         let row = self.tx.as_ref().ok_or(Protocol::Stale)?;
-        if row.id != id {
-            return Err(Protocol::Stale.into());
-        }
-        if row.at != row.bytes.len() {
-            return Err(Protocol::NotReady.into());
-        }
+        row.confirm_accepted(id)?;
         self.tx = None;
         Ok(())
     }
@@ -250,7 +216,7 @@ impl<'id, 'buf> Link<'id, 'buf> {
             return Err(Failure::Connection(error));
         }
         if self.poll_streams(cx)? {
-            return Ok(Step::StreamsReady);
+            return Ok(Step::LinkReady);
         }
         self.poll_zero(cx)?;
         let Some((send, recv)) = &mut self.streams else {
@@ -272,27 +238,9 @@ impl<'id, 'buf> Link<'id, 'buf> {
             }
         }
         if let Some(tx) = &mut self.tx
-            && tx.at < tx.bytes.len()
+            && let Some(step) = tx.poll(send, cx)?
         {
-            if Instant::now() >= tx.hard {
-                return Err(Protocol::Deadline.into());
-            }
-            match Pin::new(&mut *send).poll_write(cx, &tx.bytes[tx.at..]) {
-                Poll::Pending => {}
-                Poll::Ready(Err(e)) => return Err(Failure::Write(e)),
-                Poll::Ready(Ok(0)) => return Err(Protocol::Io.into()),
-                Poll::Ready(Ok(n)) => {
-                    tx.at = tx.at.checked_add(n).ok_or(Protocol::Overflow)?;
-                    if tx.at > tx.bytes.len() {
-                        return Err(Protocol::Conflict.into());
-                    }
-                    return Ok(Step::ProviderAccepted {
-                        id: tx.id,
-                        bytes: n,
-                        complete: tx.at == tx.bytes.len(),
-                    });
-                }
-            }
+            return Ok(step);
         }
         if profile.finished() {
             // This is the post-FIN clock check. Receive reports an already
@@ -343,13 +291,16 @@ impl<'id, 'buf> Link<'id, 'buf> {
             self.closed = true
         }
         self.opening = None;
+        if let Some(tx) = &mut self.tx {
+            tx.stop();
+        }
         if let Some(profile) = &mut self.profile {
             profile.retire();
         }
     }
     /// Original retained send acceptance; zero differs from an exposed prefix.
     pub(crate) fn pending_send(&self) -> Option<(SendId, usize, usize)> {
-        self.tx.as_ref().map(|s| (s.id, s.at, s.bytes.len()))
+        self.tx.as_ref().map(Sending::receipt)
     }
     /// Caller must first confirm actual original backend driver, incoming FC and
     /// communicator output debts retired. No new source may borrow early.

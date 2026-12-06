@@ -1,8 +1,4 @@
 //! Database replay follows official SET arithmetic without a synthetic client.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible tests assert official file replay behavior"
-)]
 use gnunet_statistics::{Reply, Selector, Set, Statistics};
 use gnunet_types::Error;
 

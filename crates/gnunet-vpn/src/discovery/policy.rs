@@ -661,10 +661,6 @@ mod tests {
         Ok(result[size])
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "One independent policy-language model asserts matching boundaries and unchanged buffers on refusal"
-    )]
     fn documented_sets_radix_ranges_grouped_prefix_and_explicit_empty() -> Result<(), Error> {
         let mut output = [0; 4096];
         let n = compile(Family::V4, "192.1.2.0/24:80;", &mut output)?.ok_or(Error::Unavailable)?;

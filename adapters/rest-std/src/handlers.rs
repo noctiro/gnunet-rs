@@ -63,7 +63,7 @@ impl Default for Limits {
             lifetime: Duration::from_secs(30),
             bytes: 65535,
             output_bytes: 262144,
-            text_bytes: 262140,
+            text_bytes: gnunet_gnsrecord_text::Limits::default().output_bytes,
             items: 1024,
             json: gnunet_json::Limits::default(),
             identity: Default::default(),

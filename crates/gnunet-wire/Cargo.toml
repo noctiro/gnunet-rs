@@ -8,12 +8,14 @@ license.workspace = true
 [features]
 default = []
 alloc = ["gnunet-types/alloc", "dep:zeroize"]
+messenger-records = ["dep:gnunet-gnsrecord"]
+namestore = ["dep:gnunet-gnsrecord"]
 shared-frame = ["alloc", "dep:triomphe"]
 std = ["alloc", "gnunet-types/std"]
 
 [dependencies]
 gnunet-types.workspace = true
-gnunet-gnsrecord.workspace = true
+gnunet-gnsrecord = { workspace = true, optional = true }
 triomphe = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["alloc"], optional = true }
 

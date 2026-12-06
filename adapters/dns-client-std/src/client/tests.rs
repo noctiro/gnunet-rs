@@ -56,10 +56,6 @@ fn queue(client: &mut Client<'_>) -> Result<(Key, OwnedFrame), Fault> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Original callback tokens, budgets and deadlines are the regression contract"
-)]
 fn full_reply_budget_preserves_expired_drops_and_other_callbacks() -> Result<(), Error> {
     let owner = Instance::new();
     let mut client = client(
@@ -115,10 +111,6 @@ fn full_reply_budget_preserves_expired_drops_and_other_callbacks() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Admission order and opaque token identity must survive record movement"
-)]
 fn original_order_and_deadlines_survive_compaction_and_reused_ids() -> Result<(), Error> {
     let owner = Instance::new();
     let mut client = client(&owner, Limits::default())?;
@@ -157,10 +149,6 @@ fn original_order_and_deadlines_survive_compaction_and_reused_ids() -> Result<()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The exact expired write must be retired before forming a replacement"
-)]
 fn an_expired_reply_can_only_be_replaced_before_its_first_write() -> Result<(), Error> {
     let owner = Instance::new();
     let mut client = client(&owner, Limits::default())?;

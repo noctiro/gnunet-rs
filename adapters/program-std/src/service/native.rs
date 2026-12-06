@@ -1,7 +1,10 @@
 //! One native process shell around an application's caller-driven service.
 use super::{Preparation, Selected};
 use crate::{
-    logging::Logger, program::Environment, reporting::Reporter, shared_clock::SharedClock,
+    logging::Logger,
+    program::{Environment, PreparationIo},
+    reporting::Reporter,
+    shared_clock::SharedClock,
 };
 use gnunet_config::Configuration;
 use gnunet_service_runtime::{BoundListeners, credentials::UnixAccess};
@@ -162,10 +165,7 @@ unsafe fn execute<A: Application>() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {

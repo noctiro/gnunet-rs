@@ -2,18 +2,24 @@
 mod index_registration;
 use super::{Error, TimeLimit};
 use crate::ipc::{self, Received};
+use crate::payload::payload_bytes_wide;
+use crate::time_limit::control::{Observation, Priority, observe};
 use crate::{Buffers, Control, Limits, Progress};
 use gnunet_client_host::{ConnectError, EndpointSource};
 use gnunet_crypto::Hash512State;
-use gnunet_datastore_host::{Client, Interruption, Loss, Outcome, Reservation, Step, Taken};
+use gnunet_datastore_host::{
+    Client, DataHeader, Interruption, Loss, Outcome, PreparedPut, Request, Reservation, Response,
+    Step, Taken,
+};
 use gnunet_fs::client::{Event as IndexEvent, Failure as NativeIndexFailure};
 use gnunet_fs::{
     Content,
-    content::{FileEncoder, Layout, TAG_BYTES},
+    content::{FileEncoder, Layout},
+    service::OnDemand,
 };
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::{AbsoluteTime, Duration, Error as ProtocolError};
-use gnunet_wire::official::datastore::{Data, Request, Response};
+use gnunet_wire::official::fs::BlockType;
 pub(crate) use index_registration::{IndexAnswer, controlled as register_index_controlled};
 use std::{
     fmt, io,
@@ -178,6 +184,17 @@ pub(crate) struct Answer<'id> {
     pub(crate) requested_cancel: bool,
 }
 
+enum StoreRequest<'a> {
+    Borrowed {
+        request: Request<'a>,
+        query: Option<[u8; 64]>,
+    },
+    Put {
+        put: PreparedPut,
+        query: [u8; 64],
+    },
+}
+
 pub(super) async fn execute<'id>(
     store: &mut Client<'id, '_>,
     time: &mut TimeLimit,
@@ -185,14 +202,22 @@ pub(super) async fn execute<'id>(
     reservation: Option<Reservation<'id>>,
     query: Option<[u8; 64]>,
 ) -> Result<Answer<'id>, Error> {
-    execute_inner(store, time, request, reservation, query, || true, false)
-        .await
-        .map_err(|failure| failure.cause)
+    execute_inner(
+        store,
+        time,
+        StoreRequest::Borrowed { request, query },
+        reservation,
+        || true,
+        false,
+    )
+    .await
+    .map_err(|failure| failure.cause)
 }
 
 /// Drive one original operation; true continues and false requests cancellation.
 /// Observation ticks retain the same pending drive future and original deadline.
 /// An Ok Answer is an actual terminal completion, not an assertion of PUT success.
+#[cfg(any(feature = "extraction", test))]
 pub(crate) async fn execute_controlled<'id>(
     store: &mut Client<'id, '_>,
     time: &mut TimeLimit,
@@ -201,14 +226,40 @@ pub(crate) async fn execute_controlled<'id>(
     query: Option<[u8; 64]>,
     control: impl FnMut() -> bool,
 ) -> Result<Answer<'id>, Box<ExecutionFailure>> {
-    execute_inner(store, time, request, reservation, query, control, true).await
+    execute_inner(
+        store,
+        time,
+        StoreRequest::Borrowed { request, query },
+        reservation,
+        control,
+        true,
+    )
+    .await
 }
+
+pub(crate) async fn execute_put_controlled<'id>(
+    store: &mut Client<'id, '_>,
+    time: &mut TimeLimit,
+    put: PreparedPut,
+    query: [u8; 64],
+    control: impl FnMut() -> bool,
+) -> Result<Answer<'id>, Box<ExecutionFailure>> {
+    execute_inner(
+        store,
+        time,
+        StoreRequest::Put { put, query },
+        None,
+        control,
+        true,
+    )
+    .await
+}
+
 async fn execute_inner<'id>(
     store: &mut Client<'id, '_>,
     time: &mut TimeLimit,
-    request: Request<'_>,
+    request: StoreRequest<'_>,
     reservation: Option<Reservation<'id>>,
-    query: Option<[u8; 64]>,
     mut control: impl FnMut() -> bool,
     observe_control: bool,
 ) -> Result<Answer<'id>, Box<ExecutionFailure>> {
@@ -233,21 +284,29 @@ async fn execute_inner<'id>(
             .0
             .min(store.protocol_limits().max_lifetime.0),
     );
-    let fallback = if matches!(request, Request::Reserve { .. } | Request::Release { .. }) {
-        Outcome::ReservationLost
-    } else {
-        Outcome::Unknown
+    let (operation, query, fallback) = match request {
+        StoreRequest::Borrowed { request, query } => {
+            let fallback = if matches!(request, Request::Reserve { .. } | Request::Release { .. }) {
+                Outcome::ReservationLost
+            } else {
+                Outcome::Unknown
+            };
+            (store.submit(request, reservation, timeout), query, fallback)
+        }
+        StoreRequest::Put { put, query } => (
+            store.submit_prepared_put(put, reservation, timeout),
+            Some(query),
+            Outcome::Unknown,
+        ),
     };
-    let operation = store
-        .submit(request, reservation, timeout)
-        .map_err(|cause| {
-            Box::new(ExecutionFailure {
-                submission: Submission::NotSubmitted,
-                cause: cause.into(),
-                requested_cancel: false,
-                settlement_error: None,
-            })
-        })?;
+    let operation = operation.map_err(|cause| {
+        Box::new(ExecutionFailure {
+            submission: Submission::NotSubmitted,
+            cause: cause.into(),
+            requested_cancel: false,
+            settlement_error: None,
+        })
+    })?;
     let mut cause = None;
     let mut requested_cancel = false;
     loop {
@@ -271,16 +330,15 @@ async fn execute_inner<'id>(
                 ));
             }
         }
-        let observed = drive_controlled(
-            store,
-            time,
-            &mut control,
-            observe_control && !requested_cancel,
+        let observed = observe(
+            time.during(store.drive(None)),
+            (observe_control && !requested_cancel).then_some(Priority::Operation),
+            || !control(),
         )
         .await;
         let step = match observed {
-            DriveObservation::Step(step) => step,
-            DriveObservation::Cancel => {
+            Observation::Completed(step) => step,
+            Observation::Cancelled => {
                 requested_cancel = true;
                 if let Err(error) = store.cancel(operation) {
                     return Err(retire_execution(
@@ -338,37 +396,6 @@ async fn execute_inner<'id>(
     }
 }
 
-enum DriveObservation<'id> {
-    Step(Result<Result<Step<'id>, ConnectError>, Error>),
-    Cancel,
-}
-async fn drive_controlled<'id>(
-    store: &mut Client<'id, '_>,
-    time: &mut TimeLimit,
-    control: &mut impl FnMut() -> bool,
-    observe: bool,
-) -> DriveObservation<'id> {
-    // Continue ticks never reconstruct this future, its native partial cursors,
-    // its operation ID, its current channel, or either original deadline.
-    let mut native = std::pin::pin!(time.during(store.drive(None)));
-    let mut observe_tick = std::pin::pin!(async {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            if !control() {
-                return DriveObservation::Cancel;
-            }
-        }
-    });
-    std::future::poll_fn(|cx| {
-        use std::{future::Future, task::Poll};
-        match native.as_mut().poll(cx) {
-            Poll::Ready(result) => Poll::Ready(DriveObservation::Step(result)),
-            Poll::Pending if observe => observe_tick.as_mut().poll(cx),
-            Poll::Pending => Poll::Pending,
-        }
-    })
-    .await
-}
 fn retire_execution<'id>(
     store: &mut Client<'id, '_>,
     operation: gnunet_datastore_host::Operation<'id>,
@@ -599,28 +626,45 @@ impl IndexedGuard {
         self.stable().await
     }
 }
+/// The acknowledged prefix tracks both encoded work and actual DATASTORE bytes.
+#[derive(Default)]
+pub(super) struct PutProgress {
+    progress: Progress,
+    stored_bytes: u128,
+}
+
+impl PutProgress {
+    pub(super) fn progress(&self) -> Progress {
+        self.progress
+    }
+
+    pub(super) fn stored_bytes(&self) -> u128 {
+        self.stored_bytes
+    }
+
+    fn is_empty(&self) -> bool {
+        self.progress.blocks == 0
+    }
+
+    fn record_accepted(
+        &mut self,
+        plaintext_bytes: usize,
+        encoded_bytes: usize,
+        value_bytes: usize,
+    ) {
+        self.progress.blocks += 1;
+        self.progress.plaintext_bytes += plaintext_bytes as u64;
+        self.progress.encoded_bytes += encoded_bytes as u128;
+        self.stored_bytes += value_bytes as u128;
+    }
+}
+
 struct Run<'a, 'id, 'slots> {
     store: &'a mut Client<'id, 'slots>,
     time: &'a mut TimeLimit,
     options: PublishOptions,
     indexed: Option<&'a mut IndexedGuard>,
-    progress: &'a mut Progress,
-    stored_bytes: &'a mut u128,
-}
-/// Exact actual payload total shared by reservations and composite budgets.
-/// Indexed data leaves are 72-byte type6 descriptors; index nodes remain full.
-pub(crate) fn payload_bytes_wide(layout: Layout, indexed: bool) -> Result<u128, ProtocolError> {
-    if indexed {
-        let direct =
-            u128::from(layout.size()) + u128::from(layout.leaf_count()) * TAG_BYTES as u128;
-        layout
-            .encoded_tree_bytes()
-            .checked_sub(direct)
-            .and_then(|n| n.checked_add(u128::from(layout.leaf_count()) * 72))
-            .ok_or(ProtocolError::Overflow)
-    } else {
-        Ok(layout.encoded_tree_bytes())
-    }
+    puts: &'a mut PutProgress,
 }
 fn payload_bytes(layout: Layout, indexed: bool) -> Result<u64, ProtocolError> {
     u64::try_from(payload_bytes_wide(layout, indexed)?).map_err(|_| ProtocolError::TooLarge)
@@ -696,45 +740,33 @@ impl Buffers {
         options: PublishOptions,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<StoredFile, Error> {
-        let mut progress = Progress::default();
-        let mut stored_bytes = 0;
         self.store_file_tracked(
             input,
             size,
             store,
             options,
-            &mut progress,
-            &mut stored_bytes,
+            &mut PutProgress::default(),
             control,
         )
         .await
     }
     /// Internal composite-operation entry retaining every actual ACK even when
-    /// a later error occurs before another control callback. Counters must be
-    /// initially empty and remain owned by the caller on both Ok and Err.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Composite publication retains original ACK counters independently of the returned cause"
-    )]
+    /// a later error occurs before another control callback. The caller lends
+    /// an empty ledger and retains it on both Ok and Err.
     pub(super) async fn store_file_tracked<'id>(
         &mut self,
         input: &mut (impl AsyncRead + Unpin),
         size: u64,
         mut store: Client<'id, '_>,
         options: PublishOptions,
-        progress: &mut Progress,
-        stored_bytes: &mut u128,
+        puts: &mut PutProgress,
         mut control: impl FnMut(Progress) -> Control,
     ) -> Result<StoredFile, Error> {
-        if *progress != Progress::default()
-            || *stored_bytes != 0
-            || store.pending() != 0
-            || store.retained_replies() != (0, 0)
-        {
+        if !puts.is_empty() || store.pending() != 0 || store.retained_replies() != (0, 0) {
             return Err(ProtocolError::NotReady.into());
         }
         let mut time = TimeLimit::new(store.clock(), options.deadline, options.native_deadline)?;
-        self.prepare(size, options.limits)?;
+        self.prepare_frontier(size, options.limits)?;
         self.store_prepared(
             input,
             size,
@@ -743,8 +775,7 @@ impl Buffers {
                 time: &mut time,
                 options,
                 indexed: None,
-                progress,
-                stored_bytes,
+                puts,
             },
             &mut control,
         )
@@ -774,8 +805,7 @@ impl Buffers {
         let mut file_id = None;
         let mut registration = IndexRegistration::NotSubmitted;
         let mut hashed_bytes = 0;
-        let mut progress = Progress::default();
-        let mut stored_bytes = 0;
+        let mut puts = PutProgress::default();
         let mut index_retirement_error = None;
         let result: Result<StoredFile, IndexPublishCause> = async {
             if store.pending() != 0 || store.retained_replies() != (0, 0) {
@@ -783,6 +813,7 @@ impl Buffers {
             }
             let mut time =
                 TimeLimit::new(store.clock(), options.deadline, options.native_deadline)?;
+            let progress = puts.progress();
             if control(progress) == Control::Cancel {
                 return Err(Error::Cancelled(progress).into());
             }
@@ -859,8 +890,7 @@ impl Buffers {
                     time: &mut time,
                     options,
                     indexed: Some(&mut guard),
-                    progress: &mut progress,
-                    stored_bytes: &mut stored_bytes,
+                    puts: &mut puts,
                 },
                 &mut control,
             )
@@ -868,6 +898,8 @@ impl Buffers {
             .map_err(Into::into)
         }
         .await;
+        let progress = puts.progress();
+        let stored_bytes = puts.stored_bytes();
         match result {
             Ok(stored) => Ok(IndexedFile {
                 file_id: match file_id {
@@ -911,8 +943,7 @@ impl Buffers {
             time,
             options,
             mut indexed,
-            progress,
-            stored_bytes,
+            puts,
         } = run;
         let layout = Layout::new(size);
         let mut reservation = None;
@@ -949,20 +980,42 @@ impl Buffers {
         let mut encoder = FileEncoder::new(size, &mut self.keys)?;
         while let Some(node) = encoder.next() {
             time.during(std::future::ready(())).await?;
-            if control(*progress) == Control::Cancel {
-                return Err(Error::Cancelled(*progress));
+            let progress = puts.progress();
+            if control(progress) == Control::Cancel {
+                return Err(Error::Cancelled(progress));
             }
+            let descriptor = if node.level() == 0 {
+                indexed.as_deref().map(|guard| OnDemand {
+                    file_id: guard.file_id,
+                    offset: node.range().start,
+                })
+            } else {
+                None
+            };
+            let value_bytes = if descriptor.is_some() {
+                OnDemand::BYTES
+            } else {
+                node.encoded_bytes()
+            };
+            let mut buffer = store.put_buffer(value_bytes)?;
+            let encoding = if descriptor.is_some() {
+                self.block.as_mut_slice()
+            } else {
+                buffer.value_mut()
+            };
             let encoded = if node.level() == 0 {
                 let length = node.plaintext_bytes();
-                time.during(read_exact(input, &mut self.block[..length]))
+                time.during(read_exact(input, &mut encoding[..length]))
                     .await??;
                 if let Some(guard) = indexed.as_deref_mut() {
-                    guard.hash.update(&self.block[..length]);
+                    guard.hash.update(&encoding[..length]);
                 }
-                encoder.push_data_in_place(&mut self.block)?
+                encoder.push_data_in_place(encoding)?
             } else {
-                encoder.emit_index(&mut self.block)?
+                encoder.emit_index(encoding)?
             };
+            let key = encoded.block().key().query;
+            let encoded_bytes = encoded.block().bytes().len();
             if encoder.next().is_none() {
                 let mut extra = [0];
                 loop {
@@ -977,47 +1030,43 @@ impl Buffers {
                     time.during(guard.finish()).await??;
                 }
             }
-            let key = encoded.block().key().query;
-            let ciphertext = encoded.block().bytes();
-            let mut descriptor = [0; 72];
-            let (kind, bytes) = if node.level() == 0 {
-                if let Some(guard) = indexed.as_deref() {
-                    descriptor[..64].copy_from_slice(&guard.file_id);
-                    descriptor[64..].copy_from_slice(&node.range().start.to_be_bytes());
-                    (6, descriptor.as_slice())
-                } else {
-                    (1, ciphertext)
-                }
+            let kind = if let Some(descriptor) = descriptor {
+                buffer.value_mut().copy_from_slice(&descriptor.encode());
+                OnDemand::KIND
+            } else if node.level() == 0 {
+                BlockType::DBLOCK.value()
             } else {
-                (2, ciphertext)
+                BlockType::IBLOCK.value()
             };
-            let answer = execute(
+            let put = buffer.prepare(DataHeader {
+                reservation: reservation.map_or(0, Reservation::value),
+                kind,
+                priority: options.blocks.priority,
+                anonymity: options.blocks.anonymity,
+                replication: options.blocks.replication,
+                uid: 0,
+                expiration: options.blocks.expiration,
+                key: &key,
+            })?;
+            let answer = execute_inner(
                 store,
                 time,
-                Request::Put(Data {
-                    reservation: reservation.map_or(0, Reservation::value),
-                    kind,
-                    priority: options.blocks.priority,
-                    anonymity: options.blocks.anonymity,
-                    replication: options.blocks.replication,
-                    uid: 0,
-                    expiration: options.blocks.expiration,
-                    key: &key,
-                    value: bytes,
-                }),
+                StoreRequest::Put { put, query: key },
                 reservation,
-                Some(key),
+                || true,
+                false,
             )
-            .await?;
+            .await
+            .map_err(|failure| failure.cause)?;
             if !accepted_put(&answer) {
                 return Err(refused(answer, Some(key)));
             }
-            progress.blocks += 1;
-            progress.encoded_bytes += ciphertext.len() as u128;
-            *stored_bytes += bytes.len() as u128;
-            if node.level() == 0 {
-                progress.plaintext_bytes += node.plaintext_bytes() as u64;
-            }
+            let plaintext_bytes = if node.level() == 0 {
+                node.plaintext_bytes()
+            } else {
+                0
+            };
+            puts.record_accepted(plaintext_bytes, encoded_bytes, value_bytes);
         }
         let content = encoder.content().ok_or(ProtocolError::NotReady)?;
         let cleanup = if let Some(token) = reservation {
@@ -1069,7 +1118,7 @@ impl Buffers {
         };
         Ok(StoredFile {
             content,
-            progress: *progress,
+            progress: puts.progress(),
             cleanup,
         })
     }

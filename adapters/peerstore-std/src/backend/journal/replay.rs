@@ -1,10 +1,11 @@
 //! Read only the observed WAL extent and apply complete, verified transactions.
 
 use super::{
-    DIGEST, ENTRY, Failure, HEADER, Kind, MAGIC, MAX_BODY, Recovery, Stored, checksum, native,
+    Catalog, DIGEST, ENTRY, Failure, HEADER, Kind, MAGIC, MAX_BODY, Recovery, Stored, native,
     protocol,
 };
 use crate::backend::catalog::Mode;
+use gnunet_hash::{hash512, hash512_parts};
 use gnunet_types::Error;
 use std::io::{BufReader, Read};
 
@@ -15,6 +16,53 @@ const MIN_ENTRY_BYTES: u64 = (ENTRY + DIGEST) as u64;
 pub(super) struct Replay {
     pub(super) sequence: u64,
     pub(super) end: u64,
+}
+
+// Bulk hydration needs only UID order. The first replacement builds the same
+// index as live requests, allowing later replacements to inspect matching peers.
+enum Records {
+    Loading(Recovery),
+    Indexed(Catalog),
+}
+
+impl Records {
+    fn restore(self, row: Stored) -> Result<Self, Failure> {
+        match self {
+            Self::Loading(mut recovery) if matches!(row.mode(), Mode::Multiple) => {
+                recovery
+                    .append(row)
+                    .map_err(|error| protocol("wal-record-bound", error))?;
+                Ok(Self::Loading(recovery))
+            }
+            state => {
+                let mut catalog = state.into_catalog()?;
+                catalog
+                    .restore(row)
+                    .map_err(|error| protocol("wal-record-bound", error))?;
+                Ok(Self::Indexed(catalog))
+            }
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        match self {
+            Self::Loading(recovery) => {
+                recovery.expire(now);
+            }
+            Self::Indexed(catalog) => {
+                catalog.remove_expired(now);
+            }
+        }
+    }
+
+    fn into_catalog(self) -> Result<Catalog, Failure> {
+        match self {
+            Self::Loading(recovery) => recovery
+                .finish()
+                .map_err(|error| protocol("replay-selector-index", error)),
+            Self::Indexed(catalog) => Ok(catalog),
+        }
+    }
 }
 
 struct Entry {
@@ -58,7 +106,7 @@ impl Entry {
         input
             .read_exact(&mut sum)
             .map_err(|e| native("replay-digest", e))?;
-        if checksum([self.bytes.as_slice(), body]) != sum {
+        if hash512_parts(&[&self.bytes, body]) != sum {
             return Err(protocol("wal-checksum", Error::Storage));
         }
         Ok(())
@@ -85,15 +133,15 @@ impl Entry {
 
 pub(super) fn read(
     input: &mut impl Read,
-    catalog: &mut Recovery,
+    recovery: Recovery,
     size: u64,
-) -> Result<Replay, Failure> {
+) -> Result<(Replay, Catalog), Failure> {
     let mut input = input.take(size);
     let mut header = [0; HEADER];
     input
         .read_exact(&mut header)
         .map_err(|e| native("replay-header", e))?;
-    if &header[..8] != MAGIC || checksum([&header[..16]]) != header[16..] {
+    if &header[..8] != MAGIC || hash512(&header[..16]) != header[16..] {
         return Err(protocol("wal-header", Error::Storage));
     }
     let checkpoint = u64::from_be_bytes(
@@ -105,9 +153,10 @@ pub(super) fn read(
         sequence: checkpoint,
         end: HEADER as u64,
     };
+    let mut records = Records::Loading(recovery);
     let remaining = size - replay.end;
     if remaining < MIN_ENTRY_BYTES {
-        return Ok(replay);
+        return Ok((replay, records.into_catalog()?));
     }
 
     let mut input = BufReader::with_capacity(remaining.min(READ_AHEAD_BYTES) as usize, input);
@@ -121,34 +170,42 @@ pub(super) fn read(
         match entry.kind {
             Kind::Snapshot => {
                 let body = entry.record(&mut input)?;
-                if last_snapshot.is_none_or(|prior| sequence <= prior) || sequence > checkpoint {
+                let (Records::Loading(recovery), Some(prior)) = (&mut records, last_snapshot)
+                else {
+                    return Err(protocol("snapshot-sequence", Error::Replay));
+                };
+                if sequence <= prior || sequence > checkpoint {
                     return Err(protocol("snapshot-sequence", Error::Replay));
                 }
-                let (row, _) =
+                let row =
                     Stored::load(sequence, body).map_err(|e| protocol("snapshot-record", e))?;
-                catalog
-                    .restore(row, Mode::Multiple)
+                recovery
+                    .append(row)
                     .map_err(|e| protocol("snapshot-bound", e))?;
                 last_snapshot = Some(sequence);
             }
             Kind::Store => {
                 let body = entry.record(&mut input)?;
                 advance(&mut replay, &mut last_snapshot, sequence)?;
-                let (row, mode) =
-                    Stored::load(sequence, body).map_err(|e| protocol("wal-record", e))?;
-                catalog
-                    .restore(row, mode)
-                    .map_err(|e| protocol("wal-record-bound", e))?;
+                let row = Stored::load(sequence, body).map_err(|e| protocol("wal-record", e))?;
+                records = records.restore(row)?;
             }
             Kind::Expire => {
                 let now = entry.expiry(&mut input)?;
                 advance(&mut replay, &mut last_snapshot, sequence)?;
-                catalog.expire(now);
+                records.expire(now);
             }
         }
         replay.end += entry.total_bytes();
     }
-    Ok(replay)
+    let catalog = match records {
+        Records::Indexed(mut catalog) => {
+            catalog.reclaim_capacity();
+            catalog
+        }
+        loading => loading.into_catalog()?,
+    };
+    Ok((replay, catalog))
 }
 
 fn advance(

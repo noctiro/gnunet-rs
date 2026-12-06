@@ -42,7 +42,10 @@ need a separate owned message can use `Receiver::boxed` or `Receiver::initial`.
 
 Sender and receiver master tables allocate as masters are admitted. The tables
 move handles without relocating the stored keys, which are erased on retirement.
-The sender pads and seals each BOX in its final owned packet buffer.
+The sender pads and seals Initial and BOX packets in their final owned buffer.
+Its checked datagram layout determines both application MTUs and the rekey
+extent. The native host selects the official layout from the actual socket
+family; rotation and liveness policy carry no datagram size.
 `Sender::prepare_acknowledgement` reports a positive credit delta before the
 sender changes its credit or clock, so the adapter can reserve an effect first. The
 receiver counts unconsumed selectors per window. Receive plans borrow the exact

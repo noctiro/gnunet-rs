@@ -9,9 +9,11 @@ use crate::{
     output::{Json, bytes, copy},
 };
 pub use cors::Cors;
+#[cfg(feature = "oidc")]
+pub(crate) use cors::validate_http_origin;
 use gnunet_rest::{
     http::{self, Expectation, Header, RequestFramer, RequestProgress},
-    route::{self, Endpoint, Family, Resolution},
+    route::{Endpoint, Family, Resolution, Router},
 };
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
@@ -180,6 +182,7 @@ pub enum Progress {
 /// Jobs allocate storage on admission and progress on their own readiness.
 pub struct Server<'a, 'id, I: gnunet_dns::Idna> {
     handlers: &'a Handlers<'id, I>,
+    routes: Router<'a>,
     policy: &'a Policy,
     limits: Limits,
     options: ServiceOptions,
@@ -207,8 +210,17 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
         {
             return Err(Fault::InvalidInput.into());
         }
+        #[cfg(feature = "oidc")]
+        let routes = handlers
+            .oidc_port
+            .map(crate::oidc::Provider::router)
+            .transpose()?
+            .unwrap_or_default();
+        #[cfg(not(feature = "oidc"))]
+        let routes = Router::default();
         Ok(Self {
             handlers,
+            routes,
             policy,
             limits,
             options,
@@ -278,7 +290,13 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
         let policy = self.policy;
         let limits = self.limits;
         self.jobs.insert(connection_job(
-            connection, handlers, policy, limits, until, hard, logical,
+            connection,
+            handlers,
+            self.routes,
+            policy,
+            limits,
+            (until, hard),
+            logical,
         ))?;
         Ok(())
     }
@@ -385,10 +403,10 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
 async fn connection_job<I: gnunet_dns::Idna>(
     mut connection: Connection,
     handlers: &Handlers<'_, I>,
+    routes: Router<'_>,
     policy: &Policy,
     limits: Limits,
-    until: u64,
-    hard: Instant,
+    (until, hard): (u64, Instant),
     logical: Deadline,
 ) -> Report {
     let mut native = Box::pin(tokio::time::sleep_until(hard));
@@ -425,7 +443,7 @@ async fn connection_job<I: gnunet_dns::Idna>(
                             break (None, None, None, origin);
                         }
                         let mut scratch = bytes(head.target().len())?;
-                        match route::resolve_head(&head, &mut scratch)? {
+                        match routes.resolve_head(&head, &mut scratch)? {
                             Resolution::Found(route) => {
                                 if let Endpoint::Options(family) = route.endpoint() {
                                     let response = match handlers.options(family) {
@@ -482,7 +500,7 @@ async fn connection_job<I: gnunet_dns::Idna>(
                     Err(error) => return Err(Error::Core(error)),
                 };
                 let path = path.as_mut().ok_or(Fault::Conflict)?;
-                let Resolution::Found(route) = route::resolve(&request, path)? else {
+                let Resolution::Found(route) = routes.resolve(&request, path)? else {
                     return Err(Fault::Conflict.into());
                 };
                 let endpoint = route.endpoint();

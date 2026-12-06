@@ -2,7 +2,7 @@
 
 use super::{Event, Reason};
 use crate::time::Bounds;
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_pils::client::{Epoch, OperationId};
 use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_types::Error;

@@ -1,9 +1,5 @@
 //! Signed inverse-route leases are independent of later LEARN admission work.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check actual signed route admission and identity boundaries"
-)]
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
     PeerId,
     dv::{self, Learn, VerifiedLearn, routes::*},

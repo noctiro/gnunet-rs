@@ -80,7 +80,7 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    pub(super) fn validate(self) -> Result<(), Error> {
+    pub(crate) fn validate(self) -> Result<(), Error> {
         if self.clients == 0
             || self.ports == 0
             || self.channels == 0

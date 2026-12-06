@@ -295,18 +295,6 @@ pub(super) async fn list(
             Wake::Step(Ok(step)) => step,
         };
         match step {
-            ipc::Step::Connected => {
-                if report.attached {
-                    report.reason = "source_changed";
-                    operation = Some(Cause::SecondAttachment);
-                    break;
-                }
-                report.attached = true;
-            }
-            ipc::Step::Written { bytes, complete } => {
-                report.request_written_bytes += bytes;
-                report.request_wholewritten |= complete;
-            }
             ipc::Step::Event(response) => match response.event() {
                 Event::IndexEntry { file_id, filename } => {
                     // Observe first, then classify/output. Reading IndexEnd
@@ -347,28 +335,44 @@ pub(super) async fn list(
                     break;
                 }
             },
-            ipc::Step::Retry { cause, .. } => {
-                if report.attached || client.failure().is_some() {
-                    report.reason = "source_lost";
-                    operation = Some(Cause::Native(cause));
+            ipc::Step::Progress(progress) => match progress {
+                ipc::Progress::Connected => {
+                    if report.attached {
+                        report.reason = "source_changed";
+                        operation = Some(Cause::SecondAttachment);
+                        break;
+                    }
+                    report.attached = true;
+                }
+                ipc::Progress::Written { bytes, complete } => {
+                    report.request_written_bytes += bytes;
+                    report.request_wholewritten |= complete;
+                }
+                ipc::Progress::Retry { cause, .. } => {
+                    if report.attached || client.failure().is_some() {
+                        report.reason = "source_lost";
+                        operation = Some(Cause::Native(cause));
+                        break;
+                    }
+                    report.initial_retries = report.initial_retries.saturating_add(1);
+                    if report.initial_retry.is_none() {
+                        report.initial_retry = Some(cause);
+                    }
+                }
+                ipc::Progress::Unavailable(e) => {
+                    report.reason = "source_unavailable";
+                    operation = Some(Cause::Native(e));
                     break;
                 }
-                report.initial_retries = report.initial_retries.saturating_add(1);
-                if report.initial_retry.is_none() {
-                    report.initial_retry = Some(cause);
+                ipc::Progress::Finished => {
+                    report.reason = "missing_index_end";
+                    operation = Some(Cause::Finished);
+                    break;
                 }
-            }
-            ipc::Step::Unavailable(e) => {
-                report.reason = "source_unavailable";
-                operation = Some(Cause::Native(e));
-                break;
-            }
-            ipc::Step::Finished => {
-                report.reason = "missing_index_end";
-                operation = Some(Cause::Finished);
-                break;
-            }
-            _ => {}
+                ipc::Progress::Read { .. }
+                | ipc::Progress::Ignored
+                | ipc::Progress::WaitDeadline => {}
+            },
         }
         tokio::task::yield_now().await;
     }

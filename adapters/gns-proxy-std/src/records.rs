@@ -1,6 +1,7 @@
 //! Exact GNS result projection for one SOCKS TCP destination.
 use crate::{Error, budget::Budget, tls, vpn};
-use gnunet_gnsrecord::{RecordFlags, RecordSet, RecordType};
+use gnunet_gns_client_host::AnswerRecords;
+use gnunet_gnsrecord::{RecordFlags, RecordType};
 use gnunet_types::Error as Fault;
 use gnunet_vpn_client_host::{Family, Protocol, Service};
 use std::{
@@ -154,7 +155,7 @@ impl Plan {
     pub(crate) fn gns(
         name: &str,
         port: u16,
-        records: RecordSet<'_>,
+        records: AnswerRecords<'_>,
         disable_ipv6: bool,
         limits: Limits,
         budget: &Budget,

@@ -1,8 +1,16 @@
-use crate::{Peer, Port};
+use crate::{Peer, Port, wire::Message};
 use alloc::vec::Vec;
-use core::marker::PhantomData;
+use core::{fmt, marker::PhantomData, ops::Deref};
 use gnunet_types::Error;
-use gnunet_wire::official::{MessageHeader, message_type};
+use gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE;
+#[cfg(feature = "shared-frame")]
+use gnunet_wire::official::{FrameStorage, SharedFrame};
+use gnunet_wire::official::{MessageHeader, OwnedFrame, message_type};
+
+#[cfg(feature = "shared-frame")]
+type ClientFrameBody = FrameStorage;
+#[cfg(not(feature = "shared-frame"))]
+type ClientFrameBody = OwnedFrame;
 
 /// Exclusive brand root for one real local IPC Line. No native work is hidden.
 #[derive(Default)]
@@ -105,6 +113,43 @@ impl Source {
         self.0
     }
 }
+
+/// One received CADET frame and the native delivery to which it belongs.
+///
+/// The frame borrows the native input buffer. The session checks the call,
+/// source and delivery sequence before accepting it.
+pub struct PeerDelivery<'id, 'frame> {
+    pub(super) call: CallId<'id>,
+    pub(super) source: Source,
+    pub(super) serial: u64,
+    pub(super) message: Message<'frame>,
+}
+impl fmt::Debug for PeerDelivery<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerDelivery")
+            .field("call", &self.call)
+            .field("source", &self.source)
+            .field("serial", &self.serial)
+            .finish_non_exhaustive()
+    }
+}
+impl<'id, 'frame> PeerDelivery<'id, 'frame> {
+    /// Associate the decoded frame with its call, source and native sequence.
+    pub const fn new(
+        call: CallId<'id>,
+        source: Source,
+        serial: u64,
+        message: Message<'frame>,
+    ) -> Self {
+        Self {
+            call,
+            source,
+            serial,
+            message,
+        }
+    }
+}
+
 /// Validated per-Line storage and original time limits. Amounts bound retained
 /// core-owned capacities, not allocator overhead, crypto stack or process RSS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,9 +158,9 @@ pub struct Limits {
     pub calls: usize,
     /// Normal queued effects, excluding reserved retirement slots.
     pub effects: usize,
-    /// Maximum complete official frame, additionally clamped by CADET64348.
+    /// Maximum complete local frame, including its header.
     pub frame_bytes: usize,
-    /// Sum of actual queued frame Vec capacities.
+    /// Sum of actual queued frame backing capacities.
     pub queued_bytes: usize,
     /// Metadata capacities plus simultaneous queued frame capacities.
     pub retained_bytes: usize,
@@ -131,7 +176,7 @@ impl Default for Limits {
         Self {
             calls: 32,
             effects: 128,
-            frame_bytes: 64348,
+            frame_bytes: MAX_APPLICATION_MESSAGE_SIZE,
             queued_bytes: 1048576,
             retained_bytes: 2097152,
             ring_timeout: 86400000000,
@@ -141,6 +186,12 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    /// Maximum complete peer frame after applying the CADET application limit.
+    #[must_use]
+    pub fn max_peer_frame_bytes(self) -> usize {
+        self.frame_bytes.min(MAX_APPLICATION_MESSAGE_SIZE)
+    }
+
     /// Validate finite resource profiles before allocating any metadata.
     pub fn validate(self) -> Result<Self, Error> {
         if self.calls == 0
@@ -203,6 +254,54 @@ pub enum RequestOutcome<'id> {
     /// ignored. No native write or acknowledgement is created.
     Ignored,
 }
+
+/// Exact immutable local IPC frame retained by an effect and its terminal receipt.
+pub struct ClientFrame(ClientFrameBody);
+
+impl ClientFrame {
+    pub(super) fn unique(frame: OwnedFrame) -> Self {
+        #[cfg(feature = "shared-frame")]
+        let frame = FrameStorage::Unique(frame);
+        Self(frame)
+    }
+
+    #[cfg(feature = "shared-frame")]
+    pub(super) fn shareable(frame: OwnedFrame) -> Result<Self, Error> {
+        let shared = SharedFrame::try_new(frame).map_err(|rejected| rejected.reason)?;
+        Ok(Self(shared.into()))
+    }
+
+    /// Borrow the original bytes independently of any native write cursor.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
+    /// Full retained byte capacity, including any spare backing storage.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.0.retained_bytes()
+    }
+
+    /// Borrow the backing that the native queue can retain without copying.
+    #[cfg(feature = "shared-frame")]
+    #[must_use]
+    pub const fn shared_backing(&self) -> Option<&SharedFrame> {
+        match &self.0 {
+            FrameStorage::Shared(frame) => Some(frame),
+            FrameStorage::Unique(_) => None,
+        }
+    }
+}
+
+impl Deref for ClientFrame {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.bytes()
+    }
+}
+
 /// One actual operation for the native owner. Frames contain only original
 /// public protocol/audio data; no private734 material is retained here.
 pub enum Action<'id> {
@@ -232,7 +331,7 @@ pub enum Action<'id> {
         /// Original call.
         call: CallId<'id>,
         /// Exact original complete frame.
-        frame: Vec<u8>,
+        frame: ClientFrame,
     },
     /// Return credit for exactly one original input delivery after admission.
     ReceiveDone {
@@ -292,7 +391,8 @@ impl<'id> Action<'id> {
     }
     pub(super) fn bytes(&self) -> usize {
         match self {
-            Self::PeerFrame { frame, .. } | Self::ClientFrame { frame, .. } => frame.capacity(),
+            Self::PeerFrame { frame, .. } => frame.capacity(),
+            Self::ClientFrame { frame, .. } => frame.retained_bytes(),
             _ => 0,
         }
     }

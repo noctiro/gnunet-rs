@@ -9,8 +9,7 @@ Use an explicit HashOrder matching the peer C ABI. The official hash comparator
 compares native u32 words from the end; raw-byte ordering is different. Vector
 admission rejects duplicate keys even if one value is zero, retains the all-zero
 key, excludes zero coefficients from SETI, then seals the matched vector
-on original SETI Done. Signed MIN is safe in Rust; fixed C call sites assert on
-that value, so this does not claim C accepts MIN.
+on SETI DONE. Rust accepts signed `MIN`; the pinned C call sites assert on it.
 
 The Computation owner keeps one immutable original native effect. Admit before
 native I/O and complete only the original whole-write or physical-close
@@ -29,8 +28,8 @@ producer sends two points; this core does not repeat that oversized-frame bug. A
 source ownership/capacity accounting is not an RSS or measured performance
 claim. The DLOG default is inclusive +/-1048576 with memory 1024. Construction,
 heap ordering and searching advance in explicit finite work units. There is no
-fake zero result or unbounded DLOG scan, and this is not a constant-time claim. Secrets/partial entropy and owned coefficient storage are explicitly wiped;
-compiler registers/allocator process residue are not claimed to be audited.
+unbounded scan. The search is variable-time. The core erases owned secrets,
+partial entropy and coefficient storage.
 
 Only original SETI DONE over the sealed empty matched vector establishes
 successful empty-intersection completion. Alice returns the exact mathematical
@@ -43,21 +42,16 @@ their failure paths. A post-DONE physical source retirement may preserve the
 already established zero through the existing local-work API and keeps its
 independent cleanup cause.
 
-The fixed C ECC services do not correctly complete their own empty-intersection
-peer workflow: Alice sends no cryptodata for an empty set, while Bob's DONE
-branch compares the local client count. This change interoperates with the
-public C result consumer; it does not claim empty-profile interoperability with
-those broken C peer services. Nonempty input-point validation and encryption remain unchanged. Canonical identity aggregate columns flow through ordinary unblinding and
-bounded DLOG, including a genuine zero result from a nonempty intersection. The complete original SETI DONE, final receive/write receipts and cleanup are
-still required. The fixed C peer's scalar-multiplication primitive rejects an
-identity G aggregate; no successful C-peer result is claimed for that profile. An identity H column follows its separate addition path and is not covered by
-that specific reference failure. Rust preserves the group arithmetic
-and official point encoding. A normal nonempty result retains exact MPI STD
-magnitude/range fields. Nonempty Bob success remains its local last
-aggregate-send completion, not a fabricated Alice product. Native default-ECC SETI/CADET/IPC composition and ordinary Alice/Bob service
-entrypoints are integrated with selected compiler checks. Paillier session and
-native service profiles remain separate work. This core grants no whole SCALARPRODUCT or interoperability
-completion credit.
+The pinned C ECC peers can fail on an empty intersection: Alice sends no
+cryptodata and Bob's DONE branch compares the local client count. C's public
+client can still decode the ordinary zero response. The C peer also rejects an
+identity G aggregate in scalar multiplication; an identity H column uses
+addition and does not hit that failure. Rust processes both identity columns
+through the ordinary multipart computation and keeps the official point and
+MPI result encodings. Bob completes on its final local aggregate write.
+
+See the [service guide](../../apps/gnunet-service-scalarproduct/README.md) for
+the installed ECC and Paillier entry points.
 
 A multi-message CADET outer packet remains owned by the host through every
 inner message. Completion::Processed is legal only for ReceiveDone and records
@@ -80,7 +74,3 @@ the mathematical result. Missing inputs, incomplete aggregates, unknown
 last writes, failed SETI and cancellation keep their ordinary failure behavior.
 The [native host](../../adapters/scalarproduct-std/README.md) owns outer-tail
 validation and physical retirement.
-
-Identity G or H columns and an exact zero product use the full multipart
-computation. They do not select a new wire message, zero shortcut or fallback
-algorithm.

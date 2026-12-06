@@ -64,7 +64,7 @@ fn unknown_sync_candidate_waits_for_actual_signed_dependency_at_minimum_capacity
         name: Text::new(b"actual dependency")?,
     };
     let encoded = signed(&local, &LOCAL, &epoch, body, 10)?;
-    let candidate = gnunet_crypto::hash512(&encoded.expose()[68..]);
+    let candidate = gnunet_hash::hash512(&encoded.expose()[68..]);
     let operation = sync(&mut core, address.0, address.1)?;
     reply(&mut core, address.1, &candidate, &epoch)?;
     assert_eq!(core.operation_phase(operation)?, OperationPhase::Written);
@@ -80,7 +80,7 @@ fn unknown_sync_candidate_waits_for_actual_signed_dependency_at_minimum_capacity
     };
     assert_eq!(binding.operation, retrieval);
     core.write_progress(binding, frame.expose().len(), true)?;
-    let sender = gnunet_crypto::hash512(&local.public_key()?);
+    let sender = gnunet_hash::hash512(&local.public_key()?);
     core.on_notification(
         address.1,
         wire::Response::Receive {
@@ -118,7 +118,7 @@ fn only_the_exact_missing_dependency_can_sign_during_an_unresolved_sync() -> Res
         name: Text::new(b"recovered signed frontier")?,
     };
     let original = signed(&local, &LOCAL, &joined, name, 110)?;
-    let target = gnunet_crypto::hash512(&original.expose()[68..]);
+    let target = gnunet_hash::hash512(&original.expose()[68..]);
     let sync_op = sync(&mut core, room, source)?;
     reply(&mut core, source, &target, &joined)?;
     core.advance(room, 120)?;
@@ -151,35 +151,29 @@ fn only_the_exact_missing_dependency_can_sign_during_an_unresolved_sync() -> Res
         Err(Error::Protocol(Fault::NotReady))
     ));
     let request = core.prepare_history_request(source, member, target, 120, 9000)?;
-    let Work::Sign {
-        binding,
-        kind,
-        body,
-        sender,
-        previous,
-        timestamp,
-        ..
-    } = core.take_work(room)?.ok_or(Fault::NotReady)?
-    else {
+    let Work::Sign { binding, kind, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
         return Err(Fault::Conflict.into());
     };
     assert_eq!(binding.operation, request);
-    assert_eq!(previous, joined);
     assert_eq!(kind, wire::envelope::Kind::REQUEST);
-    let body = Body::decode(kind, body.expose(), PROFILE)?;
-    assert!(matches!(body, Body::Request { hash } if *hash == target));
-    let request = signed(&local, &sender, &previous, body, timestamp)?;
-    core.complete_signature_from(binding, request.expose(), padding::Decode::Absent, 120)?;
+    complete_test_signature(&mut core, binding, &local, 120)?;
     let Work::Wire { binding, frame, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
         return Err(Fault::Conflict.into());
     };
+    let request = wire::message::Message::decode(
+        client_send(&frame, &ROOM)?,
+        PROFILE,
+        padding::Decode::Absent,
+    )?;
+    assert_eq!(request.header().previous, &joined);
+    assert!(matches!(request.body(), Body::Request { hash } if *hash == target));
     core.write_progress(binding, frame.expose().len(), true)?;
     assert_eq!(core.operation_phase(sync_op)?, OperationPhase::Written);
     core.on_notification(
         source,
         wire::Response::Receive {
             key: &ROOM,
-            sender: &gnunet_crypto::hash512(&local.public_key()?),
+            sender: &gnunet_hash::hash512(&local.public_key()?),
             context: &[0; 64],
             hash: &target,
             epoch: &joined,
@@ -316,7 +310,7 @@ fn startup_merge(same_epoch: bool) -> Result<(), Error> {
         previous: &other,
     };
     let bytes = signed(&peer, &peer_id, &previous, body, 0)?;
-    let merged = gnunet_crypto::hash512(&bytes.expose()[68..]);
+    let merged = gnunet_hash::hash512(&bytes.expose()[68..]);
     let epoch = if same_epoch { joined } else { merged };
     assert_eq!(
         receive(&mut core, address, &peer, &peer_id, &previous, epoch, body)?,

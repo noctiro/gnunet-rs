@@ -1,8 +1,4 @@
 //! Original DNS callbacks over accepted private TCP connections.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact output bytes and retirement of the original connection"
-)]
 use gnunet_dns_service_host::{
     Error, Event, Limits, Progress, Server,
     core::{

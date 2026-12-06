@@ -13,9 +13,10 @@ std = ["alloc", "gnunet-types/std"]
 
 [dependencies]
 atomic-waker = { workspace = true, optional = true }
+gnunet-eddsa.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
 zeroize.workspace = true
 subtle.workspace = true
 gnunet-idna = { workspace = true, optional = true }

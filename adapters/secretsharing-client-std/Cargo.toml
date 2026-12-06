@@ -13,5 +13,9 @@ gnunet-wire.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 zeroize.workspace = true
 
+[dev-dependencies]
+gnunet-native.workspace = true
+gnunet-secretsharing.workspace = true
+
 [lints]
 workspace = true

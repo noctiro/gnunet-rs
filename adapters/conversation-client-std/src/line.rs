@@ -310,14 +310,22 @@ impl Line {
             .channel
             .framing()
             .map_or(Ok(0), Framed::retained_storage_bytes)?;
-        self.storage_bytes(framing)
+        self.with_audio_storage(self.storage_bytes(framing)?)
     }
     fn storage_commitment_bytes(&self) -> Result<usize, Error> {
+        self.with_audio_storage(self.non_audio_commitment_bytes()?)
+    }
+    fn non_audio_commitment_bytes(&self) -> Result<usize, Error> {
         let framing = self
             .channel
             .framing()
             .map_or(Ok(0), Framed::storage_commitment_bytes)?;
         self.storage_bytes(framing)
+    }
+    fn with_audio_storage(&self, bytes: usize) -> Result<usize, Error> {
+        Ok(bytes
+            .checked_add(self.audio.snapshot().ok_or(Fault::Conflict)?.1)
+            .ok_or(Fault::Overflow)?)
     }
     fn storage_bytes(&self, framing: usize) -> Result<usize, Error> {
         let mut sum = framing;
@@ -347,9 +355,6 @@ impl Line {
                     .ok_or(Fault::Overflow)?;
             }
         }
-        sum = sum
-            .checked_add(self.audio.snapshot().ok_or(Fault::Conflict)?.1)
-            .ok_or(Fault::Overflow)?;
         Ok(sum)
     }
     fn row_index(&self, call: &Call) -> Result<usize, Error> {

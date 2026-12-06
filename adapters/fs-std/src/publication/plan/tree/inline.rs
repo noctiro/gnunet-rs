@@ -1,17 +1,11 @@
 //! Optional, authenticated FULL_DATA for one original directory member.
 use super::Error;
-use crate::Buffers;
-use gnunet_fs::{
-    Content, Uri,
-    content::{BLOCK_BYTES, Layout},
-    directory as dir, metadata as md,
-};
+use crate::{Buffers, tree::compact_metadata};
+use gnunet_fs::{Uri, content::Layout, directory as dir, metadata as md};
 use std::{
     fs::File,
     io::{Read, Seek},
 };
-
-const MAX_INLINE_BYTES: usize = 65536;
 
 pub(super) enum Source<'a, 'p> {
     File(&'a mut File),
@@ -28,24 +22,24 @@ impl Scratch {
     pub(super) fn metadata(
         &mut self,
         source: Source<'_, '_>,
-        content: Content,
         uri: Uri<'_>,
-        base: &[u8],
+        base: &md::OwnedUncompressed,
         output_limit: usize,
         buffers: &mut Buffers,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        let Ok(size @ 1..=MAX_INLINE_BYTES) = usize::try_from(content.size) else {
+    ) -> Result<Option<md::OwnedUncompressed>, Error> {
+        let content = match uri {
+            Uri::Content(content) => content,
+            Uri::Location(location) => location.content(),
+            _ => return Err(Error::Binding),
+        };
+        let Some(size @ 1..) = dir::inline_content_size(content) else {
             return Ok(None);
         };
-        let prefix = uri.encoded_len()?.checked_add(5).ok_or(Error::Limit)?;
-        let old_extent = prefix.checked_add(base.len()).ok_or(Error::Limit)?;
-        let max_wire = old_extent
-            .checked_next_multiple_of(BLOCK_BYTES)
-            .ok_or(Error::Limit)?
-            .checked_sub(prefix)
-            .ok_or(Error::Limit)?
-            .min(output_limit);
+        let window =
+            dir::inline_metadata_window(uri, base.as_ref().len()).map_err(crate::Error::from)?;
+        let max_wire = (*window.end()).min(output_limit);
         let minimum = base
+            .as_ref()
             .len()
             .checked_add(size)
             .and_then(|n| n.checked_add(md::ENTRY_BYTES))
@@ -59,11 +53,7 @@ impl Scratch {
             max_plain_bytes: max_wire - md::HEADER_BYTES,
             max_entries: max_wire / md::ENTRY_BYTES,
         };
-        let md::Decoded::Present(decoded) =
-            md::decode_uncompressed(base, limits, md::Mode::Strict)?
-        else {
-            return Err(Error::Binding);
-        };
+        let decoded = base.metadata();
         if dir::hints(decoded.items()).next().is_some() {
             return Ok(None);
         }
@@ -88,18 +78,9 @@ impl Scratch {
         }
         let layout = Layout::new(content.size);
         buffers.reserve_layout(layout)?;
-        let match_result = dir::verify_inline(
-            dir::InlineHint {
-                index: 0,
-                item: md::Item {
-                    kind: 174,
-                    format: md::Format::Binary,
-                    data: &self.data,
-                    plugin: None,
-                    mime: None,
-                },
-            },
-            uri,
+        let match_result = dir::verify_inline_payload(
+            &self.data,
+            content,
             dir::InlineBuffers {
                 keys: &mut buffers.keys,
                 encoded: &mut buffers.block,
@@ -141,14 +122,14 @@ impl Scratch {
             },
         )?;
         let size = plan.report().wire_bytes;
-        if !dir::automatic_inline_fits(uri, verified, base.len(), size)
-            .map_err(crate::Error::from)?
-        {
+        if !window.contains(&size) {
             return Ok(None);
         }
         let mut metadata = Vec::new();
         crate::resize(&mut metadata, size, 0)?;
         plan.write(&mut metadata)?;
-        Ok(Some(metadata))
+        md::OwnedUncompressed::validate(compact_metadata(metadata)?, limits)?
+            .ok_or(Error::Binding)
+            .map(Some)
     }
 }

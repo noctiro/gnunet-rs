@@ -2,7 +2,6 @@
 use super::publication::hex;
 use super::service::{datastore_client, duration, target};
 use gnunet::{
-    crypto::EddsaPublicKey,
     datastore_host::{Instance, ReservationSlot, Slot},
     fs::{Limits as UriLimits, Namespace, Uri},
     fs_host::{
@@ -10,12 +9,14 @@ use gnunet::{
         durable::store,
         ipc::EndpointSource,
         namespace::{
+            Publication,
             graph::{Graph, Limits, StoredRecord},
             key::KeyFile,
         },
         network::ublock::UblockOptions,
     },
 };
+use gnunet_crypto::EddsaPublicKey;
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -190,10 +191,12 @@ pub(super) fn publish(
                         client,
                         &key,
                         &mut graph,
-                        identifier,
-                        update,
-                        uri,
-                        metadata.as_ref(),
+                        Publication {
+                            identifier,
+                            update,
+                            uri,
+                            metadata: metadata.as_ref(),
+                        },
                         options,
                         |_| Control::Continue,
                     )

@@ -7,8 +7,11 @@ use core::fmt;
 use gnunet_types::Error;
 /// BE32 key family and64-byte signature, for both active blindable families.
 pub const SIGNATURE_LEN: usize = 68;
+const TIMESTAMP_END: usize = SIGNATURE_LEN + 8;
+const SENDER_END: usize = TIMESTAMP_END + 32;
+const PREVIOUS_END: usize = SENDER_END + 64;
 /// Signature68 + timestamp8 + sender32 + previous64 + kind4.
-pub const HEADER_LEN: usize = 176;
+pub const HEADER_LEN: usize = PREVIOUS_END + 4;
 /// Short private-message plaintext container: carried hash64 and kind4.
 pub const SHORT_PREFIX: usize = 68;
 /// Official CHAT_MESSAGE purpose number.
@@ -127,6 +130,29 @@ impl fmt::Debug for Signature<'_> {
             .finish()
     }
 }
+
+/// Fields covered by the message hash along with the unpadded body.
+#[derive(Clone, Copy)]
+pub struct UnsignedHeader<'a> {
+    /// Original timestamp, with zero used by some official epoch messages.
+    pub timestamp: AbsoluteTime,
+    /// Original member id in its room.
+    pub sender_id: &'a [u8; 32],
+    /// Original previous-message hash.
+    pub previous: &'a [u8; 64],
+    /// Original numeric body kind.
+    pub kind: Kind,
+}
+
+impl fmt::Debug for UnsignedHeader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnsignedHeader")
+            .field("kind", &self.kind)
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Encoded message header fields. These do not establish member identity,
 /// previous-message continuity, temporal validity or room authorization.
 #[derive(Clone, Copy)]
@@ -175,11 +201,11 @@ impl<'a> Envelope<'a> {
     /// Decode exact original header fields from this already bounded envelope.
     pub fn header(self) -> Result<Header<'a>, Error> {
         Ok(Header {
-            signature: Signature::new(&self.bytes[..68])?,
-            timestamp: AbsoluteTime::decode(&self.bytes[68..76])?,
-            sender_id: array(self.bytes, 76)?,
-            previous: array(self.bytes, 108)?,
-            kind: Kind::new(u32::from_be_bytes(*array(self.bytes, 172)?)),
+            signature: Signature::new(&self.bytes[..SIGNATURE_LEN])?,
+            timestamp: AbsoluteTime::decode(&self.bytes[SIGNATURE_LEN..TIMESTAMP_END])?,
+            sender_id: array(self.bytes, TIMESTAMP_END)?,
+            previous: array(self.bytes, SENDER_END)?,
+            kind: Kind::new(u32::from_be_bytes(*array(self.bytes, PREVIOUS_END)?)),
         })
     }
     /// Exact original encoded bytes. This explicit borrow may expose chat secrets.
@@ -210,14 +236,37 @@ pub fn encode(
     if output.len() < len {
         return Err(Error::Capacity);
     }
-    output[..68].copy_from_slice(header.signature.serialized());
-    output[68..76].copy_from_slice(&header.timestamp.to_be_bytes());
-    output[76..108].copy_from_slice(header.sender_id);
-    output[108..172].copy_from_slice(header.previous);
-    output[172..176].copy_from_slice(&header.kind.value().to_be_bytes());
+    output[..SIGNATURE_LEN].copy_from_slice(header.signature.serialized());
+    write_unsigned_header(
+        UnsignedHeader {
+            timestamp: header.timestamp,
+            sender_id: header.sender_id,
+            previous: header.previous,
+            kind: header.kind,
+        },
+        output,
+    );
     output[HEADER_LEN..len].copy_from_slice(body.expose());
     Ok(len)
 }
+
+pub(super) fn write_unsigned_header(header: UnsignedHeader<'_>, frame: &mut [u8]) {
+    frame[SIGNATURE_LEN..TIMESTAMP_END].copy_from_slice(&header.timestamp.to_be_bytes());
+    frame[TIMESTAMP_END..SENDER_END].copy_from_slice(header.sender_id);
+    frame[SENDER_END..PREVIOUS_END].copy_from_slice(header.previous);
+    frame[PREVIOUS_END..HEADER_LEN].copy_from_slice(&header.kind.value().to_be_bytes());
+}
+
+/// Install a tagged signature in an existing complete frame without moving its
+/// covered bytes or padding. The caller owns verification of the signature.
+/// Any length failure leaves the frame unchanged.
+pub fn write_signature(signature: Signature<'_>, frame: &mut [u8]) -> Result<(), Error> {
+    u16::try_from(frame.len()).map_err(|_| Error::TooLarge)?;
+    let header = frame.get_mut(..HEADER_LEN).ok_or(Error::Capacity)?;
+    header[..SIGNATURE_LEN].copy_from_slice(signature.serialized());
+    Ok(())
+}
+
 /// Write the exact public signature-purpose/hash record used by sign_message
 /// and verify_message: BE32 size72, BE32 purpose12, hash64. The caller supplies
 /// the actual digest; this function does not compute or endorse it.

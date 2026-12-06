@@ -2,19 +2,29 @@
 //! Caller backing, native IDNA capability and clocks/entropy are explicit.
 //! Datagram upstreams and native system policy share the original IPC and deadlines.
 #![deny(missing_docs)]
+mod clock;
+mod construction;
 mod io;
 mod machine;
 mod sessions;
+#[cfg(feature = "system-dns")]
 mod system;
+use clock::ActivePorts;
+pub use clock::{Ports, UtcSource};
+pub use construction::{DnsBackend, HostSettings, HostStorage};
+#[cfg(feature = "system-dns")]
+pub use gnunet_system_dns::SystemDns;
+#[cfg(all(
+    feature = "system-dns",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "freebsd"
+    )
+))]
+pub use gnunet_system_dns::{SYSTEM_DNS_WORKER_ARGUMENT, serve_system_dns_worker};
 pub use machine::MachineDiagnostic;
 pub use machine::MachineInputs;
 pub use machine::MachineSource;
-pub use system::SystemDns;
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-))]
-pub use system::{SYSTEM_DNS_WORKER_ARGUMENT, serve_system_dns_worker};
 pub mod startup;
 pub mod storage;
 use gnunet_client::resolver::{FamilyProfile, Request};
@@ -31,14 +41,11 @@ use gnunet_resolver_service_core::{
 };
 pub use gnunet_service_runtime::accepted::{AcceptError, SocketEvent};
 use gnunet_service_runtime::accepted::{AcceptState, AcceptedConnection};
+use gnunet_service_runtime::credentials::UnixAccess;
 use gnunet_service_runtime::network::SocketPolicy;
 use gnunet_service_runtime::service::{Listener, PeerAddress, ServiceOptions, ShutdownMode};
-use gnunet_service_runtime::{
-    clock::{ClockSubscription, RuntimeClock},
-    credentials::UnixAccess,
-};
-use gnunet_types::{Error, MonoInstant};
-use gnunet_wire::official::{Frame, message_type};
+use gnunet_types::Error;
+use gnunet_wire::official::{Frame, MAX_MESSAGE_SIZE, message_type};
 use io::Stream;
 use sessions::{Event as SessionEvent, Sessions};
 use std::{
@@ -47,9 +54,8 @@ use std::{
     io as stdio,
     net::SocketAddr,
     pin::{Pin, pin},
-    sync::Arc,
     task::{Context, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::time::{Instant, Sleep};
 /// Real boundary failure. A caller can resume after a canceled drive future.
@@ -101,7 +107,7 @@ impl From<StubError> for HostError {
 pub struct Limits {
     /// Maximum simultaneous actual client streams.
     pub max_connections: usize,
-    /// Maximum complete official incoming or outgoing frame, within 16..=65535.
+    /// Maximum incoming or outgoing frame, from the request prefix through the wire maximum.
     pub max_frame_bytes: usize,
     /// Maximum unsent bytes retained per stream, including partial writes.
     pub max_pending_bytes: usize,
@@ -109,7 +115,7 @@ pub struct Limits {
     pub idle_timeout: Duration,
     /// Maximum bytes offered to one actual read/write syscall poll, at least one.
     pub io_slice_bytes: usize,
-    /// Maximum received DNS packet, within 12..=65535.
+    /// Maximum received DNS packet for the datagram backend.
     pub maximum_dns_bytes: usize,
     /// Maximum decoded field bytes for one datagram, including borrowed data.
     pub dns_arena_bytes: usize,
@@ -120,74 +126,19 @@ pub struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
+        let dns = gnunet_dns::Limits::DNS;
         Self {
             max_connections: 64,
-            max_frame_bytes: 65535,
+            max_frame_bytes: MAX_MESSAGE_SIZE,
             max_pending_bytes: 256 * 1024,
             idle_timeout: Duration::MAX,
-            io_slice_bytes: 65535,
-            maximum_dns_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
+            maximum_dns_bytes: dns.maximum_packet_bytes,
             dns_arena_bytes: 4 * 1024 * 1024,
-            maximum_dns_queries: 13104,
-            maximum_dns_records: 5956,
+            maximum_dns_queries: dns.maximum_queries,
+            maximum_dns_records: dns.maximum_records,
         }
     }
-}
-/// Explicit host ports. The monotonic epoch is retained across every drive call.
-#[derive(Clone, Copy)]
-pub struct Ports {
-    /// Stable monotonic origin, retained across every drive and cancellation.
-    pub epoch: Instant,
-    /// Actual or caller-controlled UTC port, independent from the monotonic origin.
-    pub utc: fn() -> Result<AbsoluteTime, Error>,
-    /// Unbiased integer port returning a value below the supplied nonzero bound.
-    pub random_below: fn(u32) -> Result<u32, Error>,
-}
-impl Ports {
-    /// Select actual OS entropy and UTC with a fresh stable Tokio monotonic epoch.
-    pub fn system() -> Self {
-        Self {
-            epoch: Instant::now(),
-            utc: system_utc,
-            random_below: system_random_below,
-        }
-    }
-    fn mono(self) -> Result<MonoInstant, Error> {
-        let d = Instant::now()
-            .checked_duration_since(self.epoch)
-            .ok_or(Error::TimeUncertain)?;
-        Ok(MonoInstant(
-            u64::try_from(d.as_micros()).map_err(|_| Error::Overflow)?,
-        ))
-    }
-    fn at(self, m: MonoInstant) -> Result<Instant, Error> {
-        self.epoch
-            .checked_add(Duration::from_micros(m.0))
-            .ok_or(Error::Overflow)
-    }
-}
-struct SharedUtc {
-    source: Arc<dyn RuntimeClock>,
-    listener: Option<Box<dyn ClockSubscription>>,
-    revision: u64,
-}
-fn selected_utc(
-    source: Option<&dyn RuntimeClock>,
-    fallback: fn() -> Result<AbsoluteTime, Error>,
-) -> Result<AbsoluteTime, Error> {
-    match source {
-        Some(source) => source.sample().map(|sample| sample.now),
-        None => fallback(),
-    }
-}
-/// Obtain actual UTC without consulting NSS or DNS.
-pub fn system_utc() -> Result<AbsoluteTime, Error> {
-    let d = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::TimeUncertain)?;
-    Ok(AbsoluteTime::from_micros(
-        u64::try_from(d.as_micros()).map_err(|_| Error::Overflow)?,
-    ))
 }
 /// Unbiased actual OS entropy; no modulo-biased or deterministic production fallback.
 pub fn system_random_below(bound: u32) -> Result<u32, Error> {
@@ -297,30 +248,26 @@ struct Datagrams<const R: usize, const N: usize, const S: usize> {
 }
 
 impl<const R: usize, const N: usize, const S: usize> Datagrams<R, N, S> {
-    fn new(sockets: usize, limits: Limits, socket_policy: SocketPolicy) -> Result<Self, HostError> {
+    fn new(
+        sockets: usize,
+        socket_policy: SocketPolicy,
+        packet: gnunet_dns::Limits,
+        arena_bytes: usize,
+    ) -> Result<Self, HostError> {
+        let stub =
+            DnsStub::start_with_socket_policy(sockets, packet.maximum_packet_bytes, socket_policy)?;
+        let parse = PacketScratch::new(packet, arena_bytes)?;
         let mut association = Vec::new();
         association
             .try_reserve_exact(R)
             .map_err(|_| Error::Capacity)?;
         association.resize_with(R, || None);
         Ok(Self {
-            stub: DnsStub::start_with_socket_policy(
-                sockets,
-                limits.maximum_dns_bytes,
-                socket_policy,
-            )?,
+            stub,
             association,
             resume_lookups: false,
             pending: None,
-            parse: PacketScratch::new(
-                gnunet_dns::Limits {
-                    maximum_packet_bytes: limits.maximum_dns_bytes,
-                    maximum_queries: limits.maximum_dns_queries,
-                    maximum_records: limits.maximum_dns_records,
-                    ..gnunet_dns::Limits::DNS
-                },
-                limits.dns_arena_bytes,
-            )?,
+            parse,
             names: NameWorkspace::new(),
         })
     }
@@ -336,6 +283,7 @@ impl<const R: usize, const N: usize, const S: usize> Datagrams<R, N, S> {
 
 enum Upstream<const R: usize, const N: usize, const S: usize> {
     Datagram(Box<Datagrams<R, N, S>>),
+    #[cfg(feature = "system-dns")]
     System {
         provider: SystemDns,
         queries: Box<system::Queries>,
@@ -346,24 +294,20 @@ impl<const R: usize, const N: usize, const S: usize> Upstream<R, N, S> {
     fn datagrams(&mut self) -> Result<&mut Datagrams<R, N, S>, Error> {
         match self {
             Self::Datagram(dns) => Ok(dns),
+            #[cfg(feature = "system-dns")]
             Self::System { .. } => Err(Error::Conflict),
         }
     }
 
-    async fn drive(
-        &mut self,
-        utc: fn() -> Result<AbsoluteTime, Error>,
-        source_clock: Option<&dyn RuntimeClock>,
-        blocked: bool,
-    ) -> Result<(), HostError> {
-        match self {
-            Self::Datagram(dns) if dns.pending.is_none() => {
+    async fn drive(&mut self, utc: &UtcSource, delivery_blocked: bool) -> Result<(), HostError> {
+        match (self, delivery_blocked) {
+            (Self::Datagram(dns), _) if dns.pending.is_none() => {
                 let pending = &mut dns.pending;
                 dns.stub
                     .drive(None, |event, _| {
                         *pending = Some(match event {
                             UdpEvent::Datagram(datagram) => Pulse::Datagram {
-                                utc: selected_utc(source_clock, utc),
+                                utc: utc.sample(),
                                 datagram: datagram.into_retained(),
                             },
                             UdpEvent::Sent { result, .. } => Pulse::Sent(result.is_ok()),
@@ -377,13 +321,19 @@ impl<const R: usize, const N: usize, const S: usize> Upstream<R, N, S> {
                     })
                     .await?;
             }
-            Self::System { queries, .. } => {
-                let delivery = if blocked {
-                    system::Delivery::Blocked
-                } else {
-                    system::Delivery::Available
-                };
-                poll_fn(|cx| queries.poll(cx, delivery)).await;
+            #[cfg(feature = "system-dns")]
+            (Self::System { queries, .. }, blocked) => {
+                poll_fn(|cx| {
+                    queries.poll(
+                        cx,
+                        if blocked {
+                            system::Delivery::Blocked
+                        } else {
+                            system::Delivery::Available
+                        },
+                    )
+                })
+                .await;
             }
             _ => std::future::pending::<()>().await,
         }
@@ -422,12 +372,9 @@ pub struct Host<
     core: Resolver<'a>,
     stage: Scratch<'a>,
     idna: &'i I,
-    ports: Ports,
-    runtime_clock: Option<SharedUtc>,
-    source_started: bool,
+    ports: ActivePorts,
     unix_access: UnixAccess,
     profile: FamilyProfile,
-    limits: Limits,
     options: ServiceOptions,
     sessions: Sessions,
     listener_round: ListenerRound,
@@ -439,160 +386,6 @@ pub struct Host<
     io_first: bool,
 }
 impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, 'i, I, R, N, S> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Borrowed owner/staging, native capability, explicit ports, ABI, resource policy and real stub pool remain independent ownership inputs"
-    )]
-    /// Take the borrowed pure owner and staging plus explicit host/native capabilities. No sockets are opened until the caller drives or supplies existing streams.
-    pub fn new(
-        core: Resolver<'a>,
-        stage: Scratch<'a>,
-        idna: &'i I,
-        ports: Ports,
-        profile: FamilyProfile,
-        limits: Limits,
-        options: ServiceOptions,
-        num_stub_sockets: usize,
-    ) -> Result<Self, HostError> {
-        Self::new_with_socket_policy(
-            core,
-            stage,
-            idna,
-            ports,
-            profile,
-            limits,
-            options,
-            num_stub_sockets,
-            SocketPolicy::default(),
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The application socket policy is independent of the Resolver clock, capacity and IPC ports"
-    )]
-    /// Construct with the application's original policy for every upstream UDP socket.
-    pub fn new_with_socket_policy(
-        core: Resolver<'a>,
-        stage: Scratch<'a>,
-        idna: &'i I,
-        ports: Ports,
-        profile: FamilyProfile,
-        limits: Limits,
-        options: ServiceOptions,
-        num_stub_sockets: usize,
-        socket_policy: SocketPolicy,
-    ) -> Result<Self, HostError> {
-        Self::new_with_upstream(core, stage, idna, ports, profile, limits, options, || {
-            Ok(Upstream::Datagram(Box::new(Datagrams::new(
-                num_stub_sockets,
-                limits,
-                socket_policy,
-            )?)))
-        })
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "System DNS retains the same independently owned IPC, clock and storage ports"
-    )]
-    fn new_system(
-        core: Resolver<'a>,
-        stage: Scratch<'a>,
-        idna: &'i I,
-        ports: Ports,
-        profile: FamilyProfile,
-        limits: Limits,
-        options: ServiceOptions,
-        system: SystemDns,
-        policy: &SocketPolicy,
-    ) -> Result<Self, HostError> {
-        if policy.is_protected() {
-            return Err(stdio::Error::new(
-                stdio::ErrorKind::InvalidInput,
-                "system DNS cannot apply the application's socket protection",
-            )
-            .into());
-        }
-        Self::new_with_upstream(core, stage, idna, ports, profile, limits, options, || {
-            Ok(Upstream::System {
-                provider: system,
-                queries: Box::new(system::Queries::new(R)?),
-            })
-        })
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The common constructor receives one original DNS backend and the shared Resolver ports"
-    )]
-    fn new_with_upstream(
-        core: Resolver<'a>,
-        stage: Scratch<'a>,
-        idna: &'i I,
-        ports: Ports,
-        profile: FamilyProfile,
-        limits: Limits,
-        options: ServiceOptions,
-        upstream: impl FnOnce() -> Result<Upstream<R, N, S>, HostError>,
-    ) -> Result<Self, HostError> {
-        if limits.max_connections == 0
-            || !(16..=65535).contains(&limits.max_frame_bytes)
-            || limits.max_pending_bytes < 8
-            || limits.io_slice_bytes == 0
-            || !(12..=65535).contains(&limits.maximum_dns_bytes)
-        {
-            return Err(Error::InvalidInput.into());
-        }
-        let sessions = Sessions::new(limits)?;
-        let upstream = upstream()?;
-        Ok(Self {
-            core,
-            stage,
-            idna,
-            ports,
-            runtime_clock: None,
-            source_started: false,
-            unix_access: UnixAccess::default(),
-            profile,
-            limits,
-            options,
-            sessions,
-            listener_round: ListenerRound::default(),
-            upstream,
-            report: Report::default(),
-            accepting: true,
-            accept_state: AcceptState::default(),
-            stopped: false,
-            io_first: true,
-        })
-    }
-    /// Install the actual shared absolute UTC authority once, before loading
-    /// machine data, adding endpoints or driving this host. Native monotonic
-    /// epoch/entropy are unchanged. A live host cannot replace the source or
-    /// reset any original request/partial-I/O deadline.
-    pub fn set_runtime_clock(&mut self, source: Arc<dyn RuntimeClock>) -> Result<(), HostError> {
-        if self.source_started || self.runtime_clock.is_some() || self.stopped {
-            return Err(Error::Conflict.into());
-        }
-        let listener = source.subscribe().map_err(HostError::Clock)?;
-        let sample = source.sample().map_err(HostError::Clock)?;
-        self.runtime_clock = Some(SharedUtc {
-            source,
-            listener: Some(listener),
-            revision: sample.revision,
-        });
-        Ok(())
-    }
-    /// Install real kernel Unix peer policy before this source admits data or
-    /// connections. TCP addresses retain the existing independent IP ACL.
-    pub fn set_unix_access(&mut self, policy: UnixAccess) -> Result<(), HostError> {
-        if self.source_started || self.stopped {
-            return Err(Error::Conflict.into());
-        }
-        self.unix_access = policy;
-        Ok(())
-    }
     fn stop_io(&mut self) {
         self.accepting = false;
         match &mut self.upstream {
@@ -601,6 +394,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                 dns.association.fill(None);
                 dns.pending = None;
             }
+            #[cfg(feature = "system-dns")]
             Upstream::System { queries, .. } => queries.stop(),
         }
         self.report.closed = self
@@ -608,16 +402,13 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             .closed
             .saturating_add(self.sessions.len() as u64);
         self.sessions.clear();
-        if let Some(port) = &mut self.runtime_clock {
-            port.listener = None;
-        }
+        self.ports.stop();
         self.stopped = true;
     }
     /// Apply literal file bytes once at startup and add parsed port53 IPs in file
     /// order. Invalid literal addresses are counted, not normalized or resolved.
     pub fn load_machine_bytes(&mut self, hosts: &[u8], resolv: &[u8]) -> Result<usize, HostError> {
         let dns = self.upstream.datagrams()?;
-        self.source_started = true;
         self.core
             .load_machine_files(&mut self.stage, hosts, resolv)?;
         let mut rejected = 0;
@@ -640,7 +431,6 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
     /// This is an explicit host input, never a private resolver configuration key.
     pub fn add_dns_endpoint(&mut self, address: SocketAddr) -> Result<(), HostError> {
         let dns = self.upstream.datagrams()?;
-        self.source_started = true;
         dns.stub.add_dns_sa(address)?;
         Ok(())
     }
@@ -650,7 +440,10 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         &mut self,
         upstreams: &startup::Upstreams,
     ) -> Result<(), HostError> {
-        let endpoints = upstreams.as_slice();
+        self.replace_dns_endpoints(upstreams.as_slice())
+    }
+
+    fn replace_dns_endpoints(&mut self, endpoints: &[SocketAddr]) -> Result<(), HostError> {
         if endpoints.len() > S {
             return Err(Error::Capacity.into());
         }
@@ -666,7 +459,6 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         dns.association.fill(None);
         dns.pending = None;
         dns.resume_lookups = has_servers;
-        self.source_started = true;
         Ok(())
     }
     /// Install an explicit single native/embedding search domain before client
@@ -684,7 +476,6 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         {
             return Err(Error::Conflict.into());
         }
-        self.source_started = true;
         self.core.set_search(&mut self.stage, domain)?;
         Ok(())
     }
@@ -717,6 +508,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
     pub fn pending_stub_requests(&self) -> usize {
         match &self.upstream {
             Upstream::Datagram(dns) => dns.stub.pending_requests(),
+            #[cfg(feature = "system-dns")]
             Upstream::System { .. } => 0,
         }
     }
@@ -736,6 +528,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
     ) -> Option<SocketAddr> {
         match &self.upstream {
             Upstream::Datagram(dns) => dns.stub.cached_socket(slot, family).map(|(_, a)| a),
+            #[cfg(feature = "system-dns")]
             Upstream::System { .. } => None,
         }
     }
@@ -777,14 +570,14 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
     }
     fn settle(&mut self) -> Result<Settlement, HostError> {
         for _ in 0..64 {
-            let Some(ticket) = self.core.take_effect_with_output(|client| {
-                self.sessions.has_output_credit(client, self.limits)
-            })?
+            let Some(ticket) = self
+                .core
+                .take_effect_with_output(|client| self.sessions.has_output_credit(client))?
             else {
                 if self.core.effect_count() != 0 {
                     return Ok(Settlement::TxBlocked);
                 }
-                if let Upstream::Datagram(dns) = &mut self.upstream
+                if let Ok(dns) = self.upstream.datagrams()
                     && dns.resume_lookups
                 {
                     let mut random = self.ports.random_below;
@@ -803,7 +596,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             match self.core.effect(ticket)? {
                 Effect::Output(o) => {
                     let client = o.client;
-                    match self.sessions.queue(&o, self.limits) {
+                    match self.sessions.queue(&o) {
                         Ok(()) => {
                             inc(&mut self.report.queued_frames);
                             self.core.release_effect(ticket)?;
@@ -874,7 +667,12 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                     }
                     self.core.release_effect(ticket)?;
                 }
+                #[cfg(not(feature = "system-dns"))]
+                Effect::StartSystemQuery(_) | Effect::CancelSystemQuery(_) => {
+                    return Err(Error::Conflict.into());
+                }
                 Effect::CancelNativeDns(_) => return Err(Error::Conflict.into()),
+                #[cfg(feature = "system-dns")]
                 Effect::StartSystemQuery(query) => {
                     let Upstream::System { provider, queries } = &mut self.upstream else {
                         return Err(Error::Conflict.into());
@@ -901,6 +699,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                     }
                     self.core.release_effect(ticket)?;
                 }
+                #[cfg(feature = "system-dns")]
                 Effect::CancelSystemQuery(lookup) => {
                     let Upstream::System { queries, .. } = &mut self.upstream else {
                         return Err(Error::Conflict.into());
@@ -937,7 +736,6 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         connection: AcceptedConnection,
         mut observe: impl FnMut(SocketEvent),
     ) -> Result<bool, HostError> {
-        self.source_started = true;
         let (stream, peer, diagnostics) = connection.into_parts();
         for diagnostic in diagnostics {
             observe(SocketEvent::Diagnostic(diagnostic));
@@ -958,7 +756,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             inc(&mut self.report.rejected);
             return Ok(false);
         }
-        match self.sessions.admit(&mut self.core, stream, self.limits) {
+        match self.sessions.admit(&mut self.core, stream) {
             Ok(()) => {
                 inc(&mut self.report.admitted);
                 Ok(true)
@@ -1000,17 +798,14 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                 let mut random = self.ports.random_below;
                 let mut p = Evaluation {
                     mono,
-                    utc: selected_utc(
-                        self.runtime_clock.as_ref().map(|port| port.source.as_ref()),
-                        self.ports.utc,
-                    )
-                    .map_err(HostError::Clock)?,
+                    utc: self.ports.utc().sample().map_err(HostError::Clock)?,
                     idna: self.idna,
                     random: &mut random,
                     text: dns.names.buffers(),
                 };
                 self.core.request(&mut self.stage, client, request, &mut p)
             }
+            #[cfg(feature = "system-dns")]
             Upstream::System { .. } => {
                 self.core
                     .request_system(&mut self.stage, client, request, mono)
@@ -1032,8 +827,9 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         }
     }
     fn pulse(&mut self, queued_output: bool) -> Result<PulseSettlement, HostError> {
+        #[cfg(feature = "system-dns")]
         if let Upstream::System { queries, .. } = &mut self.upstream {
-            let Some(result) = queries.completed() else {
+            let Some((lookup, result)) = queries.completed() else {
                 return Ok(PulseSettlement::Pending);
             };
             // A native completion publishes all answers plus END atomically.
@@ -1042,7 +838,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                 return Ok(PulseSettlement::OutputBlocked);
             }
             self.core
-                .system_result(&mut self.stage, result.lookup(), result.answers())?;
+                .system_result(&mut self.stage, lookup, result.iter())?;
             if result.failed() {
                 inc(&mut self.report.system_failures);
             }
@@ -1093,11 +889,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                 // One callback UTC fixes this datagram's absolute TTLs across
                 // resource retries. Business cache lookup uses current UTC.
                 let parsed_utc = utc.map_err(HostError::Clock)?;
-                let utc = selected_utc(
-                    self.runtime_clock.as_ref().map(|port| port.source.as_ref()),
-                    self.ports.utc,
-                )
-                .map_err(HostError::Clock)?;
+                let utc = self.ports.utc().sample().map_err(HostError::Clock)?;
                 let parsed = dns.parse.with_packet(
                     datagram.bytes,
                     parsed_utc,
@@ -1159,11 +951,11 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         deadline: Option<Instant>,
         mut observe: impl FnMut(SocketEvent),
     ) -> Result<Progress, HostError> {
-        self.source_started = true;
         let mut alarm = pin!(None::<Sleep>);
         loop {
             // Native queries release their original operation even if the
             // core cannot yet enqueue the logical timeout's END.
+            #[cfg(feature = "system-dns")]
             if let Upstream::System { queries, .. } = &mut self.upstream {
                 queries.expire(self.ports.mono()?);
             }
@@ -1198,6 +990,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                 let at = self.ports.at(due)?;
                 wake = Some(wake.map_or(at, |w| w.min(at)));
             }
+            #[cfg(feature = "system-dns")]
             if let Upstream::System { queries, .. } = &self.upstream
                 && let Some(due) = queries.next_deadline()
             {
@@ -1216,47 +1009,28 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             } else {
                 &[]
             };
-            let io_bytes = self.limits.io_slice_bytes;
             let first = self.io_first;
             self.io_first = !first;
-            let utc = self.ports.utc;
-            let source_clock = self.runtime_clock.as_ref().map(|port| port.source.clone());
-            let runtime_clock = &mut self.runtime_clock;
+            let (utc, mut clock_updates) = self.ports.wait_parts();
             let event = {
-                let mut upstream = pin!(self.upstream.drive(
-                    utc,
-                    source_clock.as_deref(),
-                    delivery_blocked
-                ));
+                let mut upstream = pin!(self.upstream.drive(utc, delivery_blocked));
                 let sessions = &mut self.sessions;
                 let listener_round = &mut self.listener_round;
                 poll_fn(|cx| {
                     // The original independently owned listener is registered
                     // before sampling time inside any DNS callback. Pending
                     // logical adjustments never block native I/O/deadlines.
-                    if let Some(port) = runtime_clock.as_mut()
-                        && let Some(listener) = &mut port.listener
+                    if let Some(updates) = clock_updates.as_mut()
+                        && let Poll::Ready(result) = updates.poll_changed(cx)
                     {
-                        match listener.poll_changed(cx, port.revision) {
-                            Poll::Ready(Ok(sample)) => {
-                                port.revision = sample.revision;
-                                return Poll::Ready(Ok(NetEvent::Wake));
-                            }
-                            Poll::Ready(Err(error)) => {
-                                return Poll::Ready(Err(HostError::Clock(error)));
-                            }
-                            Poll::Pending => {}
-                        }
+                        return Poll::Ready(result.map(|()| NetEvent::Wake));
                     }
                     // One native wait covers caller, core, system and idle
                     // deadlines. The stub polls only its own retry schedule.
                     if wake.is_some_and(|at| Instant::now() >= at) {
                         return Poll::Ready(Ok(NetEvent::Wake));
                     }
-                    if first
-                        && let Poll::Ready(e) =
-                            listener_round.poll(cx, listeners, sessions, io_bytes)
-                    {
+                    if first && let Poll::Ready(e) = listener_round.poll(cx, listeners, sessions) {
                         return Poll::Ready(Ok(e));
                     }
                     match upstream.as_mut().poll(cx) {
@@ -1265,10 +1039,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                         }
                         Poll::Pending => {}
                     }
-                    if !first
-                        && let Poll::Ready(e) =
-                            listener_round.poll(cx, listeners, sessions, io_bytes)
-                    {
+                    if !first && let Poll::Ready(e) = listener_round.poll(cx, listeners, sessions) {
                         return Poll::Ready(Ok(e));
                     }
                     if poll_alarm(alarm.as_mut(), wake, cx) {
@@ -1338,7 +1109,6 @@ impl ListenerRound {
         cx: &mut Context<'_>,
         listeners: &[Listener<'_>],
         sessions: &mut Sessions,
-        io_bytes: usize,
     ) -> Poll<NetEvent> {
         // Alternate listener and client turns when both have work. Within
         // each group rotate listeners and dequeue ready clients in FIFO order.
@@ -1348,7 +1118,7 @@ impl ListenerRound {
             self.accept_first = false;
             return Poll::Ready(event);
         }
-        if let Poll::Ready(event) = sessions.poll(cx, io_bytes) {
+        if let Poll::Ready(event) = sessions.poll(cx) {
             self.accept_first = true;
             return Poll::Ready(NetEvent::Session(event));
         }
@@ -1403,10 +1173,6 @@ fn validate_native(packet: Packet<'_, '_>, idna: &impl Idna, work: &mut [u8]) ->
 }
 #[cfg(test)]
 mod accepted_stream_tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Real accepted native flags are finite regression assertions"
-    )]
     use super::*;
     #[test]
     fn canonical_acceptance_options_before_admission() -> Result<(), Box<dyn std::error::Error>> {

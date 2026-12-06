@@ -284,21 +284,11 @@ impl<'id> Provider<'id> {
 }
 
 fn terminal(round: &mut Round<'_>, grace: Duration) -> Result<(), ProtocolError> {
+    let retire_hard = round.retirement_bound(grace)?;
     round.terminal = true;
     round.retiring = true;
     round.cancel_sent = true;
     round.initial = None;
-    round.retire_hard = Some(
-        Instant::now()
-            .checked_add(grace)
-            .ok_or(ProtocolError::Overflow)?
-            .min(
-                round
-                    .bounds
-                    .hard
-                    .checked_add(grace)
-                    .ok_or(ProtocolError::Overflow)?,
-            ),
-    );
+    round.retire_hard = Some(retire_hard);
     Ok(())
 }

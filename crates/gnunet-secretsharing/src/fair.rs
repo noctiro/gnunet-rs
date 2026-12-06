@@ -1,20 +1,27 @@
-//! Exact original fair-encryption transcript and real equation checks.
-//!
-//! These checks do NOT turn the inconsistent pinned producer into a proven
-//! general-purpose fair-encryption NIZK. In particular this module exposes no
-//! VerifiedFairProof or fake producer. The missing response-range construction
-//! is an explicit unfinished interoperability/security requirement.
+//! FAIR transcript and public equation checks for the fixed GNUnet wire format.
 use crate::{
     Element, Error, Group, Limits, Progress, Subgroup,
     field::{G, Pow, Pow1, Q, mul},
 };
-use crypto_bigint::{Odd, U1024, U2048, U4096, modular::FixedMontyParams, nlimbs};
-use gnunet_crypto::hash512;
+use crypto_bigint::{Odd, U512, U1024, U2048, U4096, modular::FixedMontyParams, nlimbs};
 use gnunet_paillier::{Ciphertext, PublicKey};
-use gnunet_wire::official::secretsharing::{FAIR_ENCRYPTION_BYTES, FairEncryption};
+use gnunet_wire::official::secretsharing::{
+    FAIR_ENCRYPTION_BYTES, FairCommitments, FairEncryption,
+};
+use sha2::{Digest, Sha512};
 
 type Params4 = FixedMontyParams<{ nlimbs(4096) }>;
 type Pow4 = Pow<{ nlimbs(4096) }>;
+
+/// The Fiat–Shamir challenge covers the four original commitment fields,
+/// including the ciphertext's operation count. Both responses are excluded.
+pub(crate) fn challenge(fields: &FairCommitments<'_>) -> U512 {
+    let mut hash = Sha512::new();
+    for field in fields.wire_parts() {
+        hash.update(field);
+    }
+    U512::from_be_slice(&hash.finalize())
+}
 /// Original fields whose unit/membership and two public equations really held.
 /// This is explicitly not a fairness/knowledge/range/DKG certificate.
 pub struct FairEquationResult {
@@ -76,19 +83,18 @@ impl FairEquationCheck {
         limits: Limits,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        let fields = FairEncryption::decode(proof).map_err(Error::Source)?;
+        let fields = FairEncryption::decode(proof)?.fields()?;
         let modulus = key.to_bytes();
         let n = U2048::from_be_slice(&modulus);
         let square: U4096 = n.concatenating_square();
         let params = Params4::new(Odd::new(square).into_option().ok_or(Error::InvalidInput)?);
-        let cipher = Ciphertext::from_wire(*fields.ciphertext().map_err(Error::Source)?);
-        let raw = cipher.to_wire();
-        let c = U4096::from_be_slice(&raw[4..]);
-        let h = Element::from_bytes(fields.h().map_err(Error::Source)?)?.0;
-        let t1 = Element::from_bytes(fields.t1().map_err(Error::Source)?)?.0;
-        let t2 = U4096::from_be_slice(fields.t2().map_err(Error::Source)?);
-        let z = U1024::from_be_slice(fields.z().map_err(Error::Source)?);
-        let w = U2048::from_be_slice(fields.w().map_err(Error::Source)?);
+        let cipher = Ciphertext::from_wire(*fields.commitments.ciphertext);
+        let c = U4096::from_be_slice(cipher.integer_bytes());
+        let h = Element::from_bytes(fields.commitments.h)?.0;
+        let t1 = Element::from_bytes(fields.commitments.t1)?.0;
+        let t2 = U4096::from_be_slice(fields.commitments.t2);
+        let z = U1024::from_be_slice(fields.z);
+        let w = U2048::from_be_slice(fields.w);
         if c == U4096::ZERO
             || c >= square
             || t2 == U4096::ZERO
@@ -100,10 +106,6 @@ impl FairEquationCheck {
         {
             return Err(Error::InvalidProof);
         }
-        let digest = hash512(&proof[..1284]);
-        let mut padded = [0; 128];
-        padded[64..].copy_from_slice(&digest);
-        let e = U1024::from_be_slice(&padded);
         Ok(Self {
             group: group.clone(),
             limits,
@@ -118,7 +120,7 @@ impl FairEquationCheck {
             t2,
             z,
             w,
-            e,
+            e: challenge(&fields.commitments).resize(),
             phase: 0,
             pow1: None,
             pow4: None,

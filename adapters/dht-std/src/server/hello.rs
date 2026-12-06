@@ -135,9 +135,11 @@ impl<'id> Server<'id> {
         if !self.own_hello_pending {
             return Ok(false);
         }
-        let announcement = if self.ip.is_some() {
+        if let Some(ip) = self.ip.as_ref() {
+            if !ip.addresses_current() {
+                return Ok(false);
+            }
             if self.signer.idle()
-                && self.ip.as_ref().is_some_and(|ip| ip.addresses_current())
                 && let Some(request) = self
                     .own_hello
                     .request(AbsoluteTime::from_micros(anchor.now))?
@@ -150,13 +152,13 @@ impl<'id> Server<'id> {
                 self.own_hello.started(revision)?;
                 return Ok(true);
             }
-            self.own_hello.announcement()
-        } else {
-            self.pils_hello
-                .as_ref()
-                .and_then(|hello| hello.current(&self.signer))
-        };
-        let Some(announcement) = announcement else {
+        }
+        let Some(announcement) = serving(
+            self.ip.as_ref(),
+            &self.own_hello,
+            self.pils_hello.as_ref(),
+            &self.signer,
+        ) else {
             return Ok(false);
         };
         check_peer(&announcement, self.routing_identity)?;
@@ -215,7 +217,7 @@ impl<'id> Server<'id> {
                 continue;
             }
             let native = peer.native;
-            if !self.frame_fits(native, frame.encoded_len())? {
+            if !self.frame_fits(native, frame.encoded_len()) {
                 self.peers[index].hello_pending = false;
                 self.report.record(Cause::Protocol(Fault::TooLarge));
                 return Ok(true);
@@ -228,12 +230,14 @@ impl<'id> Server<'id> {
                 &mut self.report,
                 self.limits.native_sends,
             );
-            if outgoing.send(
+            let admission = outgoing.send(
                 native,
-                None,
-                frame,
-                outgoing::Deadline::OnAdmission(self.limits.output_lifetime),
-            )? {
+                outgoing::Request::Hello {
+                    frame,
+                    lifetime: self.limits.output_lifetime,
+                },
+            )?;
+            if matches!(admission, outgoing::Admission::Accepted) {
                 self.peers[index].hello_pending = false;
                 return Ok(true);
             }

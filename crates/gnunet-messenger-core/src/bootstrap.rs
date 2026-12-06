@@ -4,6 +4,25 @@ use crate::{engine::Core, state::*, *};
 use gnunet_types::Error as Fault;
 use wire::{body::Body, envelope::Kind};
 
+/// An authenticated echo for the exact original JOIN, prepared in the RECEIVE turn.
+pub(crate) struct PreparedBootstrapEcho<'id> {
+    source: Source<'id>,
+    slot: Slot,
+    completion: Option<JoinReceipt>,
+}
+
+impl PreparedBootstrapEcho<'_> {
+    pub(crate) const fn completes(&self) -> bool {
+        self.completion.is_some()
+    }
+}
+
+struct JoinReceipt {
+    public: PublicKey,
+    sender: ShortHash,
+    semantic_applied: bool,
+}
+
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Actual active membership for this exact initialized physical source.
     /// Another source with the same public/member ID cannot clear its JOIN debt.
@@ -75,52 +94,80 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         Ok(true)
     }
-    /// Record only an authenticated echo matching this source's original
-    /// taken JOIN. Observation alone cannot settle an unwritten effect.
-    pub(crate) fn observe_bootstrap_echo(
-        &mut self,
+    /// Validate the echo and, for a whole-written JOIN, prepare its completion
+    /// before RECEIVE publishes any changes. A duplicate keeps the receipt of
+    /// the retained node; a fresh admission starts with unapplied semantics.
+    pub(crate) fn prepare_bootstrap_echo(
+        &self,
         source: Source<'id>,
-        hash: Hash,
+        hash: &Hash,
         public: PublicKey,
         sender: ShortHash,
-    ) -> Result<bool, Error> {
-        if self.mode != Mode::Client {
-            return Ok(false);
-        }
-        self.check_source(source)?;
+        retained: Option<Slot>,
+    ) -> Result<Option<PreparedBootstrapEcho<'id>>, Error> {
         let room = self.rooms.get(source.room)?;
         let native = room.sources.get(source.slot)?;
         let Some(slot) = native.join_operation else {
-            return Ok(false);
+            return Ok(None);
         };
         let original = room.operations.get(slot)?;
+        let Job::Wire {
+            purpose: NativePurpose::Send,
+            length,
+            ..
+        } = original.job
+        else {
+            return Ok(None);
+        };
         if original.binding.source != source.slot
-            || original.binding.message != hash
+            || original.binding.message != *hash
             || original.signed_kind != Some(Kind::JOIN)
             || !matches!(
                 original.phase,
                 OperationPhase::Taken | OperationPhase::Written
             )
-            || !matches!(
-                original.job,
-                Job::Wire {
-                    purpose: NativePurpose::Send,
-                    ..
-                }
-            )
         {
-            return Ok(false);
+            return Ok(None);
         }
         if native.public != Some(public) || native.member_id != Some(sender) {
             return Err(Error::AttributionConflict);
         }
+        let completion = if original.phase == OperationPhase::Written && original.written == length
+        {
+            Some(if let Some(retained) = retained {
+                self.retained_join_receipt(room.history.get(retained)?)?
+            } else {
+                JoinReceipt {
+                    public,
+                    sender,
+                    semantic_applied: false,
+                }
+            })
+        } else {
+            None
+        };
+        Ok(Some(PreparedBootstrapEcho {
+            source,
+            slot,
+            completion,
+        }))
+    }
+
+    /// Record the original echo after its frame has been admitted. An echo
+    /// before the whole write leaves completion to the later write callback.
+    pub(crate) fn apply_bootstrap_echo(
+        &mut self,
+        echo: PreparedBootstrapEcho<'id>,
+    ) -> Result<(), Error> {
         self.rooms
-            .get_mut(source.room)?
+            .get_mut(echo.source.room)?
             .operations
-            .get_mut(slot)?
+            .get_mut(echo.slot)?
             .join_echo = true;
-        self.finish_bootstrap_join(source, slot)?;
-        Ok(true)
+        if let Some(receipt) = echo.completion {
+            self.complete_bootstrap_join(echo.source, echo.slot, receipt)?;
+        }
+        Ok(())
     }
     /// Reconcile the two original facts in either callback order. The retained
     /// node keeps its historical source; only the exact current JOIN owner can
@@ -154,6 +201,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             room.find_node(&original.binding.message)
                 .ok_or(Fault::NotReady)?,
         )?;
+        let receipt = self.retained_join_receipt(node)?;
+        self.complete_bootstrap_join(source, slot, receipt)
+    }
+
+    fn retained_join_receipt(&self, node: &Node) -> Result<JoinReceipt, Error> {
         let auth = node.auth.ok_or(Fault::Authentication)?;
         let message = node.message(&self.frames)?;
         let Body::Join { public_key, .. } = message.body() else {
@@ -162,43 +214,55 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         if public_key.as_bytes() != &auth.public {
             return Err(Error::AttributionConflict);
         }
-        let sender = *message.header().sender_id;
-        let semantic = node.semantic_applied;
+        Ok(JoinReceipt {
+            public: auth.public,
+            sender: *message.header().sender_id,
+            semantic_applied: node.semantic_applied,
+        })
+    }
+
+    fn complete_bootstrap_join(
+        &mut self,
+        source: Source<'id>,
+        slot: Slot,
+        receipt: JoinReceipt,
+    ) -> Result<(), Error> {
         self.finish_wire(source, slot)?;
         let room = self.rooms.get_mut(source.room)?;
         let native = room.sources.get_mut(source.slot)?;
         if native.join_operation == Some(slot)
             && native.role == SourceRole::Client
             && native.create_written
-            && native.public == Some(auth.public)
-            && native.member_id == Some(sender)
+            && native.public == Some(receipt.public)
+            && native.member_id == Some(receipt.sender)
         {
             native.join_required = false;
-            if semantic && room.local_public == Some(auth.public) && room.local_id == Some(sender) {
+            if receipt.semantic_applied
+                && room.local_public == Some(receipt.public)
+                && room.local_id == Some(receipt.sender)
+            {
                 room.joined = true;
             }
         }
         Ok(())
     }
-    pub(crate) fn bootstrap_position(
+    pub(crate) fn check_bootstrap_position(
         &self,
         source: Source<'id>,
-        member: Option<MemberSession<'id>>,
         public: PublicKey,
         sender: ShortHash,
         body: Body<'_>,
-        position: &crate::key_controls::SigningPosition,
-    ) -> Result<bool, Error> {
+        position: &crate::outgoing::SigningPosition,
+    ) -> Result<(), Error> {
         let Body::Join {
             public_key, epoch, ..
         } = body
         else {
-            return Ok(false);
+            return Err(Error::Permission);
         };
         let room = self.rooms.get(source.room)?;
         let native = room.sources.get(source.slot)?;
         if self.mode != Mode::Client
-            || member.is_some()
             || self.source_joined(source)?
             || !matches!(room.phase, RoomPhase::Open | RoomPhase::Entered)
             || native.role != SourceRole::Client
@@ -213,6 +277,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             return Err(Error::Permission);
         }
-        Ok(true)
+        Ok(())
     }
 }

@@ -1,376 +1,215 @@
-//! Bounded native policy lookup owners and their original core generations.
-use gnunet_client::resolver::Family;
-use gnunet_dns::{Idna, MAX_NAME_LENGTH};
-use gnunet_resolver_service_core::owner::{SystemAnswer, SystemQuestion};
-use gnunet_types::Error;
+//! Native lookup ownership, readiness and delivery to the core.
+
+mod schedule;
+
+use gnunet_dns::Idna;
+use gnunet_resolver_service_core::owner::{LookupId, SystemQuery};
+use gnunet_resources::{PackedSlot, PackedSlots};
+use gnunet_service_runtime::readiness::ReadySlots;
+use gnunet_system_dns::{Lookup, SystemDns};
+use gnunet_types::{Error, MonoInstant};
+use schedule::Schedule;
 use std::{
+    collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{Arc, LazyLock},
-    task::{Context, Poll},
+    pin::Pin,
+    task::{Context, Poll, Waker},
 };
-use tokio::sync::Semaphore;
 
-mod queries;
-pub(super) use queries::{Delivery, Queries};
-
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-))]
-mod nss;
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-))]
-use nss as native;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-use macos as native;
-#[cfg(windows)]
-mod windows;
-#[cfg(windows)]
-use windows as native;
-
-#[cfg(not(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd",
-    target_os = "macos",
-    windows
-)))]
-mod native {
-    use super::{Answer, Context, Poll, Question, io};
-    use tokio::sync::OwnedSemaphorePermit;
-
-    pub(crate) enum Request {}
-
-    pub(super) fn start(_: Question<'_>, _: usize, _: OwnedSemaphorePermit) -> io::Result<Request> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    impl Request {
-        pub(super) fn poll(&mut self, _: &mut Context<'_>) -> Poll<io::Result<Vec<Answer>>> {
-            match *self {}
-        }
-    }
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Delivery {
+    Blocked,
+    Available,
 }
 
-/// Original operating-system resolver policy for an ordinary node.
-pub struct SystemDns {
-    #[cfg(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd"
-    ))]
-    worker: native::Worker,
-    #[cfg(not(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd"
-    )))]
-    _private: (),
+struct Row<F: Future> {
+    lookup: LookupId,
+    state: State<F>,
 }
 
-impl SystemDns {
-    /// Whether this target has a native system-policy backend.
-    pub const SUPPORTED: bool = cfg!(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd",
-        target_os = "macos",
-        windows
-    ));
-
-    /// Select the system resolver on macOS or Windows.
-    #[cfg(not(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd"
-    )))]
-    pub fn new() -> io::Result<Self> {
-        if Self::SUPPORTED {
-            Ok(Self { _private: () })
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "native Resolver DNS policy is unavailable on this target",
-            ))
-        }
-    }
-
-    /// Select the Unix name service through a trusted absolute worker executable.
-    /// The executable dispatches [`SYSTEM_DNS_WORKER_ARGUMENT`] before starting
-    /// its application runtime. The worker supervisor exclusively waits for
-    /// its children. The caller keeps SIGCHLD wait semantics enabled.
-    #[cfg(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd"
-    ))]
-    pub fn for_worker(executable: std::path::PathBuf) -> io::Result<Self> {
-        Ok(Self {
-            worker: native::Worker::new(executable)?,
-        })
-    }
-
-    fn start(
-        &self,
-        question: Question<'_>,
-        limit: usize,
-        permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> io::Result<native::Request> {
-        #[cfg(any(
-            all(target_os = "linux", not(target_env = "ohos")),
-            target_os = "freebsd"
-        ))]
-        {
-            self.worker.start(question, limit, permit)
-        }
-        #[cfg(not(any(
-            all(target_os = "linux", not(target_env = "ohos")),
-            target_os = "freebsd"
-        )))]
-        {
-            native::start(question, limit, permit)
-        }
-    }
+enum State<F: Future> {
+    Running { flight: F, wake: Waker },
+    Complete(F::Output),
 }
 
-/// Early process argument for the original system resolver worker.
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-))]
-pub const SYSTEM_DNS_WORKER_ARGUMENT: &str = nss::WORKER_ARGUMENT;
-
-/// Perform one blocking name-service operation in the selected worker process.
-/// The program passes arguments after [`SYSTEM_DNS_WORKER_ARGUMENT`] and
-/// exits when this function returns. The worker checks its original parent.
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-))]
-pub fn serve_system_dns_worker(
-    args: impl Iterator<Item = std::ffi::OsString>,
-    input: impl io::Read,
-    output: impl io::Write,
-) -> io::Result<()> {
-    nss::serve_worker(args, input, output)
+pub(crate) struct Queries<F: Future = Lookup> {
+    rows: PackedSlots<Row<F>>,
+    // Core slot numbers can be sparse. Translate only the indices we own.
+    by_lookup: HashMap<u32, PackedSlot>,
+    ready: ReadySlots,
+    schedule: Schedule,
+    lease: Option<PackedSlot>,
 }
 
-#[derive(Clone, Copy)]
-#[cfg_attr(
-    not(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd",
-        target_os = "macos",
-        windows
-    )),
-    expect(dead_code, reason = "This target has no native query implementation")
-)]
-enum Question<'a> {
-    A(&'a str),
-    Aaaa(&'a str),
-    #[cfg(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd"
-    ))]
-    Any(&'a str),
-    Ptr(IpAddr),
-}
-
-#[cfg(any(target_os = "macos", windows))]
-impl Question<'_> {
-    fn name<'a>(&'a self, reverse: &'a mut [u8; 80]) -> io::Result<&'a str> {
-        match *self {
-            Self::A(hostname) | Self::Aaaa(hostname) => Ok(hostname),
-            Self::Ptr(address) => {
-                let length = gnunet_resolver_service_core::lookup::reverse_name(address, reverse)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                std::str::from_utf8(&reverse[..length]).map_err(io::Error::other)
-            }
-        }
-    }
-}
-
-#[derive(PartialEq, Eq)]
-#[cfg_attr(
-    not(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd",
-        target_os = "macos",
-        windows
-    )),
-    expect(dead_code, reason = "This target has no native answer source")
-)]
-enum Answer {
-    V4(Ipv4Addr),
-    V6(Ipv6Addr),
-    Name(String),
-}
-
-impl Answer {
-    fn as_core(&self) -> SystemAnswer<'_> {
-        match self {
-            Self::V4(address) => SystemAnswer::V4(*address),
-            Self::V6(address) => SystemAnswer::V6(*address),
-            Self::Name(name) => SystemAnswer::Name(name.as_bytes()),
-        }
-    }
-
-    #[cfg(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd",
-        target_os = "macos",
-        windows
-    ))]
-    fn unscoped_ipv6(octets: [u8; 16]) -> Option<Self> {
-        let address = Ipv6Addr::from(octets);
-        // RESOLVER can carry only the address, without its interface.
-        let scoped =
-            address.is_unicast_link_local() || address.is_multicast() && octets[1] & 0x0f != 0x0e;
-        (!scoped).then_some(Self::V6(address))
-    }
-}
-
-// Canceled operations may still have native callback loans. Keep the native
-// admission bound across service stop/restart until the native owners retire.
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-))]
-const MAX_OPERATIONS: usize = nss::MAX_OPERATIONS;
-#[cfg(not(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "freebsd"
-)))]
-const MAX_OPERATIONS: usize = 128;
-static NATIVE_SLOTS: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(MAX_OPERATIONS)));
-const ANSWERS_PER_QUESTION: usize = 32;
-
-type Outcome = io::Result<Vec<Answer>>;
-
-struct Flight<R> {
-    requests: [Option<R>; 2],
-    answers: [Vec<Answer>; 2],
-    failed: bool,
-}
-
-impl Flight<native::Request> {
-    fn start(
-        question: SystemQuestion<'_>,
+impl Queries {
+    pub(crate) fn start(
+        &mut self,
+        query: SystemQuery<'_>,
         idna: &impl Idna,
         provider: &SystemDns,
-    ) -> io::Result<Self> {
-        let mut text = [0; MAX_NAME_LENGTH + 1];
-        let questions = match question {
-            SystemQuestion::Forward { family, hostname } => {
-                let hostname = ascii_question(hostname, idna, &mut text)?;
-                match family {
-                    Family::V4 => [Some(Question::A(hostname)), None],
-                    Family::V6 => [Some(Question::Aaaa(hostname)), None],
-                    #[cfg(any(
-                        all(target_os = "linux", not(target_env = "ohos")),
-                        target_os = "freebsd"
-                    ))]
-                    Family::Any => [Some(Question::Any(hostname)), None],
-                    #[cfg(not(any(
-                        all(target_os = "linux", not(target_env = "ohos")),
-                        target_os = "freebsd"
-                    )))]
-                    Family::Any => [Some(Question::A(hostname)), Some(Question::Aaaa(hostname))],
-                }
-            }
-            SystemQuestion::Reverse(address) => [Some(Question::Ptr(address)), None],
-        };
-        let mut permits = Arc::clone(&NATIVE_SLOTS)
-            .try_acquire_many_owned(if questions[1].is_some() { 2 } else { 1 })
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
-        let mut requests = [None, None];
-        let mut failed = false;
-        for (slot, question) in requests.iter_mut().zip(questions) {
-            if let Some(question) = question {
-                let permit = permits.split(1).ok_or(io::ErrorKind::WouldBlock)?;
-                match provider.start(question, ANSWERS_PER_QUESTION, permit) {
-                    Ok(request) => *slot = Some(request),
-                    Err(_) => failed = true,
-                }
-            }
-        }
-        Ok(Self {
-            requests,
-            answers: [Vec::new(), Vec::new()],
-            failed,
+    ) -> io::Result<()> {
+        self.insert(query.lookup, query.deadline, || {
+            provider.lookup(query.question, idna)
         })
     }
 }
 
-impl<R> Flight<R> {
-    fn poll(
+impl<F: Future + Unpin> Queries<F> {
+    pub(crate) fn new(limit: usize) -> Result<Self, Error> {
+        Ok(Self {
+            rows: PackedSlots::new(limit)?,
+            by_lookup: HashMap::new(),
+            ready: ReadySlots::new(limit)?,
+            schedule: Schedule::default(),
+            lease: None,
+        })
+    }
+
+    fn insert(
         &mut self,
-        cx: &mut Context<'_>,
-        poll_request: &mut impl FnMut(&mut R, &mut Context<'_>) -> Poll<Outcome>,
-    ) -> Poll<()> {
-        let mut pending = false;
-        for (slot, answers) in self.requests.iter_mut().zip(&mut self.answers) {
-            if let Some(request) = slot {
-                match poll_request(request, cx) {
-                    Poll::Pending => pending = true,
-                    Poll::Ready(result) => {
-                        *slot = None;
-                        match result {
-                            Ok(result) => *answers = result,
-                            Err(_) => self.failed = true,
-                        }
-                    }
-                }
+        lookup: LookupId,
+        deadline: MonoInstant,
+        start: impl FnOnce() -> io::Result<F>,
+    ) -> io::Result<()> {
+        let index = lookup.resource_id().index;
+        let limit = self.rows.limit();
+        if index as usize >= limit {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if self.by_lookup.contains_key(&index) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+
+        let entry = self.rows.reserve_entry().map_err(admission_error)?;
+        let slot = entry.slot();
+        self.by_lookup
+            .try_reserve(1)
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        self.schedule
+            .reserve(slot, limit)
+            .map_err(admission_error)?;
+        self.ready.reserve(slot.offset()).map_err(admission_error)?;
+        let flight = start()?;
+        let wake = self.ready.install(slot.offset()).map_err(admission_error)?;
+        entry.insert(Row {
+            lookup,
+            state: State::Running { flight, wake },
+        });
+        let replaced = self.by_lookup.insert(index, slot);
+        debug_assert!(replaced.is_none(), "lookup index {index} is already owned");
+        self.schedule.insert(slot, deadline);
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&mut self, lookup: LookupId) {
+        if let Some(&slot) = self.by_lookup.get(&lookup.resource_id().index)
+            && self.rows.get(slot).is_some_and(|row| row.lookup == lookup)
+        {
+            self.remove(slot);
+        }
+    }
+
+    pub(crate) fn expire(&mut self, now: MonoInstant) {
+        while let Some((deadline, slot)) = self.schedule.next_deadline()
+            && deadline <= now
+        {
+            self.remove(slot);
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<MonoInstant> {
+        self.schedule.next_deadline().map(|(deadline, _)| deadline)
+    }
+
+    pub(crate) fn completed(&self) -> Option<(LookupId, &F::Output)> {
+        let row = self.rows.get(self.lease?)?;
+        match &row.state {
+            State::Complete(output) => Some((row.lookup, output)),
+            State::Running { .. } => None,
+        }
+    }
+
+    pub(crate) fn release_completed(&mut self) {
+        if let Some(slot) = self.lease {
+            self.remove(slot);
+        }
+    }
+
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>, delivery: Delivery) -> Poll<()> {
+        if delivery == Delivery::Available
+            && let Some(slot) = self.lease.or_else(|| self.schedule.next_completed())
+        {
+            self.lease = Some(slot);
+            return Poll::Ready(());
+        }
+        if self.rows.is_empty() {
+            return Poll::Pending;
+        }
+
+        self.ready.begin(cx.waker());
+        while let Some(slot) = self.ready.pop().and_then(PackedSlot::from_offset) {
+            let Some(row) = self.rows.get_mut(slot) else {
+                continue;
+            };
+            let State::Running { flight, wake } = &mut row.state else {
+                continue;
+            };
+            let Poll::Ready(output) = Pin::new(flight).poll(&mut Context::from_waker(wake)) else {
+                continue;
+            };
+            self.ready.remove(slot.offset());
+            row.state = State::Complete(output);
+            if delivery == Delivery::Available {
+                self.lease = Some(slot);
+                return Poll::Ready(());
             }
+            self.schedule.enqueue(slot);
         }
-        if pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(())
+        if self.ready.is_pending() {
+            cx.waker().wake_by_ref();
         }
+        Poll::Pending
+    }
+
+    fn remove(&mut self, slot: PackedSlot) {
+        let Some(row) = self.rows.get(slot) else {
+            return;
+        };
+        let index = row.lookup.resource_id().index;
+        if matches!(row.state, State::Running { .. }) {
+            self.ready.remove(slot.offset());
+        }
+        if self.lease == Some(slot) {
+            self.lease = None;
+        }
+        let removed = self.by_lookup.remove(&index);
+        debug_assert_eq!(removed, Some(slot));
+        drop(self.rows.remove_retaining_initial_capacity(slot));
+        self.rows.reclaim_sparse_capacity();
+        self.schedule.remove(slot, self.rows.extent());
+        let len = self.by_lookup.len();
+        let capacity = self.by_lookup.capacity();
+        if capacity > 4 && len <= capacity / 4 {
+            self.by_lookup.shrink_to(len.saturating_mul(2).max(4));
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.ready.clear();
+        self.rows.clear();
+        self.by_lookup = HashMap::new();
+        self.schedule = Schedule::default();
+        self.lease = None;
     }
 }
 
-fn ascii_question<'a>(name: &str, idna: &impl Idna, output: &'a mut [u8]) -> io::Result<&'a str> {
-    let length = idna.to_ascii(name.as_bytes(), output).map_err(|error| {
-        let kind = match error {
-            Error::Malformed | Error::InvalidInput | Error::TooLarge | Error::Capacity => {
-                io::ErrorKind::InvalidInput
-            }
-            _ => io::ErrorKind::Other,
-        };
-        io::Error::new(kind, error)
-    })?;
-    let bytes = output.get(..length).ok_or(io::ErrorKind::InvalidData)?;
-    if bytes.is_empty() || !bytes.is_ascii() || bytes.contains(&0) || bytes.contains(&b'\\') {
-        return Err(io::ErrorKind::InvalidInput.into());
+fn admission_error(error: Error) -> io::Error {
+    match error {
+        Error::Capacity => io::ErrorKind::WouldBlock.into(),
+        Error::Conflict => io::ErrorKind::AlreadyExists.into(),
+        error => io::Error::other(error),
     }
-    std::str::from_utf8(bytes).map_err(io::Error::other)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use gnunet_idna::{Backend, NativeProfile, Workspace};
-
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert that IDNA keeps the system's search qualification"
-    )]
-    fn normalizes_names_without_changing_search_qualification() -> io::Result<()> {
-        let mut workspace = Workspace::new();
-        let idna = Backend::new(
-            &mut workspace,
-            gnunet_idna::Limits::GNUNET,
-            NativeProfile::Libunistring1_5Unicode18_0,
-        );
-        let mut output = [0; MAX_NAME_LENGTH + 1];
-        assert_eq!(ascii_question("faß", &idna, &mut output)?, "xn--fa-hia");
-        assert_eq!(
-            ascii_question("faß.de.", &idna, &mut output)?,
-            "xn--fa-hia.de."
-        );
-        Ok(())
-    }
-}
+mod tests;

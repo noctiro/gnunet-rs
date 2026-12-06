@@ -1,8 +1,4 @@
 //! Exercise effect ownership with the host's initially empty lookup and effect backing.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Compare the exact effects and ownership before and after allocation and backpressure"
-)]
 
 use gnunet_client::resolver::{Request, WireId};
 use gnunet_resolver_host::storage::{Geometry, Store};

@@ -111,10 +111,6 @@ pub(crate) fn parse(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Regression assertions check exact form fields and URI payload preservation"
-)]
 mod contracts {
     use super::*;
     use gnunet_gnsrecord::{ZONE_TEXT_LEN, ZoneKeyType};

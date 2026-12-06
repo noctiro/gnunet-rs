@@ -26,13 +26,17 @@ def write_bundle_index(root, index):
     return gate.EvidenceBundle.read(root)
 
 
-class ReleaseControls(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.legacy = gate.read_data()
-        cls.req, cls.survey, cls.schema, cls.lock = gate.read_requirements()
-        cls.index = gate.load_json(gate.DATA / "release-evidence.json")
+class Baseline:
+    """Reviewed inputs shared by release and receipt tests."""
 
+
+def setUpModule():
+    Baseline.legacy = gate.read_data()
+    Baseline.req, Baseline.survey, Baseline.schema, Baseline.lock = gate.read_requirements()
+    Baseline.index = gate.load_json(gate.DATA / "release-evidence.json")
+
+
+class ReleaseControls(Baseline, unittest.TestCase):
     def invalid_requirement(self, mutate):
         r = copy.deepcopy(self.req)
         mutate(r)
@@ -59,6 +63,14 @@ class ReleaseControls(unittest.TestCase):
         self.assertEqual(len(report["pending_cases"]), 303)
         with self.assertRaises(gate.Invalid):
             gate.require_release(report)
+
+    def test_reviewed_profiles_bind_current_source_paths(self):
+        catalog = gate.reviewed_additions(self.req, self.survey, gate.semantic_summaries(self.req, self.survey),
+                                          gate.DATA, None)
+        for profile in catalog["profiles"]:
+            with self.subTest(profile=profile["id"]):
+                inputs = gate.implementation_inputs(gate.ROOT, profile["implementation_inputs"])
+                self.assertIn("Cargo.lock", inputs)
 
     def test_no_helper_symbol_catalog_is_read_by_release_gate(self):
         # This test denies every attempted API-catalog read. The externally
@@ -180,7 +192,7 @@ class ReceiptFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="gnunet-external-receipt-")
         self.root = Path(self.tmp.name)
-        self.req = copy.deepcopy(ReleaseControls.req)
+        self.req = copy.deepcopy(Baseline.req)
         self.survey = {"ref.c": {"kind": "file", "sha256": "1" * 64}}
         self.scope = {"files": ["src.rs"], "directories": []}
         for name in ["binary", "loaded", "raw", "observation", "review", "build-config", "build-receipt", "src.rs"]:
@@ -213,16 +225,87 @@ class ReceiptFixture(unittest.TestCase):
         self.receipt["review"] = self.ref("review")
 
 
-class ReceiptControls(ReceiptFixture):
-    def verify(self, adapters=True):
+    def verify(self, adapters=True, *, published_reference=None):
         raw = json.dumps(self.receipt).encode()
         self.path.write_bytes(raw)
         with patch.object(gate, "ROOT", self.root):
             return gate.verify_receipt(raw, self.path, {self.case["id"]: self.case},
                                        {self.profile["id"]: self.profile},
                                        lambda profile: gate.implementation_inputs(self.root, profile["implementation_inputs"]),
-                                       self.survey, self.root, {self.adapter["id"]: self.adapter} if adapters else {})
+                                       self.survey, self.root, {self.adapter["id"]: self.adapter} if adapters else {},
+                                       published_reference=published_reference)
 
+
+class UdpReceiptControls(ReceiptFixture):
+    def udp(self, family=4, direction="C-to-Rust"):
+        self.adapter["id"] = "peer-udp-linux"
+        slot = {"profile": f"udp-private-linux-ipv{family}-peer", "direction": direction, "adapter": self.adapter["id"]}
+        self.case = {"id": "communicator.udp:case:1", "operation": "communicator.udp",
+                     "contract": "real normal C UDP mixed peers", "profile_direction_review": "reviewed",
+                     "evidence_slots": [slot]}
+        self.profile.update(id=slot["profile"], required_operations=[self.case["operation"]],
+                            required_components=["c-communicator", "rust-node"])
+        actor = self.receipt["processes"][0]
+        self.receipt.update(requirement=self.case["id"], **slot, processes=[
+            actor | {"role": "c-communicator", "exit_code": 1},
+            actor | {"role": "rust-node", "exit_code": 0},
+        ])
+        self.bind_review(self.case, self.profile)
+
+    def test_exact_udp_communicator_status_in_pinned_reviewed_slots(self):
+        for family in (4, 6):
+            for direction in ("C-to-Rust", "Rust-to-C"):
+                with self.subTest(family=family, direction=direction):
+                    self.udp(family, direction)
+                    self.assertEqual(self.verify(), (self.case["id"], self.profile["id"], direction, None))
+
+    def test_udp_exit_one_does_not_match_other_roles_or_receipt_contexts(self):
+        self.udp()
+        for field, value in (("requirement", "communicator.udp:case:2"), ("adapter", "peer-tcp-linux"),
+                             ("profile", "udp-private-linux-ipv6-multipeer"), ("direction", "mixed")):
+            with self.subTest(field=field), self.assertRaisesRegex(gate.Invalid, "owned process failed"):
+                gate.verify_receipt_artifacts(self.receipt | {field: value}, self.root)
+        for role in ("c-transport", "rust-node"):
+            with self.subTest(role=role), self.assertRaisesRegex(gate.Invalid, "owned process failed"):
+                communicator, node = self.receipt["processes"]
+                receipt = self.receipt | {"processes": [communicator | {"role": role}, node]}
+                gate.verify_receipt_artifacts(receipt, self.root)
+
+    def test_udp_exception_requires_original_natural_status(self):
+        self.udp()
+        communicator = self.receipt["processes"][0]
+        for code in (0, 2, -15, True, 1.0, "1"):
+            with self.subTest(exit_code=code), self.assertRaisesRegex(gate.Invalid, "owned process failed"):
+                communicator["exit_code"] = code
+                self.verify()
+        communicator.update(exit_code=1, termination="forced")
+        with self.assertRaisesRegex(gate.Invalid, "owned process failed"):
+            self.verify()
+
+    def test_udp_exit_one_does_not_authorize_pinned_or_published_origins(self):
+        self.udp()
+        self.receipt["reference_revision"] = "0" * 40
+        with self.assertRaisesRegex(gate.Invalid, "reference inputs/version omitted or drifted"):
+            self.verify()
+
+        identity = gate.published_target().identity()
+        files = {name: self.ref("raw") for name in gate.PUBLICATION_FILES}
+        for name in ("archive", "signature"):
+            files[name]["sha256"] = identity[name + "_sha256"]
+        self.receipt.pop("reference_revision")
+        self.receipt.pop("reference_inputs")
+        source = identity | {"source_tree_sha256": "a" * 64, "version": "0.0.0"}
+        self.receipt.update(schema=2, published_reference={"source": source, "files": files})
+        with self.assertRaisesRegex(gate.Invalid, "no reviewed signed package"):
+            self.verify()
+        with self.assertRaisesRegex(gate.Invalid, "published reference differs from the reviewed release"):
+            self.verify(published_reference=identity)
+        source["version"] = identity["version"]
+        with self.assertRaisesRegex(gate.Invalid, "no reviewed evidence slot"):
+            self.verify(published_reference=identity)
+
+
+class ReceiptControls(ReceiptFixture):
     def rejected(self, mutate):
         mutate(self.receipt)
         with self.assertRaises(gate.Invalid):
@@ -240,7 +323,7 @@ class ReceiptControls(ReceiptFixture):
 
     def test_current_gate_registers_no_historical_receipt_as_current(self):
         self.assertEqual(self.req["evidence_adapters"], [])
-        self.assertEqual(ReleaseControls.index["records"], [])
+        self.assertEqual(Baseline.index["records"], [])
 
     def test_old_or_partial_implementation_source_map_rejected(self):
         self.rejected(lambda x: x.update(implementation_inputs={}))
@@ -315,7 +398,7 @@ class ReceiptControls(ReceiptFixture):
         self.rejected(lambda x: x.update(schema=True))
 
     def test_duplicate_case_direction_does_not_inflate_coverage(self):
-        self.survey = ReleaseControls.survey["paths"]
+        self.survey = Baseline.survey["paths"]
         self.receipt["reference_inputs"] = self.survey
         self.verify()
         self.req["evidence_adapters"] = [self.adapter]
@@ -324,17 +407,17 @@ class ReceiptControls(ReceiptFixture):
         bundle = write_bundle_index(self.root, index)
         with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", None):
             with self.assertRaisesRegex(gate.Invalid, "duplicate evidence receipt"):
-                gate.evaluate(self.req, [bundle], "a" * 64, ReleaseControls.survey)
+                gate.evaluate(self.req, [bundle], "a" * 64, Baseline.survey)
 
     def test_empty_build_provenance_does_not_pass(self):
         self.rejected(lambda x: x["build"].update(argv=[]))
 
     def test_evidence_cannot_bind_to_another_requirement_version(self):
-        index = copy.deepcopy(ReleaseControls.index)
+        index = copy.deepcopy(Baseline.index)
         index["requirements_sha256"] = "0" * 64
         bundle = write_bundle_index(self.root, index)
         with self.assertRaisesRegex(gate.Invalid, "evidence for different requirements"):
-            gate.evaluate(self.req, [bundle], ReleaseControls.lock["requirements_sha256"], ReleaseControls.survey)
+            gate.evaluate(self.req, [bundle], Baseline.lock["requirements_sha256"], Baseline.survey)
 
     def test_generated_configuration_or_dependency_drift_rejected(self):
         (self.root / "build-config").write_text("new configuration")
@@ -368,7 +451,7 @@ class EvidenceBundleControls(ReceiptFixture):
     def write_bundle(self, name, direction):
         root = self.root / name
         root.mkdir()
-        receipt = dict(self.receipt, direction=direction, reference_inputs=ReleaseControls.survey["paths"])
+        receipt = dict(self.receipt, direction=direction, reference_inputs=Baseline.survey["paths"])
         for path in {ref["path"] for ref in gate.receipt_files(receipt)}:
             shutil.copyfile(self.root / path, root / path)
         review = gate.evidence_review(self.case, self.profile, direction, self.adapter)
@@ -376,13 +459,13 @@ class EvidenceBundleControls(ReceiptFixture):
         receipt["review"] = {"path": "review", "sha256": gate.sha(root / "review")}
         path = root / self.path.name
         path.write_text(json.dumps(receipt))
-        return write_bundle_index(root, dict(ReleaseControls.index,
+        return write_bundle_index(root, dict(Baseline.index,
                                              records=[{"path": path.name, "sha256": gate.sha(path)}]))
 
     def evaluate_bundles(self, *bundles):
         with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", None):
-            return gate.evaluate(self.req, bundles, ReleaseControls.lock["requirements_sha256"],
-                                 ReleaseControls.survey)
+            return gate.evaluate(self.req, bundles, Baseline.lock["requirements_sha256"],
+                                 Baseline.survey)
 
     def test_distinct_slots_with_the_same_receipt_and_artifact_paths(self):
         report = self.evaluate_bundles(self.forward, self.reverse)
@@ -423,8 +506,8 @@ class ReviewedCatalogControls(ReceiptFixture):
         operation_id = "statistics.synthetic-observation"
         profile_id = "synthetic-profile"
         self.case_id = operation_id + ":case:1"
-        self.baseline = copy.deepcopy(ReleaseControls.req)
-        self.catalog_survey = copy.deepcopy(ReleaseControls.survey)
+        self.baseline = copy.deepcopy(Baseline.req)
+        self.catalog_survey = copy.deepcopy(Baseline.survey)
         self.catalog_survey["paths"].update(self.survey)
         self.catalog = {
             "schema": 2, "kind": "external-release-review-catalog",
@@ -460,9 +543,9 @@ class ReviewedCatalogControls(ReceiptFixture):
     def evaluate_catalog(self, records=(), pinned=True, expected_digest=None, reference_source=None):
         self.catalog_path.write_text(json.dumps(self.catalog))
         pin = (expected_digest or gate.sha(self.catalog_path)) if pinned else None
-        bundle = write_bundle_index(self.root, dict(ReleaseControls.index, records=list(records)))
+        bundle = write_bundle_index(self.root, dict(Baseline.index, records=list(records)))
         with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", pin):
-            return gate.evaluate(self.baseline, [bundle], ReleaseControls.lock["requirements_sha256"],
+            return gate.evaluate(self.baseline, [bundle], Baseline.lock["requirements_sha256"],
                                  self.catalog_survey, self.root, reference_source)
 
     def test_review_catalog_cannot_self_pin_even_if_its_evidence_is_provided(self):
@@ -472,6 +555,16 @@ class ReviewedCatalogControls(ReceiptFixture):
         self.path.write_text(json.dumps(self.receipt))
         with self.assertRaisesRegex(gate.Invalid, "unknown case/direction"):
             self.evaluate_catalog([self.ref(self.path.name)], pinned=False)
+
+    def test_shared_implementation_inputs_preserve_concrete_slot_binding(self):
+        self.path.write_text(json.dumps(self.receipt))
+        record = self.ref(self.path.name)
+        self.catalog["implementation_input_scopes"] = {"native-build": self.scope}
+        self.catalog["profiles"][0]["implementation_inputs"] = "native-build"
+        self.assertEqual(self.evaluate_catalog([record])["integrity_checked_receipts"], 1)
+        self.catalog["implementation_input_scopes"] = {"unused-build": self.scope}
+        with self.assertRaisesRegex(gate.Invalid, "unknown implementation input scope"):
+            self.evaluate_catalog([record])
 
     def test_pinned_catalog_authorizes_exact_evidence_without_displacing_the_floor(self):
         pending = self.evaluate_catalog()
@@ -483,12 +576,41 @@ class ReviewedCatalogControls(ReceiptFixture):
         self.assertEqual(report["pending_cases"], [x for x in pending["pending_cases"] if x != self.case_id])
         self.assertEqual(report["unknown_contracts"], [x["id"] for x in self.baseline["unknowns"]])
         self.assertEqual(report["retained_state_failure_cases"], len(self.baseline["case_obligations"]))
-        self.assertEqual(self.baseline, ReleaseControls.req)
+        self.assertEqual(self.baseline, Baseline.req)
         self.assertFalse(report["release_ready"])
         self.receipt["direction"] = "Rust-to-C"
         self.path.write_text(json.dumps(self.receipt))
         with self.assertRaisesRegex(gate.Invalid, "no reviewed evidence slot"):
             self.evaluate_catalog([self.ref(self.path.name)])
+
+    def test_independent_bundles_keep_verified_slots_and_recheck_their_build_inputs(self):
+        self.catalog_path.write_text(json.dumps(self.catalog))
+        self.path.write_text(json.dumps(self.receipt))
+        write_bundle_index(self.root, dict(Baseline.index, records=[self.ref(self.path.name)]))
+        invalid = self.root / "invalid"
+        invalid.mkdir()
+        (invalid / "index.json").write_text("{}")
+        args = (self.baseline, [self.root, invalid], Baseline.lock["requirements_sha256"],
+                self.catalog_survey, self.root, None)
+
+        with (patch.object(gate, "ROOT", self.root),
+              patch.object(gate, "REVIEW_CATALOG_SHA256", gate.sha(self.catalog_path))):
+            good, bad = gate.independent_reports(*args)
+            self.assertEqual(good["report"]["integrity_checked_receipts"], 1)
+            self.assertIn("invalid fields: evidence index", bad["error"])
+
+            read = gate.EvidenceBundle.read
+
+            def change_after_first_check(root):
+                if root == invalid:
+                    (self.root / "src.rs").write_text("changed after the valid bundle")
+                return read(root)
+
+            with patch.object(gate.EvidenceBundle, "read", side_effect=change_after_first_check):
+                stale, bad = gate.independent_reports(*args)
+            self.assertNotIn("report", stale)
+            self.assertIn("profile inputs changed during release verification", stale["error"])
+            self.assertIn("invalid fields: evidence index", bad["error"])
 
     def test_catalog_rejects_wrong_pin_wrong_baseline_and_waiver(self):
         with self.assertRaisesRegex(gate.Invalid, "digest mismatch"):
@@ -831,7 +953,7 @@ class StatisticsReceiptFixture:
         participant = {"original": "/original/" + key, "snapshot": start, "sha256": binary["sha256"]}
         return row, participant
 
-    def assembly_inputs(self, extra_build_events=(), publication=None, rust_build=None):
+    def assembly_inputs(self, extra_build_events=(), publication=None, rust_build=None, *, actor_is_test=False):
         profile = self.profile
         directory = self.root / "build" / self.directory.parent.name / profile.direction
         directory.mkdir(parents=True)
@@ -891,9 +1013,12 @@ class StatisticsReceiptFixture:
         target = "x86_64-unknown-linux-gnu"
         rust_bin = self.rust[1]
         manifest = gate.ROOT / "apps" / profile.package / "Cargo.toml"
+        statistics_host = gate.ROOT / "adapters/statistics-std"
         cargo_log = bind("cargo.jsonl", b"\n".join(json.dumps(row).encode() for row in [
             *extra_build_events,
-            {"reason": "compiler-artifact", "fresh": False, "executable": rust_bin["original"],
+            {"reason": "compiler-artifact", "manifest_path": str(statistics_host / "Cargo.toml"),
+             "target": {"kind": ["lib"], "src_path": str(statistics_host / "src/lib.rs")}},
+            {"reason": "compiler-artifact", "fresh": False, "profile": {"test": actor_is_test}, "executable": rust_bin["original"],
              "manifest_path": str(manifest),
              "target": {"name": profile.program, "kind": ["bin"],
                         "src_path": str(manifest.parent / profile.source)}},
@@ -1131,6 +1256,22 @@ DISABLE_SOCKET_FORWARDING = YES
         with self.assertRaisesRegex(ValueError, "outside the reviewed profile"):
             self.assemble(build, self.root / "bundle")
 
+    def test_previous_source_scope_cannot_reuse_a_valid_actor(self):
+        build = self.assembly_inputs()
+        record = gate.load_json(build)
+        digest = record["source_inputs"].pop("adapters/statistics-std/Cargo.toml")
+        record["source_inputs"]["adapters/ipc-unix/Cargo.toml"] = digest
+        build.write_text(json.dumps(record), encoding="utf-8")
+        output = self.root / "bundle"
+        with self.assertRaisesRegex(ValueError, "matching current native Rust build"):
+            self.assemble(build, output)
+        self.assertFalse(output.exists())
+
+    def test_test_harness_cannot_stand_in_for_a_production_actor(self):
+        build = self.assembly_inputs(actor_is_test=True)
+        with self.assertRaisesRegex(ValueError, "wrong Rust actor build target"):
+            self.assemble(build, self.root / "bundle")
+
     def test_assembly_refuses_a_changed_live_dependency_without_output(self):
         build = self.assembly_inputs()
         ready = self.client[0]["ready_images"]
@@ -1308,6 +1449,4 @@ DISABLE_SOCKET_FORWARDING = YES
 
 
 if __name__ == "__main__":
-    # Load shared baseline even when unittest sorts ReceiptControls first.
-    ReleaseControls.setUpClass()
     unittest.main()

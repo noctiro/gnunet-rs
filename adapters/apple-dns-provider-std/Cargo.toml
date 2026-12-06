@@ -1,0 +1,20 @@
+[package]
+name = "gnunet-apple-dns-provider-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+system-extension = ["dep:gnunet-service-runtime"]
+
+[target.'cfg(any(target_os = "macos", all(target_os = "ios", not(target_abi = "macabi")), target_os = "visionos"))'.dependencies]
+gnunet-apple-dns-proxy = { workspace = true, features = ["provider"] }
+gnunet-dns-service-host = { workspace = true, features = ["apple-dns-proxy"] }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gnunet-service-runtime = { workspace = true, features = ["signals"], optional = true }
+
+[lints]
+workspace = true

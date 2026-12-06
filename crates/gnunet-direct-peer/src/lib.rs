@@ -9,12 +9,13 @@ use gnunet_core::{
     session::Monitor,
     wire::{MAX_RECORD_BYTES, RECORD_PREFIX},
 };
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey};
 use gnunet_tcp_communicator_core::{
     firmware::{Delivery, Outgoing, Sample, Transport, TransportContext, TransportDeadlines},
     session::Role,
 };
 use gnunet_transport::direct::{self, Link, Reassembled, Received, RoutingFrame, Scope, Status};
+use gnunet_types::Entropy;
 use gnunet_types::{AbsoluteTime, Error, MonoInstant};
 use gnunet_wire::official::FrameParts;
 

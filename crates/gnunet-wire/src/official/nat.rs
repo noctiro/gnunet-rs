@@ -2,7 +2,13 @@
 //! explicit: an IPC frame is not portable between unlike host ABIs. There is
 //! no request id, reply ACK, unregister message or wire cancellation.
 use super::{Frame, MessageHeader, MessageType, message_type as mt};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use gnunet_types::Error;
+
+/// Native `sockaddr_in` width on every supported NAT IPC ABI.
+pub const SOCKADDR_V4_BYTES: usize = 16;
+/// Native `sockaddr_in6` width on every supported NAT IPC ABI.
+pub const SOCKADDR_V6_BYTES: usize = 28;
 
 /// Native integer byte order, distinct from the network-order message header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,9 +108,9 @@ impl Profile {
     }
     fn address_len(self, b: &[u8]) -> Result<usize, Error> {
         match self.family(b)? {
-            2 => Ok(16),
+            2 => Ok(SOCKADDR_V4_BYTES),
             1 => Ok(usize::from(self.unix_len)),
-            n if n == self.ipv6 => Ok(28),
+            n if n == self.ipv6 => Ok(SOCKADDR_V6_BYTES),
             _ => Err(Error::Unsupported),
         }
     }
@@ -142,12 +148,50 @@ pub enum Address<'a> {
     /// Fixed native Unix address payload (not necessarily a C string).
     Unix(&'a [u8]),
 }
+impl From<SocketAddr> for Address<'_> {
+    fn from(socket: SocketAddr) -> Self {
+        match socket {
+            SocketAddr::V4(address) => Self::V4 {
+                ip: address.ip().octets(),
+                port: address.port(),
+            },
+            SocketAddr::V6(address) => Self::V6 {
+                ip: address.ip().octets(),
+                port: address.port(),
+                flow: address.flowinfo(),
+                scope: address.scope_id(),
+            },
+        }
+    }
+}
 impl Address<'_> {
+    /// IP endpoint including native IPv6 flow and scope; Unix addresses have no IP endpoint.
+    pub const fn socket_addr(self) -> Option<SocketAddr> {
+        match self {
+            Self::V4 { ip, port } => Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from_octets(ip),
+                port,
+            ))),
+            Self::V6 {
+                ip,
+                port,
+                flow,
+                scope,
+            } => Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from_octets(ip),
+                port,
+                flow,
+                scope,
+            ))),
+            Self::Unix(_) => None,
+        }
+    }
+
     /// Exact native size, validating the fixed Unix payload length.
     pub fn encoded_len(self, profile: Profile) -> Result<usize, Error> {
         match self {
-            Self::V4 { .. } => Ok(16),
-            Self::V6 { .. } => Ok(28),
+            Self::V4 { .. } => Ok(SOCKADDR_V4_BYTES),
+            Self::V6 { .. } => Ok(SOCKADDR_V6_BYTES),
             Self::Unix(path) if path.len() == usize::from(profile.unix_len) - 2 => {
                 Ok(usize::from(profile.unix_len))
             }

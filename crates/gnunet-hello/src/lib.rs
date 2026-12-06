@@ -8,7 +8,7 @@
 //! implemented here. All storage, input limits and UTC times come from the caller.
 //!
 //! Values borrow canonical address bytes, never a private key. The slice-based
-//! parsers copy binary addresses into caller storage.
+//! parsers can copy binary addresses into caller storage or borrow canonical input.
 //! A live address borrow prevents the builder from moving its bytes:
 //!
 //! ```compile_fail,E0502
@@ -86,7 +86,7 @@
 //! key can be dropped before the signature is checked:
 //!
 //! ```
-//! use gnunet_crypto::EddsaPrivateKey;
+//! use gnunet_eddsa::EddsaPrivateKey;
 //! use gnunet_hello::{AbsoluteTime, HelloBuilder, Limits, SignatureCoverage, SignatureProfile};
 //! let mut bytes = [0; 64];
 //! let limits = Limits { maximum_input_bytes: 1024, maximum_address_bytes: 64, maximum_addresses: 4 };
@@ -119,10 +119,11 @@ pub use binary::{BlockHeader, replace_message_signature};
 #[cfg(feature = "alloc")]
 pub use binary::{NormalizedMessage, canonical_block};
 pub use dht::DhtPrefix;
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, hash512};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 pub use gnunet_wire::official::{AbsoluteTime, RelativeTime};
 use gnunet_wire::official::{Frame, MessageHeader, message_type};
+use sha2::{Digest, Sha512};
 pub use workspace::Scratch;
 #[cfg(feature = "alloc")]
 pub use workspace::{Workspace, WorkspaceError};
@@ -169,6 +170,15 @@ pub enum SignatureProfile {
     DeterministicPidDerivation,
 }
 impl SignatureProfile {
+    /// Parse the configured remote signature coverage, independently of local key derivation.
+    pub fn from_label(label: &[u8]) -> Result<Self, Error> {
+        match label {
+            b"reference029" | b"reference-0.29.1" => Ok(Self::Gnunet029),
+            b"deterministic" | b"reference-deterministic" => Ok(Self::DeterministicPidDerivation),
+            _ => Err(Error::InvalidInput),
+        }
+    }
+
     /// What a successful signature can authenticate under this profile.
     #[must_use]
     pub const fn coverage(self) -> SignatureCoverage {
@@ -178,10 +188,11 @@ impl SignatureProfile {
         }
     }
     fn hash(self, addresses: &[u8]) -> [u8; 64] {
-        match self {
-            Self::Gnunet029 => hash512(&[]),
-            Self::DeterministicPidDerivation => hash512(addresses),
-        }
+        let input: &[u8] = match self {
+            Self::Gnunet029 => &[],
+            Self::DeterministicPidDerivation => addresses,
+        };
+        Sha512::digest(input).into()
     }
 }
 /// The precise fields authenticated by the selected official signature profile.
@@ -204,6 +215,25 @@ impl<'a> Hello<'a> {
     /// Duplicate and invalid addresses fail; failed parsing may change scratch storage.
     pub fn parse_block(input: &[u8], storage: &'a mut [u8], limits: Limits) -> Result<Self, Error> {
         Binary::block(input, limits)?.copy_into(storage, limits)
+    }
+    /// Parse a raw block, borrowing canonical addresses from the input.
+    /// Only unordered addresses require normalization into `storage`.
+    ///
+    /// # Errors
+    /// Refuses invalid or duplicate addresses, caller limits, and insufficient
+    /// storage for unordered input.
+    pub fn parse_block_borrowing(
+        input: &'a [u8],
+        storage: &'a mut [u8],
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        let binary = Binary::block(input, limits)?;
+        if let Some(hello) = binary.canonical(limits)? {
+            return Ok(hello);
+        }
+        Ok(binary
+            .normalize_into(storage, limits)?
+            .finish(binary.header))
     }
     /// Parse exactly one HELLO_URI or DHT_P2P_HELLO frame.
     ///
@@ -284,7 +314,7 @@ impl<'a> Hello<'a> {
     /// Compute the hash that the selected official C profile signs.
     #[must_use]
     pub fn address_hash(self, profile: SignatureProfile) -> [u8; 64] {
-        profile.hash(self.address_bytes())
+        self.addresses.address_hash(profile)
     }
     /// Exact purpose7 region; public and suitable for independent reference comparison.
     pub fn signed_payload(

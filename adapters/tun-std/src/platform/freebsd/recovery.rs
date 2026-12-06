@@ -172,8 +172,8 @@ fn fence_retained(
 }
 
 /// Prove the original marked lease is still journaled and its index is vacant.
-pub(crate) fn fence_missing(handle: &mut DeviceHandle, expected: &crate::Info) -> io::Result<()> {
-    let record = fenced_record(handle, expected)?;
+pub(crate) fn fence_missing(lease: &mut InterfaceLease, expected: &crate::Info) -> io::Result<()> {
+    let record = fenced_record(lease, expected)?;
     if !index_unoccupied(record.index)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -194,19 +194,21 @@ pub(crate) fn fence_missing(handle: &mut DeviceHandle, expected: &crate::Info) -
     Ok(())
 }
 
-pub(crate) fn missing_index(handle: &mut DeviceHandle, expected: &crate::Info) -> io::Result<bool> {
+pub(crate) fn missing_index(
+    lease: &mut InterfaceLease,
+    expected: &crate::Info,
+) -> io::Result<bool> {
     if !index_unoccupied(expected.index)? {
         return Ok(false);
     }
-    let record = fenced_record(handle, expected)?;
+    let record = fenced_record(lease, expected)?;
     index_unoccupied(record.index)
 }
 
 fn fenced_record<'a>(
-    handle: &'a mut DeviceHandle,
+    lease: &'a mut InterfaceLease,
     expected: &crate::Info,
 ) -> io::Result<&'a Record> {
-    let lease = handle.interface.as_mut().ok_or_else(mismatch)?;
     let record = lease.recovery.as_deref().ok_or_else(mismatch)?;
     if record.index != expected.index || lease.name()? != expected.name {
         return Err(mismatch());
@@ -221,16 +223,10 @@ fn fenced_record<'a>(
 
 /// Clear the old checkpoint only after independent route settlement.
 pub(crate) fn retire_missing(
-    handle: &mut DeviceHandle,
+    lease: &mut InterfaceLease,
     expected: &crate::Info,
 ) -> io::Result<crate::recovery::Journal> {
-    fence_missing(handle, expected)?;
-    if handle.fd().is_ok() {
-        return Err(io::Error::other(
-            "old FreeBSD packet descriptor remains open",
-        ));
-    }
-    let lease = handle.interface.as_mut().ok_or_else(mismatch)?;
+    fence_missing(lease, expected)?;
     let record = lease.recovery.as_deref().ok_or_else(mismatch)?;
     let checkpoint = lease.checkpoint.as_mut().ok_or_else(mismatch)?;
     checkpoint.finish_active(record)?;
@@ -276,7 +272,7 @@ pub(crate) fn prepare_reopen_packet(
     fib: Option<u32>,
 ) -> io::Result<ReopenScope> {
     verify_retained_packet(handle, expected, fib)?;
-    let lease = handle.interface.as_ref().ok_or_else(mismatch)?;
+    let lease = handle.interface().ok_or_else(mismatch)?;
     if lease.lifetime == Lifetime::Transient {
         return Ok(ReopenScope::Transient);
     }
@@ -286,21 +282,15 @@ pub(crate) fn prepare_reopen_packet(
 
 /// Open only the original manual unit under its still-active checkpoint.
 pub(crate) fn open_retained_packet(
-    handle: &mut DeviceHandle,
+    lease: &mut InterfaceLease,
     expected: &crate::Info,
     fib: Option<u32>,
-) -> io::Result<()> {
-    if handle.fd().is_ok() {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
-    let lease = handle.interface.as_mut().ok_or_else(mismatch)?;
+) -> io::Result<OwnedFd> {
     fence_retained(lease, expected, fib)?;
     if lease.lifetime != Lifetime::Manual {
         return Err(mismatch());
     }
-    let fd = open_selected(lease.recovery.as_deref().ok_or_else(mismatch)?)?;
-    handle.install_fd(fd);
-    Ok(())
+    open_selected(lease.recovery.as_deref().ok_or_else(mismatch)?)
 }
 /// An absent-name observation or a newly reacquired, qualified exclusive device.
 /// Absence is time-local; it does not certify an earlier destroy acknowledgement.
@@ -377,7 +367,7 @@ impl Error for Failure {
 struct Qualified {
     name: [u8; 16],
     socket: OwnedFd,
-    handle: DeviceHandle,
+    fd: OwnedFd,
     lifetime: Lifetime,
 }
 struct QualificationFailure {
@@ -424,9 +414,9 @@ fn qualify(record: &Record) -> Result<Option<Qualified>, QualificationFailure> {
         return Ok(None);
     };
     let name = crate::recovery::read_name(&actual_name)?;
-    let handle = DeviceHandle::from_fd(open_selected(record)?);
+    let fd = open_selected(record)?;
     let checked = (|| -> io::Result<Lifetime> {
-        let info = identity(handle.fd()?)?;
+        let info = identity(&fd)?;
         if info.file != record.file || info.name != name || info.index != record.index {
             return Err(mismatch());
         }
@@ -434,18 +424,18 @@ fn qualify(record: &Record) -> Result<Option<Qualified>, QualificationFailure> {
         if index(name)? != record.index {
             return Err(mismatch());
         }
-        observed_lifetime(handle.fd()?)
+        observed_lifetime(&fd)
     })();
     match checked {
         Ok(lifetime) => Ok(Some(Qualified {
             name: actual_name,
             socket,
-            handle,
+            fd,
             lifetime,
         })),
         Err(error) => Err(QualificationFailure {
             error,
-            opened: Some(handle),
+            opened: Some(DeviceHandle::from_fd(fd)),
         }),
     }
 }
@@ -455,11 +445,11 @@ pub(crate) fn recover(record: Record) -> Result<Observation, Failure> {
         Ok(Some(Qualified {
             name,
             socket,
-            mut handle,
+            fd,
             lifetime,
         })) => {
             let lease = InterfaceLease::recovered(socket, record, lifetime, name);
-            handle.interface = Some(lease);
+            let handle = DeviceHandle::with_interface(fd, lease);
             Ok(Observation::Ready(Cleanup { handle }))
         }
         Err(QualificationFailure { error, opened }) => Err(Failure {

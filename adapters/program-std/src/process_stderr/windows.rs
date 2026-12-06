@@ -28,13 +28,3 @@ impl ProcessStderr {
         self.0.install(file).map_err(io::Error::other)
     }
 }
-
-// Rust Windows Files own Win32 handles, never CRT descriptor numbers. Native
-// installation duplicates them without giving any standard slot to this File.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "The shared logging interface needs a fallible Unix descriptor lift; Windows handle ownership already excludes standard descriptor slots"
-)]
-pub(crate) fn lift(file: File) -> io::Result<File> {
-    Ok(file)
-}

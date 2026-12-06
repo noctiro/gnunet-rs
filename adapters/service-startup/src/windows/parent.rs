@@ -1,6 +1,8 @@
 //! Original-child qualification and actual parent readiness observations.
-use super::{control::ControlSender, grant::SignedGrant};
+mod control;
+use super::grant::SignedGrant;
 use crate::ReadyStatus;
+pub use control::{ControlError, ControlSender};
 use gnunet_native::process::{ProcessIdentity, ProcessWait};
 use gnunet_service_runtime::{
     pipe::{ByteReader, PipeConnection, PipeError, PipeListener},

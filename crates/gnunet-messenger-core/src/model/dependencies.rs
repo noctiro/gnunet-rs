@@ -4,10 +4,6 @@ use super::*;
 use gnunet_types::Error as Fault;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert admission, dependency deduplication and exact retained charges"
-)]
 fn first_source_and_dependency_publish_only_within_budget() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;
@@ -57,10 +53,6 @@ fn first_source_and_dependency_publish_only_within_budget() -> Result<(), Error>
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert budget, publication and release of actual queued GET work"
-)]
 fn first_get_fits_only_when_both_slot_and_frame_are_affordable() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;
@@ -101,10 +93,6 @@ fn first_get_fits_only_when_both_slot_and_frame_are_affordable() -> Result<(), E
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact dependency and first-bound metadata"
-)]
 fn dependency_get_keeps_its_first_deadline_after_absence() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;
@@ -154,10 +142,6 @@ fn dependency_get_keeps_its_first_deadline_after_absence() -> Result<(), Error> 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact source generations are not substituted"
-)]
 fn stopped_source_dependency_is_not_rebound_to_replacement() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;
@@ -199,10 +183,6 @@ fn stopped_source_dependency_is_not_rebound_to_replacement() -> Result<(), Error
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert minimum-capacity independent original protocol credits"
-)]
 fn minimum_client_capacity_keeps_sync_and_dependency_progress() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;

@@ -11,9 +11,8 @@ use catalog::{Catalog, EntryId};
 pub use execute::bind;
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
-use queue::{Permit, Queue};
+use queue::{Permit, Queue, Resume};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
     fmt,
     future::{Future, poll_fn},
     io,
@@ -327,11 +326,10 @@ pub struct Stats {
     /// Maximum simultaneously retained dispatch futures.
     pub max_active: usize,
 }
-type Resource = crate::FileIdentity;
 struct Finished {
     permit: Permit,
     entry: EntryId,
-    resource: Option<Resource>,
+    task_id: [u8; 32],
     run: execute::Run,
 }
 type Active = Pin<Box<dyn Future<Output = Finished>>>;
@@ -346,15 +344,12 @@ pub struct Worker {
     metadata_authorization: Option<crate::extraction::NativeMetadataAuthorization>,
     options: Options,
     queue: Queue,
-    ids: HashMap<[u8; 32], EntryId>,
     active: Vec<Active>,
     cursor: usize,
     stop: Stop,
     failure: Option<Error>,
     last_now: AbsoluteTime,
     stats: Stats,
-    resources: HashSet<Resource>,
-    waiting: HashMap<Resource, VecDeque<[u8; 32]>>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -383,40 +378,29 @@ impl Worker {
             return Err(ProtocolError::InvalidInput.into());
         }
         let mut queue = Queue::new(options.max_jobs, options.max_running)?;
-        let mut ids = HashMap::new();
-        ids.try_reserve(catalog.entries().len())
-            .map_err(|_| ProtocolError::Capacity)?;
         for record in catalog.entries().filter(|record| record.enabled) {
-            queue.insert(record.registration.task_id, now)?;
-            ids.insert(record.registration.task_id, record.id);
+            queue.insert(
+                record.id.index(),
+                now,
+                record
+                    .registration
+                    .graph
+                    .as_ref()
+                    .map(catalog::Directory::identity),
+            )?;
         }
-        let mut active = Vec::new();
-        active
-            .try_reserve_exact(options.max_running)
-            .map_err(|_| ProtocolError::Capacity)?;
-        let mut resources = HashSet::new();
-        resources
-            .try_reserve(options.max_running)
-            .map_err(|_| ProtocolError::Capacity)?;
-        let mut waiting = HashMap::new();
-        waiting
-            .try_reserve(options.max_jobs)
-            .map_err(|_| ProtocolError::Capacity)?;
         Ok(Self {
             catalog,
             sources,
             metadata_authorization: None,
             options,
             queue,
-            ids,
-            active,
+            active: Vec::new(),
             cursor: 0,
             stop: Stop::new(),
             failure: None,
             last_now: now,
             stats: Stats::default(),
-            resources,
-            waiting,
         })
     }
     /// Shared cooperative stop handle for this original worker only.
@@ -444,29 +428,14 @@ impl Worker {
         if !record.enabled {
             return Ok(());
         }
-        let key = record.registration.task_id;
-        let resource = record
-            .registration
-            .graph
-            .as_ref()
-            .map(catalog::Directory::identity);
-        match self.queue.remove(key) {
-            Ok(()) | Err(ProtocolError::NotFound) => {}
-            Err(error) => return Err(error.into()),
-        }
-        if let Some(resource) = resource
-            && let Some(wait) = self.waiting.get_mut(&resource)
-        {
-            wait.retain(|waiting| *waiting != key);
-            if wait.is_empty() {
-                self.waiting.remove(&resource);
-            }
-        }
+        let removal = self.queue.prepare_remove(record.id.index())?;
         if let Err(error) = self.catalog.set_enabled(entry, false) {
             self.stop.request();
             return Err(error.into());
         }
-        self.ids.remove(&key);
+        if let Some(removal) = removal {
+            removal.commit();
+        }
         Ok(())
     }
     fn halt(&mut self, error: Error) {
@@ -484,27 +453,23 @@ impl Worker {
         Ok(now)
     }
     fn dispatch(&mut self, now: AbsoluteTime) -> Result<(), Error> {
-        while self.active.len() < self.options.max_running {
-            let Some(permit) = self.queue.next(now)? else {
-                break;
-            };
-            let key = permit.key();
-            let id = *self.ids.get(&key).ok_or(ProtocolError::Stale)?;
-            let record = self.catalog.entry(id).ok_or(ProtocolError::Stale)?;
-            let resource = record
-                .registration
-                .graph
-                .as_ref()
-                .map(catalog::Directory::identity);
-            if let Some(resource) = resource
-                && self.resources.contains(&resource)
-            {
-                let wait = self.waiting.entry(resource).or_default();
-                wait.try_reserve(1).map_err(|_| ProtocolError::Capacity)?;
-                self.queue.finish(&permit, None)?;
-                wait.push_back(key);
-                continue;
-            }
+        while !self.stop.is_requested()
+            && let Some(admission) = self.queue.select(now)?
+        {
+            let record = self
+                .catalog
+                .entry_at(admission.key())
+                .ok_or(ProtocolError::Stale)?;
+            let id = record.id;
+            let task_id = record.registration.task_id;
+            let dispatched = self
+                .stats
+                .dispatched
+                .checked_add(1)
+                .ok_or(ProtocolError::Overflow)?;
+            self.active
+                .try_reserve(1)
+                .map_err(|_| ProtocolError::Capacity)?;
             let registration = record.registration.clone();
             let pair = self
                 .sources
@@ -514,14 +479,10 @@ impl Worker {
             let stop = self.stop.clone();
             let storage = self.options.storage;
             let metadata_authorization = self.metadata_authorization.clone();
-            let dispatched = self
-                .stats
-                .dispatched
-                .checked_add(1)
-                .ok_or(ProtocolError::Overflow)?;
-            if let Some(resource) = resource {
-                self.resources.insert(resource);
+            if stop.is_requested() {
+                break;
             }
+            let permit = admission.start();
             self.active.push(Box::pin(async move {
                 let run = match pair {
                     Ok((fs, ds)) => {
@@ -537,7 +498,7 @@ impl Worker {
                 Finished {
                     permit,
                     entry: id,
-                    resource,
+                    task_id,
                     run,
                 }
             }));
@@ -546,28 +507,7 @@ impl Worker {
         }
         Ok(())
     }
-    fn release_resource(
-        &mut self,
-        resource: Option<Resource>,
-        now: AbsoluteTime,
-    ) -> Result<(), ProtocolError> {
-        if let Some(resource) = resource {
-            self.resources.remove(&resource);
-            if !self.stop.is_requested()
-                && let Some(wait) = self.waiting.get_mut(&resource)
-            {
-                if let Some(key) = wait.pop_front() {
-                    self.queue.insert(key, now)?;
-                }
-                if wait.is_empty() {
-                    self.waiting.remove(&resource);
-                }
-            }
-        }
-        Ok(())
-    }
     fn finish(&mut self, finished: Finished) -> Event {
-        let key = finished.permit.key();
         let checked = if self.stop.is_requested() {
             Ok(self.last_now)
         } else {
@@ -609,10 +549,11 @@ impl Worker {
                 None
             }
         });
-        if let Err(error) = self.queue.finish(&finished.permit, due) {
-            scheduling_error = Some(error);
-        }
-        if let Err(error) = self.release_resource(finished.resource, now) {
+        let resume = (!self.stop.is_requested() && scheduling_error.is_none()).then_some(Resume {
+            now,
+            repeat_at: due,
+        });
+        if let Err(error) = self.queue.finish(&finished.permit, resume) {
             scheduling_error = Some(error);
         }
         if let Some(error) = scheduling_error {
@@ -641,7 +582,7 @@ impl Worker {
                 }
                 Event::Settled(Box::new(Completed {
                     entry: finished.entry,
-                    task_id: key,
+                    task_id: finished.task_id,
                     execution,
                     after,
                     state_error,
@@ -680,11 +621,7 @@ impl Worker {
             let mut timer = if self.stop.is_requested() {
                 None
             } else {
-                let due = if self.active.len() < self.options.max_running {
-                    self.queue.next_due()
-                } else {
-                    None
-                };
+                let due = self.queue.next_due();
                 let target = due.map_or(self.options.until, |due| due.min(self.options.until));
                 match Deadline::at(self.sources.clock.clone(), target) {
                     Ok(timer) => Some(timer),

@@ -240,7 +240,7 @@ async fn model() -> Result<(), Failure> {
                     return Err(Fault::Malformed.into());
                 };
                 assert_eq!(block.bytes(), CIPHER);
-                assert_eq!(block.query(), QUERY);
+                assert_eq!(block.query()?, *QUERY);
                 assert_eq!(block.expiration(), EXPIRATION);
                 let original = block.bytes().as_ptr();
                 assert_eq!(block.into_signed().bytes().as_ptr(), original);

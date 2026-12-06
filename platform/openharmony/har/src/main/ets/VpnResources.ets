@@ -112,15 +112,17 @@ export class VpnResources {
    * Apply exactly one defensively copied plan. The returned original vNIC fd is
    * borrowed from this retained VpnConnection; native consumers must duplicate
    * it rather than close the framework's fd. It is usable only while Active.
+   * A retired claim returns undefined before submitting any native operation.
    * Replacement requires retiring this original owner before creating another.
    */
-  apply(plan: VpnRoutePlan): Promise<number> {
+  apply(plan: VpnRoutePlan, authorize: () => boolean): Promise<number | undefined> {
     if (this.current !== VpnResourcePhase.Protected) {
       return Promise.reject(new Error('Original process protection must complete before VPN create'));
     }
     let config: vpnExtension.VpnConfig;
     try {
       config = VpnResources.config(plan);
+      if (!authorize()) return Promise.resolve(undefined);
     } catch (cause) {
       return Promise.reject(cause as Error);
     }

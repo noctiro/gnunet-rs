@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-ipc-unix.workspace = true
+gnunet-statistics-host.workspace = true
 gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }
 gnunet-nse-host.workspace = true

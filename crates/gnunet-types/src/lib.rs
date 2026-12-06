@@ -1,12 +1,19 @@
-//! Checked resource units and errors shared by official GNUnet components.
+//! Checked resource units, capability contracts and errors shared by GNUnet components.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod base32;
+mod block;
+mod entropy;
+pub use block::BlockType;
 use core::fmt;
+pub use entropy::Entropy;
 
 pub mod monotime;
+mod signature_purpose;
 pub mod slot_heap;
 pub mod slot_vacancies;
 mod time;
+pub use signature_purpose::{SIGNATURE_PURPOSE_LEN, SignaturePurpose};
 /// Canonical absolute/relative units, distinct from native monotonic coordinates.
 pub use time::{AbsoluteTime, RelativeTime};
 

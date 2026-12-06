@@ -1,7 +1,7 @@
 //! Hosted SERVICE facts and signed local provider leases. These hooks do not
 //! manufacture transport, signatures, membership or client-side notifications.
 use crate::{engine::Core, state::*, *};
-use gnunet_crypto::hash512;
+use gnunet_hash::hash512;
 use gnunet_types::Error as Fault;
 
 mod bootstrap;
@@ -298,7 +298,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let sender = hash512(&peer);
         let meta = ReceiveMeta {
             epoch: binding.epoch,
-            flags: 4,
+            flags: wire::receive_flag::PEER,
             requested: false,
             sender_hash: Some(sender),
             context: Some(sender),

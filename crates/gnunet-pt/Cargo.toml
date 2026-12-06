@@ -6,12 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = []
-alloc = ["dep:gnunet-resources"]
+alloc = ["discovery", "dep:gnunet-resources"]
+discovery = ["dep:gnunet-block", "dep:gnunet-hash"]
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-dns.workspace = true
-gnunet-crypto.workspace = true
+gnunet-block = { workspace = true, optional = true, features = ["dns"] }
+gnunet-hash = { workspace = true, optional = true }
 gnunet-resources = { workspace = true, optional = true, features = ["alloc"] }
+[dev-dependencies]
+gnunet-eddsa.workspace = true
 [lints]
 workspace = true

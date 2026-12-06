@@ -186,10 +186,6 @@ impl Snapshot {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions qualify native length conventions, growth and genuine empty domains"
-    )]
     fn primary_growth_empty_and_invalid_native_text_stay_distinct() -> io::Result<()> {
         let mut calls = 0;
         let name = primary_query(256, |buffer, units| {

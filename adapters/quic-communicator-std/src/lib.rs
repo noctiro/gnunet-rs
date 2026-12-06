@@ -3,6 +3,7 @@
 //! no detached Quinn tasks, hidden DNS, production GNUnet FFI or peer-auth claim.
 #![forbid(unsafe_code)]
 mod application;
+mod bindings;
 #[cfg(feature = "embedded-config")]
 mod configured;
 pub mod credentials;
@@ -18,23 +19,27 @@ mod local_keys;
 /// Actual owned row inventory; independent of socket byte observations.
 pub mod metrics;
 mod network;
+mod profile;
 mod quic_tls;
 mod raw;
+mod route;
 mod runtime;
 mod socket;
-pub mod tls;
+#[cfg(any(feature = "fresh-tls", test))]
+mod tls;
 mod types;
+pub use bindings::Bindings;
 pub use endpoint::{Closed as BackendClosed, Limits as BackendLimits};
+pub use gnunet_transport_quic::Profile;
 pub use runtime::Runtime;
 pub use socket::Statistics;
-pub use types::{Buffers, Closed, Epoch, Event, Fault, Instance, Limits, Nat, Progress, Sources};
+pub use types::{
+    Buffers, Closed, Epoch, Event, Fault, Instance, Limits, Nat, Progress, SendId, Sources,
+};
 
 #[cfg(feature = "h3-profile")]
 /// Actual H3 backend/profile cause, including unknown send exposure.
 pub use h3_link::Failure as H3Failure;
-/// Original typed local send identity; no wire-id constructor or peer authority.
-pub use raw::SendId;
-
 #[cfg(feature = "program")]
 pub mod program;
 #[cfg(feature = "program")]

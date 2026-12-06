@@ -88,6 +88,21 @@ DNS_EXCHANGES, SYSTEM_ADDRESS_LIFETIME and RESOLVER_* bounds are also explicit.
 
 ## Cancellation and recovery
 
+GNS restores its authenticated expiration evidence before reporting READY. The
+default checkpoint directory is `${GNUNET_DATA_HOME}/gns/expiry-rust-v1`.
+The managed root is `GNUNET_HOME` when it contains the data home, or
+`GNUNET_DATA_HOME` otherwise. The service can create this root when its parent
+qualifies as a private service namespace. In other deployments, provision the root
+before starting the service.
+`[gns-rust] EXPIRY_DIRECTORY` can select another absolute directory after path
+expansion and requires its parent to exist. Configurations with neither path
+keep evidence in memory. A chosen checkpoint that cannot be opened, restored or
+synchronized prevents startup. Results and
+cache writes that depend on new evidence await a confirmed cut within their
+original deadlines. Other lookups continue during the write. On failure the
+service reports the original error and refuses work that needs uncommitted
+evidence until restart. See the [checkpoint contract](../../adapters/gns-service-std/API.md#expiry-checkpoint).
+
 Every post-Server exit enters original-owner cleanup: peer FDs close, only
 their original queries cancel, original operations retire under their existing
 native bounds, then the original shared Resolver Driver disconnects and drops. Subscription revocation is not described as shared wire retirement. Queued
@@ -116,9 +131,7 @@ counts, without claiming remote publication, durability or measured performance.
 
 ## Source layout
 
-`main.rs` owns terminal diagnostics; `unix.rs` and `windows.rs` select native
-startup around the shared foreground. `settings.rs` validates resource limits
-and native provider selection. `foreground.rs` composes and drives the actual
-owners; `foreground/diagnostics.rs` retains bounded observations and independent
-failure causes. `control.rs` aliases shared native stop subscriptions, and
-`lifecycle.rs` retains original Resolver cleanup.
+`unix.rs` and `windows.rs` own process activation, privileges and listeners.
+`foreground.rs` connects native stop notifications, readiness and logging to the
+[GNS host](../../adapters/gns-service-std/README.md), which owns configuration
+validation, the service loop and Resolver retirement.

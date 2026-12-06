@@ -1,50 +1,57 @@
 //! Official CLIENT socket attempts with one explicit process Resolver port.
 //! No per-query Resolver MQ, hidden global, or native DNS substitution exists.
+mod probes;
+
 use crate::{
     ConnectError, ConnectGuard, live_configuration::LiveConfiguration, resolution::PortError,
 };
 use gnunet_config::{Configuration, ProcessEnvironment};
+use gnunet_service_runtime::connection::Connection;
 #[cfg(any(unix, windows))]
 use gnunet_service_runtime::local::Stream as UnixStream;
+use probes::Probes;
 use std::{
+    borrow::Cow,
     future::{Future, poll_fn},
     io,
-    net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::net::TcpStream;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-type SocketFuture = Pin<
-    Box<dyn Future<Output = io::Result<gnunet_service_runtime::connection::Connection>> + Send>,
->;
-pub(crate) type Connect = Pin<Box<ConnectionFuture>>;
-/// A terminal port refusal is retained in this original attempt. Re-polling
-/// reports the same cause without replaying its consumed socket/DNS effects.
-pub(crate) struct ConnectionFuture {
-    pending: Pin<
-        Box<dyn Future<Output = io::Result<gnunet_service_runtime::connection::Connection>> + Send>,
-    >,
-    boundary: Option<PortError>,
+type SocketFuture = Pin<Box<dyn Future<Output = io::Result<Connection>> + Send>>;
+/// One owned connection attempt. It submits no application frames. A terminal
+/// port refusal can be observed again without replaying socket or DNS effects.
+#[must_use = "the connection attempt must be polled or explicitly dropped"]
+pub struct ConnectionAttempt {
+    state: AttemptState,
 }
-impl Future for ConnectionFuture {
-    type Output = io::Result<gnunet_service_runtime::connection::Connection>;
+
+enum AttemptState {
+    Pending(SocketFuture),
+    Refused(PortError),
+    Complete,
+}
+
+impl Future for ConnectionAttempt {
+    type Output = io::Result<Connection>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if let Some(error) = &this.boundary {
-            return Poll::Ready(Err(error.to_io()));
-        }
-        match this.pending.as_mut().poll(cx) {
-            Poll::Ready(Err(error)) => {
-                this.boundary = PortError::from_io(&error).cloned();
-                Poll::Ready(Err(error))
-            }
-            result => result,
-        }
+        let state = &mut self.get_mut().state;
+        let result = match state {
+            AttemptState::Pending(future) => std::task::ready!(future.as_mut().poll(cx)),
+            AttemptState::Refused(error) => return Poll::Ready(Err(error.to_io())),
+            AttemptState::Complete => return Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
+        };
+        *state = match result.as_ref().err().and_then(PortError::from_io) {
+            Some(error) => AttemptState::Refused(error.clone()),
+            None => AttemptState::Complete,
+        };
+        Poll::Ready(result)
     }
 }
+#[derive(Clone)]
 pub(crate) enum Source {
     Fixed {
         endpoint: std::sync::Arc<Endpoint>,
@@ -55,7 +62,7 @@ pub(crate) enum Source {
         clock: std::sync::Arc<dyn gnunet_service_runtime::clock::RuntimeClock>,
     },
     Configuration {
-        config: Box<Configuration>,
+        config: Arc<Configuration>,
         service: &'static [u8],
         resolution: crate::resolution::SharedResolution,
     },
@@ -65,12 +72,10 @@ pub(crate) enum Source {
         resolution: crate::resolution::SharedResolution,
     },
 }
-#[derive(Clone)]
 struct Target {
     hostname: Vec<u8>,
     port: u16,
 }
-#[derive(Clone)]
 struct BasicEndpoint {
     unix: Option<PathBuf>,
     tcp: Option<Target>,
@@ -118,36 +123,41 @@ fn basic(config: &Configuration, service: &[u8]) -> Result<BasicEndpoint, Connec
 }
 
 impl Source {
+    pub(crate) fn fixed_configuration(
+        config: &Configuration,
+        service: &[u8],
+        resolution: crate::resolution::SharedResolution,
+    ) -> Result<Self, ConnectError> {
+        let clock = resolution.clock();
+        let endpoint = configured_endpoint(config, service, resolution)?;
+        Ok(Self::fixed(endpoint, clock))
+    }
+
+    fn fixed(
+        endpoint: Endpoint,
+        clock: std::sync::Arc<dyn gnunet_service_runtime::clock::RuntimeClock>,
+    ) -> Self {
+        Self::Fixed {
+            endpoint: std::sync::Arc::new(endpoint),
+            clock,
+        }
+    }
+
     pub(crate) fn duplicate(&self) -> Result<Self, ConnectError> {
-        Ok(match self {
-            Self::Fixed { endpoint, clock } => Self::Fixed {
-                endpoint: endpoint.clone(),
-                clock: clock.clone(),
-            },
-            Self::Unix { path, clock } => Self::Unix {
-                path: path.clone(),
-                clock: clock.clone(),
-            },
+        match self {
             Self::Configuration {
                 config,
                 service,
                 resolution,
-            } => Self::Configuration {
-                config: Box::new(config.duplicate()?),
+            } => Ok(Self::Configuration {
+                config: Arc::new(config.duplicate()?),
                 service,
                 resolution: resolution.clone(),
-            },
-            Self::Live {
-                config,
-                service,
-                resolution,
-            } => Self::Live {
-                config: config.clone(),
-                service,
-                resolution: resolution.clone(),
-            },
-        })
+            }),
+            _ => Ok(self.clone()),
+        }
     }
+
     pub(crate) fn snapshots<const N: usize>(
         sources: [&Self; N],
     ) -> Result<[Self; N], ConnectError> {
@@ -167,13 +177,13 @@ impl Source {
                     );
                     let snapshot = match prior {
                         Some(index) => match &fixed[index] {
-                            Self::Configuration { config, .. } => config.duplicate()?,
+                            Self::Configuration { config, .. } => config.clone(),
                             _ => return Err(gnunet_types::Error::Conflict.into()),
                         },
-                        None => config.snapshot()?,
+                        None => Arc::new(config.snapshot()?),
                     };
                     Self::Configuration {
-                        config: Box::new(snapshot),
+                        config: snapshot,
                         service,
                         resolution: resolution.clone(),
                     }
@@ -241,24 +251,19 @@ impl Source {
                 config,
                 service,
                 resolution,
-            } => Ok(Endpoint {
-                live: None,
-                service: std::sync::Arc::new(basic(config, service)?),
-                resolution: Some(resolution.clone()),
-                limits: Default::default(),
-            }),
+            } => configured_endpoint(config, service, resolution.clone()),
             Self::Live {
                 config,
                 service,
                 resolution,
             } => {
-                let snapshot = config.snapshot()?;
+                let selected = config.current()?;
                 Ok(Endpoint {
                     live: Some(LiveInputs {
                         service: config.clone(),
                         section: service,
                     }),
-                    service: std::sync::Arc::new(basic(&snapshot, service)?),
+                    service: std::sync::Arc::new(basic(&selected, service)?),
                     resolution: Some(resolution.clone()),
                     limits: Default::default(),
                 })
@@ -266,27 +271,20 @@ impl Source {
         }
     }
     pub(crate) fn fixed_endpoint(&self) -> Result<Self, ConnectError> {
-        if matches!(self, Self::Fixed { .. }) {
-            return self.duplicate();
-        }
-        // In particular, Live must become Configuration before selection. A
-        // frozen endpoint retains no LiveInputs that can later retarget Unix IO.
-        let clock = self.clock();
-        let endpoint = if matches!(self, Self::Live { .. }) {
-            let [snapshot] = Self::snapshots([self])?;
-            snapshot.resolve()?
-        } else {
-            // A pre-frozen Configuration already supplies its exact view; no
-            // redundant full configuration copy is needed for endpoint selection.
-            self.resolve()?
+        let endpoint = match self {
+            Self::Fixed { .. } => return Ok(self.clone()),
+            // A frozen endpoint must not retain retargetable live UNIXPATH.
+            Self::Live {
+                config,
+                service,
+                resolution,
+            } => {
+                let selected = config.current()?;
+                configured_endpoint(&selected, service, resolution.clone())?
+            }
+            _ => self.resolve()?,
         };
-        if endpoint.live.is_some() {
-            return Err(gnunet_types::Error::Conflict.into());
-        }
-        Ok(Self::Fixed {
-            endpoint: std::sync::Arc::new(endpoint),
-            clock,
-        })
+        Ok(Self::fixed(endpoint, self.clock()))
     }
     pub(crate) fn fixed_storage_bytes(&self) -> Result<Option<usize>, ConnectError> {
         let Self::Fixed { endpoint, .. } = self else {
@@ -316,6 +314,20 @@ impl Source {
         ))
     }
 }
+
+pub(crate) fn configured_endpoint(
+    config: &Configuration,
+    service: &[u8],
+    resolution: crate::resolution::SharedResolution,
+) -> Result<Endpoint, ConnectError> {
+    Ok(Endpoint {
+        live: None,
+        service: std::sync::Arc::new(basic(config, service)?),
+        resolution: Some(resolution),
+        limits: Default::default(),
+    })
+}
+
 fn native_timer(
     clock: &std::sync::Arc<dyn gnunet_service_runtime::clock::RuntimeClock>,
     duration: Duration,
@@ -364,6 +376,29 @@ fn live_unix(configuration: &Configuration, service: &[u8]) -> io::Result<Option
         Err(_) => Ok(None),
     }
 }
+impl Endpoint {
+    pub(crate) fn attempt(&self, round: u64, guard: Option<ConnectGuard>) -> ConnectionAttempt {
+        let endpoint = self.clone();
+        let state = AttemptState::Pending(match self.resolution.clone() {
+            Some(resolution) => Box::pin(attempt_shared(endpoint, round, resolution, guard)),
+            None => Box::pin(attempt_unix_only(endpoint, round, guard)),
+        });
+        ConnectionAttempt { state }
+    }
+
+    fn unix_for_attempt(&self, round: u64) -> io::Result<Option<Cow<'_, Path>>> {
+        if !round.is_multiple_of(2) && self.service.tcp.is_some() {
+            return Ok(None);
+        }
+        match &self.live {
+            Some(live) => {
+                let selected = live.service.current().map_err(io::Error::other)?;
+                Ok(live_unix(&selected, live.section)?.map(Cow::Owned))
+            }
+            None => Ok(self.service.unix.as_deref().map(Cow::Borrowed)),
+        }
+    }
+}
 fn native_guard(guard: &Option<ConnectGuard>) -> io::Result<()> {
     match guard {
         Some(guard) => guard().map_err(PortError::mark),
@@ -372,10 +407,10 @@ fn native_guard(guard: &Option<ConnectGuard>) -> io::Result<()> {
 }
 #[cfg(any(unix, windows))]
 async fn connect_unix(
-    path: PathBuf,
+    path: &Path,
     guard: Option<ConnectGuard>,
 ) -> io::Result<gnunet_service_runtime::connection::Connection> {
-    let path = gnunet_service_runtime::network::shorten_unixpath(&path)?;
+    let path = gnunet_service_runtime::network::shorten_unixpath(path.into())?;
     native_guard(&guard)?;
     let mut connecting = std::pin::pin!(UnixStream::connect(path));
     poll_fn(|cx| {
@@ -387,7 +422,7 @@ async fn connect_unix(
 }
 #[cfg(not(any(unix, windows)))]
 async fn connect_unix(
-    _: PathBuf,
+    _: &Path,
     guard: Option<ConnectGuard>,
 ) -> io::Result<gnunet_service_runtime::connection::Connection> {
     native_guard(&guard)?;
@@ -397,327 +432,97 @@ async fn connect_unix(
     ))
 }
 
-enum StartedProbe {
-    Started(Probe),
-    Failed(io::Error),
-}
-fn start_probe(
-    address: SocketAddr,
+/// One CLIENT attempt using an explicitly shared official process Resolver.
+async fn attempt_shared(
+    endpoint: Endpoint,
+    round: u64,
     resolution: crate::resolution::SharedResolution,
-    cx: &mut Context<'_>,
-) -> io::Result<StartedProbe> {
-    start_probe_guarded(address, resolution, cx, None)
-}
-fn start_probe_guarded(
-    address: SocketAddr,
-    resolution: crate::resolution::SharedResolution,
-    cx: &mut Context<'_>,
     guard: Option<ConnectGuard>,
-) -> io::Result<StartedProbe> {
+) -> io::Result<Connection> {
     native_guard(&guard)?;
-    // Source socket/create/connect runs in the address callback. Only after
-    // that syscall phase does add_write_net sample its original 5s timeout.
-    let mut connecting = Box::pin(TcpStream::connect(address));
-    let initial = connecting.as_mut().poll(cx);
-    if let Poll::Ready(Err(error)) = initial {
-        return Ok(StartedProbe::Failed(error));
-    }
-    let mut timer = resolution.timer(CONNECT_TIMEOUT).map_err(PortError::mark)?;
-    native_guard(&guard)?;
-    match initial {
-        Poll::Ready(Ok(stream)) => match stream.set_nodelay(true) {
-            Ok(()) => Ok(StartedProbe::Started(Probe {
-                pending: None,
-                connected: Some(gnunet_service_runtime::connection::Connection::from_tcp(
-                    stream,
-                )),
-                guard,
-            })),
-            Err(error) => Ok(StartedProbe::Failed(error)),
-        },
-        Poll::Pending => Ok(StartedProbe::Started(Probe {
-            connected: None,
-            guard: guard.clone(),
-            pending: Some(Box::pin(async move {
-                let stream = poll_fn(|cx| {
-                    native_guard(&guard)?;
-                    if let Poll::Ready(result) = connecting.as_mut().poll(cx) {
-                        return Poll::Ready(result);
-                    }
-                    match timer.as_mut().poll(cx) {
-                        Poll::Ready(Ok(())) => Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "official TCP address probe expired",
-                        ))),
-                        Poll::Ready(Err(error)) => Poll::Ready(Err(PortError::mark(error))),
-                        Poll::Pending => Poll::Pending,
-                    }
-                })
-                .await?;
+    let mut unix_error = None;
+    if let Some(path) = endpoint.unix_for_attempt(round)? {
+        match connect_unix(&path, guard.clone()).await {
+            Ok(stream) => {
                 native_guard(&guard)?;
-                stream.set_nodelay(true)?;
-                Ok(gnunet_service_runtime::connection::Connection::from_tcp(
-                    stream,
-                ))
-            })),
-        })),
-        Poll::Ready(Err(error)) => Ok(StartedProbe::Failed(error)),
-    }
-}
-
-struct Probe {
-    pending: Option<SocketFuture>,
-    connected: Option<gnunet_service_runtime::connection::Connection>,
-    guard: Option<ConnectGuard>,
-}
-impl Probe {
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<gnunet_service_runtime::connection::Connection>> {
-        native_guard(&self.guard)?;
-        if let Some(stream) = self.connected.take() {
-            return Poll::Ready(Ok(stream));
-        }
-        match self.pending.as_mut() {
-            Some(pending) => pending.as_mut().poll(cx),
-            None => Poll::Ready(Err(io::ErrorKind::NotConnected.into())),
-        }
-    }
-}
-struct Probes {
-    resolution: crate::resolution::SharedResolution,
-    limit: usize,
-    sockets: Vec<Probe>,
-    issued: usize,
-    last_error: Option<io::Error>,
-    guard: Option<ConnectGuard>,
-}
-impl Probes {
-    fn with_resolution(resolution: crate::resolution::SharedResolution, limit: usize) -> Self {
-        Self {
-            resolution,
-            limit,
-            sockets: Vec::new(),
-            issued: 0,
-            last_error: None,
-            guard: None,
-        }
-    }
-    fn add(&mut self, mut address: SocketAddr, port: u16, cx: &mut Context<'_>) -> io::Result<()> {
-        if self.issued >= self.limit {
-            return Err(PortError::mark(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "official client address-probe capacity exhausted",
-            )));
-        }
-        self.sockets
-            .try_reserve(1)
-            .map_err(|_| PortError::mark(io::ErrorKind::OutOfMemory.into()))?;
-        // The original resolved sockaddr may carry an IPv6 interface/flow.
-        // Match CLIENT's full-address copy: only the configured port changes.
-        address.set_port(port);
-        let started = match &self.guard {
-            Some(guard) => {
-                start_probe_guarded(address, self.resolution.clone(), cx, Some(guard.clone()))?
+                return Ok(stream);
             }
-            None => start_probe(address, self.resolution.clone(), cx)?,
-        };
-        match started {
-            StartedProbe::Started(probe) => self.sockets.push(probe),
-            StartedProbe::Failed(error) => self.last_error = Some(error),
+            Err(error) if PortError::from_io(&error).is_some() => return Err(error),
+            Err(error) => unix_error = Some(error),
         }
-        self.issued += 1;
-        Ok(())
     }
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<gnunet_service_runtime::connection::Connection>> {
-        let mut index = 0;
-        while index < self.sockets.len() {
-            match self.sockets[index].poll(cx) {
-                Poll::Ready(Ok(stream)) => {
-                    self.sockets.clear();
-                    return Poll::Ready(Ok(stream));
-                }
-                Poll::Ready(Err(error)) => {
-                    if PortError::from_io(&error).is_some() {
+    let Some(target) = &endpoint.service.tcp else {
+        return Err(unix_error.unwrap_or_else(|| invalid("no official service endpoint")));
+    };
+    native_guard(&guard)?;
+    let Some(mut query) = resolution
+        .lookup(&target.hostname, CONNECT_TIMEOUT)
+        .map_err(PortError::mark)?
+    else {
+        // Native start_connect receives no handle and no callback here;
+        // it schedules no connect-failure task. Only owner destruction ends
+        // this original attempt; selection updates do not invent a retry.
+        return std::future::pending().await;
+    };
+    let mut probes = Probes::new(resolution, endpoint.limits.max_address_probes, &guard);
+    let mut complete = false;
+    let stream = poll_fn(|cx| {
+        while !complete {
+            native_guard(&guard)?;
+            match query.poll_endpoint(cx, target.port) {
+                Poll::Ready(Ok(Some(address))) => {
+                    if let Err(error) = probes.add(address, cx) {
                         return Poll::Ready(Err(error));
                     }
-                    drop(self.sockets.remove(index));
-                    self.last_error = Some(error);
-                }
-                Poll::Pending => index += 1,
-            }
-        }
-        Poll::Pending
-    }
-    fn failure(&mut self) -> io::Error {
-        self.last_error.take().unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "official resolver returned no usable addresses",
-            )
-        })
-    }
-}
-
-/// One CLIENT attempt using an explicitly shared official process Resolver.
-type SharedConnect = Pin<
-    Box<
-        dyn Future<
-                Output = io::Result<(
-                    gnunet_service_runtime::connection::Connection,
-                    Option<Box<dyn gnunet_service_runtime::connection::ConnectionLease>>,
-                )>,
-            > + Send,
-    >,
->;
-fn attempt_shared(
-    endpoint: Endpoint,
-    round: u64,
-    resolution: crate::resolution::SharedResolution,
-    limits: crate::resolution::ResolutionLimits,
-    guard: Option<ConnectGuard>,
-) -> SharedConnect {
-    Box::pin(async move {
-        native_guard(&guard)?;
-        let mut endpoint = endpoint;
-        if (round.is_multiple_of(2) || endpoint.service.tcp.is_none())
-            && let Some(live) = &endpoint.live
-        {
-            let config = live
-                .service
-                .snapshot()
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            endpoint.service = std::sync::Arc::new(BasicEndpoint {
-                unix: live_unix(&config, live.section)?,
-                tcp: endpoint.service.tcp.clone(),
-            });
-        }
-        let mut unix_error = None;
-        if (round.is_multiple_of(2) || endpoint.service.tcp.is_none())
-            && let Some(path) = &endpoint.service.unix
-        {
-            match connect_unix(path.clone(), guard.clone()).await {
-                Ok(stream) => {
-                    native_guard(&guard)?;
-                    return Ok((stream, None));
-                }
-                Err(error) if PortError::from_io(&error).is_some() => return Err(error),
-                Err(error) => unix_error = Some(error),
-            }
-        }
-        let Some(target) = &endpoint.service.tcp else {
-            return Err(unix_error.unwrap_or_else(|| invalid("no official service endpoint")));
-        };
-        native_guard(&guard)?;
-        let Some(mut query) = resolution
-            .lookup(&target.hostname, CONNECT_TIMEOUT)
-            .map_err(PortError::mark)?
-        else {
-            // Native start_connect receives no handle and no callback here;
-            // it schedules no connect-failure task. Only owner destruction ends
-            // this original attempt; selection updates do not invent a retry.
-            return std::future::pending().await;
-        };
-        let mut probes = Probes::with_resolution(resolution, limits.max_address_probes);
-        probes.guard = guard.clone();
-        let mut complete = false;
-        let stream = poll_fn(|cx| {
-            while !complete {
-                native_guard(&guard)?;
-                match query.poll_socket_addr(cx) {
-                    Poll::Ready(Ok(Some(address))) => {
-                        if let Err(error) = probes.add(address, target.port, cx) {
-                            return Poll::Ready(Err(error));
-                        }
-                        if let Err(error) = query.address_effect_done() {
-                            return Poll::Ready(Err(PortError::mark(error)));
-                        }
-                    }
-                    Poll::Ready(Ok(None)) => complete = true,
-                    Poll::Ready(Err(error)) => {
+                    if let Err(error) = query.address_effect_done() {
                         return Poll::Ready(Err(PortError::mark(error)));
                     }
-                    Poll::Pending => break,
                 }
+                Poll::Ready(Ok(None)) => complete = true,
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(PortError::mark(error)));
+                }
+                Poll::Pending => break,
             }
-            if let Poll::Ready(result) = probes.poll(cx) {
-                return Poll::Ready(result);
-            }
-            if complete && probes.sockets.is_empty() {
-                Poll::Ready(Err(probes.failure()))
-            } else {
-                Poll::Pending
-            }
-        })
-        .await?;
-        // A successful TCP probe does not cancel dns_active in client.c. Keep
-        // the real subscription, ignoring later values until END/timeout/drop.
-        let lease = query.connected().map_err(PortError::mark)?;
-        native_guard(&guard)?;
-        Ok((stream, Some(lease)))
+        }
+        if let Poll::Ready(result) = probes.poll(cx) {
+            return Poll::Ready(result);
+        }
+        if complete && probes.is_empty() {
+            Poll::Ready(Err(probes.failure()))
+        } else {
+            Poll::Pending
+        }
     })
+    .await?;
+    // A successful TCP probe does not cancel dns_active in client.c. Keep
+    // the real subscription, ignoring later values until END/timeout/drop.
+    let lease = query.connected().map_err(PortError::mark)?;
+    native_guard(&guard)?;
+    stream
+        .with_lease(lease)
+        .map_err(|rejected| io::Error::other(rejected.reason))
 }
 
-pub(crate) fn attempt(endpoint: Endpoint, round: u64) -> Connect {
-    attempt_guarded(endpoint, round, None)
-}
-pub(crate) fn attempt_guarded(
+async fn attempt_unix_only(
     endpoint: Endpoint,
     round: u64,
     guard: Option<ConnectGuard>,
-) -> Connect {
-    Box::pin(ConnectionFuture {
-        boundary: None,
-        pending: Box::pin(async move {
-            native_guard(&guard)?;
-            let resolution = endpoint.resolution.clone();
-            let limits = endpoint.limits;
-            if let Some(resolution) = resolution {
-                let (stream, lease) =
-                    attempt_shared(endpoint, round, resolution, limits, guard.clone()).await?;
-                match lease {
-                    Some(lease) => stream
-                        .with_lease(lease)
-                        .map_err(|rejected| io::Error::other(rejected.reason)),
-                    None => Ok(stream),
-                }
-            } else {
-                let mut endpoint = endpoint;
-                if let Some(live) = &endpoint.live {
-                    endpoint.service = std::sync::Arc::new(BasicEndpoint {
-                        unix: live_unix(
-                            &live.service.snapshot().map_err(io::Error::other)?,
-                            live.section,
-                        )?,
-                        tcp: endpoint.service.tcp.clone(),
-                    });
-                }
-                if endpoint.service.tcp.is_some() {
-                    return Err(invalid("TCP endpoint requires explicit process Resolver"));
-                }
-                let path = endpoint
-                    .service
-                    .unix
-                    .as_ref()
-                    .ok_or_else(|| invalid("no Unix endpoint"))?;
-                let stream = connect_unix(path.clone(), guard.clone()).await?;
-                native_guard(&guard)?;
-                Ok(stream)
-            }
-        }),
-    })
+) -> io::Result<Connection> {
+    native_guard(&guard)?;
+    if endpoint.service.tcp.is_some() {
+        return Err(invalid("TCP endpoint requires explicit process Resolver"));
+    }
+    let path = endpoint
+        .unix_for_attempt(round)?
+        .ok_or_else(|| invalid("no Unix endpoint"))?;
+    let stream = connect_unix(&path, guard.clone()).await?;
+    native_guard(&guard)?;
+    Ok(stream)
 }
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Filename/endpoint assertions retain actual configuration errors"
-    )]
     use super::*;
     type TestResult = Result<(), Box<dyn std::error::Error>>;
     fn config() -> Configuration {

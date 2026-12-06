@@ -1,9 +1,7 @@
 # Native adapters
 
-Adapters execute protocol effects using sockets, files, processes and platform
-providers. They retain native resource ownership and translate observations back
-to the [core engines](../crates/README.md). The shared layering and cancellation
-rules are defined in [Architecture](../ARCHITECTURE.md).
+Adapters connect the [core engines](../crates/README.md) to native resources.
+See [Architecture](../ARCHITECTURE.md) for ownership and dependency rules.
 
 ## Shared infrastructure
 
@@ -14,31 +12,27 @@ rules are defined in [Architecture](../ARCHITECTURE.md).
 | Process preparation, activation and readiness | [Service startup](service-startup/README.md) |
 | Commands, logging and bounded file/stdio work | [PROGRAM](program-std/README.md) |
 | Configuration and anchored publication | [CONFIG](config-std/README.md) |
-| Client connections and name resolution | [CLIENT](client-std/README.md), [Resolver](resolver-std/README.md), [broker](resolver-broker-std/README.md) |
+| Local X.509 credentials and TLS negotiation | [Certificate keys](certificate-std/README.md), [Rustls provider](rustls-provider/README.md) |
+| Client connections and name resolution | [CLIENT](client-std/README.md), [Resolver](resolver-std/README.md), [system DNS](system-dns-std/README.md), [broker](resolver-broker-std/README.md) |
 | In-process peer composition | [Embedded peer](node-std/README.md) |
-| Durable service images | [Snapshots](snapshot-std/README.md) |
+| Durable storage | [Snapshots](snapshot-std/README.md), [PostgreSQL connections](postgres-std/README.md) |
 
 ## Domain hosts
 
 | Area | Guides |
 | --- | --- |
-| Transport | [TRANSPORT service](transport-service-std/README.md), [runtime](transport-runtime-std/README.md), [CORE](core-std/README.md), [CADET](cadet-std/README.md) |
-| Communicators | [TCP](tcp-runtime-std/README.md), [UDP](udp-communicator-std/README.md), [QUIC/HTTP3](quic-communicator-std/README.md), [Unix](unix-communicator-std/README.md) |
-| Storage | [DATASTORE](datastore-std/README.md), [FS](fs-std/README.md), [PEERSTORE](peerstore-std/README.md), [STATISTICS](ipc-unix/README.md) |
-| Naming | [GNS](gns-service-std/README.md), [NAMESTORE](namestore-std/README.md), [NAMECACHE](namecache-std/README.md), [ZONEMASTER](zonemaster-std/README.md), [zone import](zoneimport-std/README.md) |
-| DNS and routing | [DNS service](dns-service-std/README.md), [Windows WFP](wfp-dns-std/README.md), [DNS2GNS](dns2gns-std/README.md), [TUN](tun-std/README.md), [VPN](vpn-std/README.md), [EXIT](exit-std/README.md), [PT](pt-std/README.md) |
-| Discovery | [DHT](dht-std/README.md), [NAT](nat-std/README.md), [RPS](rps-std/README.md), [NSE](nse-std/README.md), [HOSTLIST](hostlist-std/README.md) |
+| Transport | [TRANSPORT service](transport-service-std/README.md), [IPC host](transport-ipc-std/README.md), [colocated PEERSTORE runtime](transport-peerstore-std/README.md), [DV via PILS](transport-dv-pils-std/README.md), [CORE](core-std/README.md), [CADET](cadet-std/README.md) |
+| Communicators | [TCP runtime](tcp-communicator-runtime-std/README.md), [UDP runtime](udp-communicator-runtime-std/README.md), [QUIC/HTTP3](quic-communicator-std/README.md), [Unix](unix-communicator-std/README.md) |
+| Storage | [DATASTORE](datastore-std/README.md), [FS](fs-std/README.md), [PEERSTORE](peerstore-std/README.md), [STATISTICS](statistics-std/README.md), [SQLite](sqlite-std/README.md) |
+| Naming | [GNS service](gns-service-std/README.md), [GNS lookup API](gns-api-std/README.md), [NAMESTORE](namestore-std/README.md), [NAMESTORE storage](namestore-storage/README.md), [NAMECACHE](namecache-std/README.md), [ZONEMASTER](zonemaster-std/README.md), [zone import](zoneimport-std/README.md) |
+| DNS and routing | [DNS service](dns-service-std/README.md), [DNSSTUB](dnsstub-std/README.md), [Apple DNS provider](apple-dns-provider-std/README.md), [Apple DNS Proxy binding](apple-dns-proxy/README.md), [Windows WFP](wfp-dns-std/README.md), [DNS2GNS](dns2gns-std/README.md), [TUN](tun-std/README.md), [VPN](vpn-std/README.md), [EXIT](exit-std/README.md), [PT](pt-std/README.md) |
+| Discovery | [DHT](dht-std/README.md), [NAT](nat-std/README.md), [RPS](rps-std/README.md), [NSE](nse-std/README.md), [NSE proof storage](nse-proof-std/README.md), [HOSTLIST](hostlist-std/README.md) |
 | Multi-party operations | [SET](set-std/README.md), [SETI](seti-std/README.md), [SETU](setu-std/README.md), [CONSENSUS](consensus-std/README.md), [SCALARPRODUCT](scalarproduct-std/README.md), [SECRETSHARING](secretsharing-std/README.md) |
 | Calls and messaging | [Conversation](conversation-std/README.md), [audio](conversation-audio-std/README.md), [Messenger service](messenger-std/README.md), [Messenger API](messenger-api-std/README.md) |
-| Identity and credentials | [PILS](pils-std/README.md), [IDENTITY](identity-std/README.md), [RECLAIM](reclaim-std/README.md), [DID](did-std/README.md), [REVOCATION](revocation-std/README.md) |
-| Supervision and test environments | [ARM client](arm-std/README.md), [ARM service](arm-service-std/README.md), [TESTBED](testbed-std/README.md) |
+| Identity and credentials | [PILS](pils-std/README.md), [IDENTITY](identity-std/README.md), [RECLAIM](reclaim-std/README.md), [DID](did-std/README.md), [REVOCATION](revocation-std/README.md), [OIDC signing](oidc-signing-std/README.md) |
+| Supervision and test environments | [ARM client](arm-client-std/README.md), [ARM service](arm-service-std/README.md), [Windows service supervisor](windows-service-supervisor/README.md), [TESTBED](testbed-std/README.md) |
 
 ## Integration
 
-Client adapters are named `*-client-std`; service and provider adapters document
-their construction and shutdown requirements. Applications select concrete
-providers and drive the retained owners. Configuration examples belong to the
-[executable guides](../apps/README.md).
-
-See [testing](../tests/README.md) for native checks and
-[Implementation status](../IMPLEMENTATION_STATUS.md) for platform constraints.
+Use the [application guides](../apps/README.md) for configuration and
+the [test guide](../tests/README.md) for native checks.

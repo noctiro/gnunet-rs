@@ -7,6 +7,7 @@ pub(super) fn extract<E>(
     provider: &mut Provider,
     file: &File,
     stamp: SourceStamp,
+    output_bytes: usize,
     guard: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Extraction, Failure<E>> {
     if stamp.bytes() > provider.limits().mapped_input_bytes {
@@ -26,7 +27,7 @@ pub(super) fn extract<E>(
         if !stamp.verify(file).map_err(Failure::native)? {
             return Err(Failure::native(NativeError::SourceChanged));
         }
-        provider.extract_mapping(&mapping, guard)
+        provider.extract_mapping(&mapping, output_bytes, guard)
     }))
     .unwrap_or_else(|payload| {
         Err(Failure::native(NativeError::CallbackPanicked(

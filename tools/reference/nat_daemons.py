@@ -1,139 +1,100 @@
 #!/usr/bin/env python3
 """Compare normal official C and Rust NAT registration on private Linux IPC."""
 
-import argparse
-import json
 import os
 from pathlib import Path
-import signal
-import socket
-import subprocess
-import sys
 import tempfile
 
-from daemon_inputs import PinnedBuild
-from statistics_daemons import Harness, artifact, save
-
-SECTION = "nat-interop"
-LOCAL = "127.0.0.1:2086"
-CANDIDATE = "127.0.0.1:31086"
-# Official GNUNET_NAT_AC_GLOBAL | GNUNET_NAT_AC_MANUAL.
-MANUAL_GLOBAL = 4 | 256
-
-
-def write_config(path, socket_path):
-    runtime = socket_path.parent
-    if any(char in str(runtime) for char in "\r\n"):
-        raise ValueError("NAT configuration paths must fit on one line")
-    path.write_text(f"""[PATHS]
-GNUNET_HOME = {runtime}
-GNUNET_RUNTIME_DIR = {runtime}
-[nat]
-UNIXPATH = {socket_path}
-PORT = 0
-HOSTNAME = localhost
-UNIX_MATCH_UID = YES
-UNIX_MATCH_GID = NO
-ENABLE_IPSCAN = NO
-ENABLE_UPNP = NO
-USE_STUN = NO
-[{SECTION}]
-HOLE_EXTERNAL = {CANDIDATE}
-""", encoding="utf-8")
+from daemon_compare.build_logs import bind_build_logs
+from daemon_compare.cases import comparison_case, comparison_main
+from daemon_compare.inputs import ROOT, client_service_comparison, verify_digests
+from daemon_compare.nat_contract import (
+    CHECKPOINTS, CONFIG, DIRECTIONS, FIXTURES, IDLE, IPV6_PROFILE, MONITOR, PROFILE,
+    RUNTIME_PREFIX, RUST_TARGETS, SERVICES, SOCKET, case_directory, profile_fields,
+)
+from daemon_compare.processes import Harness, private_environment
+from linux_images import Images
 
 
-def expected_notification(direction):
-    return {
-        "C-to-Rust": f"+ {CANDIDATE} ({MANUAL_GLOBAL})",
-        "Rust-to-C": f"address add class={MANUAL_GLOBAL} candidate={CANDIDATE}; reachability unproven",
-    }[direction]
-
-
-def case(output, report, client, service, c_environment, direction):
-    output.mkdir()
-    with tempfile.TemporaryDirectory(prefix="gn-nat-") as temporary:
+def case(output, report, pair, images, fixture):
+    output.mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(prefix=RUNTIME_PREFIX, dir="/tmp") as temporary:
         runtime = Path(temporary)
-        endpoint = runtime / "nat.sock"
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("GNUNET_", "XDG_", "LD_", "DYLD_", "LISTEN_"))}
-        for name in ("HOME", "GNUNET_BASE_CONFIG", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                     "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
-            directory = runtime / name.lower()
-            directory.mkdir(mode=0o700)
-            env[name] = str(directory)
-        env["LC_ALL"] = "C"
-        c_env = {**env, **c_environment}
-        c_client = direction == "C-to-Rust"
-        client_env, service_env = (c_env, env) if c_client else (env, c_env)
-        harness = Harness(output, client_env)
-        report.update(commands=harness.commands, checks=harness.checks, cleanup_errors=harness.cleanup_errors)
-        config = output / "nat.conf"
-        write_config(config, endpoint)
-        report["configuration"] = artifact(config, output)
-        harness.configurations[str(config)] = report["configuration"]
-        options = ["-c", config, "-L", "ERROR"]
-        try:
-            daemon = harness.start("nat-service", [service, *options], env=service_env)
+        report.update(owned_runtime=str(runtime), owned_uid=os.geteuid())
+        endpoint = runtime / SOCKET
+        env = private_environment(runtime)
+        client_env, service_env = pair.environments(env)
+        harness = Harness(output, env, images, report=report)
+        config = output / CONFIG
+        with config.open("x", encoding="utf-8") as stream:
+            stream.write(fixture.configuration(runtime))
+        report["configuration"] = harness.record_configuration(config)
+
+        def start_service(name):
+            daemon = harness.start(name, [pair.service, *fixture.options(name, config)], env=service_env)
             harness.ready_owned_unix(daemon, endpoint)
-            # A terminal makes the official C CLI flush each callback line.
-            monitor = harness.start("nat-client", [client, *options, "--section", SECTION, "--in", LOCAL, "--udp"],
-                                    watch=True)
-            harness.watch_line(monitor, "manual-address-added", expected_notification(direction))
-            harness.finish(monitor, require_stop=True)
+            return daemon
+
+        def stop_service(daemon):
             harness.finish(daemon, require_stop=True)
-            harness.check("socket-removed", not os.path.lexists(endpoint))
-            harness.check("configuration-unchanged", artifact(config, output) == report["configuration"])
-        finally:
-            harness.services.reverse()
-            harness.cleanup()
-        if harness.cleanup_errors:
-            raise RuntimeError("NAT process cleanup failed")
+            harness.check(daemon["row"]["name"] + "-socket-removed", not os.path.lexists(endpoint))
+
+        with harness:
+            harness.check("starts-without-service-socket", not os.path.lexists(endpoint))
+            idle = harness.command_logs(IDLE, [pair.client, *fixture.options(IDLE, config)], env=client_env)
+            with idle.stdout.open("rb") as stream:
+                harness.check("no-registration-exits-without-service",
+                              stream.read(1) == b"" and not os.path.lexists(endpoint))
+            daemon = start_service(SERVICES[0])
+            # A terminal makes the official C CLI flush each callback line.
+            monitor = harness.start(MONITOR, [pair.client, *fixture.options(MONITOR, config)], watch=True, env=client_env)
+            added, withdrawn, readvertised = fixture.callbacks().items()
+            harness.watch_line(monitor, *added)
+            harness.capture_images(monitor, CHECKPOINTS[0])
+            stop_service(daemon)
+            harness.watch_line(monitor, *withdrawn)
+            daemon = start_service(SERVICES[1])
+            harness.watch_line(monitor, *readvertised)
+            harness.finish(monitor, require_stop=True)
+            # The PTY can translate each LF to CRLF. Read one byte past the
+            # largest valid transcript so unexpected trailing output cannot pass.
+            with monitor["out_path"].open("rb") as stream:
+                transcript = stream.read(fixture.transcript_limit() + 1)
+            harness.check("exact-callback-stdout", transcript.replace(b"\r\n", b"\n") == fixture.transcript())
+            stop_service(daemon)
+            harness.check("configuration-unchanged", harness.configurations_unchanged())
+    harness.check("owned-runtime-removed", not os.path.lexists(runtime))
 
 
 def run(args, report):
-    reference = PinnedBuild.load(args.reference, "nat")
-    c_client, c_service = (reference.executables[name] for name in ("client", "service"))
-    rust_client, rust_service = (path.resolve(strict=True) for path in (args.rust_client, args.rust_service))
-    inputs = reference.bind(args.output, report, {"c_client": c_client, "c_service": c_service,
-                                                  "rust_client": rust_client, "rust_service": rust_service})
-    for direction, client, service in (("C-to-Rust", c_client, rust_service), ("Rust-to-C", rust_client, c_service)):
-        observation = report["directions"][direction] = {"status": "failed"}
-        try:
-            case(args.output / direction, observation, client, service, reference.environment, direction)
-            observation["status"] = "passed"
-        except InterruptedError:
-            raise
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            observation["failure"] = f"{type(error).__name__}: {error}"
-    inputs.verify()
-    return all(row["status"] == "passed" for row in report["directions"].values())
+    profile = args.comparison_profile
+    fixture = FIXTURES[profile]
+    logs = {role: getattr(args, role + "_build_log") for role in RUST_TARGETS}
+    supplied = {role for role, path in logs.items() if path is not None}
+    if supplied != (logs.keys() if args.capture_linux_images else set()):
+        raise ValueError("NAT image capture and both Rust build logs must be supplied together")
+    with client_service_comparison(args, report, PROFILE) as actors:
+        report.update(run_directory=str(args.output), workspace=str(ROOT), **profile_fields(profile))
+        digests = {}
+        images = None
+        if args.capture_linux_images:
+            rust = {role: getattr(actors, role) for role in RUST_TARGETS}
+            digests = bind_build_logs(args.output, report, rust, RUST_TARGETS, logs)
+            images = Images(args.output, with_argv=True)
+        for direction, (client, service) in DIRECTIONS.items():
+            with comparison_case(report["directions"], direction) as observation:
+                observation["actors"] = {"client": client, "service": service}
+                folder = args.output / case_directory(direction, profile=profile)
+                case(folder, observation, actors.pair(direction), images, fixture)
+        verify_digests(digests)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("reference", "rust-client", "rust-service", "output"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
-    args = parser.parse_args()
-    if sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"):
-        parser.error("requires Linux Unix socket peer credentials")
-
-    def interrupted(_signum, _frame):
-        raise InterruptedError("NAT comparison interrupted")
-
-    signal.signal(signal.SIGTERM, interrupted)
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True, mode=0o700)
-    report = {"kind": "official-c-nat-registration", "schema": 1, "status": "failed", "directions": {}}
-    try:
-        if run(args, report):
-            report["status"] = "passed"
-    except (Exception, KeyboardInterrupt) as error:
-        report["failure"] = f"{type(error).__name__}: {error}"
-    finally:
-        save(args.output / "result.json", report)
-    print(json.dumps({"status": report["status"], "result": str(args.output / "result.json")}))
-    return 0 if report["status"] == "passed" else 1
+def add_options(parser):
+    for role in RUST_TARGETS:
+        parser.add_argument("--" + role.replace("_", "-") + "-build-log", type=Path)
+    parser.add_argument("--capture-linux-images", action="store_true",
+                        help="retain live image mappings for the monitor and both service epochs")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(comparison_main(__doc__, PROFILE, run, add_options=add_options, alternate_profiles=(IPV6_PROFILE,)))

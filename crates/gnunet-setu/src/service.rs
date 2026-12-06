@@ -3,8 +3,8 @@
 use crate::{
     Codec,
     set::{self, Set, Snapshot},
-    union::{self, ResultEntry, Transmission, Union},
-    wire::{self, Abi, Options, Peer, Request, Response, Status},
+    union::{self, Initiation, ResultEntry, Transmission, Union},
+    wire::{self, Abi, Evaluate, Options, Peer, Request, Response, Status},
 };
 use alloc::{rc::Rc, vec::Vec};
 use gnunet_resources::{PackedSlot, PackedSlots};
@@ -84,14 +84,15 @@ struct ClientState {
 }
 enum State {
     Connecting {
-        snapshot: Option<Snapshot>,
-        options: Options,
-        context: Option<Vec<u8>>,
+        initiation: Initiation,
+        peer: [u8; 32],
+        app: [u8; 64],
         issued: bool,
     },
     Incoming {
         count: u32,
         incoming: u32,
+        peer: [u8; 32],
         notice: IncomingNotice,
     },
     Running(Union),
@@ -107,8 +108,6 @@ struct Entry {
     id: Operation,
     client: Client,
     request: u32,
-    peer: Option<[u8; 32]>,
-    app: [u8; 64],
     expires: u64,
     state: State,
     close_issued: bool,
@@ -137,13 +136,17 @@ impl Entry {
     fn take_effect(&mut self, effect: PeerEffect) -> Option<Effect<'_>> {
         let operation = self.id.clone();
         match (effect, &mut self.state) {
-            (PeerEffect::Open, State::Connecting { issued, .. }) => {
-                let peer = self.peer?;
+            (
+                PeerEffect::Open,
+                State::Connecting {
+                    peer, app, issued, ..
+                },
+            ) => {
                 *issued = true;
                 Some(Effect::Open {
                     operation,
-                    peer,
-                    app: self.app,
+                    peer: *peer,
+                    app: *app,
                 })
             }
             (PeerEffect::Send, State::Running(union)) => {
@@ -503,46 +506,37 @@ impl Service {
         Ok(())
     }
     /// Snapshot current membership and open the actual expected peer port later.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original evaluate retains request, peer, application, options, context and absolute source deadline together"
-    )]
     pub fn evaluate(
         &mut self,
         client: &Client,
-        request: u32,
-        peer: [u8; 32],
-        app: [u8; 64],
-        options: Options,
-        context: Option<&[u8]>,
+        evaluate: Evaluate<'_>,
         now: u64,
         expires: u64,
     ) -> core::result::Result<Operation, Error> {
+        let Evaluate {
+            request,
+            peer,
+            app,
+            options,
+            context,
+        } = evaluate;
         union::validate_options(options)?;
         Self::deadline(now, expires)?;
         self.unique_request(client, request)?;
-        if let Some(context) = context {
-            if context.len() > wire::CONTEXT_MAX {
-                return Err(Error::TooLarge);
-            }
-            gnunet_wire::official::Frame::decode(context)?;
-        }
         if self.operations.is_full() {
             return Err(Error::Capacity);
         }
         let snapshot = self.snapshot(client)?;
-        let context = context.map(Self::copy).transpose()?;
+        let initiation = Initiation::prepare(snapshot, options, app, context)?;
         self.insert_operation(|id| Entry {
             id,
             client: client.clone(),
             request,
-            peer: Some(peer),
-            app,
             expires,
             state: State::Connecting {
-                snapshot: Some(snapshot),
-                options,
-                context,
+                initiation,
+                peer,
+                app,
                 issued: false,
             },
             close_issued: false,
@@ -557,40 +551,31 @@ impl Service {
     ) -> core::result::Result<(), Error> {
         let slot = self.op_slot(operation)?;
         let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
-        if !matches!(entry.state, State::Connecting { issued: true, .. }) {
-            return Err(Error::Stale);
-        }
-        if entry.peer != Some(actual_peer) {
-            entry.state = State::AwaitRetirement(Error::Authentication);
-            return Err(Error::Authentication);
-        }
         let State::Connecting {
-            snapshot,
-            options,
-            context,
-            issued,
-        } = &mut entry.state
+            issued: true, peer, ..
+        } = &entry.state
         else {
             return Err(Error::Stale);
         };
-        if !*issued {
-            return Err(Error::NotReady);
+        if *peer != actual_peer {
+            entry.state = State::AwaitRetirement(Error::Authentication);
+            return Err(Error::Authentication);
         }
-        let result = Union::initiate(
-            snapshot.take().ok_or(Error::Stale)?,
-            *options,
-            self.limits.union,
-            entry.app,
-            context.as_deref(),
-        );
-        match result {
-            Ok(union) => entry.state = State::Running(union),
+        // Once the channel has opened, even failed initiation owes retirement.
+        let state = core::mem::replace(&mut entry.state, State::AwaitRetirement(Error::Stale));
+        let State::Connecting { initiation, .. } = state else {
+            return Err(Error::Stale);
+        };
+        match initiation.connected(self.limits.union) {
+            Ok(union) => {
+                entry.state = State::Running(union);
+                Ok(())
+            }
             Err(error) => {
                 entry.state = State::AwaitRetirement(error);
-                return Err(error);
+                Err(error)
             }
         }
-        Ok(())
     }
     /// Report an actual failed original open after the host retired that exact
     /// attempt. No unknown native source is declared quiescent by a timeout.
@@ -620,32 +605,31 @@ impl Service {
     ) -> core::result::Result<Operation, Error> {
         Self::deadline(now, expires)?;
         let listener_slot = self.usable(listener)?;
-        let app = self
-            .clients
+        self.clients
             .get(listener_slot)
             .and_then(|state| state.listener.as_ref())
             .filter(|listener| listener.ready)
-            .ok_or(Error::NotReady)?
-            .app;
+            .ok_or(Error::NotReady)?;
         let Peer::Operation { count, context, .. } = Peer::decode(bytes, self.abi)? else {
             return Err(Error::Malformed);
         };
         if self.operations.is_full() {
             return Err(Error::Capacity);
         }
-        let context = context.map(Self::copy).transpose()?;
+        let context = context
+            .map(|context| Self::copy(context.as_bytes()))
+            .transpose()?;
         let incoming = u32::try_from(self.next_incoming.checked_add(1).ok_or(Error::Overflow)?)
             .map_err(|_| Error::Overflow)?;
         let operation = self.insert_operation(|id| Entry {
             id,
             client: listener.clone(),
             request: 0,
-            peer: Some(actual_peer),
-            app,
             expires,
             state: State::Incoming {
                 count,
                 incoming,
+                peer: actual_peer,
                 notice: IncomingNotice::Pending(context),
             },
             close_issued: false,
@@ -661,7 +645,10 @@ impl Service {
             next = slot.after();
             let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
             if let State::Incoming {
-                incoming, notice, ..
+                incoming,
+                peer,
+                notice,
+                ..
             } = &mut entry.state
             {
                 let IncomingNotice::Pending(context) =
@@ -673,7 +660,7 @@ impl Service {
                     client: entry.client.clone(),
                     operation: entry.id.clone(),
                     incoming: *incoming,
-                    peer: entry.peer.ok_or(Error::NotReady)?,
+                    peer: *peer,
                     context,
                     abi: self.abi,
                 }));
@@ -872,6 +859,22 @@ impl Service {
         }
         None
     }
+    /// Borrow the same frame for an issued Send, including across backpressure.
+    /// Only a complete write or physical retirement settles that lease.
+    pub fn leased_output(
+        &self,
+        operation: &Operation,
+        transmission: &Transmission,
+    ) -> Result<&[u8], Error> {
+        let slot = self.op_slot(operation)?;
+        match &self.operations.get(slot).ok_or(Error::Stale)?.state {
+            State::Running(union) | State::Cancelling(Some(union)) => {
+                union.leased_output(transmission)
+            }
+            _ => Err(Error::Stale),
+        }
+    }
+
     /// Report actual original complete local peer-frame writing.
     pub fn sent(
         &mut self,
@@ -1060,16 +1063,8 @@ impl Service {
                 self.add(client, element)?;
             }
             Request::Listen { app, .. } => self.listen(client, app)?,
-            Request::Evaluate {
-                request,
-                peer,
-                app,
-                options,
-                context,
-            } => {
-                return self
-                    .evaluate(client, request, peer, app, options, context, now, expires)
-                    .map(Some);
+            Request::Evaluate(evaluate) => {
+                return self.evaluate(client, evaluate, now, expires).map(Some);
             }
             Request::Accept {
                 incoming,
@@ -1098,8 +1093,6 @@ impl Service {
                         id,
                         client: client.clone(),
                         request,
-                        peer: None,
-                        app: [0; 64],
                         expires,
                         state: State::RetiredFailure(Some(Error::NotFound)),
                         close_issued: false,

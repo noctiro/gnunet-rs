@@ -5,16 +5,13 @@ use crate::{
     ibf::{
         BUCKET_WIRE_BYTES, Cell, Decode, Ibf, Key,
         peel::{self, PeelIndex},
+        slice_capacity,
     },
-    wire::Peer,
+    mode::MIN_FILTER_BUCKETS,
+    wire::{IbfSliceHeader, Peer},
 };
 use alloc::vec::Vec;
 use gnunet_types::Error;
-use gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE;
-
-const IBF_HEADER_BYTES: usize = 16;
-const BUCKETS_PER_FRAME: usize =
-    (MAX_APPLICATION_MESSAGE_SIZE - IBF_HEADER_BYTES) / BUCKET_WIRE_BYTES;
 
 pub(super) struct IncomingFilter {
     cells: Vec<Cell>,
@@ -150,7 +147,9 @@ impl Union {
     }
 
     fn check_filter_size(&self, size: usize) -> Result<(), Error> {
-        if size < 37 || size > self.limits.ibf_buckets || size < self.options.hashes as usize {
+        if !(MIN_FILTER_BUCKETS..=self.limits.ibf_buckets).contains(&size)
+            || size < self.options.hashes as usize
+        {
             return Err(Error::Capacity);
         }
         Ok(())
@@ -196,18 +195,23 @@ impl Union {
             }
             Stage::Send { offset, bits } => {
                 let size = work.cells.len();
-                let count = (size - *offset).min(BUCKETS_PER_FRAME);
-                let payload_size = count * BUCKET_WIRE_BYTES;
-                self.reserve_output(1, IBF_HEADER_BYTES + payload_size)?;
-                let mut data = bytes(payload_size)?;
-                Ibf::view(&mut work.cells, hashes, self.order)?
-                    .encode_slice(*offset, count, *bits, &mut data)?;
-                self.queue(Peer::Ibf {
+                let count = (size - *offset).min(slice_capacity(self.limits.output_bytes));
+                let payload_size = Ibf::wire_len(count)?;
+                let header = IbfSliceHeader {
                     size: size as u32,
                     offset: *offset as u32,
                     salt_field: self.abi.salt_field(work.salt),
                     counter_bits: u16::from(*bits),
-                    data: &data,
+                };
+                let order = self.order;
+                self.queue_encoded(IbfSliceHeader::frame_len(payload_size)?, |abi, out| {
+                    header
+                        .encode_with(abi, payload_size, out, |out| {
+                            Ibf::view(&mut work.cells, hashes, order)?
+                                .encode_slice(*offset, count, *bits, out)
+                                .map(drop)
+                        })
+                        .map(drop)
                 })?;
                 *offset += count;
                 Ok(*offset == size)
@@ -273,5 +277,57 @@ impl Union {
         work.stage = self.filter_build(BuildTarget::Send);
         self.phase = Phase::Passive;
         Ok(false)
+    }
+}
+
+#[cfg(all(test, feature = "zlib"))]
+mod tests {
+    use super::*;
+    use crate::{
+        set::{Limits as SetLimits, Set},
+        union::{Limits, MIN_OUTPUT_BYTES},
+        wire::{Abi, Options},
+        zlib::Zlib,
+    };
+
+    #[test]
+    fn output_budget_limits_fragments_without_losing_progress() -> Result<(), Error> {
+        let abi = Abi::native();
+        let local = Set::new(SetLimits::default(), abi)?;
+        let limits = Limits {
+            output_frames: 1,
+            output_bytes: MIN_OUTPUT_BYTES,
+            ..Limits::default()
+        };
+        let buckets = 4_000;
+        let mut union =
+            Union::initiate(local.snapshot(), Options::default(), limits, [0; 64], None)?;
+        let request = union.outbound().ok_or(Error::NotReady)?.transmission;
+        union.sent(&request)?;
+        union.begin_ibf(buckets)?;
+        let mut codec = Zlib::new();
+        let mut received = 0;
+        let mut fragments = 0;
+        while received < buckets {
+            union.advance(&mut codec, 8)?;
+            let frame = union.outbound().ok_or(Error::NotReady)?;
+            assert!(frame.bytes.len() <= limits.output_bytes);
+            let Peer::Ibf {
+                size, offset, data, ..
+            } = Peer::decode(frame.bytes, abi)?
+            else {
+                return Err(Error::Malformed);
+            };
+            assert_eq!(size as usize, buckets);
+            assert_eq!(offset as usize, received);
+            received += data.len() / BUCKET_WIRE_BYTES;
+            fragments += 1;
+            let ticket = frame.transmission;
+            assert_eq!(union.advance(&mut codec, 8)?, 0);
+            union.sent(&ticket)?;
+        }
+        assert_eq!(received, buckets);
+        assert!(fragments > 1);
+        Ok(())
     }
 }

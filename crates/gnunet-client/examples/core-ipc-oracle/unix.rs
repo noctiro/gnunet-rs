@@ -37,11 +37,11 @@ fn respond(stream: &mut UnixStream, response: Response<'_>) -> Result<(), Box<dy
     }
     Ok(())
 }
-fn serve(path: &Path, monitor: bool) -> Result<(), Box<dyn Error>> {
+fn serve(path: &Path, monitor: bool, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let listener = UnixListener::bind(path)?;
     let _path = SocketPath(path.to_owned());
-    println!("READY");
-    io::stdout().flush()?;
+    writeln!(output, "READY")?;
+    output.flush()?;
     let (mut stream, _) = listener.accept()?;
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
     stream.set_write_timeout(Some(Duration::from_secs(8)))?;
@@ -79,7 +79,10 @@ fn serve(path: &Path, monitor: bool) -> Result<(), Box<dyn Error>> {
         if stream.read(&mut end)? != 0 {
             return Err("unexpected monitor request tail".into());
         }
-        println!("{{\"monitor_request\":1,\"updates\":2,\"snapshot\":1}}");
+        writeln!(
+            output,
+            "{{\"monitor_request\":1,\"updates\":2,\"snapshot\":1}}"
+        )?;
         return Ok(());
     }
     if Request::decode(&first)?
@@ -144,9 +147,10 @@ fn serve(path: &Path, monitor: bool) -> Result<(), Box<dyn Error>> {
         },
     )?;
     respond(&mut stream, Response::Disconnected(REMOTE))?;
-    println!(
+    writeln!(
+        output,
         "{{\"init\":1,\"request\":1,\"send\":1,\"init_reply\":1,\"connect\":1,\"ready\":1,\"inbound\":1,\"disconnect\":1}}"
-    );
+    )?;
     Ok(())
 }
 fn write_prepared<const P: usize, const S: usize>(
@@ -171,7 +175,12 @@ enum ProbeProfile {
     Outbound,
     Headers,
 }
-fn probe(path: &Path, monitor: bool, profile: ProbeProfile) -> Result<(), Box<dyn Error>> {
+fn probe(
+    path: &Path,
+    monitor: bool,
+    profile: ProbeProfile,
+    output: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let until = Instant::now() + Duration::from_secs(15);
@@ -197,7 +206,10 @@ fn probe(path: &Path, monitor: bool, profile: ProbeProfile) -> Result<(), Box<dy
         }
         drop(stream);
         owner.connection_lost(epoch)?;
-        println!("{{\"monitor_request\":1,\"updates\":{updates},\"snapshot\":1}}");
+        writeln!(
+            output,
+            "{{\"monitor_request\":1,\"updates\":{updates},\"snapshot\":1}}"
+        )?;
         return Ok(());
     }
     let (options, types): (_, &[u16]) = match profile {
@@ -298,19 +310,20 @@ fn probe(path: &Path, monitor: bool, profile: ProbeProfile) -> Result<(), Box<dy
     }
     drop(stream);
     owner.connection_lost(epoch)?;
-    println!(
+    writeln!(
+        output,
         "{{\"ready\":{ready},\"sent\":{sent},\"received\":{received},\"outbound\":{outbound},\"inbound_header\":{inbound_header},\"outbound_header\":{outbound_header}}}"
-    );
+    )?;
     Ok(())
 }
-pub(super) fn run(mode: &str, path: &Path) -> Result<(), Box<dyn Error>> {
+pub(super) fn run(mode: &str, path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     match mode {
-        "serve" => serve(path, false),
-        "serve-monitor" => serve(path, true),
-        "probe" => probe(path, false, ProbeProfile::Inbound),
-        "probe-outbound" => probe(path, false, ProbeProfile::Outbound),
-        "probe-headers" => probe(path, false, ProbeProfile::Headers),
-        "probe-monitor" => probe(path, true, ProbeProfile::Inbound),
+        "serve" => serve(path, false, output),
+        "serve-monitor" => serve(path, true, output),
+        "probe" => probe(path, false, ProbeProfile::Inbound, output),
+        "probe-outbound" => probe(path, false, ProbeProfile::Outbound, output),
+        "probe-headers" => probe(path, false, ProbeProfile::Headers, output),
+        "probe-monitor" => probe(path, true, ProbeProfile::Inbound, output),
         _ => Err("unknown CORE observer command".into()),
     }
 }

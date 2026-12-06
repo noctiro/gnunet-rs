@@ -9,6 +9,7 @@ mod run;
 use std::{
     error::Error,
     io::{self, Write},
+    ops::ControlFlow,
     process::ExitCode,
 };
 type Cause = Box<dyn Error>;
@@ -94,10 +95,7 @@ fn execute() -> Result<u8, Cause> {
         selection.options(),
         std::env::args_os(),
         &program::Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     );
     let reporter = Reporter::new(logger, clock.clone());
     #[cfg(unix)]
@@ -114,22 +112,35 @@ fn execute() -> Result<u8, Cause> {
                 if stopped.code == 0
                     && matches!(stopped.reason, program::StoppedReason::Options) =>
             {
-                return Ok(None);
+                return Ok(ControlFlow::Break(0));
             }
             Preparation::Stopped(stopped) => {
                 return Err(Box::new(PreparationFailure(stopped)));
             }
         };
-        let settings =
-            selection.finish(prepared.main().config, prepared.main().arguments, &reporter)?;
-        let configuration = prepared.main().config.duplicate()?;
-        Ok(Some((prepared, settings, configuration)))
+        let config = prepared.main().config;
+        let settings = selection.finish(config, &reporter)?;
+        use gnunet_client_host::presence::{ServicePresence, test};
+        match test(config, b"arm") {
+            Ok(ServicePresence::LikelyUp) => {}
+            presence => {
+                reporter.warning(
+                    "gns.peer.not-running",
+                    format_args!(
+                        "Cannot resolve using GNS: GNUnet peer not running ({presence:?})"
+                    ),
+                );
+                return Ok(ControlFlow::Break(5));
+            }
+        }
+        let configuration = config.duplicate()?;
+        Ok(ControlFlow::Continue((prepared, settings, configuration)))
     })();
     let retired = output::retained();
     let result = match selected {
-        Ok(None) => Ok(0),
+        Ok(ControlFlow::Break(code)) => Ok(code),
         Err(error) => Err(error),
-        Ok(Some((prepared, settings, configuration))) => {
+        Ok(ControlFlow::Continue((prepared, settings, configuration))) => {
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -174,19 +185,29 @@ fn execute() -> Result<u8, Cause> {
     if let Err(error) = &result {
         reporter.warning("gns.program.failed", format_args!("{error}"));
     }
-    let code = result
-        .as_ref()
-        .err()
-        .and_then(|error| error.downcast_ref::<options::NameFailure>())
-        .map_or(1, options::NameFailure::code);
     let output = retired.borrow_mut().take();
     match (result, reporter.take_error(), output) {
         (Ok(code), None, None) => Ok(code),
-        (original, logging, output) => Err(Box::new(SelectedFailure {
-            code,
-            original: original.err(),
-            logging,
-            output,
-        })),
+        (original, logging, output) => {
+            let original = original.err();
+            let code = match original.as_deref() {
+                Some(error) if logging.is_none() && output.is_none() => {
+                    if let Some(name) = error.downcast_ref::<options::NameFailure>() {
+                        name.code()
+                    } else {
+                        error
+                            .downcast_ref::<run::Failed>()
+                            .map_or(1, run::Failed::exit_code)
+                    }
+                }
+                _ => 1,
+            };
+            Err(Box::new(SelectedFailure {
+                code,
+                original,
+                logging,
+                output,
+            }))
+        }
     }
 }

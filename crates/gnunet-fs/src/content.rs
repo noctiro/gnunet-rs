@@ -7,6 +7,8 @@
 mod frontier;
 mod geometry;
 mod reader;
+#[cfg(feature = "frame-storage")]
+mod receive;
 mod traversal;
 mod tree;
 use crate::Content;
@@ -16,6 +18,8 @@ use gnunet_crypto::{hash512, hkdf_gnunet};
 use gnunet_session_crypto::aead::{Payload, open_xchacha, seal_xchacha};
 use gnunet_types::Error;
 pub use reader::{FileReader, RangeReader, VerifiedChunk, VerifiedFile, VerifiedRange};
+#[cfg(feature = "frame-storage")]
+pub use receive::{HashedFrame, HashedFrameInput};
 use subtle::ConstantTimeEq;
 pub use traversal::{DataSlice, NodeRef, OpenedNode, RangeTraversal};
 pub use tree::{EncodedNode, FileEncoder};
@@ -110,6 +114,20 @@ pub fn encode_data_in_place(output: &mut [u8], length: usize) -> Result<Encoded<
     seal_data(hash512(&target[..length]), target, None)
 }
 
+fn reencode_data_in_place(
+    expected: BlockKey,
+    output: &mut [u8],
+    length: usize,
+) -> Result<Option<Encoded<'_>>, Error> {
+    let target = encoded_target(output, length)?;
+    let key = hash512(&target[..length]);
+    if !bool::from(key.ct_eq(&expected.key)) {
+        return Ok(None);
+    }
+    let encoded = seal_data(key, target, None)?;
+    Ok(bool::from(encoded.key.query.ct_eq(&expected.query)).then_some(encoded))
+}
+
 fn encoded_target(output: &mut [u8], length: usize) -> Result<&mut [u8], Error> {
     if length > BLOCK_BYTES {
         return Err(Error::TooLarge);
@@ -155,6 +173,37 @@ fn plain_len(ciphertext: &[u8]) -> Result<usize, Error> {
     Ok(length)
 }
 
+/// Ciphertext and detached tag bound to their computed official query.
+/// This view does not authenticate a CHK or establish the underlying shape.
+#[derive(Clone, Copy, Debug)]
+pub struct HashedCiphertext<'a> {
+    bytes: &'a [u8],
+    query: [u8; 64],
+}
+
+impl<'a> HashedCiphertext<'a> {
+    /// Hash exactly these immutable bytes, including the tag when present.
+    #[must_use]
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            query: hash512(bytes),
+        }
+    }
+
+    /// Exact bytes used to compute the query.
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// SHA-512 of the exact bytes in this view.
+    #[must_use]
+    pub const fn query(&self) -> &[u8; 64] {
+        &self.query
+    }
+}
+
 /// Authenticate a DBLOCK's query, AEAD tag and plaintext hash before returning
 /// borrowed plaintext. Authentication failure wipes its output prefix; capacity
 /// and framing errors leave output unchanged. The rest of output is untouched.
@@ -163,16 +212,26 @@ pub fn open_data<'a>(
     ciphertext: &[u8],
     output: &'a mut [u8],
 ) -> Result<&'a [u8], Error> {
+    let target = plaintext_target(ciphertext, output)?;
+    open_hashed_data(key, &HashedCiphertext::new(ciphertext), target)
+}
+
+fn plaintext_target<'a>(ciphertext: &[u8], output: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
     let length = plain_len(ciphertext)?;
-    if output.len() < length {
-        return Err(Error::Capacity);
-    }
-    let target = &mut output[..length];
-    if !bool::from(hash512(ciphertext).ct_eq(&key.query)) {
+    output.get_mut(..length).ok_or(Error::Capacity)
+}
+
+fn open_hashed_data<'a>(
+    key: BlockKey,
+    ciphertext: &HashedCiphertext<'_>,
+    target: &'a mut [u8],
+) -> Result<&'a [u8], Error> {
+    if !bool::from(ciphertext.query().ct_eq(&key.query)) {
         target.zeroize();
         return Err(Error::Authentication);
     }
     let (ciphertext, tag) = ciphertext
+        .bytes()
         .split_last_chunk::<TAG_BYTES>()
         .ok_or(Error::Truncated)?;
     unseal_data(&key.key, Payload::separate(ciphertext, target)?, tag)

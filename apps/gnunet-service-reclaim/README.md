@@ -62,8 +62,8 @@ replacement cannot retag the original measurement. Elapsed uses the original
 monotonic start, so UTC correction cannot fabricate a duration. Finite integer
 overflow fences diagnostic publication without manufacturing a business result.
 
-The publisher is a small native owner over the existing shared STATISTICS
-handle, adapted from the admitted REGEX delta-owner pattern. One pending UPDATE
+The executable publishes the server's snapshots through the shared STATISTICS
+producer. One pending UPDATE
 prevents mutation coalescing ambiguity. Local completion requires the same actual
 connected epoch and whole-write/idle observation with no intervening loss. A
 lost/expired/uncertain mutation is recorded as Unknown, physically retired and

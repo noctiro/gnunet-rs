@@ -2,6 +2,13 @@
 import ast,json,os,pathlib,subprocess,sys,tempfile,unittest
 from common import checked_rows,disjoint,sha,successful,PLUGINS
 class Boundaries(unittest.TestCase):
+ def test_dns_reference_profile_rejects_revocation_coupling(self):
+  from verify import reference_capabilities
+  features={'default':[], 'plugins':['dns','revocation','dep:gnunet-hello'],
+            'dns':['dep:gnunet-eddsa','dep:gnunet-hash','revocation']}
+  with self.assertRaisesRegex(ValueError, 'dns role must select only its providers'):
+   reference_capabilities({'features':features})
+
  def test_output_same_as_input_rejected(self):
   with self.assertRaises(ValueError):disjoint('/tmp/block', ['/tmp/block'])
  def test_output_descendant_of_input_rejected(self):

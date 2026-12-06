@@ -35,10 +35,6 @@ fn core(brand: &Instance, role: Role) -> Result<Computation<'_>, Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "pure source assertions preserve actual copied DLOG input and original physical-retirement facts"
-)]
 fn original_final_input_retired_then_local_dlog_without_old_ack() -> Result<(), Error> {
     let brand = Instance::new();
     let mut core = core(&brand, Role::Alice { peer: [2; 32] })?;
@@ -86,10 +82,6 @@ fn original_final_input_retired_then_local_dlog_without_old_ack() -> Result<(), 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "pure source assertions reject fake final ACK and preserve original lost receive/local-written Bob receipts"
-)]
 fn exact_final_ack_debt_and_bob_known_write_only() -> Result<(), Error> {
     let brand = Instance::new();
     let mut alice = core(&brand, Role::Alice { peer: [2; 32] })?;

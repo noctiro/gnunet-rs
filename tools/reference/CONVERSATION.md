@@ -1,9 +1,29 @@
-# Conversation interoperability controller
+# Conversation interoperability
 
-`conversation_daemons.py` runs a private no-audio C-caller→Rust-callee profile.
-`--cadet-backend c` uses official C CADET; `--cadet-backend rust` selects a separate
-profile with two normal Rust CADET services. Backend selection is explicit and
-never a fallback after failure.
+This profile compares a C caller with a Rust callee without audio.
+
+## Build the C reference
+
+`conversation_build.py` builds the official v0.29.1 programs using local
+dependencies and a private Meson prefix.
+
+```sh
+python3 tools/reference/conversation_build.py \
+  --request /path/to/build-request.json \
+  --approval /path/to/build-approval.json \
+  --output /tmp/fresh-conversation-build
+```
+
+Specify the official revisions, tool and input hashes, dependency roots and
+compiler environment. Set `meson_targets` to the JSON array from
+`python3 tools/reference/conversation_build.py --print-targets`. Set `jobs`
+between 1 and 16 and `build_seconds` for the whole build. The approval must
+bind the request, builder, stager and [participant definitions](conversation_profile.py)
+(`profile_module_sha256`), and include `selected-target-compile-link`.
+
+The stager uses Meson's installed-target metadata and the linked Mach-O/ELF
+dependencies, including sonames, plugins and generated defaults. Use the
+resulting build index in the runtime manifest.
 
 ## Invocation
 
@@ -15,34 +35,21 @@ python3 tools/reference/conversation_daemons.py \
   --phase no-device
 ```
 
-For Rust CADET, add `--cadet-backend rust` and use the matching manifest/profile.
-The script validates its approval input against the selected manifest, controller
-sources, allowed effects and expiry. This file is an execution fence, not proof
-of human identity.
+The default is `--cadet-backend c`. To test Rust CADET, pass
+`--cadet-backend rust` with the matching manifest.
 
 ## Inputs
 
-The manifest binds native normal C/Rust build indexes, artifacts, configuration
-and source receipts. Required C dependencies include the backbone services,
-Conversation/GNS/identity services, TCP communicator and record plugins. Rust
-provides Conversation service/CLI, GNS CLI and the selected launcher; the Rust
-CADET profile additionally binds that daemon.
-
-Build indexes identify revision, native platform, build execution, source hashes,
-artifacts and underlying receipts. C indexes also identify linked library/plugin
-closure and generated defaults. Artifact kinds are binary, library, plugin or
-default; IDs and full required sets are validated by the controller. Missing or
-changed inputs fail before participant launch. It performs no build/download/install.
+The manifest supplies the native C and Rust build indexes, artifacts and
+configuration. Set `gns_probe` to `rust-normal-cli-with-owned-c-arm` and
+include `c.service.arm`. The runtime approval must bind the manifest and
+controller and include `caller-arm-empty-service-catalog`. Its
+`profile_module_sha256` and the C build index must
+match the [participant definitions](conversation_profile.py).
 
 ## Runtime and observations
 
-The controller uses private configurations/keys/databases, Unix IPC and two
-loopback TCP nodes. It observes real GNS PHONE discovery, caller service dispatch,
-callee ringing, cancellation and process teardown. It does not answer a call or
-open audio devices. Successful Rust-CADET behavior does not qualify C CADET
-peer cryptography, reverse roles or all Conversation transitions.
-
-`conversation_owned.py` owns child processes, streams, deadlines and cleanup.
-Output captures, exit/reap facts, artifact checks and independent cleanup failures
-are retained in the result. A child exit or local IPC write does not replace the
-required protocol observation. Failed profiles remain failed.
+Two private nodes use Unix IPC and loopback TCP. The caller's ARM has an empty
+`GNUNET_BASE_CONFIG`. While ARM is running, `gnunet-gns` must return the exact
+stored PHONE record. The comparison records lookup, call dispatch, ringing,
+cancellation and shutdown. Each CADET backend has independent results.

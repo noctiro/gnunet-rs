@@ -1,6 +1,6 @@
 //! Native local-source model, not a normal daemon or C interoperability receipt.
 use super::*;
-use crate::run::Events;
+use crate::run::{Arrival, Events, Registry};
 use gnunet_conversation::{
     crypto::SignedRing,
     wire::{ClientControl, Message, PeerControl},
@@ -18,6 +18,7 @@ use std::{
     error::Error as StdError,
     io,
     path::PathBuf,
+    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -206,19 +207,13 @@ async fn fixture_with_limits(
             io_slice_bytes: 1,
         },
     )?;
-    let origin = Origin::new(clock.as_ref())?;
+    let startup = Arrival::capture(clock.as_ref(), &limits)?.start()?;
     let registry = Rc::new(Registry::new(limits, 0)?);
-    let lease = registry.line()?;
-    let control = Arc::new(Control::new(0));
+    let (lease, quota) = registry.line(1)?;
     let events = Rc::new(Events::new(16)?);
-    let first = origin.after(limits.first_input)?;
-    let startup = origin.after(limits.startup)?;
     let line = Box::pin(async move {
         let _lease = lease;
-        run(
-            io, sources, limits, origin, first, startup, control, registry, events, false,
-        )
-        .await
+        run(io, sources, limits, startup, quota, events, false).await
     });
     Ok(Fixture {
         line,
@@ -241,10 +236,6 @@ fn observer_replacement_accepts_the_unchanged_signed_identity_on_a_fresh_epoch()
 -> Result<(), Failure> {
     source_recovery(7)
 }
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual native cursors and source recovery are the regression contract"
-)]
 fn source_recovery(replacement_seed: u8) -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -334,10 +325,6 @@ fn source_recovery(replacement_seed: u8) -> Result<(), Failure> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert real MQ replacement, original loss facts and fresh call ownership without audio devices"
-)]
 fn cadet_replacement_preserves_the_line_and_reannounces_only_the_logical_port()
 -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
@@ -406,10 +393,6 @@ fn cadet_replacement_preserves_the_line_and_reannounces_only_the_logical_port()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert original CADET EOF, local call retirement and reannounced listening port"
-)]
 fn partial_cadet_input_deadline_replaces_only_the_cadet_source() -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -474,10 +457,6 @@ fn partial_cadet_input_deadline_replaces_only_the_cadet_source() -> Result<(), F
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Verify an original timed-out channel closes without losing another active call"
-)]
 fn held_cadet_packet_deadline_closes_only_its_original_call() -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         tokio::time::timeout(Duration::from_secs(6), async {
@@ -549,10 +528,6 @@ fn held_cadet_packet_deadline_closes_only_its_original_call() -> Result<(), Fail
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert original media bytes, actual MQ loss and fresh call ownership without audio devices"
-)]
 fn active_media_replacement_loses_the_original_prefix_without_replaying_it() -> Result<(), Failure>
 {
     tokio::runtime::Builder::new_current_thread()
@@ -670,10 +645,6 @@ fn active_media_replacement_loses_the_original_prefix_without_replaying_it() -> 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert positive original peer prefix, ordered drain and unrelated call admission on the same real MQ"
-)]
 fn hangup_drains_the_original_peer_prefix_without_replacing_the_line_or_mq() -> Result<(), Failure>
 {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {

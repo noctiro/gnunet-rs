@@ -13,8 +13,11 @@ gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }
 gnunet-service-startup.workspace = true
 gnunet-resolver-host.workspace = true
-gnunet-service-runtime.workspace = true
+gnunet-service-runtime = { workspace = true, features = ["signals"] }
 tokio = { workspace = true, features = ["rt", "signal"] }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+gnunet-resolver-host = { workspace = true, features = ["system-dns"] }
 
 [lints]
 workspace = true

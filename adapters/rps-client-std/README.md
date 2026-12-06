@@ -17,8 +17,9 @@ entropy or a socket. Raw `Query::Stream` records remain explicitly biased.
 
 `Query::View { updates }` counts view frames: zero is continuous, a
 positive number is a local exact quota. The service's opaque view ID is retained
-without treating it as a request ID. `Record` owns the original frame and
-selected reply-count ABI. The default ABI is explicitly the local target's C
+without treating it as a request ID. `Record` owns the original frame; its
+response borrows the checked peer list. Large batches can move their receive
+allocation into the record. The default reply-count ABI is the local target's C
 ABI; use `ReplyCountProfile` to select a different known target. No count-profile
 heuristic, fake request ID, ACK or wire END exists.
 
@@ -26,8 +27,9 @@ heuristic, fake request ID, ACK or wire END exists.
 Sample/View/Stream request on the same physical MQ, before reading anything. `GroupWritten` and `Written` are separate local-write facts. The original
 initial/overall deadlines cover that ordered startup. A group never moves to a
 new source, and old input cannot become a new group's response. The C service retires that
-membership when it observes this original MQ close. The helper `subgroup_hash` applies
-the official GNUnet HKDF to the C-string prefix, salt `b"rps"`, no context. There is no invalid fresh-connection SubStop facade. `stop_sub` first sends
+membership when it observes this original MQ close. The client re-exports
+[`subgroup_hash` from the RPS core](../../crates/gnunet-rps/API.md).
+`stop_sub` first sends
 the original subscription cancel and then SubStop for this same original group
 on the same MQ before physical close. Its partial/whole cancel and stop
 byte counts remain independent local facts on failure.

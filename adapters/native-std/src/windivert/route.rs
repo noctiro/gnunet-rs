@@ -54,7 +54,7 @@ impl CapturedAddress {
             if raw.flags & abi::LOOPBACK != 0 || raw.flags & abi::OUTBOUND == 0 {
                 return Ok(None);
             }
-            let observations = owner.route_observations();
+            let observations = owner.route_observations()?;
             let now = counter()?;
             observations
                 .get(raw.timestamp, now, raw.data[0] as u32)

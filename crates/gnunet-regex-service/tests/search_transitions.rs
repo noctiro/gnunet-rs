@@ -1,15 +1,11 @@
 //! Shared REGEX queries work with caller-owned buffers and the default features.
 
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_regex::{BlockEdge, accept::AcceptMaterial, encode_state, proof_key};
 use gnunet_regex_service::{QueryKind, SearchQuery};
 use gnunet_types::Error;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the official lookup coordinates, xquery bytes and transition order"
-)]
 fn traverses_the_first_longest_edge_and_requests_an_accept_block() -> Result<(), Error> {
     let prefix = b"abcdefghijklmnopqrstuvwx";
     let input = b"abcdefghijklmnopqrstuvwxab";
@@ -81,10 +77,6 @@ fn traverses_the_first_longest_edge_and_requests_an_accept_block() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert that only a current signature for the queried key authenticates a peer"
-)]
 fn accepting_query_requires_the_original_key_and_a_current_signature() -> Result<(), Error> {
     let input = b"peer";
     let state = SearchQuery::start(input)?;

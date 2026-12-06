@@ -1,6 +1,6 @@
 //! Give a pending original routing notification precedence over packet I/O.
 use super::scope::Scope;
-use gnunet_native::pf_scope::{Event, MESSAGE_BYTES, Monitor};
+use gnunet_native::network::route_notifications::{Event, Monitor, ReceiveBuffer};
 use gnunet_service_runtime::readiness::RegisteredIo;
 use std::{
     io,
@@ -14,18 +14,14 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(3);
 
 pub(in crate::platform) struct Topology {
     monitor: RegisteredIo<Monitor>,
-    buffer: Vec<u8>,
+    buffer: ReceiveBuffer,
     recheck: bool,
     backlog_until: Option<Instant>,
 }
 
 impl Topology {
     pub(in crate::platform) fn subscribe() -> io::Result<Self> {
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(MESSAGE_BYTES)
-            .map_err(io::Error::other)?;
-        buffer.resize(MESSAGE_BYTES, 0);
+        let buffer = ReceiveBuffer::new()?;
         let monitor =
             RegisteredIo::from_descriptor(Monitor::subscribe()?).map_err(|(_, error)| error)?;
         Ok(Self {
@@ -94,7 +90,10 @@ impl Topology {
                 ));
             }
             Event::AddressAdded | Event::AddressRemoved(_) => self.recheck = true,
-            Event::InterfaceDeparted(_) | Event::Other => {}
+            Event::InterfaceDeparted(_)
+            | Event::InterfaceChanged
+            | Event::DefaultRouteChanged
+            | Event::Other => {}
         }
         Ok(())
     }

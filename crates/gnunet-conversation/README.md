@@ -51,6 +51,10 @@ call's send queue. Media exceeding queue capacity or expiring before native
 admission is dropped without ending the call. Earlier native effects and
 control ordering stay under their original owners and deadlines.
 
+The native host enables `shared-frame` so a local audio effect and its IPC
+write can share one encoded frame. Local control effects remain exclusively
+owned; the IPC queue reuses storage for short controls.
+
 ## Effects and retirement
 
 All physical effects retain their original IDs, bytes, deadlines and source
@@ -109,6 +113,3 @@ additionally depends on its corresponding
 ClientFrame terminal. End waits for state/I/O before resetting, avoiding
 an idle scheduling loop. The old `effect()` accessor is a simple oldest-item
 view, not a fair multi-channel scheduler.
-
-Current-source C peer, device and recovery qualification is tracked in
-[implementation status](../../IMPLEMENTATION_STATUS.md).

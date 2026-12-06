@@ -7,7 +7,7 @@ license.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-gnunet-native.workspace = true
+gnunet-native = { workspace = true, features = ["helper-runtime"] }
 gnunet-wire.workspace = true
 gnunet-types.workspace = true
 

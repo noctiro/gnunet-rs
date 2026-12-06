@@ -7,10 +7,12 @@ license.workspace = true
 
 [features]
 default = []
+system-dns = ["dep:gnunet-system-dns"]
 
 [dependencies]
 gnunet-resolver-service-core = { workspace = true, features = ["alloc"] }
 gnunet-resources = { workspace = true, features = ["alloc"] }
+gnunet-system-dns = { workspace = true, optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-client.workspace = true
@@ -19,18 +21,9 @@ gnunet-native.workspace = true
 gnunet-idna.workspace = true
 gnunet-dnsstub-host.workspace = true
 gnunet-service-runtime.workspace = true
-gnunet-service-startup.workspace = true
 gnunet-config.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "macros", "sync"] }
 getrandom.workspace = true
-
-[target.'cfg(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "freebsd"))'.dependencies]
-libc.workspace = true
-socket2.workspace = true
-tokio = { workspace = true, features = ["process"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_NetworkManagement_Dns"] }
 
 [dev-dependencies]
 socket2.workspace = true

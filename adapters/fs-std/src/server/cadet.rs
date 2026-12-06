@@ -34,10 +34,8 @@ use std::{
 use tokio::time::{Instant, Sleep};
 
 const DATA_HEADROOM: usize = CLIENT_PUT_PREFIX.saturating_sub(DATA_PREFIX + REPLY_PREFIX);
-const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
-    message_type: CADET_LOCAL_DATA,
-    headroom: DATA_HEADROOM,
-}]);
+const RECEIVE_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::large(CADET_LOCAL_DATA, DATA_HEADROOM)]);
 
 /// Explicit local route bounds. CADET's own supplied native limits bound each
 /// packet and all original channel slots; no whole-file buffer is allocated.

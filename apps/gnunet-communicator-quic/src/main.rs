@@ -16,7 +16,7 @@ fn main() -> ExitCode {
         .map_err(|error| Box::new(error) as Box<dyn Error>)
         .and_then(|startup| {
             gnunet_quic_communicator_host::program::run_with_statistics::<statistics::Factory>(
-                gnunet_quic_communicator_host::tls::Profile::Raw,
+                gnunet_quic_communicator_host::Profile::Raw,
                 startup,
             )
         });

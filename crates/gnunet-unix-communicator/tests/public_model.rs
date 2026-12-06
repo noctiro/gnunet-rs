@@ -3,11 +3,7 @@ use gnunet_unix_communicator as unix;
 use gnunet_wire::official::{MessageHeader, MessageType, communicator as ipc};
 
 #[test]
-#[expect(
-    clippy::unwrap_used,
-    reason = "One bounded public pure framing/encapsulation model uses checked literal mock identifiers, never keys or native operations"
-)]
-fn real_encapsulation_limits_and_opaque_callbacks() {
+fn real_encapsulation_limits_and_opaque_callbacks() -> Result<(), gnunet_types::Error> {
     let sender = [0x22; 32]; // Public mock identifier, never a secret/key import.
     let message = [0, 4, 0, 7];
     // C's no-prefix communicator registration is exactly the fixed struct:
@@ -18,15 +14,14 @@ fn real_encapsulation_limits_and_opaque_callbacks() {
         can_burst: false,
         prefix: b"",
     }
-    .encode(&mut receive_only)
-    .unwrap();
+    .encode(&mut receive_only)?;
     assert_eq!(receive_only, [0, 12, 4, 187, 0, 0, 0, 1, 0, 0, 0, 0]);
     assert!(matches!(
-        gnunet_transport::communicator::Request::decode(&receive_only).unwrap(),
+        gnunet_transport::communicator::Request::decode(&receive_only)?,
         gnunet_transport::communicator::Request::Register { prefix: [], .. }
     ));
     assert!(matches!(
-        ipc::Request::decode(&receive_only).unwrap(),
+        ipc::Request::decode(&receive_only)?,
         ipc::Request::Register { prefix: [], .. }
     ));
     // The official native producer copies char path bytes, including non-UTF8
@@ -39,25 +34,21 @@ fn real_encapsulation_limits_and_opaque_callbacks() {
         network: unix::NETWORK_LOOPBACK,
         address: raw_address,
     }
-    .encode(&mut add)
-    .unwrap();
+    .encode(&mut add)?;
     assert!(matches!(
-        gnunet_transport::communicator::Request::decode(&add[..n]).unwrap(),
+        gnunet_transport::communicator::Request::decode(&add[..n])?,
         gnunet_transport::communicator::Request::AddAddress { address, .. }
             if address == raw_address
     ));
-    let mtu = unix::payload_mtu(65535).unwrap();
+    let mtu = unix::payload_mtu(65535)?;
     assert_eq!(mtu, 65447);
-    assert_eq!(unix::payload_mtu(2048).unwrap(), 2012);
+    assert_eq!(unix::payload_mtu(2048)?, 2012);
     let mut packet = [0xaa; 64];
-    assert_eq!(
-        unix::encode(sender, &message, mtu, &mut packet).unwrap(),
-        40
-    );
+    assert_eq!(unix::encode(sender, &message, mtu, &mut packet)?, 40);
     assert_eq!(&packet[..4], &[0, 40, 0, 0]);
     packet[2..4].copy_from_slice(&0x7fffu16.to_be_bytes());
     packet[40..42].copy_from_slice(&[0xfe, 0xfd]);
-    let decoded = unix::Datagram::decode(&packet[..42], mtu).unwrap();
+    let decoded = unix::Datagram::decode(&packet[..42], mtu)?;
     assert_eq!(decoded.claimed_sender, sender);
     assert_eq!(decoded.message, &message);
     assert_eq!(decoded.trailing, &[0xfe, 0xfd]);
@@ -68,10 +59,7 @@ fn real_encapsulation_limits_and_opaque_callbacks() {
     assert_eq!(small, before);
     let mut incoming = vec![0; 65535];
     let mut maximum = vec![0; mtu];
-    MessageHeader::from_total_size(MessageType::new(7), mtu)
-        .unwrap()
-        .encode(&mut maximum)
-        .unwrap();
+    MessageHeader::from_total_size(MessageType::new(7), mtu)?.encode(&mut maximum)?;
     let flow = [0x88; 8];
     let request = ipc::Request::Incoming {
         flow_control: true,
@@ -81,20 +69,17 @@ fn real_encapsulation_limits_and_opaque_callbacks() {
         neighbour: [0; 32],
         message: &maximum,
     };
-    assert_eq!(request.encoded_len().unwrap(), 65535);
-    assert_eq!(request.encode(&mut incoming).unwrap(), 65535);
+    assert_eq!(request.encoded_len()?, 65535);
+    assert_eq!(request.encode(&mut incoming)?, 65535);
     assert!(
-        matches!(gnunet_transport::communicator::Request::decode(&incoming).unwrap(),gnunet_transport::communicator::Request::Incoming{peer,message,..}if peer.0==sender&&message.len()==mtu)
+        matches!(gnunet_transport::communicator::Request::decode(&incoming)?,gnunet_transport::communicator::Request::Incoming{peer,message,..}if peer.0==sender&&message.len()==mtu)
     );
     assert!(
-        matches!(ipc::Request::decode(&incoming).unwrap(),ipc::Request::Incoming{flow_id,..}if flow_id==flow)
+        matches!(ipc::Request::decode(&incoming)?,ipc::Request::Incoming{flow_id,..}if flow_id==flow)
     );
     let mut too_big = vec![0; mtu + 1];
     let size = too_big.len();
-    MessageHeader::from_total_size(MessageType::new(7), size)
-        .unwrap()
-        .encode(&mut too_big)
-        .unwrap();
+    MessageHeader::from_total_size(MessageType::new(7), size)?.encode(&mut too_big)?;
     let oversized = ipc::Request::Incoming {
         flow_control: true,
         flow_id: flow,
@@ -112,17 +97,17 @@ fn real_encapsulation_limits_and_opaque_callbacks() {
         peer: sender,
         status: -1,
     }
-    .encode(&mut result)
-    .unwrap();
+    .encode(&mut result)?;
     assert_eq!(&result[4..8], &u32::MAX.to_be_bytes());
     assert_eq!(&result[8..16], &mid);
     assert!(
-        matches!(ipc::Request::decode(&result).unwrap(),ipc::Request::Sent{status:-1,queue:0x01020304,message_id,..}if message_id==mid)
+        matches!(ipc::Request::decode(&result)?,ipc::Request::Sent{status:-1,queue:0x01020304,message_id,..}if message_id==mid)
     );
-    let address = unix::Address::decode(b"unix-@public-test").unwrap();
+    let address = unix::Address::decode(b"unix-@public-test")?;
     assert!(address.is_abstract());
     assert!(address.check_capacity(108).is_ok());
     let mut bytes = [0; 32];
-    let n = address.encode(&mut bytes).unwrap();
+    let n = address.encode(&mut bytes)?;
     assert_eq!(&bytes[..n], b"unix-@public-test");
+    Ok(())
 }

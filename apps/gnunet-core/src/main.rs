@@ -74,10 +74,7 @@ fn run() -> Result<(), Failure> {
         options,
         std::env::args_os(),
         &environment,
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     );
     if matches!(&preparation, Ok(Preparation::Stopped(s)) if s.code == 0 && matches!(&s.reason, program::StoppedReason::Options))
     {

@@ -1,6 +1,6 @@
 //! Immutable element bodies shared by independent mutation/operation views.
 use crate::allocation::Growth;
-use crate::wire::{Abi, Element};
+use crate::wire::{Abi, Element, MAX_MUTATION_ELEMENT_BYTES};
 use alloc::{rc::Rc, vec::Vec};
 use core::{cell::Cell, mem::size_of};
 use gnunet_types::Error;
@@ -11,7 +11,7 @@ pub struct ContentLimits {
     pub elements: usize,
     /// Maximum sum of payload capacities retained by one logical view.
     pub body_bytes: usize,
-    /// Maximum single opaque payload accepted by the standard element frame.
+    /// Maximum single payload admitted into local membership.
     pub element_bytes: usize,
 }
 impl Default for ContentLimits {
@@ -19,13 +19,15 @@ impl Default for ContentLimits {
         Self {
             elements: 8192,
             body_bytes: 8 * 1024 * 1024,
-            element_bytes: 65527,
+            element_bytes: MAX_MUTATION_ELEMENT_BYTES,
         }
     }
 }
 impl ContentLimits {
     pub(crate) fn validate(self) -> Result<(), Error> {
-        if self.elements == 0 || u32::try_from(self.elements).is_err() || self.element_bytes > 65527
+        if self.elements == 0
+            || u32::try_from(self.elements).is_err()
+            || self.element_bytes > MAX_MUTATION_ELEMENT_BYTES
         {
             return Err(Error::Capacity);
         }
@@ -127,7 +129,10 @@ impl Body {
 pub(crate) fn hash(element: Element<'_>, abi: Abi) -> Result<[u8; 64], Error> {
     abi.validate()?;
     let prefix = element.fingerprint_prefix(abi.order)?;
-    Ok(gnunet_crypto::hash512_parts(&[&prefix, element.data]))
+    Ok(gnunet_hash::hash512_parts(&[&prefix, element.data]))
+}
+fn search_members(members: &[Rc<Body>], hash: &[u8; 64]) -> Result<usize, usize> {
+    members.binary_search_by(|body| body.hash.cmp(hash))
 }
 fn copy_members(source: &[Rc<Body>]) -> Result<Vec<Rc<Body>>, Error> {
     // Preflight refcount increments before allocation/any ownership changes.
@@ -199,7 +204,7 @@ impl Content {
             return Err(Error::TooLarge);
         }
         let fingerprint = hash(element, self.abi)?;
-        match self.members.binary_search_by_key(&fingerprint, |e| e.hash) {
+        match search_members(&self.members, &fingerprint) {
             Ok(i) => {
                 let original = self.members[i].element();
                 if original.element_type != element.element_type || original.data != element.data {
@@ -258,7 +263,7 @@ impl Content {
     /// Remove one exact typed element without changing older copied memberships.
     pub fn remove(&mut self, element: Element<'_>) -> Result<bool, Error> {
         let fingerprint = hash(element, self.abi)?;
-        let Ok(i) = self.members.binary_search_by_key(&fingerprint, |e| e.hash) else {
+        let Ok(i) = search_members(&self.members, &fingerprint) else {
             return Ok(false);
         };
         let original = self.members[i].element();
@@ -373,7 +378,7 @@ impl Snapshot {
     /// Find an original fingerprint without treating collisions as new authority.
     #[must_use]
     pub fn find_hash(&self, hash: &[u8; 64]) -> Option<usize> {
-        self.members.binary_search_by_key(hash, |b| b.hash).ok()
+        search_members(&self.members, hash).ok()
     }
     /// Iterate only exact original typed members without allocation or encoding.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Element<'_>> {

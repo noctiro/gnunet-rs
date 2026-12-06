@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -15,9 +14,11 @@ import itertools
 sys.dont_write_bytecode = True
 PACKAGE = Path(__file__).resolve().parents[1]
 TOOLS = PACKAGE.parents[1] / "tools"
-sys.path.insert(0, str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
+import arm_reference
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from workspace import require_workspace_lints, select, stage, verify_candidate
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 REQUIRED = {'dedicated_registry_rejects_foreign_live_child_and_returns_foreign_actual_completion_without_core_reap','malformed_port_is_zero_but_range_and_boolean_are_fatal', 'zero_small_and_over_capacity_frames_retire_without_synthetic_empty_buffer_eof', 'native_numeric_input_has_exact_family_protocol_and_source_order', 'empty_registry_driver_reborrow_rejects_foreign_owner_without_touching_original_stream', 'actual_spawn_monitor_spelling_pipe_term_consuming_reap_and_original_argv0', 'expired_idle_restart_does_not_overtake_actual_fragmented_control_rx_or_nonempty_tx', 'sibling_disarm_and_every_actual_close_precede_term_admission', 'late_control_admission_survives_real_child_drain_and_persisted_requester_closes_on_owner_drop', 'actual_control_unix_test_list_fragment_cancel_unknown_and_malformed_eof', 'adopted_parent_listener_and_replaced_owned_path_are_never_unlinked', 'immediate_noarmbind_and_ondemand_branching_retains_nonlisteners', 'category_absence_yes_no_and_invalid_follow_source_selection', 'actual_nonzero_exit_restarts_at_idle_and_final_shutdown_cancels_the_original_timer', 'actual_host_child_capacity_refusal_has_no_ghost_and_does_not_block_original_term_or_reap', 'admitted_child_and_lease_survive_clock_error_and_driver_reborrow', 'no_endpoint_and_zero_port_do_not_invent_ephemeral_listener', 'partial_attachment_capacity_retains_native_owners_until_explicit_drop', 'all_services_remain_registered_and_head_insertion_order_is_preserved', 'foreign_owner_is_rejected_before_leasing_or_retiring_original_readiness', 'actual_idle_registration_survives_backward_utc_and_uses_original_absolute_target_after_forward_jump', 'every_managed_unix_path_is_closed_before_any_actual_control_term_byte', 'actual_two_listener_demand_preserves_kernel_queues_until_original_child_accepts', 'durable_fifo_and_mq_length_follow_partial_actual_write_attempts', 'fragmented_header_and_body_survive_cancel_and_do_not_advance_until_consumed', 'caller_capacity_rejects_complete_registry_and_recursive_substitutions', 'unix_only_does_not_resolve_an_irrelevant_bindto', 'queued_unix_connection_survives_readiness_cancel_disarm_and_actual_child_inheritance', 'canceled_drive_retains_real_partial_list_tx_and_blocked_peer_does_not_block_other_control', 'stale_socket_only_precheck_regular_and_live_entries_are_preserved', 'simple_filename_argv0_options_and_global_substitution_are_source_exact', 'actual_tcp_child_receives_queued_data_and_v6_is_v6only', 'registry_cross_section_binding_and_permission_precedence_follow_source'}
 
 REQUIRED |= {'ready_clients_and_each_stream_direction_progress_before_an_earlier_backlog_drains', 'queued_managed_demand_progresses_while_control_input_remains_ready'}
@@ -36,34 +37,6 @@ def files(directory):
 
 def snapshot(paths):
     return {str(p): sha(p) for p in sorted(paths, key=lambda p: os.fsencode(str(p)))}
-
-
-def lint_sections(text, prefix):
-    result = {}
-    for section in ("rust", "clippy", "rustdoc"):
-        found = re.search(r"(?ms)^\[" + re.escape(prefix + section)
-                          + r"\]\s*\n(.*?)(?=^\[|\Z)", text)
-        if not found:
-            raise ValueError("missing complete lint section: " + section)
-        result[section] = "\n".join(line.strip() for line in found.group(1).splitlines()
-                                    if line.strip() and not line.strip().startswith("#"))
-    return result
-
-
-def package_contract(package):
-    fields = ("name", "req", "source", "kind", "rename", "optional",
-              "uses_default_features", "target", "path")
-    dependencies = [{**{key: row.get(key) for key in fields},
-                     "features": sorted(row["features"])} for row in package["dependencies"]]
-    return {"dependencies": sorted(dependencies, key=lambda row: json.dumps(row, sort_keys=True)),
-            "features": {key: sorted(value) for key, value in package["features"].items()
-                         if key != "default" or value},
-            **{key: package[key] for key in ("name", "version", "edition", "license", "rust_version")}}
-
-
-def select(metadata, directory):
-    return next(row for row in metadata["packages"]
-                if Path(row["manifest_path"]).resolve() == directory / "Cargo.toml")
 
 
 def test_names(text, expected, required):
@@ -140,25 +113,19 @@ def main():
         commands.append({'name':label,'argv':list(map(str,argv)),'cwd':str(repo),'exit':done.returncode,'stdout_sha256':sha(out/(label+'.stdout')),'stderr_sha256':sha(out/(label+'.stderr'))})
         if done.returncode:raise RuntimeError(label+' failed; see '+str(out/(label+'.stderr')))
         return done.stdout.decode(errors='replace')
-    def metadata(path,locked=True):
-        return json.loads(run('metadata-'+str(len(commands)),cargo+['metadata','--manifest-path',path,'--offline','--format-version=1']+(['--locked']if locked else [])))
+    def metadata(path):
+        return json.loads(run('metadata-'+str(len(commands)),cargo+['metadata','--manifest-path',path,'--offline','--locked','--format-version=1']))
     try:
-        sys.path.insert(0,str(repo/'adapters/arm-std/tools'));import reference as normal_reference
-        _,normal_inputs=normal_reference.load(reference,source,repo)
+        _,normal_inputs=arm_reference.load(reference,source,repo)
         actual=metadata(PACKAGE/'Cargo.toml')
         repository_metadata=metadata(repo/'Cargo.toml')
-        root_lints=lint_sections((repo/'Cargo.toml').read_text(),'workspace.lints.')
-        text=(PACKAGE/'Cargo.toml').read_text()
-        inherited=re.search(r'(?ms)^\[lints\]\s*\n\s*workspace\s*=\s*true\s*(?:\n|$)',text)
-        if not inherited and lint_sections(text,'lints.')!=root_lints:raise ValueError('actual complete root lint contract mismatch')
-        template=(PACKAGE/'Cargo.toml.in').read_text()
-        if lint_sections(template,'lints.')!=root_lints:raise ValueError('portable complete root lint contract mismatch')
+        require_workspace_lints(PACKAGE / "Cargo.toml")
         # Discover the full local source closure before creating/building any
         # output. Every later comparison re-enumerates names, including additions.
         def discover():
-            value,current=normal_reference.load(reference,source,repo);validate_reference_details(value,source)
+            value,current=arm_reference.load(reference,source,repo);validate_reference_details(value,source)
             if value!=normal or current!=normal_inputs:raise ValueError('normal reference changed')
-            paths=files(PACKAGE)|{repo/'Cargo.toml',repo/'Cargo.lock',repo/'rust-toolchain.toml',repo/'rustfmt.toml',TOOLS/'rust_toolchain.py',TOOLS/'cargo_artifacts.py',repo/'adapters/arm-std/tools/reference.py',repo/'tools/reference/build_reference.py',repo/'crates/gnunet-arm-service-core/source-inventory.json',reference}
+            paths=files(PACKAGE)|{repo/'Cargo.toml',repo/'Cargo.lock',repo/'rust-toolchain.toml',repo/'rustfmt.toml',TOOLCHAIN_SOURCE,ARTIFACTS_SOURCE,repo/'crates/gnunet-arm-service-core/source-inventory.json',reference}
             for row in [*actual['packages'],*repository_metadata['packages']]:
                 if row['source']is None:paths|=files(Path(row['manifest_path']).resolve().parent)
             paths|={Path(path)for path in normal_inputs}
@@ -175,31 +142,16 @@ def main():
                 paths.add(path)
             return snapshot(paths)
         before=discover();(out/'inputs-before.json').write_text(json.dumps(before,indent=2)+'\n')
-        generated=out/'rust';generated.mkdir()
-        for name in ('src','tests','examples','tools'):shutil.copytree(PACKAGE/name,generated/name)
-        for name in ('reactor-obligations.json','REACTOR.md','README.md','Cargo.toml.in'):
-            shutil.copy2(PACKAGE/name,generated/name)
-        rendered=re.sub(r'"@REPOSITORY@/([^"\n]+)"',lambda m:json.dumps(str(repo/m.group(1))),template)
-        if '@REPOSITORY@'in rendered:raise ValueError('unresolved repository placeholder')
-        (generated/'Cargo.toml').write_text(rendered);shutil.copy2(repo/'Cargo.lock',generated/'Cargo.lock')
-        isolated=metadata(generated/'Cargo.toml',False)
-        actual_contract=package_contract(select(actual,PACKAGE))
-        # A development candidate can live outside a relocated repository. Its
-        # declared logical path roles are fixed by the reviewed template; path
-        # prefixes alone are remapped, without changing kinds/features/source.
-        roles=dict(re.findall(r'(?m)^([a-zA-Z0-9_-]+)\s*=\s*\{\s*path\s*=\s*"@REPOSITORY@/([^"\n]+)"',template))
-        for dependency in actual_contract['dependencies']:
-            if dependency.get('path')is not None:
-                suffix=roles.get(dependency['name'])
-                if suffix is None or not Path(dependency['path']).as_posix().endswith('/'+suffix):raise ValueError('unreviewed local path role')
-                dependency['path']=str(repo/suffix)
-        actual_contract['dependencies']=sorted(actual_contract['dependencies'],key=lambda row:json.dumps(row,sort_keys=True))
-        if actual_contract!=package_contract(select(isolated,generated)):
-            raise ValueError('generated complete dependency/features/source contract differs')
-        generated_before=snapshot(files(generated))
+        member_name = select(actual, PACKAGE)["name"]
+        member = next(p for p in repository_metadata["packages"] if p["name"] == member_name)
+        staged_root = out / "rust"
+        generated = stage(repo, PACKAGE, staged_root, member)
+        isolated = metadata(generated / "Cargo.toml")
+        verify_candidate(actual, PACKAGE, repo, isolated, generated)
+        generated_before = snapshot(files(staged_root))
         run('format',cargo+['fmt','--manifest-path',generated/'Cargo.toml','--check'])
-        helper_build=run('sole-production-helper',cargo+['build','--manifest-path',repo/'Cargo.toml','--locked','--offline','--target-dir',out/'target','-p','gnunet-arm-host','--bin','gnunet-arm-spawn-helper','--message-format=json','-j','1'])
-        helper=CargoArtifacts(helper_build).binary('gnunet-arm-spawn-helper',repo/'adapters/arm-std/Cargo.toml')
+        helper_build=run('sole-production-helper',cargo+['build','--manifest-path',repo/'Cargo.toml','--locked','--offline','--target-dir',out/'target','-p','gnunet-arm-client-host','--bin','gnunet-arm-spawn-helper','--message-format=json','-j','1'])
+        helper=CargoArtifacts(helper_build).binary('gnunet-arm-spawn-helper',repo/'adapters/arm-client-std/Cargo.toml')
         tests=run('tests',cargo+['test','--manifest-path',generated/'Cargo.toml','--locked','--offline','-j','1','--','--test-threads=1'],extra={'GNUNET_TEST_ARM_SPAWN_HELPER':str(helper)})
         names,docs=test_names(tests,36,REQUIRED)
         if len(docs)!=2 or sum('compile fail'in name for name in docs)!=1 or any('framed::FramedConnection::poll_receive'not in name for name in docs):raise ValueError('actual borrowed RX negative/owned-copy positive docs missing')
@@ -215,7 +167,7 @@ def main():
         # The generated lock and source set were finalized before any build.
         # No target/Cargo.lock mutation in original source is accepted.
         after=discover();(out/'inputs-after.json').write_text(json.dumps(after,indent=2)+'\n')
-        if before!=after or generated_before!=snapshot(files(generated)):raise ValueError('source/generated file added/deleted/changed')
+        if before!=after or generated_before!=snapshot(files(staged_root)):raise ValueError('source/generated file added/deleted/changed')
         result={'status':'passed','scope':'bounded Unix/TCP ARM daemon reactor component with actual C/Rust public clients and original PID/wait/listener ownership; not full PROGRAM/CLI/testing/OS acceptance','inputs_unchanged':True,'generated_inputs_unchanged':True,'source_obligations_retained':121,'upstream_anchors':22,'runtime_count':len(names),'runtime_names':names,'rustdoc_count':len(docs),'rustdoc_names':docs,'tool_control_count':11,'tool_controls':sorted(actual_controls),'actual_pair_cases':8,'pair_result':{'path':str(out/'pair/result.json'),'sha256':sha(out/'pair/result.json')},'complete_root_lints':True,'declared_dependency_contract_matches':True,'commands':commands,'elapsed_seconds':time.monotonic()-started,'input_manifest_sha256':sha(out/'inputs-before.json'),'full_ARM_verified_promotion':False}
         (out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({'status':'passed','runtime_count':len(names),'rustdoc_count':len(docs),'pair_cases':8,'result':str(out/'result.json')}))
     except BaseException as error:

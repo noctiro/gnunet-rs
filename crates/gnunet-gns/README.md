@@ -54,8 +54,21 @@ remote policy as a cache miss. When a DHT candidate needs a cache store,
 `CachePut` effect as a `SignedFrame`. The cache provider can retain that
 allocation and use its signature proof until the original write settles.
 The resolver copies borrowed candidates only if it needs to retain them.
-Store success and failure both re-open the same signed bytes using the receipt's
-UTC for expiry and shadow selection.
+Store success and failure both re-open the same signed bytes. Expiry and shadow
+selection use the latest UTC observed by that query across cache reads, DHT
+results and cache writes. Both resolvers retain expiry witnesses when a receipt's
+UTC sample passes an envelope or record expiration in those exact authenticated
+contents. A query's earlier UTC samples cannot create witnesses for new contents.
+Foreground and background cache writes recheck queued frames before submission.
+
+The fixed backing has one witness slot per query slot; the allocating backing
+uses `Limits::expiry_witnesses`. Both probe at most four slots per lookup and
+fill vacant slots before replacing older observations. The allocating resolver
+can restore a private checkpoint and export updates one cut at a time. A durable caller commits the
+cut and acknowledges its revision before delivering a result or starting a
+cache write that needs that revision. Observations awaiting commit and witnesses
+held by a live query cannot be evicted by a collision. Evicted witnesses and
+distinct signed contents require a fresh observation.
 `cached_signed` accepts an `OwnedSignedFrame` from an authenticated cache reply.
 The resolver checks the lookup's zone, label and current time before using it.
 
@@ -96,6 +109,7 @@ and an remote-allowed policy yields only owned zone/label/query/expiration
 metadata; it contains no foreground QueryId/EffectId. Foreground processing and
 result delivery continue normally. An occupied hint slot or fallible label-copy
 refusal drops only optional work. The already-verified block supplies expiration
-without a second signature verification. Candidate validation has its own finite
-work count and requires an exact authenticated, decryptable, strictly fresher
-block; the normal native service owns admission, time and cache updates.
+without a second signature verification. `Resolver::refresh_candidate` shares
+the foreground expiry history and validates an exact authenticated,
+decryptable, strictly fresher block with its own finite work count. The native
+service owns admission, time and cache updates.

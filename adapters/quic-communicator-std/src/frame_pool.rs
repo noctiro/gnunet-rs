@@ -1,10 +1,10 @@
 //! Receive storage for the configured foreground runtimes.
-use crate::{Buffers, Fault, Instance, Limits, Runtime, Sources, credentials::Tls, tls::Profile};
+use crate::{Buffers, Fault, Instance, Limits, Profile, Runtime, Sources, bindings::BindPlan, credentials::Tls};
 use gnunet_transport_quic::frame;
 #[cfg(feature = "h3-profile")]
 use gnunet_transport_quic::h3::{Slot, SlotLoan, SlotReservation};
 use gnunet_types::Error;
-use std::{io, net::SocketAddr};
+use std::io;
 
 pub(crate) struct FramePool {
     layout: Layout,
@@ -52,7 +52,7 @@ impl FramePool {
     pub(crate) async fn run<T, E: From<Fault>>(
         self,
         sources: Sources,
-        bind: SocketAddr,
+        bind: BindPlan,
         tls: Tls,
         socket_policy: gnunet_service_runtime::network::SocketPolicy,
         drive: impl AsyncFnOnce(&mut Runtime<'_, '_, '_, '_, '_>) -> Result<T, E>,

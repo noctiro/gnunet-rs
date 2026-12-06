@@ -16,19 +16,14 @@ const EQUERY: &[u8; 64] =
 
 #[cfg(feature = "shared-frame")]
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert receive ownership and authentication before transfer"
-)]
 fn lookup_retains_the_authenticated_receive_allocation() -> Result<(), Error> {
     use gnunet_namecache::verify_lookup_input;
-    use gnunet_wire::official::{FrameInput, namecache::BLOCK_PREFIX};
+    use gnunet_wire::official::{FrameBuffer, namecache::BLOCK_PREFIX};
 
     let capacity = BLOCK_PREFIX + EDKEY.len();
-    let mut wire = vec![0; capacity];
-    wire[BLOCK_PREFIX..].copy_from_slice(EDKEY);
-    let mut receive = wire.into();
-    let mut input = FrameInput::transferable(&mut receive, 0).ok_or(Error::NotReady)?;
+    let mut receive = FrameBuffer::zeroed(capacity, 0)?;
+    receive[BLOCK_PREFIX..].copy_from_slice(EDKEY);
+    let mut input = receive.input();
     input.skip_prefix(BLOCK_PREFIX)?;
     let original = input.bytes().as_ptr();
     let expiration = AbsoluteTime::from_micros(Block::decode(EDKEY)?.expiration()?);
@@ -48,6 +43,36 @@ fn lookup_retains_the_authenticated_receive_allocation() -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(feature = "shared-frame")]
+#[test]
+fn cache_compacts_receive_backing_when_only_ciphertext_fits() -> Result<(), Error> {
+    use gnunet_namecache::Change;
+    use gnunet_wire::official::{FrameBuffer, namecache::BLOCK_PREFIX};
+
+    let exact = core::mem::size_of::<OwnedBlock>() + PKEY.len();
+    for (bytes, result) in [(exact, OK), (exact - 1, SYSERR)] {
+        let mut cache = Cache::new(Limits {
+            bytes,
+            ..Limits::default()
+        })?;
+        let mut receive = FrameBuffer::copy_with_prefix(PKEY, BLOCK_PREFIX, 0)?;
+        let mut input = receive.input();
+        input.skip_prefix(BLOCK_PREFIX)?;
+        let (response, change) = cache.apply_cache_frame(7, input)?;
+        assert!(matches!(response, Response::Cache { rid: 7, result: actual } if actual == result));
+        assert_eq!(&receive[BLOCK_PREFIX..], PKEY);
+        if result == OK {
+            assert_eq!(change, Some(Change::Upsert(*PQUERY)));
+            assert_eq!(cache.retained_bytes(PQUERY), Some(PKEY));
+            assert_eq!(cache.stats().accounted_bytes(), exact);
+        } else {
+            assert_eq!(change, None);
+            assert_eq!(cache.stats().accounted_bytes(), 0);
+        }
+    }
+    Ok(())
+}
+
 fn opaque_block(tag: u32, expiration: AbsoluteTime) -> Vec<u8> {
     // Storage checks structure only. Changing the carried key and expiration
     // creates distinct cache rows without introducing private signing fixtures.
@@ -58,10 +83,6 @@ fn opaque_block(tag: u32, expiration: AbsoluteTime) -> Vec<u8> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert cache budget and allocation ownership across index growth and release"
-)]
 fn metadata_capacity_is_shared_with_ciphertext_and_reclaimed() -> Result<(), Error> {
     let row_bytes = core::mem::size_of::<OwnedBlock>();
     let limits = Limits {
@@ -115,10 +136,6 @@ fn metadata_capacity_is_shared_with_ciphertext_and_reclaimed() -> Result<(), Err
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert expiry ordering, rollback and boundary behavior through the public cache"
-)]
 fn expiry_batch_commits_before_removing_only_the_selected_keys() -> Result<(), Error> {
     let cutoff = AbsoluteTime::from_micros(3);
     let mut cache = Cache::new(Limits::default())?;
@@ -180,10 +197,6 @@ fn expiry_batch_commits_before_removing_only_the_selected_keys() -> Result<(), E
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert ownership transfer and exact retained capacity accounting"
-)]
 fn owned_block_keeps_its_allocation_and_charges_its_capacity() -> Result<(), Error> {
     let limits = Limits {
         entries: 1,
@@ -198,33 +211,28 @@ fn owned_block_keeps_its_allocation_and_charges_its_capacity() -> Result<(), Err
     assert_eq!(owned.query(), PQUERY);
     assert_eq!(cache.insert_owned(owned)?, InsertOutcome::Inserted);
     assert_eq!(cache.stats().block_bytes, capacity);
-    assert_eq!(
-        cache
-            .retained_bytes(PQUERY)
-            .ok_or(Error::NotFound)?
-            .as_ptr(),
-        allocation
-    );
+    let retained = cache.retained_block(PQUERY).ok_or(Error::NotFound)?;
+    let initial_expiration = Block::decode(PKEY)?.expiration()?;
+    assert_eq!(retained.as_bytes().as_ptr(), allocation);
+    assert_eq!(retained.expiration().as_micros(), initial_expiration);
 
     let mut replacement = Vec::with_capacity(limits.bytes);
     replacement.extend_from_slice(PKEY);
-    let expiration = Block::decode(PKEY)?.expiration()? + 1;
+    let expiration = initial_expiration + 1;
     replacement[104..112].copy_from_slice(&expiration.to_be_bytes());
     assert_eq!(
         cache.insert_owned(OwnedBlock::decode(replacement)?),
         Err(Error::Capacity)
     );
-    assert_eq!(cache.retained_bytes(PQUERY), Some(PKEY));
+    let retained = cache.retained_block(PQUERY).ok_or(Error::NotFound)?;
+    assert_eq!(retained.as_bytes(), PKEY);
+    assert_eq!(retained.expiration().as_micros(), initial_expiration);
     assert_eq!(cache.stats().block_bytes, capacity);
     Ok(())
 }
 
 #[cfg(feature = "shared-frame")]
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "verify allocation reuse and output retention bounds"
-)]
 fn released_lookup_allows_reuse_without_sharing_spare_capacity() -> Result<(), Error> {
     let mut cache = Cache::new(Limits::default())?;
     cache.insert(PKEY)?;
@@ -259,10 +267,6 @@ fn released_lookup_allows_reuse_without_sharing_spare_capacity() -> Result<(), E
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The public-cipher model asserts wire, verification and actual cache behavior"
-)]
 fn official_namecache_block_model() -> Result<(), Error> {
     let original = Block::decode(PKEY)?;
     let expiry = AbsoluteTime::from_micros(original.expiration()?);

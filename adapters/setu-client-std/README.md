@@ -18,9 +18,11 @@ service, storage backend, Resolver construction or implicit computation here.
 - `add(kind, bytes, until)` queues an ADD. `evaluate(peer, app, options,
   context, until)` starts an operation. `accept(&mut incoming, options, until)`
   moves one original listener suggestion into an existing set operation.
-- `Step::Result` owns immutable exact RESULT bytes and their original epoch and
-  operation. `response()` decodes with the configured ABI; `element()` returns
-  the element for `Status::AddLocal` or `Status::AddRemote`. Only actual
+- `Step::Incoming` exposes the checked suggestion ID, peer and optional context.
+  `Step::Result` exposes the original epoch, operation, request ID, set size
+  and checked status. `element()` borrows the element for `Status::AddLocal`
+  or `Status::AddRemote`. Both records keep their exact original `bytes()`;
+  context and element access borrow those bytes directly. Only actual
   `Status::Failure` and `Status::Done` terminate a protocol operation. A result
   from a retired RID is consumed without rebinding it to a new operation.
 - `reject` writes on the original listener MQ. Dropping an `Incoming` requests

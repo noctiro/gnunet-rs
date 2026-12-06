@@ -4,6 +4,9 @@
 //! whole-file or selected-range authentication, or actual local store acknowledgements; it does
 //! not establish remote replication or indefinite network availability.
 mod directory;
+mod lookup;
+use lookup::Lookup;
+pub(crate) mod inline;
 pub(crate) mod retained;
 mod window;
 pub(crate) type TimeLimit = crate::time_limit::TimeLimit<Error>;
@@ -16,36 +19,22 @@ pub mod tree_download;
 pub mod tree_publish;
 #[cfg(feature = "network")]
 pub mod ublock;
-#[cfg(feature = "network")]
+#[cfg(all(feature = "network", feature = "extraction"))]
 pub mod unindex;
 use crate::{BlockSource, Buffers, Control, Limits, Progress, ReadFile, Repository};
-use gnunet_client_host::{
-    EndpointSource,
-    channel::{Channel, ConnectionStep},
-};
+use gnunet_client_host::EndpointSource;
 use gnunet_fs::{
     Content, Location,
-    content::{BlockKey, FileReader, NodeRef, TAG_BYTES, VerifiedChunk},
-};
-use gnunet_service_runtime::framing::{
-    Accounting, Budget, Class, Limits as FrameLimits, ReadStep, ReceiveStorage,
+    content::{BlockKey, FileReader, HashedCiphertext, NodeRef, VerifiedChunk},
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
-use gnunet_wire::official::fs::{
-    BlockType, CLIENT_PUT_PREFIX, Request, Response, SEARCH_LOOPBACK_ONLY, SEARCH_PREFIX, Search,
-};
+pub use inline::DownloadContent;
 #[cfg(feature = "network")]
 pub use publish::{
     BlockOptions, IndexPublishCause, IndexPublishError, IndexRegistration, IndexedFile,
     PublishOptions, RegistrationFailure, StoreFailure, StoredFile,
 };
-use std::{
-    fmt,
-    future::{Future, poll_fn},
-    io,
-    num::NonZeroU32,
-    task::{Context, Poll},
-};
+use std::{fmt, future::Future, io, num::NonZeroU32};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// Transfer failure; an output writer can retain an authenticated prefix.
@@ -129,13 +118,61 @@ impl From<io::Error> for Error {
     }
 }
 
+/// A checked content identity, optionally carrying its verified placement.
+#[derive(Clone, Copy)]
+pub(crate) enum FetchTarget {
+    Content(Content),
+    Location(Location),
+}
+impl FetchTarget {
+    pub(crate) const fn content(self) -> Content {
+        match self {
+            Self::Content(content) => content,
+            Self::Location(location) => location.content(),
+        }
+    }
+
+    pub(crate) const fn location(self) -> Option<Location> {
+        match self {
+            Self::Content(_) => None,
+            Self::Location(location) => Some(location),
+        }
+    }
+
+    pub(crate) fn peer(self) -> [u8; 32] {
+        self.location()
+            .map_or([0; 32], |loc| *loc.peer().as_bytes())
+    }
+}
+
+/// Original FS endpoint, selected content, and policy for one retrieval.
+/// Each operation selects the input and policy types it can accept.
+pub struct DownloadRequest<Input, Policy = DownloadOptions> {
+    pub(crate) source: EndpointSource,
+    pub(crate) input: Input,
+    pub(crate) options: Policy,
+}
+
+impl<Input, Policy> DownloadRequest<Input, Policy> {
+    /// Bind the original endpoint, input and options without opening a connection.
+    #[must_use]
+    pub const fn new(source: EndpointSource, input: Input, options: Policy) -> Self {
+        Self {
+            source,
+            input,
+            options,
+        }
+    }
+}
+
 /// File lookup policy. D/I expiry does not invalidate authenticated content.
 #[derive(Clone, Copy, Debug)]
 pub struct DownloadOptions {
     /// Maximum file and encoded-tree work admitted before buffer growth.
     pub limits: Limits,
-    /// One absolute target in the EndpointSource clock, shared across every block
-    /// and reconnect. No new per-block lifetime is silently granted.
+    /// One absolute target in the endpoint clock, shared across every block and
+    /// reconnect. [`AbsoluteTime::NEVER`] leaves lifetime to cancellation and any
+    /// enclosing native deadline.
     pub deadline: AbsoluteTime,
     /// Optional enclosing operation's native stop target. Admission uses the
     /// earlier of this target and the allowance derived from `deadline`.
@@ -171,7 +208,7 @@ impl DownloadOptions {
             local_only: false,
             queries_per_connection: 32,
             request_parallelism: NonZeroU32::MIN.saturating_add(15),
-            io_slice_bytes: 65535,
+            io_slice_bytes: usize::from(u16::MAX),
         }
     }
     /// Use the peer from an already signature-verified LOC. This does not claim
@@ -183,284 +220,33 @@ impl DownloadOptions {
             ..Self::new(deadline)
         }
     }
+
+    pub(crate) fn validate(self) -> Result<(), ProtocolError> {
+        if self.queries_per_connection == 0 || self.io_slice_bytes == 0 {
+            return Err(ProtocolError::InvalidInput);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit(self, source: EndpointSource) -> Result<DownloadAdmission, Error> {
+        self.validate()?;
+        let time = TimeLimit::new(source.clock(), self.deadline, self.native_deadline)?;
+        Ok(DownloadAdmission {
+            source,
+            options: self,
+            time,
+        })
+    }
 }
 
-// One transfer owns this complete physical channel. Each query is sequential;
-// current-query validation prevents delayed replies from becoming another block.
-struct Lookup {
-    channel: Channel<u64>,
-    time: TimeLimit,
+pub(crate) struct DownloadAdmission {
+    source: EndpointSource,
     options: DownloadOptions,
-    connected: bool,
-    queries: u32,
-    serial: u64,
-    first_io: Option<io::Error>,
-    queries_written: u64,
+    time: TimeLimit,
 }
-impl Lookup {
-    fn new(source: EndpointSource, options: DownloadOptions) -> Result<Self, Error> {
-        let time = TimeLimit::new(source.clock(), options.deadline, options.native_deadline)?;
-        Self::with_time(source, options, time)
-    }
-    fn bounded(
-        source: EndpointSource,
-        options: DownloadOptions,
-        hard: tokio::time::Instant,
-    ) -> Result<Self, Error> {
-        let time = TimeLimit::new(
-            source.clock(),
-            options.deadline,
-            Some(
-                options
-                    .native_deadline
-                    .map_or(hard, |outer| outer.min(hard)),
-            ),
-        )?;
-        Self::with_time(source, options, time)
-    }
-    fn with_time(
-        source: EndpointSource,
-        options: DownloadOptions,
-        time: TimeLimit,
-    ) -> Result<Self, Error> {
-        if options.queries_per_connection == 0 || options.io_slice_bytes == 0 {
-            return Err(ProtocolError::InvalidInput.into());
-        }
-        let channel = Channel::new(
-            source,
-            FrameLimits {
-                frame_bytes: CLIENT_PUT_PREFIX + gnunet_fs::content::BLOCK_BYTES + TAG_BYTES,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: SEARCH_PREFIX,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: options.io_slice_bytes,
-            },
-        )?;
-        Ok(Self {
-            channel,
-            time,
-            options,
-            connected: false,
-            queries: 0,
-            serial: 0,
-            first_io: None,
-            queries_written: 0,
-        })
-    }
-    fn time(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        if self.time.native_guard(cx).is_err() {
-            return Poll::Ready(Err(Error::Deadline {
-                first_io: self.first_io.take(),
-            }));
-        }
-        match self.channel.poll_clock(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(result) => result?,
-        }
-        self.time.poll(cx).map(|result| {
-            result.map_err(|error| match error {
-                Error::Deadline { .. } => Error::Deadline {
-                    first_io: self.first_io.take(),
-                },
-                error => error,
-            })
-        })
-    }
-    fn lost(&mut self, error: io::Error) -> Result<(), Error> {
-        if self.first_io.is_none() {
-            self.first_io = Some(error);
-        }
-        self.channel.detach();
-        self.connected = false;
-        self.channel.schedule_retry()?;
-        Ok(())
-    }
-    async fn during<F: Future>(&mut self, future: F) -> Result<F::Output, Error> {
-        let mut future = std::pin::pin!(future);
-        poll_fn(|cx| {
-            match self.time(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
-            }
-            future.as_mut().poll(cx).map(Ok)
-        })
-        .await
-    }
-    fn attach(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
-        if self.connected {
-            return Poll::Ready(Ok(()));
-        }
-        let receive = if self.options.request_parallelism.get() > 1 {
-            ReceiveStorage::TransferLarge
-        } else {
-            ReceiveStorage::Reuse
-        };
-        match self.channel.poll_connect_with_receive_storage(cx, receive) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) | Poll::Ready(Ok(ConnectionStep::Unavailable(error))) => {
-                Poll::Ready(Err(error.into()))
-            }
-            Poll::Ready(Ok(ConnectionStep::Attached)) => {
-                self.connected = true;
-                self.queries = 0;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Ok(ConnectionStep::Retry { error, .. })) => {
-                if self.first_io.is_none() {
-                    self.first_io = Some(error);
-                }
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }
-    }
-    fn queue(&mut self, origin: u64, kind: BlockType, query: [u8; 64]) -> Result<(), Error> {
-        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
-        let mut bytes = [0; SEARCH_PREFIX];
-        Request::Search(Search {
-            options: if self.options.local_only {
-                SEARCH_LOOPBACK_ONLY
-            } else {
-                0
-            },
-            block_type: kind,
-            anonymity: self.options.anonymity,
-            target: self.options.target,
-            query,
-            seen: &[],
-        })
-        .encode(&mut bytes)?;
-        framed.enqueue_copy(&bytes, origin, Class::Ordinary)?;
-        self.queries += 1;
-        Ok(())
-    }
-    async fn fetch(&mut self, request: NodeRef) -> Result<(), Error> {
-        if self.queries >= self.options.queries_per_connection {
-            self.channel.detach();
-            self.connected = false;
-        }
-        let kind = if request.node().level() == 0 {
-            BlockType::DBLOCK
-        } else {
-            BlockType::IBLOCK
-        };
-        let query = request.key().query;
-        let mut queued = false;
-        let mut written = false;
-        poll_fn(|cx| {
-            match self.time(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
-            }
-            match self.attach(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
-            }
-            if !queued {
-                self.serial = self.serial.checked_add(1).ok_or(ProtocolError::Overflow)?;
-                self.queue(self.serial, kind, query)?;
-                queued = true;
-            }
-            let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
-            if !written {
-                match framed.poll_write(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(error)) => {
-                        self.lost(error)?;
-                        queued = false;
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Ok(progress)) => {
-                        if progress.origin != self.serial {
-                            return Poll::Ready(Err(ProtocolError::Stale.into()));
-                        }
-                        written = progress.complete;
-                        if written {
-                            self.queries_written = self
-                                .queries_written
-                                .checked_add(1)
-                                .ok_or(ProtocolError::Overflow)?;
-                        }
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                }
-            }
-            if let Some(frame) = framed.frame() {
-                match Response::decode(frame)? {
-                    Response::Put(put) => {
-                        // Old D/I searches can deliver delayed replies on this
-                        // same MQ. Route only the actual ciphertext query.
-                        if gnunet_crypto::hash512(put.block) == query {
-                            if put.block_type != kind
-                                || put.block.len() != request.node().plaintext_bytes() + TAG_BYTES
-                            {
-                                return Poll::Ready(Err(ProtocolError::Authentication.into()));
-                            }
-                            return Poll::Ready(Ok(()));
-                        }
-                    }
-                    Response::Unknown(_) => {}
-                    _ => return Poll::Ready(Err(ProtocolError::Malformed.into())),
-                }
-                framed.release_frame();
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            match framed.poll_read(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(ReadStep::Progress { .. })) => {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Poll::Ready(Ok(ReadStep::Eof)) => {
-                    self.lost(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "FS lookup MQ closed",
-                    ))?;
-                    queued = false;
-                    written = false;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Poll::Ready(Err(error)) => {
-                    self.lost(error)?;
-                    queued = false;
-                    written = false;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }
-        })
-        .await
-    }
-    async fn fetch_controlled(
-        &mut self,
-        request: NodeRef,
-        progress: Progress,
-        control: &mut impl FnMut(Progress) -> Control,
-    ) -> Result<(), Error> {
-        controlled(self.fetch(request), progress, control).await
-    }
-    fn block(&self) -> Result<&[u8], Error> {
-        let frame = self
-            .channel
-            .framing()
-            .and_then(|framed| framed.frame())
-            .ok_or(ProtocolError::NotReady)?;
-        match Response::decode(frame)? {
-            Response::Put(put) => Ok(put.block),
-            _ => Err(ProtocolError::Malformed.into()),
-        }
-    }
-    fn release(&mut self) {
-        if let Some(framed) = self.channel.framing_mut() {
-            framed.release_frame();
-        }
+impl DownloadAdmission {
+    pub(crate) fn check(&mut self) -> Result<(), Error> {
+        self.time.check()
     }
 }
 
@@ -472,21 +258,17 @@ async fn controlled<T>(
     progress: Progress,
     control: &mut impl FnMut(Progress) -> Control,
 ) -> Result<T, Error> {
-    let mut operation = std::pin::pin!(operation);
-    let mut observe = std::pin::pin!(async {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            if control(progress) == Control::Cancel {
-                return Error::Cancelled(progress);
-            }
-        }
-    });
-    poll_fn(|cx| match observe.as_mut().poll(cx) {
-        // Once stop is observed, never offer another physical suffix or flush.
-        Poll::Ready(error) => Poll::Ready(Err(error)),
-        Poll::Pending => operation.as_mut().poll(cx),
+    use crate::time_limit::control::{Observation, Priority, observe};
+
+    // Once stop is observed, never offer another physical suffix or flush.
+    match observe(operation, Some(Priority::Cancellation), || {
+        control(progress) == Control::Cancel
     })
     .await
+    {
+        Observation::Completed(result) => result,
+        Observation::Cancelled => Err(Error::Cancelled(progress)),
+    }
 }
 
 // Shared authenticated transfer, extracted from the original Buffers::download.
@@ -497,6 +279,7 @@ struct Download<'buffers, 'cache> {
     lookup: Lookup,
     window: window::Window,
     cache: Option<&'cache mut Repository>,
+    inline: Option<inline::EncodedBlocks>,
     progress: Progress,
 }
 struct LocalNode {
@@ -521,17 +304,6 @@ trait DownloadSink {
     async fn finish(&mut self) -> Result<(), Error>;
 }
 impl<'buffers, 'cache> Download<'buffers, 'cache> {
-    fn new(
-        source: EndpointSource,
-        content: Content,
-        cache: Option<&'cache mut Repository>,
-        options: DownloadOptions,
-        keys: &'buffers mut [BlockKey],
-        block: &'buffers mut [u8],
-    ) -> Result<Self, Error> {
-        Self::with_lookup(Lookup::new(source, options)?, content, cache, keys, block)
-    }
-
     fn with_lookup(
         lookup: Lookup,
         content: Content,
@@ -545,6 +317,7 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
             reader: FileReader::new(content, keys)?,
             block,
             cache,
+            inline: None,
             progress: Progress::default(),
         })
     }
@@ -571,7 +344,9 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
             let reused = local.as_ref().is_some_and(|node| node.already_written);
             let cached = if let Some(local) = local {
                 Some(local.length)
-            } else if let Some(store) = self.cache.as_deref_mut() {
+            } else if self.inline.is_none()
+                && let Some(store) = self.cache.as_deref_mut()
+            {
                 match store.read_block(request, self.block) {
                     Ok(length) => Some(length),
                     Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
@@ -586,6 +361,13 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
                     .get_mut(..length)
                     .ok_or(ProtocolError::Malformed)?;
                 (length, self.reader.open_next_in_place(bytes)?)
+            } else if let Some(blocks) = self.inline.as_ref() {
+                let block = HashedCiphertext::new(blocks.bytes(request)?);
+                let chunk = self.reader.open_next_hashed(&block, self.block)?;
+                if let Some(store) = self.cache.as_deref_mut() {
+                    store.cache_hashed(&block)?;
+                }
+                (block.bytes().len(), chunk)
             } else {
                 let buffered = self.cache.is_none()
                     && self
@@ -606,18 +388,20 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
                 if control(self.progress) == Control::Cancel {
                     return Err(Error::Cancelled(self.progress));
                 }
-                let bytes = if buffered {
+                let block = if buffered {
                     self.window.block()?
                 } else {
                     self.lookup.block()?
                 };
-                let chunk = self.reader.open_next(bytes, self.block)?;
+                let chunk = self.reader.open_next_hashed(&block, self.block)?;
                 if let Some(store) = self.cache.as_deref_mut() {
-                    store.cache(request.key().query, bytes)?;
+                    store.cache_hashed(&block)?;
                 }
-                let length = bytes.len();
+                let length = block.bytes().len();
                 if buffered {
-                    self.window.release()?;
+                    if let Some(reply) = self.window.release()? {
+                        self.lookup.recycle(reply);
+                    }
                 } else {
                     self.lookup.release();
                 }
@@ -692,25 +476,44 @@ impl Buffers {
     /// Caller control is observed while source, destination write or flush
     /// futures are pending. Cancellation can leave a partially written chunk
     /// or an unfinished flush; completed Progress is not a rollback receipt.
-    pub async fn download(
+    /// A bounded FULL_DATA hint is tried before any query. A mismatched hint
+    /// falls back to the original lookup.
+    pub async fn download<'hint>(
         &mut self,
-        source: EndpointSource,
-        content: Content,
+        request: DownloadRequest<impl Into<DownloadContent<'hint>>>,
         output: &mut (impl AsyncWrite + Unpin),
         cache: Option<&mut Repository>,
-        options: DownloadOptions,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<ReadFile, Error> {
-        self.prepare(content.size, options.limits)?;
-        Download::new(
+        let DownloadRequest {
             source,
-            content,
-            cache,
+            input,
             options,
-            &mut self.keys,
-            &mut self.block,
-        )?
-        .run(&mut Writer { output }, control)
-        .await
+        } = request;
+        let input = input.into();
+        let admission = options.admit(source)?;
+        self.prepare(input.content().size, options.limits)?;
+        self.download_prepared(input, output, cache, admission, control)
+            .await
+            .map(|(read, _)| read)
+    }
+
+    pub(crate) async fn download_prepared(
+        &mut self,
+        input: DownloadContent<'_>,
+        output: &mut (impl AsyncWrite + Unpin),
+        cache: Option<&mut Repository>,
+        mut admission: DownloadAdmission,
+        mut control: impl FnMut(Progress) -> Control,
+    ) -> Result<(ReadFile, TimeLimit), Error> {
+        let content = input.content();
+        admission.check()?;
+        let mut lookup = Lookup::admitted(admission)?;
+        let inline = lookup.prepare_inline(self, input, &mut control)?;
+        let mut download =
+            Download::with_lookup(lookup, content, cache, &mut self.keys, &mut self.block)?;
+        download.inline = inline;
+        let read = download.run(&mut Writer { output }, control).await?;
+        Ok((read, download.lookup.finish()))
     }
 }

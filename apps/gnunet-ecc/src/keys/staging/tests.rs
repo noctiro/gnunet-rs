@@ -13,10 +13,6 @@ impl Drop for Scratch {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions distinguish original sibling retirement from a replacement directory's untouched file"
-)]
 fn cleanup_uses_the_original_directory_after_its_path_is_replaced() -> Result<(), Failure> {
     let base = std::env::temp_dir().canonicalize()?;
     let serial = NEXT

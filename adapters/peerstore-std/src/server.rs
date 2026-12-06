@@ -1,22 +1,22 @@
 //! Caller-driven actual PEERSTORE IPC, one original immutable output per MQ.
 //! An explicitly started bounded worker owns every storage syscall. Socket poll
 //! only admits jobs/receives original completions; partial cursors survive waits.
-use crate::worker::{self, Command, Job, ResultData, Worker};
+use crate::{
+    connections::{Peers, Turn},
+    worker::{self, Command, Job, ResultData, Worker},
+};
 use gnunet_peerstore::{self as core, Request};
 use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
     credentials::UnixAccess,
-    framing::{
-        Accounting, Budget, Framed, Limits as FrameLimits, ReadStep, ReceiveLayout, ReceiveStorage,
-    },
+    framing::ReadStep,
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{MessageHeader, message_type};
 use jobs::{Effect, Jobs};
-use peers::{Peers, Turn};
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -27,12 +27,7 @@ use std::{
 };
 use tokio::time::{Duration, Instant, Sleep};
 mod jobs;
-mod peers;
 
-const STORE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
-    message_type: message_type::PEERSTORE_STORE,
-    headroom: 0,
-}]);
 /// Actual native or protocol failure, retaining the original IO cause.
 #[derive(Debug)]
 pub enum Error {
@@ -145,7 +140,7 @@ impl Default for Limits {
         Self {
             clients: 16,
             io_slice_bytes: 65535,
-            maintenance_interval: Duration::from_secs(300),
+            maintenance_interval: Duration::from_micros(crate::DEFAULT_MAINTENANCE_MICROS),
         }
     }
 }
@@ -269,18 +264,6 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
     pub fn clock(&self) -> Arc<dyn RuntimeClock> {
         self.clock.clone()
     }
-    fn framing(&self) -> FrameLimits {
-        FrameLimits {
-            frame_bytes: self.core.record_capacity(),
-            ordinary: Budget {
-                frames: 1,
-                bytes: self.core.record_capacity(),
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: self.limits.io_slice_bytes,
-        }
-    }
     /// Admit only an actual canonical accepted connection after original ACL and
     /// kernel credential checks; no handshake or peer-key permission is invented.
     pub fn admit(
@@ -305,8 +288,9 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
             drop(connection);
             return Err(ProtocolError::Closed.into());
         }
-        let io = Framed::with_receive_storage(connection, self.framing(), STORE_STORAGE)?;
-        let client = self.peers.insert(io, &mut self.core)?;
+        let client = self
+            .peers
+            .admit(connection, &mut self.core, self.limits.io_slice_bytes)?;
         self.report.accepted = self.report.accepted.saturating_add(1);
         observe(Event::Accepted(client));
         Ok(Some(client))
@@ -317,13 +301,8 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         cause: CloseCause,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<core::Loss<'id>, Error> {
-        let mut p = self
-            .peers
-            .remove(slot)
-            .ok_or(ProtocolError::StaleGeneration)?;
-        p.io.retire();
+        let loss = self.peers.retire(slot, &mut self.core)?;
         self.accept.client_closed();
-        let loss = self.core.detach(p.client)?;
         self.report.closed = self.report.closed.saturating_add(1);
         observe(Event::Closed { loss, cause });
         Ok(loss)
@@ -451,11 +430,11 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
                                 p.io.release_frame();
                                 self.report.inputs = self.report.inputs.saturating_add(1);
                                 observe(Event::Input(p.client));
-                                self.peers.clear_worker_wait(slot);
+                                self.peers.clear_storage_wait(slot);
                                 Poll::Ready(Ok(Progress::Activity))
                             }
                             Ok(Input::WaitForStorage) => {
-                                self.peers.park_for_worker(slot)?;
+                                self.peers.park_for_storage(slot)?;
                                 Poll::Pending
                             }
                             Err(ProtocolError::WouldBlock) => Poll::Pending,
@@ -532,7 +511,7 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
             self.peers.schedule_client(client);
         }
         if self.storage_available() {
-            self.peers.wake_worker_waiter();
+            self.peers.wake_storage_waiter();
         }
         if !self.peers.begin(cx.waker()) {
             return Poll::Pending;
@@ -545,7 +524,8 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         }
         // A wake can arrive after this round's snapshot; a freed job slot can
         // also leave another retained STORE eligible for the next round.
-        if self.peers.has_ready() || (self.storage_available() && self.peers.has_worker_waiters()) {
+        if self.peers.has_ready() || (self.storage_available() && self.peers.has_storage_waiters())
+        {
             cx.waker().wake_by_ref();
         }
         Poll::Pending
@@ -607,26 +587,7 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
             }
             _ => Err(ProtocolError::StaleGeneration),
         };
-        let mut result = result.map_err(Error::from);
-        if matches!(result, Err(Error::Protocol(ProtocolError::WouldBlock))) {
-            // One original frame is this MQ's declared retained-output budget.
-            // A completed scan cannot block later worker receipts globally or
-            // silently spend monitor credit: explicitly retire this full source.
-            if let Some(client) = work.effect.client() {
-                result = self
-                    .close(
-                        client,
-                        CloseCause::Fault(ProtocolError::Capacity.into()),
-                        observe,
-                    )
-                    .map(|_| ());
-                if result.is_ok() {
-                    return Ok(true);
-                }
-            } else {
-                result = Err(ProtocolError::Capacity.into());
-            }
-        }
+        let result = result.map_err(Error::from);
         let work = self.jobs.finish()?;
         if let Some(client) = work.effect.client() {
             self.peers.schedule_client(client);
@@ -779,8 +740,7 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         // An accepted no-iteration MONITOR_START owes its original SYNC
         // before any later storage completion can notify live records. Keep
         // that bounded preparation ahead of the rotating business classes.
-        // A blocked source retains the barrier; core notify faults that exact
-        // slow monitor instead of crossing it or blocking worker retirement.
+        // Credited live records queue behind the barrier while it is blocked.
         if self.shutdown != Some(ShutdownMode::Immediate) && self.core.progress()? {
             return Poll::Ready(Ok(Progress::Activity));
         }

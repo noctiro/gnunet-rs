@@ -55,9 +55,10 @@ unknown exposure and the separate call fact survive in the pending original
 `Loss`. A subsequent `close()` returns that same loss before any Cancelled cause.
 
 Owned `Audio` has borrowed byte/capacity access, no Clone/intoVec and only Send
-constituents. It can be transferred to a caller-selected device thread without
-copying its payload. Each observation retains a per-Line Arc quota lease until
-Drop; Vec capacity and count remain charged. Payload storage is erased
+constituents. Admitted audio takes the original receive allocation and can move
+to a caller-selected device thread without copying its payload. Each observation
+holds a Line quota lease until drop; allocation capacity and count remain charged.
+Payload storage is erased
 before lease return. Quota exhaustion pauses input through backpressure,
 while the write class and original whole deadline remain live. Drop takes the
 original waker under the small quota lock and wakes after unlocking; RawWaker
@@ -86,12 +87,13 @@ original report. No EOF is turned into a notification or successful hangup.
 Defaults:32 retained calls,65536 CID history entries,64 pending originals,
 65535B local frames,64344B audio,1MiB pending frame capacities,8 outstanding
 audio observations/524280B,4MiB SDK retained budget and65535B syscall quantum. Initial/write/partial timeouts are30s/10s/15s, capped by caller Bounds. Limits
-are validated before attachment; metadata is finite, payloads grow on demand. Incoming audio readiness conservatively reserves room for one complete maximum
-frame within its quota; custom byte limits need not permit all count maxima at
-once. Exhaustion is explicit, with no historical CID or live call eviction. Accounting includes table, pending-frame, framing, bound storage and
+are validated before attachment; metadata is finite, payloads grow on demand.
+Admission charges the current audio frame against both the media quota and the
+Line budget. A blocked frame stays on the original connection until a lease is
+returned. Exhaustion causes no historical CID or live call eviction. Accounting
+includes table, pending-frame, framing, bound storage and
 outstanding Audio capacities. Shared CLIENT port/clock internals, allocator/OS
 overhead and arbitrary caller copies are separate; no RSS claim is made.
 
 Tools and devices compose these owners with their selected identity, GNS and
-media sources and independent cleanup. See the central
-[implementation status](../../IMPLEMENTATION_STATUS.md) for pending qualification.
+media sources and independent cleanup.

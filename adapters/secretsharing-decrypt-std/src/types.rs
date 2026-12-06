@@ -1,11 +1,12 @@
 use gnunet_client_host::EndpointSource;
 use gnunet_consensus_client_host as consensus;
-use gnunet_pils::client::{Completion, Epoch, Identity, LossReport, OperationId};
-use gnunet_pils_host::client as pils;
+pub use gnunet_consensus_client_host::Limits as ConsensusLimits;
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey};
 use gnunet_secretsharing as math;
+use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{
-    Frame,
+    Frame, MAX_MESSAGE_SIZE, OwnedFrame, consensus as consensus_ipc,
     secretsharing::{self as ipc, IndexOrder},
 };
 use std::{fmt, sync::Arc};
@@ -15,7 +16,7 @@ use zeroize::Zeroizing;
 pub enum Error {
     /// Actual pure resource/time/protocol refusal.
     Protocol(Fault),
-    /// Original shared configuration/Clock/Resolver/PILS failure.
+    /// Original shared configuration/clock/resolver failure.
     Client(gnunet_client_host::ConnectError),
     /// Actual original CONSENSUS owner failure.
     Consensus(consensus::Error),
@@ -72,39 +73,146 @@ impl std::error::Error for Error {
         }
     }
 }
-/// Coherently frozen actual PILS/CONSENSUS endpoint selections, same Clock.
-/// There is deliberately no Clone/Debug or implicit runtime/resolver creation.
-pub struct Sources {
-    pub(crate) pils: EndpointSource,
-    pub(crate) consensus: EndpointSource,
+pub(crate) struct FixedSource {
+    pub(crate) endpoint: EndpointSource,
     pub(crate) bytes: usize,
+    pub(crate) limits: ConsensusLimits,
 }
-impl Sources {
-    /// Freeze actual selected endpoints after a coherent source snapshot.
-    pub fn new(pils: EndpointSource, consensus: EndpointSource) -> Result<Self, Error> {
-        if !Arc::ptr_eq(&pils.clock(), &consensus.clock()) {
+impl FixedSource {
+    fn new(source: &EndpointSource, limits: ConsensusLimits) -> Result<Self, Error> {
+        const PROOF_FRAME_SIZE: usize =
+            consensus_ipc::IPC_ELEMENT_PREFIX + ipc::DECRYPT_ELEMENT_BYTES;
+        if !(PROOF_FRAME_SIZE..=MAX_MESSAGE_SIZE).contains(&limits.frame_bytes)
+            || limits.queued_frames < 3
+            || limits.local_elements == 0
+            || limits.queued_bytes < limits.frame_bytes
+        {
             return Err(Fault::InvalidInput.into());
         }
-        let [pils, consensus] = EndpointSource::snapshot_all([&pils, &consensus])?;
-        let pils = pils.fixed_endpoint()?;
-        let consensus = consensus.fixed_endpoint()?;
-        let bytes = pils
+        let endpoint = source.fixed_endpoint()?;
+        let bytes = endpoint
             .fixed_endpoint_storage_bytes()?
-            .ok_or(Fault::NotReady)?
-            .checked_add(
-                consensus
-                    .fixed_endpoint_storage_bytes()?
-                    .ok_or(Fault::NotReady)?,
-            )
-            .ok_or(Fault::Overflow)?;
+            .ok_or(Fault::NotReady)?;
         Ok(Self {
-            pils,
-            consensus,
+            endpoint,
             bytes,
+            limits,
+        })
+    }
+
+    fn for_roster(&self, count: usize) -> Result<Self, Error> {
+        if consensus_ipc::join_encoded_len(count)? > self.limits.frame_bytes {
+            return Err(Fault::Capacity.into());
+        }
+        Ok(Self {
+            endpoint: self.endpoint.duplicate()?,
+            bytes: self.bytes,
+            limits: self.limits,
         })
     }
 }
-/// Explicit finite owner and child-source policy; no limit alters wire bytes.
+
+/// Configured raw peer identity, request clock and cooperative signing capability.
+pub struct Sources {
+    identity: EddsaPublicKey,
+    clock: Arc<dyn RuntimeClock>,
+    mode: Mode,
+}
+impl Sources {
+    /// Use the configured public identity for single-participant shares.
+    #[must_use]
+    pub fn local(identity: EddsaPublicKey, clock: Arc<dyn RuntimeClock>) -> Self {
+        Self {
+            identity,
+            clock,
+            mode: Mode::Local,
+        }
+    }
+
+    /// Bind the configured signer, fixed CONSENSUS endpoint and its admission
+    /// limits. All decryption work uses the endpoint's clock.
+    pub fn cooperative(
+        signer: EddsaPrivateKey,
+        endpoint: EndpointSource,
+        limits: ConsensusLimits,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            identity: signer.public_key(),
+            clock: endpoint.clock(),
+            mode: Mode::Cooperative {
+                source: FixedSource::new(&endpoint, limits)?,
+                signer: Arc::new(signer),
+            },
+        })
+    }
+}
+/// A request bound to the configured local identity and the selected roster's
+/// dependencies. It can wait for an operation permit without opening a socket.
+pub struct Prepared {
+    pub(crate) request: Request,
+    pub(crate) clock: Arc<dyn RuntimeClock>,
+    pub(crate) identity: [u8; 32],
+    pub(crate) mode: Mode,
+}
+
+pub(crate) enum Mode {
+    Local,
+    Cooperative {
+        source: FixedSource,
+        signer: Arc<EddsaPrivateKey>,
+    },
+}
+
+impl Sources {
+    /// The public key used to identify this participant in the original roster.
+    #[must_use]
+    pub const fn peer(&self) -> [u8; 32] {
+        *self.identity.as_bytes()
+    }
+
+    /// Borrow the clock shared by these endpoints and the service.
+    #[must_use]
+    pub fn clock(&self) -> &Arc<dyn RuntimeClock> {
+        &self.clock
+    }
+
+    /// Dynamic capacity retained by the configured signer and fixed endpoint.
+    pub fn retained_bytes(&self) -> Result<usize, Error> {
+        match &self.mode {
+            Mode::Local => Ok(0),
+            Mode::Cooperative { source, .. } => (size_of::<EddsaPrivateKey>()
+                + 2 * size_of::<usize>())
+            .checked_add(source.bytes)
+            .ok_or_else(|| Fault::Overflow.into()),
+        }
+    }
+
+    /// Bind the local row and select the required dependencies before admission.
+    pub fn bind(&self, request: Request) -> Result<Prepared, Error> {
+        let identity = self.peer();
+        if request.share()?.peer(request.local)? != Some(&identity) {
+            return Err(Fault::PermissionDenied.into());
+        }
+        let mode = if request.is_singleton() {
+            Mode::Local
+        } else {
+            let Mode::Cooperative { source, signer } = &self.mode else {
+                return Err(Fault::Unsupported.into());
+            };
+            Mode::Cooperative {
+                source: source.for_roster(request.count)?,
+                signer: signer.clone(),
+            }
+        };
+        Ok(Prepared {
+            request,
+            clock: self.clock.clone(),
+            identity,
+            mode,
+        })
+    }
+}
+/// Finite request and arithmetic limits shared by both decryption modes.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Original threshold arithmetic work, entropy and participant limits.
@@ -115,54 +223,26 @@ pub struct Limits {
     pub peers: usize,
     /// Conservative native reservation plus actual owner allocation capacities.
     pub retained_bytes: usize,
-    /// Actual identity/signature source limits, exactly one operation slot.
-    pub pils: pils::Limits,
-    /// Actual HELLO parse/announcement limits.
-    pub hello: gnunet_pils::HelloLimits,
-    /// One exact selected PILS source profile, no fallback.
-    pub profile: gnunet_pils::Profile,
-    /// Actual standard CONSENSUS native source limits.
-    pub consensus: consensus::Limits,
 }
 impl Default for Limits {
     fn default() -> Self {
+        let math = math::Limits::default();
         Self {
-            math: math::Limits::default(),
-            frame_bytes: 65535,
-            peers: 1024,
+            math,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            peers: ipc::MAX_DECRYPT_PARTICIPANTS.min(math.participants),
             retained_bytes: 32 << 20,
-            pils: pils::Limits {
-                pending_operations: 1,
-                ..Default::default()
-            },
-            hello: gnunet_pils::HelloLimits {
-                maximum_input_bytes: 65535,
-                maximum_address_bytes: 65535,
-                maximum_addresses: 256,
-            },
-            profile: gnunet_pils::Profile::Reference029,
-            consensus: consensus::Limits::default(),
         }
     }
 }
 impl Limits {
-    /// Reject impossible source/crypto/frame policies before creating work.
+    /// Reject impossible arithmetic and frame policies before creating work.
     pub fn validate(self) -> Result<(), Error> {
         self.math.validate()?;
-        if !(540..=65535).contains(&self.frame_bytes)
+        if !(ipc::SINGLETON_DECRYPT_FRAME_SIZE..=MAX_MESSAGE_SIZE).contains(&self.frame_bytes)
             || self.peers == 0
             || self.peers > self.math.participants
             || self.retained_bytes == 0
-            || self.pils.pending_operations != 1
-            || !(816..=65535).contains(&self.pils.frame_bytes)
-            || self.pils.io_slice_bytes == 0
-            || self.consensus.frame_bytes < 878
-            || self.consensus.queued_frames < 3
-            || self.consensus.local_elements < 1
-            || self.consensus.queued_bytes < self.consensus.frame_bytes
-            || self.hello.maximum_input_bytes < 176
-            || self.hello.maximum_address_bytes == 0
-            || self.hello.maximum_addresses == 0
         {
             return Err(Fault::InvalidInput.into());
         }
@@ -172,13 +252,13 @@ impl Limits {
 /// Exclusive zeroizing owner of one actual original781 and its private share.
 /// Shape admission does not create a qualified roster or validated share.
 pub struct Request {
-    pub(crate) bytes: Zeroizing<Vec<u8>>,
+    frame: OwnedFrame,
     pub(crate) order: IndexOrder,
     pub(crate) start: u64,
     pub(crate) deadline: u64,
-    pub(crate) cipher: [u8; 256],
     pub(crate) count: usize,
     pub(crate) local: usize,
+    threshold: u16,
 }
 impl Request {
     /// Adopt the exact complete private request; no secret/data Clone is used.
@@ -187,63 +267,93 @@ impl Request {
         order: IndexOrder,
         limits: Limits,
     ) -> Result<Self, Error> {
+        Self::from_owned_frame(OwnedFrame::from_zeroizing(bytes), order, limits)
+    }
+
+    /// Adopt an IPC receive buffer without copying the serialized share.
+    pub fn from_owned_frame(
+        frame: OwnedFrame,
+        order: IndexOrder,
+        limits: Limits,
+    ) -> Result<Self, Error> {
         limits.validate()?;
-        if bytes.len() > limits.frame_bytes || bytes.capacity() > limits.frame_bytes {
+        if frame.retained_bytes() > limits.frame_bytes {
             return Err(Fault::Capacity.into());
         }
         let ipc::Request::Decrypt {
             start,
             deadline,
-            ciphertext,
             share,
-        } = ipc::Request::decode(Frame::decode(&bytes)?)?
+            ..
+        } = ipc::Request::decode(Frame::decode(frame.bytes())?)?
         else {
             return Err(Fault::InvalidInput.into());
         };
         let count = share.len();
         let local = usize::from(share.my_peer());
+        let threshold = share.threshold();
         if count == 0
             || count > limits.peers
             || local >= count
-            || share.threshold() == 0
-            || usize::from(share.threshold()) > count
+            || threshold == 0
+            || usize::from(threshold) > count
             || start >= deadline
         {
             return Err(math::Error::Roster.into());
         }
-        let cipher = *ciphertext;
         Ok(Self {
-            bytes,
+            frame,
             order,
             start,
             deadline,
-            cipher,
             count,
             local,
+            threshold,
         })
     }
+    /// Only a sole participant has no peers to notify through CONSENSUS.
+    #[must_use]
+    pub const fn is_singleton(&self) -> bool {
+        self.count == 1
+    }
+
+    /// Original threshold, checked against the admitted share's participant count.
+    #[must_use]
+    pub const fn threshold(&self) -> u16 {
+        self.threshold
+    }
+
+    /// Original absolute GNUnet deadline, before the caller applies its cap.
+    #[must_use]
+    pub const fn deadline(&self) -> u64 {
+        self.deadline
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.frame.retained_bytes()
+    }
+
+    pub(crate) fn ciphertext(&self) -> Result<&[u8; ipc::CIPHERTEXT_BYTES], Error> {
+        Ok(self.values()?.0)
+    }
+
     pub(crate) fn share(&self) -> Result<ipc::Share<'_>, Error> {
-        let ipc::Request::Decrypt { share, .. } =
-            ipc::Request::decode(Frame::decode(&self.bytes)?)?
+        Ok(self.values()?.1)
+    }
+
+    fn values(&self) -> Result<(&[u8; ipc::CIPHERTEXT_BYTES], ipc::Share<'_>), Error> {
+        let ipc::Request::Decrypt {
+            ciphertext, share, ..
+        } = ipc::Request::decode(Frame::decode(self.frame.bytes())?)?
         else {
             return Err(Fault::Malformed.into());
         };
-        Ok(share)
+        Ok((ciphertext, share))
     }
 }
-/// Original actual PILS lost-source event, not a cancelled-operation guess.
-pub struct PilsLoss<'a> {
-    /// Original native MQ epoch.
-    pub epoch: Epoch<'a>,
-    /// Actual native cause.
-    pub cause: pils::LossCause,
-    /// Original pending-operation/feed outcome facts.
-    pub report: LossReport<'a, 1>,
-}
-/// Original operation facts. Secret results are not printable or cloneable.
-pub struct Report<'a> {
-    /// Original exact public ciphertext; never a substituted arithmetic residue.
-    pub ciphertext: [u8; 256],
+/// Facts retained from one admitted decryption.
+#[derive(Debug)]
+pub struct Report {
     /// Actual SHA512 of that original ciphertext, the fixed C Consensus session.
     pub session: [u8; 64],
     /// Original absolute request start.
@@ -254,32 +364,16 @@ pub struct Report<'a> {
     pub participants: usize,
     /// Original unchanged required threshold.
     pub threshold: usize,
-    /// Selected threshold-one local path only; verified/completed separately
-    /// record actual proof/quorum work. This is not a Consensus receipt.
+    /// The operation selected the sole-participant local path.
     pub local_threshold_one: bool,
     /// First actual entropy-provider failure, independent of the pure refusal.
     pub entropy_error: Option<getrandom::Error>,
     /// Explicit caller close was requested, not inferred from an error/EOF.
     pub cancelled: bool,
-    /// A signing operation lacked an actual result when its source retired;
-    /// partial/exposure details unavailable through PILS are not guessed Unsent.
-    pub signature_result_unknown: bool,
-    /// First real local identity used for this original share.
-    pub identity: Option<Identity<'a>>,
-    /// Original actual signing operation, independent of local write/receipt.
-    pub signature_operation: Option<OperationId<'a>>,
-    /// Actual signing frame whole-written, not a signature result.
-    pub signature_written: bool,
-    /// Actual original owned PILS completion, with signer/announcement metadata.
-    pub signature_completion: Option<Completion<'a>>,
-    /// Original independently observed PILS loss.
-    pub pils_loss: Option<PilsLoss<'a>>,
-    /// Actual pre-attachment retry error, never substituted for completion.
-    pub pils_retry: Option<std::io::Error>,
-    /// Actual IDs retired by physical PILS close.
-    pub pils_retired: [Option<OperationId<'a>>; 1],
-    /// Actual post-close local no-pending/no-output state.
-    pub pils_idle: bool,
+    /// Configured raw peer identity checked against this share's local participant.
+    pub identity: [u8; 32],
+    /// The local signer produced the purpose-23 contribution.
+    pub signed: bool,
     /// Original whole local contribution write receipt, never a peer ACK.
     pub contribution: Option<consensus::Receipt>,
     /// Actual original whole CONCLUDE local write.
@@ -290,35 +384,27 @@ pub struct Report<'a> {
     pub consensus_loss: Option<consensus::Loss>,
     /// Actual initial native retry error.
     pub consensus_retry: Option<std::io::Error>,
-    /// Distinct actual verified original-peer partials, including own proof.
+    /// Distinct verified cooperative partials, including the local proof.
     pub verified: usize,
     /// Rejected invalid/duplicate/unrelated partial elements; no negative proof
     /// is synthesized from resource/entropy/source failure.
     pub rejected: u64,
-    /// Real completed CombineJob result was returned exactly once.
-    pub completed: bool,
+    /// Terminal protocol decision, absent after cancellation or a source error.
+    pub conclusion: Option<Conclusion>,
 }
-impl Default for Report<'_> {
-    fn default() -> Self {
+impl Report {
+    pub(crate) fn new(request: &Request, session: [u8; 64], identity: [u8; 32]) -> Self {
         Self {
-            ciphertext: [0; 256],
-            session: [0; 64],
-            start: 0,
-            deadline: 0,
-            participants: 0,
-            threshold: 0,
-            local_threshold_one: false,
+            session,
+            start: request.start,
+            deadline: request.deadline,
+            participants: request.count,
+            threshold: usize::from(request.threshold()),
+            local_threshold_one: request.is_singleton(),
             entropy_error: None,
             cancelled: false,
-            signature_result_unknown: false,
-            identity: None,
-            signature_operation: None,
-            signature_written: false,
-            signature_completion: None,
-            pils_loss: None,
-            pils_retry: None,
-            pils_retired: [None],
-            pils_idle: false,
+            identity,
+            signed: false,
             contribution: None,
             conclude_written: false,
             consensus_done: false,
@@ -326,11 +412,52 @@ impl Default for Report<'_> {
             consensus_retry: None,
             verified: 0,
             rejected: 0,
-            completed: false,
+            conclusion: None,
         }
     }
 }
-/// One finite actual owner step. Only Done contains a real plaintext owner.
+/// Nonsecret terminal decision retained after the owner releases private data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Conclusion {
+    /// The local share or cooperative quorum matched the group public key.
+    Decrypted,
+    /// CONSENSUS concluded with fewer verified participants than required.
+    InsufficientQuorum,
+}
+
+/// Result of a completed local or cooperative decryption request.
+pub enum Outcome {
+    /// The plaintext recovered from a verified share or quorum.
+    Decrypted(math::Plaintext),
+    /// The original CONSENSUS round finished without a verified quorum.
+    InsufficientQuorum,
+}
+
+impl Outcome {
+    /// The decision that can be reported without retaining any plaintext.
+    #[must_use]
+    pub const fn conclusion(&self) -> Conclusion {
+        match self {
+            Self::Decrypted(_) => Conclusion::Decrypted,
+            Self::InsufficientQuorum => Conclusion::InsufficientQuorum,
+        }
+    }
+
+    /// Write the official 782 response, zeroing the unused plaintext on failure.
+    pub fn encode_response(&self, output: &mut [u8]) -> Result<usize, Fault> {
+        let (success, bytes) = match self {
+            Self::Decrypted(plaintext) => (1, plaintext.to_bytes()),
+            Self::InsufficientQuorum => (0, Zeroizing::new([0; ipc::FIELD_BYTES])),
+        };
+        ipc::Response::DecryptDone {
+            success,
+            plaintext: &bytes,
+        }
+        .encode(output)
+    }
+}
+
+/// One finite owner step, including the terminal result of a completed request.
 pub enum Progress {
     /// Finite real CPU/source scheduling, never wire or business success.
     Activity,
@@ -345,7 +472,6 @@ pub enum Progress {
     ContributionWritten,
     /// Actual original525 was observed; combination can now begin.
     ConsensusDone,
-    /// Real original quorum/association/Combine completed; owned secret erases
-    /// on Drop and is not a service782/784 write receipt.
-    Done(math::Plaintext),
+    /// Terminal decision after source retirement, before the response is written.
+    Done(Outcome),
 }

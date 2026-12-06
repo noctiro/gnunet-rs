@@ -116,10 +116,6 @@ impl<'a> Scope<'a> {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure allocation identity assertions with checked counter setup"
-    )]
     fn reconstructed_scopes_cannot_adopt_old_tokens() -> Result<(), Error> {
         let instance = Instance::new();
         let mut first = Scope::new(&instance)?;

@@ -3,7 +3,7 @@ use super::{Diagnostics, Failure, complete};
 use gnunet_program_host::{
     logging::Logger,
     policy::Level,
-    program::Environment,
+    program::{Environment, PreparationIo},
     service::{self, Preparation},
     shared_clock::SharedClock,
 };
@@ -37,16 +37,13 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
     let notice = captured.control_notice;
     let parent_control = captured.parent_control;
     let clock = SharedClock::native(256)?;
-    let mut logger = Logger::new(b"resolver", std::process::id(), true)?;
+    let mut logger = Logger::new(startup::SECTION, std::process::id(), true)?;
     let selected = match service::prepare(
-        b"resolver",
+        startup::SECTION,
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -95,7 +92,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         let config = startup::configuration(selected.configuration())?;
         clock.testing_skew(&config)?;
         let unix = startup::unix_access(&config)?;
-        let user = configured_user(&config, b"resolver")?
+        let user = configured_user(&config, startup::SECTION)?
             .map(|name| resolve_user(&name))
             .transpose()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -107,7 +104,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             let _entered = runtime.enter();
             gnunet_service_runtime::BoundListeners::prepare_before_identity(
                 &config,
-                b"resolver",
+                startup::SECTION,
                 activation,
             )?
         };
@@ -139,7 +136,11 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 termination.poll_stop(cx)
             });
             let report = startup::serve_standalone(
-                &config, bound, Arc::new(clock.clone()),
+                startup::ListeningSettings {
+                    config: &config,
+                    listeners: bound,
+                    clock: Arc::new(clock.clone()),
+                },
                 |diagnostic| diagnostics.machine_input(diagnostic),
                 |bound| std::future::ready(diagnostics.ready(bound).and_then(|()| child.ready())),
                 shutdown,

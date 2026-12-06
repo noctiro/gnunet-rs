@@ -1,26 +1,22 @@
 //! Real local signatures through the independent SERVICE work and history pools.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert public work custody and history commit outcomes"
-)]
 
-use gnunet_crypto::eddsa::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_identity::SecretKey;
 #[cfg(feature = "alloc")]
 use gnunet_messenger_core::Mode;
 use gnunet_messenger_core::{
-    Binding, BorrowedBytes, ByteSlot, CommittedArchive, ContactCell, Core, EpochAliasCell,
-    EpochCell, EpochMemberCell, Error, EventCell, Hash, HistoryCell, HistoryMaintenanceCell,
-    HistoryNodeCell, HistorySlotCell, Instance, Limits, MissingCell, OperationCell, OperationPhase,
-    OriginalLayout, OriginalPool, OriginalPoolInstance, OriginalSigner, OriginalSlot, ReceiveMeta,
-    Room, RoomHistoryStorage, RoomPeerCell, RoomQueueStorage, RoomTableStorage, SensitiveBuffer,
-    ServiceBuffers, ServiceRoomStorage, ServiceSignWork, ServiceTables, SessionCell, SourceCell,
-    SourceRole, SubscriptionCell,
+    Binding, CommittedArchive, ContactCell, Core, EpochAliasCell, EpochCell, EpochMemberCell,
+    Error, EventCell, Hash, HistoryCell, HistoryMaintenanceCell, HistoryNodeCell, HistorySlotCell,
+    Instance, Limits, MissingCell, OperationCell, OperationPhase, OriginalLayout, OriginalPool,
+    OriginalPoolInstance, OriginalSigner, OriginalSlot, ReceiveMeta, Room, RoomHistoryStorage,
+    RoomPeerCell, RoomQueueStorage, RoomTableStorage, SensitiveBuffer, ServiceBuffers,
+    ServiceRoomStorage, ServiceTables, SessionCell, SourceCell, SourceRole, SubscriptionCell,
     archive::ArchiveGraphCell,
-    crypto::signature::{SigningHeader, encode_signed_peer},
+    crypto::signature::{SigningHeader, sign_digest},
     wire::{
-        self, SensitiveBytes,
+        self,
         body::{Body, Text},
+        envelope::{Kind, Signature},
         padding,
         profile::Profile,
     },
@@ -45,25 +41,40 @@ const OPERATIONS: usize = 2;
 const MISSING: usize = 1;
 const ALIASES: usize = 4 * MESSAGES;
 
-fn sign<'id>(
-    key: &EddsaPrivateKey,
-    draft: ServiceSignWork<'id, BorrowedBytes<'_, '_>>,
-    output: &mut [u8],
-) -> Result<(Binding<'id>, usize), Error> {
-    let len = encode_signed_peer(
+fn signing_key(seed: u8) -> Result<SecretKey, Error> {
+    let mut bytes = Zeroizing::new([seed; 36]);
+    bytes[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
+    Ok(SecretKey::from_serialized(&bytes[..])?)
+}
+
+fn expected_peer(
+    key: &SecretKey,
+    peer: &[u8; 32],
+    now: u64,
+) -> Result<SensitiveBuffer<FRAME_BYTES>, Error> {
+    let mut bytes = SensitiveBuffer::new();
+    bytes.encode_signed(
         key,
         SigningHeader {
-            timestamp: AbsoluteTime::from_micros(draft.timestamp),
-            sender_id: &draft.sender,
-            previous: &draft.previous,
+            timestamp: AbsoluteTime::from_micros(now),
+            sender_id: peer,
+            previous: &[0; 64],
         },
-        draft.kind,
-        SensitiveBytes::new(draft.body.expose()),
+        Body::Peer { peer },
         PROFILE,
         padding::Encode::Absent,
-        output,
     )?;
-    Ok((draft.binding, len))
+    Ok(bytes)
+}
+
+fn complete<'id, const N: usize>(
+    core: &mut Core<'id, N>,
+    binding: Binding<'id>,
+    key: &SecretKey,
+    now: u64,
+) -> Result<(), Error> {
+    let tagged = sign_digest(key, binding.message())?;
+    core.complete_signature(binding, Signature::new(&tagged)?, now)
 }
 
 struct Arena {
@@ -242,29 +253,25 @@ fn signed_work_survives_history_backpressure_and_reuses_the_work_slot() -> Resul
     let mut instance = Instance::new();
     let mut arena = Arena::new();
     let mut core = Core::with_service_buffers(&mut instance, limits(), PROFILE, arena.buffers())?;
-    let key = EddsaPrivateKey::from_seed([7; 32]);
-    let peer = *key.public_key().as_bytes();
+    let key = signing_key(7)?;
+    let peer = key.public_key()?[4..]
+        .try_into()
+        .map_err(|_| Fault::Malformed)?;
     let before_signer = core.charged_bytes();
     core.configure_local_peer(peer)?;
     assert_eq!(core.charged_bytes(), before_signer);
     let role = SourceRole::ServiceSigner(peer);
     let body = Body::Peer { peer: &peer };
     let padding = padding::Decode::Absent;
-    let mut draft_bytes = [0; 32];
-    let output = ByteSlot::new(&mut draft_bytes);
-
     let blocking_room = core.room([1; 64], None)?;
     let blocker = core.attach_source(blocking_room, role, padding, None)?;
     core.prepare_peer(blocker, peer, body, 10, 100)?;
-    let mut blocking_frame = Zeroizing::new([0; FRAME_BYTES]);
-    let (blocking_binding, len) = sign(
-        &key,
-        core.take_service_signing_work_into(blocking_room, &output)?
-            .ok_or(Fault::NotReady)?,
-        &mut blocking_frame[..],
-    )?;
-    let blocking_frame = &blocking_frame[..len];
-    core.complete_signature_from(blocking_binding, blocking_frame, padding, 11)?;
+    let blocking_frame = expected_peer(&key, &peer, 10)?;
+    let blocking_binding = core
+        .take_service_signing_work(blocking_room)?
+        .ok_or(Fault::NotReady)?
+        .binding;
+    complete(&mut core, blocking_binding, &key, 11)?;
     let blocking_hash = core.service_commit_signature(blocking_binding, 11)?;
     core.retire_operation(blocking_binding.operation())?;
     while core.pop_event().is_some() {}
@@ -287,25 +294,25 @@ fn signed_work_survives_history_backpressure_and_reuses_the_work_slot() -> Resul
     let room = core.room([2; 64], None)?;
     let signer = core.attach_source(room, role, padding, None)?;
     let operation = core.prepare_peer(signer, peer, body, 20, 100)?;
-    let mut short_bytes = [0; 31];
-    let short = ByteSlot::new(&mut short_bytes);
     let draft_charge = core.charged_bytes();
-    assert!(matches!(
-        core.take_service_signing_work_into(room, &short),
-        Err(Error::Protocol(Fault::Capacity))
-    ));
-    assert_eq!(core.operation_phase(operation)?, OperationPhase::Prepared);
-    assert_eq!(core.charged_bytes(), draft_charge);
-    let mut original = Zeroizing::new([0; FRAME_BYTES]);
-    let (binding, len) = sign(
-        &key,
-        core.take_service_signing_work_into(room, &output)?
-            .ok_or(Fault::NotReady)?,
-        &mut original[..],
-    )?;
-    let original = &original[..len];
+    let draft = core
+        .take_service_signing_work(room)?
+        .ok_or(Fault::NotReady)?;
+    let binding = draft.binding;
     assert_eq!(binding.operation(), operation);
-    core.complete_signature_from(binding, original, padding, 21)?;
+    assert_eq!(draft.kind, Kind::PEER);
+    assert_eq!(draft.sender, peer);
+    assert_eq!(draft.public, key.public_key()?);
+    assert_eq!(core.operation_phase(operation)?, OperationPhase::Taken);
+    assert_eq!(core.charged_bytes(), draft_charge);
+    assert_eq!(
+        core.prepare_peer(signer, peer, body, 21, 100),
+        Err(Fault::Capacity.into()),
+        "the taken draft owns the only work slot"
+    );
+    let original = expected_peer(&key, &peer, 20)?;
+    complete(&mut core, binding, &key, 21)?;
+    assert_eq!(core.charged_bytes(), draft_charge);
     while core.pop_event().is_some() {}
 
     let wire_charge = core.charged_bytes();
@@ -327,7 +334,9 @@ fn signed_work_survives_history_backpressure_and_reuses_the_work_slot() -> Resul
         core.message(room, binding.message()),
         Err(Error::Protocol(Fault::NotFound))
     ));
-    assert!(core.message(blocking_room, &blocking_hash)?.original() == Some(blocking_frame));
+    assert!(
+        core.message(blocking_room, &blocking_hash)?.original() == Some(blocking_frame.expose())
+    );
     assert_eq!(
         core.prepare_peer(signer, peer, body, 22, 100),
         Err(Fault::Capacity.into()),
@@ -354,7 +363,7 @@ fn signed_work_survives_history_backpressure_and_reuses_the_work_slot() -> Resul
         "commit transfers one frame charge"
     );
     let stored = core.message(room, &hash)?;
-    assert!(stored.original() == Some(original));
+    assert!(stored.original() == Some(original.expose()));
     assert_eq!(stored.original_signer(), Some(OriginalSigner::Peer(peer)));
 
     core.retire_operation(operation)?;
@@ -363,7 +372,21 @@ fn signed_work_survives_history_backpressure_and_reuses_the_work_slot() -> Resul
         before_commit,
         "retirement must not release history bytes"
     );
-    core.prepare_peer(signer, peer, body, 24, 100)?;
+    while core.pop_event().is_some() {}
+    let discarded = core.prepare_peer(signer, peer, body, 24, 100)?;
+    assert!(core.charged_bytes() > before_commit);
+    let failed = core
+        .take_service_signing_work(room)?
+        .ok_or(Fault::NotReady)?;
+    assert_eq!(failed.binding.operation(), discarded);
+    core.provider_failed(failed.binding, Fault::Unavailable.into())?;
+    core.retire_operation(discarded)?;
+    assert_eq!(core.charged_bytes(), before_commit);
+    assert_eq!(
+        core.retire_operation(discarded),
+        Err(Fault::StaleGeneration.into())
+    );
+    core.prepare_peer(signer, peer, body, 25, 100)?;
     Ok(())
 }
 
@@ -444,9 +467,7 @@ fn receive_join_and_name<'id, const N: usize>(
 #[test]
 fn signed_epoch_members_and_name_roundtrip() -> Result<(), Error> {
     const ARCHIVE_BYTES: usize = 4096;
-    let mut secret = Zeroizing::new([3; 36]);
-    secret[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
-    let key = SecretKey::from_serialized(&secret[..])?;
+    let key = signing_key(3)?;
     let peer = *EddsaPrivateKey::from_seed([4; 32]).public_key().as_bytes();
     let mut fixed_image = Zeroizing::new([0; ARCHIVE_BYTES]);
     let mut instance = Instance::new();
@@ -504,8 +525,10 @@ fn signed_epoch_members_and_name_roundtrip() -> Result<(), Error> {
 #[test]
 fn heap_archive_restores_signer_history_without_restoring_a_live_signer() -> Result<(), Error> {
     let mut heap_instance = Instance::new();
-    let original_key = EddsaPrivateKey::from_seed([1; 32]);
-    let original_peer = *original_key.public_key().as_bytes();
+    let original_key = signing_key(1)?;
+    let original_peer = original_key.public_key()?[4..]
+        .try_into()
+        .map_err(|_| Fault::Malformed)?;
     let current_peer = *EddsaPrivateKey::from_seed([2; 32]).public_key().as_bytes();
     let mut heap_core = Core::new(&mut heap_instance, Mode::Service, limits(), PROFILE)?;
     heap_core.configure_local_peer(original_peer)?;
@@ -527,16 +550,12 @@ fn heap_archive_restores_signer_history_without_restoring_a_live_signer() -> Res
         10,
         100,
     )?;
-    let mut body = [0; 32];
-    let mut frame = Zeroizing::new([0; FRAME_BYTES]);
-    let (binding, len) = sign(
-        &original_key,
-        heap_core
-            .take_service_signing_work_into(room, &ByteSlot::new(&mut body))?
-            .ok_or(Fault::NotReady)?,
-        &mut frame[..],
-    )?;
-    heap_core.complete_signature_from(binding, &frame[..len], padding, 11)?;
+    let frame = expected_peer(&original_key, &original_peer, 10)?;
+    let binding = heap_core
+        .take_service_signing_work(room)?
+        .ok_or(Fault::NotReady)?
+        .binding;
+    complete(&mut heap_core, binding, &original_key, 11)?;
     let hash = heap_core.service_commit_signature(binding, 11)?;
     heap_core.retire_operation(binding.operation())?;
     while heap_core.pop_event().is_some() {}
@@ -567,7 +586,7 @@ fn heap_archive_restores_signer_history_without_restoring_a_live_signer() -> Res
     assert!(core.pop_event().is_none());
     let room = core.room(room_key, None)?;
     assert_eq!(core.service_message_epoch(room, &hash)?, [0; 64]);
-    assert!(core.message(room, &hash)?.original() == Some(&frame[..len]));
+    assert!(core.message(room, &hash)?.original() == Some(frame.expose()));
     assert!(matches!(
         core.attach_source(
             room,

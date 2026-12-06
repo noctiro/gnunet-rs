@@ -1,15 +1,14 @@
 //! Native Windows bootstrap around the shared DATASTORE worker and service loop.
 use super::{Failure, aggregate, complete, foreground, reporting, settings};
-use gnunet_datastore_host::backend::Store;
 use gnunet_program_host::{
     logging::Logger,
-    program::Environment,
+    program::{Environment, PreparationIo},
     service::{self, Preparation},
     shared_clock::SharedClock,
 };
-use gnunet_service_runtime::{Activation, BoundListeners, private_parents};
+use gnunet_service_runtime::{Activation, BoundListeners};
 use gnunet_service_startup::{ParentRole, ReadyStatus};
-use std::{io, process::ExitCode, sync::Arc};
+use std::{process::ExitCode, sync::Arc};
 
 pub(super) fn run() -> Result<ExitCode, Failure> {
     #[expect(
@@ -25,10 +24,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -89,11 +85,11 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 runtime.block_on(BoundListeners::bind_configured(
                     &config,
                     b"datastore",
-                    settings.access.into(),
+                    settings.service.access.into(),
                 ))?
             } else {
                 let _entered = runtime.enter();
-                BoundListeners::from_activation_with_access(activation, settings.access)?
+                BoundListeners::from_activation_with_access(activation, settings.service.access)?
             };
             for error in bound.failures() {
                 reports.warning(
@@ -102,15 +98,11 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 );
             }
             reports.startup_check()?;
-            private_parents(&settings.directory)?;
-            let backend = Store::open(&settings.directory, settings.backend)?;
-            reports.startup_check()?;
             runtime.block_on(foreground::run(
                 foreground::Inputs {
                     bound: &bound,
                     parent,
-                    backend,
-                    settings: &settings,
+                    settings,
                     clock: Arc::new(clock.clone()),
                     reports: &reports,
                 },
@@ -130,15 +122,6 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             .collect();
         aggregate(result, cleanup)
     };
-    let result = if result.is_err()
-        && let Some(writer) = ready.as_mut().filter(|writer| writer.intent().is_none())
-    {
-        match runtime.block_on(writer.signal(ReadyStatus::InitializationFailed)) {
-            Ok(_) => result,
-            Err(error) => aggregate(result, vec![Box::new(error)]),
-        }
-    } else {
-        result
-    };
+    let result = runtime.block_on(service::finish_startup(result, ready));
     complete(result, &mut logger, &clock)
 }

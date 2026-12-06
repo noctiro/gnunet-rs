@@ -9,6 +9,17 @@ use zeroize::Zeroizing;
 const CONFIG_BYTES: usize = 4096;
 const ORIGINS: usize = 64;
 
+#[cfg(feature = "oidc")]
+pub(crate) fn validate_http_origin(value: &[u8]) -> Result<(), Fault> {
+    match Origin::parse(value)? {
+        Origin::Tuple {
+            scheme: b"http" | b"https",
+            ..
+        } => Ok(()),
+        _ => Err(Fault::Malformed),
+    }
+}
+
 /// One immutable CORS policy. Construct it before admitting HTTP connections.
 /// Configuration is bounded to4096 bytes and64 comma-separated origin entries.
 pub struct Cors {

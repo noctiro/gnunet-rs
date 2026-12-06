@@ -1,10 +1,12 @@
 //! The original snapshot writer owns staging, verification and retirement.
 
 use super::{ObjectId, ObjectName, Record, SnapshotCut};
-use crate::backend::{Body, Committed, DirectorySync, Failure, HeldFile, Store, failure, os};
-use gnunet_crypto::{Hash512State, hash512_parts};
+use crate::backend::{
+    Body, Committed, DirectoryBarrier, DirectorySync, Failure, HeldFile, Store, failure, os,
+};
 use gnunet_native::filesystem::{private_data_file_info, publication};
 use gnunet_types::Error;
+use sha2::{Digest, Sha512};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -51,7 +53,7 @@ impl Store {
         bytes.resize(length, 0);
         self.check_object(record, |file| {
             file.read_exact(&mut bytes)?;
-            Ok(hash512_parts(&[&bytes]))
+            Ok(Sha512::digest(&bytes[..]).into())
         })?;
         self.fence()?;
         Ok(bytes)
@@ -80,15 +82,16 @@ impl Store {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
+        let generation = self.generation();
         let Some(selection) = &mut self.selection else {
             if cut.object.is_some() {
                 return Err(failure("object-selection-disabled", Error::InvalidInput, None).into());
             }
             return self
-                .commit_image(expected, cut.checkpoint, false)
+                .commit_image(expected, cut.checkpoint, DirectoryBarrier::Observe)
                 .map(|receipt| (receipt, None));
         };
-        if expected != self.generation || cut.checkpoint.len() > selection.checkpoint_bytes {
+        if expected != generation || cut.checkpoint.len() > selection.checkpoint_bytes {
             return Err(failure("commit-precondition", Error::InvalidInput, None).into());
         }
         let needs_barrier = cut.object.is_some() || !selection.records.is_empty();
@@ -119,7 +122,7 @@ impl Store {
             Some(Record {
                 name: ObjectName(id),
                 len,
-                digest: hash512_parts(&[&edit.bytes]),
+                digest: Sha512::digest(&edit.bytes[..]).into(),
             })
         } else {
             None
@@ -153,7 +156,12 @@ impl Store {
 
         // Keep staged and prior objects after any failed root attempt. Recovery
         // chooses the actual root before removing files from either generation.
-        let receipt = self.commit_image(expected, root, needs_barrier)?;
+        let barrier = if needs_barrier {
+            DirectoryBarrier::Require
+        } else {
+            DirectoryBarrier::Observe
+        };
+        let receipt = self.commit_image(expected, root, barrier)?;
         let selection = self
             .selection
             .as_mut()
@@ -180,7 +188,7 @@ impl Store {
             self.check_object(record, |file| hash_file(file, record.len))?;
         }
         self.fence()?;
-        if self.generation != 0 && directory_sync == DirectorySync::Synchronized {
+        if self.generation() != 0 && directory_sync == DirectorySync::Synchronized {
             for entry in self.dir.entries().map_err(|e| os("enumerate-objects", e))? {
                 let name = entry.map_err(|e| os("enumerate-objects", e))?;
                 if let Some(id) = ObjectName::parse(&name)
@@ -298,7 +306,7 @@ impl Store {
 }
 
 fn hash_file(file: &mut File, mut length: u32) -> io::Result<[u8; 64]> {
-    let mut hash = Hash512State::new();
+    let mut hash = Sha512::new();
     let mut buffer = Zeroizing::new([0; 8192]);
     while length != 0 {
         let count = length.min(buffer.len() as u32);
@@ -307,5 +315,5 @@ fn hash_file(file: &mut File, mut length: u32) -> io::Result<[u8; 64]> {
         hash.update(bytes);
         length -= count;
     }
-    Ok(hash.finish())
+    Ok(hash.finalize().into())
 }

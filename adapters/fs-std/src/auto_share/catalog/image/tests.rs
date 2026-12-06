@@ -1,8 +1,4 @@
 //! Real held-file mutations and anchored name checks, without a race fixture.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native file assertions preserve fallible setup and observation errors"
-)]
 use super::*;
 use std::{
     fs,

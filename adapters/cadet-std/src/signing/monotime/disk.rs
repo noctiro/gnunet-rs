@@ -1,6 +1,6 @@
 //! Fixed-size Rust monotime state, one actual writer lock and atomic durability.
 use super::{Lease, Range};
-use gnunet_crypto::hash256;
+use gnunet_hash::hash256;
 mod files;
 use super::DirectorySync;
 use files::Files;

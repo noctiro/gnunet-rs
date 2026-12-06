@@ -14,7 +14,7 @@ use gnunet_set::{
 };
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{
-    MessageHeader,
+    FrameBuffer, MessageHeader,
     set::{ClientRequest, PeerMessage},
 };
 use std::{
@@ -106,8 +106,7 @@ impl Channel<'_> {
 struct Send<'id> {
     id: EffectId<'id>,
     channel: cadet::Channel<'id>,
-    frame: OwnedFrame,
-    charge: usize,
+    frame: FrameBuffer,
 }
 struct Closing<'id> {
     id: EffectId<'id>,

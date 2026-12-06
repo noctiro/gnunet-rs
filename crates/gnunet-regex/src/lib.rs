@@ -14,7 +14,7 @@ pub type Hash = [u8; 64];
 /// Hash exact proof bytes; there is no NUL or regular-expression normalization.
 #[must_use]
 pub fn proof_key(proof: &[u8]) -> Hash {
-    gnunet_crypto::hash512(proof)
+    gnunet_hash::hash512(proof)
 }
 /// Hash the first min(length,24) raw bytes. The returned consumption is bytes.
 /// C-string callers must provide bytes before the first NUL explicitly.

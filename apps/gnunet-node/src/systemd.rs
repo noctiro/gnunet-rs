@@ -66,10 +66,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert the exact datagrams and accepted address forms"
-    )]
     fn sends_lifecycle_notifications_to_the_original_socket() -> io::Result<()> {
         let name = format!("@gnunet-node-notify-{}", std::process::id());
         let address = manager_address(OsStr::new(&name))?;

@@ -1,7 +1,7 @@
 //! App-owned route settings with one reactor-owned duplicate of a raw IP descriptor.
 use super::{
     CloseOutcome, PacketCompletion, PacketOutcome, PacketRequest, Provider, ReadBuffer, ReadPacket,
-    RequestId, RouteCompletion, RouteOutcome, RouteReceipt, RouteRequest,
+    RequestId, RouteCompletion, RouteOutcome, RouteReceipt, RouteRequest, RouteSettlement,
 };
 use gnunet_service_runtime::readiness::RegisteredIo;
 use gnunet_vpn::RouteAction;
@@ -77,12 +77,20 @@ impl Controller {
         }
     }
 
+    /// Check the original route claim immediately before native submission.
+    ///
+    /// # Errors
+    /// Returns an error for an expired, cancelled, fenced or unmatched claim.
+    pub fn check_submission(&self, id: RequestId) -> io::Result<()> {
+        self.0.check_submission(id)
+    }
+
     /// Record actual installation and borrow the exact nonblocking descriptor.
     /// The provider duplicates it with close-on-exec before this call returns.
     /// Leave nonblocking enabled and delegate all packet I/O on that original
     /// open file description to the coordinator while the provider owns it.
-    /// A canceled installation can settle its route claim without a new fd.
-    pub fn installed(&self, id: RequestId, fd: BorrowedFd<'_>) -> io::Result<()> {
+    /// A retired installation settles its route claim without retaining the fd.
+    pub fn installed(&self, id: RequestId, fd: BorrowedFd<'_>) -> io::Result<RouteSettlement> {
         self.0.finish_route(id, |request, retain| {
             if request.action != RouteAction::Install {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -100,7 +108,7 @@ impl Controller {
     }
 
     /// Settle an original failure or removal at the actual platform boundary.
-    pub fn complete_route(&self, result: RouteCompletion) -> io::Result<()> {
+    pub fn complete_route(&self, result: RouteCompletion) -> io::Result<RouteSettlement> {
         if matches!(result.outcome, RouteOutcome::Installed) {
             return Err(io::ErrorKind::InvalidInput.into());
         }

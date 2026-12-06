@@ -1,10 +1,6 @@
 //! Official weak presence observations over actual caller-owned local endpoints.
 #![cfg(any(unix, windows))]
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify externally observable native presence and no-wake behavior"
-)]
 use gnunet_client_host::presence::{ServicePresence, test};
 use gnunet_config::Configuration;
 use socket2::{Domain, SockAddr, Socket, Type};

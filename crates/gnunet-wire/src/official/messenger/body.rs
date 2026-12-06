@@ -1,9 +1,21 @@
 //! Exact active28-kind body grammar, following actual encode/decode switches.
 //! Borrowed fields are unverified; no secret is parsed into a key provider.
-use super::{PublicKey, SensitiveBytes, envelope::Kind, keys::HpkePublicKey, profile::Profile};
+use super::{
+    PublicKey, SensitiveBytes,
+    envelope::Kind,
+    keys::HpkePublicKey,
+    profile::{FILE_HASH_LEN, Profile},
+};
 use crate::official::RelativeTime;
 use core::fmt;
 use gnunet_types::Error;
+
+/// SECRET's identifier, XChaCha20 nonce and Poly1305 tag before ciphertext.
+pub const SECRET_PREFIX_LEN: usize = 32 + 24 + 16;
+
+/// Two epoch hashes and the previous message hash in a MERGE body.
+pub(super) const MERGE_LEN: usize = 3 * 64;
+
 /// C-string semantics without a wire terminator. Canonical producers omit NUL;
 /// decoding preserves tolerated interior-NUL suffixes to avoid rewriting signed
 /// bytes. Only content() applies the reference consumer's first-NUL semantics.
@@ -122,7 +134,7 @@ pub enum Body<'a> {
     /// Actual FILE body.
     File {
         /// Original hash, in actual producer field order.
-        hash: &'a [u8; 64],
+        hash: &'a [u8; FILE_HASH_LEN],
         /// Original name, in actual producer field order.
         name: SensitiveBytes<'a>,
         /// Original uri, in actual producer field order.
@@ -489,7 +501,7 @@ impl<'a> Body<'a> {
     /// Exact serialized body length, validating caller NAME_MAX profile and
     /// FILE array width. All actual bodies share the original u16 size domain.
     pub fn encoded_len(self, profile: Profile) -> Result<usize, Error> {
-        profile.validate()?;
+        let file_prefix_len = profile.file_prefix_len()?;
         let mut len = 0usize;
         match self {
             Self::Info { version: _ } => {
@@ -533,9 +545,7 @@ impl<'a> Body<'a> {
                 second_epoch: _,
                 previous: _,
             } => {
-                len = len.checked_add(64).ok_or(Error::Overflow)?;
-                len = len.checked_add(64).ok_or(Error::Overflow)?;
-                len = len.checked_add(64).ok_or(Error::Overflow)?;
+                len = len.checked_add(MERGE_LEN).ok_or(Error::Overflow)?;
             }
             Self::Request { hash: _ } => {
                 len = len.checked_add(64).ok_or(Error::Overflow)?;
@@ -556,10 +566,7 @@ impl<'a> Body<'a> {
                 if name.len() != profile.file_name_bytes {
                     return Err(Error::InvalidInput);
                 }
-                len = len.checked_add(64).ok_or(Error::Overflow)?;
-                len = len
-                    .checked_add(profile.file_name_bytes)
-                    .ok_or(Error::Overflow)?;
+                len = len.checked_add(file_prefix_len).ok_or(Error::Overflow)?;
                 len = len
                     .checked_add(uri.encoded().len())
                     .ok_or(Error::Overflow)?;
@@ -630,9 +637,7 @@ impl<'a> Body<'a> {
                 mac: _,
                 data,
             } => {
-                len = len.checked_add(32).ok_or(Error::Overflow)?;
-                len = len.checked_add(24).ok_or(Error::Overflow)?;
-                len = len.checked_add(16).ok_or(Error::Overflow)?;
+                len = len.checked_add(SECRET_PREFIX_LEN).ok_or(Error::Overflow)?;
                 len = len.checked_add(data.len()).ok_or(Error::Overflow)?;
             }
             Self::Appeal {

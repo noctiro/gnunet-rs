@@ -1,9 +1,5 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Focused reconciliation and lifecycle models assert original provenance and results"
-)]
 use super::*;
-use gnunet_crypto::Entropy;
+use gnunet_types::Entropy;
 use gnunet_wire::official::seti as wire;
 
 struct Random(u32);

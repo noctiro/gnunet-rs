@@ -5,6 +5,10 @@ use crate::{
     options::Options,
     state::{Action, Kind, State},
 };
+use gnunet_arm_client_host::{
+    ChildRegistry, ClientHost, Clock, LaunchLimits, Limits, LocalLauncher, MonitorEvent,
+    MonitorHost,
+};
 use gnunet_arm_core::{
     FrameSlot,
     client::{
@@ -12,10 +16,6 @@ use gnunet_arm_core::{
     },
     monitor::Monitor,
     wire::ArmAbi,
-};
-use gnunet_arm_host::{
-    ChildRegistry, ClientHost, Clock, LaunchLimits, Limits, LocalLauncher, MonitorEvent,
-    MonitorHost,
 };
 use gnunet_config::{Configuration, ProcessEnvironment, ProjectData};
 use gnunet_native::os_bytes;
@@ -86,7 +86,7 @@ impl std::ops::DerefMut for ControlOwner<'_, '_> {
     }
 }
 impl ControlOwner<'_, '_> {
-    fn close(&mut self) -> std::result::Result<(), gnunet_arm_host::HostError> {
+    fn close(&mut self) -> std::result::Result<(), gnunet_arm_client_host::HostError> {
         if self.closed {
             return Ok(());
         }
@@ -211,7 +211,7 @@ pub fn configuration_with_locale(options: &Options, locale: &Locale) -> Result<C
         ProjectData::default().default_filename(&ProcessEnvironment)?
     };
     if let Some(path) = &path
-        && !std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && !config.test_file(path, false, &ProcessEnvironment, None)?
     {
         return Err(io::Error::other(format!(
             "Unreadable configuration file `{}`",
@@ -287,8 +287,8 @@ struct Failures {
     clock: Option<gnunet_types::Error>,
     output: Option<Box<dyn Error>>,
     callback: Option<Box<dyn Error>>,
-    cancel: Option<gnunet_arm_host::HostError>,
-    disconnect: Option<gnunet_arm_host::HostError>,
+    cancel: Option<gnunet_arm_client_host::HostError>,
+    disconnect: Option<gnunet_arm_client_host::HostError>,
     resolver: Option<Box<dyn Error>>,
 }
 impl std::fmt::Display for Failures {
@@ -635,11 +635,9 @@ pub async fn run<const R: usize, const N: usize>(
                         return Poll::Ready(Ok(6u8));
                     }
                     if let Poll::Ready(result) = resolving.as_mut().poll(cx) {
-                        return Poll::Ready(
-                            result
-                                .map(|_| 5)
-                                .map_err(|e| gnunet_arm_host::HostError::Io(io::Error::other(e))),
-                        );
+                        return Poll::Ready(result.map(|_| 5).map_err(|e| {
+                            gnunet_arm_client_host::HostError::Io(io::Error::other(e))
+                        }));
                     }
                     Poll::Pending
                 })

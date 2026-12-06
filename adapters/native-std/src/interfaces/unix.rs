@@ -1,6 +1,6 @@
 //! Owned getifaddrs snapshot; raw pointers never outlive their native owner.
 use super::{InterfaceAddress, InterfaceState, Limits};
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 use std::num::NonZeroU32;
 use std::{
     ffi::CStr,
@@ -63,7 +63,7 @@ fn address(raw: *const libc::sockaddr) -> Option<SocketAddr> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 #[expect(
     unsafe_code,
     reason = "copy the index from the variable-length native link address owned by getifaddrs"
@@ -108,7 +108,7 @@ pub fn snapshot(limits: Limits) -> io::Result<Vec<InterfaceAddress>> {
     }
     let owner = List(head);
     let mut rows = Vec::new();
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
     let mut links = Vec::new();
     let mut at = owner.0;
     let mut nodes = 0usize;
@@ -122,9 +122,9 @@ pub fn snapshot(limits: Limits) -> io::Result<Vec<InterfaceAddress>> {
         let node = unsafe { &*at };
         at = node.ifa_next;
         let endpoint = address(node.ifa_addr);
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         let link = link_index(node.ifa_addr);
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
         let link: Option<u32> = None;
         if endpoint.is_none() && link.is_none() {
             continue;
@@ -144,7 +144,7 @@ pub fn snapshot(limits: Limits) -> io::Result<Vec<InterfaceAddress>> {
         // SAFETY: strnlen found a terminating NUL within the live allocation;
         // the name borrows the live getifaddrs list.
         let name = unsafe { CStr::from_ptr(node.ifa_name) }.to_bytes();
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         if let Some(index) = link {
             links.try_reserve(1).map_err(|_| capacity())?;
             links.push((name, index));
@@ -154,9 +154,9 @@ pub fn snapshot(limits: Limits) -> io::Result<Vec<InterfaceAddress>> {
         if rows.len() >= limits.addresses {
             return Err(capacity());
         }
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         let index = 0;
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+        #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
         // SAFETY: the same original NUL-terminated native interface name remains
         // live for this synchronous, read-only lookup.
         let index = unsafe { libc::if_nametoindex(node.ifa_name) };
@@ -175,12 +175,12 @@ pub fn snapshot(limits: Limits) -> io::Result<Vec<InterfaceAddress>> {
             netmask,
         });
     }
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
     attach_link_indices(&mut rows, links);
     Ok(rows)
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 fn attach_link_indices(rows: &mut [InterfaceAddress], mut links: Vec<(&[u8], NonZeroU32)>) {
     links.sort_unstable();
     links.dedup();
@@ -196,10 +196,7 @@ fn attach_link_indices(rows: &mut [InterfaceAddress], mut links: Vec<(&[u8], Non
     }
 }
 
-#[cfg(all(
-    test,
-    any(target_os = "macos", target_os = "ios", target_os = "freebsd")
-))]
+#[cfg(all(test, any(target_vendor = "apple", target_os = "freebsd")))]
 mod tests {
     use super::*;
 

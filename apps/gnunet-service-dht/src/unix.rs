@@ -1,12 +1,14 @@
 //! Unix descriptor transfer, daemonization and configured identity.
 use super::{Cause, early, finish};
-use gnunet_dht_service_host::startup::{self, ProcessSettings, Settings};
-use std::io;
+use gnunet_dht_service_host::startup::{
+    Settings,
+    process::{ProcessSettings, serve_process},
+};
 pub(super) fn run() -> Result<(), Cause> {
     use gnunet_program_host::{
         logging::Logger,
         policy::Level,
-        program::Environment,
+        program::{Environment, PreparationIo},
         reporting::Reporter,
         service::{self, Preparation},
         shared_clock::SharedClock,
@@ -29,10 +31,7 @@ pub(super) fn run() -> Result<(), Cause> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -127,7 +126,7 @@ pub(super) fn run() -> Result<(), Cause> {
                 .map(|control| control.register().map_err(|failure| failure.error))
                 .transpose()?
         };
-        runtime.block_on(startup::serve_process(
+        runtime.block_on(serve_process(
             ProcessSettings {
                 config: &config,
                 settings: &settings,

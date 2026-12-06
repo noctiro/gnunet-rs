@@ -3,8 +3,7 @@
 use super::*;
 use alloc::vec;
 use curve25519_dalek::{constants::ED25519_BASEPOINT_POINT, scalar::Scalar};
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::scalarproduct::ResponseStatus;
 
 struct TestEntropy(u8);
@@ -56,10 +55,6 @@ fn limits() -> Limits {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit-source assertions compare real group arithmetic and independent expected values"
-)]
 fn real_signed_arithmetic_range_and_hash_profile() -> Result<(), Error> {
     let mut entropy = TestEntropy(0);
     let key = AliceKey::generate(&mut entropy)?;
@@ -144,10 +139,6 @@ fn nonempty_identity_aggregates_use_real_unblinding_and_dlog() -> Result<(), Err
     two_party_product([3, 4], [4, -3], 1, 0, [true, true])
 }
 
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit-source assertions drive actual core/effect and exact official frame paths using explicit native receipt mocks"
-)]
 fn two_party_product(
     left: [i64; 2],
     right: [i64; 2],
@@ -301,10 +292,6 @@ fn two_party_product(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit-source assertions preserve original SETI DONE, empty-role results and admitted cancellation owners"
-)]
 fn empty_done_returns_zero_and_cancel_preserves_original_receipts() -> Result<(), Error> {
     let brand = Instance::new();
     let mut entropy = TestEntropy(0);

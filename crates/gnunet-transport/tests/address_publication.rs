@@ -1,10 +1,6 @@
 //! Original communicator address ownership; no actual PILS or Node credit.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Protocol/resource invariants use assertions while setup errors propagate"
-)]
-use gnunet_crypto::Entropy;
 use gnunet_transport::{ClientId, Engine, Limits, PeerId, Signer};
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 fn now() -> u64 {
@@ -166,6 +162,40 @@ fn actual_zero_wire_ids_are_retained_and_bounded_refusal_is_atomic() -> Result<(
     assert_eq!(r.address, b"tcp-127.0.0.1:42");
     assert_eq!(r.validity, 0);
     assert_eq!(p.uris().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn replacing_an_original_without_changing_the_hello_invalidates_the_address_version()
+-> Result<(), Error> {
+    for address in [b"tcp-127.0.0.1:42".as_slice(), b"tcp-[fe80::1%3]:42"] {
+        let mut e = engine(Limits::default())?;
+        let departing = owner(&mut e)?;
+        let remaining = owner(&mut e)?;
+        let replacement = owner(&mut e)?;
+        add(&mut e, &departing, 1, address, 120)?;
+        add(&mut e, &remaining, 1, address, 120)?;
+        let snapshot = e.address_snapshot()?;
+        let old = snapshot.version().clone();
+        let removed = snapshot
+            .records()
+            .next()
+            .ok_or(Error::NotFound)?
+            .lease
+            .clone();
+        assert!(e.address_snapshot_after(Some(&old))?.is_none());
+
+        delete(&mut e, &departing, 1)?;
+        add(&mut e, &replacement, 1, address, 120)?;
+        let current = e
+            .address_snapshot_after(Some(&old))?
+            .ok_or(Error::NotReady)?;
+        assert_eq!(current.id(), old.publication());
+        assert_eq!(current.record_count(), old.record_count());
+        assert!(!current.owns(&removed));
+        assert!(current.records().any(|r| r.owner == &replacement));
+        assert!(e.address_snapshot_after(Some(current.version()))?.is_none());
+    }
     Ok(())
 }
 

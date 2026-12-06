@@ -6,7 +6,7 @@ use crate::{
         sessions::{Edit, Sessions},
     },
 };
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_tcp_communicator_core::session::{ReplayKind, Ticket};
 use gnunet_types::Error;
 use std::{
@@ -29,6 +29,10 @@ pub(in crate::manager) enum Remote<'a> {
     Drained,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(transparent)]
+pub(in crate::manager) struct ReplayClaimId(NonZeroU32);
+
 enum Retirement {
     Live,
     Needed,
@@ -43,6 +47,10 @@ struct Claim<'a> {
 }
 
 impl Claim<'_> {
+    fn belongs_to(&self, session: Key, epoch: u64) -> bool {
+        self.task.session().key == session && self.task.peerstore_epoch() == epoch
+    }
+
     fn request(&mut self, ready: &mut VecDeque<NonZeroU32>) {
         if matches!(self.retirement, Retirement::Live) {
             self.retirement = Retirement::Needed;
@@ -164,7 +172,8 @@ impl<'a> Claims<'a> {
         epoch: u64,
     ) -> Option<(&ReplayTask, Remote<'a>)> {
         let claim = self.original.get(&self.remote_id(peer, kind)?)?;
-        (claim.task.session().key == session && claim.task.peerstore_epoch() == epoch)
+        claim
+            .belongs_to(session, epoch)
             .then_some((&claim.task, claim.remote))
     }
 
@@ -198,15 +207,16 @@ impl<'a> Claims<'a> {
         session: Key,
         epoch: u64,
     ) -> Result<StoreAdmission<'_, 'a>, Error> {
-        let (task, Remote::AwaitStore) = self
-            .active(peer, kind, session, epoch)
-            .ok_or(Error::Stale)?
-        else {
+        let scan = self.remote_id(peer, kind).ok_or(Error::Stale)?;
+        let claim = self.original.get_mut(&scan).ok_or(Error::Stale)?;
+        if !claim.belongs_to(session, epoch) || !matches!(claim.remote, Remote::AwaitStore) {
             return Err(Error::Stale);
-        };
-        let scan = task.scan_id();
+        }
         self.stores.try_reserve(1).map_err(|_| Error::Capacity)?;
-        Ok(StoreAdmission { claims: self, scan })
+        Ok(StoreAdmission {
+            claim,
+            stores: &mut self.stores,
+        })
     }
 
     pub(in crate::manager) fn stored(
@@ -255,7 +265,13 @@ impl<'a> Claims<'a> {
         Ok(())
     }
 
-    pub(in crate::manager) fn request_close(&mut self, session: Key, peer: EddsaPublicKey) {
+    pub(in crate::manager) fn request_close(
+        &mut self,
+        ReplayClaimId(scan): ReplayClaimId,
+    ) -> Result<(), Error> {
+        let witness = self.original.get(&scan).ok_or(Error::Conflict)?;
+        let session = witness.task.session().key;
+        let peer = witness.task.peer();
         if let Some(families) = self.remote.get(peer.as_bytes()).copied() {
             for scan in families.scans() {
                 if let Some(claim) = self.original.get_mut(&scan)
@@ -265,6 +281,19 @@ impl<'a> Claims<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn remaining_remote(&self, session: Key, peer: EddsaPublicKey) -> Option<ReplayClaimId> {
+        self.remote
+            .get(peer.as_bytes())?
+            .scans()
+            .find(|scan| {
+                self.original
+                    .get(scan)
+                    .is_some_and(|claim| claim.task.session().key == session)
+            })
+            .map(ReplayClaimId)
     }
 
     pub(in crate::manager) fn drain_awaiting_store(
@@ -305,7 +334,13 @@ impl<'a> Claims<'a> {
                     Err(error) => return Err(error),
                 },
                 Retirement::Retired if matches!(claim.remote, Remote::Drained) => {
-                    peers.get_mut(claim.task.session().key)?.release_replay()?;
+                    let session = claim.task.session().key;
+                    let peer = claim.task.peer();
+                    peers
+                        .get_mut(session)?
+                        .release_replay(ReplayClaimId(scan), || {
+                            self.remaining_remote(session, peer)
+                        })?;
                     let _original = self.original.remove(&scan);
                 }
                 _ => return Err(Error::Conflict),
@@ -378,36 +413,23 @@ impl<'a> ScanAdmission<'_, 'a> {
             },
         );
         debug_assert!(previous.is_none());
-        peer.retain_replay();
+        peer.retain_replay(ReplayClaimId(id));
     }
 }
 
 pub(in crate::manager) struct StoreAdmission<'q, 'a> {
-    claims: &'q mut Claims<'a>,
-    scan: NonZeroU32,
+    claim: &'q mut Claim<'a>,
+    stores: &'q mut HashMap<u32, NonZeroU32>,
 }
 
 impl<'a> StoreAdmission<'_, 'a> {
     pub(in crate::manager) fn task(&self) -> &ReplayTask {
-        &self.claims.original[&self.scan].task
+        &self.claim.task
     }
 
-    pub(in crate::manager) fn fail(self) -> Result<(), Error> {
-        self.claims.drain(self.scan)
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "the reserved original claim is exclusively borrowed"
-    )]
     pub(in crate::manager) fn admit(self, store: Store<'a>) {
-        let claim = self
-            .claims
-            .original
-            .get_mut(&self.scan)
-            .expect("reserved replay claim");
-        claim.remote = Remote::Store(store);
-        let previous = self.claims.stores.insert(store.rid, self.scan);
+        self.claim.remote = Remote::Store(store);
+        let previous = self.stores.insert(store.rid, self.claim.task.scan_id());
         debug_assert!(previous.is_none());
     }
 }

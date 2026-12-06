@@ -5,10 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["nat-reversal", "system-dns"]
+nat-reversal = ["gnunet-node-host/nat-reversal"]
+system-dns = ["gnunet-node-host/system-dns"]
+
 [dependencies]
 gnunet-config.workspace = true
 gnunet-node-host.workspace = true
-gnunet-service-runtime.workspace = true
+gnunet-service-runtime = { workspace = true, features = ["signals"] }
 tokio = { workspace = true, features = ["rt", "time", "net"] }
 
 [target.'cfg(windows)'.dependencies]

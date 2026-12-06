@@ -304,10 +304,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert exact held CTN generations"
-    )]
     fn binding_a_wait_keeps_its_reservation_and_updates_moved_waits() -> Result<(), Error> {
         let mut claims = Claims::new(2, 2)?;
         let first = Number {
@@ -359,10 +355,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert exact held CTN generations"
-    )]
     fn last_rejection_callback_releases_only_its_original_tunnel_number() -> Result<(), Error> {
         let mut claims = Claims::new(1, 1)?;
         let original = Number {

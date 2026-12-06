@@ -65,7 +65,7 @@ impl<const S: usize> SendSlots<S> {
     // A builder can refuse without consuming a slot or an admission sequence.
     pub(super) fn admit<T>(
         &mut self,
-        build: impl FnOnce() -> Result<(SendRecord, T), Error>,
+        build: impl FnOnce(SendSlot) -> Result<(SendRecord, T), Error>,
     ) -> Result<(Allocation, T), Error> {
         let index = self.vacant.ok_or(Error::Capacity)?;
         let slot = &mut self.slots[index.index()];
@@ -77,7 +77,7 @@ impl<const S: usize> SendSlots<S> {
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or(Error::Capacity)?;
-        let (record, result) = build()?;
+        let (record, result) = build(index)?;
         slot.sequence = sequence.get();
         slot.entry = Entry::Retained(record);
         self.vacant = next;

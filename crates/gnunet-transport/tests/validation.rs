@@ -1,16 +1,16 @@
 //! Signed reachability and exact receive-token ownership regression.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify independent protocol and owner boundaries"
-)]
 use gnunet_client::transport::Response;
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_transport::application::DiscoveryCursor;
 use gnunet_transport::{
     Engine, Limits, Output, PeerId, Signer,
-    application::Preference,
     p2p::{Challenge, Flow, Validation},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
+use gnunet_wire::official::transport_application::{
+    PREFERENCE_BYTES, Preference, Request as ApplicationRequest,
+};
 struct Key(EddsaPrivateKey);
 impl Signer for Key {
     fn identity(&self) -> PeerId {
@@ -54,16 +54,16 @@ fn only_fresh_signed_challenge_connects_and_original_credit_lease_survives_contr
     let comm = engine.accept()?;
     let core = engine.accept()?;
     let app = engine.accept()?;
-    let mut preference = [0; 44];
-    Preference {
-        peer,
+    let mut preference = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(Preference {
+        peer: peer.0,
         priority: 0,
         bandwidth: 0,
-    }
-    .encode(false, &mut preference)?;
+    })
+    .encode(&mut preference)?;
     engine.receive(&app, &preference, 100, &mut local, &mut random)?;
     let discovery = engine.discovery(100)?.ok_or(Error::NotFound)?;
-    engine.discovery_complete(&discovery, 100, 37, false)?;
+    engine.discovery_complete(&discovery, 100, Some(DiscoveryCursor::from_position(37, 5)))?;
     let mut register = frame(1211, 16);
     register[4..8].copy_from_slice(&1u32.to_be_bytes());
     register[12..].copy_from_slice(b"tcp\0");
@@ -222,7 +222,7 @@ fn only_fresh_signed_challenge_connects_and_original_credit_lease_survives_contr
     // final direct path loss still makes a fresh scan due before the old retry.
     let restarted = engine.discovery(108)?.ok_or(Error::NotFound)?;
     assert_eq!(restarted.peer(), peer);
-    assert_eq!(restarted.cursor(), 0);
+    assert_eq!(restarted.cursor(), DiscoveryCursor::START);
     let mut disconnected = 0;
     while let Some(output) = engine.output() {
         if let Output::Frame { client, bytes } = output

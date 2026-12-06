@@ -55,10 +55,6 @@ fn attach<'p>(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The original prepared result must expire without relying on an older queued frame or a still-owned Manager query"
-)]
 fn prepared_result_keeps_native_expiry_after_manager_retirement() -> TestResult {
     with_server(Limits::default(), |server, _| {
         let (peer, mut remote) = attach(server)?;
@@ -93,10 +89,6 @@ fn prepared_result_keeps_native_expiry_after_manager_retirement() -> TestResult 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "a completed write releases only the corresponding original call"
-)]
 fn duplicate_wire_ids_keep_independent_call_credit_through_slot_reuse() -> TestResult {
     let limits = Limits {
         output: gnunet_service_runtime::framing::Budget {
@@ -169,10 +161,6 @@ fn duplicate_wire_ids_keep_independent_call_credit_through_slot_reuse() -> TestR
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "verify native close reports the actual prefix and original pending suffix"
-)]
 fn shorter_deadline_behind_partial_frame_retires_only_its_stream() -> TestResult {
     let limits = Limits {
         io_chunk_bytes: 3,
@@ -227,7 +215,7 @@ fn shorter_deadline_behind_partial_frame_retires_only_its_stream() -> TestResult
             server
                 .peers
                 .get(other.slot)
-                .is_some_and(|row| row.id == other)
+                .is_some_and(|row| row.id() == other)
         );
         let mut wire = Vec::new();
         remote.read_to_end(&mut wire)?;

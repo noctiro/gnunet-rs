@@ -407,10 +407,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions compare original colliding selector owners"
-    )]
     fn shared_prefixes_survive_single_removals_and_refused_updates() -> Result<(), Error> {
         let early = Slot::from_offset(0).ok_or(Error::Capacity)?;
         let late = Slot::from_offset(1).ok_or(Error::Capacity)?;

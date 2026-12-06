@@ -202,7 +202,7 @@ impl<'id> Session<'id> {
             .binary_search(&local)
             .map_err(|_| Error::Authentication)?;
         let mut global = [0; 64];
-        gnunet_crypto::hkdf_gnunet(
+        gnunet_hash::hkdf_gnunet(
             b"gnunet-service-consensus/session_id",
             peers.as_flattened(),
             &[&join.session],

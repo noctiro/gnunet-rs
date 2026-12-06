@@ -1,33 +1,46 @@
 //! Native NAMESTORE text and round-trip-safe record-line displays.
-use super::{Buffers, Display, RecordData, RecordFlags, RecordType, Result, ipc, storage};
+use super::{Display, RecordData, RecordFlags, RecordType, Result, TextRenderer, ipc};
+use crate::namestore::record_text::LineRenderer;
 use gnunet::{
-    gnsrecord_text::{recordline, type_name},
+    gnsrecord_text::{Profile, type_name},
     types::AbsoluteTime,
 };
 use gnunet_program_host::diagnostics;
 use std::io::Write;
-use zeroize::Zeroizing;
 
 const OUTPUT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_LINE: usize = 262140 + 512;
+
+enum Format {
+    Plain(TextRenderer),
+    RecordLine(LineRenderer),
+}
+
+impl Format {
+    fn new(recordline: bool) -> Result<Self> {
+        let profile = Profile::NATIVE_255;
+        if recordline {
+            Ok(Self::RecordLine(LineRenderer::new(profile)?))
+        } else {
+            Ok(Self::Plain(TextRenderer::new(profile)?))
+        }
+    }
+}
 
 pub(super) struct Writer<'a, 'spec, W> {
     out: &'a mut W,
     spec: &'spec Display,
-    codec: Buffers,
-    line: Zeroizing<Vec<u8>>,
+    format: Option<Format>,
     remaining: usize,
 }
 
 impl<'a, 'spec, W: Write> Writer<'a, 'spec, W> {
-    pub(super) fn new(out: &'a mut W, spec: &'spec Display) -> Result<Self> {
-        Ok(Self {
+    pub(super) fn new(out: &'a mut W, spec: &'spec Display) -> Self {
+        Self {
             out,
             spec,
-            codec: Buffers::new()?,
-            line: storage(if spec.recordline { MAX_LINE } else { 0 })?,
+            format: None,
             remaining: OUTPUT_BYTES,
-        })
+        }
     }
 
     pub(super) fn records(
@@ -47,91 +60,34 @@ impl<'a, 'spec, W: Write> Writer<'a, 'spec, W> {
             {
                 continue;
             }
-            if !header {
-                if self.spec.recordline {
-                    let n = recordline::format_header(
-                        std::str::from_utf8(label)?,
-                        std::str::from_utf8(owner)?,
-                        &mut self.line,
-                    )?;
-                    write(self.out, &mut self.remaining, &[&self.line[..n]])?;
-                } else {
-                    write(self.out, &mut self.remaining, &[label, b".", owner, b":\n"])?;
+            let format = match self.format {
+                Some(ref mut format) => format,
+                None => self.format.insert(Format::new(self.spec.recordline)?),
+            };
+            match format {
+                Format::RecordLine(renderer) => {
+                    if !header {
+                        write(
+                            self.out,
+                            &mut self.remaining,
+                            &[renderer.header(label, owner)?],
+                        )?;
+                    }
+                    write(self.out, &mut self.remaining, &[renderer.record(record)?])?;
                 }
-                header = true;
+                Format::Plain(renderer) => {
+                    if !header {
+                        write(self.out, &mut self.remaining, &[label, b".", owner, b":\n"])?;
+                    }
+                    plain_record(self.out, &mut self.remaining, renderer, record)?;
+                }
             }
-            self.record(record)?;
+            header = true;
         }
         if header {
             self.out.flush()?;
         }
         Ok(())
-    }
-
-    fn record(&mut self, record: RecordData<'_>) -> Result<()> {
-        if self.spec.recordline {
-            let value = self.codec.recordline_value(record)?;
-            let n = recordline::format_record(
-                record.record_type,
-                record.expiration_time,
-                record.flags,
-                value,
-                &mut self.line,
-            )?;
-            return write(self.out, &mut self.remaining, &[&self.line[..n]]);
-        }
-        let value = self.codec.display_value(record);
-        let (Some(kind), Ok(value)) = (type_name(record.record_type), value) else {
-            let kind = record.record_type.value().to_string();
-            return write(
-                self.out,
-                &mut self.remaining,
-                &[
-                    b"\tCorrupt or unsupported record of type ",
-                    kind.as_bytes(),
-                    b"\n",
-                ],
-            );
-        };
-        let expires = if record.flags.contains(RecordFlags::RELATIVE_EXPIRATION) {
-            diagnostics::relative_time(record.expiration_time, true)
-        } else {
-            diagnostics::absolute_time(AbsoluteTime::from_micros(record.expiration_time))?
-        };
-        let visibility = if record.flags.contains(RecordFlags::PRIVATE) {
-            b"PRIVATE".as_slice()
-        } else {
-            b"PUBLIC"
-        };
-        let shadow = if record.flags.contains(RecordFlags::SHADOW) {
-            b"SHADOW".as_slice()
-        } else {
-            b""
-        };
-        let maintenance = if record.flags.contains(RecordFlags::MAINTENANCE) {
-            b"MAINTENANCE".as_slice()
-        } else {
-            b""
-        };
-        write(
-            self.out,
-            &mut self.remaining,
-            &[
-                b"\t",
-                kind.as_bytes(),
-                b": ",
-                value.as_bytes(),
-                b" (",
-                &expires,
-                b")\t",
-                visibility,
-                b"\t",
-                shadow,
-                b"\t",
-                maintenance,
-                b"\n",
-            ],
-        )
     }
 
     pub(super) fn synchronized(&mut self) -> Result<()> {
@@ -147,6 +103,66 @@ impl<'a, 'spec, W: Write> Writer<'a, 'spec, W> {
     pub(super) fn replenish(&mut self) {
         self.remaining = OUTPUT_BYTES;
     }
+}
+
+fn plain_record(
+    out: &mut impl Write,
+    remaining: &mut usize,
+    renderer: &mut TextRenderer,
+    record: RecordData<'_>,
+) -> Result<()> {
+    let value = renderer.render(record);
+    let (Some(kind), Ok(value)) = (type_name(record.record_type), value) else {
+        let kind = record.record_type.value().to_string();
+        return write(
+            out,
+            remaining,
+            &[
+                b"\tCorrupt or unsupported record of type ",
+                kind.as_bytes(),
+                b"\n",
+            ],
+        );
+    };
+    let expires = if record.flags.contains(RecordFlags::RELATIVE_EXPIRATION) {
+        diagnostics::relative_time(record.expiration_time, true)
+    } else {
+        diagnostics::absolute_time(AbsoluteTime::from_micros(record.expiration_time))?
+    };
+    let visibility = if record.flags.contains(RecordFlags::PRIVATE) {
+        b"PRIVATE".as_slice()
+    } else {
+        b"PUBLIC"
+    };
+    let shadow = if record.flags.contains(RecordFlags::SHADOW) {
+        b"SHADOW".as_slice()
+    } else {
+        b""
+    };
+    let maintenance = if record.flags.contains(RecordFlags::MAINTENANCE) {
+        b"MAINTENANCE".as_slice()
+    } else {
+        b""
+    };
+    write(
+        out,
+        remaining,
+        &[
+            b"\t",
+            kind.as_bytes(),
+            b": ",
+            value.as_bytes(),
+            b" (",
+            &expires,
+            b")\t",
+            visibility,
+            b"\t",
+            shadow,
+            b"\t",
+            maintenance,
+            b"\n",
+        ],
+    )
 }
 
 fn write(out: &mut impl Write, remaining: &mut usize, parts: &[&[u8]]) -> Result<()> {

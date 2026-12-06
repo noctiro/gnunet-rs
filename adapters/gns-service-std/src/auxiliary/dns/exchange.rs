@@ -17,6 +17,7 @@ use tokio::{
 };
 
 const EDNS_UDP_PAYLOAD: usize = 1232;
+const TCP_LENGTH_BYTES: usize = size_of::<u16>();
 
 #[derive(Clone, Copy)]
 pub(super) struct QueryFlags {
@@ -30,8 +31,20 @@ struct WireQuestion<'a> {
     id: [u8; 2],
 }
 
+struct EncodedQuestion(Vec<u8>);
+
+impl EncodedQuestion {
+    fn udp_bytes(&self) -> &[u8] {
+        &self.0[TCP_LENGTH_BYTES..]
+    }
+
+    fn tcp_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl WireQuestion<'_> {
-    fn encode(&self, flags: QueryFlags, limit: usize) -> Result<Vec<u8>, Error> {
+    fn encode(&self, flags: QueryFlags, limit: usize) -> Result<EncodedQuestion, Error> {
         let question = Query {
             name: Name::from_wire(self.name)?,
             kind: Type(self.kind),
@@ -50,7 +63,15 @@ impl WireQuestion<'_> {
             None
         };
         let end = HEADER_LEN + question.encoded_len();
-        let mut out = zeroes(end + opt.map_or(0, |_| Opt::HEADER_LEN))?;
+        let len = end + opt.map_or(0, |_| Opt::HEADER_LEN);
+        let mut framed = zeroes(TCP_LENGTH_BYTES + len)?;
+        // Keep both transport views of the original query in one allocation.
+        let (prefix, out) = framed.split_at_mut(TCP_LENGTH_BYTES);
+        prefix.copy_from_slice(
+            &u16::try_from(len)
+                .map_err(|_| CoreError::TooLarge)?
+                .to_be_bytes(),
+        );
         Header {
             id: self.id,
             // CD asks a forwarder to return the evidence for local validation.
@@ -63,12 +84,12 @@ impl WireQuestion<'_> {
                 ..Counts::ZERO
             },
         }
-        .encode(&mut out)?;
+        .encode(out)?;
         question.encode(&mut out[HEADER_LEN..end])?;
         if let Some(opt) = opt {
             opt.encode(&mut out[end..])?;
         }
-        Ok(out)
+        Ok(EncodedQuestion(framed))
     }
 
     fn matching_header(&self, input: &[u8]) -> Option<Header> {
@@ -141,7 +162,7 @@ impl Run {
             .bounded(
                 end,
                 hard,
-                self.exchange_udp(server, &question, &query, hard),
+                self.exchange_udp(server, &question, query.udp_bytes(), hard),
             )
             .await?;
         match reply {
@@ -154,7 +175,7 @@ impl Run {
                     .bounded(
                         end,
                         hard,
-                        self.exchange_tcp(server, &question, &query, hard),
+                        self.exchange_tcp(server, &question, query.tcp_bytes(), hard),
                     )
                     .await?;
                 self.parse(&data, received, flags.dnssec)
@@ -175,7 +196,7 @@ impl Run {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         };
         self.native(hard)?;
-        let socket = UdpSocket::bind(bind).await?;
+        let socket = self.shared.socket_policy.udp_bind(bind)?;
         self.state.trace.borrow_mut().udp_bindings += 1;
         self.native(hard)?;
         let sent = socket.send_to(query, server).await?;
@@ -243,17 +264,17 @@ impl Run {
         &self,
         server: SocketAddr,
         question: &WireQuestion<'_>,
-        query: &[u8],
+        framed_query: &[u8],
         hard: Instant,
     ) -> Result<Vec<u8>, Error> {
         self.native(hard)?;
-        let mut socket = TcpStream::connect(server).await?;
+        let socket = self.shared.socket_policy.tcp_socket(server)?;
+        self.native(hard)?;
+        let mut socket = socket.connect(server).await?;
         self.state.trace.borrow_mut().tcp_connections += 1;
         self.native(hard)?;
-        let n = u16::try_from(query.len()).map_err(|_| CoreError::TooLarge)?;
-        self.write(&mut socket, &n.to_be_bytes(), hard).await?;
-        self.write(&mut socket, query, hard).await?;
-        let mut prefix = [0; 2];
+        self.write(&mut socket, framed_query, hard).await?;
+        let mut prefix = [0; TCP_LENGTH_BYTES];
         self.read(&mut socket, &mut prefix, hard).await?;
         let n = usize::from(u16::from_be_bytes(prefix));
         if !(HEADER_LEN..=self.shared.limits.bytes).contains(&n) {

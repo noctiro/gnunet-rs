@@ -18,7 +18,8 @@ pub mod peers;
 pub mod ports;
 mod provider_failure;
 mod routing;
-use crate::index::Index;
+use crate::index::{Index, ResolvedBlock};
+use admin::Admin;
 use clients::{Clients, Dependency};
 use gnunet_fs::{
     Content, Location,
@@ -36,13 +37,13 @@ use gnunet_service_runtime::{
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{
-    AbsoluteTime, MAX_MESSAGE_SIZE,
+    AbsoluteTime, HEADER_LEN, MAX_MESSAGE_SIZE,
     datastore::{DATA_LEN, Data, Response as StoreResponse},
-    fs::{CLIENT_PUT_PREFIX, ClientPut, Request, Response, Search},
+    fs::{CLIENT_PUT_PREFIX, ClientPut, LOC_SIGNATURE_LEN, Request, Response, Search},
     fs_cadet,
 };
 pub use index_worker::{IndexResolver, Resolution};
-use index_worker::{Output, Pending, Task, Worker};
+use index_worker::{Pending, Worker};
 use ports::{LocationSigner, LookupProgress, SignProgress, StorePort};
 pub use provider_failure::{FailureScope, ProviderFailure};
 use std::{
@@ -420,19 +421,6 @@ impl Report {
         true
     }
 }
-#[derive(Clone, Copy)]
-enum AdminKind {
-    Register,
-    Remove,
-    List,
-}
-struct Admin<'id> {
-    client: ClientId<'id>,
-    kind: AdminKind,
-    after: Option<[u8; 64]>,
-    pending: Option<Pending>,
-    output: Option<Result<Output, Arc<Error>>>,
-}
 // Service-owned immutable cleanup carries no live FS query authority.
 struct Cleanup {
     client: u64,
@@ -442,8 +430,8 @@ struct Cleanup {
 struct LocalPending<'id> {
     lookup: Lookup<'id>,
     frame: OwnedFrame,
-    resolve: Option<Pending>,
-    resolved: Option<Vec<u8>>,
+    resolve: Option<Pending<ResolvedBlock>>,
+    resolved: Option<ResolvedBlock>,
 }
 /// Original peer result retained across physical-client backpressure.
 /// The variant records its real wire shape without rewriting its raw frame.
@@ -485,7 +473,7 @@ pub struct Server<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRo
     local: Option<LocalPending<'id>>,
     cleanup: Option<Cleanup>,
     admin: Option<Admin<'id>>,
-    maintenance: Option<Pending>,
+    maintenance: Option<Pending<()>>,
     sign_client: Option<ClientId<'id>>,
     signed: Option<Location>,
     peer_reply: Option<RetainedPeerReply<'id>>,
@@ -497,24 +485,6 @@ pub struct Server<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRo
     ports_closed: bool,
     stopped: bool,
     report: Report,
-}
-fn bytes(length: usize) -> Result<Vec<u8>, Arc<Error>> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| Arc::new(Error::Protocol(ProtocolError::Capacity)))?;
-    bytes.resize(length, 0);
-    Ok(bytes)
-}
-fn encode(response: Response<'_>) -> Result<OwnedFrame, Arc<Error>> {
-    let n = response
-        .encoded_len()
-        .map_err(|e| Arc::new(Error::Protocol(e)))?;
-    let mut bytes = bytes(n)?;
-    response
-        .encode(&mut bytes)
-        .map_err(|e| Arc::new(Error::Protocol(e)))?;
-    Ok(OwnedFrame::new(bytes))
 }
 impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
     Server<'id, 'slots, 'seen, S, L, R>
@@ -791,7 +761,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     file_length,
                 } => peer
                     .framed
-                    .reserve(112, Class::Ordinary)
+                    .reserve(LOC_SIGNATURE_LEN, Class::Ordinary)
                     .map_err(|e| Arc::new(Error::Protocol(e)))
                     .and_then(|()| {
                         self.signer
@@ -826,51 +796,26 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                                 .map_err(|e| Arc::new(Error::Protocol(e)))
                         });
                     prepared
-                        .and_then(|()| {
-                            self.worker.submit(Task::Register {
-                                file_id,
-                                filename: path,
-                                device,
-                                inode,
-                            })
-                        })
+                        .and_then(|()| self.worker.register(file_id, path, device, inode))
                         .map(|job| {
-                            self.admin = Some(Admin {
-                                client,
-                                kind: AdminKind::Register,
-                                after: None,
-                                pending: Some(job),
-                                output: None,
-                            });
+                            self.admin = Some(Admin::register(client, job));
                             peer.control = true;
                             self.report.index_operations =
                                 self.report.index_operations.saturating_add(1);
                         })
                 }
                 Request::IndexList => {
-                    self.admin = Some(Admin {
-                        client,
-                        kind: AdminKind::List,
-                        after: None,
-                        pending: None,
-                        output: None,
-                    });
+                    self.admin = Some(Admin::list(client));
                     peer.control = true;
                     Ok(())
                 }
                 Request::Unindex { file_id } => peer
                     .framed
-                    .reserve(4, Class::Ordinary)
+                    .reserve(HEADER_LEN, Class::Ordinary)
                     .map_err(|e| Arc::new(Error::Protocol(e)))
-                    .and_then(|()| self.worker.submit(Task::Remove(file_id)))
+                    .and_then(|()| self.worker.remove(file_id))
                     .map(|job| {
-                        self.admin = Some(Admin {
-                            client,
-                            kind: AdminKind::Remove,
-                            after: None,
-                            pending: Some(job),
-                            output: None,
-                        });
+                        self.admin = Some(Admin::remove(client, job));
                         peer.control = true;
                         self.report.index_operations =
                             self.report.index_operations.saturating_add(1);
@@ -1001,14 +946,9 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         {
             self.maintenance = None;
             match result {
-                Ok(Output::Maintained) => {
+                Ok(()) => {
                     self.report.maintenance_steps = self.report.maintenance_steps.saturating_add(1)
                 }
-                Ok(_) => self.fault(
-                    None,
-                    Arc::new(Error::Protocol(ProtocolError::Malformed)),
-                    observe,
-                ),
                 Err(error) => self.fault(None, error, observe),
             }
             return Poll::Ready(());
@@ -1073,7 +1013,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         }
         self.protocol.rescan_queries();
         if self.maintenance.is_none() {
-            match self.worker.submit(Task::CollectGarbage) {
+            match self.worker.collect_garbage() {
                 Ok(job) => {
                     self.maintenance = Some(job);
                     cx.waker().wake_by_ref();

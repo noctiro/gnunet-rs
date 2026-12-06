@@ -1,8 +1,4 @@
 //! Original clock refusals persist until explicit recovery and close releases listeners.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Port ownership tests assert refusal and listener counts."
-)]
 use gnunet_client_host::resolution::{
     AddressLookup, PortError, ResolutionContext, ResolutionTimer,
 };

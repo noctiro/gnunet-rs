@@ -6,7 +6,9 @@ shared; identity and process mechanisms follow the native OS.
 
 ## Module ownership
 
-`account.rs` and `ready_status.rs` contain shared configuration/status contracts.
+`ready_status.rs` defines the shared process readiness codes. Configured account
+selection and read-only verification use the [runtime account
+module](../service-runtime/README.md#platform-boundaries).
 `unix.rs` and `windows.rs` are platform facades with explicit reexports. Their
 directories separate capture, control, identity/privileges and readiness owners;
 Windows child creation, parent qualification, detached re-exec and managed console
@@ -15,7 +17,10 @@ detachment remain separate from Unix fork/setsid ownership. The
 bootstrap; the [daemon adapter](src/windows/daemon/launch.rs) adds console,
 standard-stream and source-listener retention policy.
 Linux, macOS and FreeBSD reuse the Unix policy with native syscall differences
-inside the owning module. Protocol/domain state does not depend on these paths.
+inside the owning module. Unix parent control uses descriptor readiness and
+signals. Windows children use `named-pipe` to receive control and report
+readiness. Launchers enable `supervisor` to create children, qualify the
+original process and send control. Only this side owns a child registry.
 
 ## Client PROGRAM startup
 
@@ -128,9 +133,7 @@ native cancellation best effort without waiting; accepted bytes may be canceled.
 Mio retains its OVERLAPPED/buffer loans until completion. Only an actual `.` read
 from the qualified connection creates the parent's `ReadyReceipt`. Each direction has
 one owner; dropping a direction is not native half-close. No destructor waits
-for the child or manufactures a readiness/exit result. Native execution
-qualification is tracked in
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+for the child or manufactures a readiness/exit result.
 
 ## Windows supervised creation
 
@@ -243,13 +246,6 @@ retract the earlier readiness observation.
 
 ## Verification
 
-[Native runtime tests](../../tests/README.md) exercise shared TCP services and
-platform identity observations. Unix process tests use owned children and private
-files/sockets. Credential-changing or device profiles require their documented
-native setup; ordinary embedding tests perform neither operation.
-The standalone `windows_bootstrap`, `windows_daemon` and `windows_activation`
-tests exercise original children, private pipes, detached re-exec, supervised
-in-place detachment and original AF_UNIX/IPv4/IPv6 listeners. Activation covers
-queued connections, canceled startup waits, retained sources on refusal and
-creator-owned node cleanup. These cases require Windows execution; cross
-compilation does not qualify their runtime behavior.
+See the [native test profile](../../tests/README.md#verification-commands).
+For a targeted Windows run, select `--features supervisor` and the
+`windows_bootstrap`, `windows_daemon` or `windows_activation` test.

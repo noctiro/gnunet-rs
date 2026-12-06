@@ -4,7 +4,7 @@ import hashlib,json,pathlib,zipfile,argparse,subprocess,sys
 ROOT=pathlib.Path(__file__).resolve().parent
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(ROOT.parents[1]/"tools"))
-from rust_toolchain import rust_channel
+from rust_build.toolchain import rust_channel
 parser=argparse.ArgumentParser(description=__doc__)
 action=parser.add_mutually_exclusive_group(required=True)
 action.add_argument('--check',action='store_true')

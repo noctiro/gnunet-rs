@@ -1,10 +1,6 @@
 use super::*;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Compare originally captured native deadlines across real FIFO admissions"
-)]
 fn first_native_admission_removes_only_its_put_deadline() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -86,10 +82,6 @@ fn first_native_admission_removes_only_its_put_deadline() -> TestResult {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Compare the original socket allocation and its forwarded payload"
-)]
 fn large_ipc_put_moves_its_payload_and_advances_the_reader() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

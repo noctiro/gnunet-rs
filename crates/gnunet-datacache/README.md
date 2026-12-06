@@ -1,9 +1,8 @@
 # Local DATACACHE library
 
-This independently written Rust component implements the active local DATACACHE
-contract of GNUnet v0.29.1, revision346358e26d4dcc2dc4f51bef5d52dca29c7d8165. DATACACHE is a transient bounded local key/value library. It has no independent
-wire, message registry, socket protocol or SERVICE. This crate invents none. Destroying its memory owner discards all content. It contains no DHT network
-owner, resolver/host recovery, native runtime, crypto or key-loading operation.
+Bounded transient storage for the GNUnet v0.29.1 DATACACHE API (revision
+`346358e26d4dcc2dc4f51bef5d52dca29c7d8165`). Dropping the memory backend
+discards its content.
 
 ## Public interface
 
@@ -28,14 +27,10 @@ with an earlier expiration preserves the entire existing context without a new
 path allocation or eviction. Equal or later expiration adopts the incoming
 context and reuses its payload and an already sufficient path buffer. Purpose-6
 DHT path signatures bind expiration, so an old expiration cannot be combined with
-a path supplied for another expiration. The C heap makes that mixed update; Rust
-does not copy it. This library still treats all metadata as opaque and performs
-no signature operation. The normal Rust DHT has its own cache and already keeps
-its contexts intact; this is a local-library correction, not evidence of a
-current DHT-network failure. The original proximity hint stays attached to
-the same key/value. A new value returns equivalent GNUNET_OK1. Too-large,
-expired input and resource failures remain errors. Equality with is
-still valid; only expiration<is expired, matching the SQL predicates.
+a path supplied for another expiration, as the C heap does. A duplicate keeps
+the original proximity hint. A new entry returns the equivalent of `GNUNET_OK`
+(1). Oversize, expired or resource-exceeding entries fail. An expiration equal
+to `now` is still valid.
 
 Exact lookup returns unexpired values with freshest expiration first. Numeric
 unknown block types and route bits are preserved; block type0 is ANY for queries. Results borrow one immutable storage owner, so safe Rust cannot mutate that owner
@@ -48,12 +43,10 @@ key order (as the SQL BLOB keys), starts at key>=target, wraps once and returns 
 most the requested number of unexpired typed results. Equal-key values
 are freshest first, and no entry repeats on wrapping. A limit0 query is empty. This is a local ring scan, not an XOR-routing or network-replication operation.
 
-The pinned C sources disagree internally: the plugin header describes up to2N
-predecessor/successor results, SQLite uses a two-sided UNION, while the public
-library header describes circular successors/N. Heap get_closest uses an
-uninitialized N-sized array as2N entries and can write/read out of bounds. Its
-hash comparison is also host-word/endian-dependent, unlike SQL BLOB ordering. Those implementation defects and inconsistent internal limits are not copied. The Rust contract above is explicit; this is not a claim of byte-for-byte C
-plugin/ABI behavior or a new protocol compatibility mode.
+The public C header describes N circular successors. Its plugin header and
+SQLite implementation describe a two-sided lookup instead, and the C heap may
+overrun its N-entry array. Rust follows the public contract using portable key
+order.
 
 ## Limits
 
@@ -78,10 +71,4 @@ The quota covers retained cache allocations, excluding allocator headers and
 bounded sorting stack. Atomic admission can temporarily hold one candidate's
 new payload/path before old victims are removed; that candidate is separately
 bounded by the same payload allowance. Common duplicate payload and sufficient
-path storage need no second copy/allocation. No unbounded stale heap entries,
-per-query vectors, shadow cache or generated identifiers are retained.
-
-The pure model cases use fabricated public tags, opaque data and path metadata. They cover newest-first/ANY lookup, complete duplicate expiry/path-context
-selection, strict expiry, circular bounded scan, quota eviction, refusal, clear
-and storage-error propagation. These cases cover the local library contract;
-cryptographic and DHT/network acceptance requires evidence from those owners.
+path storage need no second allocation.

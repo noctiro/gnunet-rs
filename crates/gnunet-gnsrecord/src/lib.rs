@@ -14,7 +14,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-mod base32;
 mod policy;
 pub use policy::{
     is_gns2dns_security_type, validate_authoritative_iter, validate_authoritative_records,
@@ -23,10 +22,12 @@ mod records;
 mod registry;
 mod zone;
 
-pub use base32::{base32_encoded_len, decode_base32, encode_base32};
+pub use gnunet_types::base32::{
+    decode as decode_base32, encode as encode_base32, encoded_len as base32_encoded_len,
+};
 pub use records::{
     MAX_BLOCK_SIZE, RECORD_HEADER_LEN, RecordData, RecordEncoding, RecordIter, RecordSet,
-    serialize, serialize_to_size, serialized_len,
+    serialize, serialize_to_size, serialized_len, serialized_record_len,
 };
 pub use registry::{RecordFlags, RecordType};
 pub use zone::{ZONE_KEY_LEN, ZONE_TEXT_LEN, ZONE_WIRE_LEN, ZoneKey, ZoneKeyType};

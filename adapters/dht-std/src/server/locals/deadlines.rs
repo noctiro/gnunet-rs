@@ -1,7 +1,6 @@
 //! Two deadline orders share the same stable slots and one native alarm.
 
-use super::super::deadlines::Alarm;
-use crate::budget::Targets;
+use crate::budget::{Alarm, Targets};
 use gnunet_resources::{PackedSlot, try_reserve_bounded};
 use gnunet_types::{
     Error as Fault,

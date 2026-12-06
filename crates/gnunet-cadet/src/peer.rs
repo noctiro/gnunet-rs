@@ -7,7 +7,11 @@
 use crate::payload::Payload;
 use core::{cell::Cell, fmt, ptr};
 use gnunet_types::{Error, MonoInstant};
+use gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE;
 use gnunet_wire::official::cadet_peer::ChannelMessage;
+
+mod output;
+pub use output::NextOutput;
 
 /// Actual bit used by v0.29.1 get_next_free_ctn, distinct from IPC channel IDs.
 pub const NUMBER_SIDE_BIT: u32 = 0x0800_0000;
@@ -142,13 +146,20 @@ pub enum AttemptKind {
     /// Ordered channel teardown.
     Destroy,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action<'id> {
+    Open,
+    OpenAck,
+    Data(Send<'id>),
+    Ack { mid: u32, futures: u64 },
+    Destroy,
+}
 /// Exactly one original plaintext/encryption/CORE attempt, never a wire nonce.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Attempt<'a> {
     scope: Scope<'a>,
     serial: u64,
-    kind: AttemptKind,
-    send: Option<Send<'a>>,
+    action: Action<'a>,
 }
 impl<'a> Attempt<'a> {
     /// Original owner source.
@@ -164,12 +175,21 @@ impl<'a> Attempt<'a> {
     /// Type of actual original encoded frame.
     #[must_use]
     pub const fn kind(self) -> AttemptKind {
-        self.kind
+        match self.action {
+            Action::Open => AttemptKind::Open,
+            Action::OpenAck => AttemptKind::OpenAck,
+            Action::Data(_) => AttemptKind::Data,
+            Action::Ack { .. } => AttemptKind::Ack,
+            Action::Destroy => AttemptKind::Destroy,
+        }
     }
     /// Original application payload when this is a DATA attempt.
     #[must_use]
     pub const fn send(self) -> Option<Send<'a>> {
-        self.send
+        match self.action {
+            Action::Data(send) => Some(send),
+            _ => None,
+        }
     }
 }
 /// Actual encoded plaintext borrowed from caller storage. Encrypt and freeze
@@ -289,7 +309,7 @@ pub enum Phase {
 pub struct Limits {
     /// At most the pinned service's four outstanding sends.
     pub window: u8,
-    /// Maximum complete APP_DATA payload, at most 64348 bytes.
+    /// Maximum complete APP_DATA payload, bounded by the CADET application limit.
     pub payload_bytes: usize,
     /// Initial retry delay in monotonic microseconds.
     pub retry_micros: u64,
@@ -300,7 +320,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             window: DEFAULT_WINDOW,
-            payload_bytes: 64348,
+            payload_bytes: MAX_APPLICATION_MESSAGE_SIZE,
             retry_micros: 250_000,
             maximum_retry_micros: 900_000_000,
         }
@@ -321,7 +341,7 @@ pub struct Address {
 /// Compute official SHA512(port || listener identity), without an invented domain.
 #[must_use]
 pub fn hash_port(port: &[u8; 64], listener: &[u8; 32]) -> [u8; 64] {
-    gnunet_crypto::hash512_parts(&[port, listener])
+    gnunet_hash::hash512_parts(&[port, listener])
 }
 /// Non-reusing allocator matching the pinned implementation's 0x08000000 split.
 /// Keep it with its original logical tunnel; do not reset it after path loss.
@@ -421,7 +441,7 @@ impl<'bytes> ReceiveSlot<'bytes> {
     #[must_use]
     pub const fn lazy(limit: usize) -> Self {
         Self {
-            bytes: Payload::lazy(limit),
+            bytes: Payload::lazy_ingress(limit),
             record: None,
         }
     }
@@ -539,7 +559,15 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         now: MonoInstant,
         limits: Limits,
     ) -> Result<Self, Error> {
-        Self::new(instance, address, sends, receives, now, limits, false, None)
+        Self::allocate(
+            instance,
+            address,
+            Buffers { sends, receives },
+            None,
+            now,
+            limits,
+        )
+        .map_err(|rejection| rejection.reason)
     }
     /// Bind an actual incoming OPEN to a real known local port. The challenge is
     /// verified before the endpoint can emit OPEN_ACK or expose application data.
@@ -552,40 +580,15 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         now: MonoInstant,
         limits: Limits,
     ) -> Result<Self, Error> {
-        Self::new(
-            instance,
-            address,
-            sends,
-            receives,
-            now,
-            limits,
-            true,
-            Some(challenge),
-        )
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit slice convenience delegates actual bounded package admission without hidden owners"
-    )]
-    fn new(
-        instance: &'id Instance,
-        address: Address,
-        sends: &'slots mut [SendSlot<'bytes>],
-        receives: &'slots mut [ReceiveSlot<'bytes>],
-        now: MonoInstant,
-        limits: Limits,
-        _listener: bool,
-        expected: Option<[u8; 64]>,
-    ) -> Result<Self, Error> {
         Self::allocate(
             instance,
             address,
             Buffers { sends, receives },
-            expected,
+            Some(challenge),
             now,
             limits,
         )
-        .map_err(|r| r.reason)
+        .map_err(|rejection| rejection.reason)
     }
     /// Admit an actual outgoing endpoint (None) or authenticated incoming OPEN
     /// challenge (Some), returning the original whole slab package on refusal.
@@ -599,7 +602,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
     ) -> Result<Self, gnunet_types::Rejected<Buffers<'slots, 'bytes>>> {
         let checked = (|| {
             if !(1..=DEFAULT_WINDOW).contains(&limits.window)
-                || limits.payload_bytes > 64348
+                || limits.payload_bytes > MAX_APPLICATION_MESSAGE_SIZE
                 || limits.retry_micros == 0
                 || limits.maximum_retry_micros < limits.retry_micros
                 || buffers.sends.len() < usize::from(limits.window)
@@ -1024,7 +1027,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
                 if self.listener && self.phase == Phase::Ready {
                     if self
                         .pending
-                        .is_none_or(|pending| pending.attempt.kind != AttemptKind::OpenAck)
+                        .is_none_or(|pending| pending.attempt.kind() != AttemptKind::OpenAck)
                     {
                         self.open_ack_due = true;
                     }
@@ -1178,104 +1181,6 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
             ChannelMessage::KeepAlive => Ok(Event::Ignored),
         }
     }
-    /// Encode one actual due control/reliable-data packet. The external tunnel
-    /// port must retain its exact bytes/token before actual original emission.
-    pub fn prepare_next<'output>(
-        &mut self,
-        now: MonoInstant,
-        output: &'output mut [u8],
-    ) -> Result<Option<Prepared<'id, 'output>>, Error> {
-        self.time(now)?;
-        if self.pending.is_some() {
-            return Err(Error::WouldBlock);
-        }
-        let mut send = None;
-        let (kind, message) = if self.destroy_due {
-            (
-                AttemptKind::Destroy,
-                ChannelMessage::Destroy {
-                    reserved: 0,
-                    channel: self.scope.channel,
-                },
-            )
-        } else if self.open_ack_due && self.phase == Phase::Ready {
-            (
-                AttemptKind::OpenAck,
-                ChannelMessage::OpenAck {
-                    reserved: 0,
-                    channel: self.scope.channel,
-                    port: self.address.port,
-                },
-            )
-        } else if self.ack_revision != self.ack_finished
-            && matches!(self.phase, Phase::Ready | Phase::Opening)
-        {
-            let (mid, futures) = self.ack();
-            (
-                AttemptKind::Ack,
-                ChannelMessage::DataAck {
-                    channel: self.scope.channel,
-                    futures,
-                    mid,
-                },
-            )
-        } else if (self.phase == Phase::Opening || self.reopening) && now >= self.open_retry {
-            (
-                AttemptKind::Open,
-                ChannelMessage::Open {
-                    options_bytes: [2, 0, 0, 0],
-                    h_port: self.challenge,
-                    channel: self.scope.channel,
-                },
-            )
-        } else if self.phase == Phase::Ready && !self.reopening {
-            let Some((slot, record)) = self
-                .sends
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, buffer)| {
-                    buffer
-                        .record
-                        .filter(|record| {
-                            record.state == SendState::Outstanding && record.retry_at <= now
-                        })
-                        .map(|record| (slot, record))
-                })
-                .min_by_key(|(_, record)| (record.retry_at, record.serial))
-            else {
-                return Ok(None);
-            };
-            send = Some(self.send_id(slot, record));
-            (
-                AttemptKind::Data,
-                ChannelMessage::Data {
-                    mid: record.mid,
-                    channel: self.scope.channel,
-                    payload: self.sends[slot].bytes.as_slice(),
-                },
-            )
-        } else {
-            return Ok(None);
-        };
-        let serial = self.attempt_serial.checked_add(1).ok_or(Error::Overflow)?;
-        let length = message.encode(output)?;
-        let attempt = Attempt {
-            scope: self.scope,
-            serial,
-            kind,
-            send,
-        };
-        self.pending = Some(Pending {
-            attempt,
-            exposed: false,
-            ack_revision: self.ack_revision,
-        });
-        self.attempt_serial = serial;
-        Ok(Some(Prepared {
-            attempt,
-            bytes: &output[..length],
-        }))
-    }
     /// Record only actual first physical exposure of the original external
     /// encrypted attempt. Merely preparing/encrypting/queueing must not call it.
     pub fn exposed(&mut self, attempt: Attempt<'id>) -> Result<(), Error> {
@@ -1285,7 +1190,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
             .filter(|pending| pending.attempt == attempt)
             .ok_or(Error::StaleGeneration)?;
         pending.exposed = true;
-        if let Some(send) = attempt.send {
+        if let Some(send) = attempt.send() {
             self.send_record(send)?;
             self.sends[send.slot]
                 .record
@@ -1314,9 +1219,8 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
             return Err(Error::OutcomeUnknown);
         }
         self.time(now)?;
-        match attempt.kind {
-            AttemptKind::Data => {
-                let send = attempt.send.ok_or(Error::StaleGeneration)?;
+        match attempt.action {
+            Action::Data(send) => {
                 self.send_record(send)?;
                 let record = self.sends[send.slot]
                     .record
@@ -1337,24 +1241,24 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
                     .saturating_mul(2)
                     .min(self.limits.maximum_retry_micros);
             }
-            AttemptKind::Open => {
+            Action::Open => {
                 self.open_retry = MonoInstant(now.0.saturating_add(self.open_delay));
                 self.open_delay = self
                     .open_delay
                     .saturating_mul(2)
                     .min(self.limits.maximum_retry_micros);
             }
-            AttemptKind::OpenAck => {
+            Action::OpenAck => {
                 if matches!(emission, Emission::Sent { .. } | Emission::Dropped) {
                     self.open_ack_due = false;
                 }
             }
-            AttemptKind::Ack => {
+            Action::Ack { .. } => {
                 if matches!(emission, Emission::Sent { .. } | Emission::Dropped) {
                     self.ack_finished = pending.ack_revision;
                 }
             }
-            AttemptKind::Destroy => {
+            Action::Destroy => {
                 if matches!(emission, Emission::Sent { .. } | Emission::Dropped) {
                     self.destroy_due = false;
                     self.phase = Phase::Closed;
@@ -1388,7 +1292,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         if record.state == SendState::Outstanding
             || self
                 .pending
-                .is_some_and(|pending| pending.attempt.send == Some(send))
+                .is_some_and(|pending| pending.attempt.send() == Some(send))
         {
             return Err(Error::WouldBlock);
         }
@@ -1434,7 +1338,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         if record.state == SendState::Outstanding
             || self
                 .pending
-                .is_some_and(|pending| pending.attempt.send == Some(send))
+                .is_some_and(|pending| pending.attempt.send() == Some(send))
         {
             return Err(Error::WouldBlock);
         }
@@ -1505,36 +1409,6 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
             sends: core::mem::take(&mut self.sends),
             receives: core::mem::take(&mut self.receives),
         })
-    }
-    /// Next due retry/control time, using only caller's canonical monotonic time.
-    #[must_use]
-    pub fn next_wakeup(&self) -> Option<MonoInstant> {
-        if self.pending.is_some() {
-            return None;
-        }
-        if self.destroy_due
-            || (self.open_ack_due && self.phase == Phase::Ready)
-            || (self.ack_revision != self.ack_finished
-                && matches!(self.phase, Phase::Opening | Phase::Ready))
-        {
-            return Some(self.last_now);
-        }
-        if self.reopening {
-            return Some(self.open_retry);
-        }
-        match self.phase {
-            Phase::Opening => Some(self.open_retry),
-            Phase::Ready => self
-                .sends
-                .iter()
-                .filter_map(|slot| {
-                    slot.record
-                        .filter(|record| record.state == SendState::Outstanding)
-                        .map(|record| record.retry_at)
-                })
-                .min(),
-            Phase::Closing | Phase::Closed => None,
-        }
     }
 }
 

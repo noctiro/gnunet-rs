@@ -1,7 +1,7 @@
 //! Local PILS identity changes preserve business ownership and original native
 //! debt. A carrier's actual local identity is a separate, per-source fact.
 use super::*;
-use gnunet_crypto::EddsaSignature;
+use gnunet_eddsa::EddsaSignature;
 
 impl<'id> Server<'id> {
     /// Called only for the actual validated PILS Identity observation. The public
@@ -25,7 +25,7 @@ impl<'id> Server<'id> {
             owner.update_identity(peer)?;
         }
         if self.routing_identity.is_some() {
-            self.own_hello.identity_changed()?;
+            self.own_hello.withdraw()?;
         }
         self.routing_identity = Some(peer);
         if let Some(ip) = self.ip.as_mut() {

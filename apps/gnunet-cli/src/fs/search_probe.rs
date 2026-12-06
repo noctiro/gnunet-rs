@@ -168,7 +168,7 @@ pub(super) fn run(
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut identities:[Instance;64]=std::array::from_fn(|_|Instance::new());
         let options=search::Options{anonymity:1,local_only:false,deadline,limits:search::Limits::default(),block:ublock::Limits::default(),protocol:ipc::ProtocolLimits::default(),native:ipc::Limits::default()};
-        let session=Session::<_,1024>::new(query,&mut identities,||source.duplicate(),options)?;
+        let session=Session::<1024>::new(query,&mut identities,source.duplicate()?,options)?;
         let mut driver=Automatic::new(session,automatic::Policy{max_running,..Default::default()})?.with_persistence(store);
         let stop=driver.stop_handle();let mut entropy=OsEntropy;
         let mut signals=super::stop::StopEvents::new()?;
@@ -179,7 +179,7 @@ pub(super) fn run(
             let actual={let mut next=std::pin::pin!(driver.next(&mut entropy));poll_fn(|cx|{if signals.poll(cx){stop.request();}next.as_mut().poll(cx)}).await};
             let value=match actual {
                 Ok(Some(Event::Search(step)))=>{
-                    match *step {
+                    match step {
                         Step::Result{result}|Step::Update{result}|Step::Pending{result}=>{
                             let record=driver.session().result(result).ok_or("original automatic result disappeared")?;
                             Some(json!({"event":"fs_search_probe_hit","result_id":result.index(),"uri":std::str::from_utf8(record.raw_uri()).ok(),"visible":record.visible(),"mandatory_missing":record.mandatory_missing()}))

@@ -1,9 +1,8 @@
 //! Local-only application composition. No peer job or backend is constructed.
 use super::reports::Reports;
 use crate::startup::{
-    foreground::{Diagnostics, Failures, Stage},
-    identity::{self, Dependencies, IdentityUpdate},
-    readiness::Announcement,
+    drive::{Diagnostics, Failures, Stage},
+    identity::{Dependencies, IdentityUpdate},
     settings::Settings,
 };
 use crate::{
@@ -69,15 +68,15 @@ pub(super) async fn run<'p>(
     dependencies: &mut Dependencies<'p, '_, '_>,
     mut identity: Identity<'p>,
     server: &mut Server<'_, '_, '_>,
-    ready: &mut Announcement<'_>,
     failures: &mut Failures,
 ) -> Result<(), Box<dyn Error>> {
     let reporter = dependencies.reporter.clone();
     let mut diagnostics = Diagnostics::new(reporter.clone());
     server.enable_management(settings.peer.node.management)?;
     let mut paused = false;
-    if let Err(error) = ready
-        .announce(*identity.peer().as_bytes(), None, &mut dependencies.signals)
+    if let Err(error) = dependencies
+        .control
+        .announce(*identity.peer().as_bytes(), None)
         .await
     {
         failures.record(Stage::Output, error);
@@ -89,11 +88,7 @@ pub(super) async fn run<'p>(
         let mut native_result = None;
         {
             let mut observing = std::pin::pin!(dependencies.pils.drive(None));
-            let mut resolving = std::pin::pin!(
-                dependencies
-                    .resolver
-                    .drive_waiting(None, |event| identity::resolver_event(&reporter, event))
-            );
+            let mut resolving = std::pin::pin!(dependencies.resolver.drive_waiting(&reporter));
             poll_fn(|cx| {
                 // Diagnostic failure wakes and follows the same original stop.
                 reporter.register(cx);
@@ -102,7 +97,7 @@ pub(super) async fn run<'p>(
                     return Poll::Ready(());
                 }
                 // Process controls cannot be starved by always-ready app IPC.
-                if let Poll::Ready(result) = dependencies.signals.poll(cx) {
+                if let Poll::Ready(result) = dependencies.control.poll(cx) {
                     stopping = Some(result);
                     return Poll::Ready(());
                 }
@@ -194,7 +189,7 @@ pub(super) async fn run<'p>(
             }
         }
         if let Some(Err(error)) = resolver_result {
-            failures.record(Stage::Resolver, Box::new(error));
+            failures.record(Stage::Resolver, error);
         }
         match native_result {
             Some(Err(error)) => failures.record(Stage::Application, Box::new(error)),

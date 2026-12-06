@@ -187,6 +187,15 @@ pub trait Backend: Lifecycle {
     where
         Self: 'a;
 
+    /// Retire the backend after the last operation. Durable backends may need
+    /// an explicit acknowledgement that their exclusive writer has released.
+    fn close(self) -> Result<(), Self::Error>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
+
     /// Merge key+exact value while retaining original UID/type/anonymity, or
     /// insert a stable new UID. Saturate priority/replication, max expiration.
     /// Quota eviction is one atomic commit; insufficient bounded work refuses

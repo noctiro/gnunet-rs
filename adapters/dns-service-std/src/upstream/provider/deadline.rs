@@ -126,10 +126,6 @@ mod tests {
     use tokio::time::Instant;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure deadline policy checks fixed instants without constructing native SDK objects"
-    )]
     fn waiting_and_late_ready_never_extend_the_original_interval() -> io::Result<()> {
         let now = Instant::now();
         let bound = Duration::from_secs(5);
@@ -154,10 +150,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure readiness transition policy verifies one bounded interval after an actual state change"
-    )]
     fn ready_to_waiting_has_one_new_fixed_interval() -> io::Result<()> {
         let now = Instant::now();
         let bound = Duration::from_secs(5);

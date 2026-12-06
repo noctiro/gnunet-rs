@@ -1,22 +1,19 @@
 //! Behavioral regressions over the actual service owner, without C credit.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Protocol assertions identify ownership and wire failures"
-)]
 #[path = "more_tests.rs"]
 mod more_tests;
 mod peer_admission;
+mod submission_budget;
 #[path = "review_generation_credit.rs"]
 mod review_generation_credit;
 #[path = "review_late_credit.rs"]
 mod review_late_credit;
 use super::*;
-use crate::application::{PeerState, SendAccess};
+use crate::application::{Dispatch, PeerState, SendAccess};
 use gnunet_service_runtime::framing::{Class, FrameStorage};
 use gnunet_wire::official::MessageSequence;
 use gnunet_wire::official::core::{
-    Direction, FULL_INBOUND, FULL_OUTBOUND, HEADER_INBOUND, HEADER_OUTBOUND, MessageTypes, Request,
-    Response, Traffic,
+    Direction, FULL_INBOUND, FULL_OUTBOUND, HEADER_INBOUND, HEADER_OUTBOUND, KxState, MessageTypes,
+    Request, Response, Traffic,
 };
 const LOCAL: PeerId = PeerId([17; 32]);
 const REMOTE: PeerId = PeerId([34; 32]);
@@ -33,10 +30,13 @@ fn apps() -> Applications {
 pub(super) fn command(a: &mut Applications, id: u64, r: Request<'_>) -> Result<(), Error> {
     let mut b = vec![0; 65535];
     let n = r.encode(&mut b)?;
-    a.request(id, b[..n].into())
+    match a.request(id, b[..n].into())? {
+        Dispatch::Handled => Ok(()),
+        Dispatch::Unknown => Err(Error::Unsupported),
+    }
 }
 fn init(a: &mut Applications, id: u64, options: u32, types: &[u16]) -> Result<(), Error> {
-    drop(a.attach(id)?);
+    a.attach(id, Waker::noop().clone())?;
     command(
         a,
         id,
@@ -56,7 +56,7 @@ fn set_access(a: &mut Applications, id: PeerId, access: SendAccess) {
         id,
         PeerState {
             class: PeerClass::MOBILE,
-            state: 7,
+            state: KxState(7),
             timeout: 123456,
             access,
         },
@@ -204,6 +204,53 @@ fn self_loopback_preserves_per_message_direction_order_and_real_header_profiles(
     assert!(all.iter().all(|v| v.len() == 44));
     Ok(())
 }
+
+#[test]
+fn single_loopback_transfers_the_receive_buffer_after_outbound_observation() -> Result<(), Error> {
+    use gnunet_wire::official::{
+        FrameBuffer, MessageHeader, MessageType,
+        core::{SEND_PREFIX, TRAFFIC_PREFIX},
+    };
+
+    const MESSAGE_LEN: u16 = 8 * 1024;
+    let mut message = [0x5a; MESSAGE_LEN as usize];
+    MessageHeader::from_total_size(MessageType::new(42), message.len())?.encode(&mut message)?;
+
+    let mut a = apps();
+    init(&mut a, 1, FULL_OUTBOUND | FULL_INBOUND, &[])?;
+    request(&mut a, 1, LOCAL, MESSAGE_LEN, 1)?;
+    drop(a.take_output(1).ok_or(Error::NotReady)?);
+
+    let mut input = FrameBuffer::zeroed(SEND_PREFIX + message.len(), 0)?;
+    Request::Send {
+        peer: LOCAL,
+        priority: 1,
+        deadline: 0,
+        messages: &message,
+    }
+    .encode(input.bytes_mut())?;
+    let original = input.bytes()[SEND_PREFIX..].as_ptr();
+    assert_eq!(a.request(1, input.input())?, Dispatch::Handled);
+    assert!(input.is_empty());
+    for direction in [Direction::Outbound, Direction::Inbound] {
+        let frame = a.take_output(1).ok_or(Error::NotReady)?;
+        assert_eq!(
+            Response::decode(frame.bytes(), ClassOrder::Little)?,
+            Response::Traffic {
+                direction,
+                peer: LOCAL,
+                traffic: Traffic::Full(&message)
+            },
+        );
+        assert_eq!(
+            frame.bytes()[TRAFFIC_PREFIX..].as_ptr() == original,
+            direction == Direction::Inbound
+        );
+    }
+    assert!(a.take_output(1).is_none());
+    Ok(())
+}
+
 #[test]
 fn canceled_replaced_request_releases_real_reservation_and_original_reply_ids() -> Result<(), Error>
 {
@@ -488,6 +535,108 @@ fn traffic_fanout_shares_each_wire_view_and_retires_only_the_saturated_client() 
 }
 
 #[test]
+fn accepted_outbound_reuses_the_single_body_and_compacts_for_a_tight_recipient() -> Result<(), Error>
+{
+    use gnunet_wire::official::{
+        FrameBuffer, MessageHeader, MessageType,
+        core::{SEND_PREFIX, TRAFFIC_PREFIX},
+    };
+
+    const SENDER: u64 = 1;
+    const FIRST: u64 = 2;
+    const TIGHT: u64 = 3;
+    const LAST: u64 = 4;
+    const PREVIEW: u64 = 5;
+    let mut body = [0x5a; 2048];
+    let header = MessageHeader::from_total_size(MessageType::new(42), body.len())?;
+    header.encode(&mut body)?;
+    let prior_len = TRAFFIC_PREFIX + MESSAGE.len();
+    let limits = Limits {
+        max_pending_bytes: TRAFFIC_PREFIX + body.len() + prior_len,
+        ..Limits::default()
+    };
+    let mut a = Applications::new(LOCAL, PeerClass::SERVER, ClassOrder::Little, limits);
+    for (id, options) in [
+        (SENDER, 0),
+        (FIRST, FULL_OUTBOUND),
+        (TIGHT, FULL_OUTBOUND),
+        (LAST, FULL_OUTBOUND),
+        (PREVIEW, HEADER_OUTBOUND),
+    ] {
+        init(&mut a, id, options, &[])?;
+    }
+    connected(&mut a, REMOTE);
+    for id in [SENDER, FIRST, TIGHT, LAST, PREVIEW] {
+        drop(outputs(&mut a, id));
+    }
+    a.traffic(
+        Direction::Outbound,
+        REMOTE,
+        MessageSequence::decode(&MESSAGE)?,
+    );
+    // Leave the prior wire frame queued only for TIGHT. Its remaining budget
+    // fits the new notification but not the original SEND prefix.
+    for id in [FIRST, LAST, PREVIEW] {
+        drop(a.take_output(id).ok_or(Error::NotReady)?);
+    }
+    request(
+        &mut a,
+        SENDER,
+        REMOTE,
+        u16::try_from(body.len()).map_err(|_| Error::Overflow)?,
+        1,
+    )?;
+    drop(a.take_output(SENDER).ok_or(Error::NotReady)?);
+    let mut wire = FrameBuffer::zeroed(SEND_PREFIX + body.len(), 0)?;
+    Request::Send {
+        peer: REMOTE,
+        priority: 1,
+        messages: &body,
+        deadline: 0,
+    }
+    .encode(wire.bytes_mut())?;
+    let original = wire.bytes()[SEND_PREFIX..].as_ptr();
+    a.request(SENDER, wire.input())?;
+    assert!(wire.bytes().is_empty());
+    let submission = a.find_submission(|_| true).ok_or(Error::NotReady)?;
+    let accepted = a.take_submission(submission).ok_or(Error::NotReady)?;
+    a.sent(REMOTE, accepted);
+
+    let first = a.take_output(FIRST).ok_or(Error::NotReady)?;
+    let last = a.take_output(LAST).ok_or(Error::NotReady)?;
+    assert!(matches!(first, FrameStorage::Shared(_)));
+    assert_eq!(first.bytes()[TRAFFIC_PREFIX..].as_ptr(), original);
+    assert!(std::ptr::eq(first.bytes(), last.bytes()));
+    assert_eq!(first.retained_bytes(), SEND_PREFIX + body.len());
+    assert_eq!(
+        a.take_output(TIGHT).ok_or(Error::NotReady)?.len(),
+        prior_len
+    );
+    let tight = a.take_output(TIGHT).ok_or(Error::NotReady)?;
+    assert!(matches!(tight, FrameStorage::Unique(_)));
+    assert_eq!(tight.retained_bytes(), tight.len());
+    assert_ne!(tight.bytes()[TRAFFIC_PREFIX..].as_ptr(), original);
+    assert_eq!(tight.bytes(), first.bytes());
+    for (notification, traffic) in [
+        (first, Traffic::Full(&body)),
+        (
+            a.take_output(PREVIEW).ok_or(Error::NotReady)?,
+            Traffic::Header(header),
+        ),
+    ] {
+        assert_eq!(
+            Response::decode(&notification, ClassOrder::Little)?,
+            Response::Traffic {
+                direction: Direction::Outbound,
+                peer: REMOTE,
+                traffic
+            },
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn traffic_routes_follow_message_kind_and_client_lifetime() -> Result<(), Error> {
     const BOTH: u64 = 7;
     const LATE: u64 = 2;
@@ -665,7 +814,7 @@ fn monitor_covers_unconfirmed_snapshot_and_continues_after_finished_marker() -> 
     let mut a = apps();
     let mut state = PeerState {
         class: PeerClass::UNKNOWN,
-        state: 2,
+        state: KxState(2),
         timeout: u64::MAX,
         access: SendAccess::Unconfirmed,
     };
@@ -673,7 +822,7 @@ fn monitor_covers_unconfirmed_snapshot_and_continues_after_finished_marker() -> 
     // Even with no monitors, a deadline refresh updates later snapshots.
     state.timeout = 900;
     a.set_peer(REMOTE, state);
-    drop(a.attach(1)?);
+    a.attach(1, Waker::noop().clone())?;
     command(&mut a, 1, Request::Monitor)?;
     let initial = outputs(&mut a, 1);
     assert_eq!(initial.len(), 2);
@@ -720,7 +869,7 @@ fn deadline_updates_retire_only_the_saturated_monitor() -> Result<(), Error> {
     connected(&mut a, REMOTE);
     drop(a.take_output(APPLICATION));
     for id in [SLOW_MONITOR, MONITOR] {
-        drop(a.attach(id)?);
+        a.attach(id, Waker::noop().clone())?;
         command(&mut a, id, Request::Monitor)?;
     }
     drop(outputs(&mut a, MONITOR));
@@ -731,7 +880,7 @@ fn deadline_updates_retire_only_the_saturated_monitor() -> Result<(), Error> {
 
     let mut state = PeerState {
         class: PeerClass::MOBILE,
-        state: 7,
+        state: KxState(7),
         timeout: 125000,
         access: SendAccess::Ready,
     };
@@ -779,8 +928,14 @@ fn admitted_request_size_cannot_be_bypassed_and_known_invalid_init_is_not_unknow
     request(&mut a, 1, LOCAL, 4, 1)?;
     assert_eq!(send(&mut a, 1, LOCAL, &MESSAGE), Err(Error::Malformed));
     send(&mut a, 1, LOCAL, &[0, 4, 0, 0])?;
-    assert!(!unknown_request(&[0, 8, 0, 64, 0x80, 0, 0, 0]));
-    assert!(unknown_request(&[0, 4, 0x7f, 0xff]));
+    assert_eq!(
+        a.request(1, [0, 8, 0, 64, 0x80, 0, 0, 0].as_slice().into()),
+        Err(Error::Unsupported),
+    );
+    assert_eq!(
+        a.request(1, [0, 4, 0x7f, 0xff].as_slice().into()),
+        Ok(Dispatch::Unknown),
+    );
     Ok(())
 }
 
@@ -1067,7 +1222,7 @@ async fn canonical_clock_rollback_preserves_monitor_target_and_errors_are_not_fo
     host.transport_frame(&bytes, 10_000_000)?;
     host.maintenance(10_000_000)?;
     assert_eq!(host.peers[&peer].session.next_deadline(), 11_000_000);
-    drop(host.applications.attach(1)?);
+    host.applications.attach(1, Waker::noop().clone())?;
     command(&mut host.applications, 1, Request::Monitor)?;
     let snapshot = outputs(&mut host.applications, 1);
     assert!(matches!(

@@ -2,10 +2,6 @@ use super::*;
 use gnunet_types::Error as Fault;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions check history admission and actual tombstone traversal"
-)]
 fn caller_memory_preserves_tombstone_history_and_member_cutoff() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;

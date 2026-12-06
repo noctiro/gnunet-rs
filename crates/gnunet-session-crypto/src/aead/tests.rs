@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Compare exact counter output, authenticated bytes and failure erasure."
-)]
 
 use super::*;
 

@@ -1,8 +1,4 @@
 //! Official C API vectors and focused UBLOCK authentication/refusal controls.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare real C UBLOCK vectors and tamper boundaries"
-)]
 use gnunet_crypto::gns::EdkeySecret;
 use gnunet_fs::{
     Content, Uri, metadata as md,

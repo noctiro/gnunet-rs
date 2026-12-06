@@ -4,6 +4,7 @@ use std::{
     ffi::{CStr, CString},
     io,
     mem::MaybeUninit,
+    path::PathBuf,
     ptr, slice,
 };
 
@@ -114,7 +115,7 @@ impl Account {
 /// # Errors
 /// Returns native database errors, allocation failures or an invalid record.
 pub fn user_by_uid(uid: u32) -> io::Result<Option<Account>> {
-    read_user(UserQuery::Uid(uid))
+    read_user(UserQuery::Uid(uid), copy_account)
 }
 
 /// Resolve a NUL-terminated account name using the native user database.
@@ -122,7 +123,26 @@ pub fn user_by_uid(uid: u32) -> io::Result<Option<Account>> {
 /// # Errors
 /// Returns native database errors, allocation failures or an invalid record.
 pub fn user_by_name(name: &CStr) -> io::Result<Option<Account>> {
-    read_user(UserQuery::Name(name))
+    read_user(UserQuery::Name(name), copy_account)
+}
+
+/// Read the effective user's home directory from the native user database.
+///
+/// An absent account or empty directory returns `None`. Environment variables
+/// do not affect the lookup.
+///
+/// # Errors
+/// Returns native database errors, allocation failures or an invalid record.
+pub fn effective_home_directory() -> io::Result<Option<PathBuf>> {
+    let uid = nix::unistd::geteuid().as_raw();
+    read_user(UserQuery::Uid(uid), |entry, scratch| {
+        let bytes = cstr_in_buffer(entry.pw_dir, scratch)?.to_bytes();
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        crate::os_bytes::decode_owned(copy_bytes(bytes)?).map(|home| Some(PathBuf::from(home)))
+    })
+    .map(Option::flatten)
 }
 
 /// Resolve a numeric GID to an original, owned group name.
@@ -142,10 +162,14 @@ enum UserQuery<'a> {
     unsafe_code,
     reason = "reentrant passwd queries write a caller-owned record"
 )]
-fn read_user(query: UserQuery<'_>) -> io::Result<Option<Account>> {
+fn read_user<T>(
+    query: UserQuery<'_>,
+    use_record: impl FnOnce(libc::passwd, &[u8]) -> io::Result<T>,
+) -> io::Result<Option<T>> {
     // SAFETY: libc initializes the matching passwd record on success and uses
-    // only the bounded scratch buffer for the returned name. The name query
-    // supplies a live NUL-terminated input.
+    // the supplied bounded scratch buffer for its strings. The name query
+    // supplies a live NUL-terminated input. `use_record` receives the scratch
+    // borrow only while it is live and validates any field it reads from it.
     unsafe {
         lookup(
             |record, scratch, bytes, matched| match query {
@@ -154,15 +178,17 @@ fn read_user(query: UserQuery<'_>) -> io::Result<Option<Account>> {
                     libc::getpwnam_r(name.as_ptr(), record, scratch, bytes, matched)
                 }
             },
-            |entry, scratch| {
-                Ok(Account {
-                    name: copy_name(name_in_buffer(entry.pw_name, scratch)?)?,
-                    uid: entry.pw_uid,
-                    gid: entry.pw_gid,
-                })
-            },
+            use_record,
         )
     }
+}
+
+fn copy_account(entry: libc::passwd, scratch: &[u8]) -> io::Result<Account> {
+    Ok(Account {
+        name: copy_name(cstr_in_buffer(entry.pw_name, scratch)?)?,
+        uid: entry.pw_uid,
+        gid: entry.pw_gid,
+    })
 }
 
 #[expect(
@@ -177,7 +203,7 @@ fn read_group<T>(gid: u32, use_name: impl FnOnce(&CStr) -> io::Result<T>) -> io:
             |record, scratch, bytes, matched| {
                 libc::getgrgid_r(gid, record, scratch, bytes, matched)
             },
-            |entry, scratch| use_name(name_in_buffer(entry.gr_name, scratch)?),
+            |entry, scratch| use_name(cstr_in_buffer(entry.gr_name, scratch)?),
         )
     }
 }
@@ -237,22 +263,26 @@ unsafe fn lookup<R, T>(
     }
 }
 
-fn name_in_buffer(name: *const libc::c_char, scratch: &[u8]) -> io::Result<&CStr> {
-    let start = name.addr().checked_sub(scratch.as_ptr().addr());
+fn cstr_in_buffer(value: *const libc::c_char, scratch: &[u8]) -> io::Result<&CStr> {
+    let start = value.addr().checked_sub(scratch.as_ptr().addr());
     start
         .and_then(|start| scratch.get(start..))
         .and_then(|bytes| CStr::from_bytes_until_nul(bytes).ok())
-        .ok_or_else(|| invalid("native account lookup returned an invalid name"))
+        .ok_or_else(|| invalid("native account lookup returned an invalid string"))
 }
 
 fn copy_name(name: &CStr) -> io::Result<CString> {
-    let bytes = name.to_bytes_with_nul();
+    CString::from_vec_with_nul(copy_bytes(name.to_bytes_with_nul())?)
+        .map_err(|_| invalid("native account name is invalid"))
+}
+
+fn copy_bytes(bytes: &[u8]) -> io::Result<Vec<u8>> {
     let mut owned = Vec::new();
     owned
         .try_reserve_exact(bytes.len())
         .map_err(out_of_memory)?;
     owned.extend_from_slice(bytes);
-    CString::from_vec_with_nul(owned).map_err(|_| invalid("native account name is invalid"))
+    Ok(owned)
 }
 
 fn out_of_memory(_: std::collections::TryReserveError) -> io::Error {

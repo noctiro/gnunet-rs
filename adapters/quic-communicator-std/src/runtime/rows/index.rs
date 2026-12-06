@@ -1,4 +1,4 @@
-//! Fallibly reserved wire ID lookup, independent of connection row storage.
+//! Fallibly reserved connection indexes, independent of packed row storage.
 use gnunet_resources::{PackedSlot, try_reserve_bounded};
 use gnunet_types::Error;
 use std::{
@@ -24,38 +24,40 @@ impl Hash for FlowId {
     }
 }
 
-pub(super) struct Index<K>(Storage<K>);
+pub(super) struct Index<K, V = PackedSlot>(Storage<K, V>);
 
-enum Storage<K> {
-    Compact(Vec<(K, PackedSlot)>),
-    Hashed(HashMap<K, PackedSlot>),
+enum Storage<K, V> {
+    Compact(Vec<(K, V)>),
+    Hashed(HashMap<K, V>),
 }
 
-pub(super) enum Vacancy<'a, K> {
-    Compact {
-        rows: &'a mut Vec<(K, PackedSlot)>,
-        key: K,
-    },
-    Hashed(VacantEntry<'a, K, PackedSlot>),
+pub(super) enum Vacancy<'a, K, V> {
+    Compact { rows: &'a mut Vec<(K, V)>, key: K },
+    Hashed(VacantEntry<'a, K, V>),
 }
 
-impl<K> Vacancy<'_, K> {
-    pub(super) fn insert(self, slot: PackedSlot) {
+impl<K, V> Vacancy<'_, K, V> {
+    pub(super) fn insert(self, value: V) {
         match self {
-            Self::Compact { rows, key } => rows.push((key, slot)),
+            Self::Compact { rows, key } => rows.push((key, value)),
             Self::Hashed(entry) => {
-                entry.insert(slot);
+                entry.insert(value);
             }
         }
     }
 }
 
-impl<K: Copy + Eq + Hash> Index<K> {
+pub(super) enum Binding<'a, K, V> {
+    Occupied(&'a mut V),
+    Vacant(Vacancy<'a, K, V>),
+}
+
+impl<K: Copy + Eq + Hash, V: Copy> Index<K, V> {
     pub(super) fn new() -> Self {
         Self(Storage::Compact(Vec::new()))
     }
 
-    pub(super) fn slot(&self, key: K) -> Option<PackedSlot> {
+    pub(super) fn get(&self, key: K) -> Option<V> {
         match &self.0 {
             Storage::Compact(rows) => rows
                 .iter()
@@ -80,51 +82,48 @@ impl<K: Copy + Eq + Hash> Index<K> {
         }
     }
 
-    pub(super) fn prepare(&mut self, key: K) -> Result<Vacancy<'_, K>, Error> {
+    pub(super) fn prepare(&mut self, key: K) -> Result<Vacancy<'_, K, V>, Error> {
         self.reserve()?;
-        match &mut self.0 {
-            Storage::Compact(rows) => {
-                if rows.iter().any(|(id, _)| *id == key) {
-                    return Err(Error::Conflict);
-                }
-                Ok(Vacancy::Compact { rows, key })
-            }
-            Storage::Hashed(rows) => match rows.entry(key) {
-                Entry::Vacant(entry) => Ok(Vacancy::Hashed(entry)),
-                Entry::Occupied(_) => Err(Error::Conflict),
-            },
+        self.reserved_vacancy(key)
+    }
+
+    pub(super) fn reserved_vacancy(&mut self, key: K) -> Result<Vacancy<'_, K, V>, Error> {
+        match self.reserved_binding(key)? {
+            Binding::Occupied(_) => Err(Error::Conflict),
+            Binding::Vacant(vacancy) => Ok(vacancy),
         }
     }
 
-    pub(super) fn remove(&mut self, key: K, slot: PackedSlot) {
-        let removed = match &mut self.0 {
+    pub(super) fn reserved_binding(&mut self, key: K) -> Result<Binding<'_, K, V>, Error> {
+        match &mut self.0 {
+            Storage::Compact(rows) => {
+                if let Some(index) = rows.iter().position(|(id, _)| *id == key) {
+                    return Ok(Binding::Occupied(&mut rows[index].1));
+                }
+                if rows.len() == rows.capacity() || rows.len() == COMPACT_LIMIT {
+                    return Err(Error::Capacity);
+                }
+                Ok(Binding::Vacant(Vacancy::Compact { rows, key }))
+            }
+            Storage::Hashed(rows) => {
+                let space = rows.len() < rows.capacity();
+                match rows.entry(key) {
+                    Entry::Occupied(entry) => Ok(Binding::Occupied(entry.into_mut())),
+                    Entry::Vacant(entry) if space => Ok(Binding::Vacant(Vacancy::Hashed(entry))),
+                    Entry::Vacant(_) => Err(Error::Capacity),
+                }
+            }
+        }
+    }
+
+    pub(super) fn take(&mut self, key: K) -> Option<V> {
+        match &mut self.0 {
             Storage::Compact(rows) => rows
                 .iter()
                 .position(|(id, _)| *id == key)
                 .map(|index| rows.swap_remove(index).1),
             Storage::Hashed(rows) => rows.remove(&key),
-        };
-        debug_assert_eq!(removed, Some(slot));
-    }
-
-    pub(super) fn rekey(&mut self, old: K, new: K, slot: PackedSlot) -> Result<(), Error> {
-        if let Storage::Compact(rows) = &mut self.0 {
-            if rows.iter().any(|(id, _)| *id == new) {
-                return Err(Error::Conflict);
-            }
-            let key = rows
-                .iter_mut()
-                .find(|(id, owner)| *id == old && *owner == slot)
-                .ok_or(Error::Stale)?;
-            key.0 = new;
-            return Ok(());
         }
-        if self.slot(old) != Some(slot) {
-            return Err(Error::Stale);
-        }
-        self.prepare(new)?.insert(slot);
-        self.remove(old, slot);
-        Ok(())
     }
 
     pub(super) fn reclaim(&mut self) {
@@ -148,6 +147,37 @@ impl<K: Copy + Eq + Hash> Index<K> {
 
     pub(super) fn clear(&mut self) {
         *self = Self::new();
+    }
+}
+
+impl<K: Copy + Eq + Hash> Index<K> {
+    pub(super) fn slot(&self, key: K) -> Option<PackedSlot> {
+        self.get(key)
+    }
+
+    pub(super) fn remove(&mut self, key: K, slot: PackedSlot) {
+        let removed = self.take(key);
+        debug_assert_eq!(removed, Some(slot));
+    }
+
+    pub(super) fn rekey(&mut self, old: K, new: K, slot: PackedSlot) -> Result<(), Error> {
+        if let Storage::Compact(rows) = &mut self.0 {
+            if rows.iter().any(|(id, _)| *id == new) {
+                return Err(Error::Conflict);
+            }
+            let key = rows
+                .iter_mut()
+                .find(|(id, owner)| *id == old && *owner == slot)
+                .ok_or(Error::Stale)?;
+            key.0 = new;
+            return Ok(());
+        }
+        if self.slot(old) != Some(slot) {
+            return Err(Error::Stale);
+        }
+        self.prepare(new)?.insert(slot);
+        self.remove(old, slot);
+        Ok(())
     }
 }
 

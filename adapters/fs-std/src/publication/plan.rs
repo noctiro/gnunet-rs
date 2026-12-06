@@ -2,13 +2,17 @@
 //! These local coordinates and body hashes add no GNUnet wire fields.
 mod file;
 pub mod indexed;
+mod positions;
 mod records;
 #[cfg(test)]
 mod tests;
 pub mod tree;
-use crate::{Buffers, Control, Progress, ReadFile, Repository};
+use crate::{
+    Buffers, Control, OwnedKeywords, Progress, ReadFile, Repository, keyword_list::KeywordLimits,
+};
 pub use file::{file_budget, prepare_file};
-use gnunet_fs::{Content, Uri, metadata, ublock};
+use gnunet_fs::{Content, Uri, content::Node, metadata, ublock};
+use gnunet_wire::official::datastore::MAX_VALUE_BYTES;
 pub use records::{prepare_keywords, prepare_namespace};
 use std::{fmt, mem::size_of};
 
@@ -27,6 +31,14 @@ pub struct Position {
     pub level: u8,
     /// Canonical ordinal within that level.
     pub index: u64,
+}
+impl Position {
+    fn from_node(node: Node) -> Self {
+        Self {
+            level: node.level(),
+            index: node.ordinal(),
+        }
+    }
 }
 /// One ordered standard PUT. Duplicate keys remain separate weighted operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,8 +68,8 @@ pub enum Artifact {
     Tree(tree::TreePlan),
     /// Ordered original KSK terms and exact selected target/metadata.
     Keywords {
-        /// Complete original canonical KSK bytes, preserving repeated terms.
-        query_uri: Vec<u8>,
+        /// Exact original labels and mandatory flags, preserving repeated terms.
+        keywords: OwnedKeywords,
         /// Complete canonical target URI of any supported official variant.
         target_uri: Vec<u8>,
         /// Exact selected official v2 metadata artifact; None preserves absence.
@@ -101,18 +113,25 @@ pub struct Limits {
     /// Actual signed-block, URI and strict metadata parsing bounds.
     pub ublock: ublock::Limits,
     /// Complete recursive source, directory artifact and work bounds.
-    pub tree: crate::network::tree_publish::TreeLimits,
+    pub tree: crate::TreeLimits,
+}
+impl Limits {
+    pub(crate) fn keyword_limits(self) -> KeywordLimits {
+        let mut uri = self.ublock.uri;
+        uri.max_keywords = uri.max_keywords.min(self.max_puts);
+        KeywordLimits::new(uri, self.ublock.max_label_bytes, self.max_plan_bytes)
+    }
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
             max_puts: 16_384,
             max_plan_bytes: 8 * 1024 * 1024,
-            max_payload_bytes: 65_535,
+            max_payload_bytes: MAX_VALUE_BYTES,
             max_stored_bytes: 1024 * 1024 * 1024,
             file: crate::Limits::default(),
             ublock: ublock::Limits::default(),
-            tree: crate::network::tree_publish::TreeLimits::default(),
+            tree: crate::TreeLimits::default(),
         }
     }
 }
@@ -128,10 +147,11 @@ pub enum Error {
     /// Original selected key-file authority refusal.
     Key(crate::namespace::key::Error),
     /// Original typed recursive source, directory planning or global budget refusal.
-    Tree(Box<crate::network::tree_publish::TreePublishCause>),
-    /// Original standard extractor/caller cause, including original descriptor
-    /// restoration failure. This remains a host-only metadata producer boundary.
-    Extraction(Box<crate::extraction::Error>),
+    Tree(Box<crate::TreeError>),
+    /// Original metadata provider failure, including any cleanup or restoration failure.
+    MetadataSource(Box<dyn std::error::Error + Send>),
+    /// Metadata provider stopped with no unresolved cleanup or restoration.
+    MetadataCancelled(Box<dyn std::error::Error + Send>),
     /// An explicit plan/object/work bound was exceeded.
     Limit,
     /// Plan fields or payloads differ from the original authenticated artifact.
@@ -145,7 +165,7 @@ impl fmt::Display for Error {
             Self::Artifact(e) => e.fmt(f),
             Self::Key(e) => e.fmt(f),
             Self::Tree(e) => e.fmt(f),
-            Self::Extraction(e) => e.fmt(f),
+            Self::MetadataSource(e) | Self::MetadataCancelled(e) => e.fmt(f),
             Self::Limit => f.write_str("FS publication plan limit exceeded"),
             Self::Binding => {
                 f.write_str("FS publication plan does not match its authenticated artifact")
@@ -161,7 +181,7 @@ impl std::error::Error for Error {
             Self::Artifact(e) => Some(e),
             Self::Key(e) => Some(e),
             Self::Tree(e) => Some(e.as_ref()),
-            Self::Extraction(e) => Some(e.as_ref()),
+            Self::MetadataSource(e) | Self::MetadataCancelled(e) => Some(e.as_ref()),
             _ => None,
         }
     }
@@ -169,11 +189,6 @@ impl std::error::Error for Error {
 impl From<crate::Error> for Error {
     fn from(e: crate::Error) -> Self {
         Self::Host(e)
-    }
-}
-impl From<crate::extraction::Error> for Error {
-    fn from(error: crate::extraction::Error) -> Self {
-        Self::Extraction(Box::new(error))
     }
 }
 impl From<std::io::Error> for Error {
@@ -201,8 +216,8 @@ impl From<crate::namespace::key::Error> for Error {
         Self::Key(e)
     }
 }
-impl From<crate::network::tree_publish::TreePublishCause> for Error {
-    fn from(e: crate::network::tree_publish::TreePublishCause) -> Self {
+impl From<crate::TreeError> for Error {
+    fn from(e: crate::TreeError) -> Self {
         Self::Tree(Box::new(e))
     }
 }
@@ -291,11 +306,11 @@ impl Plan {
                 }
             }
             Artifact::Keywords {
-                query_uri,
+                keywords,
                 target_uri,
                 metadata,
             } => {
-                add(query_uri.len())?;
+                add(keywords.as_encoded().len())?;
                 add(target_uri.len())?;
                 if let Some(m) = metadata {
                     add(m.len())?;

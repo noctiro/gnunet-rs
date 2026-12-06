@@ -1,8 +1,4 @@
 //! Exact local CLIENT callback stack uses real socket effect before NULL/free.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual loopback and original-slot sequencing assertions"
-)]
 use gnunet_config::Configuration;
 use gnunet_resolver_broker::{FamilyProfile, LiveConfiguration, Progress, SystemClock, broker};
 use std::{

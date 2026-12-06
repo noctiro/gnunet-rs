@@ -7,5 +7,6 @@ pub mod backend;
 /// Shared in-memory storage and streamed edits for fixed-width public catalogs.
 pub mod fixed_rows;
 /// Explicit bounded single-worker admission, drain and actual thread join.
+#[cfg(feature = "worker")]
 pub mod worker;
 pub use backend::Namespace;

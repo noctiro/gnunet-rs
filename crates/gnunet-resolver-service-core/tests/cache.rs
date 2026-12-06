@@ -1,12 +1,8 @@
 //! Exact source-derived cache policy; no system/native lookup is performed.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure cache fixtures assert literal source ordering, TTL and storage contracts."
-)]
-use gnunet_dns::AbsoluteTime;
+use gnunet_dns::{AbsoluteTime, Type, class};
 mod support;
 use gnunet_resolver_service_core::{
-    cache::{Cache, Hit as CacheHit, NameRef, RecordMeta},
+    cache::{Cache, Hit as CacheHit, NameRef, RecordMeta, RecordView},
     pool::BytePool,
     storage::Limits,
 };
@@ -50,8 +46,16 @@ fn returned_metadata_rejects_foreign_pools_and_reused_objects() -> Result<(), Er
     let mut second = Store::new([1, 1, 0, 1, 1, 1], 64)?;
     let mut a = new_cache(&mut first)?;
     let mut b = new_cache(&mut second)?;
-    a.insert_raw(b"q", b"q", 1, 1, u64::MAX, &[1; 4], None)?;
-    b.insert_raw(b"q", b"q", 1, 1, u64::MAX, &[2; 4], None)?;
+    let record = |data| RecordView {
+        owner: b"q",
+        kind: Type::A.0,
+        class: class::INTERNET,
+        expiration: AbsoluteTime::NEVER.as_micros(),
+        data,
+        target: None,
+    };
+    a.insert_raw(b"q", record(&[1; 4]))?;
+    b.insert_raw(b"q", record(&[2; 4]))?;
     let original = row(&mut a)?;
     let foreign = row(&mut b)?;
     assert_eq!(a.view(original)?.data, [1; 4]);
@@ -59,7 +63,7 @@ fn returned_metadata_rejects_foreign_pools_and_reused_objects() -> Result<(), Er
     assert!(matches!(b.view(original), Err(Error::StaleGeneration)));
 
     a.clear_dynamic()?;
-    a.insert_raw(b"q", b"q", 1, 1, u64::MAX, &[3; 4], None)?;
+    a.insert_raw(b"q", record(&[3; 4]))?;
     let replacement = row(&mut a)?;
     assert!(matches!(a.view(original), Err(Error::StaleGeneration)));
     assert_eq!(a.view(replacement)?.data, [3; 4]);

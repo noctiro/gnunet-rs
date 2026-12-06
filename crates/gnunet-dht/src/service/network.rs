@@ -6,17 +6,17 @@ use super::{
     Validity,
     output::{Observation, Stage},
     payloads::PreparedPayload,
-    replies::BlockNotice,
+    replies::{BlockNotice, ReplyContext},
 };
-use crate::routing::{self, PeerBloom, Selection, roster::Roster};
+use crate::routing::{self, Forwarding, PeerBloom, Selection, roster::Roster};
 use alloc::vec::Vec;
-use gnunet_block::{BlockType, Reply as BlockReply, ReplyEvaluation};
-use gnunet_crypto::{EddsaPublicKey, Entropy, hash512};
-use gnunet_types::Error;
+use gnunet_block::{BlockType, Reply as BlockReply};
+use gnunet_eddsa::EddsaPublicKey;
+use gnunet_hash::hash512;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::{
-    AbsoluteTime, Frame,
-    dht::{GetMessage, Path, PutMessage, ResultMessage, RouteOptions, ipc},
-    message_type as mt,
+    AbsoluteTime,
+    dht::{Path, PeerMessage, PeerPacket, PutMessage, ResultMessage, RouteOptions, ipc},
 };
 mod types;
 use types::RoutingIdentity;
@@ -33,6 +33,7 @@ mod jobs;
 use jobs::{Charge, Class, Jobs, Terminal};
 mod lookup;
 use lookup::GetQuery;
+mod cache;
 mod monitors;
 use monitors::{Fanouts, MonitorFanout};
 mod peers;
@@ -42,7 +43,7 @@ use puts::Puts;
 mod queue;
 use queue::serial_index;
 mod routes;
-use routes::ReverseRoutes;
+use routes::{ReverseRoutes, Slot};
 mod schedule;
 use schedule::Retries;
 
@@ -55,7 +56,6 @@ enum BlockOrigin<'a> {
         cache: bool,
     },
     ForeignHello,
-    LocalHello,
 }
 
 struct PreparedFanout<'id> {
@@ -70,6 +70,8 @@ pub struct NetworkOwner<'id> {
     limits: Limits,
     policy: Policy,
     serial: u64,
+    cache_serial: u64,
+    cache_completion: Option<cache::CacheCompletion<'id>>,
     peers: Peers<'id>,
     routes: ReverseRoutes<'id>,
     pending: Jobs<'id>,
@@ -98,6 +100,13 @@ impl<'id> NetworkOwner<'id> {
         local
             .cache
             .set_routing_scope(peers.local().key(), limits.cache_path_bytes);
+        if let Some(cache) = &mut local.external_cache {
+            cache.set_routing_scope(
+                *peers.local().public(),
+                limits.cache_path_bytes,
+                limits.path_entries,
+            );
+        }
         Ok(Self {
             peers,
             routes,
@@ -110,6 +119,8 @@ impl<'id> NetworkOwner<'id> {
             limits,
             policy,
             serial: 0,
+            cache_serial: 0,
+            cache_completion: None,
             closed: false,
         })
     }
@@ -133,10 +144,30 @@ impl<'id> NetworkOwner<'id> {
         self.prune_unissued();
         let identity = RoutingIdentity::new(identity);
         self.local.cache.rotate_identity(identity.key());
+        if let Some(cache) = &mut self.local.external_cache {
+            cache.set_routing_scope(
+                *identity.public(),
+                self.limits.cache_path_bytes,
+                self.limits.path_entries,
+            );
+        }
         self.local.replace_own_hello(None);
         self.peers.rotate(identity);
         self.wake_puts();
         Ok(true)
+    }
+    /// Whether to try a discovered address with the current routing identity and peer roster.
+    /// Existing peers may offer another address even when their bucket is full.
+    #[must_use]
+    pub fn wants_peer_address(&self, identity: &[u8; 32]) -> bool {
+        !self.closed && self.peers.wants_address(identity)
+    }
+    /// Whether this connected peer currently holds a forwarding slot in its XOR bucket.
+    ///
+    /// # Errors
+    /// Rejects a foreign or retired peer token.
+    pub fn has_routing_slot(&self, peer: Peer<'id>) -> Result<bool, Error> {
+        self.peers.has_routing_slot(peer)
     }
     /// Admit one actual authenticated source. A replacement must first retire
     /// its old source token; a matching public identity does not revive it.
@@ -281,11 +312,39 @@ impl<'id> NetworkOwner<'id> {
     ) -> Result<Outcome, Error> {
         self.open()?;
         self.peer(peer)?;
-        match Frame::decode(input)?.header().message_type() {
-            mt::DHT_P2P_GET => self.get(peer, GetMessage::decode(input)?, now, blocks, entropy),
-            mt::DHT_P2P_PUT => self.put(peer, PutMessage::decode(input)?, now, blocks, entropy),
-            mt::DHT_P2P_RESULT => self.result(peer, ResultMessage::decode(input)?, now, blocks),
-            _ => Err(Error::Unsupported),
+        self.admit_peer_packet(peer, PeerPacket::decode(input)?, now, blocks, entropy)
+    }
+    /// Consume a routing packet whose layout was already checked by the carrier.
+    /// Peer admission, BLOCK validation and verification of the recorded path
+    /// still belong to this owner.
+    ///
+    /// # Errors
+    /// Refuses a stale peer, an invalid block or path, or work that exceeds the
+    /// original owner's capacity.
+    pub fn ingest_peer_packet(
+        &mut self,
+        peer: Peer<'id>,
+        packet: PeerPacket<'_>,
+        now: u64,
+        blocks: &mut impl NetworkBlocks,
+        entropy: &mut impl Entropy,
+    ) -> Result<Outcome, Error> {
+        self.open()?;
+        self.peer(peer)?;
+        self.admit_peer_packet(peer, packet, now, blocks, entropy)
+    }
+    fn admit_peer_packet(
+        &mut self,
+        peer: Peer<'id>,
+        packet: PeerPacket<'_>,
+        now: u64,
+        blocks: &mut impl NetworkBlocks,
+        entropy: &mut impl Entropy,
+    ) -> Result<Outcome, Error> {
+        match packet.message() {
+            PeerMessage::Get(message) => self.get(peer, message, now, blocks, entropy),
+            PeerMessage::Put(message) => self.put(peer, message, now, blocks, entropy),
+            PeerMessage::Result(message) => self.result(peer, message, now, blocks),
         }
     }
     /// Advance canonical deadlines and attempt eligible local retries. A GET
@@ -530,14 +589,12 @@ impl<'id> NetworkOwner<'id> {
         if &key != self.peers.local().key() {
             return Err(Error::Authentication);
         }
-        // Prepare the dedicated allocation before local output or the old
-        // announcement changes. Delivery uses the original borrowed HELLO.
+        // Keep the current announcement separate from ordinary local results.
         let block = hello_block(&key, payload, expiration);
         let prepared = self.local.payloads.prepare(payload)?;
         if prepared.capacity(&self.local.payloads) > self.local.limits.block_bytes {
             return Err(Error::Capacity);
         }
-        self.accept_block(&block, BlockOrigin::LocalHello, now, blocks, None)?;
         let payload = self.local.payloads.store(prepared);
         self.local
             .replace_own_hello(Some(super::Entry::new(&block, payload, Vec::new())));
@@ -577,6 +634,7 @@ impl<'id> NetworkOwner<'id> {
     /// The caller must additionally close/drain its original native frame queues.
     pub fn close(&mut self) {
         self.closed = true;
+        self.retire_external_cache();
         self.local.close();
         // No monitoring MQ remains: abandon notifications without claiming
         // their delivery or prematurely retiring issued signing tombstones.
@@ -673,9 +731,11 @@ impl<'id> NetworkOwner<'id> {
         Selection::new(self.peers.local().key(), key).plan(
             &self.peers,
             visited,
-            self.policy.estimate,
-            hop,
-            replication,
+            Forwarding {
+                estimate: self.policy.estimate,
+                hop,
+                replication,
+            },
             entropy,
         )
     }
@@ -919,113 +979,116 @@ impl<'id> NetworkOwner<'id> {
         }
         let hash = incoming.payload_hash();
         let mut outputs = Vec::new();
-        let mut updates = Vec::new();
+        enum Updates {
+            Filtered(Vec<(Slot, Option<Filter>)>),
+            Seen(Vec<Slot>),
+        }
+        let mut updates = if installed {
+            Updates::Filtered(Vec::new())
+        } else {
+            Updates::Seen(Vec::new())
+        };
         let mut charge = Charge::default();
         let mut serial = self.serial;
         for (slot, route) in matches {
             if route.until <= now
                 || route.peer == peer
                 || (route.kind != 0 && route.kind != result.block_type)
-                || route.filter.has_seen(&hash)
                 || (!route.options.contains(RouteOptions::FIND_APPROXIMATE) && route.key != key)
             {
                 continue;
             }
-            let original_peer = route.peer;
-            let requested = route.key;
-            let options = route.options;
-            let until = route.until;
-            let mut filter = route.filter.duplicate()?;
-            let evaluation = evaluate_reply(
-                blocks,
-                route.kind,
-                &key,
-                &route.xquery,
-                &block,
-                &hash,
-                now,
-                installed,
-                &mut filter,
-            )?;
-            if !matches!(evaluation, ReplyEvaluation::More | ReplyEvaluation::Last) {
-                continue;
+            match &mut updates {
+                Updates::Filtered(updates) => {
+                    let candidate = ValidatedReply::new(
+                        block.kind,
+                        BlockReply::new(&key, Some(&route.xquery), block.payload)
+                            .with_payload_hash(&hash),
+                        now,
+                    );
+                    let Some((evaluation, filter)) = route
+                        .filter
+                        .stage_reply(blocks, route.kind, candidate, &hash)?
+                    else {
+                        continue;
+                    };
+                    updates.try_reserve(1).map_err(|_| Error::Capacity)?;
+                    updates.push((slot, evaluation.continuation(filter)));
+                }
+                Updates::Seen(slots) => {
+                    // No BLOCK verdict can change the group or finish the route.
+                    if !route.filter.should_record_seen(&hash)? {
+                        continue;
+                    }
+                    slots.try_reserve(1).map_err(|_| Error::Capacity)?;
+                    slots.push(slot);
+                }
             }
-            let frame = ResultFrame::new(result_for(&block, &requested, options))?;
+            let frame = ResultFrame::new(result_for(&block, &route.key, route.options))?;
             charge = charge.checked_add(Charge::frame(frame.wire_len()))?;
             self.pending.check(charge)?;
             outputs.try_reserve(1).map_err(|_| Error::Capacity)?;
-            updates.try_reserve(1).map_err(|_| Error::Capacity)?;
             let job = next_job(&mut serial, self.local.brand)?;
             outputs.push(
                 frame.stage(
                     job,
-                    original_peer,
+                    route.peer,
                     &hash,
                     finite_add(now, self.limits.operation_lifetime_micros)?
-                        .min(until)
+                        .min(route.until)
                         .min(block.expiration),
                     (),
                 )?,
             );
-            updates.push((
-                slot,
-                (evaluation != ReplyEvaluation::Last).then_some(filter),
-            ));
         }
         let mut fanout = self.prepare_fanout(outputs, block.payload)?;
-        if !installed {
-            // Only borrowed metadata is needed. In particular, do not copy an
-            // unknown payload into Entry merely to reuse trusted cache logic.
-            self.accept_opaque(
-                &super::Reply {
-                    key: result.key,
-                    kind: block.kind,
-                    options: u32::from(block.options.bits()),
-                    expiration,
-                    payload: block.payload,
-                    put: block.put,
-                    get: block.get,
-                    truncated: block.truncated,
-                },
-                &hash,
-            )?;
-            self.routes.finish_replies(result.key, updates);
-            self.commit_fanout(fanout);
-            return Ok(Outcome::OpaqueResult);
-        }
-        let validated = ValidatedBlock {
-            reply: Reply {
-                key: &key,
-                kind: block.kind,
-                options: u32::from(block.options.bits()),
-                expiration,
-                payload: block.payload,
-                put: block.put,
-                get: block.get,
-                truncated: block.truncated,
-            },
-            hash,
+        let reply = Reply {
+            key: &key,
+            kind: block.kind,
+            options: u32::from(block.options.bits()),
+            expiration,
+            payload: block.payload,
+            put: block.put,
+            get: block.get,
+            truncated: block.truncated,
         };
-        self.accept_block(
-            &validated,
-            BlockOrigin::PeerResult {
-                query_key: result.key,
-                cache: self.limits.cache_results,
-            },
-            now,
-            blocks,
-            fanout.as_mut().map(|fanout| &mut fanout.payload),
-        )?;
-        self.routes.finish_replies(result.key, updates);
+        let payload = fanout.as_mut().map(|fanout| &mut fanout.payload);
+        let outcome = match updates {
+            Updates::Filtered(updates) => {
+                self.accept_block(
+                    &ValidatedBlock { reply, hash },
+                    BlockOrigin::PeerResult {
+                        query_key: result.key,
+                        cache: self.limits.cache_results,
+                    },
+                    now,
+                    blocks,
+                    payload,
+                )?;
+                self.routes.finish_replies(result.key, updates);
+                Outcome::Result
+            }
+            Updates::Seen(slots) => {
+                let seen = self.routes.prepare_seen(slots, hash)?;
+                Self::accept_opaque(&mut self.local, &reply, &hash, payload)?;
+                seen.apply();
+                Outcome::OpaqueResult
+            }
+        };
         self.commit_fanout(fanout);
-        Ok(Outcome::Result)
+        Ok(outcome)
     }
-    fn accept_opaque(&mut self, reply: &super::Reply<'_>, hash: &[u8; 64]) -> Result<(), Error> {
+    fn accept_opaque(
+        local: &mut LocalOwner<'id>,
+        reply: &Reply<'_>,
+        hash: &[u8; 64],
+        forwarded: Option<&mut PreparedPayload>,
+    ) -> Result<(), Error> {
         let mut stage = Stage::default();
-        let updates = self.local.stage_opaque_replies(&mut stage, reply, hash)?;
-        let output = self.local.output.prepare(stage)?;
+        let updates = local.stage_opaque_replies(&mut stage, reply, hash, forwarded)?;
+        let output = local.output.prepare(stage)?;
         updates
-            .prepare(&mut self.local.queries, self.local.limits.seen_hashes)?
+            .prepare(&mut local.queries, local.limits.seen_hashes)?
             .apply();
         output.commit();
         Ok(())
@@ -1036,13 +1099,12 @@ impl<'id> NetworkOwner<'id> {
         origin: BlockOrigin<'_>,
         now: u64,
         blocks: &mut impl NetworkBlocks,
-        forwarded: Option<&mut PreparedPayload>,
+        mut forwarded: Option<&mut PreparedPayload>,
     ) -> Result<(), Error> {
         let (query_key, cache) = match origin {
-            BlockOrigin::PeerPut { cache } => (None, cache),
-            BlockOrigin::PeerResult { query_key, cache } => (Some(query_key), cache),
-            BlockOrigin::ForeignHello => (None, true),
-            BlockOrigin::LocalHello => (None, false),
+            BlockOrigin::PeerPut { cache } => (block.reply.key, cache),
+            BlockOrigin::PeerResult { query_key, cache } => (query_key, cache),
+            BlockOrigin::ForeignHello => (block.reply.key, true),
         };
         // Stage fallible frames and query filters before committing any effect.
         let mut local_stage = Stage::default();
@@ -1053,8 +1115,11 @@ impl<'id> NetworkOwner<'id> {
         let updates = self.local.stage_block_replies(
             &mut local_stage,
             block,
-            query_key,
-            notice,
+            ReplyContext {
+                query_key,
+                notice,
+                prepared: forwarded.as_deref_mut(),
+            },
             now,
             blocks,
         )?;
@@ -1062,9 +1127,17 @@ impl<'id> NetworkOwner<'id> {
         let output = self.local.output.prepare(local_stage)?;
         let updates = updates.prepare(&mut self.local.queries, self.local.limits.seen_hashes)?;
         if cache {
-            self.local
-                .cache
-                .store(block, now, &mut self.local.payloads, forwarded);
+            if let Some(cache) = &mut self.local.external_cache {
+                if let Some(prepared) = forwarded {
+                    cache.offer_prepared(&block.metadata(), prepared, &self.local.payloads);
+                } else {
+                    cache.offer(block);
+                }
+            } else {
+                self.local
+                    .cache
+                    .store(block, now, &mut self.local.payloads, forwarded);
+            }
         }
         updates.apply();
         output.commit();
@@ -1072,53 +1145,7 @@ impl<'id> NetworkOwner<'id> {
         Ok(())
     }
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Original query fields, concrete candidate, current time, registry fact and original filter are independent BLOCK inputs"
-)]
-fn evaluate_reply(
-    blocks: &mut impl NetworkBlocks,
-    requested: u32,
-    key: &[u8; 64],
-    xquery: &[u8],
-    block: &Block<'_>,
-    hash: &[u8; 64],
-    now: u64,
-    installed: bool,
-    filter: &mut Filter,
-) -> Result<ReplyEvaluation, Error> {
-    if filter.has_seen(hash) {
-        return Ok(ReplyEvaluation::Duplicate);
-    }
-    let evaluation = if installed {
-        blocks.filtered_reply(
-            requested,
-            ValidatedReply::new(
-                block.kind,
-                BlockReply::new(key, Some(xquery), block.payload).with_payload_hash(hash),
-                now,
-            ),
-            filter,
-        )?
-    } else {
-        // Unknown XQUERY/filter semantics cannot establish irrelevant or Last.
-        ReplyEvaluation::More
-    };
-    if evaluation == ReplyEvaluation::Unsupported {
-        return Err(Error::Unsupported);
-    }
-    let evaluation = if requested == 0 && evaluation == ReplyEvaluation::Last {
-        ReplyEvaluation::More
-    } else {
-        evaluation
-    };
-    if (filter.is_opaque() || !installed)
-        && matches!(evaluation, ReplyEvaluation::More | ReplyEvaluation::Last)
-    {
-        filter.mark_exact(hash)?;
-    }
-    Ok(evaluation)
-}
+
 fn result_for<'a>(
     block: &'a Block<'_>,
     requested: &'a [u8; 64],
@@ -1160,11 +1187,9 @@ fn next_job<'id>(serial: &mut u64, brand: Brand<'id>) -> Result<Job<'id>, Error>
         serial: *serial,
     })
 }
-// Existing local-origin profile: retain the caller's original u32 intent and
-// monitor data, but choose a bounded u16 value for a newly originated P2P GET
-// or PUT. Received P2P fields never pass this boundary; their full u16 datum is
-// forwarded unchanged, with fanout independently limited by routing::plan.
-fn origin_replication(replication: u32) -> u16 {
+// Local GET accepts the full u32 for the request and its monitor notice.
+// Bound the requested fanout when originating a peer GET.
+fn get_replication(replication: u32) -> u16 {
     replication.min(routing::MAX_REPLICATION as u32) as u16
 }
 fn finite_add(now: u64, delta: u64) -> Result<u64, Error> {

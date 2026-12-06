@@ -3,95 +3,67 @@
 //! recycling channel/tunnel rows
 //! does not lose cumulative observations. No global state, allocation or clock.
 use core::cell::Cell;
-/// Number of supported official non-DHT observations. C-only queued duplicate
-/// eviction, fresh-candidate replacement and the absent dual-KX state have no
-/// false zero registration.
-pub const COUNT: usize = 32;
-/// Exact official metric names in snapshot order.
-pub const NAMES: [&[u8]; COUNT] = [
-    b"# clients",
-    b"# payload received from clients",
-    b"# channels",
-    b"# duplicate CREATE_ACKs",
-    b"# duplicate DATA (ancient or future)",
-    b"# duplicate DATA",
-    b"# messages dropped due to slow client",
-    b"# duplicate DATA_ACKs",
-    b"# keepalives sent",
-    b"# latencies observed",
-    b"# buffer use",
-    b"# messages dropped due to full buffer",
-    b"# messages dropped due to route destruction",
-    b"# routes",
-    b"# KX transmitted",
-    b"# KX_AUTH transmitted",
-    b"# Ratchet key already known",
-    b"# Root key already known",
-    b"# Useless KX",
-    b"# KX received",
-    b"# Duplicate KX received",
-    b"# Duplicate unverified KX received",
-    b"# Fresh KX setup",
-    b"# redundant KX_AUTH received",
-    b"# KX_AUTH not using our last KX received (auth failure)",
-    b"# KX_AUTH received",
-    b"# keepalives received",
-    b"# received encrypted without any KX",
-    b"# received encrypted without KX",
-    b"# unable to decrypt",
-    b"# decrypted bytes",
-    b"# encrypted bytes",
-];
-/// True for actual current-resource observations, false for cumulative events.
-pub const GAUGES: [bool; COUNT] = [
-    true, false, false, false, false, false, false, false, false, false, true, false, false, true,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false,
-];
-#[derive(Clone, Copy)]
-pub(crate) enum Metric {
-    Clients,
-    Payload,
-    Channels,
-    DuplicateCreateAck,
-    DuplicateDataWindow,
-    DuplicateData,
-    SlowClient,
-    DuplicateDataAck,
-    KeepaliveSent,
-    Latencies,
-    BufferUse,
-    FullBuffer,
-    RouteDestroyed,
-    Routes,
-    KxSent,
-    AuthSent,
-    RatchetKnown,
-    RootKnown,
-    UselessKx,
-    KxReceived,
-    DuplicateKx,
-    DuplicateUnverifiedKx,
-    FreshKx,
-    RedundantAuth,
-    AuthFailure,
-    AuthReceived,
-    KeepaliveReceived,
-    EncryptedWithoutAnyKx,
-    EncryptedWithoutKx,
-    UnableDecrypt,
-    DecryptedBytes,
-    EncryptedBytes,
+
+// Keep each official statistic's index, name and gauge semantics together.
+macro_rules! metrics {
+    ($($key:ident => ($name:literal, $gauge:literal)),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        pub(crate) enum Metric { $($key),+ }
+        /// Number of entries in a CADET statistics snapshot.
+        pub const COUNT: usize = [$(Metric::$key),+].len();
+        /// Official metric names in snapshot order.
+        pub const NAMES: [&[u8]; COUNT] = [$($name),+];
+        /// Whether each entry measures a current resource rather than cumulative events.
+        pub const GAUGES: [bool; COUNT] = [$($gauge),+];
+    };
 }
 
+metrics! {
+    Clients => (b"# clients", true),
+    Payload => (b"# payload received from clients", false),
+    Channels => (b"# channels", false),
+    DuplicateCreateAck => (b"# duplicate CREATE_ACKs", false),
+    DuplicateDataWindow => (b"# duplicate DATA (ancient or future)", false),
+    DuplicateData => (b"# duplicate DATA", false),
+    SlowClient => (b"# messages dropped due to slow client", false),
+    DuplicateDataAck => (b"# duplicate DATA_ACKs", false),
+    KeepaliveSent => (b"# keepalives sent", false),
+    Latencies => (b"# latencies observed", false),
+    BufferUse => (b"# buffer use", true),
+    FullBuffer => (b"# messages dropped due to full buffer", false),
+    RouteDestroyed => (b"# messages dropped due to route destruction", false),
+    Routes => (b"# routes", true),
+    KxSent => (b"# KX transmitted", false),
+    AuthSent => (b"# KX_AUTH transmitted", false),
+    RatchetKnown => (b"# Ratchet key already known", false),
+    RootKnown => (b"# Root key already known", false),
+    UselessKx => (b"# Useless KX", false),
+    KxReceived => (b"# KX received", false),
+    DuplicateKx => (b"# Duplicate KX received", false),
+    DuplicateUnverifiedKx => (b"# Duplicate unverified KX received", false),
+    FreshKx => (b"# Fresh KX setup", false),
+    RedundantAuth => (b"# redundant KX_AUTH received", false),
+    AuthFailure => (b"# KX_AUTH not using our last KX received (auth failure)", false),
+    AuthReceived => (b"# KX_AUTH received", false),
+    KeepaliveReceived => (b"# keepalives received", false),
+    EncryptedWithoutAnyKx => (b"# received encrypted without any KX", false),
+    EncryptedWithoutKx => (b"# received encrypted without KX", false),
+    UnableDecrypt => (b"# unable to decrypt", false),
+    DecryptedBytes => (b"# decrypted bytes", false),
+    EncryptedBytes => (b"# encrypted bytes", false),
+}
+
+#[cfg(feature = "peer-engine")]
 #[derive(Clone, Copy)]
 pub(crate) struct Gauge(Metric);
 
+#[cfg(feature = "peer-engine")]
 impl Gauge {
     pub(crate) const RELAY_FRAMES: Self = Self(Metric::BufferUse);
     pub(crate) const RELAY_ROUTES: Self = Self(Metric::Routes);
 }
 
+#[cfg(feature = "peer-engine")]
 #[derive(Clone, Copy)]
 pub(crate) enum GaugeChange {
     Added,
@@ -187,6 +159,7 @@ impl Store {
             self.overflowed.set(true)
         }
     }
+    #[cfg(feature = "peer-engine")]
     pub(crate) fn bytes(&self, metric: Metric, amount: usize) {
         if let Ok(amount) = u64::try_from(amount) {
             self.add(metric, amount)
@@ -223,6 +196,7 @@ impl OwnedStore {
     pub(crate) fn add(&mut self, metric: Metric, amount: u64) {
         self.update(metric, |value| value.checked_add(amount));
     }
+    #[cfg(feature = "peer-engine")]
     pub(crate) fn change(&mut self, gauge: Gauge, change: GaugeChange) {
         self.update(gauge.0, |value| match change {
             GaugeChange::Added => value.checked_add(1),

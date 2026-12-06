@@ -1,6 +1,7 @@
 //! Literal communicator addresses, independent of TLS/PID authentication.
 //! This layer contains neither DNS nor a default port. The original IPC string
 //! codec owns the terminating NUL; these byte slices never contain that NUL.
+use crate::Profile;
 use core::{
     fmt::{self, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
@@ -9,23 +10,6 @@ use core::{
 use gnunet_types::Error;
 /// Longest canonical address: http3- + [eight IPv6 groups]:65535.
 pub const MAX_ENCODED_LEN: usize = 53;
-/// Exact distinct production address prefix, not evidence of ALPN or identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Profile {
-    /// Raw GNUnet frames over the raw QUIC application profile.
-    Raw,
-    /// Actual HTTP/3 application profile.
-    Http3,
-}
-impl Profile {
-    /// Exact registered communicator prefix, without its following hyphen.
-    pub const fn prefix(self) -> &'static str {
-        match self {
-            Self::Raw => crate::raw::ADDRESS_PREFIX,
-            Self::Http3 => crate::h3::ADDRESS_PREFIX,
-        }
-    }
-}
 /// Checked literal IP/port. No URL, hostname, private envelope, flowinfo or
 /// interface scope is inferred from an advertisement or queue request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,13 +36,15 @@ impl Address {
         if input.contains(&0) {
             return Err(Error::Malformed);
         }
-        let (profile, body) = if let Some(body) = input.strip_prefix(b"quic-") {
-            (Profile::Raw, body)
-        } else if let Some(body) = input.strip_prefix(b"http3-") {
-            (Profile::Http3, body)
-        } else {
-            return Err(Error::Unsupported);
-        };
+        let (profile, body) = [Profile::Raw, Profile::Http3]
+            .into_iter()
+            .find_map(|profile| {
+                let body = input
+                    .strip_prefix(profile.prefix().as_bytes())?
+                    .strip_prefix(b"-")?;
+                Some((profile, body))
+            })
+            .ok_or(Error::Unsupported)?;
         let text = str::from_utf8(body).map_err(|_| Error::Malformed)?;
         let socket = if let Some(ip) = text.strip_prefix('[') {
             let (ip, port) = ip.split_once("]:").ok_or(Error::Malformed)?;

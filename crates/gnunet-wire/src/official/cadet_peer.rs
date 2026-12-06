@@ -502,6 +502,16 @@ pub enum ChannelMessage<'a> {
     KeepAlive,
 }
 impl<'a> ChannelMessage<'a> {
+    /// Construct a locally originated OPEN with the official native option bytes.
+    #[must_use]
+    pub const fn open(h_port: [u8; 64], channel: u32) -> Self {
+        Self::Open {
+            options_bytes: 2_u32.to_ne_bytes(),
+            h_port,
+            channel,
+        }
+    }
+
     /// Decode one exact current plaintext record; payload bytes remain borrowed.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
         let frame = Frame::decode(bytes)?;
@@ -551,14 +561,19 @@ impl<'a> ChannelMessage<'a> {
     }
     /// Exact complete encoded length, checking the official BE16 width.
     pub fn encoded_len(self) -> Result<usize, Error> {
+        Ok(self.header()?.size())
+    }
+    /// Actual type and length of the complete plaintext frame.
+    pub fn header(self) -> Result<MessageHeader, Error> {
         let (kind, size) = self.shape()?;
-        MessageHeader::from_total_size(kind, size)?;
-        Ok(size)
+        MessageHeader::from_total_size(kind, size)
     }
     /// Encode atomically without inventing fragmentation or interpreting payload.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
-        let (kind, size) = self.shape()?;
-        let bytes = prepare(output, kind, size)?;
+        let header = self.header()?;
+        let size = header.size();
+        let bytes = output.get_mut(..size).ok_or(Error::Capacity)?;
+        header.encode(bytes)?;
         match self {
             Self::Open {
                 options_bytes,

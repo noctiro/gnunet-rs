@@ -1,8 +1,4 @@
 //! Official service behavior, independent protocol literals and bounded-resource tests.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions report independently derived protocol and service invariants"
-)]
 
 use gnunet_statistics::{
     ClientId, Notification, Reply, Request, SET_PERSISTENT, SET_RELATIVE, Selector, Set,
@@ -528,7 +524,6 @@ fn get_wildcards_are_independent_and_list_order_tracks_c_move_to_front() -> Resu
 #[cfg(feature = "alloc")]
 #[test]
 fn indexed_get_preserves_subsystem_order_and_freezes_the_original_value() -> Result<(), Error> {
-    use gnunet_client::statistics::Response;
     use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
 
     let key = |subsystem: &'static [u8], name: &'static [u8]| Selector { subsystem, name };
@@ -549,7 +544,13 @@ fn indexed_get_preserves_subsystem_order_and_freezes_the_original_value() -> Res
     state.set(client, set(key(b"c", b"m"), 0, 31))?;
 
     let retained = state.retained_bytes()?;
-    let snapshot = state.snapshot(client, key(b"b", b""))?;
+    assert_eq!(
+        state.snapshot_with_frame_limit(client, key(b"b", b""), 19),
+        Err(Error::Capacity)
+    );
+    assert_eq!(state.retained_bytes()?, retained);
+    let snapshot = state.snapshot_with_frame_limit(client, key(b"b", b""), 20)?;
+    assert_eq!(snapshot.max_frame_bytes(), 20);
     assert!(state.retained_bytes()? <= retained + 3 * 16);
     assert_eq!(state.set(client, set(original, 0, 13))?.uid, 0);
     let mut frame = [0; 64];
@@ -559,7 +560,7 @@ fn indexed_get_preserves_subsystem_order_and_freezes_the_original_value() -> Res
         (original, 0, 11, true),
     ] {
         let len = state.snapshot_reply(snapshot, &mut frame)?;
-        let Response::Value(frozen) = Response::decode(&frame[..len])? else {
+        let Reply::Value(frozen) = Reply::decode(&frame[..len])? else {
             return Err(Error::NotFound);
         };
         assert_eq!(
@@ -574,7 +575,7 @@ fn indexed_get_preserves_subsystem_order_and_freezes_the_original_value() -> Res
         assert!(!state.consume_snapshot_reply(snapshot)?);
     }
     let len = state.snapshot_reply(snapshot, &mut frame)?;
-    assert_eq!(Response::decode(&frame[..len])?, Response::End);
+    assert_eq!(Reply::decode(&frame[..len])?, Reply::End);
     assert!(state.consume_snapshot_reply(snapshot)?);
     assert_eq!(state.retained_bytes()?, retained);
 
@@ -589,12 +590,12 @@ fn indexed_get_preserves_subsystem_order_and_freezes_the_original_value() -> Res
         let mut observed = Vec::new();
         loop {
             let len = state.snapshot_reply(snapshot, &mut frame)?;
-            match Response::decode(&frame[..len])? {
-                Response::Value(row) => {
+            match Reply::decode(&frame[..len])? {
+                Reply::Value(row) => {
                     observed.push(row.uid());
                     assert!(!state.consume_snapshot_reply(snapshot)?);
                 }
-                Response::End => {
+                Reply::End => {
                     assert!(state.consume_snapshot_reply(snapshot)?);
                     break;
                 }

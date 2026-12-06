@@ -9,15 +9,16 @@ mod table;
 
 use crate::{
     files::HostsFile,
+    lookup::c_prefix,
     pool::{BlobId, BytePool, ReservedBlob},
     storage::{BoundedStorage, Limits},
 };
-use gnunet_dns::{Idna, Packet, Type};
+use gnunet_dns::{AbsoluteTime, Idna, Packet, Type, class};
 use gnunet_types::Error;
 use index::Dynamic;
 pub use index::{BucketSlot, RecordSlot};
-pub(crate) use lookup::ReadyLookup;
-pub(crate) use packet::PacketLookup;
+pub(crate) use lookup::{ReadyLookup, Recency};
+pub(crate) use packet::PacketFinish;
 use record::CacheRecord;
 pub use record::{HostSlot, RecordMeta, RecordView};
 
@@ -39,18 +40,14 @@ impl<'a> NameRef<'a> {
         'a: 'p,
     {
         match self {
-            Self::External(bytes) => Ok(c_string(bytes)),
+            Self::External(bytes) => Ok(c_prefix(bytes)),
             Self::Stored(id) => pool.get(id),
         }
     }
 }
 
-fn c_string(bytes: &[u8]) -> &[u8] {
-    &bytes[..bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len())]
-}
-
 fn bounded_text(bytes: &[u8], limits: Limits) -> Result<&[u8], Error> {
-    let bytes = c_string(bytes);
+    let bytes = c_prefix(bytes);
     if bytes.len() > limits.max_name_bytes {
         return Err(Error::Capacity);
     }
@@ -61,6 +58,23 @@ fn bounded_text(bytes: &[u8], limits: Limits) -> Result<&[u8], Error> {
 pub(crate) enum PacketAdmission {
     Stub,
     Native,
+}
+
+pub(crate) struct ReservedQueryName<'cache, 'storage> {
+    name: ReservedBlob<'cache>,
+    index: &'cache mut Dynamic<'storage>,
+    recency: [Recency; 2],
+}
+
+impl<'cache> ReservedQueryName<'cache, '_> {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.name.bytes()
+    }
+
+    pub(crate) fn commit_recency(self) -> Result<ReservedBlob<'cache>, Error> {
+        lookup::publish_recency(self.index, self.recency)?;
+        Ok(self.name)
+    }
 }
 
 /// Lookup result. Follow transfers one retained target lease to its caller.
@@ -144,11 +158,18 @@ impl<'a> Cache<'a> {
             return Err(Error::Capacity);
         }
         self.pool.copy_from(&o.pool)?;
-        self.hosts.prepare(o.host_count, HostSlot::EMPTY)?;
-        self.hosts.as_mut_slice()[..o.host_count]
-            .copy_from_slice(&o.hosts.as_slice()[..o.host_count]);
-        self.host_count = o.host_count;
         self.dynamic.copy_from(&o.dynamic)?;
+        self.copy_hosts(o.host_rows())
+    }
+
+    fn host_rows(&self) -> &[HostSlot] {
+        &self.hosts.as_slice()[..self.host_count]
+    }
+
+    fn copy_hosts(&mut self, hosts: &[HostSlot]) -> Result<(), Error> {
+        self.hosts.prepare(hosts.len(), HostSlot::EMPTY)?;
+        self.hosts.as_mut_slice()[..hosts.len()].copy_from_slice(hosts);
+        self.host_count = hosts.len();
         Ok(())
     }
 
@@ -196,15 +217,27 @@ impl<'a> Cache<'a> {
     pub(crate) fn reserve_text(&mut self, bytes: &[u8]) -> Result<ReservedBlob<'_>, Error> {
         self.pool.reserve_copy(bounded_text(bytes, self.limits)?)
     }
-    fn raw_record(
-        &mut self,
-        owner: &[u8],
-        kind: u16,
-        class: u16,
-        expires: u64,
+
+    pub(crate) fn reserve_query_name<'cache>(
+        &'cache mut self,
         bytes: &[u8],
-        target: Option<&[u8]>,
-    ) -> Result<CacheRecord, Error> {
+        recency: [Recency; 2],
+    ) -> Result<ReservedQueryName<'cache, 'a>, Error> {
+        Ok(ReservedQueryName {
+            name: self.pool.reserve_copy(bounded_text(bytes, self.limits)?)?,
+            index: &mut self.dynamic,
+            recency,
+        })
+    }
+    fn raw_record(&mut self, record: RecordView<'_>) -> Result<CacheRecord, Error> {
+        let RecordView {
+            owner,
+            kind,
+            class,
+            expiration: expires,
+            data: bytes,
+            target,
+        } = record;
         if bytes.len() > self.limits.max_record_bytes {
             return Err(Error::Capacity);
         }
@@ -240,7 +273,14 @@ impl<'a> Cache<'a> {
                 }
                 core::net::IpAddr::V6(ip) => (Type::AAAA.0, ip.octets(), 16),
             };
-            let r = self.raw_record(h.alias, kind, 1, u64::MAX, &bytes[..len], None)?;
+            let r = self.raw_record(RecordView {
+                owner: h.alias,
+                kind,
+                class: class::INTERNET,
+                expiration: AbsoluteTime::NEVER.as_micros(),
+                data: &bytes[..len],
+                target: None,
+            })?;
             self.hosts.as_mut_slice()[self.host_count] = HostSlot(Some(r));
             self.host_count += 1;
         }
@@ -287,22 +327,9 @@ impl<'a> Cache<'a> {
     }
     /// Test/embedding native-record insertion. The service result path projects
     /// actual parsed records instead; this does not invent official config keys.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Lossless source record fields and independent native cache key are explicit."
-    )]
-    pub fn insert_raw(
-        &mut self,
-        key: &[u8],
-        owner: &[u8],
-        kind: u16,
-        class: u16,
-        expires: u64,
-        bytes: &[u8],
-        target: Option<&[u8]>,
-    ) -> Result<(), Error> {
+    pub fn insert_raw(&mut self, key: &[u8], record: RecordView<'_>) -> Result<(), Error> {
         let key = self.pool.copy_key(bounded_text(key, self.limits)?)?;
-        let r = self.raw_record(owner, kind, class, expires, bytes, target)?;
+        let r = self.raw_record(record)?;
         let mut batch = self.dynamic.batch(&self.pool, key)?;
         self.dynamic.prepend(&mut self.pool, &mut batch, r)?;
         self.pool.release_key(key)

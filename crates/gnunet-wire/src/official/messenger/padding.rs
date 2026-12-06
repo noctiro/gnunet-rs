@@ -1,6 +1,11 @@
 //! Explicit native-order footer profile with canonical bounds. No randomness
 //! is generated; callers supply the exact original/desired padding noise.
-use super::{SensitiveBytes, profile::Profile};
+use super::{
+    SensitiveBytes,
+    body::MERGE_LEN,
+    envelope::{HEADER_LEN, SIGNATURE_LEN},
+    profile::Profile,
+};
 use gnunet_types::Error;
 /// Official zero marker plus trailing native-order u16.
 pub const MIN_PADDING: usize = 3;
@@ -81,9 +86,8 @@ pub fn split<'a>(
 /// includes fixed body minima, no signature or variable public keys. FILE and
 /// MERGE dominate; timestamp8+sender32+previous64+kind4 contribute108.
 pub fn usual_minimum(profile: Profile) -> Result<usize, Error> {
-    profile.validate()?;
-    108usize
-        .checked_add(192usize.max(64 + profile.file_name_bytes))
+    (HEADER_LEN - SIGNATURE_LEN)
+        .checked_add(MERGE_LEN.max(profile.file_prefix_len()?))
         .and_then(|n| n.checked_add(MIN_PADDING))
         .ok_or(Error::Overflow)
 }

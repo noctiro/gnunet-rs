@@ -10,6 +10,7 @@ mod slot_list;
 use core::num::NonZeroU64;
 use gnunet_crypto::hash512;
 use gnunet_types::Error;
+pub use gnunet_wire::official::fs::OnDemand;
 use gnunet_wire::official::{
     AbsoluteTime, FrameParts, MAX_MESSAGE_SIZE,
     datastore::Data,
@@ -459,32 +460,6 @@ impl<'id> PreparedReply<'id> {
     #[must_use]
     pub const fn completed(self) -> bool {
         self.terminal
-    }
-}
-/// An actual type6 datastore descriptor requiring native indexed-file access.
-/// The original Lookup remains pending while the host resolves and encodes it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OnDemand {
-    /// Whole plaintext file identifier.
-    pub file_id: [u8; 64],
-    /// Big-endian decoded byte offset within that original indexed file.
-    pub offset: u64,
-}
-
-impl OnDemand {
-    /// Official DATASTORE block type of a file-backed DBLOCK.
-    pub const KIND: u32 = 6;
-    /// Exact bytes in the official `OnDemandBlock` value.
-    pub const BYTES: usize = 72;
-
-    /// Decode the original file hash and the big-endian plaintext offset.
-    pub fn decode(value: &[u8]) -> Result<Self, Error> {
-        let original: &[u8; Self::BYTES] = value.try_into().map_err(|_| Error::Malformed)?;
-        let (file, position) = original.split_at(64);
-        Ok(Self {
-            file_id: file.try_into().map_err(|_| Error::Malformed)?,
-            offset: u64::from_be_bytes(position.try_into().map_err(|_| Error::Malformed)?),
-        })
     }
 }
 /// Pure preparation result for one original actual local datastore DATA.
@@ -962,7 +937,9 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             return Ok(invalid(SkipReason::Invalid(Error::Authentication)));
         }
         if record.kind == OnDemand::KIND {
-            if !matches!(state.block_type.value(), 0 | 1) || record.value.len() != OnDemand::BYTES {
+            if !matches!(state.block_type, BlockType::ANY | BlockType::DBLOCK)
+                || record.value.len() != OnDemand::BYTES
+            {
                 return Ok(invalid(SkipReason::Invalid(Error::Malformed)));
             }
             return Ok(LocalResult::OnDemand(OnDemand::decode(record.value)?));

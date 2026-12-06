@@ -402,10 +402,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Test assertions check actual backing across packet ownership transitions"
-    )]
     fn lazy_backing_reuses_small_packets_and_releases_large_allocations() -> Result<(), Error> {
         let mut slots = [PacketSlot::lazy(4096, 256)];
         let mut pool = PacketPool::new(&mut slots, 4096)?;

@@ -34,7 +34,7 @@ impl Directory {
             Ok(Self(File::from(open(path, DIRECTORY, Mode::empty())?)))
         }
     }
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(in crate::store) fn from_file(file: File) -> io::Result<Self> {
         if !file.metadata()?.is_dir() {
             return Err(io::Error::new(

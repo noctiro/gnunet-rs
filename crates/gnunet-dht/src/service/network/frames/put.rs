@@ -2,7 +2,7 @@
 
 use super::{Packet, PacketBytes, PathInput, Pending, Prefix, SIGNATURE_SLOT, prefix::encode_wire};
 use crate::{
-    routing::Plan,
+    routing::Recipients,
     service::{
         network::{Charge, Job, JobKind, Jobs, Peer, PutFrameLimit, PutId, jobs::JobSpan},
         payloads::{Payload, Payloads},
@@ -11,9 +11,11 @@ use crate::{
 };
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
-use gnunet_crypto::hash512;
+use gnunet_hash::hash512;
 use gnunet_types::Error;
-use gnunet_wire::official::dht::{PATH_ELEMENT_LEN, Path, PutMessage, RouteOptions};
+use gnunet_wire::official::dht::{
+    PATH_ELEMENT_LEN, Path, PutMessage, RouteOptions, TRUNCATED_PEER_LEN,
+};
 
 pub(in crate::service::network) struct PutFrame<'data> {
     message: PutMessage<'data>,
@@ -39,14 +41,14 @@ impl<'data> PutFrame<'data> {
     fn prefixes<'id>(
         &self,
         count: NonZeroUsize,
-        route: Plan<Peer<'id>>,
+        recipients: Recipients<Peer<'id>>,
         digest: Option<&[u8; 64]>,
     ) -> Result<Prefixes<'id>, Error> {
         let message = self.message;
         let len = self.wire_len - message.payload.len();
         if count.get() > 1 && message.sender_signature.is_none() {
             let wire = encode_wire(len, |wire| message.encode_prefix(wire))?;
-            return Ok(Prefixes::Shared { route, wire });
+            return Ok(Prefixes::Shared { recipients, wire });
         }
 
         let digest = message
@@ -69,14 +71,14 @@ impl<'data> PutFrame<'data> {
             .encode_prefix(wire)
         })?;
         if count.get() == 1 {
-            let peer = route.selected().next().ok_or(Error::InvalidInput)?;
+            let peer = recipients.iter().next().ok_or(Error::InvalidInput)?;
             return Ok(Prefixes::One(peer, prefix));
         }
 
         // Each successor seals its own signature slot. Copy the fitted template
         // while it still holds the common digest and predecessor.
         let mut copies = reserved(count.get())?;
-        for (offset, peer) in route.selected().enumerate() {
+        for (offset, peer) in recipients.iter().enumerate() {
             if offset == count.get() - 1 {
                 copies.push((peer, prefix));
                 break;
@@ -89,12 +91,12 @@ impl<'data> PutFrame<'data> {
 
 #[expect(
     clippy::large_enum_variant,
-    reason = "The shared prefix keeps its bounded routing selection inline."
+    reason = "Keep at most one staged PUT's shared recipient list inline to avoid a separate allocation"
 )]
 enum Prefixes<'id> {
     One(Peer<'id>, Prefix),
     Shared {
-        route: Plan<Peer<'id>>,
+        recipients: Recipients<Peer<'id>>,
         wire: Vec<u8>,
     },
     Recorded(Vec<(Peer<'id>, Prefix)>),
@@ -116,16 +118,16 @@ impl<'id> PutBatch<'id> {
     #[inline]
     pub(in crate::service::network) fn stage(
         frame: PutFrame<'_>,
-        route: Plan<Peer<'id>>,
+        recipients: Recipients<Peer<'id>>,
         first: Job<'id>,
         until: u64,
         put: Option<PutId<'id>>,
         digest: Option<&[u8; 64]>,
     ) -> Result<Self, Error> {
-        let count = NonZeroUsize::new(route.len()).ok_or(Error::InvalidInput)?;
+        let count = NonZeroUsize::new(recipients.len()).ok_or(Error::InvalidInput)?;
         let span = JobSpan::new(first.serial, count)?;
         let charge = Charge::frames(count.get(), frame.wire_len)?;
-        let prefixes = frame.prefixes(count, route, digest)?;
+        let prefixes = frame.prefixes(count, recipients, digest)?;
         Ok(Self {
             first,
             span,
@@ -190,9 +192,9 @@ impl<'id> PutBatch<'id> {
                 ),
                 serial,
             ),
-            Prefixes::Shared { route, wire } => {
-                let recipients = route
-                    .selected()
+            Prefixes::Shared { recipients, wire } => {
+                let recipients = recipients
+                    .iter()
                     .enumerate()
                     .map(|(i, peer)| (job_at(i), peer));
                 pending.append_shared(wire, recipients, serial, |job, peer, prefix| {
@@ -250,7 +252,7 @@ fn fit_put(message: PutMessage<'_>, limit: PutFrameLimit) -> Result<PutFrame<'_>
     let overhead = if message.truncated_peer.is_some() {
         0
     } else {
-        32
+        TRUNCATED_PEER_LEN
     };
     let fixed = fixed.checked_add(overhead).ok_or(Error::Overflow)?;
     let available = limit.bytes().checked_sub(fixed).ok_or(Error::TooLarge)?;
@@ -259,21 +261,8 @@ fn fit_put(message: PutMessage<'_>, limit: PutFrameLimit) -> Result<PutFrame<'_>
         .put_path
         .len()
         .checked_sub(keep)
-        .filter(|count| *count != 0)
         .ok_or(Error::InvalidInput)?;
-    let cut = removed
-        .checked_mul(PATH_ELEMENT_LEN)
-        .ok_or(Error::Overflow)?;
-    let path = message.put_path.as_bytes();
-    // Path entries are signature64 || signer32. Retaining the last removed
-    // signer preserves the first retained signature's original predecessor;
-    // with zero retained entries it preserves the new sender's predecessor.
-    let boundary: &[u8; 32] = path
-        .get(cut.checked_sub(32).ok_or(Error::InvalidInput)?..cut)
-        .ok_or(Error::InvalidInput)?
-        .try_into()
-        .map_err(|_| Error::InvalidInput)?;
-    let suffix = Path::new(path.get(cut..).ok_or(Error::InvalidInput)?)?;
+    let (boundary, suffix) = message.put_path.drop_prefix(removed)?;
     let message = PutMessage {
         options: message.options | RouteOptions::TRUNCATED,
         truncated_peer: Some(boundary),

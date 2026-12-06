@@ -94,21 +94,21 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         Ok((target, announcement, deadline))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original epoch, message and authenticated sender are explicit authority inputs"
-    )]
     pub(super) fn apply_authorization(
         &mut self,
         r: Slot,
         e: Slot,
         node: Slot,
         message: Message<'_>,
-        identifier: ShortHash,
-        event: Hash,
         sender: ContactKey,
         now: u64,
     ) -> Result<(), Error> {
+        let Body::Authorization {
+            identifier, event, ..
+        } = message.body()
+        else {
+            return Err(Fault::InvalidInput.into());
+        };
         let source = self
             .rooms
             .get(r)?
@@ -117,9 +117,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             .origin
             .require_live(self.instance)?;
         self.check_source(source)?;
-        let referenced = self.reference(r, event, node)?;
+        let referenced = self.reference(r, *event, node)?;
         let (target, announcement, deadline) =
-            self.authorization_target(r, e, identifier, referenced, sender)?;
+            self.authorization_target(r, e, *identifier, referenced, sender)?;
         if now >= deadline {
             return Err(Fault::Timeout.into());
         }
@@ -128,7 +128,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let (wrapping, group) = epoch
             .groups
             .iter()
-            .find(|(_, g)| g.identifier == identifier && g.valid && g.phase == KeyPhase::Present)
+            .find(|(_, g)| &g.identifier == identifier && g.valid && g.phase == KeyPhase::Present)
             .ok_or(Fault::NotReady)?;
         let key =
             crypto::group::open_authorization(message, group.key.as_ref().ok_or(Fault::NotReady)?)?;

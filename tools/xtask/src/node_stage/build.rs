@@ -1,12 +1,14 @@
 //! Match compiler artifacts to their workspace package and Cargo target.
 use super::{
     Result, Target,
-    catalog::{self, Location},
+    catalog::{self, Location, Selection},
 };
+use crate::cargo_selection::{Features, PackageSelection};
+use crate::profiles::node::{NatHelpers, image_products};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     io::{BufRead, BufReader},
     num::NonZeroUsize,
@@ -14,41 +16,23 @@ use std::{
     process::{Command, Stdio},
 };
 
-struct Package {
+struct Unit {
+    id: String,
     name: String,
-    feature: Option<&'static str>,
+    features: Features<'static>,
     targets: BTreeMap<&'static str, Location>,
 }
 
-struct Selection {
-    directory: &'static str,
-    feature: Option<&'static str>,
-    artifacts: Vec<(&'static str, Location)>,
-}
-
-pub(super) const IMAGE_NAT_HELPERS: [(&str, &str); 2] = [
-    ("apps/gnunet-helper-nat-client", "gnunet-helper-nat-client"),
-    ("apps/gnunet-helper-nat-server", "gnunet-helper-nat-server"),
-];
-
-fn image_selections(include_nat_helpers: bool) -> impl Iterator<Item = Selection> {
-    [("apps/gnunet-node", "gnunet-node")]
-        .into_iter()
-        .chain(
-            include_nat_helpers
-                .then_some(IMAGE_NAT_HELPERS)
-                .into_iter()
-                .flatten(),
-        )
-        .map(|(directory, name)| Selection {
-            directory,
-            feature: None,
-            artifacts: vec![(name, Location::Bin)],
-        })
+fn image_selections(helpers: NatHelpers) -> impl Iterator<Item = Selection> {
+    image_products(helpers).map(|(directory, selection)| Selection {
+        directory,
+        features: selection.features,
+        artifacts: vec![(selection.package, Location::Bin)],
+    })
 }
 
 pub(super) struct Plan {
-    packages: BTreeMap<String, Package>,
+    units: Vec<Unit>,
 }
 
 pub(super) struct Artifact {
@@ -72,56 +56,36 @@ impl Artifacts {
     }
 }
 
+impl Unit {
+    fn selection(&self) -> PackageSelection<'_> {
+        PackageSelection::new(&self.name, self.features)
+    }
+}
+
 impl Plan {
-    pub(super) fn cargo_selection(&self) -> Vec<OsString> {
-        let mut selection = Vec::new();
-        for package in self.packages.values() {
-            selection.extend([OsString::from("--package"), OsString::from(&package.name)]);
-            if let Some(feature) = package.feature {
-                selection.extend([
-                    OsString::from("--features"),
-                    OsString::from(format!("{}/{feature}", package.name)),
-                ]);
-            }
-        }
-        selection
+    pub(super) fn selections(&self) -> Vec<PackageSelection<'_>> {
+        self.units.iter().map(Unit::selection).collect()
     }
 
     pub(super) fn resolve(cargo: &OsStr, root: &Path, target: &Target) -> Result<Self> {
-        Self::resolve_catalog(
-            cargo,
+        Self::desktop(root, &package_metadata(cargo, root)?, target)
+    }
+
+    fn desktop(root: &Path, metadata: &Value, target: &Target) -> Result<Self> {
+        crate::profiles::cli::validate_declarations(metadata)?;
+        Self::from_metadata(
             root,
-            catalog::packages(target).map(|rule| Selection {
-                directory: rule.directory,
-                feature: rule.features,
-                artifacts: rule.artifacts(target).collect(),
-            }),
+            metadata,
+            catalog::packages(target).flat_map(|rule| rule.builds(target)),
         )
     }
 
-    pub(super) fn resolve_image(
-        cargo: &OsStr,
-        root: &Path,
-        include_nat_helpers: bool,
-    ) -> Result<Self> {
-        Self::resolve_catalog(cargo, root, image_selections(include_nat_helpers))
-    }
-
-    fn resolve_catalog(
-        cargo: &OsStr,
-        root: &Path,
-        selections: impl IntoIterator<Item = Selection>,
-    ) -> Result<Self> {
-        let output = Command::new(cargo)
-            .current_dir(root)
-            .args(["metadata", "--no-deps", "--locked", "--format-version", "1"])
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !output.status.success() {
-            return Err("Cargo could not resolve the native node packages".into());
-        }
-        let metadata: Value = serde_json::from_slice(&output.stdout)?;
-        Self::from_metadata(root, &metadata, selections)
+    pub(super) fn resolve_image(cargo: &OsStr, root: &Path, helpers: NatHelpers) -> Result<Self> {
+        Self::from_metadata(
+            root,
+            &package_metadata(cargo, root)?,
+            image_selections(helpers),
+        )
     }
 
     fn from_metadata(
@@ -132,7 +96,8 @@ impl Plan {
         let reported = metadata["packages"]
             .as_array()
             .ok_or("Cargo metadata has no packages")?;
-        let mut packages = BTreeMap::new();
+        let mut units = Vec::new();
+        let mut selected = BTreeSet::new();
         let mut names = BTreeSet::new();
         for rule in selections {
             let manifest = root.join(rule.directory).join("Cargo.toml");
@@ -165,24 +130,46 @@ impl Plan {
                 }
                 targets.insert(artifact, location);
             }
-            if packages
-                .insert(
-                    id.to_owned(),
-                    Package {
-                        name: name.to_owned(),
-                        feature: rule.feature,
-                        targets,
-                    },
-                )
-                .is_some()
-            {
-                return Err(format!("duplicate staged package {name}").into());
+            if targets.is_empty() || !selected.insert((id, rule.features)) {
+                return Err(format!("empty or duplicate Cargo selection for {name}").into());
             }
+            units.push(Unit {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                features: rule.features,
+                targets,
+            });
         }
-        Ok(Self { packages })
+        if units.is_empty() {
+            return Err("empty Cargo release plan".into());
+        }
+        Ok(Self { units })
     }
 
     pub(super) fn build(
+        &self,
+        cargo: &OsStr,
+        root: &Path,
+        triple: &str,
+        executable_suffix: &str,
+        jobs: Option<NonZeroUsize>,
+    ) -> Result<Artifacts> {
+        let mut artifacts = Vec::new();
+        for unit in &self.units {
+            artifacts.extend(unit.build(cargo, root, triple, executable_suffix, jobs)?.0);
+        }
+        Ok(Artifacts(artifacts))
+    }
+
+    pub(super) fn contains_libexec(&self, name: &str) -> bool {
+        self.units
+            .iter()
+            .any(|unit| unit.targets.get(name) == Some(&Location::Libexec))
+    }
+}
+
+impl Unit {
+    fn build(
         &self,
         cargo: &OsStr,
         root: &Path,
@@ -202,7 +189,14 @@ impl Plan {
         if let Some(jobs) = jobs {
             command.arg("--jobs").arg(jobs.to_string());
         }
-        command.args(self.cargo_selection());
+        command.args(self.selection().args());
+        for (&name, &location) in &self.targets {
+            if location == Location::Nss {
+                command.arg("--lib");
+            } else {
+                command.args(["--bin", name]);
+            }
+        }
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -213,7 +207,11 @@ impl Plan {
         })();
         let status = child.wait()?;
         if !status.success() {
-            return Err(format!("Cargo node build failed with {status}").into());
+            return Err(format!(
+                "Cargo build for {} ({:?}) failed with {status}",
+                self.name, self.features
+            )
+            .into());
         }
         collected
     }
@@ -223,19 +221,26 @@ impl Plan {
         let mut finished = false;
         for line in messages.lines() {
             let message: Value = serde_json::from_str(&line?)?;
+            if finished {
+                return Err("Cargo emitted messages after its terminal status".into());
+            }
             if message["reason"] == "build-finished" {
-                finished = message["success"] == true;
+                if message["success"] != true {
+                    return Err(format!("Cargo did not finish building {}", self.name).into());
+                }
+                finished = true;
+                continue;
             }
             if message["reason"] != "compiler-artifact" || message["profile"]["test"] != false {
                 continue;
             }
             let id = text(&message, "package_id")?;
-            let Some(package) = self.packages.get(id) else {
+            if id != self.id {
                 continue;
-            };
+            }
             let declaration = &message["target"];
             let name = text(declaration, "name")?;
-            let Some((&name, &location)) = package.targets.get_key_value(name) else {
+            let Some((&name, &location)) = self.targets.get_key_value(name) else {
                 continue;
             };
             if !matches_kind(declaration, location) {
@@ -266,24 +271,27 @@ impl Plan {
         if !finished {
             return Err("Cargo did not report a successful complete native build".into());
         }
-        for package in self.packages.values() {
-            for name in package.targets.keys() {
-                if !artifacts.contains_key(name) {
-                    return Err(format!(
-                        "Cargo omitted native target {name} from {}",
-                        package.name
-                    )
-                    .into());
-                }
+        for name in self.targets.keys() {
+            if !artifacts.contains_key(name) {
+                return Err(
+                    format!("Cargo omitted native target {name} from {}", self.name).into(),
+                );
             }
         }
         Ok(Artifacts(artifacts.into_values().collect()))
     }
-    pub(super) fn contains_libexec(&self, name: &str) -> bool {
-        self.packages
-            .values()
-            .any(|package| package.targets.get(name) == Some(&Location::Libexec))
+}
+
+fn package_metadata(cargo: &OsStr, root: &Path) -> Result<Value> {
+    let output = Command::new(cargo)
+        .current_dir(root)
+        .args(["metadata", "--no-deps", "--locked", "--format-version", "1"])
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        return Err("Cargo could not resolve the native node packages".into());
     }
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 fn matches_kind(target: &Value, location: Location) -> bool {
@@ -336,114 +344,4 @@ fn artifact_path(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::node_stage::{prefix, publication::Output};
-    use serde_json::json;
-    use std::{
-        env,
-        io::Cursor,
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
-    #[test]
-    fn image_plan_requires_both_nat_helper_packages_when_selected() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let package = |directory: &str, name: &str| {
-            json!({
-                "id": name,
-                "name": name,
-                "manifest_path": root.join(directory).join("Cargo.toml"),
-                "targets": [{"name": name, "kind": ["bin"]}],
-            })
-        };
-        let node = package("apps/gnunet-node", "gnunet-node");
-        let [client, server] = IMAGE_NAT_HELPERS.map(|(directory, name)| package(directory, name));
-        for incomplete in [
-            json!({"packages": [&node, &client]}),
-            json!({"packages": [&node, &server]}),
-        ] {
-            if Plan::from_metadata(&root, &incomplete, image_selections(true)).is_ok() {
-                return Err("image plan accepted one missing NAT helper".into());
-            }
-        }
-        let all = json!({"packages": [node, client, server]});
-        let default_plan = Plan::from_metadata(&root, &all, image_selections(false))?;
-        let helper_plan = Plan::from_metadata(&root, &all, image_selections(true))?;
-        if default_plan.packages.len() != 1 || helper_plan.packages.len() != 3 {
-            return Err("image plan selected unexpected packages".into());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn stage_uses_the_original_cargo_target_and_a_fresh_prefix() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _cleanup = fs::remove_dir_all(&self.0);
-            }
-        }
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root = env::temp_dir().join(format!("gnunet-stage-{}-{nonce:x}", std::process::id()));
-        fs::create_dir(&root)?;
-        let directory = Directory(root);
-        let binary = directory.0.join("gnunet-arm.exe");
-        fs::write(&binary, b"fixture artifact")?;
-        let target = Target::from_cfg("x86_64-pc-windows-msvc".into(), "target_os=\"windows\"")?;
-        let plan = Plan {
-            packages: BTreeMap::from([(
-                "workspace-arm".to_owned(),
-                Package {
-                    name: "gnunet-arm-cli".to_owned(),
-                    feature: None,
-                    targets: BTreeMap::from([("gnunet-arm", Location::Bin)]),
-                },
-            )]),
-        };
-        let message = |package_id: &str, test: bool| {
-            json!({
-                "reason": "compiler-artifact", "package_id": package_id,
-                "executable": binary, "target": {"name": "gnunet-arm", "kind": ["bin"]},
-                "profile": {"test": test},
-            })
-        };
-        let finished = json!({"reason": "build-finished", "success": true});
-        let wrong = format!(
-            "{}\n{}\n{finished}\n",
-            message("foreign-arm", false),
-            message("workspace-arm", true)
-        );
-        if plan
-            .collect(Cursor::new(wrong.as_bytes()), target.executable_suffix())
-            .is_ok()
-        {
-            return Err("foreign binary or test executable completed a release plan".into());
-        }
-        let messages = format!("{}\n{finished}\n", message("workspace-arm", false));
-        let artifacts =
-            plan.collect(Cursor::new(messages.as_bytes()), target.executable_suffix())?;
-        fs::rename(&binary, directory.0.join("retired artifact.exe"))?;
-        fs::write(&binary, b"replacement artifact")?;
-        let output = directory.0.join("installed prefix");
-        let stage = Output::resolve(&output)?.begin()?;
-        prefix::stage(
-            stage.path(),
-            &target,
-            artifacts,
-            prefix::Data::load(None, None)?,
-            &super::super::service::Assets::new(target.platform(), None)?,
-        )?;
-        stage.publish()?;
-        if fs::read(output.join("bin/gnunet-arm.exe"))? != b"fixture artifact"
-            || !output.join("share/gnunet/config.d/00-paths.conf").is_file()
-            || !output.join("share/gnunet/node.conf").is_file()
-            || Output::resolve(&output).is_ok()
-        {
-            return Err(
-                "stage lost an artifact, default configuration or exclusive destination".into(),
-            );
-        }
-        Ok(())
-    }
-}
+mod tests;

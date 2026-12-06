@@ -6,6 +6,10 @@ import android.os.Looper
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 
 /** Owns one Rust node. Call [close] on a background thread to join it. */
@@ -20,15 +24,32 @@ class GnunetNode private constructor(
     private var network: NetworkObserver? = null
     private var stopping = false
     private var networkError: String? = null
+    private val snapshotFields = IntArray(4)
+    private val snapshotPeer = ByteArray(32)
+    private var initialReady: Ready? = null
 
-    /** Paths must refer to existing app-private directories. Bind addresses are numeric. */
+    /** Select how the node connects to GNUnet peers. */
+    sealed interface PeerTransport {
+        /** Select peer listeners here or through the configuration file. Port zero requests an available port. */
+        data class Listening(
+            val tcpBind: String?,
+            val udp4Bind: String? = null,
+            val udp6Bind: String? = null,
+        ) : PeerTransport {
+            /** Listen on IPv4 loopback using available ports. */
+            constructor() : this("127.0.0.1:0", "127.0.0.1:0")
+        }
+
+        /** Dial peers over TCP without opening peer listeners. */
+        data object OutboundTcp : PeerTransport
+    }
+
+    /** Paths must refer to existing app-private directories. */
     data class Options(
         val stateDirectory: File,
         val ipcDirectory: File,
         val configFile: File? = null,
-        val tcpBind: String = "127.0.0.1:0",
-        val udp4Bind: String = "127.0.0.1:0",
-        val udp6Bind: String? = null,
+        val peerTransport: PeerTransport = PeerTransport.Listening(),
         val dnsServers: List<String> = emptyList(),
         val startupTimeoutMs: Int = 30_000,
         val drainTimeoutMs: Int = 5_000,
@@ -37,16 +58,37 @@ class GnunetNode private constructor(
 
     enum class Phase { STARTING, READY, STOPPING, STOPPED, FAILED }
 
-    /** The verified peer and the original bound ports captured at readiness. */
-    class Ready internal constructor(
-        val peer: ByteArray,
-        val tcpPort: Int,
-        val udp4Port: Int,
-        val udp6Port: Int?,
-        val quicPort: Int?,
-        val http3Port: Int?,
-        val unixMtu: Int?,
+    enum class Transport { TCP, UDP, QUIC, HTTP3 }
+
+    sealed interface ListenerAddress {
+        val inetAddress: InetAddress
+
+        class Ipv4 internal constructor(override val inetAddress: Inet4Address) : ListenerAddress
+
+        /** The scope ID and flow information are unsigned 32-bit values, separate from [inetAddress]. */
+        class Ipv6 internal constructor(
+            override val inetAddress: Inet6Address,
+            val scopeId: Long,
+            val flowInfo: Long,
+        ) : ListenerAddress
+    }
+
+    class Listener internal constructor(
+        val transport: Transport,
+        val address: ListenerAddress,
+        val port: Int,
     )
+
+    /** The verified peer and every IP listener at first readiness. */
+    class Ready internal constructor(
+        peer: ByteArray,
+        listeners: List<Listener>,
+        val unixMtu: Int?,
+    ) {
+        private val peerBytes = peer.copyOf()
+        val peer: ByteArray get() = peerBytes.copyOf()
+        val listeners: List<Listener> = Collections.unmodifiableList(listeners.toList())
+    }
 
     /** A local lifecycle observation, with a diagnostic on terminal failure. */
     data class Snapshot(
@@ -64,7 +106,13 @@ class GnunetNode private constructor(
     /** Ask the original node to stop. Retain this owner to observe shutdown or failure. */
     fun requestStop() {
         val observer = synchronized(lock) {
-            if (handle != 0L) checkStatus("stop", NativeNode.stop(handle))
+            if (handle != 0L) {
+                try {
+                    vpn?.fence()
+                } finally {
+                    checkStatus("stop", NativeNode.stop(handle))
+                }
+            }
             stopping = true
             network.also { network = null }
         }
@@ -75,15 +123,6 @@ class GnunetNode private constructor(
         synchronized(lock) {
             check(handle != 0L) { "GNUnet node owner is closed" }
             checkNotNull(vpn).start()
-        }
-    }
-
-    internal fun revokeVpn() {
-        val provider = synchronized(lock) { vpn }
-        try {
-            provider?.fence()
-        } finally {
-            requestStop()
         }
     }
 
@@ -148,29 +187,20 @@ class GnunetNode private constructor(
     /** Read the original node while this owner remains open. */
     fun snapshot(): Snapshot = synchronized(lock) {
         check(handle != 0L) { "GNUnet node owner is closed" }
-        val fields = IntArray(8)
-        val peer = ByteArray(32)
-        checkStatus("snapshot", NativeNode.snapshot(handle, fields, peer))
-        val phase = when (fields[0]) {
+        checkStatus("snapshot", NativeNode.snapshot(handle, snapshotFields, snapshotPeer))
+        val (phaseCode, hasReady, unixMtu, listenerCount) = snapshotFields
+        val phase = when (phaseCode) {
             0 -> Phase.STARTING
             1 -> Phase.READY
             2 -> Phase.STOPPING
             3 -> Phase.STOPPED
             4 -> Phase.FAILED
-            else -> error("Unknown GNUnet node phase ${fields[0]}")
+            else -> error("Unknown GNUnet node phase $phaseCode")
         }
-        val ready = if (fields[1] != 0) {
-            Ready(
-                peer,
-                fields[2],
-                fields[3],
-                fields[4].takeIf { it != 0 },
-                fields[5].takeIf { it != 0 },
-                fields[6].takeIf { it != 0 },
-                fields[7].takeIf { it != 0 },
-            )
-        } else {
-            null
+        val ready = if (hasReady == 0) null else initialReady ?: run {
+            val listeners = if (listenerCount == 0) emptyList()
+            else NativeNode.listeners(handle, listenerCount).map(NativeListener::toListener)
+            Ready(snapshotPeer, listeners, unixMtu.takeIf { it != 0 }).also { initialReady = it }
         }
         val diagnostic = if (phase == Phase.FAILED) NativeNode.error(handle).decodeToString() else null
         Snapshot(phase, ready, diagnostic, networkError)
@@ -181,6 +211,7 @@ class GnunetNode private constructor(
         requireWorkerThread()
         val (retired, observer, provider) = synchronized(lock) {
             val current = handle
+            if (current != 0L) vpn?.fence()
             handle = 0L
             val observer = network
             network = null
@@ -213,18 +244,21 @@ class GnunetNode private constructor(
     }
 
     companion object {
-        /** Start with an owned default-network DNS observer; stop/close unregisters it. */
-        fun start(context: Context, configFile: File? = null): GnunetNode =
-            start(context, configFile, bootstrapDataDirectory = null)
-
-        /** Start with default-network observation and an optional installed bootstrap data directory. */
-        fun start(context: Context, configFile: File? = null, bootstrapDataDirectory: File?): GnunetNode {
+        /** Start with app-private storage and follow the default network until stop or close. */
+        @JvmOverloads
+        fun start(
+            context: Context,
+            configFile: File? = null,
+            bootstrapDataDirectory: File? = null,
+            peerTransport: PeerTransport = PeerTransport.Listening(),
+        ): GnunetNode {
             requireWorkerThread()
             val connectivity = context.getSystemService(ConnectivityManager::class.java)
                 ?: throw IOException("Android connectivity service is unavailable")
             val options = AndroidNodeOptions.storageOptions(context).copy(
                 configFile = configFile,
                 bootstrapDataDirectory = bootstrapDataDirectory,
+                peerTransport = peerTransport,
             )
             val owner = start(options)
             try {
@@ -259,6 +293,10 @@ class GnunetNode private constructor(
             requireWorkerThread()
             val owner = GnunetNode(0L, networkSource)
             val handle = LongArray(if (launch == null) 1 else 2)
+            val listening = when (val transport = options.peerTransport) {
+                is PeerTransport.Listening -> transport
+                PeerTransport.OutboundTcp -> null
+            }
             checkStatus(
                 "start",
                 NativeNode.start(
@@ -266,10 +304,11 @@ class GnunetNode private constructor(
                     options.ipcDirectory.path.encodeToByteArray(),
                     options.configFile?.path.orEmpty().encodeToByteArray(),
                     options.bootstrapDataDirectory?.path.orEmpty().encodeToByteArray(),
-                    options.tcpBind.encodeToByteArray(),
-                    options.udp4Bind.encodeToByteArray(),
-                    options.udp6Bind.orEmpty().encodeToByteArray(),
+                    listening?.tcpBind.orEmpty().encodeToByteArray(),
+                    listening?.udp4Bind.orEmpty().encodeToByteArray(),
+                    listening?.udp6Bind.orEmpty().encodeToByteArray(),
                     options.dnsServers.joinToString(" ").encodeToByteArray(),
+                    listening != null,
                     options.startupTimeoutMs,
                     options.drainTimeoutMs,
                     launch?.protection,

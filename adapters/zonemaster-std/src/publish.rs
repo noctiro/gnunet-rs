@@ -1,4 +1,4 @@
-//! Caller-owned public DHT PUT boundary and its real bounded native binding.
+//! Caller-owned public DHT PUT boundary and its bounded IPC binding.
 //! No private local-cache material is accepted.
 use crate::{
     Failure,
@@ -27,6 +27,16 @@ pub struct Put {
     /// Original independent native hard deadline.
     pub hard: Instant,
 }
+/// Whether loss calls for fresh publication after the dependency recovers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LossDisposition {
+    /// The producer became unavailable. Only a still-current source may
+    /// prepare a new publication; the original PUT must never be replayed.
+    Dependency,
+    /// The operation ended for another reason, such as cancellation or a
+    /// permanent local failure. The loss does not request dependency recovery.
+    Terminal,
+}
 /// Actual original DHT producer boundary; none claims remote storage or fsync.
 #[derive(Debug)]
 pub enum Event {
@@ -40,6 +50,8 @@ pub enum Event {
     Lost {
         /// Exact original job.
         job: Job,
+        /// Whether the owner should consider dependency recovery for the source.
+        disposition: LossDisposition,
         /// Real original error, if known; not a fake wire result.
         error: Option<Failure>,
     },
@@ -88,5 +100,5 @@ pub trait Factory {
     fn open<'a>(&'a mut self, input: Inputs) -> Result<Box<dyn Port + 'a>, Failure>;
 }
 
-mod native;
-pub use native::{DhtFactory, NativeFailure, Reason};
+mod ipc;
+pub use ipc::{DhtFactory, DhtFailure, Reason};

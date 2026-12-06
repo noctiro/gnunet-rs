@@ -18,6 +18,16 @@ const FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
+
+fn directory_path(path: &Path) -> &OsStr {
+    let bytes = path.as_os_str().as_bytes();
+    let end = bytes
+        .iter()
+        .rposition(|b| *b != b'/')
+        .map_or(bytes.len().min(1), |p| p + 1);
+    OsStr::from_bytes(&bytes[..end])
+}
+
 pub(super) fn leaf(name: &OsStr) -> io::Result<()> {
     let bytes = name.as_bytes();
     if bytes.is_empty()
@@ -77,16 +87,24 @@ impl Directory {
     /// Open the selected directory without following its final symlink. Ancestors
     /// resolve normally; this selects a root rather than a pathname sandbox.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let bytes = path.as_os_str().as_bytes();
-        let end = bytes
-            .iter()
-            .rposition(|b| *b != b'/')
-            .map_or(bytes.len().min(1), |p| p + 1);
         Ok(Self(File::from(open(
-            OsStr::from_bytes(&bytes[..end]),
+            directory_path(path),
             FLAGS,
             Mode::empty(),
         )?)))
+    }
+    /// Observe an ordinary directory's native identity without following the
+    /// final symlink or requiring directory-listing access. Ancestors resolve
+    /// normally. The returned identity does not retain the selected object.
+    pub fn identity_at(path: &Path) -> io::Result<FileIdentity> {
+        let metadata = std::fs::symlink_metadata(directory_path(path))?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ordinary directory required",
+            ));
+        }
+        Ok(FileIdentity::from_metadata(&metadata))
     }
     /// Duplicate the original directory descriptor; no path is reopened.
     pub fn from_file(file: &File) -> io::Result<Self> {

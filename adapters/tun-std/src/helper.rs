@@ -1,6 +1,7 @@
 //! Caller-polled official Linux VPN helper transport. A child/pipe epoch is not
 //! a TUN descriptor or proof that this process owns the observed kernel device.
 //! Read-only kernel observations and actual child wait results remain separate.
+use crate::admin::check_interface;
 use crate::transmit::{Framing, HELPER_PREFIX as PACKET_PREFIX, Original, Output};
 use crate::{
     AdminFailure, Epoch, Info, Ipv6Watch, Ipv6WatchOptions, Limits, Loss, LossCause, Mode,
@@ -226,12 +227,6 @@ impl Link {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "VPN helper options",
-            ));
-        }
-        if !cfg!(target_os = "linux") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "official VPN helper is Linux-only",
             ));
         }
         match crate::platform::index(&options.interface) {
@@ -608,8 +603,6 @@ impl Link {
             pending,
             cause,
             close_error: None,
-            #[cfg(target_os = "freebsd")]
-            freebsd_recovery: None,
         }
     }
     /// Close original pipes and request the original child stop. EXIT sends
@@ -864,23 +857,4 @@ impl Drop for Link {
         // not leave a later implicit PID signal armed. No wait/reap is claimed;
         // normal callers must retain and drive reap().
     }
-}
-/// Check an observed kernel interface against the original child/pipe lifetime.
-/// No descriptor adoption, process readiness or administrative ownership follows.
-pub(crate) fn check_interface(
-    epoch: &Epoch,
-    info: &Info,
-    until: Instant,
-) -> Result<(), AdminFailure> {
-    if !epoch.current() || info.index == 0 {
-        return Err(AdminFailure::SourceRetired);
-    }
-    if Instant::now() >= until {
-        return Err(AdminFailure::Deadline);
-    }
-    let actual = crate::platform::index(&info.name)?;
-    if actual != info.index {
-        return Err(AdminFailure::SourceRetired);
-    }
-    Ok(())
 }

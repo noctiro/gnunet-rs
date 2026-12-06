@@ -1,7 +1,7 @@
 //! Actual focal length from documented Nikon LensData layouts.
 
 use super::{
-    Kind, Records, Row, Tiff,
+    Kind, Row, Selection, Tiff,
     cipher::{Cipher, SerialFormat},
 };
 
@@ -33,10 +33,10 @@ impl Layout {
 
 pub(super) fn read_focal_length<E>(
     note: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
-    records: &Records,
+    records: &Selection,
 ) -> Result<Option<f64>, E> {
     let Some(row) = records
-        .field(TAG)
+        .unique_complete(TAG)
         .filter(|row| row.kind() == Kind::Undefined)
     else {
         return Ok(None);

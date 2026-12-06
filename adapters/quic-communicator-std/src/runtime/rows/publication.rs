@@ -139,7 +139,7 @@ impl<'id> Runtime<'id, '_, '_, '_, '_> {
         let mut progress = false;
         while self.ready
             && let Some((slot, bytes)) = self.rows.first_publication()?
-            && self.ipc.room(1, bytes)
+            && self.ipc.room_for(bytes)
         {
             self.rows.cancel_publication(slot)?;
             progress |= self.publish_connection(slot, Offer::FirstWaiting, now, observe)?;
@@ -177,12 +177,12 @@ impl<'id> Runtime<'id, '_, '_, '_, '_> {
             && let Some(peer) = row.peer()
             && link.may_send(now)?
         {
-            let canonical = Address::new(self.links.profile(), row.remote)?.canonical()?;
+            let canonical = Address::new(self.links.profile(), row.route.label())?.canonical()?;
             let available = row.send.is_none();
             let request =
                 Request::QueueSetup(queue(row, u64::from(available))?, canonical.as_bytes());
             let bytes = request.encoded_len()?;
-            if wait_first || !self.ipc.room(1, bytes) {
+            if wait_first || !self.ipc.room_for(bytes) {
                 drop(change);
                 self.rows.defer_publication(slot, bytes)?;
                 return Ok(false);
@@ -226,7 +226,7 @@ impl<'id> Runtime<'id, '_, '_, '_, '_> {
                 message: frame.bytes,
             };
             let bytes = request([0; 8]).encoded_len()?;
-            if wait_first || !self.ipc.room(1, bytes) {
+            if wait_first || !self.ipc.room_for(bytes) {
                 row.input = Some(hard);
                 drop(change);
                 self.rows.defer_publication(slot, bytes)?;

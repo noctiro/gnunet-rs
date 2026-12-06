@@ -96,7 +96,8 @@ pub struct Driver<'cfg, 'id, 'slots, E: Entropy> {
     engine: Engine<'cfg>,
     cadet: cadet::Client<'id, 'slots>,
     tun: Option<PacketSource>,
-    retiring_tun: Option<PacketSource>,
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
+    retiring_helper: Option<tun::helper::Link>,
     tun_epoch: Option<tun::Epoch>,
     core_tun: Option<Tun>,
     source: Option<(cadet::Epoch<'id>, Source)>,
@@ -258,7 +259,8 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             engine,
             cadet,
             tun,
-            retiring_tun: None,
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
+            retiring_helper: None,
             tun_epoch: epoch,
             core_tun,
             source: None,

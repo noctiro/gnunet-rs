@@ -1,14 +1,13 @@
 //! Actual Rust native service + official IPC + durable Rust storage.
 //! These local peers are not unmodified-C interoperability acceptance.
-#![cfg(all(any(unix, windows), feature = "server"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native service tests assert actual wire fields, worker settlement and durable restart"
-)]
+#![cfg(any(unix, windows))]
 use gnunet_client::datastore::{self as pure, Request, Response};
 use gnunet_client_host::{ConnectError, EndpointSource};
 use gnunet_config::Configuration;
-use gnunet_datastore::{Config, backend::Lifecycle};
+use gnunet_datastore::{
+    Config, STATUS_BUFFER_BYTES,
+    backend::{Backend, Lifecycle},
+};
 use gnunet_datastore_host::{
     Client, Limits as ClientLimits, Step, Taken,
     backend::{Limits as StoreLimits, Store},
@@ -20,7 +19,10 @@ use gnunet_service_runtime::{
     service::{Listener, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::{Duration as Timeout, Error as ProtocolError};
-use gnunet_wire::official::{AbsoluteTime, datastore::Data};
+use gnunet_wire::official::{
+    AbsoluteTime,
+    datastore::{DATA_LEN, Data, Status},
+};
 use std::{
     fs,
     future::{Future, poll_fn},
@@ -81,7 +83,11 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
 }
-async fn server(store: Store) -> TestResult<Server> {
+async fn server<B>(store: B) -> TestResult<Server>
+where
+    B: Backend + Send + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     Ok(Server::new(
         store,
         Config {
@@ -227,17 +233,33 @@ async fn stopped(server: &mut Server, dropped: bool) -> TestResult {
 
 #[test]
 fn actual_client_roundtrip_selection_and_worker_joined_restart() -> TestResult {
+    roundtrip_with(|path| Ok(Store::open(path, StoreLimits::default())?))
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_client_roundtrip_selection_and_worker_joined_restart() -> TestResult {
+    use gnunet_datastore_host::backend::{RowLimits, sqlite::Sqlite};
+    roundtrip_with(|path| Ok(Sqlite::open(path, RowLimits::default())?))
+}
+
+fn roundtrip_with<B>(open: impl Fn(&Path) -> TestResult<B>) -> TestResult
+where
+    B: Backend + Send + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     let directory = Directory::new()?;
     let config = directory.config()?;
     let key = [0x97; 64]; // Arbitrary DATASTORE keys need not hash their values.
     let body = b"\0native durable value\xff";
-    let other = b"second value under the same key";
+    // A DATA frame can have exactly the length of the STATUS scratch buffer.
+    let other = &[0x5a; STATUS_BUFFER_BYTES - DATA_LEN];
     runtime()?.block_on(async {
         let bound =
             BoundListeners::bind_configured(&config, b"datastore", LocalListenerAccess::Owner)
                 .await?;
         let listeners = bound.listeners();
-        let mut service = server(Store::open(directory.store(), StoreLimits::default())?).await?;
+        let mut service = server(open(&directory.store())?).await?;
         let original_uid = {
             let mut instance = pure::Instance::new();
             let mut slots = [pure::OwnedSlot::new()];
@@ -408,22 +430,22 @@ fn actual_client_roundtrip_selection_and_worker_joined_restart() -> TestResult {
                 )?,
                 1
             );
-            assert_eq!(
-                status(
-                    &exchange(
-                        &mut native,
-                        &mut service,
-                        &listeners,
-                        Request::Remove {
-                            key: &key,
-                            value: other
-                        },
-                        None
-                    )
-                    .await?
-                )?,
-                0
-            );
+            let missing = exchange(
+                &mut native,
+                &mut service,
+                &listeners,
+                Request::Remove {
+                    key: &key,
+                    value: other,
+                },
+                None,
+            )
+            .await?;
+            assert!(matches!(
+                missing.response()?,
+                Some(Response::Status(Status { code: 0, message: Some(message), .. }))
+                    if message == b"Content not found\0"
+            ));
             let answer = exchange(
                 &mut native,
                 &mut service,
@@ -464,13 +486,13 @@ fn actual_client_roundtrip_selection_and_worker_joined_restart() -> TestResult {
         drop(listeners);
         drop(bound);
 
-        // A fresh worker and socket reopen the on-disk WAL after the old worker
+        // A fresh worker and socket reopen storage after the old worker
         // actually joined. Returned UID and replication decrement survive.
         let bound =
             BoundListeners::bind_configured(&config, b"datastore", LocalListenerAccess::Owner)
                 .await?;
         let listeners = bound.listeners();
-        let mut service = server(Store::open(directory.store(), StoreLimits::default())?).await?;
+        let mut service = server(open(&directory.store())?).await?;
         let mut instance = pure::Instance::new();
         let mut slots = [pure::OwnedSlot::new()];
         let mut reservations = [];

@@ -32,11 +32,9 @@ Pin: GNUnet v0.29.1, commit
 
 ## Internal representation
 
-Rust deliberately stores one original frame with fixed metadata, generational
-handles, inherited lineage and bounded iterative traversal rather than copying C
-hash maps/linked lists/plugin or scheduler structures. Successful M3 checks and
-private owned capabilities are consumed for decisions; no public token
-constructor can create a successful cryptographic proof.
+The core retains one original frame with fixed metadata, generational handles
+and inherited lineage. Traversal is bounded and iterative. Cryptographic
+capabilities are available only through their checked constructors.
 
 ## Reference differences
 

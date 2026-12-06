@@ -8,11 +8,25 @@ mod helper;
 mod query;
 mod reply;
 
-pub use gnunet_vpn::packet::{Address, Family};
+pub use gnunet_wire::ip::{Address, Family};
+#[cfg(any(
+    all(test, dns_packet_sources),
+    dns_helper_source,
+    all(
+        feature = "helper-backend",
+        any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+    )
+))]
 pub(crate) use helper::decode_helper_packet;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(all(
+    feature = "helper-backend",
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+))]
 pub(crate) use helper::encode_checked_helper;
 pub use helper::{HELPER_PREFIX, encode_helper, helper_packet};
-pub(crate) use query::decode_parsed_query;
+#[cfg(dns_packet_sources)]
+pub(crate) use query::DNS_PORT;
 pub use query::{ReplyTuple, decode_helper_query, decode_query};
+#[cfg(any(dns_raw_sources, all(test, dns_packet_sources)))]
+pub(crate) use query::{decode_parsed_query, is_non_dns_udp};
 pub use reply::Framing;

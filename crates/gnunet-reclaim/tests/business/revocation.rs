@@ -1,10 +1,6 @@
 //! Exercise the actual public Business Job and its original provider tokens.
 //! The ordered in-memory NAMESTORE/GNS replies below are explicit provider
 //! models containing public mock values, not native/C/network evidence.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare actual public Job plans, provider acknowledgements and subsequent modeled GNS lookups; fallible setup remains returned."
-)]
 use super::*;
 use gnunet_gnsrecord::{RecordData, RecordType};
 use std::collections::{BTreeMap, BTreeSet};

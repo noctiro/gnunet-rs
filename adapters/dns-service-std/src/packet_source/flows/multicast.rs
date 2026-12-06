@@ -1,6 +1,6 @@
 //! One captured DNS query, its native group and its original flow write.
-use crate::{Error, core};
-use gnunet_native::dns_proxy::{Datagram, MulticastEvent, MulticastRequest, UdpFlow};
+use crate::{Error, core, packet::DNS_PORT};
+use gnunet_apple_dns_proxy::{Datagram, MulticastEvent, MulticastRequest, UdpFlow};
 use gnunet_types::Error as Fault;
 use std::{
     io, mem,
@@ -38,7 +38,7 @@ impl Exchange {
         request: MulticastRequest,
         lifetime: Duration,
     ) -> Result<Self, Error> {
-        if request.destination_port()? != 53 {
+        if request.destination_port()? != DNS_PORT {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "native multicast relay accepts ordinary DNS on port 53",
@@ -149,7 +149,7 @@ impl Exchange {
                 return Poll::Ready(Progress::Refused(Fault::Deadline.into()));
             }
             let (bytes, sender) = reply.into_parts();
-            return Poll::Ready(match flow.begin_write(bytes, sender) {
+            return Poll::Ready(match flow.begin_write(&bytes, sender) {
                 Ok(()) => {
                     self.phase = Phase::Writing { stopped: false };
                     Progress::Activity

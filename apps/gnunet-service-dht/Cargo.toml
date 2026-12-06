@@ -5,9 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["postgres", "sqlite"]
+postgres = ["gnunet-dht-service-host/postgres"]
+sqlite = ["gnunet-dht-service-host/sqlite"]
+
 [dependencies]
 gnunet-config.workspace = true
-gnunet-dht-service-host = { workspace = true, features = ["startup"] }
+gnunet-dht-service-host = { workspace = true, features = ["program"] }
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }
 gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true

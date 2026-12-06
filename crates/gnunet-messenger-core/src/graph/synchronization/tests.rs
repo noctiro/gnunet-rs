@@ -1,9 +1,5 @@
 //! Generational proof bookkeeping over explicitly staged public graph metadata.
 //! These cases exercise denial/retention; no signature or native receipt is proved.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible structural ownership assertions"
-)]
 use super::*;
 use crate::model::{node, structural_core};
 use wire::padding;

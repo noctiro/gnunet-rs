@@ -3,16 +3,14 @@ use super::{
     Helper, RunError, helper, run_helpers_with,
     topology::{Node, Topology},
 };
-use gnunet_native::netjail::{
-    Ipv4Prefix, LinkName, PrivateNetworkNamespace, RouteSocket, enable_ipv4_masquerade,
-};
 use std::{collections::BTreeSet, io, net::Ipv4Addr};
 use tokio::{runtime::Handle, time::Instant};
 
-pub use gnunet_native::netjail::enter_fixture_user_namespace;
-
 mod layout;
+mod native;
 use layout::{Links, Plan, Port, Segment};
+pub use native::enter_fixture_user_namespace;
+use native::{Ipv4Prefix, LinkName, PrivateNetworkNamespace, RouteSocket, enable_ipv4_masquerade};
 
 const MAX_NODES: usize = 256;
 

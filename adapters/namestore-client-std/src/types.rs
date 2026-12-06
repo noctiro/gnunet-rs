@@ -2,6 +2,7 @@ use crate::{Control, Epoch, Error, Operation, ipc};
 use gnunet_service_runtime::framing::{Accounting, Budget, Limits as Framing, OwnedFrame};
 use gnunet_types::Error as Fault;
 use std::{fmt, io, time::Duration};
+pub(crate) const MAX_LABEL_BYTES: usize = 255;
 /// Explicit retained resources, response policy and finite native drain.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -37,7 +38,7 @@ impl Default for Limits {
             io_slice_bytes: 65535,
             record_sets: 512,
             records: 4096,
-            label_bytes: 255,
+            label_bytes: MAX_LABEL_BYTES,
             hint_bytes: 4096,
             credit: 256,
             retirement_grace: Duration::from_secs(5),
@@ -54,7 +55,7 @@ impl Limits {
             || self.io_slice_bytes == 0
             || self.record_sets == 0
             || self.records == 0
-            || self.label_bytes > 255
+            || self.label_bytes > MAX_LABEL_BYTES
             || self.hint_bytes > 65534
             || self.credit == 0
             || self.retirement_grace.is_zero()

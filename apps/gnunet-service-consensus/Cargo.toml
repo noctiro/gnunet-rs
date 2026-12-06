@@ -10,7 +10,7 @@ gnunet-consensus = { workspace = true, features = ["alloc"] }
 gnunet-consensus-host.workspace = true
 gnunet-client-host.workspace = true
 gnunet-set-client-host.workspace = true
-gnunet-pils-host = { workspace = true, features = ["client"] }
+gnunet-pils-host = { workspace = true, features = ["identity-store"] }
 gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }
 gnunet-resolver-broker.workspace = true

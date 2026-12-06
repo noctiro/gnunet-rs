@@ -1,9 +1,5 @@
 //! One comprehensive pure grammar/artifact/resource model, source only here.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact pure matching and official block artifacts are the single model's assertions"
-)]
 use gnunet_block::{ReturnValue, regex::State as BlockState};
 use gnunet_regex::{Automaton, BuildError, Limit, Limits, Record, first_key, proof_key};
 fn record(a: &Automaton, key: [u8; 64]) -> Option<Record<'_>> {

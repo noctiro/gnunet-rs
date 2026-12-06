@@ -17,6 +17,7 @@ use registration::{Input, Registered};
 pub struct WriteId {
     pub(crate) epoch: Epoch,
     pub(crate) serial: u64,
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     pub(crate) helper_prefix: usize,
 }
 impl PartialEq for WriteId {
@@ -30,7 +31,14 @@ impl WriteId {
     /// returned in a loss. Zero is not an Unsent proof for other native kinds.
     #[must_use]
     pub const fn helper_accepted_prefix(&self) -> usize {
-        self.helper_prefix
+        #[cfg(all(target_os = "linux", feature = "helper-process"))]
+        {
+            self.helper_prefix
+        }
+        #[cfg(not(all(target_os = "linux", feature = "helper-process")))]
+        {
+            0
+        }
     }
 
     /// Actual original device lifetime.
@@ -403,7 +411,7 @@ impl AsyncTun {
             freebsd_recovery,
         }
     }
-    /// Attempt native close before retiring the queued packet/epoch; close errno
+    /// Retire the queued packet and epoch before attempting native close. Close errno
     /// remains explicit and is never retried against a potentially reused FD.
     pub fn close(&mut self) -> Loss {
         self.retire(LossCause::Closed)
@@ -453,12 +461,12 @@ impl AsyncTun {
         let Some(io) = self.io.as_mut() else {
             return Ok(None);
         };
-        let handle = io
+        let lease = io
             .get_mut()
             .handle
-            .as_mut()
+            .interface_mut()
             .ok_or(io::ErrorKind::NotConnected)?;
-        if crate::platform::recovery::missing_index(handle, &self.info)? {
+        if crate::platform::recovery::missing_index(lease, &self.info)? {
             Ok(Some(self.retire(LossCause::InterfaceMissing)))
         } else {
             Ok(None)

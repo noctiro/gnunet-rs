@@ -33,10 +33,6 @@ fn system_library() -> io::Result<PathBuf> {
     unsafe_code,
     reason = "The OS identifies the already trusted C runtime; getpid uses its exact public C ABI while a loader reference remains owned"
 )]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare actual process identity and independent loader-owner results"
-)]
 fn explicit_references_preserve_symbols_and_original_diagnostics_until_close() -> io::Result<()> {
     let path = system_library()?;
     // SAFETY: same already trusted system C runtime, normal loader state.

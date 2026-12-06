@@ -15,10 +15,6 @@ BACKBONE_PEERS = 1
 ";
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert typed layout and original memory-only helper input"
-)]
 fn stock_topology_keeps_native_numbering() -> Result<(), Error> {
     let topology = Topology::parse(STOCK)?;
     let one = NonZeroU8::MIN;
@@ -58,10 +54,6 @@ fn stock_topology_keeps_native_numbering() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert nested one-based selectors and the exact plugin and setup defaults"
-)]
 fn local_counts_and_defaults_resolve_in_launcher_order() -> Result<(), Error> {
     let input = br"[DEFAULTs]
 TESTBED_PLUGIN = default

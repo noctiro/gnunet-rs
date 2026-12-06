@@ -105,7 +105,7 @@ mod tests {
     use super::*;
     use crate::{Engine, Limits, PeerId, WorkStatus};
     struct NoEntropy;
-    impl gnunet_crypto::Entropy for NoEntropy {
+    impl gnunet_types::Entropy for NoEntropy {
         fn fill(&mut self, _output: &mut [u8]) -> Result<(), Error> {
             Err(Error::Entropy)
         }

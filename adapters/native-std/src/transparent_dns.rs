@@ -17,8 +17,7 @@ mod ancillary;
 pub mod exclusion;
 /// Original kernel route-link notifications with bounded native framing.
 pub mod link;
-mod namespace;
-pub use namespace::NetworkNamespace;
+pub use crate::linux_namespace::NetworkNamespace;
 
 use exclusion::{AdmittedDatagram, IngressObservation, ReplyQualification};
 use std::{

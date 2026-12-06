@@ -1,9 +1,5 @@
 //! Actual pure Rust zlib provider with complete directory artifacts.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify real codec composition and reset/refusal boundaries"
-)]
 use gnunet_fs::{
     Content,
     directory::{self as dir, Event, Parser, Policy, Segment, Status},

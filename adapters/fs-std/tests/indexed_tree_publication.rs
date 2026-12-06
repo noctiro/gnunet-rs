@@ -1,9 +1,5 @@
 //! Actual Rust socket fixtures for indexed trees; not original-C acceptance.
 #![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible fixtures assert original index certainty, actual wire payload and ACK preservation"
-)]
 use gnunet_client_host::EndpointSource;
 use gnunet_crypto::hash512;
 use gnunet_fs::client::Event as IndexEvent;

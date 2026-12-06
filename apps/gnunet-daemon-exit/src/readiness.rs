@@ -10,10 +10,7 @@ use std::{
 };
 enum State {
     Unmanaged,
-    Pending {
-        writer: ReadyWriter,
-        selected: ReadyStatus,
-    },
+    Pending(ReadyWriter),
     Retired,
 }
 /// This shared owner holds the actual native writer, not reconstructible metadata.
@@ -23,22 +20,15 @@ pub(super) fn prepare(
     writer: Option<ReadyWriter>,
 ) -> (Owner, impl Future<Output = Result<(), Failure>> + 'static) {
     let state = Rc::new(RefCell::new(match writer {
-        Some(writer) => State::Pending {
-            writer,
-            selected: ReadyStatus::AcceptRegistered,
-        },
+        Some(writer) => State::Pending(writer),
         None => State::Unmanaged,
     }));
     let notification = state.clone();
     (Owner(state), async move {
-        poll_fn(|cx| poll(&notification, ReadyStatus::AcceptRegistered, cx)).await
+        poll_fn(|cx| poll(&notification, cx)).await
     })
 }
-fn poll(
-    state: &Rc<RefCell<State>>,
-    status: ReadyStatus,
-    cx: &mut Context<'_>,
-) -> Poll<Result<(), Failure>> {
+fn poll(state: &Rc<RefCell<State>>, cx: &mut Context<'_>) -> Poll<Result<(), Failure>> {
     let mut slot = state.borrow_mut();
     match &mut *slot {
         State::Unmanaged => {}
@@ -49,17 +39,8 @@ fn poll(
             )
             .into()));
         }
-        State::Pending { writer, selected } => {
-            if *selected != status {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "original EXIT readiness intent revoked before admission",
-                )
-                .into()));
-            }
-            if writer.intent().is_none() {
-                writer.begin(status)?;
-            }
+        State::Pending(writer) => {
+            writer.begin(ReadyStatus::AcceptRegistered)?;
             match writer.poll_signal(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
@@ -73,24 +54,11 @@ fn poll(
     Poll::Ready(Ok(()))
 }
 impl Owner {
-    /// Select failure only before any original ready byte was admitted. Revoking
-    /// that selection fences a stale scheduled notifier; an existing native intent
-    /// is never replaced by a contradictory initialization-failure byte.
-    pub(super) async fn failure(&mut self) -> Result<(), Failure> {
-        let selected = {
-            let mut slot = self.0.borrow_mut();
-            match &mut *slot {
-                State::Pending { writer, selected } if writer.intent().is_none() => {
-                    *selected = ReadyStatus::InitializationFailed;
-                    true
-                }
-                _ => false,
-            }
-        };
-        if selected {
-            poll_fn(|cx| poll(&self.0, ReadyStatus::InitializationFailed, cx)).await
-        } else {
-            Ok(())
+    /// Retire the scheduled notification and recover its original writer.
+    pub(super) fn into_writer(self) -> Option<ReadyWriter> {
+        match self.0.replace(State::Retired) {
+            State::Pending(writer) => Some(writer),
+            State::Unmanaged | State::Retired => None,
         }
     }
 }

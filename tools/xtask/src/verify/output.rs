@@ -6,7 +6,7 @@ use std::{
     ffi::OsStr,
     fmt,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -104,6 +104,38 @@ impl Recorder {
         self.command_with(command, io::stdout(), io::stderr())
     }
 
+    /// Read machine output from the recorded command, or directly from the pipe without logs.
+    pub(super) fn read_stdout<T>(
+        &mut self,
+        command: &mut Command,
+        read: impl FnOnce(&mut dyn BufRead) -> CheckResult<T>,
+    ) -> CheckResult<T> {
+        if let Some(directory) = &self.directory {
+            let path = directory.join(self.command_log_names().0);
+            self.command_with(command, io::sink(), io::stderr())?;
+            return read(&mut BufReader::new(File::open(path)?));
+        }
+        let mut child = command.stdout(Stdio::piped()).spawn()?;
+        let result = child
+            .stdout
+            .take()
+            .ok_or_else(|| "missing child stdout".into())
+            .and_then(|stdout| read(&mut BufReader::new(stdout)));
+        let (status, completed) = completed(child.wait());
+        if status.is_none() {
+            return combine(result, stop_after_error(&mut child, completed));
+        }
+        combine(result, completed)
+    }
+
+    fn command_log_names(&self) -> (String, String) {
+        let index = self.steps.len() + 1;
+        (
+            format!("{index:03}-stdout.log"),
+            format!("{index:03}-stderr.log"),
+        )
+    }
+
     fn command_with(
         &mut self,
         command: &mut Command,
@@ -111,9 +143,7 @@ impl Recorder {
         stderr: impl Write + Send,
     ) -> CheckResult<()> {
         let started = Instant::now();
-        let index = self.steps.len() + 1;
-        let stdout_name = format!("{index:03}-stdout.log");
-        let stderr_name = format!("{index:03}-stderr.log");
+        let (stdout_name, stderr_name) = self.command_log_names();
         let (exit, result) = if let Some(directory) = &self.directory {
             logged(
                 command,

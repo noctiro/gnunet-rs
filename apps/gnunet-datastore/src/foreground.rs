@@ -9,7 +9,7 @@ use gnunet_datastore_host::{self as host, Client};
 use gnunet_program_host::reporting::Reporter;
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_service_startup::ParentControl;
-use gnunet_types::Duration as Timeout;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 pub(super) use outcome::Report;
 use outcome::{Close, Failed};
 use std::{
@@ -18,7 +18,6 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-use zeroize::Zeroizing;
 pub(super) struct Inputs {
     pub dump: bool,
     pub streams: stream::Retained,
@@ -54,12 +53,6 @@ impl Drop for ResolverOwner {
     fn drop(&mut self) {
         self.close();
     }
-}
-fn buffer(length: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length)?;
-    bytes.resize(length, 0);
-    Ok(Zeroizing::new(bytes))
 }
 pub(super) async fn command(inputs: Inputs) -> Result<Report, Failure> {
     let Inputs {
@@ -97,9 +90,8 @@ pub(super) async fn command(inputs: Inputs) -> Result<Report, Failure> {
             &mut reservations,
             host::ProtocolLimits {
                 max_pending: 1,
-                max_frame_bytes: 65535,
-                max_lifetime: Timeout(30_000_000),
-                drain_timeout: Timeout(5_000_000),
+                max_lifetime: driver::RECORD_LIFETIME,
+                ..Default::default()
             },
         )?;
         let endpoint = EndpointSource::live(live, b"datastore", resolution).snapshot()?;
@@ -107,10 +99,9 @@ pub(super) async fn command(inputs: Inputs) -> Result<Report, Failure> {
             protocol,
             endpoint,
             host::Limits {
-                frame_bytes: 65535,
                 reply_frames: 1,
-                reply_bytes: 65535,
-                io_slice_bytes: 65535,
+                reply_bytes: MAX_MESSAGE_SIZE,
+                ..Default::default()
             },
         )?;
         let mut driver = Driver {

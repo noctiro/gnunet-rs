@@ -1,4 +1,6 @@
 //! One logical target and immutable native allowance for an original transfer.
+pub(crate) mod control;
+
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 #[cfg(feature = "network")]
@@ -30,6 +32,30 @@ pub(crate) struct TimeLimit<E> {
     native: Option<(Instant, Option<Pin<Box<Sleep>>>)>,
     error: PhantomData<fn() -> E>,
 }
+
+pub(crate) fn native_deadline_at(
+    origin: Instant,
+    now: AbsoluteTime,
+    target: AbsoluteTime,
+    outer: Option<Instant>,
+) -> Result<Option<Instant>, ProtocolError> {
+    if target <= now {
+        return Err(ProtocolError::Deadline);
+    }
+    let hard = if target.is_never() {
+        outer
+    } else {
+        let nominal = origin
+            .checked_add(Duration::from_micros(target.as_micros() - now.as_micros()))
+            .ok_or(ProtocolError::Overflow)?;
+        Some(outer.map_or(nominal, |outer| nominal.min(outer)))
+    };
+    if hard.is_some_and(|hard| Instant::now() >= hard) {
+        return Err(ProtocolError::Deadline);
+    }
+    Ok(hard)
+}
+
 impl<E: Failure> TimeLimit<E> {
     /// Copy the original native stop target without creating a new allowance.
     pub(crate) fn native_deadline(&self) -> Option<Instant> {
@@ -52,24 +78,14 @@ impl<E: Failure> TimeLimit<E> {
             return Err(E::expired());
         }
         let now = clock.sample()?.now;
-        if target <= now {
-            return Err(E::expired());
-        }
         // A finite source-clock target also captures one native allowance.
         // Neither a stalled source nor block/MQ/sink progress can renew it.
         // FOREVER remains a caller-selected unlimited logical lifetime unless
         // an explicit outer native target was supplied.
-        let hard = if target.is_never() {
-            outer
-        } else {
-            let nominal = origin
-                .checked_add(Duration::from_micros(target.as_micros() - now.as_micros()))
-                .ok_or(ProtocolError::Overflow)?;
-            Some(outer.map_or(nominal, |outer| nominal.min(outer)))
-        };
-        if hard.is_some_and(|hard| Instant::now() >= hard) {
-            return Err(E::expired());
-        }
+        let hard = native_deadline_at(origin, now, target, outer).map_err(|error| match error {
+            ProtocolError::Deadline => E::expired(),
+            other => other.into(),
+        })?;
         let timer = Deadline::at(clock.clone(), target)?;
         if hard.is_some_and(|hard| Instant::now() >= hard) {
             return Err(E::expired());

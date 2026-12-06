@@ -137,10 +137,6 @@ fn invalid_core_settings_are_refused_before_native_subscriptions() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Verify original IPv6 job identity and deadline across zero-byte VPN loss"
-)]
 fn vpn_retirement_preserves_queued_and_provably_unsent_ipv6_allocations() -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

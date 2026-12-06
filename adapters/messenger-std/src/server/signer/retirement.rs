@@ -8,7 +8,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
     ) -> Result<(), Error> {
         for sign in self.signs.iter_mut().flatten() {
             let original = match sign.state {
-                SignState::Pending { original, .. } | SignState::Cancelling(original) => original,
+                SignState::Pending(original) | SignState::Cancelling(original) => original,
                 _ => continue,
             };
             if original.identity.epoch() != epoch {

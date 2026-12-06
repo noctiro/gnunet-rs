@@ -1,6 +1,5 @@
 """Control exact workspace staging and required native reference witnesses."""
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +28,7 @@ class RuntimeVerifierTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / 'source'
             root.mkdir()
-            for directory in ('crates', 'adapters', 'apps', 'tools/interop',
+            for directory in ('crates', 'adapters', 'apps', 'platform', 'tools',
                               'tests', '.cargo', '.github', 'spec'):
                 (root / directory).mkdir(parents=True)
             for directory in ('crates', 'adapters', 'apps', 'tests', '.cargo', '.github'):
@@ -38,16 +37,27 @@ class RuntimeVerifierTests(unittest.TestCase):
                          'ARCHITECTURE.md', 'README.md', 'rustfmt.toml'):
                 (root / name).write_text('original ' + name)
             (root / 'spec/contract.json').write_text('{}')
-            repository = Path(__file__).resolve().parents[3]
-            helper = Path('tools/interop/run_reference.py')
-            shutil.copyfile(repository / helper, root / helper)
+            (root / 'platform/sdk.rs').write_text('native SDK')
+            (root / '.gitignore').write_text('/platform/target/\n')
+            (root / 'platform/target').mkdir()
+            (root / 'platform/target/generated.rs').write_text('local output')
+            subprocess.run(['git', 'init', '--quiet'], cwd=root, check=True)
+            subprocess.run(['git', 'add', '--intent-to-add', '--', '.'], cwd=root, check=True)
             original = verify.workspace_inputs(root)
             staged = Path(temporary) / 'staged'
             verify.stage(root, staged, original)
             self.assertEqual((staged / 'Cargo.toml').read_bytes(),
                              (root / 'Cargo.toml').read_bytes())
+            self.assertEqual((staged / 'platform/sdk.rs').read_text(), 'native SDK')
+            self.assertFalse((staged / 'platform/target').exists())
             self.assertEqual(verify.workspace_inputs(staged), original)
             (staged / 'Cargo.toml').write_text('changed feature/dependency contract')
+            self.assertNotEqual(verify.workspace_inputs(staged), original)
+            (staged / 'platform/sdk.rs').unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify.workspace_inputs(staged)
+            subprocess.run(['git', 'rm', '--cached', '--', 'platform/sdk.rs'], cwd=staged, check=True,
+                           capture_output=True)
             self.assertNotEqual(verify.workspace_inputs(staged), original)
             with self.assertRaises(FileExistsError):
                 verify.stage(root, staged, original)

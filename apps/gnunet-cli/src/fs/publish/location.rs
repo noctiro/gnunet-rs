@@ -154,13 +154,18 @@ async fn sign(
                     _ => Err(Error::Malformed.into()),
                 };
             }
-            Ok(ipc::Step::Retry { cause, .. } | ipc::Step::Unavailable(cause)) | Err(cause) => {
-                break Err(cause);
-            }
-            Ok(ipc::Step::WaitDeadline) => break Err(Error::Deadline.into()),
-            Ok(ipc::Step::Finished) => break Err(Error::Closed.into()),
-            Ok(ipc::Step::Ignored) => tokio::task::yield_now().await,
-            Ok(ipc::Step::Connected | ipc::Step::Read { .. } | ipc::Step::Written { .. }) => {}
+            Ok(ipc::Step::Progress(progress)) => match progress {
+                ipc::Progress::Retry { cause, .. } | ipc::Progress::Unavailable(cause) => {
+                    break Err(cause);
+                }
+                ipc::Progress::WaitDeadline => break Err(Error::Deadline.into()),
+                ipc::Progress::Finished => break Err(Error::Closed.into()),
+                ipc::Progress::Ignored => tokio::task::yield_now().await,
+                ipc::Progress::Connected
+                | ipc::Progress::Read { .. }
+                | ipc::Progress::Written { .. } => {}
+            },
+            Err(cause) => break Err(cause),
         }
     };
     if let Err(error) = &result {

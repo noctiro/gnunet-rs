@@ -89,34 +89,34 @@ impl<'id> LocalClients<'id> {
         io: Framed<Origin<'id>>,
         first: Option<Targets>,
     ) -> Result<(PackedSlot, ClientId<'id>), Fault> {
-        let slot = self.rows.reserve_slot()?;
+        let limit = self.rows.limit();
+        let clients_after = self.rows.len() + 1;
+        let entry = self.rows.reserve_entry()?;
+        let slot = entry.slot();
         self.by_serial.try_reserve(1).map_err(|_| Fault::Capacity)?;
         self.ready.reserve(slot.offset())?;
-        self.deadlines.reserve(slot, self.rows.limit())?;
+        self.deadlines.reserve(slot, limit)?;
         // Every admitted client can retain one complete request for retry.
-        let additional = self.rows.len() + 1 - self.retry.len();
-        try_reserve_bounded(&mut self.retry, self.rows.limit(), additional)?;
-        let installed = self.rows.insert_reserved_with(|slot| {
-            let wake = self.ready.install(slot.offset())?;
-            let token = match owner.connect_client() {
-                Ok(token) => token,
-                Err(error) => {
-                    self.ready.remove(slot.offset());
-                    return Err(error);
-                }
-            };
-            Ok(Local {
-                token,
-                io,
-                input: None,
-                output: None,
-                first,
-                read_first: false,
-                wake,
-                retry: None,
-            })
-        })?;
-        let token = self.rows.get(installed).ok_or(Fault::Stale)?.token;
+        let additional = clients_after - self.retry.len();
+        try_reserve_bounded(&mut self.retry, limit, additional)?;
+        let wake = self.ready.install(slot.offset())?;
+        let token = match owner.connect_client() {
+            Ok(token) => token,
+            Err(error) => {
+                self.ready.remove(slot.offset());
+                return Err(error);
+            }
+        };
+        let installed = entry.insert(Local {
+            token,
+            io,
+            input: None,
+            output: None,
+            first,
+            read_first: false,
+            wake,
+            retry: None,
+        });
         let previous = self.by_serial.insert(token.diagnostic(), installed);
         debug_assert!(previous.is_none());
         self.deadlines.attach(installed, first);

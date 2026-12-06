@@ -201,13 +201,15 @@ impl<I: Input> InputDecoder<I> {
         Ok(Some((at, self.input.bytes(range, budget)?)))
     }
     pub fn profile(&mut self) -> Result<wire::profile::Profile, Error> {
+        use wire::profile::{Endian, Profile};
+
         let endian = match self.u8()? {
-            0 => wire::profile::Endian::Little,
-            1 => wire::profile::Endian::Big,
+            0 => Endian::Little,
+            1 => Endian::Big,
             _ => return Err(Fault::Malformed.into()),
         };
-        let file_name_bytes = self.size(65535 - 64)?;
-        let p = wire::profile::Profile {
+        let file_name_bytes = self.size(Profile::MAX_FILE_NAME_BYTES)?;
+        let p = Profile {
             endian,
             file_name_bytes,
         };

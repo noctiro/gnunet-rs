@@ -28,33 +28,22 @@ fn text<'a>(c: &'a Configuration, section: &[u8], key: &[u8]) -> Result<Option<&
         .map_err(Into::into)
 }
 fn n(c: &Configuration, section: &[u8], key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(section, key)
-        .map(|_| c.get_number(section, key))
-        .transpose()?
+    Ok(c.get_optional_number(section, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_size(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_size(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn yes(c: &Configuration, section: &[u8], key: &[u8], default: bool) -> Result<bool, Failure> {
-    Ok(c.get(section, key)
-        .map(|_| c.get_yesno(section, key))
-        .transpose()?
-        .unwrap_or(default))
+    Ok(c.get_optional_yesno(section, key)?.unwrap_or(default))
 }
 fn micros(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Failure> {
-    let v = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .unwrap_or(default);
+    let v = c.get_optional_time(LOCAL, key)?.unwrap_or(default);
     if v == 0
         || v == u64::MAX
         || std::time::Instant::now()
@@ -413,10 +402,6 @@ mod tests {
     use gnunet_vpn::AfProfile;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check normalized peer identity and the configured AF profile"
-    )]
     fn profiles_select_by_identity_and_reject_alias_duplicates() -> Result<(), Failure> {
         let mut config = Configuration::default();
         let empty = peer_profiles(&config)?;

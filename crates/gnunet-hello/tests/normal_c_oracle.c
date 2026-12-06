@@ -1,9 +1,13 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "platform.h"
 #include "gnunet_util_lib.h"
 #include "gnunet_hello_uri_lib.h"
 #include "gnunet_signatures.h"
 #include "gnunet_protocols.h"
 #include <assert.h>
+#include <dlfcn.h>
 
 struct SignedRegion {
   struct GNUNET_CRYPTO_SignaturePurpose purpose;
@@ -79,9 +83,23 @@ static void contract(const char *prefix) {
   fputs("}",out);assert(0==fclose(out));free(block);GNUNET_HELLO_builder_free(a);GNUNET_HELLO_builder_free(b);GNUNET_HELLO_builder_free(empty);GNUNET_HELLO_builder_free(builder);GNUNET_HELLO_parser_free(parser);
 }
 
+static int print_library_origin(const char *symbol) {
+  Dl_info image;
+  void *address = dlsym(RTLD_DEFAULT, symbol);
+  if (!address || !dladdr(address, &image) || !image.dli_fname) {
+    fprintf(stderr, "cannot identify the loaded image for %s\n", symbol);
+    return 0;
+  }
+  puts(image.dli_fname);
+  return 1;
+}
+
 int main(int argc,char **argv) {
-  GNUNET_log_setup("hello-normal-oracle","ERROR",NULL);
   assert(argc>=2);
+  if (0 == strcmp(argv[1], "library-origins"))
+    return print_library_origin("GNUNET_HELLO_builder_new") &&
+           print_library_origin("GNUNET_log_setup") ? 0 : 1;
+  GNUNET_log_setup("hello-normal-oracle","ERROR",NULL);
   if(0==strcmp(argv[1],"build")) {
     assert(argc==4 || argc==5);size_t n;unsigned char *addrs=read_file(argv[2],&n);struct GNUNET_HELLO_Builder *builder=GNUNET_HELLO_builder_new();
     unsigned added=0,duplicate=0;size_t offset=0;

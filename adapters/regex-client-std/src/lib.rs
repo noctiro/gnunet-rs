@@ -8,6 +8,6 @@ pub use gnunet_wire::official::{RelativeTime, regex as ipc};
 mod client;
 mod scope;
 mod types;
-pub use client::{Announcement, AnnouncementRequest, Search};
+pub use client::{Announcement, AnnouncementRequest, OwnedResult, Search};
 pub use scope::{Epoch, Instance, Job, WriteId};
-pub use types::{Deadlines, End, EndCause, Limits, OwnedResult, Progress, ResultView, Submission};
+pub use types::{Deadlines, End, EndCause, Limits, Progress, ResultView, Submission};

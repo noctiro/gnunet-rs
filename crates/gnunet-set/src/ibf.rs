@@ -24,7 +24,7 @@ pub(crate) enum Peel {
 }
 pub(crate) fn element_key(hash: &[u8; 64], order: Order) -> Result<u64, Error> {
     let mut bytes = [0; 8];
-    gnunet_crypto::hkdf_gnunet(hash, &[0, 0], &[], &mut bytes)?;
+    gnunet_hash::hkdf_gnunet(hash, &[0, 0], &[], &mut bytes)?;
     Ok(order.read64(bytes))
 }
 pub(crate) const fn salt(key: u64, salt: u32) -> u64 {
@@ -34,14 +34,14 @@ pub(crate) const fn unsalt(key: u64, salt: u32) -> u64 {
     key.rotate_left(salt % 64)
 }
 fn checksum(key: u64, order: Order) -> u32 {
-    gnunet_crypto::crc32_n(&order.u64(key)[..4])
+    gnunet_hash::crc32_n(&order.u64(key)[..4])
 }
 fn indices(key: u64, size: usize, order: Order) -> Result<[usize; HASHES], Error> {
     if size < HASHES || u32::try_from(size).is_err() {
         return Err(Error::InvalidInput);
     }
     let size = u32::try_from(size).map_err(|_| Error::TooLarge)?;
-    let mut bucket = gnunet_crypto::crc32_n(&order.u64(key));
+    let mut bucket = gnunet_hash::crc32_n(&order.u64(key));
     let mut output = [0; HASHES];
     let mut filled = 0;
     // Old SET compares saved modulo positions with the unmodded next CRC.
@@ -57,7 +57,7 @@ fn indices(key: u64, size: usize, order: Order) -> Result<[usize; HASHES], Error
             }
         }
         let mixed = (u64::from(bucket) << 32) | u64::from(attempt);
-        bucket = gnunet_crypto::crc32_n(&order.u64(mixed));
+        bucket = gnunet_hash::crc32_n(&order.u64(mixed));
     }
     Err(Error::Capacity)
 }

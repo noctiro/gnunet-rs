@@ -1,15 +1,15 @@
 use crate::{
     Failure,
-    settings::{Input, Settings},
+    settings::{Input, Settings, Verbosity},
 };
-use gnunet_program_host::reporting::Reporter;
+use gnunet_program_host::{policy::Level, reporting::Reporter};
 use gnunet_qr_host as qr;
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_uri_host::{Bounds, CloseReport, Dispatcher};
 use std::{
     fmt,
     future::{Future, poll_fn},
-    io::{self, Read},
+    io::{self, Read, Write},
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
@@ -167,6 +167,26 @@ async fn pause(d: &mut Dispatcher, duration: Duration) -> Result<(), Failure> {
     .await
     .map_err(|e| Box::new(e) as Failure)
 }
+
+fn progress(
+    reporter: &Reporter,
+    verbosity: Verbosity,
+    site: &'static str,
+    text: &[u8],
+) -> io::Result<()> {
+    match verbosity {
+        Verbosity::Quiet => Ok(()),
+        Verbosity::Log => {
+            reporter.message_bytes(Level::INFO, site, text);
+            Ok(())
+        }
+        Verbosity::LogAndStdout => {
+            reporter.message_bytes(Level::INFO, site, text);
+            io::stdout().lock().write_all(text)
+        }
+    }
+}
+
 pub(super) async fn run(
     config: &gnunet_config::Configuration,
     clock: Arc<dyn RuntimeClock>,
@@ -181,6 +201,12 @@ pub(super) async fn run(
     let result = async {
         let symbol = match &settings.input {
             Input::Png(path) => {
+                progress(
+                    &reporter,
+                    settings.verbosity,
+                    "qr.input.png",
+                    b"Reading PNG\n",
+                )?;
                 let encoded = file(&mut dispatcher, path, settings.limits, &mut facts).await?;
                 poll_fn(|cx| {
                     Poll::Ready(scan(
@@ -192,14 +218,20 @@ pub(super) async fn run(
                 })
                 .await?
             }
-            Input::Camera(device) => {
+            Input::Camera { device, display } => {
+                progress(
+                    &reporter,
+                    settings.verbosity,
+                    "qr.input.camera",
+                    b"Capturing from camera\n",
+                )?;
                 let device = qr::Camera::device(device)?;
                 camera = Some(
                     poll_fn(|cx| {
                         Poll::Ready(open_camera(
                             settings.libraries.zbar.as_deref(),
                             &device,
-                            settings.display,
+                            *display,
                             settings.limits,
                             &mut || gate(&mut dispatcher, cx),
                         ))
@@ -248,6 +280,12 @@ pub(super) async fn run(
         }
         check(&mut dispatcher).await?;
         let selected = gnunet_uri_host::Settings::from_qr_uri(config, symbol.bytes())?;
+        progress(
+            &reporter,
+            settings.verbosity,
+            "qr.handler.start",
+            b"Dispatching the URI\n",
+        )?;
         dispatcher.start(selected)?;
         let _actual = dispatcher.drive().await?;
         reporter.debug(

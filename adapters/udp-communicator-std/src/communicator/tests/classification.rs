@@ -1,5 +1,7 @@
 //! Original private TCP/UDP inputs; no C, LAN or NAT interoperability claim.
 use super::*;
+use crate::address::QueueDestination;
+use gnunet_udp_communicator_core::send::DatagramLayout;
 
 fn refusal() -> io::Error {
     io::Error::other("fixture classification unavailable")
@@ -19,16 +21,246 @@ async fn load(owner: &mut Communicator<'_>, service: &mut TcpStream, bytes: &[u8
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn invalid_create_creates_no_route_and_keeps_transport_usable() -> Test {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let scratch = Scratch::new()?;
+        let local = Identity::from_seed([3; 32]);
+        let remote = Identity::from_seed([5; 32]);
+        let (mut owner, mut service) = owner(&local).await?;
+        let mut journal = Journal::open(&scratch.0, local.peer(), 2)?;
+        drain(&mut owner).await?;
+        let _register = read_frame(&mut service).await?;
+        let entropy_used = Cell::new(false);
+        let classified = Cell::new(false);
+
+        for invalid in [
+            "127.0.0.1:0",
+            "0.0.0.0:2086",
+            "239.0.0.1:2086",
+            "255.255.255.255:2086",
+            "[fe80::1]:2086",
+        ] {
+            load(
+                &mut owner,
+                &mut service,
+                &create(remote.peer(), invalid.parse()?)?,
+            )
+            .await?;
+            check(matches!(
+                owner.command(
+                    &local,
+                    &mut journal,
+                    100,
+                    &mut Random(&entropy_used),
+                    &mut |_| {
+                        classified.set(true);
+                        Ok(1)
+                    }
+                )?,
+                Some(Activity::Command)
+            ))?;
+            check(owner.io.frame().is_none() && owner.endpoints() == 0 && owner.peers() == 0)?;
+            drain(&mut owner).await?;
+            check(matches!(
+                Request::decode(&read_frame(&mut service).await?)?,
+                Request::Created([1, 2, 3, 4], false)
+            ))?;
+        }
+        check(!classified.get())?;
+        let target = UdpSocket::bind("127.0.0.1:0").await?;
+        load(
+            &mut owner,
+            &mut service,
+            &create(remote.peer(), target.local_addr()?)?,
+        )
+        .await?;
+        check(matches!(
+            owner.command(
+                &local,
+                &mut journal,
+                100,
+                &mut Random(&entropy_used),
+                &mut |_| Ok(1)
+            )?,
+            Some(Activity::Command)
+        ))?;
+        drain(&mut owner).await?;
+        let _queue = setup(&read_frame(&mut service).await?)?;
+        check(matches!(
+            Request::decode(&read_frame(&mut service).await?)?,
+            Request::Created([1, 2, 3, 4], true)
+        ))?;
+        check(owner.endpoints() == 1 && owner.transport_attached())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn link_local_create_uses_only_a_live_exact_native_route() -> Test {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let scratch = Scratch::new()?;
+        let local = Identity::from_seed([3; 32]);
+        let peer = Identity::from_seed([5; 32]).peer();
+        let other = Identity::from_seed([7; 32]).peer();
+        let socket = DatagramSocket::bind("[::1]:0".parse()?, Default::default())?;
+        let (mut owner, mut service) = owner_on(&local, socket).await?;
+        let mut journal = Journal::open(&scratch.0, local.peer(), 2)?;
+        drain(&mut owner).await?;
+        let _register = read_frame(&mut service).await?;
+        let label: SocketAddr = "[fe80::1]:2086".parse()?;
+        let first = PeerTarget::new("[fe80::1%2]:2086".parse()?)?;
+        let second = PeerTarget::new("[fe80::1%3]:2086".parse()?)?;
+
+        // Model routes already learned from native receipts. These scoped
+        // addresses stay in the endpoint table; the fixture sends only MQ.
+        for target in [first, second] {
+            let EndpointAdmission::New(plan) =
+                owner.prepare_endpoint_on(peer, target, 0, 100, &mut |_| Ok(1))?
+            else {
+                return Err("expected new scoped route".into());
+            };
+            owner.commit_endpoint(plan)?;
+            drain(&mut owner).await?;
+            check(matches!(
+                Request::decode(&read_frame(&mut service).await?)?,
+                Request::QueueSetup(_, b"udp-[fe80::1]:2086")
+            ))?;
+            if target.address() == first.address() {
+                create_existing(
+                    &mut owner,
+                    &mut service,
+                    &local,
+                    &mut journal,
+                    &create(peer, label)?,
+                    100,
+                    true,
+                )
+                .await?;
+                create_existing(
+                    &mut owner,
+                    &mut service,
+                    &local,
+                    &mut journal,
+                    &create(other, label)?,
+                    100,
+                    false,
+                )
+                .await?;
+            }
+        }
+
+        let original = create(peer, label)?;
+        create_existing(
+            &mut owner,
+            &mut service,
+            &local,
+            &mut journal,
+            &original,
+            100,
+            false,
+        )
+        .await?;
+        let first_slot = owner
+            .endpoints
+            .contact(peer, first.address(), None)
+            .ok_or(Error::Stale)?
+            .0;
+        owner.endpoints.mark_retiring(first_slot)?;
+        create_existing(
+            &mut owner,
+            &mut service,
+            &local,
+            &mut journal,
+            &original,
+            100,
+            true,
+        )
+        .await?;
+        let expired = 100 + owner.transmit.acknowledgement_timeout_us;
+        create_existing(
+            &mut owner,
+            &mut service,
+            &local,
+            &mut journal,
+            &original,
+            expired,
+            false,
+        )
+        .await?;
+        check(owner.endpoints() == 2 && owner.transport_attached())
+    })
+    .await?
+}
+
+async fn create_existing(
+    owner: &mut Communicator<'_>,
+    service: &mut TcpStream,
+    local: &Identity,
+    journal: &mut Journal,
+    command: &[u8],
+    now: u64,
+    accepted: bool,
+) -> Test {
+    load(owner, service, command).await?;
+    let called = Cell::new(false);
+    check(matches!(
+        owner.command(
+            local,
+            journal,
+            now,
+            &mut Random(&Cell::new(false)),
+            &mut |_| {
+                called.set(true);
+                Err(refusal())
+            }
+        )?,
+        Some(Activity::Command)
+    ))?;
+    check(!called.get() && owner.effects.len() == 1 && owner.io.frame().is_none())?;
+    drain(owner).await?;
+    check(matches!(
+        Request::decode(&read_frame(service).await?)?,
+        Request::Created([1, 2, 3, 4], status) if status == accepted
+    ))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_bind_supplies_a_zone_without_putting_it_on_mq() -> Test {
+    let local = Identity::from_seed([3; 32]);
+    let peer = Identity::from_seed([5; 32]).peer();
+    let (owner, _service) = owner(&local).await?;
+    let label = b"udp-[fe80::1]:2086";
+    let QueueDestination::LinkLocal(target) = QueueDestination::parse(label)? else {
+        return Err("expected link-local destination".into());
+    };
+    // Supply the metadata an explicitly scoped socket reports on a host
+    // with a link-local interface, without binding a system interface.
+    let local: SocketAddr = "[fe80::a%7]:2086".parse()?;
+    let zone = crate::address::bound_zone(local).ok_or(Error::InvalidInput)?;
+    let create_queue::Route::New {
+        target,
+        socket,
+        discovery: None,
+    } = owner.scoped_route(peer, target, Some((1, zone)), 100)?
+    else {
+        return Err("expected new route on explicitly bound interface".into());
+    };
+    check(socket == 1 && target.address() == "[fe80::1%7]:2086".parse()?)?;
+    check(crate::address::bound_zone(target.address()) == Some(zone))?;
+    check(transport::AddressText::new(target.address())?.bytes() == label)
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn classification_refusal_preserves_mq_replay_kid_and_healthy_endpoint() -> Test {
-    check_classification_refusal(Profile::Ipv4.datagram_bytes()).await
+    check_classification_refusal(DatagramLayout::IPV4).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn larger_kx_and_box_do_not_grow_retained_plaintext_storage() -> Test {
-    check_classification_refusal(4096).await
+    check_classification_refusal(DatagramLayout::new(4096)?).await
 }
 
-async fn check_classification_refusal(datagram_bytes: usize) -> Test {
+async fn check_classification_refusal(layout: DatagramLayout) -> Test {
     tokio::time::timeout(Duration::from_secs(5), async {
         let scratch = Scratch::new()?;
         let local = Identity::from_seed([3; 32]);
@@ -42,16 +274,14 @@ async fn check_classification_refusal(datagram_bytes: usize) -> Test {
         let generation = owner.transport_generation();
         let mut journal = Journal::open(&scratch.0, local.peer(), 2)?;
         let reject = Cell::new(false);
-        let profile = owner.sockets.defaults()[0].profile();
-        let normal = datagram_bytes <= profile.maximum_transmitted();
+        let normal_layout = owner.sockets.defaults()[0].layout();
+        let normal = layout.datagram_bytes() <= normal_layout.maximum_transmitted();
         let retained = if normal {
-            profile.maximum_transmitted() - gnunet_udp_communicator_core::wire::PREFIX
+            normal_layout.maximum_transmitted() - gnunet_udp_communicator_core::wire::PREFIX
         } else {
             0
         };
-        let mut policy = profile.sender_policy();
-        policy.datagram_bytes = datagram_bytes;
-        let mut sender = Sender::new(remote.peer(), local.peer(), policy, 100)?;
+        let mut sender = Sender::new(remote.peer(), local.peer(), layout, TxPolicy::default(), 100)?;
         let message = frame(0, if normal { 5 } else { 2000 })?;
         let initial = sender.initial(&remote, &message, 10, 100, &mut Random(&reject))?;
         a.send_to(initial.bytes(), address).await?;
@@ -173,16 +403,21 @@ async fn hint_and_passive_probe_classification_failures_consume_only_their_input
             target,
             AddressUse::Discovery,
         )?;
-        check(owner.take_discovered().is_none() && owner.effects.is_empty())?;
+        check(owner.begin_discovery_validation(100)?.is_none() && owner.effects.is_empty())?;
         source.send_to(&signed, address).await?;
         let receipt = owner.sockets.defaults_mut()[0].receive().await?;
         check(matches!(
             owner.incoming(0, &local, &mut journal, receipt, 100, &mut |_| Ok(1))?,
             Some(Activity::Discovered)
         ))?;
-        check(owner.take_discovered().is_some_and(|hint| {
-            hint.peer == remote.peer() && hint.source == target && hint.network == 1
-        }))?;
+        check(
+            owner
+                .begin_discovery_validation(100)?
+                .is_some_and(|notice| {
+                    let hint = notice.hint();
+                    hint.peer == remote.peer() && hint.source == target && hint.network == 1
+                }),
+        )?;
         check(owner.scratch.retained_bytes() == 0)?;
 
         let probe = gnunet_nat_burst_host::wire::BurstMessage {

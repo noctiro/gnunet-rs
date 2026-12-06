@@ -85,5 +85,4 @@ retains an independent cleanup failure alongside the original cause.
 GNUnet v0.29.1 `meson.build` selects the record source for its
 default playback target. The official selected `gst` profile chooses the playback source and
 also carries Ogg/Opus inside 730, so it remains a possible unmodified official
-producer/consumer profile. Native device and C↔Rust qualification remain in
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+producer/consumer profile.

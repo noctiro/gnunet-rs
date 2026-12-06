@@ -302,10 +302,6 @@ mod tests {
         }
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions compare exact original private-pipe bytes and one-at-a-time admission independently of callback scheduling"
-    )]
     fn completion_releases_only_the_original_written_prefix() -> io::Result<()> {
         let (pipe, mut child) = super::super::input_pair()?;
         let payload: Vec<_> = (0..12000).map(|n| (n % 251) as u8).collect();
@@ -336,10 +332,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Cancellation and reader closure may race native completion, but neither consumes or replaces its original result"
-    )]
     fn cancellation_preserves_one_actual_completion() -> io::Result<()> {
         let (pipe, reader) = super::super::input_pair()?;
         let mut writer = InputWriter::new(pipe);

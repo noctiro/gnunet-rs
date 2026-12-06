@@ -46,9 +46,7 @@ checks do not provide one. A raw WinDivert interface observation can supply link
 scope but does not supply a legacy site zone.
 
 The root ruleset, skip settings and PF enable ownership remain with the
-administrator. Existing-state handling is platform-specific as described below;
-broader platform limits remain in
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+administrator.
 
 ## Interface coverage
 

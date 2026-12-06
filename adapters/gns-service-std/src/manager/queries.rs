@@ -2,9 +2,11 @@
 
 use super::task::TaskSlot;
 use crate::Bounds;
-use crate::slot_fifo::{Fifo, Links};
+use crate::expiry_checkpoint::WakeCutoff;
 use gnunet_gns::{EffectId, Failure, QueryId};
-use gnunet_resources::{PackedSlot, reclaim_sparse, try_reserve_bounded, validate_array_capacity};
+use gnunet_resources::{
+    PackedSlot, SlotFifo, SlotLinks, reclaim_sparse, try_reserve_bounded, validate_array_capacity,
+};
 use gnunet_types::{
     AbsoluteTime, Error,
     slot_heap::{Cell, Heap},
@@ -21,13 +23,26 @@ pub(super) struct GuardFailure<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Completion {
     Resolved,
-    Cancelled(Failure),
+    Failed(Failure),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Resume {
+    Result,
+    CachePut,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CheckpointWait {
+    pub(super) revision: u64,
+    pub(super) resume: Resume,
 }
 
 enum Progress<'a> {
     Pending,
     // A guard fails without a canonical sample; retain its exact receipt.
     GuardFailed(GuardFailure<'a>),
+    Checkpoint(CheckpointWait),
     Ready {
         completion: Completion,
         announced: bool,
@@ -50,6 +65,20 @@ impl Entry<'_> {
         matches!(self.progress, Progress::Ready { .. })
     }
 
+    pub(super) fn is_resolved(&self) -> bool {
+        self.is_complete()
+            || self
+                .checkpoint()
+                .is_some_and(|wait| matches!(wait.resume, Resume::Result))
+    }
+
+    pub(super) fn checkpoint(&self) -> Option<CheckpointWait> {
+        match self.progress {
+            Progress::Checkpoint(wait) => Some(wait),
+            _ => None,
+        }
+    }
+
     pub(super) fn completion(&self) -> Option<Completion> {
         match self.progress {
             Progress::Ready { completion, .. } if self.task.is_none() => Some(completion),
@@ -64,7 +93,8 @@ impl Entry<'_> {
                 announced: false, ..
             } => self.task.is_none(),
             Progress::GuardFailed(_) => true,
-            Progress::Ready {
+            Progress::Checkpoint(_)
+            | Progress::Ready {
                 announced: true, ..
             } => false,
         }
@@ -76,12 +106,18 @@ struct Slot<'a> {
     entry: Option<Entry<'a>>,
     native: Cell,
     canonical: Cell,
-    preparation: Links,
+    checkpoint: Cell,
+    preparation: SlotLinks,
 }
 
 impl Slot<'_> {
-    fn links<'s, 'a>(slots: &'s mut [Slot<'a>], slot: PackedSlot) -> &'s mut Links {
-        &mut slots[slot.offset()].preparation
+    fn links(&mut self) -> &mut SlotLinks {
+        &mut self.preparation
+    }
+
+    fn waiting_revision(&self) -> Option<u64> {
+        let entry = self.entry.as_ref()?;
+        (entry.task.is_none()).then_some(entry.checkpoint()?.revision)
     }
 }
 
@@ -91,7 +127,8 @@ pub(super) struct Table<'a> {
     limit: usize,
     native: Heap,
     canonical: Heap,
-    preparation: Fifo,
+    checkpoint: Heap,
+    preparation: SlotFifo,
 }
 
 impl<'a> Table<'a> {
@@ -103,7 +140,8 @@ impl<'a> Table<'a> {
             limit,
             native: Heap::default(),
             canonical: Heap::default(),
-            preparation: Fifo::default(),
+            checkpoint: Heap::default(),
+            preparation: SlotFifo::default(),
         })
     }
 
@@ -201,13 +239,26 @@ impl<'a> Table<'a> {
         Ok(())
     }
 
-    pub(super) fn retired(&mut self, query: QueryId<'a>, task: TaskSlot) -> Result<(), Error> {
+    pub(super) fn retired(
+        &mut self,
+        query: QueryId<'a>,
+        task: TaskSlot,
+        ready: WakeCutoff,
+    ) -> Result<(), Error> {
         let entry = self.get_mut(query)?;
         if entry.task != Some(task) {
             return Err(Error::NotReady);
         }
         entry.task = None;
         self.update_preparation(query.slot());
+        if let Some(revision) = self.slots[query.slot().offset()].waiting_revision() {
+            if ready.includes(revision) {
+                self.preparation
+                    .schedule(&mut self.slots[..], query.slot(), Slot::links);
+            } else {
+                self.update_checkpoint(query.slot().offset(), true);
+            }
+        }
         Ok(())
     }
 
@@ -261,8 +312,64 @@ impl<'a> Table<'a> {
             announced: false,
         };
         self.update_deadlines(query.slot().offset());
+        self.update_checkpoint(query.slot().offset(), false);
         self.update_preparation(query.slot());
         Ok(())
+    }
+
+    pub(super) fn await_checkpoint(
+        &mut self,
+        query: QueryId<'a>,
+        wait: CheckpointWait,
+    ) -> Result<(), Error> {
+        let entry = self.get_mut(query)?;
+        debug_assert!(matches!(entry.progress, Progress::Pending));
+        entry.progress = Progress::Checkpoint(wait);
+        self.update_checkpoint(query.slot().offset(), true);
+        self.update_preparation(query.slot());
+        Ok(())
+    }
+
+    pub(super) fn resume_cache_put(&mut self, query: QueryId<'a>) -> Result<(), Error> {
+        let entry = self.get_mut(query)?;
+        debug_assert!(
+            entry
+                .checkpoint()
+                .is_some_and(|wait| matches!(wait.resume, Resume::CachePut))
+        );
+        entry.progress = Progress::Pending;
+        debug_assert!(!self.slots[query.slot().offset()].checkpoint.is_indexed());
+        Ok(())
+    }
+
+    // Eligibility changes monotonically by revision: a commit advances the
+    // cutoff, and a writer failure makes every remaining waiter runnable.
+    pub(super) fn schedule_checkpoint_waiters(&mut self, ready: WakeCutoff) {
+        while let Some(index) = self.checkpoint.first(&self.slots, |slot| &slot.checkpoint)
+            && self.slots[index]
+                .waiting_revision()
+                .is_some_and(|rev| ready.includes(rev))
+            && let Some(slot) = PackedSlot::from_offset(index)
+        {
+            self.update_checkpoint(index, false);
+            self.preparation
+                .schedule(&mut self.slots[..], slot, Slot::links);
+        }
+    }
+
+    fn update_checkpoint(&mut self, index: usize, waiting: bool) {
+        self.checkpoint.update(
+            &mut self.slots,
+            index,
+            |slot| &mut slot.checkpoint,
+            |slot, offset| {
+                if offset == index && !waiting {
+                    None
+                } else {
+                    slot.waiting_revision()
+                }
+            },
+        );
     }
 
     /// The manager calls this only after consuming the same resolver row.
@@ -273,6 +380,7 @@ impl<'a> Table<'a> {
             .remove(&mut self.slots[..], query.slot(), Slot::links);
         let slot = &mut self.slots[offset];
         debug_assert!(!slot.native.is_indexed() && !slot.canonical.is_indexed());
+        debug_assert!(!slot.checkpoint.is_indexed());
         slot.entry = None;
         self.live -= 1;
         if self.live == 0 {

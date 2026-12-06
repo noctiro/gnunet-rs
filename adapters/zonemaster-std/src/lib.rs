@@ -16,3 +16,14 @@ pub mod worker;
 pub use gnunet_zonemaster as core;
 /// Independent actual boundary failure, never a forged publication receipt.
 pub type Failure = Box<dyn std::error::Error>;
+
+/// Whether an actual endpoint connect retry can be recovered by a fresh job.
+pub(crate) fn is_dependency_connect_retry(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    gnunet_client_host::is_stream_loss(error)
+        || (gnunet_client_host::resolution::PortError::from_io(error).is_none()
+            && matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ))
+}

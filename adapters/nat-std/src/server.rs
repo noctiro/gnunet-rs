@@ -1,24 +1,35 @@
 //! Actual official NAT/NAT-auto/test SERVICE framing and original-source IO.
 //! There is no invented ACK/RID/CANCEL; only real notifications/config results.
-use crate::{auto::Proposer, deadline::Bounds, manager::Failure, settings::Settings};
+#[cfg(feature = "providers")]
+use crate::settings::Settings;
+use crate::{Failure, auto::Proposer};
+#[cfg(feature = "challenge")]
+use crate::{challenge, deadline::Bounds};
+#[cfg(feature = "providers")]
 use gnunet_client_host::resolution::SharedResolution;
-use gnunet_config::{Configuration, ProjectData};
-use gnunet_nat::state::{self, EventKind, Source, SourceIds};
+#[cfg(feature = "providers")]
+use gnunet_config::Configuration;
+use gnunet_config::ProjectData;
+#[cfg(feature = "providers")]
+use gnunet_nat::state::{self, EventKind};
+use gnunet_nat::state::{Source, SourceIds};
 use gnunet_resources::{PackedSlot, PackedSlots};
+#[cfg(any(feature = "providers", feature = "challenge"))]
+use gnunet_service_runtime::network::SocketPolicy;
+#[cfg(feature = "providers")]
+use gnunet_service_runtime::network_change::NetworkChanges;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     credentials::UnixAccess,
     framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep, SendQueue},
-    network::SocketPolicy,
-    network_change::NetworkChanges,
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::{
-    MAX_MESSAGE_SIZE,
-    nat::{self, Profile},
-    nat_auto,
-};
+#[cfg(any(feature = "providers", feature = "challenge"))]
+use gnunet_wire::official::nat;
+#[cfg(feature = "providers")]
+use gnunet_wire::official::nat::Profile;
+use gnunet_wire::official::{MAX_MESSAGE_SIZE, nat_auto};
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
@@ -28,13 +39,24 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 
-mod managed;
-use managed::{Managed, Protocol};
+#[cfg(feature = "providers")]
+mod delivery;
+#[cfg(feature = "providers")]
+mod discovery;
+#[cfg(feature = "providers")]
+use discovery::{Discovery, Subscription};
+#[cfg(feature = "challenge")]
+mod test_service;
+#[cfg(feature = "challenge")]
+use test_service::TestService;
+#[cfg(any(feature = "providers", feature = "challenge"))]
+mod clock;
 
 #[cfg(test)]
 mod tests;
 
 /// Match the local SDK socket ABI to an official NAT IPC profile.
+#[cfg(feature = "providers")]
 pub fn native_profile() -> Result<Profile, Fault> {
     gnunet_service_runtime::network::native_sockaddr_profile()
 }
@@ -42,18 +64,22 @@ pub fn native_profile() -> Result<Profile, Fault> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     /// Address registration/observations/reversal IPC.
+    #[cfg(feature = "service")]
     Nat,
     /// Configuration proposal IPC, not a NAT reachability test.
     Auto,
     /// Public gnunet-nat-server opaque challenge sender.
+    #[cfg(feature = "challenge")]
     Test,
 }
 impl Mode {
     /// Actual official configuration service name.
     pub const fn service(self) -> &'static [u8] {
         match self {
+            #[cfg(feature = "service")]
             Self::Nat => b"nat",
             Self::Auto => b"nat-auto",
+            #[cfg(feature = "challenge")]
             Self::Test => b"gnunet-nat-server",
         }
     }
@@ -66,24 +92,17 @@ pub struct Ports {
     pub unix: UnixAccess,
 }
 
-/// Runtime capabilities for NAT discovery and active NAT tests.
+/// Runtime capabilities for NAT discovery.
+#[cfg(feature = "providers")]
 pub struct ProviderPorts {
     /// Shared Resolver and its canonical runtime clock.
     pub resolver: SharedResolution,
     /// Native interface change hints.
     pub changes: NetworkChanges,
-    /// Egress policy for native discovery and test sockets.
+    /// Egress policy for native discovery sockets.
     pub socket_policy: SocketPolicy,
 }
 
-/// Modes that own native network work beyond their IPC connections.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProviderMode {
-    /// Address registration and discovery.
-    Nat,
-    /// One-shot challenge sender.
-    Test,
-}
 /// Finite source/frame/queue/cursor lifetimes.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -168,8 +187,8 @@ pub enum CloseCause {
     Protocol(Failure),
     /// Original first/input/output/session bound elapsed.
     Deadline,
-    /// Source's actual forwarding interface vanished.
-    InterfaceGone,
+    /// A partly written address announcement no longer belongs to this registration.
+    AddressWithdrawn,
     /// Actual SERVICE shutdown/finite drain completion.
     Shutdown,
 }
@@ -197,7 +216,11 @@ pub enum Event {
         cause: CloseCause,
     },
     /// Actual original provider/process/router observation.
+    #[cfg(feature = "providers")]
     Discovery(crate::manager::Event),
+    /// Challenge egress or native reversal helper observation.
+    #[cfg(feature = "challenge")]
+    Challenge(challenge::Event),
     /// Notification/config frame actually queued to its original source.
     Queued {
         /// Original source.
@@ -240,15 +263,29 @@ pub struct Report {
     pub unresolved: usize,
 }
 
+#[cfg(any(feature = "providers", feature = "challenge"))]
 impl Report {
+    #[cfg(feature = "providers")]
     fn discovery(&mut self, event: crate::manager::Event, observe: &mut impl FnMut(Event)) {
-        if matches!(
-            event,
-            crate::manager::Event::Failed { .. } | crate::manager::Event::MappingUnknown { .. }
-        ) {
+        use crate::manager::Event as DiscoveryEvent;
+        let failed = match event {
+            DiscoveryEvent::Failed { .. } | DiscoveryEvent::MappingUnknown { .. } => true,
+            #[cfg(feature = "reversal")]
+            DiscoveryEvent::ReversalDropped { .. } => true,
+            _ => false,
+        };
+        if failed {
             self.failures = self.failures.saturating_add(1);
         }
         observe(Event::Discovery(event));
+    }
+
+    #[cfg(feature = "challenge")]
+    fn challenge(&mut self, event: challenge::Event, observe: &mut impl FnMut(Event)) {
+        if event.is_failure() {
+            self.failures = self.failures.saturating_add(1);
+        }
+        observe(Event::Challenge(event));
     }
 }
 
@@ -257,21 +294,25 @@ struct Origin {
     source: Source,
     write: u64,
     until: Instant,
-    advertised: Option<state::Advertised>,
+    #[cfg(feature = "providers")]
+    notification: Option<EventKind>,
 }
 
-#[derive(Clone, Copy)]
 enum Session {
-    Nat(Profile),
+    #[cfg(feature = "providers")]
+    Nat(Subscription),
     Auto,
+    #[cfg(feature = "challenge")]
     WaitingForTest(Bounds),
+    #[cfg(feature = "challenge")]
     TestAdmitted,
 }
 
+#[cfg(feature = "challenge")]
 impl Session {
-    fn test_bounds(self) -> Option<Bounds> {
+    fn test_bounds(&self) -> Option<Bounds> {
         match self {
-            Self::WaitingForTest(bounds) => Some(bounds),
+            Self::WaitingForTest(bounds) => Some(*bounds),
             _ => None,
         }
     }
@@ -288,26 +329,40 @@ struct Peer {
 }
 impl Peer {
     fn native_due(&self) -> Option<Instant> {
-        self.request_until
+        let times = self
+            .request_until
             .into_iter()
             .chain(self.input_until)
-            .chain(self.io.front_origin().map(|out| out.until))
-            .chain(self.session.test_bounds().map(|bounds| bounds.hard()))
-            .min()
+            .chain(self.io.front_origin().map(|out| out.until));
+        #[cfg(feature = "challenge")]
+        let times = times.chain(self.session.test_bounds().map(|bounds| bounds.hard()));
+        times.min()
     }
 
     fn accepts_input(&self) -> bool {
         match self.session {
-            Session::Nat(_) | Session::WaitingForTest(_) => true,
+            #[cfg(feature = "providers")]
+            Session::Nat(_) => true,
+            #[cfg(feature = "challenge")]
+            Session::WaitingForTest(_) => true,
             Session::Auto => self.io.queued_frames() == 0,
+            #[cfg(feature = "challenge")]
             Session::TestAdmitted => false,
+        }
+    }
+
+    fn closes_after_frame(&self) -> bool {
+        match self.session {
+            #[cfg(feature = "challenge")]
+            Session::TestAdmitted => true,
+            _ => false,
         }
     }
 
     fn enqueue(
         &mut self,
         lifetime: Duration,
-        advertised: Option<state::Advertised>,
+        #[cfg(feature = "providers")] notification: Option<EventKind>,
         enqueue: impl FnOnce(SendQueue<'_, Origin>, Origin) -> Result<(), Fault>,
     ) -> Result<Event, Fault> {
         let write = self.next_write;
@@ -318,7 +373,8 @@ impl Peer {
             until: Instant::now()
                 .checked_add(lifetime)
                 .ok_or(Fault::Overflow)?,
-            advertised,
+            #[cfg(feature = "providers")]
+            notification,
         };
         enqueue(self.io.send_queue(), origin)?;
         self.next_write = next;
@@ -334,7 +390,10 @@ enum Application {
         proposer: Box<Proposer>,
         sources: SourceIds,
     },
-    Managed(Box<Managed>),
+    #[cfg(feature = "providers")]
+    Discovery(Box<Discovery>),
+    #[cfg(feature = "challenge")]
+    Test(Box<TestService>),
 }
 
 /// Caller-driven NAT IPC, with providers attached only for active network work.
@@ -347,6 +406,9 @@ pub struct Server {
     timer: Pin<Box<Sleep>>,
     cursor: usize,
     listener_cursor: usize,
+    accept_first: bool,
+    #[cfg(any(feature = "providers", feature = "challenge"))]
+    work_first: bool,
     shutdown: Option<ShutdownMode>,
     report: Report,
     yield_due: bool,
@@ -362,7 +424,6 @@ impl Server {
         limits: Limits,
         ports: Ports,
     ) -> Result<Self, Failure> {
-        limits.validate()?;
         let application = Application::Auto {
             proposer: Box::new(Proposer::new(project)?),
             sources: SourceIds::new()?,
@@ -370,35 +431,43 @@ impl Server {
         Self::with_application(application, limits, ports)
     }
 
-    /// Set up NAT discovery or active testing with its shared runtime owners.
+    /// Set up NAT discovery with its runtime owners.
     ///
     /// # Errors
     ///
     /// Returns invalid bounds or errors initializing native capabilities.
-    pub fn new_managed(
+    #[cfg(feature = "providers")]
+    pub fn new_discovery(
         config: Configuration,
-        mut settings: Settings,
+        settings: Settings,
         core: state::Limits,
         limits: Limits,
         ports: Ports,
         providers: ProviderPorts,
-        mode: ProviderMode,
     ) -> Result<Self, Failure> {
-        limits.validate()?;
         if core.sources < limits.clients {
             return Err(Fault::InvalidInput.into());
         }
-        let protocol = match mode {
-            ProviderMode::Nat => Protocol::Nat(native_profile()?),
-            ProviderMode::Test => {
-                settings.enable_ipscan = false;
-                settings.enable_upnp = false;
-                settings.active_stun = None;
-                Protocol::Test
-            }
-        };
-        let managed = Managed::new(protocol, config, settings, core, providers)?;
-        Self::with_application(Application::Managed(Box::new(managed)), limits, ports)
+        let discovery = Discovery::new(native_profile()?, config, settings, core, providers)?;
+        Self::with_application(Application::Discovery(Box::new(discovery)), limits, ports)
+    }
+
+    /// Set up the one-request challenge listener with its own egress owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid limits or failure to initialize the clock and challenge owner.
+    #[cfg(feature = "challenge")]
+    pub fn new_test(
+        settings: challenge::Settings,
+        clock: Arc<dyn gnunet_service_runtime::clock::RuntimeClock>,
+        socket_policy: SocketPolicy,
+        limits: Limits,
+        ports: Ports,
+    ) -> Result<Self, Failure> {
+        let application =
+            Application::Test(Box::new(TestService::new(settings, clock, socket_policy)?));
+        Self::with_application(application, limits, ports)
     }
 
     fn with_application(
@@ -406,6 +475,7 @@ impl Server {
         limits: Limits,
         ports: Ports,
     ) -> Result<Self, Failure> {
+        limits.validate()?;
         Ok(Self {
             application,
             limits,
@@ -415,6 +485,9 @@ impl Server {
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
             cursor: 0,
             listener_cursor: 0,
+            accept_first: false,
+            #[cfg(any(feature = "providers", feature = "challenge"))]
+            work_first: false,
             shutdown: None,
             report: Report::default(),
             yield_due: false,
@@ -424,9 +497,12 @@ impl Server {
     pub fn report(&self) -> Report {
         let (pending, unresolved) = match &self.application {
             Application::Auto { .. } => (0, 0),
-            Application::Managed(managed) => {
-                (managed.manager.pending(), managed.manager.unresolved())
+            #[cfg(feature = "providers")]
+            Application::Discovery(discovery) => {
+                (discovery.manager.pending(), discovery.manager.unresolved())
             }
+            #[cfg(feature = "challenge")]
+            Application::Test(test) => (test.owner.pending(), test.owner.unresolved()),
         };
         Report {
             pending: pending + self.peers.len(),
@@ -485,7 +561,10 @@ impl Server {
         let io = Framed::new(connection, self.limits.framing())?;
         let (source, session) = match &mut self.application {
             Application::Auto { sources, .. } => (sources.issue()?, Session::Auto),
-            Application::Managed(managed) => managed.admit(self.limits.transient_lifetime)?,
+            #[cfg(feature = "providers")]
+            Application::Discovery(discovery) => discovery.admit()?,
+            #[cfg(feature = "challenge")]
+            Application::Test(test) => test.admit(self.limits.transient_lifetime)?,
         };
         entry.insert(Peer {
             source,
@@ -505,22 +584,20 @@ impl Server {
             peer.io.retire();
             self.peers.reclaim_sparse_capacity();
             self.accept.client_closed();
-            if let Application::Managed(managed) = &mut self.application {
-                if managed.blocked.is_some_and(|e| e.source == peer.source) {
-                    managed.blocked = None;
-                }
-                if let Err(error) = managed.manager.source_stopped(peer.source, &mut |event| {
+            #[cfg(feature = "providers")]
+            if let Application::Discovery(discovery) = &mut self.application
+                && let Err(error) = discovery.manager.source_stopped(peer.source, &mut |event| {
                     self.report.discovery(event, observe);
-                }) {
-                    self.report.discovery(
-                        crate::manager::Event::Failed {
-                            job: 0,
-                            source: Some(peer.source),
-                            error,
-                        },
-                        observe,
-                    );
-                }
+                })
+            {
+                self.report.discovery(
+                    crate::manager::Event::Failed {
+                        job: 0,
+                        source: Some(peer.source),
+                        error,
+                    },
+                    observe,
+                );
             }
             self.report.closed = self.report.closed.saturating_add(1);
             observe(Event::Closed {
@@ -556,6 +633,12 @@ impl Server {
     pub fn request_shutdown(&mut self, mode: ShutdownMode) {
         if self.shutdown != Some(ShutdownMode::Immediate) {
             self.shutdown = Some(mode);
+            #[cfg(feature = "challenge")]
+            if mode == ShutdownMode::Immediate
+                && let Application::Test(test) = &mut self.application
+            {
+                test.owner.abort();
+            }
         }
     }
     /// Physical emergency stop independent of clock/Resolver health. Any router
@@ -563,11 +646,16 @@ impl Server {
     pub fn abort(&mut self, observe: &mut impl FnMut(Event)) {
         self.shutdown = Some(ShutdownMode::Immediate);
         self.close_all(observe);
-        if let Application::Managed(managed) = &mut self.application {
-            managed
+        #[cfg(feature = "providers")]
+        if let Application::Discovery(discovery) = &mut self.application {
+            discovery
                 .manager
                 .abort(&mut |event| self.report.discovery(event, observe));
-            managed.stopped = true;
+            discovery.stopped = true;
+        }
+        #[cfg(feature = "challenge")]
+        if let Application::Test(test) = &mut self.application {
+            test.owner.abort();
         }
     }
     /// Drain original helper wait results after [`Self::abort`], without a
@@ -581,84 +669,19 @@ impl Server {
         if self.shutdown != Some(ShutdownMode::Immediate) || !self.peers.is_empty() {
             return Poll::Ready(Err(Fault::NotReady.into()));
         }
-        let mut advanced = false;
-        if let Application::Managed(managed) = &mut self.application {
-            if !managed.stopped {
-                return Poll::Ready(Err(Fault::NotReady.into()));
-            }
-            managed.manager.poll_native(cx, &mut |event| {
-                advanced = true;
-                self.report.discovery(event, observe);
-            })?;
+        #[cfg(feature = "providers")]
+        if matches!(&self.application, Application::Discovery(discovery) if !discovery.stopped) {
+            return Poll::Ready(Err(Fault::NotReady.into()));
         }
+        let advanced = self.poll_native_application(cx, observe)?;
         let report = self.report();
-        if report.pending == 0 {
-            Poll::Ready(Ok(report))
-        } else {
+        if report.pending != 0 {
             if advanced {
                 cx.waker().wake_by_ref();
             }
-            Poll::Pending
+            return Poll::Pending;
         }
-    }
-    fn notification(
-        managed: &mut Managed,
-        profile: Profile,
-        peers: &mut PackedSlots<Peer>,
-        output_lifetime: Duration,
-        observe: &mut impl FnMut(Event),
-    ) -> Result<bool, Failure> {
-        let event = match managed
-            .blocked
-            .take()
-            .or_else(|| managed.manager.take_notification())
-        {
-            Some(e) => e,
-            None => return Ok(false),
-        };
-        if let EventKind::AddressChange { added: true, value } = event.kind
-            && !managed.manager.advertised(event.source, value)
-        {
-            return Ok(true);
-        }
-        let Some(slot) = Self::peer_slot(peers, event.source) else {
-            return Ok(true);
-        };
-        let mut address = [0u8; 28];
-        let n = match event.kind {
-            EventKind::AddressChange { value, .. } => {
-                value.address.wire().encode(profile, &mut address)?
-            }
-            EventKind::Reverse { remote } => remote.wire().encode(profile, &mut address)?,
-        };
-        let raw = nat::RawAddress::decode(&address[..n], profile)?;
-        let response = match event.kind {
-            EventKind::AddressChange { added, value } => nat::Response::AddressChange {
-                add_remove: i32::from(added),
-                class: value.class,
-                address: raw,
-            },
-            EventKind::Reverse { .. } => nat::Response::Reverse { remote: raw },
-        };
-        let n = response.encoded_len(profile)?;
-        let p = peers.get_mut(slot).ok_or(Fault::Stale)?;
-        if !p.io.capacity(n, Class::Ordinary) {
-            managed.blocked = Some(event);
-            return Ok(false);
-        }
-        observe(p.enqueue(
-            output_lifetime,
-            match event.kind {
-                EventKind::AddressChange { added: true, value } => Some(value),
-                _ => None,
-            },
-            |mut queue, origin| {
-                queue.enqueue_encoded(n, origin, Class::Ordinary, |out| {
-                    response.encode(profile, out)
-                })
-            },
-        )?);
-        Ok(true)
+        Poll::Ready(Ok(report))
     }
     fn process(
         &mut self,
@@ -666,11 +689,13 @@ impl Server {
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Failure> {
         let p = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
+        #[cfg(any(feature = "providers", feature = "challenge"))]
         let source = p.source;
         let input = p.io.frame().ok_or(Fault::NotReady)?;
-        match (&mut self.application, p.session) {
-            (Application::Managed(managed), Session::Nat(profile)) => {
-                let request = match nat::Request::decode(input, profile) {
+        match (&mut self.application, &p.session) {
+            #[cfg(feature = "providers")]
+            (Application::Discovery(discovery), Session::Nat(_)) => {
+                let request = match nat::Request::decode(input, discovery.profile) {
                     Ok(r) => r,
                     Err(Fault::Unsupported) if self.ports.options.tolerant => {
                         p.io.release_frame();
@@ -680,7 +705,7 @@ impl Server {
                     Err(e) => return Err(e.into()),
                 };
                 let registering = matches!(request, nat::Request::Register { .. });
-                match managed.manager.request(source, request, &mut |event| {
+                match discovery.manager.request(source, request, &mut |event| {
                     self.report.discovery(event, observe);
                 }) {
                     Err(error)
@@ -697,19 +722,25 @@ impl Server {
                 let proposal = proposer.propose(request.configuration)?;
                 let response = proposal.as_response();
                 let len = response.encoded_len()?;
-                observe(
-                    p.enqueue(self.limits.output_lifetime, None, |mut queue, origin| {
+                observe(p.enqueue(
+                    self.limits.output_lifetime,
+                    #[cfg(feature = "providers")]
+                    None,
+                    |mut queue, origin| {
                         queue.enqueue_encoded(len, origin, Class::Ordinary, |out| {
                             response.encode(out)
                         })
-                    })?,
-                );
+                    },
+                )?);
             }
-            (Application::Managed(managed), Session::WaitingForTest(_)) => {
+            #[cfg(feature = "challenge")]
+            (Application::Test(test), Session::WaitingForTest(bounds)) => {
+                test.check_admission(*bounds)?;
                 let request = nat::TestRequest::decode(input)?;
-                managed.manager.test(source, request)?;
+                test.owner.submit(source, request)?;
                 p.session = Session::TestAdmitted;
             }
+            #[cfg(any(feature = "providers", feature = "challenge"))]
             _ => return Err(Fault::Stale.into()),
         }
         if !p.io.release_frame() {
@@ -740,41 +771,38 @@ impl Server {
             }
             next = slot.after();
         }
-        if let Application::Managed(managed) = &mut self.application {
-            managed.manager.poll_native(cx, &mut |event| {
-                advanced = true;
-                self.report.discovery(event, observe);
-            })?;
-        }
         if let Some(due) = due {
             self.timer.as_mut().reset(due);
-            let _wake = self.timer.as_mut().poll(cx);
+            if self.timer.as_mut().poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
         }
-        Ok(advanced)
+        Ok(self.poll_native_application(cx, observe)? || advanced)
     }
-    fn stale_output(
+
+    fn poll_native_application(
         &mut self,
-        slot: PackedSlot,
+        cx: &mut Context<'_>,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Failure> {
-        let Application::Managed(managed) = &self.application else {
-            return Ok(false);
-        };
-        let p = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
-        let outdated = |origin: Origin| {
-            origin
-                .advertised
-                .is_some_and(|value| !managed.manager.advertised(origin.source, value))
-        };
-        if p.io.written_prefix_bytes() != 0 && p.io.front_origin().is_some_and(outdated) {
-            // Canceling only the remaining bytes would leave a broken frame on this stream.
-            self.close_slot(slot, CloseCause::Deadline, observe);
-            return Ok(true);
+        #[cfg(not(any(feature = "providers", feature = "challenge")))]
+        let _ = (cx, observe);
+        match &mut self.application {
+            Application::Auto { .. } => Ok(false),
+            #[cfg(feature = "providers")]
+            Application::Discovery(discovery) => {
+                let mut advanced = false;
+                discovery.manager.poll_native(cx, &mut |event| {
+                    advanced = true;
+                    self.report.discovery(event, observe);
+                })?;
+                Ok(advanced)
+            }
+            #[cfg(feature = "challenge")]
+            Application::Test(test) => Ok(test.owner.poll_native(cx, &mut |event| {
+                self.report.challenge(event, observe);
+            })),
         }
-        Ok(p.io
-            .send_queue()
-            .remove_unwritten_by_origin(outdated, |_, _| {})
-            != 0)
     }
     fn peer(
         &mut self,
@@ -783,7 +811,7 @@ impl Server {
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Failure>> {
         let p = self.peers.get(slot).ok_or(Fault::Stale)?;
-        if (self.shutdown.is_some() || matches!(p.session, Session::TestAdmitted))
+        if (self.shutdown.is_some() || p.closes_after_frame())
             && p.io.frame().is_none()
             && p.io.queued_frames() == 0
         {
@@ -800,7 +828,12 @@ impl Server {
                         Ok(true) => return Poll::Ready(Ok(Progress::Activity)),
                         Ok(false) => {}
                         Err(error) => {
-                            self.close_slot(slot, CloseCause::Protocol(error), observe);
+                            let cause = if crate::deadline::is_expired(error.as_ref()) {
+                                CloseCause::Deadline
+                            } else {
+                                CloseCause::Protocol(error)
+                            };
+                            self.close_slot(slot, cause, observe);
                             return Poll::Ready(Ok(Progress::Activity));
                         }
                     }
@@ -829,6 +862,25 @@ impl Server {
                     }
                 }
             } else {
+                #[cfg(feature = "providers")]
+                if let Application::Discovery(discovery) = &mut self.application {
+                    match discovery.prepare_output(
+                        p,
+                        self.shutdown.is_none(),
+                        self.limits.output_lifetime,
+                        observe,
+                    ) {
+                        Ok(true) => {
+                            p.read_first = true;
+                            return Poll::Ready(Ok(Progress::Activity));
+                        }
+                        Ok(false) => {}
+                        Err(cause) => {
+                            self.close_slot(slot, cause, observe);
+                            return Poll::Ready(Ok(Progress::Activity));
+                        }
+                    }
+                }
                 match p.io.poll_write(cx) {
                     Poll::Pending => {}
                     Poll::Ready(Err(e)) => {
@@ -845,6 +897,14 @@ impl Server {
                                 source: progress.origin.source,
                                 write: progress.origin.write,
                             });
+                            #[cfg(feature = "providers")]
+                            if let (Session::Nat(subscription), Some(kind)) =
+                                (&mut p.session, progress.origin.notification)
+                                && let Err(error) = subscription.delivery.written(kind)
+                            {
+                                self.close_slot(slot, CloseCause::Protocol(error.into()), observe);
+                                return Poll::Ready(Ok(Progress::Activity));
+                            }
                             if matches!(p.session, Session::Auto) && self.shutdown.is_none() {
                                 p.request_until = Some(
                                     Instant::now()
@@ -899,78 +959,78 @@ impl Server {
         if advanced {
             return Poll::Ready(Ok(Progress::Activity));
         }
-        if let Application::Managed(managed) = &mut self.application {
-            let now = std::task::ready!(managed.clock(cx))?;
-            managed.manager.maintain(now)?;
-            match managed.protocol {
-                Protocol::Nat(_) => {
-                    let mut next = 0;
-                    while let Some(slot) = self.peers.first_slot_from(next) {
-                        if self.stale_output(slot, observe)? {
-                            return Poll::Ready(Ok(Progress::Activity));
-                        }
-                        next = slot.after();
-                    }
-                }
-                Protocol::Test => {
-                    let expired = self.peers.ordered_from(0).find_map(|(slot, peer)| {
-                        peer.session
-                            .test_bounds()
-                            .is_some_and(|bounds| now >= bounds.expires())
-                            .then_some(slot)
-                    });
-                    if let Some(slot) = expired {
-                        self.close_slot(slot, CloseCause::Deadline, observe);
-                        return Poll::Ready(Ok(Progress::Activity));
-                    }
-                }
-            }
+        #[cfg(feature = "providers")]
+        if let Some(progress) = std::task::ready!(self.poll_providers(cx, observe))? {
+            return Poll::Ready(Ok(progress));
         }
-        if let Application::Managed(managed) = &mut self.application {
-            if let Some(source) = managed.manager.take_retirement() {
-                if let Some(slot) = Self::peer_slot(&self.peers, source) {
-                    self.close_slot(slot, CloseCause::InterfaceGone, observe);
-                }
-                return Poll::Ready(Ok(Progress::Activity));
-            }
-            if self.shutdown.is_some() && self.peers.is_empty() && !managed.stopped {
-                managed.manager.shutdown(&mut |event| {
-                    self.report.discovery(event, observe);
-                })?;
-                managed.stopped = true;
-            }
-            if managed.stopped && managed.manager.pending() == 0 {
-                return Poll::Ready(Ok(Progress::Stopped));
-            }
-            if let Protocol::Nat(profile) = managed.protocol
-                && self.shutdown.is_none()
-                && Self::notification(
-                    managed,
-                    profile,
-                    &mut self.peers,
-                    self.limits.output_lifetime,
-                    observe,
-                )?
-            {
-                return Poll::Ready(Ok(Progress::Activity));
-            }
-        } else if self.shutdown.is_some() && self.peers.is_empty() {
+        if matches!(self.application, Application::Auto { .. })
+            && self.shutdown.is_some()
+            && self.peers.is_empty()
+        {
             return Poll::Ready(Ok(Progress::Stopped));
         }
-        let manager_first =
-            matches!(&self.application, Application::Managed(managed) if managed.first);
-        if manager_first && let Poll::Ready(result) = self.poll_manager(cx, observe) {
-            return Poll::Ready(result);
-        }
-        if let Poll::Ready(result) = self.poll_peers(cx, observe) {
-            if let Application::Managed(managed) = &mut self.application {
-                managed.first = true;
+        for accepting in [self.accept_first, !self.accept_first] {
+            let result = if accepting {
+                self.poll_accept(cx, listeners, observe)
+            } else {
+                self.poll_clients(cx, observe)
+            };
+            if result.is_ready() {
+                self.accept_first = !accepting;
+                return result;
             }
-            return Poll::Ready(result);
         }
-        if !manager_first && let Poll::Ready(result) = self.poll_manager(cx, observe) {
-            return Poll::Ready(result);
+        Poll::Pending
+    }
+
+    fn poll_clients(
+        &mut self,
+        cx: &mut Context<'_>,
+        observe: &mut impl FnMut(Event),
+    ) -> Poll<Result<Progress, Failure>> {
+        #[cfg(any(feature = "providers", feature = "challenge"))]
+        if !matches!(self.application, Application::Auto { .. }) {
+            let work_first = self.work_first;
+            for work in [work_first, !work_first] {
+                let result = if work {
+                    self.poll_application(cx, observe)
+                } else {
+                    self.poll_peers(cx, observe)
+                };
+                if result.is_ready() {
+                    self.work_first = !work;
+                    return result;
+                }
+            }
+            return Poll::Pending;
         }
+        self.poll_peers(cx, observe)
+    }
+
+    #[cfg(any(feature = "providers", feature = "challenge"))]
+    fn poll_application(
+        &mut self,
+        cx: &mut Context<'_>,
+        observe: &mut impl FnMut(Event),
+    ) -> Poll<Result<Progress, Failure>> {
+        match &mut self.application {
+            Application::Auto { .. } => Poll::Pending,
+            #[cfg(feature = "providers")]
+            Application::Discovery(discovery) => discovery
+                .manager
+                .poll(cx, &mut |event| self.report.discovery(event, observe))
+                .map(|result| result.map(|()| Progress::Activity)),
+            #[cfg(feature = "challenge")]
+            Application::Test(_) => self.poll_test(cx, observe),
+        }
+    }
+
+    fn poll_accept(
+        &mut self,
+        cx: &mut Context<'_>,
+        listeners: &[Listener<'_>],
+        observe: &mut impl FnMut(Event),
+    ) -> Poll<Result<Progress, Failure>> {
         if self.shutdown.is_none() && self.accept.ready() && !self.peers.is_full() {
             for n in 0..listeners.len() {
                 let i = (self.listener_cursor + n) % listeners.len();
@@ -992,20 +1052,6 @@ impl Server {
         Poll::Pending
     }
 
-    fn poll_manager(
-        &mut self,
-        cx: &mut Context<'_>,
-        observe: &mut impl FnMut(Event),
-    ) -> Poll<Result<Progress, Failure>> {
-        let Application::Managed(managed) = &mut self.application else {
-            return Poll::Pending;
-        };
-        let result = std::task::ready!(managed.manager.poll(cx, &mut |event| {
-            self.report.discovery(event, observe);
-        }));
-        managed.first = false;
-        Poll::Ready(result.map(|()| Progress::Activity))
-    }
     /// Cancellation-safe bounded actual native/service turn. Errors close every
     /// original socket before returning the actual process-port failure.
     pub fn poll(

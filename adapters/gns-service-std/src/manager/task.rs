@@ -1,9 +1,8 @@
 //! Only started or retiring dependencies occupy native task storage.
 
-use crate::slot_fifo::{Fifo, Links};
 use crate::{Close, Operation, Value};
 use gnunet_gns::{EffectId, EffectKind, QueryId};
-use gnunet_resources::{PackedEntry, PackedSlot, PackedSlots};
+use gnunet_resources::{PackedEntry, PackedSlot, PackedSlots, SlotFifo, SlotLinks};
 use gnunet_service_runtime::readiness::ReadySlots;
 use gnunet_types::{AbsoluteTime, Error};
 use std::task::{Context, Poll, Waker};
@@ -56,13 +55,20 @@ enum State<E> {
     Closing(Option<E>),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Lane {
+    #[default]
+    Value,
+    Retirement,
+}
+
 pub(super) struct Task<'a, O: Operation> {
     pub(super) query: QueryId<'a>,
     pub(super) effect: EffectId<'a>,
     operation: O,
     state: State<O::Error>,
     wake: Waker,
-    links: Links,
+    links: SlotLinks<Lane>,
 }
 
 impl<'a, O: Operation> Task<'a, O> {
@@ -79,7 +85,7 @@ impl<'a, O: Operation> Task<'a, O> {
             operation,
             state: State::Running(kind),
             wake,
-            links: Links::default(),
+            links: SlotLinks::default(),
         }
     }
 
@@ -118,12 +124,8 @@ impl<'a, O: Operation> Task<'a, O> {
             .poll_close(&mut Context::from_waker(&self.wake))
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "queue links only refer to live task rows"
-    )]
-    fn links(rows: &mut PackedSlots<Self>, slot: PackedSlot) -> &mut Links {
-        &mut rows.get_mut(slot).expect("live task queue member").links
+    fn links(&mut self) -> &mut SlotLinks<Lane> {
+        &mut self.links
     }
 }
 
@@ -174,8 +176,8 @@ impl<'a, O: Operation> Reservation<'_, 'a, O> {
 pub(super) struct Tasks<'a, O: Operation> {
     rows: PackedSlots<Task<'a, O>>,
     signals: ReadySlots,
-    values: Fifo,
-    retirement: Fifo,
+    values: SlotFifo<Lane>,
+    retirement: SlotFifo<Lane>,
 }
 
 impl<'a, O: Operation> Tasks<'a, O> {
@@ -183,8 +185,8 @@ impl<'a, O: Operation> Tasks<'a, O> {
         Ok(Self {
             rows: PackedSlots::new(limit)?,
             signals: ReadySlots::new(limit)?,
-            values: Fifo::default(),
-            retirement: Fifo::default(),
+            values: SlotFifo::new(Lane::Value),
+            retirement: SlotFifo::new(Lane::Retirement),
         })
     }
 

@@ -235,7 +235,7 @@ async fn inspect(path: &Path, query: Query, deadline: Instant) -> Result<u64, Fa
 
 async fn run(path: PathBuf, own_peer: [u8; 32]) -> Result<(), Failure> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let port_hash = gnunet_crypto::hash512(fs_cadet::PORT_LABEL);
+    let port_hash = gnunet_hash::hash512(fs_cadet::PORT_LABEL);
     let mut encrypted = [0; 1024];
     let encoded = encode_data(PLAINTEXT, &mut encrypted)?;
     let key = encoded.key();

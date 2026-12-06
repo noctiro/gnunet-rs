@@ -1,10 +1,11 @@
 //! Native private directory and persistent cooperating-writer fence.
+use gnunet_native::filesystem::{
+    BoundDirectory, Directory, EntryInfo, FileIdentity, PrivateFileSnapshot,
+};
+#[cfg(feature = "identity-store")]
 use gnunet_native::{
     DirectorySync,
-    filesystem::{
-        BoundDirectory, Directory, EntryInfo, FileIdentity, PrivateFileSnapshot, WriterNamespace,
-        publication,
-    },
+    filesystem::{WriterNamespace, publication},
 };
 use std::{ffi::OsString, fs::File, io, path::Path};
 
@@ -22,6 +23,7 @@ impl Authority for BoundDirectory {
     }
 }
 
+#[cfg(feature = "identity-store")]
 impl Authority for WriterNamespace {
     fn directory(&self) -> &Directory {
         self.directory()
@@ -51,6 +53,7 @@ impl Namespace<BoundDirectory> {
     }
 }
 
+#[cfg(feature = "identity-store")]
 impl Namespace<WriterNamespace> {
     pub(super) fn writer(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
@@ -111,6 +114,7 @@ impl<A: Authority> Namespace<A> {
         }
         Ok(())
     }
+    #[cfg(feature = "identity-store")]
     pub(super) fn verify_key_snapshot(
         &self,
         file: &File,

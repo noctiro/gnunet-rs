@@ -7,18 +7,20 @@ license.workspace = true
 [dependencies]
 gnunet-cadet-host.workspace = true
 gnunet-client-host.workspace = true
-gnunet-crypto.workspace = true
 gnunet-messenger-core = { workspace = true, features = ["std"] }
-gnunet-native.workspace = true
-gnunet-pils = { workspace = true, features = ["alloc"] }
-gnunet-pils-host.workspace = true
+gnunet-pils.workspace = true
+gnunet-pils-host = { workspace = true, features = ["client"] }
 gnunet-service-runtime.workspace = true
-gnunet-snapshot-host.workspace = true
+gnunet-snapshot-host = { workspace = true, features = ["worker"] }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio = { workspace = true, features = ["time"] }
 zeroize = { workspace = true, features = ["alloc"] }
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+gnunet-hash.workspace = true
+gnunet-pils = { workspace = true, features = ["service"] }
+gnunet-eddsa.workspace = true
+gnunet-native.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 [lints]
 workspace = true

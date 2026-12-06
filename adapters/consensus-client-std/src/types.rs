@@ -3,6 +3,7 @@ use crate::Bounds;
 use gnunet_service_runtime::clock::Alarm;
 use gnunet_service_runtime::framing::{self, OwnedFrame};
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::consensus::IPC_ELEMENT_PREFIX;
 use std::{
     collections::VecDeque,
     fmt, io,
@@ -130,7 +131,7 @@ pub struct Pending {
     pub(crate) capacity: usize,
 }
 /// Original whole local write observed within its deadline.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Receipt {
     /// Actual original physical source.
     pub epoch: Epoch,
@@ -230,13 +231,28 @@ impl std::error::Error for Loss {
         Some(&self.cause)
     }
 }
-/// One actual official523 frame owned independently of future IO.
+/// One validated remote element, owned independently of future I/O.
 pub struct Observation {
-    pub(crate) epoch: Epoch,
-    pub(crate) ordinal: u64,
-    pub(crate) frame: OwnedFrame,
+    epoch: Epoch,
+    ordinal: u64,
+    element_type: u16,
+    frame: OwnedFrame,
 }
 impl Observation {
+    /// The caller has decoded this original frame as a selected user element.
+    pub(crate) const fn new(
+        epoch: Epoch,
+        ordinal: u64,
+        element_type: u16,
+        frame: OwnedFrame,
+    ) -> Self {
+        Self {
+            epoch,
+            ordinal,
+            element_type,
+            frame,
+        }
+    }
     /// Original physical source, never a replacement epoch.
     #[must_use]
     pub const fn epoch(&self) -> &Epoch {
@@ -258,9 +274,10 @@ impl Observation {
     pub fn retained_bytes(&self) -> usize {
         self.frame.retained_bytes()
     }
-    /// Borrow its actual typed response, without a new parser/profile guess.
-    pub fn response(&self) -> Result<crate::ClientResponse<'_>, Fault> {
-        crate::ClientResponse::decode(self.bytes())
+    /// Application element type and original payload.
+    #[must_use]
+    pub fn element(&self) -> (u16, &[u8]) {
+        (self.element_type, &self.bytes()[IPC_ELEMENT_PREFIX..])
     }
 }
 /// Actual caller-driven source progress.

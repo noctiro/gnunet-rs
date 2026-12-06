@@ -11,6 +11,7 @@ use gnunet_types::Error as Fault;
 use std::{collections::VecDeque, num::NonZeroU64};
 use tokio::time::Instant;
 
+pub(super) mod app_queue;
 mod fanout;
 pub(super) mod frame;
 mod pool;

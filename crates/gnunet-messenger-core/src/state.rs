@@ -40,6 +40,8 @@ pub(crate) use session::{
 mod signer_table;
 pub(crate) use signer_table::SignerTable;
 mod frames;
+#[cfg(feature = "alloc")]
+pub(crate) use frames::IncomingWireRange;
 pub(crate) use frames::{ByteStore, FrameStore, IncomingFrame, RetainedFrame};
 #[cfg(feature = "alloc")]
 mod payload;
@@ -905,12 +907,12 @@ pub(crate) enum Job {
         encoding: Encoding,
     },
     Sign {
-        body: Option<RetainedFrame>,
+        frame: Option<RetainedFrame>,
+        encoding: Encoding,
         kind: Kind,
         public: PublicKey,
         sender: ShortHash,
         previous: Hash,
-        timestamp: u64,
     },
     #[cfg(feature = "alloc")]
     SharedKey,
@@ -925,8 +927,7 @@ pub(crate) enum Job {
 impl Job {
     pub fn payload(&self) -> Option<&RetainedFrame> {
         match self {
-            Self::Wire { frame, .. } => frame.as_ref(),
-            Self::Sign { body, .. } => body.as_ref(),
+            Self::Wire { frame, .. } | Self::Sign { frame, .. } => frame.as_ref(),
             #[cfg(feature = "alloc")]
             _ => None,
         }
@@ -934,8 +935,7 @@ impl Job {
 
     pub fn take_payload(&mut self) -> Option<RetainedFrame> {
         match self {
-            Self::Wire { frame, .. } => frame.take(),
-            Self::Sign { body, .. } => body.take(),
+            Self::Wire { frame, .. } | Self::Sign { frame, .. } => frame.take(),
             #[cfg(feature = "alloc")]
             _ => None,
         }

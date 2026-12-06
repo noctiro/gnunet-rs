@@ -1,20 +1,21 @@
 //! One original TRANSPORT MQ, default and promoted UDP sockets, and bounded peers.
-#[cfg(feature = "pils-client")]
+#[cfg(feature = "pils-identity")]
 use crate::driver::Time;
 use crate::{
+    address::PeerTarget,
     discovery::{self, Discovered},
-    driver::Capacity,
+    ipc::{Capacity, CheckedCapacity},
     plaintext,
     replay::{Journal, JournalError},
-    socket::{DatagramSocket, Profile, Receipt, SocketError},
+    socket::{DatagramSocket, Receipt, SocketError},
     transport::{self, Event},
 };
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::{
     connection::Connection,
-    framing::{Accounting, Budget, Class, Framed, Limits, OwnedFrame, ReadStep},
+    framing::{Budget, Class, Framed, OwnedFrame, ReadStep},
+    network::{IpFamily, PortableEndpoint},
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
     Identity, PeerId,
     receive::Receiver,
@@ -106,8 +107,7 @@ pub struct Configuration {
     pub endpoints: usize,
     /// Original retained MQ effect and syscall capacities.
     pub capacity: Capacity,
-    /// Rotation/liveness/cache template. Each endpoint uses its actual socket's
-    /// standard datagram size, overriding only this template's datagram_bytes.
+    /// Rotation, liveness and cache limits. The selected socket determines the datagram layout.
     pub transmit: TxPolicy,
 }
 /// Original input requiring address classification, without added wire metadata.
@@ -212,7 +212,7 @@ pub enum Activity {
         /// Original local refusal, expiry or native error.
         error: SocketError,
     },
-    /// One source-bound signature hint is available through take_discovered.
+    /// One source-bound signature hint is available for application submission.
     /// This is not TRANSPORT address validation or an authenticated queue.
     Discovered,
     /// Actual public burst progress, never authentication or delivery.
@@ -226,8 +226,9 @@ pub enum Activity {
     Closed,
 }
 pub mod burst;
+mod create_queue;
 mod discovery_io;
-pub use discovery_io::InterfaceUpdate;
+pub use discovery_io::{DiscoveryValidation, InterfaceUpdate};
 mod endpoints;
 mod identity;
 mod incoming;
@@ -300,11 +301,14 @@ struct AckWork {
 /// Retained original native owner. Waiting cancellation does not recreate sockets,
 /// nonce owners, MQ frames, authenticated peers or replay namespaces.
 pub struct Communicator<'id> {
-    configuration: Configuration,
+    local: PeerId,
+    transmit: TxPolicy,
+    capacity: CheckedCapacity,
     identity_phase: identity::Phase,
     sockets: Sockets,
     burst: Option<burst::Port<'id>>,
     io: Framed<WriteOrigin>,
+    send_results: transport::SendResults,
     publication_owner: Arc<()>,
     publication_source: Arc<recovery::PublicationSource>,
     transport_attached: bool,
@@ -365,7 +369,6 @@ impl<'id> Communicator<'id> {
         configuration: Configuration,
         now: u64,
     ) -> Result<Self, Failure> {
-        let capacity = configuration.capacity;
         let lifetime = NonZeroU64::new(configuration.transmit.acknowledgement_timeout_us)
             .ok_or(Error::InvalidInput)?;
         if sockets.is_empty()
@@ -373,9 +376,6 @@ impl<'id> Communicator<'id> {
             || sockets.iter().any(DatagramSocket::is_closed)
             || configuration.peers == 0
             || configuration.endpoints == 0
-            || capacity.frames < 4
-            || capacity.bytes < 65535
-            || capacity.io_slice == 0
             || configuration.transmit.secrets < 2
             || configuration.transmit.maximum_secret_bytes == 0
             || configuration.transmit.rekey_after_bytes
@@ -383,8 +383,9 @@ impl<'id> Communicator<'id> {
         {
             return Err(Error::InvalidInput.into());
         }
+        let capacity = configuration.capacity.validate()?;
         if let [first, second] = sockets.as_mut_slice() {
-            if first.profile() == second.profile() {
+            if first.family() == second.family() {
                 return Err(Error::InvalidInput.into());
             }
             second.share_receive_with(first)?;
@@ -393,29 +394,18 @@ impl<'id> Communicator<'id> {
         let endpoints = Endpoints::new(configuration.endpoints, lifetime)?;
         let mut effects = VecDeque::new();
         effects
-            .try_reserve_exact(capacity.frames)
+            .try_reserve_exact(capacity.frames())
             .map_err(|_| Error::Capacity)?;
-        let completions = Slots::new(capacity.frames)?;
-        let scratch = plaintext::Scratch::new(sockets.iter().map(DatagramSocket::profile));
-        let io = Framed::new(
-            connection,
-            Limits {
-                frame_bytes: 65535,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: 65535,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: capacity.io_slice,
-            },
-        )?;
+        let completions = Slots::new(capacity.frames())?;
+        let scratch = plaintext::Scratch::new(sockets.iter().map(DatagramSocket::layout));
+        let io = capacity.frame_transport(connection)?;
         // Retained FIFO effects and native SEND results share the same frame
-        // budget. MQ framing can own one additional write and one held input;
-        // discovery can own one operation per default socket.
+        // budget. MQ framing can own one additional write and one held input.
+        // SEND results retain one fixed spare; discovery can own one operation
+        // per default socket.
         let loss = recovery::Ledger::new(
             capacity
-                .frames
+                .frames()
                 .checked_add(2)
                 .and_then(|n| n.checked_add(sockets.len()))
                 .ok_or(Error::Overflow)?,
@@ -426,11 +416,14 @@ impl<'id> Communicator<'id> {
             publication_owner.clone(),
         ));
         let mut owner = Self {
-            configuration,
+            local: configuration.local,
+            transmit: configuration.transmit,
+            capacity,
             identity_phase: identity::Phase::Active,
             burst: None,
             sockets: Sockets::new(sockets),
             io,
+            send_results: transport::SendResults::default(),
             publication_owner,
             publication_source,
             transport_attached: true,
@@ -464,13 +457,14 @@ impl<'id> Communicator<'id> {
         )?;
         Ok(owner)
     }
-    /// Admit the exact official local address frame. `validity` is the original
+    /// Admit the official local address frame for a publishable endpoint.
+    /// `validity` is the original
     /// TRANSPORT wire validity in microseconds, not a freshly sampled lifetime.
     /// The ticket distinguishes local enqueue from an actual whole MQ write.
     pub fn advertise(
         &mut self,
         id: u32,
-        address: &[u8],
+        address: PortableEndpoint,
         network: u32,
         validity: u64,
     ) -> Result<Publication, Error> {
@@ -480,13 +474,13 @@ impl<'id> Communicator<'id> {
         if !self.transport_ready() {
             return Err(Error::WouldBlock);
         }
-        transport::parse_address(address)?;
-        let size = 21usize.checked_add(address.len()).ok_or(Error::Overflow)?;
+        let address = transport::AddressText::new(address.address())?;
+        let size = address.add_size()?;
         if !self.room(1, size) {
             return Err(Error::WouldBlock);
         }
         let frame = frozen(size, |out| {
-            transport::address_add(id, address, network, validity, out)
+            transport::address_add(id, address.bytes(), network, validity, out)
         })?;
         self.push(frame, Origin::Effect)?;
         Ok(Publication {
@@ -558,16 +552,11 @@ impl<'id> Communicator<'id> {
         self.poll_inner(cx, identity, journal, now, entropy, classify)
     }
     /// Bind every step to the original actual current native PILS observation.
-    #[cfg(feature = "pils-client")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit original PILS, journal, entropy and network-classification ports retain independent ownership"
-    )]
-    pub fn poll_bound<'a, const O: usize>(
+    #[cfg(feature = "pils-identity")]
+    pub fn poll_bound<const O: usize>(
         &mut self,
         cx: &mut Context<'_>,
-        binding: &crate::identity::IdentityEpoch<'a>,
-        source: &gnunet_pils_host::client::Client<'a, O>,
+        source: crate::identity::NativeIdentity<'_, '_, O>,
         journal: &mut Journal,
         time: Time,
         entropy: &mut impl Entropy,
@@ -582,7 +571,7 @@ impl<'id> Communicator<'id> {
         if let Some(error) = self.poll_native_guard(cx) {
             return Poll::Ready(Err(error));
         }
-        let identity = match binding.current_native(source, time.utc) {
+        let identity = match source.current(time.utc) {
             Ok(identity) => identity,
             Err(error) => {
                 self.close();
@@ -610,6 +599,7 @@ impl<'id> Communicator<'id> {
         }
         self.completions.clear();
         self.cancel_burst();
+        self.retire_discovery_routes();
         self.closing = true;
         self.endpoints.begin_shutdown();
         self.peers.begin_shutdown();
@@ -629,7 +619,8 @@ impl<'id> Communicator<'id> {
     /// Immediate physical retirement, never successful draining or remote delivery.
     pub fn close(&mut self) {
         self.cancel_burst();
-        self.io.retire();
+        self.retire_discovery_routes();
+        self.send_results.retire(&mut self.io);
         self.publication_source.retire();
         self.transport_attached = false;
         self.pending_mq = None;
@@ -670,7 +661,15 @@ impl<'id> Communicator<'id> {
             self.discovery
                 .as_ref()
                 .filter(|_| self.transport_attached && !self.restoring)
-                .and_then(|state| state.next_wakeup(self.last_clock)),
+                .and_then(|state| {
+                    [
+                        state.validations.next_wakeup(),
+                        state.next_wakeup(self.last_clock),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                }),
         ]
         .into_iter()
         .flatten()
@@ -688,15 +687,15 @@ impl<'id> Communicator<'id> {
     fn effect_room(&self, completion: Option<Slot>) -> Option<Budget> {
         let held = self.completions.len()
             - usize::from(completion.is_some_and(|slot| self.completions.get(slot).is_some()));
-        let capacity = self.configuration.capacity;
+        let capacity = self.capacity;
         let identities =
             u64::MAX.checked_sub(self.next_effect.checked_add(u64::try_from(held).ok()?)?)?;
         Some(Budget {
             frames: capacity
-                .frames
+                .frames()
                 .checked_sub(self.effects.len().checked_add(held)?)?
                 .min(usize::try_from(identities).unwrap_or(usize::MAX)),
-            bytes: capacity.bytes.checked_sub(
+            bytes: capacity.bytes().checked_sub(
                 self.effect_bytes
                     .checked_add(held.checked_mul(transport::SEND_RESULT_BYTES)?)?,
             )?,
@@ -717,29 +716,10 @@ impl<'id> Communicator<'id> {
         self.publication_source.issued(sequence);
         Ok(())
     }
-    fn socket_for(&self, target: SocketAddr) -> Option<usize> {
-        self.sockets
-            .defaults()
-            .iter()
-            .position(|socket| socket.profile().accepts(target))
-    }
-    fn prepare_endpoint(
-        &mut self,
-        peer: PeerId,
-        target: SocketAddr,
-        now: u64,
-        classify: &mut impl FnMut(SocketAddr) -> io::Result<u32>,
-    ) -> Result<EndpointAdmission, EndpointPlanError> {
-        if let Some((_, endpoint)) = self.endpoints.contact(peer, target, None) {
-            return Ok(EndpointAdmission::existing(endpoint));
-        }
-        let socket = self.socket_for(target).ok_or(Error::InvalidInput)?;
-        self.prepare_endpoint_on(peer, target, socket, now, classify)
-    }
     fn prepare_endpoint_on(
         &mut self,
         peer: PeerId,
-        target: SocketAddr,
+        target: PeerTarget,
         socket: usize,
         now: u64,
         classify: &mut impl FnMut(SocketAddr) -> io::Result<u32>,
@@ -749,7 +729,10 @@ impl<'id> Communicator<'id> {
             .get(socket)
             .filter(|socket| !socket.is_closed())
             .ok_or(Error::Closed)?;
-        let profile = original.profile();
+        if !target.matches_bound(original.local_address()) {
+            return Err(Error::InvalidInput.into());
+        }
+        let family = original.family();
         let context = self.endpoint_context(now);
         self.endpoints.prepare(
             Path {
@@ -757,15 +740,15 @@ impl<'id> Communicator<'id> {
                 target,
                 socket,
             },
-            profile,
+            family,
             context,
             classify,
         )
     }
     fn endpoint_context(&self, now: u64) -> EndpointContext {
         EndpointContext {
-            local: self.configuration.local,
-            transmit: self.configuration.transmit,
+            local: self.local,
+            transmit: self.transmit,
             now,
             source: self.publication_source.generation,
         }
@@ -823,48 +806,9 @@ impl<'id> Communicator<'id> {
                 peer,
                 address,
             } => {
-                let target = transport::parse_address(address);
-                let plan = target
-                    .map_err(EndpointPlanError::Protocol)
-                    .and_then(|target| self.prepare_endpoint(peer, target, now, classify));
-                match plan {
-                    Ok(EndpointAdmission::New(plan)) => {
-                        let reply = frozen(8, |out| transport::created(request, true, out))?;
-                        self.commit_endpoint(plan)?;
-                        self.push(reply, Origin::Effect)?;
-                    }
-                    Ok(EndpointAdmission::Live) => self.push(
-                        frozen(8, |out| transport::created(request, true, out))?,
-                        Origin::Effect,
-                    )?,
-                    Ok(EndpointAdmission::Retiring) => self.push(
-                        frozen(8, |out| transport::created(request, false, out))?,
-                        Origin::Effect,
-                    )?,
-                    Err(EndpointPlanError::Protocol(
-                        Error::InvalidInput
-                        | Error::NotReady
-                        | Error::Capacity
-                        | Error::TooLarge
-                        | Error::Authentication,
-                    )) => self.push(
-                        frozen(8, |out| transport::created(request, false, out))?,
-                        Origin::Effect,
-                    )?,
-                    Err(EndpointPlanError::Classification(error)) => {
-                        self.push(
-                            frozen(8, |out| transport::created(request, false, out))?,
-                            Origin::Effect,
-                        )?;
-                        activity = Activity::ClassificationFailed {
-                            peer,
-                            target: target?,
-                            operation: AddressUse::Create { request },
-                            error,
-                        };
-                    }
-                    Err(EndpointPlanError::Protocol(error)) => return Err(error.into()),
-                }
+                // Release the borrowed IPC frame before changing endpoint state.
+                let destination = crate::address::QueueDestination::parse(address);
+                activity = self.create_queue(request, peer, destination, now, classify)?;
             }
             Event::Send {
                 qid,
@@ -876,7 +820,7 @@ impl<'id> Communicator<'id> {
                     self.endpoints
                         .send_slot(qid, peer, self.publication_source.generation);
                 let Some(index) = endpoint else {
-                    let failure = transport::SendResult::reserve(qid, mid, peer)?.finish(false)?;
+                    let failure = self.send_results.reserve(qid, mid, peer)?.finish(false)?;
                     self.push(failure, Origin::Effect)?;
                     if !self.io.release_frame() {
                         return Err(Error::Stale.into());
@@ -892,7 +836,7 @@ impl<'id> Communicator<'id> {
                 if socket.has_pending_send() {
                     return Ok(None);
                 }
-                let callback = transport::SendResult::reserve(qid, mid, peer)?;
+                let callback = self.send_results.reserve(qid, mid, peer)?;
                 // Reserve the callback row before preparing a packet or
                 // mutating its sender. The effect budget already covers it.
                 let reservation = self.completions.reserve_entry_with_floor(1);
@@ -1041,7 +985,7 @@ impl<'id> Communicator<'id> {
         Ok(Some(Activity::Admitted))
     }
     fn write(&mut self, cx: &mut Context<'_>) -> Poll<Result<Activity, Failure>> {
-        match self.io.poll_write(cx) {
+        match self.send_results.poll_write(&mut self.io, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(self.transport_failed(Some(error)))),
             Poll::Ready(Ok(progress)) => {
@@ -1137,7 +1081,7 @@ impl<'id> Communicator<'id> {
                 }
                 Poll::Ready(Ok(())) => {}
             }
-            self.io.retire();
+            self.send_results.retire(&mut self.io);
             self.publication_source.retire();
             self.transport_attached = false;
             self.effects = VecDeque::new();
@@ -1167,9 +1111,7 @@ impl<'id> Communicator<'id> {
         if let Some(error) = self.poll_native_guard(cx) {
             return Poll::Ready(Err(error));
         }
-        if identity.peer() != self.configuration.local
-            || journal.local_peer() != self.configuration.local
-        {
+        if identity.peer() != self.local || journal.local_peer() != self.local {
             self.close();
             return Poll::Ready(Err(Error::Authentication.into()));
         }

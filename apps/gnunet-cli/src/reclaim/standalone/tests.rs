@@ -99,10 +99,6 @@ async fn attributes(listener: &UnixListener, object: Option<Attribute<'_>>) -> R
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact native message order and checked ticket selection are fixture assertions"
-)]
 fn combined_store_issue_and_list_use_one_identity_and_original_service_replies() -> Result<()> {
     let args = Arguments::new();
     let parsed = args.options(Target::new(3_600_000_000)).run(

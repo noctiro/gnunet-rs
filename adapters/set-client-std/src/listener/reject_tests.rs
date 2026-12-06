@@ -4,7 +4,9 @@ use crate::Factory;
 use std::{
     io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
+    task::Waker,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 type Failure = Box<dyn std::error::Error>;
@@ -85,11 +87,7 @@ async fn initialized(
     ))?;
     Ok((listener, peer))
 }
-async fn accepted(
-    listener: &mut Listener,
-    peer: &mut UnixStream,
-    id: u32,
-) -> Result<Prepared, Failure> {
+fn offer(listener: &Listener, peer: &mut UnixStream, id: u32) -> Result<(), Failure> {
     let request = ClientResponse::Request {
         accept_id: id,
         peer: [3; 32],
@@ -98,6 +96,15 @@ async fn accepted(
     let mut bytes = [0; 40];
     request.encode(&mut bytes, listener.limits.abi)?;
     peer.write_all(&bytes)?;
+    Ok(())
+}
+
+async fn accepted(
+    listener: &mut Listener,
+    peer: &mut UnixStream,
+    id: u32,
+) -> Result<Prepared, Failure> {
+    offer(listener, peer, id)?;
     tokio::time::timeout(
         Duration::from_secs(3),
         poll_fn(|cx| {
@@ -119,6 +126,89 @@ async fn accepted(
         }),
     )
     .await?
+}
+
+#[test]
+fn callback_unwind_rejects_the_offer_without_delivering_it_again() -> Result<(), Failure> {
+    struct Interrupted;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let directory = Directory::new()?;
+            let path = directory.0.join("set.sock");
+            let socket = UnixListener::bind(&path)?;
+            socket.set_nonblocking(true)?;
+            let factory = Factory::new(EndpointSource::unix(path))?;
+            let (mut listener, mut peer) = initialized(&factory, &socket).await?;
+            offer(&listener, &mut peer, 41)?;
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                poll_fn(|cx| {
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        listener.poll_progress(cx, &mut |_| resume_unwind(Box::new(Interrupted)))
+                    })) {
+                        Err(payload) if payload.is::<Interrupted>() => Poll::Ready(Ok(())),
+                        Err(payload) => resume_unwind(payload),
+                        Ok(Poll::Pending) => Poll::Pending,
+                        Ok(Poll::Ready(Ok(ListenProgress::Activity))) => {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                        Ok(_) => Poll::Ready(Err("offer did not reach its callback")),
+                    }
+                }),
+            )
+            .await??;
+
+            let mut deliveries = 0;
+            let mut decide = |_: Incoming<'_>| {
+                deliveries += 1;
+                Decision::Reject
+            };
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                listener.poll_progress(&mut cx, &mut decide),
+                Poll::Ready(Ok(ListenProgress::RejectQueued))
+            ));
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match listener.progress(&mut decide).await? {
+                        ListenProgress::Written {
+                            rejected: Some(41),
+                            complete: true,
+                            ..
+                        } => return Ok::<_, Failure>(()),
+                        ListenProgress::Written {
+                            rejected: Some(41),
+                            complete: false,
+                            ..
+                        } => {}
+                        _ => return Err("expected the interrupted offer's rejection".into()),
+                    }
+                }
+            })
+            .await??;
+            assert_eq!(
+                deliveries, 0,
+                "the interrupted callback must not be retried"
+            );
+            let mut reject = [0; 8];
+            peer.read_exact(&mut reject)?;
+            assert!(matches!(
+                ClientRequest::decode(&reject)?,
+                ClientRequest::Reject { accept_id: 41 }
+            ));
+
+            let prepared = accepted(&mut listener, &mut peer, 42).await?;
+            assert!(matches!(
+                prepared.plan,
+                Plan::Accept(acceptance) if acceptance.accept_id == 42
+            ));
+            Ok(())
+        })
 }
 
 #[test]

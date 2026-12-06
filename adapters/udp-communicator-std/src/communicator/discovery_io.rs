@@ -9,6 +9,7 @@ use crate::discovery::{Membership, Operation, Pending, Row};
 pub struct InterfaceUpdate<'communicator> {
     state: &'communicator mut discovery::State,
     sockets: &'communicator mut [DatagramSocket],
+    endpoints: &'communicator mut Endpoints,
     rows: Vec<Row>,
 }
 impl std::fmt::Debug for InterfaceUpdate<'_> {
@@ -26,8 +27,19 @@ impl InterfaceUpdate<'_> {
         let Self {
             state,
             sockets,
+            endpoints,
             rows,
         } = self;
+        if rows.len() != state.rows.len()
+            || !state
+                .rows
+                .iter()
+                .all(|old| rows.iter().any(|new| old.interface == new.interface))
+        {
+            state
+                .validations
+                .revoke(|lease| endpoints.retire_lease(lease));
+        }
         state.rows = rows;
         state.cursor = 0;
         for (socket, owner) in sockets.iter_mut().enumerate() {
@@ -51,6 +63,29 @@ impl InterfaceUpdate<'_> {
                 Error::StaleGeneration.into(),
             ));
         }
+    }
+}
+
+/// One original discovery request given to the TRANSPORT application owner.
+/// Complete it only after that owner's full local write, or retire it on loss.
+/// The token is neither proof of remote validation nor queue authentication.
+#[derive(Debug)]
+#[must_use = "Retain this token until its original full write or source retirement"]
+pub struct DiscoveryValidation {
+    owner: Arc<()>,
+    serial: u64,
+    hint: Discovered,
+    expires_at: u64,
+}
+impl DiscoveryValidation {
+    /// CLI/IPC facts for constructing the original application validation.
+    pub const fn hint(&self) -> Discovered {
+        self.hint
+    }
+
+    /// Original local deadline in the communicator's monotonic microseconds.
+    pub const fn expires_at(&self) -> u64 {
+        self.expires_at
     }
 }
 
@@ -109,7 +144,10 @@ impl<'id> Communicator<'id> {
         if self.discovery.is_some() {
             return Err(Error::Conflict);
         }
-        self.discovery = Some(discovery::State::new(configuration)?);
+        self.discovery = Some(discovery::State::new(
+            configuration,
+            self.endpoints.limit(),
+        )?);
         Ok(())
     }
     /// Replace only after an actual complete successful native interface scan.
@@ -137,17 +175,67 @@ impl<'id> Communicator<'id> {
         Ok(InterfaceUpdate {
             state,
             sockets: self.sockets.defaults_mut(),
+            endpoints: &mut self.endpoints,
             rows,
         })
     }
-    /// Consume one bounded signature hint exactly once. Caller must submit it
-    /// to the original TRANSPORT Application Validate owner and retain its own
-    /// unadmitted hint under backpressure; this grants no authenticated queue.
-    pub fn take_discovered(&mut self) -> Option<Discovered> {
-        if self.closing || self.closed {
-            return None;
+    /// Select one pending hint for the original TRANSPORT application source.
+    /// Poll that source until its matching full write or retirement; further
+    /// calls do not replace an unexpired selected hint.
+    pub fn begin_discovery_validation(
+        &mut self,
+        now: u64,
+    ) -> Result<Option<DiscoveryValidation>, Error> {
+        if now < self.last_clock {
+            return Err(Error::TimeUncertain);
         }
-        self.discovery.as_mut().and_then(|state| state.hint.take())
+        if !self.transport_ready() {
+            return Ok(None);
+        }
+        let Some(state) = &mut self.discovery else {
+            return Ok(None);
+        };
+        Ok(state
+            .validations
+            .begin(now)?
+            .map(|(serial, hint, expires_at)| DiscoveryValidation {
+                owner: self.publication_owner.clone(),
+                serial,
+                hint,
+                expires_at,
+            }))
+    }
+    /// Whether the original application request still belongs to this source.
+    /// The caller separately enforces the token's original time deadline.
+    pub fn discovery_validation_current(&self, request: &DiscoveryValidation) -> bool {
+        self.transport_ready()
+            && Arc::ptr_eq(&request.owner, &self.publication_owner)
+            && self
+                .discovery
+                .as_ref()
+                .is_some_and(|state| state.validations.is_current(request.serial))
+    }
+    /// Record the matching application frame's full local write. A stale,
+    /// expired or foreign token never creates a dial candidate.
+    pub fn complete_discovery_validation(&mut self, request: DiscoveryValidation, now: u64) {
+        if now >= self.last_clock
+            && self.discovery_validation_current(&request)
+            && let Some(state) = &mut self.discovery
+        {
+            state.validations.written(request.serial, now, |lease| {
+                self.endpoints.retire_lease(lease);
+            });
+        }
+    }
+    /// Revoke original discovery authority on application source loss or
+    /// native interface invalidation. Provisional queues become unavailable
+    /// immediately; normal MQ maintenance withdraws their original QIDs.
+    pub fn retire_discovery_routes(&mut self) {
+        if let Some(state) = &mut self.discovery {
+            state
+                .validations
+                .revoke(|lease| self.endpoints.retire_lease(lease));
+        }
     }
     /// Check/register only original discovery-send native deadlines. Call this
     /// before awaiting/reading a canonical clock; it performs no socket syscall,
@@ -232,7 +320,7 @@ impl<'id> Communicator<'id> {
         }
         let v6 = sockets
             .iter()
-            .position(|socket| socket.profile() == Profile::Ipv6);
+            .position(|socket| socket.family() == IpFamily::V6);
         if let Some(socket) = v6 {
             if let Some(at) = state.memberships.iter().position(|membership| {
                 now >= membership.retry
@@ -312,12 +400,10 @@ impl<'id> Communicator<'id> {
                 continue;
             }
             let interface = state.rows[index].interface;
-            let Some(socket) = sockets.iter().position(|socket| {
-                matches!(
-                    (socket.profile(), interface.source),
-                    (Profile::Ipv4, SocketAddr::V4(_)) | (Profile::Ipv6, SocketAddr::V6(_))
-                )
-            }) else {
+            let Some(socket) = sockets
+                .iter()
+                .position(|socket| socket.family().matches_native(interface.source))
+            else {
                 continue;
             };
             if sockets[socket].has_pending_send() {

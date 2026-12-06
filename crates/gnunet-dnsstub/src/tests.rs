@@ -1,8 +1,4 @@
 //! Internal finite resource exhaustion and effect authority regressions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite owner-state regressions fail on incorrect effects or authority."
-)]
 use super::*;
 use core::net::{Ipv4Addr, SocketAddrV4};
 fn configured() -> Result<DnsStub<2, 16, 2>, Error> {
@@ -372,6 +368,7 @@ fn replacing_upstreams_retires_original_effects_and_keeps_preference_order() -> 
     );
 
     core.replace_servers(&[first, second])?;
+    assert!(core.server_endpoints().eq([first, second]));
     assert_eq!(core.pending_requests(), 0);
     assert_eq!(core.next_wakeup(), None);
     assert_eq!(core.retry(), Duration(10));
@@ -417,6 +414,7 @@ fn replacing_upstreams_retires_original_effects_and_keeps_preference_order() -> 
     ));
 
     core.replace_servers(&[])?;
+    assert_eq!(core.server_endpoints().len(), 0);
     assert!(!core.is_stopped());
     assert_eq!(
         core.resolve(b"disabled", MonoInstant(21), |_| Ok(0)),

@@ -5,6 +5,7 @@ use crate::{
     APEX, Filter, RecordData, RecordType, SecretKeyView, ZoneKey,
     policy::{ReadPolicy, RecordView, expiration_at_offsets},
 };
+use core::num::NonZeroU64;
 use gnunet_gnsrecord::validate_authoritative_iter;
 use gnunet_types::Error;
 use gnunet_wire::official::namestore::Records;
@@ -212,10 +213,10 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
                 label.bytes(),
                 row.records.view()?,
                 ReadPolicy { now, view },
+                row.withdrawal,
                 self.critical,
                 nickname,
-                &mut scratch.output,
-                &mut scratch.indices,
+                scratch,
             )?;
             (expires, row.hint.as_ref().map(Hint::bytes))
         } else {
@@ -226,7 +227,7 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
             zone,
             label: scratch.label.bytes(),
             records: scratch.output.view()?,
-            found: row.is_some(),
+            found: row.is_some_and(|row| row.records.count != 0 || scratch.output.count != 0),
             expires,
             hint,
         })
@@ -257,20 +258,22 @@ pub(super) fn validate_recovered(label: &[u8], records: Records<'_>) -> Result<(
     validate_authoritative_iter(label, records.records().iter(), |_| true)
 }
 
-fn render_records<'a, const D: usize>(
+fn render_records<'a, const D: usize, const N: usize>(
     label: &[u8],
     records: Records<'a>,
     policy: ReadPolicy,
+    withdrawal: Option<NonZeroU64>,
     critical: fn(RecordType) -> bool,
     nickname: Option<RecordData<'a>>,
-    output: &mut Body<D>,
-    indices: &mut [usize],
+    scratch: &mut ReadScratch<D, N>,
 ) -> Result<u64, Error> {
-    let mut writer = output.writer();
+    let mut writer = scratch.output.writer();
+    let indices = &mut scratch.indices;
     let mut used = 0;
     let floor = policy.visit(
         label,
         records.records(),
+        policy.private_withdrawal(withdrawal),
         nickname,
         critical,
         |record, expiry, _| {

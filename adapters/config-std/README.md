@@ -20,6 +20,11 @@ constructor: it discovers installation paths and creates the eight automatic
 PATHS entries. `with_installation` accepts an explicit installation context for
 embedding. Project metadata remains associated with duplicates and diffs.
 
+Packages with a fixed installation prefix can set `GNUNET_BUILD_PREFIX` to an
+absolute path at Cargo build time. This keeps the installation paths tied to the
+package when a system profile links its commands into a shared `bin` directory.
+The runtime `GNUNET_PREFIX` override still takes precedence.
+
 For files, `parse(path)` follows official include directives. `load_from`
 loads sorted `.conf` entries in one defaults directory. `load(main)` selects
 the project defaults directory, honoring the base-config environment override,
@@ -32,6 +37,11 @@ an explicit typed or filename accessor is used. Empty values exist; setting
 `None` leaves a removed-value tombstone. Scalar APIs support official decimal,
 floating point, size/time, YES/NO, choice and Crockford byte settings. Filename
 lists preserve the pinned escaping/tokenization rules.
+
+Use `get_optional_number`, `get_optional_size`, `get_optional_time` or
+`get_optional_yesno` when a service supplies a default. These methods look up
+the option once and keep conversion errors separate from absence. The service
+still owns its defaults, ranges and combinations of settings.
 
 ## Filename contexts and includes
 
@@ -67,7 +77,8 @@ Windows owner SID/attributes). `clean_file`
 conditionally removes redundant physical assignment lines,
 preserving effective values, comments, includes, permissions and other bytes. It refuses source changes. `serialize` and `write` use official INI text;
 writes prepare a fully synced sibling file and follow existing symlink targets.
-Unix publication retains destination mode bits and uses rename. Windows creates
+Unix replacements stage their contents with owner-only permissions before
+applying the destination's mode bits and renaming. Windows creates
 the sibling with a protected DACL granting only the process-token user full
 control. Existing files use native replacement with destination ACL preservation;
 new files use a move that refuses a raced-in destination. No ACL-error fallback
@@ -76,6 +87,13 @@ original error, destination and prepared-file names. The destination may have
 changed; inspect both names before retrying. Any surviving prepared file is
 retained. Other preparation failures clean up the sibling. This is a file-content
 publication contract, not a parent-directory crash-durability guarantee.
+
+`update_section_in_file` applies a section's values to the current main file.
+It edits effective local assignments and overrides inherited values in the main
+file, preserving comments and include directives. It refuses to publish changes
+to a secret section and skips replacement if every proposed value already matches.
+The original bytes are checked before replacement; coordinating concurrent
+writers across that check and rename requires external synchronization.
 
 `duplicate`, `diff`, section removal and dirty-state operations
 follow the pinned reference behavior. Selected-section and filename iterators,

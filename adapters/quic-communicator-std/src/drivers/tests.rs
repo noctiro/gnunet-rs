@@ -24,12 +24,19 @@ fn install(
     polls: Arc<AtomicUsize>,
     drops: Arc<AtomicUsize>,
 ) -> Result<Id, Box<dyn std::error::Error>> {
+    install_future(drivers, observed_pending(polls, drops))
+}
+
+fn observed_pending(
+    polls: Arc<AtomicUsize>,
+    drops: Arc<AtomicUsize>,
+) -> impl Future<Output = ()> + Send {
     let held = Dropped(drops);
-    install_future(drivers, async move {
+    async move {
         let _held = held;
         polls.fetch_add(1, Ordering::Relaxed);
         std::future::pending::<()>().await;
-    })
+    }
 }
 
 fn install_future(
@@ -252,6 +259,41 @@ fn constructor_refusals_preserve_whether_a_driver_actually_spawned() -> Test {
     }
     if drivers.force_drop() != 1 || drops.load(Ordering::Relaxed) != 1 {
         return Err("teardown did not force-drop the captured future exactly once".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_constructor_spawns_are_released_without_admission() -> Test {
+    let gate = crate::socket::Gate::new(Instant::now() + Duration::from_secs(60));
+    let mut drivers = Drivers::new(1, gate)?;
+    let polls = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut drops_during_construction = 0;
+    let result = drivers.reserve()?.construct(|runtime| {
+        runtime.spawn(Box::pin(observed_pending(polls.clone(), drops.clone())));
+        runtime.spawn(Box::pin(observed_pending(polls.clone(), drops.clone())));
+        drops_during_construction = drops.load(Ordering::Relaxed);
+        Ok::<(), Error>(())
+    });
+    if !matches!(result, Err(Construct::Protocol(Error::Conflict)))
+        || drops_during_construction != 0
+        || drops.load(Ordering::Relaxed) != 2
+        || polls.load(Ordering::Relaxed) != 0
+        || drivers.retained() != 0
+    {
+        return Err(
+            "a conflicting handoff did not release both unpolled futures after construction".into(),
+        );
+    }
+    let recovered = install(&mut drivers, polls.clone(), drops.clone())?;
+    let mut cx = Context::from_waker(Waker::noop());
+    drivers.poll_turn(&mut cx, || Ok::<(), Error>(()))?;
+    if !drivers.cancel(&recovered)?
+        || drops.load(Ordering::Relaxed) != 3
+        || polls.load(Ordering::Relaxed) != 1
+    {
+        return Err("the driver owner did not recover after a conflicting handoff".into());
     }
     Ok(())
 }

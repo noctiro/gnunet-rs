@@ -3,19 +3,18 @@ use super::{
     Failure,
     output::{Output, Style, WATCH_CAPACITY},
 };
-use crate::foreground::Signals;
 use gnunet_client::{
     statistics::{Selector, WatchValue},
     statistics_handle::{ConnectionEpoch, DestroyReport, GetFlow, WatchId},
 };
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
-use gnunet_ipc_unix::{
+use gnunet_statistics_host::{
     IpcError,
     handle::{self, Event, Progress},
 };
 use gnunet_program_host::reporting::Reporter;
 use gnunet_service_runtime::clock::RuntimeClock;
-use gnunet_service_startup::ParentControl;
+use gnunet_service_startup::{ParentControl, StopSignals};
 use gnunet_types::Error;
 use std::{
     cell::{Cell, RefCell},
@@ -336,7 +335,7 @@ fn callback<'id>(
 }
 pub(super) fn stop(
     cx: &mut Context<'_>,
-    signals: &mut Signals,
+    signals: &mut StopSignals,
     reports: &Reporter,
     latch: &Cell<bool>,
 ) -> Result<bool, Failure> {
@@ -344,7 +343,7 @@ pub(super) fn stop(
     if latch.get() || reports.failed() {
         return Ok(true);
     }
-    match signals.poll(cx) {
+    match signals.poll_stop(cx) {
         Poll::Ready(result) => {
             result?;
             latch.set(true);
@@ -605,7 +604,7 @@ pub(super) async fn command(inputs: Inputs) -> Result<Report, Failure> {
         if latch.get() || reports.failed() {
             return Err("WATCH stopped before original native admission".into());
         }
-        let mut signals = Signals::new(parent)?;
+        let mut signals = StopSignals::for_client(parent)?;
         output = Some(Output::new(style, WATCH_CAPACITY)?);
         let output = output.as_mut().ok_or("original stdout owner absent")?;
         let marker = gnunet_client_host::EndpointSource::live(

@@ -9,7 +9,7 @@ use crate::{
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use gnunet_regex::{
     Automaton, Hash,
-    accept::{AcceptBlock, AcceptMaterial},
+    accept::{ACCEPT_BLOCK_BYTES, AcceptBlock, AcceptMaterial},
 };
 use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_wire::official::regex::{Request, SearchResult, StringBytes};
@@ -126,7 +126,7 @@ impl Core {
             || limits.output_paths > 2046
             || limits.input_bytes > 65530
             || limits.block_bytes >= gnunet_regex::MAX_BLOCK_BYTES
-            || limits.block_bytes < 176
+            || limits.block_bytes < ACCEPT_BLOCK_BYTES
             || limits.retained_bytes == 0
             || limits.announcement_bytes == 0
         {
@@ -259,26 +259,17 @@ impl Core {
             return Err(Error::Capacity);
         }
         let dfa = Automaton::compile(regex.bytes(), compression, self.limits.compiler)?;
-        let mut charge = 0usize;
-        for state in dfa.states() {
-            charge = charge
-                .checked_add(state.record().encoded_len()?)
-                .and_then(|n| n.checked_add(128))
-                .ok_or(Error::Capacity)?;
-        }
-        for index in 0..dfa.initial_count() {
-            charge = charge
-                .checked_add(dfa.initial(index).ok_or(Error::Order)?.encoded_len()?)
-                .and_then(|n| n.checked_add(128))
-                .ok_or(Error::Capacity)?;
-        }
-        let charge = charge
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(dfa.language_expression().len()))
-            .ok_or(Error::Capacity)?;
-        if charge > self.limits.announcement_bytes {
+        let automaton_bytes = dfa.retained_bytes()?;
+        let output_bytes = dfa.largest_state_block_bytes().max(ACCEPT_BLOCK_BYTES);
+        if automaton_bytes > self.limits.announcement_bytes
+            || output_bytes > self.limits.block_bytes
+        {
             return Err(Error::Capacity);
         }
+        // Every publisher can hold one PUT until its original job settles.
+        let charge = automaton_bytes
+            .checked_add(output_bytes)
+            .ok_or(Error::Capacity)?;
         Ok(Ann {
             dfa,
             cadence,
@@ -516,9 +507,6 @@ impl Core {
         let (kind, step) = match ann.stage {
             Stage::State => {
                 let size = record.encoded_len()?;
-                if size > self.limits.block_bytes {
-                    return Err(Error::Capacity);
-                }
                 let mut body = Vec::new();
                 body.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
                 body.resize(size, 0);
@@ -526,7 +514,7 @@ impl Core {
                 (
                     Kind::Put {
                         key: record.key,
-                        kind: 22,
+                        kind: QueryKind::State,
                         expires: now.absolute.checked_add(HOUR).ok_or(Error::Order)?,
                         body,
                         counted: false,
@@ -554,11 +542,8 @@ impl Core {
             record: ann.cursor,
             step,
         };
-        let charge = kind.retained_bytes();
         let client = client.id.clone();
-        self.room(charge)?;
         let key = self.reserve_job()?;
-        self.retained += charge;
         self.jobs.push(Job::planned(key, client, role, kind));
         Ok(())
     }
@@ -601,13 +586,8 @@ impl Core {
         if *counted {
             return false;
         }
-        let kind = match *kind {
-            22 => QueryKind::State,
-            23 => QueryKind::Accept,
-            _ => return false,
-        };
         *counted = true;
-        self.metrics.put_admitted(kind, body.len());
+        self.metrics.put_admitted(*kind, body.len());
         true
     }
     /// Only the actual original GET admission: it is not a result or completion.
@@ -647,7 +627,7 @@ impl Core {
         }
     }
     fn release_job_payload(&mut self, sequence: u64, kind: Kind) {
-        self.retained -= kind.retained_bytes();
+        self.retained -= kind.unreserved_bytes();
         if matches!(kind, Kind::Get { .. }) {
             self.seen.retain(|s| s.job != sequence);
         }
@@ -774,7 +754,6 @@ impl Core {
         }
         let encoded = material.finish(peer, signature);
         AcceptBlock::decode(&encoded)?.verify(now.absolute, &material.key())?;
-        self.room(encoded.len())?;
         let body = bytes(&encoded)?;
         let key = material.key();
         let role = match self.jobs[i].state {
@@ -797,14 +776,13 @@ impl Core {
         let expires = now.absolute.checked_add(HOUR).ok_or(Error::Order)?;
         let next = JobKey::allocate(&self.brand, &mut self.next)?;
         self.remove_job(i);
-        self.retained += body.len();
         self.jobs.push(Job::planned(
             next,
             client,
             role,
             Kind::Put {
                 key,
-                kind: 23,
+                kind: QueryKind::Accept,
                 expires,
                 body,
                 counted: false,
@@ -860,7 +838,7 @@ impl Core {
         if reply.block.len() > self.limits.block_bytes {
             return Err(Error::Capacity);
         }
-        let digest = gnunet_crypto::hash512(reply.block);
+        let digest = gnunet_hash::hash512(reply.block);
         if self
             .seen
             .iter()

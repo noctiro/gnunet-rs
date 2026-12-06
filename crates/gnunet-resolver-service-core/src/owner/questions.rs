@@ -7,15 +7,13 @@ use crate::{
     },
     storage::TextScratch,
 };
-use core::mem::size_of;
 use gnunet_dns::{
-    AbsoluteTime, Arena, Flags, HEADER_LEN, Idna, Limits, MAX_WIRE_NAME_LENGTH, Name, Packet,
-    Query, Type, class,
+    AbsoluteTime, Arena, Flags, HEADER_LEN, Idna, Limits, Name, Packet, Query, Type, class,
 };
 use gnunet_types::Error;
 
 /// Maximum wire length of one DNS question with its packet header.
-pub const QUERY_BYTES: usize = HEADER_LEN + MAX_WIRE_NAME_LENGTH + 2 * size_of::<u16>();
+pub const QUERY_BYTES: usize = HEADER_LEN + Query::MAX_ENCODED_LEN;
 
 /// Caller storage for queued and leased datagram starts, independent of cache capacity.
 #[derive(Debug)]
@@ -134,9 +132,8 @@ impl<'a> Questions<'a> {
         }];
         let flags = Flags::default().with_recursion_desired(true).bits();
         let packet = Packet::new(transaction_id, flags, &q, &[], &[], &[]);
-        let mut bytes = [0; QUERY_BYTES];
-        let len = packet.encode(AbsoluteTime::UNIX_EPOCH, &mut bytes)?;
-        let bytes = pool.reserve_copy(&bytes[..len])?;
+        let len = packet.encoded_len()?;
+        let bytes = pool.reserve_write(len, |out| packet.encode(AbsoluteTime::UNIX_EPOCH, out))?;
         Ok(ReservedQuestion { bytes, kind })
     }
 

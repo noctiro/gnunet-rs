@@ -1,18 +1,43 @@
-use super::{Failure, Limits, Policy, extraction_limits, plan};
+use super::{
+    Failure, Limits, Policy, extraction_limits, plan,
+    selection::{Record, Selection},
+};
 use crate::{
     Control, Progress,
-    extraction::{self, Context, MetadataSettings, keyword_bytes},
-    network::tree_publish::plan::{MetadataBody, MetadataSlot},
+    extraction::{self, Context},
+    tree::{MetadataBody, MetadataSlot},
 };
 use gnunet_extractor_host::Observation;
+use gnunet_fs::metadata::Wire;
 use gnunet_native::filesystem::{Directory, EntryInfo, FileIdentity, FileInfo, file_info};
-use plan::tree::{MetadataSite, MetadataStorage};
+use plan::tree::{MetadataSite, MetadataStorage, MetadataUpdate, SourceScan};
 use std::{
     fs::File,
     io::{Read, Write},
     mem::size_of,
     path::{Path, PathBuf},
 };
+
+/// The final v2 container can include entries added after extraction. Recovery
+/// uses the original content plan's bounds and the configured per-object cap.
+pub(crate) struct ArchiveFormat(extraction::Policy);
+
+impl ArchiveFormat {
+    pub(crate) fn new(plan: plan::Limits, policy: extraction::Policy) -> Self {
+        Self(extraction_limits(plan).publication_metadata(policy))
+    }
+
+    #[cfg(feature = "auto-share")]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.0.max_metadata_bytes
+    }
+
+    pub(crate) fn wire<'a>(&self, bytes: &'a [u8]) -> Result<Wire<'a>, plan::Error> {
+        extraction::decoded(bytes, self.0)?
+            .wire()
+            .ok_or(plan::Error::Binding)
+    }
+}
 
 /// Whether preparation returns the root's metadata bytes as well as its artifact.
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,7 +84,7 @@ pub(super) struct ArchivedMetadata {
     bytes: usize,
     digest: [u8; 64],
     provider: Option<Observation>,
-    pub(super) query_terms: Option<Vec<Vec<u8>>>,
+    pub(super) query_terms: Vec<Vec<u8>>,
     pub(super) group_charge: usize,
 }
 
@@ -139,14 +164,15 @@ impl ArchivedMetadata {
 
 struct PendingMetadata {
     provider: Option<Observation>,
-    query_terms: Option<Vec<Vec<u8>>>,
+    query_terms: Vec<Vec<u8>>,
     group_charge: usize,
 }
 
 /// The walker owns the wire bytes. The store tracks unfinished objects on a
 /// stack and appends synchronized descriptors in content postorder.
 pub(super) struct MetadataStore<'a, C> {
-    pub(super) core: extraction::Extractor<'a, C>,
+    selected: Selection<'a, C>,
+    context: &'a Context<C>,
     group: &'a Directory,
     pending: Vec<PendingMetadata>,
     archived: Vec<ArchivedMetadata>,
@@ -157,21 +183,15 @@ pub(super) struct MetadataStore<'a, C> {
 
 impl<'a, C: FnMut(Progress) -> Control> MetadataStore<'a, C> {
     pub(super) fn new(
-        input: &Path,
+        selected: Selection<'a, C>,
         policy: Policy,
         limits: Limits,
         context: &'a Context<C>,
-        metadata: &'a MetadataSettings,
         group: &'a Directory,
-    ) -> Result<Self, plan::Error> {
-        Ok(Self {
-            core: extraction::Extractor::new(
-                input,
-                policy.metadata,
-                extraction_limits(limits),
-                context,
-                metadata,
-            )?,
+    ) -> Self {
+        Self {
+            selected,
+            context,
             group,
             pending: Vec::new(),
             archived: Vec::new(),
@@ -184,26 +204,27 @@ impl<'a, C: FnMut(Progress) -> Control> MetadataStore<'a, C> {
             object_limit: usize::try_from(limits.plan.tree.max_entries)
                 .unwrap_or(usize::MAX)
                 .saturating_add(1),
-        })
+        }
     }
 
     fn store(
         &mut self,
-        relative: &Path,
-        value: extraction::Object,
-    ) -> Result<MetadataBody, plan::Error> {
+        value: extraction::ExtractedObject,
+    ) -> Result<MetadataBody<Vec<u8>>, plan::Error> {
         if self.pending.len().saturating_add(self.archived.len()) >= self.object_limit {
             return Err(plan::Error::Limit);
         }
         let slot = MetadataSlot::from_index(self.pending.len()).ok_or(plan::Error::Limit)?;
-        let extraction::Object {
-            wire,
+        let group_charge = value.keyword_bytes()?;
+        let extraction::ExtractedObject {
+            metadata: wire,
             provider,
-            query_terms,
+            keywords: query_terms,
+            ..
         } = value;
         let content_bytes = wire
             .capacity()
-            .checked_add(keyword_bytes(&query_terms)?)
+            .checked_add(group_charge)
             .ok_or(plan::Error::Limit)?;
         // Keep a whole-archive byte bound even though finished bodies leave RAM.
         let admitted = self
@@ -212,16 +233,10 @@ impl<'a, C: FnMut(Progress) -> Control> MetadataStore<'a, C> {
             .and_then(|n| n.checked_add(size_of::<ArchivedMetadata>()))
             .filter(|n| *n <= self.total_limit)
             .ok_or(plan::Error::Limit)?;
-        // The additional explicitly annotated root belongs to the group budget.
-        let group_charge = if relative.as_os_str().is_empty() && self.core.manual.is_some() {
-            content_bytes
-        } else {
-            0
-        };
         self.pending
             .try_reserve(1)
             .map_err(|_| plan::Error::Limit)?;
-        self.core.context.budget.borrow_mut().add(group_charge)?;
+        self.context.budget.borrow_mut().add(group_charge)?;
         self.pending.push(PendingMetadata {
             provider,
             query_terms,
@@ -235,41 +250,54 @@ impl<'a, C: FnMut(Progress) -> Control> MetadataStore<'a, C> {
         if !self.pending.is_empty() || count != self.archived.len() {
             return Err(plan::Error::Binding);
         }
+        self.selected.complete()?;
         Ok(std::mem::take(&mut self.archived))
     }
-}
 
-impl<C: FnMut(Progress) -> Control> MetadataStorage for MetadataStore<'_, C> {
-    fn prepare_body(
+    pub(super) fn prepare_body(
         &mut self,
         source: &File,
         relative: &Path,
         site: MetadataSite,
-        base: &[u8],
         max_bytes: usize,
-    ) -> Result<MetadataBody, plan::Error> {
-        let value =
-            self.core
-                .extract_one(source, relative, site.is_directory(), base, max_bytes)?;
-        match site {
-            MetadataSite::File | MetadataSite::DirectoryHeader => self.store(relative, value),
-            MetadataSite::DirectoryMember => Ok(MetadataBody::local(value.wire)),
+    ) -> Result<MetadataBody<Vec<u8>>, plan::Error> {
+        match self.selected.take(source, relative, site, max_bytes)? {
+            Record::Object(value) => self.store(value),
+            Record::Member(wire) => Ok(MetadataBody::local(wire)),
         }
     }
+}
 
-    fn archive(&mut self, body: &mut MetadataBody) -> Result<(), plan::Error> {
+impl<C: FnMut(Progress) -> Control> MetadataStorage for MetadataStore<'_, C> {
+    fn source_scan(&self, limits: plan::Limits) -> Result<Option<SourceScan>, plan::Error> {
+        self.selected.source_scan(limits)
+    }
+
+    fn prepare_metadata(
+        &mut self,
+        source: &File,
+        relative: &Path,
+        site: MetadataSite,
+        _base: &[u8],
+        max_bytes: usize,
+    ) -> Result<MetadataUpdate, plan::Error> {
+        self.prepare_body(source, relative, site, max_bytes)
+            .map(MetadataUpdate::Replace)
+    }
+
+    fn archive(&mut self, body: &mut MetadataBody<impl AsRef<[u8]>>) -> Result<(), plan::Error> {
         body.finish_archive(|slot, wire| {
             if self.pending.len().checked_sub(1) != Some(slot.index()) {
                 return Err(plan::Error::Binding);
             }
-            self.core.context.check()?;
+            self.context.check()?;
             self.archived
                 .try_reserve(1)
                 .map_err(|_| plan::Error::Limit)?;
             let name = PathBuf::from(format!("metadata-{}", self.archived.len()));
             let pending = self.pending.pop().ok_or(plan::Error::Binding)?;
             let archived = ArchivedMetadata::write(self.group, name, wire, pending)?;
-            self.core.context.check()?;
+            self.context.check()?;
             self.archived.push(archived);
             Ok(())
         })

@@ -69,10 +69,6 @@ mod tests {
         )
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual public owner independent waker assertions"
-    )]
     fn actual_driver_and_two_provider_timers_all_wake_across_both_poll_orders()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -117,10 +113,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible bounded timer admission and exact credit release assertions"
-    )]
     fn timer_capacity_fails_atomically_then_drop_and_completion_each_return_only_their_credit()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -158,10 +150,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Failed constructor must not create a partially observable broker owner"
-    )]
     fn broker_requires_its_own_subscription_before_returning_any_owner() -> Result<(), Error> {
         let clock = clock(0)?;
         assert!(matches!(
@@ -172,10 +160,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Retirement and slot reuse cannot wake a retired owner"
-    )]
     fn dropping_driver_drops_its_stored_waker_while_retained_context_and_timer_keep_same_source()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -228,10 +212,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Canceling one drive Future must retain the driver's one listener and replace its own waker"
-    )]
     fn canceled_drive_future_preserves_original_driver_subscription_and_new_wait_replaces_only_its_waker()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -267,10 +247,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Native source error propagates and releases its timer listener without fabricated completion"
-    )]
     fn timer_sample_failure_retires_original_subscription_and_is_not_timeout_success()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;
@@ -289,10 +265,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "A PROGRAM timer escaped from a canceled Run must still have its independent listener"
-    )]
     fn scope_delay_may_outlive_run_but_keeps_its_own_bounded_revision_waiter()
     -> Result<(), Box<dyn std::error::Error>> {
         let rt = runtime()?;

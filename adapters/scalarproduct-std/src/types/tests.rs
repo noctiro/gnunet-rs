@@ -2,10 +2,6 @@ use super::{ConnectError, Error, Fault, seti};
 use std::{error::Error as _, io};
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "the fixture checks original source retirement and the resulting ordinary failure response; setup errors propagate"
-)]
 fn seti_deadline_survives_original_computation_retirement() -> Result<(), Fault> {
     use gnunet_scalarproduct::{
         Action, Completion, Computation, HashOrder, Instance, Limits, PeerSource, Stage, Value,

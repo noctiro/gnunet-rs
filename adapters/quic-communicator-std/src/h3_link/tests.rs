@@ -1,12 +1,26 @@
 //! Actual HTTP/3 request completion and responses driven by deadlines.
 use super::*;
-use crate::{Fault, credentials::Tls, endpoint::Endpoint, tls::Profile};
-use std::future::poll_fn;
+use crate::{Bindings, Fault, Profile, credentials::Tls, endpoint::Endpoints};
+use std::{
+    future::poll_fn,
+    net::{Ipv4Addr, SocketAddr},
+};
 use tokio::task::{LocalSet, spawn_local};
 
 type TestError = Box<dyn std::error::Error>;
 const SOURCE_LIFETIME: Duration = Duration::from_secs(8);
 const WAIT: Duration = Duration::from_millis(400);
+
+#[test]
+fn link_local_authority_uses_the_official_numeric_label() -> Result<(), TestError> {
+    let target = Target::new("[fe80::1%7]:2086".parse()?)?;
+    let request = target.request(profile::Kind::Get, 0)?;
+    assert_eq!(
+        request.uri().authority().map(http::uri::Authority::as_str),
+        Some("[fe80::1]:2086")
+    );
+    Ok(())
+}
 
 fn mono(elapsed: Duration) -> Result<MonoInstant, Protocol> {
     u64::try_from(elapsed.as_micros())
@@ -14,28 +28,35 @@ fn mono(elapsed: Duration) -> Result<MonoInstant, Protocol> {
         .map_err(|_| Protocol::Overflow)
 }
 
-fn drive(cx: &mut Context<'_>, a: &mut Endpoint, b: &mut Endpoint) -> Result<(), Fault> {
-    if a.poll_drivers(cx).map_err(Fault::from)? | b.poll_drivers(cx).map_err(Fault::from)? {
+fn drive(
+    cx: &mut Context<'_>,
+    server: &mut Endpoints,
+    client: &mut Endpoints,
+) -> Result<(), Fault> {
+    if server.poll_drivers(cx).map_err(Fault::from)?
+        | client.poll_drivers(cx).map_err(Fault::from)?
+    {
         cx.waker().wake_by_ref();
     }
     Ok(())
 }
 
 async fn loopback(
-    a: &mut Endpoint,
-    b: &mut Endpoint,
+    server: &mut Endpoints,
+    client: &mut Endpoints,
+    target: SocketAddr,
 ) -> Result<(quinn::Connection, quinn::Connection), Fault> {
     let mut incoming = None;
-    let mut outgoing = b
-        .dial(a.local_addr(), || Ok(()))
+    let mut outgoing = client
+        .dial(target, |_| Ok(()))
         .map_err(Fault::from)?
         .connecting;
     let mut accepted = None;
     let mut connected = None;
     poll_fn(|cx| {
-        drive(cx, a, b)?;
+        drive(cx, server, client)?;
         if incoming.is_none()
-            && let Poll::Ready(attempt) = a.poll_accept(cx, || Ok(()))
+            && let Poll::Ready(attempt) = server.poll_accept(cx, |_| Ok(()))
         {
             incoming = Some(attempt.map_err(Fault::from)?.connecting);
         }
@@ -108,20 +129,26 @@ async fn no_content(mut stream: ClientRequest) -> Result<(), TestError> {
 
 async fn staggered_gets() -> Result<(), TestError> {
     let epoch = Instant::now();
-    let endpoint = || -> Result<Endpoint, TestError> {
-        Ok(Endpoint::bind(
-            "127.0.0.1:0".parse()?,
+    let endpoints = || -> Result<Endpoints, TestError> {
+        Ok(Endpoints::bind(
+            Bindings::try_from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?.into(),
             Tls::fresh(Profile::Http3, vec!["gnunet".into()])?,
             crate::BackendLimits::default(),
             epoch + SOURCE_LIFETIME,
+            &Default::default(),
         )
         .map_err(Fault::from)?)
     };
-    let (mut a, mut b) = (endpoint()?, endpoint()?);
-    let target = Target::new(a.local_addr())?;
-    let (server, client) = loopback(&mut a, &mut b).await?;
+    let (mut server_endpoints, mut client_endpoints) = (endpoints()?, endpoints()?);
+    let address = server_endpoints
+        .local_addresses()
+        .first()
+        .copied()
+        .ok_or(Protocol::Stale)?;
+    let target = Target::new(address)?;
+    let (server, client) = loopback(&mut server_endpoints, &mut client_endpoints, address).await?;
     let backend = spawn_local(poll_fn(move |cx| {
-        drive(cx, &mut a, &mut b)?;
+        drive(cx, &mut server_endpoints, &mut client_endpoints)?;
         Poll::<Result<(), Fault>>::Pending
     }));
     // Network driver wakes cannot stand in for the application timer.

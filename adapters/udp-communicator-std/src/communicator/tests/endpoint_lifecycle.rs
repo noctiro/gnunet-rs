@@ -7,7 +7,8 @@ fn add_endpoint(
     peer: PeerId,
     target: SocketAddr,
 ) -> Result<(Slot, u32), Box<dyn std::error::Error>> {
-    let EndpointAdmission::New(plan) = owner.prepare_endpoint(peer, target, 100, &mut |_| Ok(1))?
+    let EndpointAdmission::New(plan) =
+        owner.prepare_endpoint(peer, PeerTarget::new(target)?, 100, &mut |_| Ok(1))?
     else {
         return Err("expected a new endpoint".into());
     };
@@ -83,8 +84,12 @@ async fn due_retirement_keeps_the_next_alarm_and_lets_a_smaller_withdrawal_pass(
             .is_some_and(|e| e.queues().boxed.is_some()),
     )?;
     owner.advance_liveness(101)?;
-    let EndpointAdmission::New(plan) =
-        owner.prepare_endpoint(peer, ([127, 0, 0, 1], 31002).into(), 101, &mut |_| Ok(1))?
+    let EndpointAdmission::New(plan) = owner.prepare_endpoint(
+        peer,
+        PeerTarget::new(([127, 0, 0, 1], 31002).into())?,
+        101,
+        &mut |_| Ok(1),
+    )?
     else {
         return Err("expected future endpoint".into());
     };
@@ -156,13 +161,8 @@ async fn blocked_routes_preserve_a_shared_sockets_send_and_retire_after_source_l
         // The first route cannot withdraw. Its shared socket still belongs
         // to the other route's reserved SEND result, which can settle now.
         check(matches!(owner.maintenance()?, Some(Activity::Command)))?;
-        let negative = transport::SendResult::reserve(qid, mid, sending_peer)?.finish(false)?;
-        check(
-            owner
-                .effects
-                .back()
-                .is_some_and(|effect| effect.frame.bytes() == negative.bytes()),
-        )?;
+        let negative = owner.effects.back().ok_or(Error::Stale)?;
+        ack(negative.frame.bytes(), sending_peer, qid, mid, false)?;
         check(owner.sockets.defaults()[0].pending().is_none() && owner.completions.is_empty())?;
         check(
             owner.maintenance()?.is_none()
@@ -190,7 +190,7 @@ async fn shutdown_retries_only_whole_withdrawals_on_the_attached_mq() -> Test {
         let (mut owner, old_service) = owner_on_with_endpoints(&local, socket, 3).await?;
         let target = |port| ([127, 0, 0, 1], port).into();
         let attach_receiver = |owner: &mut Communicator<'_>, peer, now| -> Result<(), Error> {
-            let policy = owner.configuration.transmit;
+            let policy = owner.transmit;
             let receiver = Receiver::new(
                 local.peer(),
                 peer,
@@ -308,7 +308,13 @@ async fn a_reacquired_route_cancels_orphan_expiry_without_resetting_receive_time
     let sender = UdpSocket::bind("127.0.0.1:0").await?;
     let target = sender.local_addr()?;
     let socket = &owner.sockets.defaults()[0];
-    let mut packets = Sender::new(peer, local.peer(), socket.profile().sender_policy(), 100)?;
+    let mut packets = Sender::new(
+        peer,
+        local.peer(),
+        socket.layout(),
+        TxPolicy::default(),
+        100,
+    )?;
     let packet = packets.initial(&remote, &[0, 4, 0, 0], 1, 100, &mut FixtureEntropy(1))?;
     let _bytes = sender
         .send_to(packet.bytes(), socket.local_address())
@@ -328,7 +334,8 @@ async fn a_reacquired_route_cancels_orphan_expiry_without_resetting_receive_time
     let other = ([127, 0, 0, 1], other_port).into();
     drain(&mut owner).await?;
     owner.advance_liveness(101)?;
-    let EndpointAdmission::New(plan) = owner.prepare_endpoint(peer, other, 101, &mut |_| Ok(1))?
+    let EndpointAdmission::New(plan) =
+        owner.prepare_endpoint(peer, PeerTarget::new(other)?, 101, &mut |_| Ok(1))?
     else {
         return Err("expected second route".into());
     };
@@ -343,7 +350,8 @@ async fn a_reacquired_route_cancels_orphan_expiry_without_resetting_receive_time
     check(owner.next_wakeup() == Some(rx_limit))?;
 
     owner.advance_liveness(102)?;
-    let EndpointAdmission::New(plan) = owner.prepare_endpoint(peer, target, 102, &mut |_| Ok(1))?
+    let EndpointAdmission::New(plan) =
+        owner.prepare_endpoint(peer, PeerTarget::new(target)?, 102, &mut |_| Ok(1))?
     else {
         return Err("expected replacement route".into());
     };
@@ -413,9 +421,13 @@ async fn only_new_credit_needs_output_room_and_a_queue_id() -> Test {
         watermark,
         release_input: false,
     };
-    let original_limit = owner.configuration.capacity.frames;
-    let frames = owner.effects.len();
-    owner.configuration.capacity.frames = frames;
+    let frames = owner.capacity.frames();
+    while owner.effects.len() < frames {
+        owner.push(
+            frozen(8, |out| transport::created([0; 4], true, out))?,
+            Origin::Effect,
+        )?;
+    }
     let first_box = owner.endpoints.next_qid();
     let initial_deadline = owner.next_wakeup().ok_or(Error::NotReady)?;
 
@@ -445,7 +457,7 @@ async fn only_new_credit_needs_output_room_and_a_queue_id() -> Test {
     check(owner.endpoints.next_qid() == first_box && owner.effects.len() == frames)?;
     check(owner.next_wakeup() == Some(initial_deadline))?;
 
-    owner.configuration.capacity.frames = original_limit;
+    check(matches!(owner.admit_effect()?, Some(Activity::Admitted)))?;
     check(matches!(owner.acknowledge(103)?, Some(Activity::Command)))?;
     check(
         owner
@@ -453,17 +465,16 @@ async fn only_new_credit_needs_output_room_and_a_queue_id() -> Test {
             .get(slot)
             .is_some_and(|endpoint| endpoint.queues().boxed == Some(first_box)),
     )?;
-    check(owner.effects.len() == frames + 1)?;
+    check(owner.effects.len() == frames)?;
     check(owner.next_wakeup() == Some(initial_deadline + 3))?;
 
-    owner.configuration.capacity.frames = owner.effects.len();
     owner.ack = Some(work(ack));
     check(matches!(owner.acknowledge(104)?, Some(Activity::Command)))?;
     check(owner.endpoints.get(slot).is_some_and(|endpoint| {
         endpoint.last_activity() == 104 && endpoint.sender.available() == u64::from(ack.allowed)
     }))?;
     check(owner.next_wakeup() == Some(initial_deadline + 4))?;
-    check(owner.endpoints.next_qid() == first_box + 1 && owner.effects.len() == frames + 1)
+    check(owner.endpoints.next_qid() == first_box + 1 && owner.effects.len() == frames)
 }
 
 #[tokio::test(flavor = "current_thread")]

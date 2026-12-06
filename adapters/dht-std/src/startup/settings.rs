@@ -1,6 +1,6 @@
 //! Actual official configuration plus explicit finite native resource limits.
 use super::Cause;
-use crate::{Blocks, Limits, Underlays, ip};
+use crate::{Blocks, Limits, Underlays, cache, ip};
 use gnunet_block::{
     bloom::NativeEndian,
     plugins::{Plugin, RevocationConfig},
@@ -12,37 +12,37 @@ use gnunet_service_runtime::{
     service_options,
 };
 use std::time::Duration;
+
+// Fallback for daemon configuration without the packaged policy.
+const DEFAULT_DAEMON_BUCKET_SIZE: usize = 8;
+const DEFAULT_DAEMON_CACHE_RESULTS: bool = false;
+
 /// Qualified native DHT limits and official service policy.
 pub struct Settings {
     pub(super) native: Limits,
+    pub(super) underlays: Underlays,
     pub(super) access: UnixAccess,
     pub(super) options: ServiceOptions,
-    pub(super) resolver: gnunet_resolver_broker::Limits,
     pub(super) shutdown_grace: Duration,
+    pub(crate) cache: cache::Backend,
     revocation: Option<RevocationConfig>,
     group_profile: NativeEndian,
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(b"dht-rust", key)
-        .map(|_| c.get_number(b"dht-rust", key))
-        .transpose()?
+    Ok(c.get_optional_number(b"dht-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn size(c: &Configuration, section: &[u8], key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(section, key)
-        .map(|_| c.get_size(section, key))
-        .transpose()?
+    Ok(c.get_optional_size(section, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Cause> {
     let micros = c
-        .get(b"dht-rust", key)
-        .map(|_| c.get_time(b"dht-rust", key))
-        .transpose()?
+        .get_optional_time(b"dht-rust", key)?
         .unwrap_or(u64::try_from(default.as_micros())?);
     let d = Duration::from_micros(micros);
     if micros == 0 || micros == u64::MAX || std::time::Instant::now().checked_add(d).is_none() {
@@ -52,31 +52,24 @@ fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration
 }
 fn underlays(c: &Configuration) -> Result<Underlays, Cause> {
     let enabled = |section: &[u8], default: bool| {
-        c.get(section, b"ENABLED")
-            .map(|_| c.get_yesno(section, b"ENABLED"))
-            .transpose()
+        c.get_optional_yesno(section, b"ENABLED")
             .map(|v| v.unwrap_or(default))
     };
     let gnunet = enabled(b"dhtu-gnunet", true)?;
     let ip_enabled = enabled(b"dhtu-ip", false)?;
-    if !gnunet && !ip_enabled {
-        return Err("no DHT underlay is enabled".into());
-    }
     let ip = if ip_enabled {
         let defaults = ip::Config::default();
         let network_size = c
-            .get(b"dhtu-ip", b"NSE")
-            .map(|_| c.get_number(b"dhtu-ip", b"NSE"))
-            .transpose()?
-            .unwrap_or(4);
+            .get_optional_number(b"dhtu-ip", b"NSE")?
+            .unwrap_or(defaults.network_size);
         let port = c
-            .get(b"dhtu-ip", b"UDP_PORT")
-            .map(|_| c.get_number(b"dhtu-ip", b"UDP_PORT"))
-            .transpose()?
-            .unwrap_or(6666);
-        let port = u16::try_from(port).map_err(|_| "[dhtu-ip] UDP_PORT must fit16 bits")?;
+            .get_optional_number(b"dhtu-ip", b"UDP_PORT")?
+            .map(u16::try_from)
+            .transpose()
+            .map_err(|_| "[dhtu-ip] UDP_PORT must fit 16 bits")?
+            .unwrap_or(defaults.port);
         let bind = match c.get(b"dht-rust", b"IP_BIND") {
-            Some(v) => Some(std::str::from_utf8(v)?.parse::<std::net::IpAddr>()?),
+            Some(v) => Some(std::str::from_utf8(v)?.parse::<ip::BindAddress>()?),
             None => None,
         };
         Some(ip::Config {
@@ -91,17 +84,31 @@ fn underlays(c: &Configuration) -> Result<Underlays, Cause> {
         }
         None
     };
-    Ok(Underlays { gnunet, ip })
+    match (gnunet, ip) {
+        (true, None) => Ok(Underlays::Gnunet(())),
+        (false, Some(ip)) => Ok(Underlays::Ip(ip)),
+        (true, Some(ip)) => Ok(Underlays::Both { gnunet: (), ip }),
+        (false, None) => Err("no DHT underlay is enabled".into()),
+    }
 }
 impl Settings {
     /// Read official DHT policy and bounded native service settings.
     pub fn read(c: &Configuration) -> Result<Self, Cause> {
+        let cache = cache::Backend::read(c)?;
+        let underlays = underlays(c)?;
         let mut native = Limits {
-            underlays: underlays(c)?,
             pils_profile: gnunet_pils::Profile::configured(c.get(b"PILS", b"PROFILE"), None)?,
             ..Limits::default()
         };
         native.local.clients = number(c, b"MAX_CLIENTS", native.local.clients)?;
+        native.client_output.frames =
+            number(c, b"MAX_CLIENT_OUTPUT_FRAMES", native.client_output.frames)?;
+        native.client_output.bytes = size(
+            c,
+            b"dht-rust",
+            b"MAX_CLIENT_OUTPUT_BYTES",
+            native.client_output.bytes,
+        )?;
         native.local.queries = number(c, b"MAX_QUERIES", native.local.queries)?;
         native.local.monitors = number(c, b"MAX_MONITORS", native.local.monitors)?;
         native.local.cache_records = number(c, b"CACHE_RECORDS", native.local.cache_records)?;
@@ -123,22 +130,16 @@ impl Settings {
             native.network.output_bytes,
         )?;
         native.network.bucket_size = c
-            .get(b"dht", b"BUCKET_SIZE")
-            .map(|_| c.get_number(b"dht", b"BUCKET_SIZE"))
-            .transpose()?
+            .get_optional_number(b"dht", b"BUCKET_SIZE")?
             .map(usize::try_from)
             .transpose()?
-            .unwrap_or(8);
+            .unwrap_or(DEFAULT_DAEMON_BUCKET_SIZE);
         native.network.cache_results = c
-            .get(b"dht", b"CACHE_RESULTS")
-            .map(|_| c.get_yesno(b"dht", b"CACHE_RESULTS"))
-            .transpose()?
-            .unwrap_or(false);
-        native.try_connect = !c
-            .get(b"dht", b"DISABLE_TRY_CONNECT")
-            .map(|_| c.get_yesno(b"dht", b"DISABLE_TRY_CONNECT"))
-            .transpose()?
-            .unwrap_or(false);
+            .get_optional_yesno(b"dht", b"CACHE_RESULTS")?
+            .unwrap_or(DEFAULT_DAEMON_CACHE_RESULTS);
+        native.try_connect = c
+            .get_optional_yesno(b"dht", b"DISABLE_TRY_CONNECT")?
+            .map_or(native.try_connect, |disabled| !disabled);
         native.native_sends = number(c, b"MAX_NATIVE_SENDS", native.native_sends)?;
         native.initial = duration(c, b"INITIAL_LIFETIME", native.initial)?;
         native.source_lifetime = duration(c, b"SOURCE_LIFETIME", native.source_lifetime)?;
@@ -160,9 +161,7 @@ impl Settings {
             Some(_) => return Err("DHT BLOCK_NATIVE_BYTE_ORDER must be little or big".into()),
         };
         let yes = |key: &[u8]| {
-            c.get(b"dht", key)
-                .map(|_| c.get_yesno(b"dht", key))
-                .transpose()
+            c.get_optional_yesno(b"dht", key)
                 .map(|v| v.unwrap_or(false))
         };
         let revocation = match (
@@ -180,16 +179,16 @@ impl Settings {
                 );
             }
         };
-        let resolver = gnunet_resolver_broker::Limits::default();
         Ok(Self {
             native,
+            underlays,
             access: UnixAccess {
                 match_uid: yes(b"UNIX_MATCH_UID")?,
                 match_gid: yes(b"UNIX_MATCH_GID")?,
             },
             options: service_options(c, b"dht", ShutdownMode::Immediate)?,
-            resolver,
             shutdown_grace: duration(c, b"SHUTDOWN_GRACE", Duration::from_secs(30))?,
+            cache,
             revocation,
             group_profile,
         })
@@ -224,5 +223,30 @@ impl Settings {
             group_profile: self.group_profile,
             hello_profile: self.native.pils_profile.hello(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gnunet_types::Error;
+    use gnunet_wire::official::MAX_MESSAGE_SIZE;
+
+    #[test]
+    fn local_output_budget_keeps_the_official_frame_limit() -> Result<(), Cause> {
+        let mut config = Configuration::default();
+        config.set_value(b"dht-rust", b"MAX_CLIENT_OUTPUT_FRAMES", Some(b"3"))?;
+        config.set_value(b"dht-rust", b"MAX_CLIENT_OUTPUT_BYTES", Some(b"64 KiB"))?;
+        let framing = Settings::read(&config)?.native.client_framing()?;
+        assert_eq!(framing.ordinary.frames, 3);
+        assert_eq!(framing.ordinary.bytes, 64 * 1024);
+        assert_eq!(framing.frame_bytes, MAX_MESSAGE_SIZE);
+
+        config.set_value(b"dht-rust", b"MAX_CLIENT_OUTPUT_BYTES", Some(b"63 KiB"))?;
+        assert!(matches!(
+            Settings::read(&config)?.native.client_framing(),
+            Err(Error::Capacity)
+        ));
+        Ok(())
     }
 }

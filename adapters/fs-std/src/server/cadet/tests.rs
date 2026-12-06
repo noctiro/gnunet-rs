@@ -1,8 +1,4 @@
 //! Focused real Unix IPC fixtures, not official C or peer interoperability.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert actual native write prefixes, source retirement and retained positive ownership"
-)]
 use super::*;
 use gnunet_cadet_host::{
     ChannelSlot, EndpointSource, Instance, Limits as NativeLimits, PortSlot, TransmitKind,

@@ -49,10 +49,8 @@ async fn run() -> Result<(), Failure> {
     };
     let mut server = Server::<_, 1>::new(
         &mut domain,
-        &mut cadet_domain,
+        crate::server::CadetStorage::new(&mut cadet_domain, &mut ports, &mut channels),
         &mut pils_domain,
-        &mut ports,
-        &mut channels,
         core::Limits::default(),
         limits,
         Ports {

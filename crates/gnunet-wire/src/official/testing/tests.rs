@@ -1,10 +1,6 @@
 use super::*;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare exact interoperability fixtures after fallible encoding"
-)]
 fn official_helper_messages_round_trip() -> Result<(), Error> {
     let keys = [[0xa5; 32], [0x5a; 32]];
     let init = ToHelper::Init(Init::new(&keys, c"[BACKBONE]\nCARRIERS=0")?);

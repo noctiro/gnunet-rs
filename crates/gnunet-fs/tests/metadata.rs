@@ -1,8 +1,4 @@
 //! Metadata framing/selection tests; actual zlib composition is in fs-codec.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify wire boundaries and rejection ownership"
-)]
 use gnunet_fs::metadata::{
     self as md, CodecError, Decoded, EntryIssue, Error, Format, Inclusion, Inflater, Item, Limits,
     Mode, Options, Progress, Recovery,
@@ -339,6 +335,46 @@ fn plans_are_atomic_and_partial_reports_preserve_only_selected_values() -> Resul
         ),
         Err(Error::Capacity)
     ));
+    Ok(())
+}
+
+#[test]
+fn direct_uncompressed_output_writes_only_the_selected_candidate() -> Result<(), Error> {
+    let items = [
+        value(1, Format::Binary, &[1; 128]),
+        value(2, Format::Binary, &[2; 32]),
+        value(3, Format::Utf8, b"small\0"),
+    ];
+    let options = Options {
+        inclusion: Inclusion::Partial,
+        max_output_bytes: 38,
+        max_trials: 2,
+        ..Options::default()
+    };
+    let mut output = [0x55; 256];
+    let mut order = [0; 3];
+    assert_eq!(
+        md::write_uncompressed(&items, &mut order, &mut output, Limits::default(), options),
+        Err(Error::Work),
+    );
+    assert_eq!(output, [0x55; 256]);
+
+    let report = md::write_uncompressed(
+        &items,
+        &mut order,
+        &mut output,
+        Limits::default(),
+        Options {
+            max_trials: 3,
+            ..options
+        },
+    )?;
+    assert_eq!(report.trials, 3);
+    assert_eq!(report.omitted_entries, 2);
+    let expected = encode(&items[2..])?;
+    assert_eq!(report.wire_bytes, expected.len());
+    assert_eq!(&output[..report.wire_bytes], expected.as_slice());
+    assert!(output[report.wire_bytes..].iter().all(|&byte| byte == 0x55));
     Ok(())
 }
 

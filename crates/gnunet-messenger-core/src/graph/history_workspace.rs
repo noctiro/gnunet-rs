@@ -269,10 +269,6 @@ impl Walk<'_> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions check the fallible history workspace lifecycle"
-    )]
 
     use super::*;
 

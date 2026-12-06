@@ -39,6 +39,8 @@ pub const BACKWARD: u16 = 2;
 /// Official combined resolution bits.
 pub const BOTH: u16 = FORWARD | BACKWARD;
 
+const RESULT_PREFIX: usize = 20;
+
 fn be16(input: &[u8], at: usize) -> Result<u16, Error> {
     let v = input.get(at..at + 2).ok_or(Error::Truncated)?;
     Ok(u16::from_be_bytes([v[0], v[1]]))
@@ -148,7 +150,7 @@ pub struct Delegate<'a> {
     /// Optional subject role bytes, excluding its terminating NUL.
     pub subject_attribute: Option<&'a [u8]>,
 }
-impl Delegate<'_> {
+impl<'a> Delegate<'a> {
     fn validate(self) -> Result<(), Error> {
         if be32(self.signature, 0)? != self.issuer.kind() {
             return Err(Error::InvalidInput);
@@ -159,8 +161,9 @@ impl Delegate<'_> {
         }
         Ok(())
     }
-    /// Canonical singular GNS DEL size, including every signed terminator.
-    pub fn record_len(self) -> Result<usize, Error> {
+    /// Prepare the canonical singular GNS DEL representation, including every
+    /// signed terminator. Construction does not authenticate the signature.
+    pub fn canonical(self) -> Result<CanonicalDelegate<'a>, Error> {
         self.validate()?;
         let n = add(DELEGATE_PREFIX, add(self.issuer_attribute.len(), 1)?)?;
         let n = if let Some(attr) = self.subject_attribute {
@@ -169,39 +172,35 @@ impl Delegate<'_> {
             n
         };
         u32::try_from(n - SIGNATURE_BYTES).map_err(|_| Error::TooLarge)?;
-        Ok(n)
+        Ok(CanonicalDelegate {
+            value: self,
+            len: n,
+        })
+    }
+    /// Canonical singular GNS DEL size, including every signed terminator.
+    pub fn record_len(self) -> Result<usize, Error> {
+        Ok(self.canonical()?.encoded_len())
     }
     /// Encode canonical singular DEL bytes. The signature itself is not produced
     /// or verified here. All errors precede any modification of caller storage.
     pub fn encode_record(self, out: &mut [u8]) -> Result<usize, Error> {
-        let n = self.record_len()?;
-        if out.len() < n {
-            return Err(Error::Capacity);
-        }
-        self.fixed(
-            out,
-            self.issuer_attribute.len() + 1,
-            self.subject_attribute.map_or(0, |a| a.len() + 1),
-            n - SIGNATURE_BYTES,
-        );
-        let end = DELEGATE_PREFIX + self.issuer_attribute.len();
-        out[DELEGATE_PREFIX..end].copy_from_slice(self.issuer_attribute);
-        out[end] = 0;
-        if let Some(attr) = self.subject_attribute {
-            out[end + 1..n - 1].copy_from_slice(attr);
-            out[n - 1] = 0;
-        }
-        Ok(n)
+        self.canonical()?.encode(out)
     }
-    fn fixed(self, out: &mut [u8], issuer_len: usize, subject_len: usize, purpose_size: usize) {
-        out[..68].copy_from_slice(self.signature);
-        out[68..72].copy_from_slice(&(purpose_size as u32).to_be_bytes());
-        out[72..76].copy_from_slice(&DELEGATE_PURPOSE.to_be_bytes());
-        out[76..112].copy_from_slice(self.issuer.bytes());
-        out[112..148].copy_from_slice(self.subject.bytes());
-        out[148..156].copy_from_slice(&self.expiration_us.to_be_bytes());
-        out[156..160].copy_from_slice(&(issuer_len as u32).to_be_bytes());
-        out[160..164].copy_from_slice(&(subject_len as u32).to_be_bytes());
+    fn signed_prefix(
+        self,
+        issuer_len: usize,
+        subject_len: usize,
+        purpose_size: usize,
+    ) -> [u8; SIGNED_PREFIX] {
+        let mut prefix = [0; SIGNED_PREFIX];
+        prefix[..4].copy_from_slice(&(purpose_size as u32).to_be_bytes());
+        prefix[4..8].copy_from_slice(&DELEGATE_PURPOSE.to_be_bytes());
+        prefix[8..44].copy_from_slice(self.issuer.bytes());
+        prefix[44..80].copy_from_slice(self.subject.bytes());
+        prefix[80..88].copy_from_slice(&self.expiration_us.to_be_bytes());
+        prefix[88..92].copy_from_slice(&(issuer_len as u32).to_be_bytes());
+        prefix[92..].copy_from_slice(&(subject_len as u32).to_be_bytes());
+        prefix
     }
     /// C plural IPC leaf size. A subject role cannot be transported by that C
     /// serializer and is rejected instead of being silently removed.
@@ -225,13 +224,62 @@ impl Delegate<'_> {
         if out.len() < n {
             return Err(Error::Capacity);
         }
-        self.fixed(out, n - DELEGATE_PREFIX, 0, n - SIGNATURE_BYTES);
+        out[..SIGNATURE_BYTES].copy_from_slice(self.signature);
+        out[SIGNATURE_BYTES..DELEGATE_PREFIX].copy_from_slice(&self.signed_prefix(
+            n - DELEGATE_PREFIX,
+            0,
+            n - SIGNATURE_BYTES,
+        ));
         let end = DELEGATE_PREFIX + self.issuer_attribute.len();
         out[DELEGATE_PREFIX..end].copy_from_slice(self.issuer_attribute);
         if terminating_nul {
             out[end] = 0;
         }
         Ok(n)
+    }
+}
+
+/// A delegate prepared for the canonical singular GNS DEL format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CanonicalDelegate<'a> {
+    value: Delegate<'a>,
+    len: usize,
+}
+impl CanonicalDelegate<'_> {
+    /// Complete canonical record size, including the typed signature.
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        self.len
+    }
+    /// Visit the canonical signed bytes in order. Attributes remain borrowed;
+    /// only the fixed prefix is reconstructed for the duration of the call.
+    pub fn with_signed_parts<T>(self, use_parts: impl FnOnce(&[&[u8]]) -> T) -> T {
+        let value = self.value;
+        let prefix = value.signed_prefix(
+            value.issuer_attribute.len() + 1,
+            value.subject_attribute.map_or(0, |a| a.len() + 1),
+            self.len - SIGNATURE_BYTES,
+        );
+        if let Some(subject) = value.subject_attribute {
+            use_parts(&[&prefix, value.issuer_attribute, b"\0", subject, b"\0"])
+        } else {
+            use_parts(&[&prefix, value.issuer_attribute, b"\0"])
+        }
+    }
+    /// Encode the prepared record. Insufficient capacity leaves output intact.
+    pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
+        let out = out.get_mut(..self.len).ok_or(Error::Capacity)?;
+        let (signature, tail) = out.split_at_mut(SIGNATURE_BYTES);
+        signature.copy_from_slice(self.value.signature);
+        self.with_signed_parts(|parts| {
+            let mut tail = tail;
+            for part in parts {
+                let (next, rest) = tail.split_at_mut(part.len());
+                next.copy_from_slice(part);
+                tail = rest;
+            }
+        });
+        Ok(self.len)
     }
 }
 
@@ -466,11 +514,24 @@ pub struct Chains<'a> {
 impl<'a> Chains<'a> {
     /// Validate a complete chain sequence and its count.
     pub fn new(bytes: &'a [u8], count: u32) -> Result<Self, Error> {
-        let (used, rest) = split_chains(bytes, count)?;
+        let (chains, rest) = Self::split_prefix(bytes, count)?;
         if !rest.is_empty() {
             return Err(Error::Malformed);
         }
-        Ok(Self { bytes: used, count })
+        Ok(chains)
+    }
+
+    fn split_prefix(mut input: &'a [u8], count: u32) -> Result<(Self, &'a [u8]), Error> {
+        if usize::try_from(count).map_err(|_| Error::TooLarge)? > input.len() / CHAIN_PREFIX {
+            return Err(Error::Truncated);
+        }
+        let original = input;
+        for _ in 0..count {
+            let (_, n) = chain(input)?;
+            input = &input[n..];
+        }
+        let bytes = &original[..original.len() - input.len()];
+        Ok((Self { bytes, count }, input))
     }
     /// Exact original serialized bytes.
     #[must_use]
@@ -490,17 +551,6 @@ impl<'a> Chains<'a> {
             left: self.count,
         }
     }
-}
-fn split_chains(mut input: &[u8], count: u32) -> Result<(&[u8], &[u8]), Error> {
-    if usize::try_from(count).map_err(|_| Error::TooLarge)? > input.len() / CHAIN_PREFIX {
-        return Err(Error::Truncated);
-    }
-    let original = input;
-    for _ in 0..count {
-        let (_, n) = chain(input)?;
-        input = &input[n..];
-    }
-    Ok((&original[..original.len() - input.len()], input))
 }
 /// No-allocation iterator over validated chain entries.
 pub struct ChainIter<'a> {
@@ -653,6 +703,69 @@ impl<'a> Request<'a> {
     }
 }
 
+/// Checked extent and fixed fields of an ABD result frame. Use the returned
+/// body slice to encode the declared chain entries followed by the delegates.
+#[derive(Clone, Copy, Debug)]
+pub struct ResultPrefix {
+    header: MessageHeader,
+    id: u32,
+    found: u32,
+    chains: u32,
+    delegates: u32,
+}
+
+impl ResultPrefix {
+    fn header(kind: MessageType, payload_len: usize) -> Result<MessageHeader, Error> {
+        if !matches!(kind, mt::ABD_VERIFY_RESULT | mt::ABD_COLLECT_RESULT) {
+            return Err(Error::InvalidInput);
+        }
+        MessageHeader::from_total_size(kind, add(RESULT_PREFIX, payload_len)?)
+    }
+
+    /// Plan a result with the encoded size of its two entry sequences.
+    ///
+    /// # Errors
+    /// Rejects unsupported result kinds and sizes outside the wire envelope.
+    pub fn new(
+        kind: MessageType,
+        id: u32,
+        found: u32,
+        chains: u32,
+        delegates: u32,
+        payload_len: usize,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            header: Self::header(kind, payload_len)?,
+            id,
+            found,
+            chains,
+            delegates,
+        })
+    }
+
+    /// Size of the complete frame with both entry sequences.
+    #[must_use]
+    pub const fn frame_len(self) -> usize {
+        self.header.size()
+    }
+
+    /// Write the fixed fields and lend the exact remaining frame body. The
+    /// caller must encode the declared entries before sending the frame.
+    ///
+    /// # Errors
+    /// Returns `Capacity` without writing if the output cannot fit the frame.
+    pub fn encode(self, out: &mut [u8]) -> Result<&mut [u8], Error> {
+        let frame = out.get_mut(..self.frame_len()).ok_or(Error::Capacity)?;
+        let (fixed, payload) = frame.split_at_mut(RESULT_PREFIX);
+        self.header.encode(fixed)?;
+        fixed[4..8].copy_from_slice(&self.id.to_be_bytes());
+        fixed[8..12].copy_from_slice(&self.found.to_be_bytes());
+        fixed[12..16].copy_from_slice(&self.chains.to_be_bytes());
+        fixed[16..RESULT_PREFIX].copy_from_slice(&self.delegates.to_be_bytes());
+        Ok(payload)
+    }
+}
+
 /// Official terminal and intermediate responses; these carry service claims.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Response<'a> {
@@ -686,13 +799,13 @@ impl<'a> Response<'a> {
         let kind = Frame::decode(input)?.header().message_type();
         match kind {
             mt::ABD_VERIFY_RESULT | mt::ABD_COLLECT_RESULT => {
-                input.get(..20).ok_or(Error::Truncated)?;
-                let (edges, tail) = split_chains(&input[20..], be32(input, 12)?)?;
+                let payload = input.get(RESULT_PREFIX..).ok_or(Error::Truncated)?;
+                let (chain, tail) = Chains::split_prefix(payload, be32(input, 12)?)?;
                 Ok(Self::Result {
                     kind,
                     id: be32(input, 4)?,
                     found: be32(input, 8)?,
-                    chain: Chains::new(edges, be32(input, 12)?)?,
+                    chain,
                     delegates: Delegates::new(tail, be32(input, 16)?)?,
                 })
             }
@@ -716,59 +829,54 @@ impl<'a> Response<'a> {
     }
     /// Complete frame size, rejecting unsupported result kinds before writing.
     pub fn encoded_len(self) -> Result<usize, Error> {
-        let (kind, n) = match self {
+        match self {
             Self::Result {
                 kind,
                 chain,
                 delegates,
                 ..
-            } => {
-                if kind != mt::ABD_VERIFY_RESULT && kind != mt::ABD_COLLECT_RESULT {
-                    return Err(Error::InvalidInput);
-                }
-                (
-                    kind,
-                    add(20, add(chain.bytes.len(), delegates.bytes.len())?)?,
-                )
-            }
-            Self::Intermediate { edge, .. } => {
-                (mt::ABD_INTERMEDIATE_RESULT, add(14, edge.encoded_len()?)?)
-            }
-        };
-        MessageHeader::from_total_size(kind, n)?;
-        Ok(n)
+            } => ResultPrefix::header(kind, add(chain.bytes.len(), delegates.bytes.len())?)
+                .map(MessageHeader::size),
+            Self::Intermediate { edge, .. } => MessageHeader::from_total_size(
+                mt::ABD_INTERMEDIATE_RESULT,
+                add(14, edge.encoded_len()?)?,
+            )
+            .map(MessageHeader::size),
+        }
     }
     /// Encode the exact response. It provides no local signature or proof verification.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
-        let n = self.encoded_len()?;
-        let kind = match self {
-            Self::Result { kind, .. } => kind,
-            Self::Intermediate { .. } => mt::ABD_INTERMEDIATE_RESULT,
-        };
-        begin(out, kind, n)?;
         match self {
             Self::Result {
+                kind,
                 id,
                 found,
                 chain,
                 delegates,
-                ..
             } => {
-                out[4..8].copy_from_slice(&id.to_be_bytes());
-                out[8..12].copy_from_slice(&found.to_be_bytes());
-                out[12..16].copy_from_slice(&chain.count.to_be_bytes());
-                out[16..20].copy_from_slice(&delegates.count.to_be_bytes());
-                out[20..20 + chain.bytes.len()].copy_from_slice(chain.bytes);
-                out[20 + chain.bytes.len()..n].copy_from_slice(delegates.bytes);
+                let prefix = ResultPrefix::new(
+                    kind,
+                    id,
+                    found,
+                    chain.count,
+                    delegates.count,
+                    add(chain.bytes.len(), delegates.bytes.len())?,
+                )?;
+                let (edges, leaves) = prefix.encode(out)?.split_at_mut(chain.bytes.len());
+                edges.copy_from_slice(chain.bytes);
+                leaves.copy_from_slice(delegates.bytes);
+                Ok(prefix.frame_len())
             }
             Self::Intermediate { id, backward, edge } => {
+                let n = self.encoded_len()?;
+                begin(out, mt::ABD_INTERMEDIATE_RESULT, n)?;
                 out[4..8].copy_from_slice(&id.to_be_bytes());
                 out[8..10].copy_from_slice(&backward.to_be_bytes());
                 out[10..14].copy_from_slice(&((n - 14) as u32).to_be_bytes());
                 edge.encode(&mut out[14..n])?;
+                Ok(n)
             }
         }
-        Ok(n)
     }
 }
 

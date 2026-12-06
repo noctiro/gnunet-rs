@@ -7,10 +7,6 @@ use gnunet_rest::{
 };
 use gnunet_types::Error;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Public framing/contract assertions with fallible setup"
-)]
 fn original_http_prefix_chunks_routes_and_contracts() -> Result<(), Error> {
     let complete=b"POST /identity HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n7;note=\"ok\"\r\n{\"name\"\r\n8\r\n:\"demo\"}\r\n0\r\nX-Diagnostic: public\r\n\r\nGET /copying HTTP/1.1\r\nHost: localhost\r\n\r\n";
     let limits = Limits::default();
@@ -81,10 +77,6 @@ fn original_http_prefix_chunks_routes_and_contracts() -> Result<(), Error> {
 
 /// Public nonsecret static request bytes only; no native HTTP actor or backend.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure original-header/body/expectation assertions use fallible parser setup"
-)]
 fn expect_head_and_body_share_original_framing() -> Result<(), Error> {
     use gnunet_rest::http::{Expectation, RequestHead};
     let limits = Limits::default();

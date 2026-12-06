@@ -4,13 +4,15 @@
 //! AuthPsk are declared there but rejected. Elligator0x0022 has distinct typed
 //! setup operations; the context schedule retains GNUnet's fixed0x0020 suite. The stored exporter secret is borrowable as an opaque PRK, matching
 //! the public C context field. No absent RFC Export operation is invented.
+#[cfg(feature = "elligator")]
+use crate::elligator;
 use crate::{
     Prk,
     aead::{self, Payload},
-    elligator, exchange, hkdf_extract,
+    exchange, hkdf_extract,
 };
-use gnunet_crypto::{Entropy, HkdfSha256};
-use gnunet_types::Error;
+use gnunet_hash::HkdfSha256;
+use gnunet_types::{Entropy, Error};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Official authenticated-encryption tag length.
@@ -130,6 +132,7 @@ impl<'a> Parameters<'a> {
     }
     /// Official Elligator0x0022 Base inputs, for the representative setup API.
     #[must_use]
+    #[cfg(feature = "elligator")]
     pub const fn base_elligator(info: &'a [u8]) -> Self {
         Self {
             kem: Kem::X25519Elligator,
@@ -257,6 +260,7 @@ pub fn receiver_setup(
 /// encapsulation is a Representative, never an ordinary X25519 public-key alias.
 /// GNUnet uses KEM0022 labels but retains HPKE0020 for the context schedule.
 /// Auth modes remain unsupported; no raw shared-secret/context import is exposed.
+#[cfg(feature = "elligator")]
 pub fn sender_setup2_elligator(
     ephemeral: &elligator::Secret,
     tweak: u8,
@@ -270,6 +274,7 @@ pub fn sender_setup2_elligator(
 /// Explicit-entropy0x0022 Base/PSK setup with bounded rejection attempts.
 /// Parameter/length refusal precedes every entropy call. The existing KEM owns
 /// the exact tweak/scalar draw order, representability checks and secret erasure.
+#[cfg(feature = "elligator")]
 pub fn sender_setup2_elligator_random(
     recipient: exchange::EcdhePublic,
     parameters: &Parameters<'_>,
@@ -284,6 +289,7 @@ pub fn sender_setup2_elligator_random(
 /// Base/PSK and schedule lengths are checked before actual KEM decoding/DH.
 /// The same GNUnet HPKE0020 context schedule is used; low-order DH fails through
 /// the existing KEM without manufacturing a context or changing caller storage.
+#[cfg(feature = "elligator")]
 pub fn receiver_setup2_elligator(
     encapsulation: elligator::Representative,
     recipient: &exchange::EcdheSecret,
@@ -443,6 +449,13 @@ pub struct OneshotLengths {
     /// Exactly the length the C one-shot seal reports (ciphertext+tag only).
     pub c_reported_ciphertext_len: usize,
 }
+
+fn oneshot_length(plaintext_len: usize) -> Result<usize, Error> {
+    plaintext_len
+        .checked_add(ONESHOT_OVERHEAD)
+        .ok_or(Error::Overflow)
+}
+
 /// Deterministic Base one-shot composition using an explicit ephemeral owner.
 /// C exposes the same composition through setup2 plus seal.
 pub fn seal_oneshot_with_ephemeral(
@@ -453,10 +466,7 @@ pub fn seal_oneshot_with_ephemeral(
     plaintext: &[u8],
     out: &mut [u8],
 ) -> Result<OneshotLengths, Error> {
-    let cipher_len = seal_length(plaintext.len())?;
-    let total = cipher_len
-        .checked_add(ENCAPSULATION_BYTES)
-        .ok_or(Error::Overflow)?;
+    let total = oneshot_length(plaintext.len())?;
     if out.len() < total {
         return Err(Error::Capacity);
     }
@@ -478,15 +488,48 @@ pub fn seal_oneshot(
     out: &mut [u8],
     entropy: &mut impl Entropy,
 ) -> Result<OneshotLengths, Error> {
-    let total = seal_length(plaintext.len())?
-        .checked_add(ENCAPSULATION_BYTES)
-        .ok_or(Error::Overflow)?;
+    let total = oneshot_length(plaintext.len())?;
     if out.len() < total {
         return Err(Error::Capacity);
     }
     let ephemeral = exchange::EcdheSecret::generate(entropy)?;
     seal_oneshot_with_ephemeral(recipient, &ephemeral, info, aad, plaintext, out)
 }
+
+/// Seal the original plaintext starting at byte [`ENCAPSULATION_BYTES`] in
+/// place, using Base mode and one 32-byte entropy draw. On success, the
+/// encapsulation and tag surround the ciphertext; spare capacity stays put.
+/// On error, erase any bytes present in the designated plaintext range.
+pub fn seal_oneshot_in_place(
+    recipient: exchange::EcdhePublic,
+    info: &[u8],
+    aad: &[u8],
+    bytes: &mut [u8],
+    plaintext_len: usize,
+    entropy: &mut impl Entropy,
+) -> Result<OneshotLengths, Error> {
+    let result = (|| {
+        let total = oneshot_length(plaintext_len)?;
+        let output = bytes.get_mut(..total).ok_or(Error::Capacity)?;
+        let (encapsulation, payload) = output.split_at_mut(ENCAPSULATION_BYTES);
+        aead::preflight(plaintext_len, aad.len())?;
+        let (enc, mut context) = sender_setup(recipient, info, entropy)?;
+        let written = context.seal_in_place(aad, payload, plaintext_len)?;
+        encapsulation.copy_from_slice(enc.as_bytes());
+        Ok(OneshotLengths {
+            total_written: total,
+            c_reported_ciphertext_len: written,
+        })
+    })();
+    if result.is_err()
+        && let Some(payload) = bytes.get_mut(ENCAPSULATION_BYTES..)
+    {
+        let present = payload.len().min(plaintext_len);
+        payload[..present].zeroize();
+    }
+    result
+}
+
 /// Official one-shot open, with explicit refusal of short enc/tag framing
 /// before any access. C's underflowing short-input path is not exercised.
 pub fn open_oneshot(

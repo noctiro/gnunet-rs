@@ -27,9 +27,9 @@ impl sealed::Sealed for super::LocalDatagram {}
 impl StableFd for super::LocalDatagram {}
 
 #[cfg(all(feature = "socket-io", any(target_os = "macos", target_os = "freebsd")))]
-impl sealed::Sealed for crate::pf_scope::Monitor {}
+impl sealed::Sealed for super::route_notifications::Monitor {}
 #[cfg(all(feature = "socket-io", any(target_os = "macos", target_os = "freebsd")))]
-impl StableFd for crate::pf_scope::Monitor {}
+impl StableFd for super::route_notifications::Monitor {}
 
 #[cfg(target_os = "linux")]
 impl sealed::Sealed for crate::transparent_dns::Listener {}

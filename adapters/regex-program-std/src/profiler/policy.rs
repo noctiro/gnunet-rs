@@ -41,11 +41,9 @@ impl Policy {
             })
             .ok_or_else(|| invalid("TESTBED PEERID has no entry in REGEXPROFILER POLICY_DIR"))??;
         let compression = u16::try_from(config.get_number(SECTION, b"MAX_PATH_COMPRESSION")?)?;
-        let maximum_delay = if config.get(SECTION, b"REANNOUNCE_PERIOD_MAX").is_some() {
-            config.get_time(SECTION, b"REANNOUNCE_PERIOD_MAX")?
-        } else {
-            600_000_000
-        };
+        let maximum_delay = config
+            .get_optional_time(SECTION, b"REANNOUNCE_PERIOD_MAX")?
+            .unwrap_or(600_000_000);
         let maximum_delay = u32::try_from(maximum_delay)
             .ok()
             .and_then(NonZeroU32::new)
@@ -234,10 +232,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare composed official policy bytes"
-    )]
     fn composes_only_the_hexadecimal_prefix_language() -> Result<(), Failure> {
         let expected = [b"GNVPN(10(0|1)|20F)".as_slice(), SUFFIX].concat();
         assert_eq!(

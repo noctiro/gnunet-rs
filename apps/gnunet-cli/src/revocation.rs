@@ -4,12 +4,12 @@
 mod standalone;
 use gnunet::{
     clients::{identity, revocation as native},
-    crypto::{EddsaPrivateKey, gns::PkeySecret},
     gnsrecord::ZoneKey,
     revocation::{
         self as pure, Certificate, Check, Miner, MiningProgress, Proof, RevocationConfig, pow,
     },
 };
+use gnunet_crypto::{EddsaPrivateKey, gns::PkeySecret};
 use native::clock::{RuntimeClock, SystemClock};
 #[cfg(any(unix, windows))]
 pub(super) use standalone::run as run_standalone;

@@ -8,7 +8,10 @@ RuntimeClock and retained Framed transport. The primary source is pinned commit
 
 ## Registration
 
-Each `Announcement` or `Search` retains one immutable registration intent. `new` validates/encodes and reserves clock ownership; it opens no socket. `drive` selects a Unix/TCP endpoint through the supplied EndpointSource. Actual
+Each `Announcement` or `Search` encodes its registration once. The logical job
+and current send queue share those immutable bytes, with a separate write cursor
+for each connection. `new` opens no socket; `drive` selects a Unix/TCP endpoint
+through the supplied EndpointSource. Actual
 EOF/native IO loss physically detaches the old MQ before `SourceLost` reports
 its original epoch, typed cause and zero/prefix/whole write exposure. The same
 logical job then reconnects and registers the complete unchanged request on a
@@ -32,11 +35,13 @@ Framed TX queue, before any native first write. `Submitted` is a whole
 local write only. Announcements have no wire ACK; searches have no RID or DONE. A source loss, timeout, empty path or zero results never means a completed search. Neither local write nor an RESULT proves a DHT operation, peer reachability,
 expression correctness or continuing provider availability.
 
-`Search::result` borrows the one complete retained RESULT frame. Both GET/PUT
-identity paths are checked by the shared official codec. `release_result` consumes
-that frame without an ACK. `take_result` performs one combined-path allocation
-and copy, preserving original job, epoch, ordinal and observed-at read-turn
-sample; failed allocation leaves RX intact. Retained input applies backpressure. Caller-owned historical results never become fresh after another search starts. No unbounded internal result queue or automatic deduplication is present.
+`Search::result` borrows the one complete retained RESULT frame. The shared
+codec checks both GET/PUT paths before the result becomes ready. `release_result`
+consumes that frame without an ACK. `take_result` moves suitable large receive
+allocations and otherwise copies only the paths so the receive cache can be
+reused. It preserves the original job, epoch, ordinal and observation time.
+Allocation failure leaves the result ready. Retained input applies backpressure;
+the client does not queue or deduplicate results.
 
 ## Deadlines
 
@@ -65,8 +70,8 @@ original native owner without calling user code.
 
 ## Limits
 
-Default logical resources per handle: one immutable registration frame and one
-frame of at most65535 bytes each for RX/TX, one result slot, one CLIENT attempt,
+Default logical resources per handle: one immutable registration frame shared
+with TX, one RX frame of at most 65,535 bytes, one result slot, one CLIENT attempt,
 at most two clock
 subscriptions while a Deadline is registered, and syscall quanta <=65535 bytes. `frame_bytes`, `path_entries`, syscall quantum and suffix grace are explicit. RX/TX buffers retain the shared framing zeroization behavior. The caller's
 explicit owned-result copies and shared Resolver limits are separate resources.

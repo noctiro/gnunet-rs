@@ -1,8 +1,10 @@
-//! Bounded bottom-up share-tree trimming for the official metadata preview.
+//! Bounded bottom-up share-tree trimming for publication and metadata previews.
 use super::{
     Budget, Control, Error, ExtractedObject, InspectionEvent, InspectionFailure, InspectionReport,
-    Limits, ManualMetadata, MetadataSettings, Policy, Progress, Value, copy, decoded,
-    encode_values, inspect_observed, md,
+    Limits, ManualMetadata, MetadataSettings, Policy, Progress, Value, Values, copy, decoded,
+    encode_values,
+    inspect::{InspectionInput, inspect_bound},
+    md,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -17,6 +19,7 @@ struct Links {
 }
 
 struct Node {
+    stamp: crate::input_tree::Stamp,
     object: ExtractedObject,
     links: Links,
 }
@@ -27,15 +30,34 @@ struct Tree {
     budget: Budget,
 }
 
+/// Grow within the remaining byte budget and charge the capacity that stays
+/// live, including empty slots. Both tree vectors hold nonzero-sized elements.
+fn reserve_tree_slot<T>(slots: &mut Vec<T>, budget: &mut Budget) -> Result<(), Error> {
+    if slots.len() < slots.capacity() {
+        return Ok(());
+    }
+    let before = slots.capacity();
+    let available = budget.limit.saturating_sub(budget.used) / size_of::<T>();
+    let growth = before.max(1).min(available);
+    if growth == 0 {
+        return Err(Error::Limit);
+    }
+    slots.try_reserve_exact(growth).map_err(|_| Error::Limit)?;
+    budget.add(
+        (slots.capacity() - before)
+            .checked_mul(size_of::<T>())
+            .ok_or(Error::Limit)?,
+    )
+}
+
 impl Tree {
-    fn push(&mut self, object: ExtractedObject) -> Result<(), Error> {
-        let extra = size_of::<Node>() - size_of::<ExtractedObject>();
-        let owned = object
-            .retained_bytes()?
-            .checked_add(extra)
-            .ok_or(Error::Limit)?;
-        self.budget.add(owned)?;
-        self.nodes.try_reserve(1).map_err(|_| Error::Limit)?;
+    fn push(
+        &mut self,
+        object: ExtractedObject,
+        stamp: crate::input_tree::Stamp,
+    ) -> Result<(), Error> {
+        self.budget.add(object.heap_bytes()?)?;
+        reserve_tree_slot(&mut self.nodes, &mut self.budget)?;
         let index = self.nodes.len();
         let mut links = Links::default();
         if let Some(parent) = object.relative.parent() {
@@ -52,10 +74,14 @@ impl Tree {
             return Err(Error::Binding);
         }
         if object.directory {
-            self.parents.try_reserve(1).map_err(|_| Error::Limit)?;
+            reserve_tree_slot(&mut self.parents, &mut self.budget)?;
             self.parents.push(index);
         }
-        self.nodes.push(Node { object, links });
+        self.nodes.push(Node {
+            object,
+            stamp,
+            links,
+        });
         Ok(())
     }
 
@@ -92,11 +118,11 @@ impl Tree {
                 let moved = collect(children, policy, &mut workspace, control)?;
                 self.budget.replace(moved.released_keyword_bytes, 0)?;
                 for item in moved.metadata {
-                    insert(&mut values, item, policy)?;
+                    values.insert(item)?;
                 }
                 current.object.keywords = moved.keywords;
             }
-            current.object.metadata = encode_values(&values, policy)?;
+            current.object.metadata = encode_values(values.items(), policy)?;
             self.budget
                 .replace(previous, current.object.retained_bytes()?)?;
         }
@@ -199,7 +225,7 @@ fn collect(
                 + item.mime.map_or(0, <[u8]>::len),
         )?;
         copied.try_reserve(1).map_err(|_| Error::Limit)?;
-        copied.push(owned(item)?);
+        copied.push(Value::copy(item)?);
     }
     for keyword in keywords.promoted(threshold) {
         if moved.len() >= policy.max_keywords {
@@ -260,49 +286,18 @@ fn collect(
     })
 }
 
-fn owned(item: md::Item<'_>) -> Result<Value, Error> {
-    Ok(Value {
-        kind: item.kind,
-        format: item.format,
-        data: copy(item.data)?,
-        mime: item.mime.map(copy).transpose()?,
-        plugin: item.plugin.map(copy).transpose()?,
-    })
-}
-
-fn insert(values: &mut Vec<Value>, value: Value, policy: Policy) -> Result<(), Error> {
-    if let Some(existing) = values
-        .iter_mut()
-        .find(|item| item.kind == value.kind && item.data == value.data)
-    {
-        if existing.mime.is_none() {
-            existing.mime = value.mime;
-        }
-        if existing.format == md::Format::CString && value.format == md::Format::Utf8 {
-            existing.format = md::Format::Utf8;
-        }
-        return Ok(());
-    }
-    if values.len() >= policy.max_metadata_items {
-        return Err(Error::Limit);
-    }
-    values.try_reserve(1).map_err(|_| Error::Limit)?;
-    values.push(value);
-    Ok(())
-}
-
 fn directory_values(
     object: &ExtractedObject,
     user: Option<&[u8]>,
     policy: Policy,
-) -> Result<Vec<Value>, Error> {
-    let mut values = Vec::new();
+) -> Result<Values, Error> {
+    let mut values = Values::new(policy)?;
     for item in decoded(&object.metadata, policy)?.items() {
         if item.kind == 1 {
             continue;
         }
-        let mut value = owned(item)?;
-        if item.kind == 180
+        let mut value = Value::copy(item)?;
+        if item.kind == md::GNUNET_ORIGINAL_FILENAME
             && let Some(name) = item.text()
         {
             if user.is_some_and(|user| {
@@ -316,13 +311,8 @@ fn directory_values(
                 value.data.truncate(name.len());
                 value.data.extend_from_slice(b"/\0");
             }
-            for byte in &mut value.data[..name.len()] {
-                if *byte == b'\\' {
-                    *byte = b'/';
-                }
-            }
         }
-        insert(&mut values, value, policy)?;
+        values.insert(value)?;
     }
     Ok(values)
 }
@@ -331,74 +321,67 @@ fn finish_object(
     mut object: ExtractedObject,
     policy: Policy,
     manual: Option<&ManualMetadata>,
-    publication_date: Option<&[u8]>,
+    publication_date: Option<&super::manual::PublicationDate>,
 ) -> Result<ExtractedObject, Error> {
     if object.directory {
-        let mut values = Vec::new();
+        let mut values = Values::new(policy)?;
         for item in decoded(&object.metadata, policy)?.items() {
             if item.kind == 1 {
                 continue;
             }
-            insert(&mut values, owned(item)?, policy)?;
+            values.insert(item)?;
         }
-        insert(&mut values, owned(gnunet_fs::directory::MIME_ITEM)?, policy)?;
+        values.insert(gnunet_fs::directory::MIME_ITEM)?;
         let keyword = gnunet_fs::directory::MIME;
         if policy.extract && !object.keywords.iter().any(|entry| entry == keyword) {
-            if object.keywords.len() >= policy.max_keywords {
+            if keyword.len() > policy.max_keyword_bytes
+                || object.keywords.len() >= policy.max_keywords
+            {
                 return Err(Error::Limit);
             }
             object.keywords.try_reserve(1).map_err(|_| Error::Limit)?;
             object.keywords.push(copy(keyword)?);
         }
-        object.metadata = encode_values(&values, policy)?;
+        object.metadata = encode_values(values.items(), policy)?;
     }
-    if let Some(manual) = manual {
-        object.metadata = manual.merge_wire(&object.metadata, policy)?;
-    }
-    if let Some(date) = publication_date {
-        if date.contains(&0) || date.len() >= policy.max_metadata_bytes {
-            return Err(Error::Limit);
-        }
-        let mut values = Vec::new();
-        for item in decoded(&object.metadata, policy)?
-            .items()
-            .filter(|item| item.kind != 24)
-        {
-            insert(&mut values, owned(item)?, policy)?;
-        }
-        let mut data = copy(date)?;
-        data.try_reserve(1).map_err(|_| Error::Limit)?;
-        data.push(0);
-        insert(
-            &mut values,
-            owned(md::Item {
-                kind: 24,
-                format: md::Format::Utf8,
-                data: &data,
-                plugin: Some(b"<gnunet>\0"),
-                mime: Some(b"text/plain\0"),
-            })?,
-            policy,
-        )?;
-        object.metadata = encode_values(&values, policy)?;
+    if manual.is_some() || publication_date.is_some() {
+        object.metadata =
+            super::manual::annotate(&object.metadata, policy, manual, publication_date)?;
     }
     Ok(object)
 }
 
 /// Inspect metadata, retain a bounded tree, apply the official strict-majority
 /// share-tree trimming, then deliver the resulting objects in preorder.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The inspector, preview date and independent event/record outputs are caller-owned"
-)]
+/// A scan failure reports the extracted prefix. After scanning, counts describe
+/// finished objects offered to the visitor, with their final metadata and terms.
 pub fn inspect_trimmed(
     input: &Path,
     limits: Limits,
+    policy: Policy,
+    metadata: MetadataSettings,
+    control: impl FnMut(Progress) -> Control,
+    mut visit: impl FnMut(ExtractedObject) -> Result<(), Error>,
+    observe: impl FnMut(InspectionEvent<'_>) -> Result<(), Error>,
+) -> Result<InspectionReport, Box<InspectionFailure>> {
+    inspect_trimmed_bound(
+        InspectionInput::Named(input),
+        limits,
+        policy,
+        metadata,
+        control,
+        |object, _| visit(object),
+        observe,
+    )
+}
+
+pub(crate) fn inspect_trimmed_bound(
+    input: InspectionInput<'_>,
+    limits: Limits,
     mut policy: Policy,
     metadata: MetadataSettings,
-    publication_date: Option<&[u8]>,
     mut control: impl FnMut(Progress) -> Control,
-    mut visit: impl FnMut(ExtractedObject) -> Result<(), Error>,
+    mut visit: impl FnMut(ExtractedObject, crate::input_tree::Stamp) -> Result<(), Error>,
     observe: impl FnMut(InspectionEvent<'_>) -> Result<(), Error>,
 ) -> Result<InspectionReport, Box<InspectionFailure>> {
     let manual = metadata.manual();
@@ -417,20 +400,22 @@ pub fn inspect_trimmed(
         },
     };
     policy.extract &= metadata.automatic_keywords_enabled();
-    policy.creation_time = None;
-    let report = inspect_observed(
+    let time = policy.creation_time.take();
+    inspect_bound(
         input,
         limits,
         policy,
         metadata.with_manual(ManualMetadata::default()),
         &mut control,
-        |object| tree.push(object),
+        |object, stamp| tree.push(object, stamp),
         observe,
     )?;
-    policy.max_metadata_items = limits.metadata.max_entries.min(256);
+    let policy = limits.publication_metadata(policy);
+    let mut report = InspectionReport::default();
     let user = std::env::var_os("USER");
     let user_bytes = user.as_deref().map(gnunet_native::os_bytes::encode);
     (|| -> Result<(), Error> {
+        let publication_date = time.map(super::manual::PublicationDate::new).transpose()?;
         tree.trim(policy, user_bytes.as_deref(), &mut control)?;
         for node in tree.nodes {
             if control(Progress::default()) == Control::Cancel {
@@ -443,12 +428,16 @@ pub fn inspect_trimmed(
                 .is_empty()
                 .then_some(manual.as_deref())
                 .flatten();
-            visit(finish_object(
-                node.object,
-                policy,
-                manual,
-                publication_date,
-            )?)?;
+            let previous = node.object.heap_bytes()?;
+            let object = finish_object(node.object, policy, manual, publication_date.as_ref())?;
+            let owned = object.heap_bytes()?;
+            tree.budget.replace(previous, owned)?;
+            report.record(&object, limits)?;
+            visit(object, node.stamp)?;
+            tree.budget.replace(owned, 0)?;
+        }
+        if control(Progress::default()) == Control::Cancel {
+            return Err(Error::Cancelled);
         }
         Ok(())
     })()

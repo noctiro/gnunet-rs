@@ -6,7 +6,10 @@
 /// Service-owned actual zero-anonymity UBLOCK advertisements.
 pub mod publication;
 mod routes;
-use super::{PeerProgress, PeerRouter, PeerShutdown, ProviderFailure, RouteAdmission};
+use super::{
+    PeerProgress, PeerRouter, PeerShutdown, ProviderFailure, RouteAdmission,
+    ports::maintenance_store::Port,
+};
 use gnunet_dht_client_host::{
     Action, Client, EndpointSource, Epoch, Event, Get, Instance, Limits as NativeLimits, LossCause,
     Progress, Received, Snapshot,
@@ -115,9 +118,9 @@ impl Default for Limits {
         Self {
             routes: 128,
             known_hashes: 256,
-            block_bytes: 65535 - CLIENT_PUT_PREFIX,
+            block_bytes: MAX_MESSAGE_SIZE - CLIENT_PUT_PREFIX,
             timeout: Duration::from_secs(30),
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -182,7 +185,7 @@ impl<'id> Router<'id> {
             || timeout_us == 0
             || timeout_us == u64::MAX
             || limits.io_slice_bytes == 0
-            || limits.block_bytes > 65535 - CLIENT_PUT_PREFIX
+            || limits.block_bytes > MAX_MESSAGE_SIZE - CLIENT_PUT_PREFIX
             || Instant::now().checked_add(limits.timeout).is_none()
         {
             return Err(ProtocolError::InvalidInput.into());
@@ -194,25 +197,17 @@ impl<'id> Router<'id> {
             .and_then(|n| n.checked_mul(limits.routes))
             .and_then(|n| n.checked_add(publication::retained_selection_bytes(limits.block_bytes)))
             .ok_or(ProtocolError::Overflow)?;
-        let NativeLimits {
-            mut protocol,
-            output,
-            hello,
-            ..
-        } = NativeLimits::default();
-        protocol.gets = limits.routes;
-        protocol.monitors = 0;
-        protocol.hellos = 0;
-        protocol.operations = 1;
-        protocol.attempts = limits.routes.min(64);
-        protocol.known_per_get = limits.known_hashes;
-        protocol.source_bytes = source_bytes;
-        let native = NativeLimits {
-            protocol,
-            output,
-            hello,
+        let mut native = NativeLimits {
             io_slice_bytes: limits.io_slice_bytes,
+            ..NativeLimits::default()
         };
+        native.protocol.gets = limits.routes;
+        native.protocol.monitors = 0;
+        native.protocol.hellos = 0;
+        native.protocol.operations = 1;
+        native.protocol.attempts = limits.routes.min(native.protocol.attempts);
+        native.protocol.known_per_get = limits.known_hashes;
+        native.protocol.source_bytes = source_bytes;
         let routes = Routes::new(limits.routes)?;
         let clock = source.clock();
         let client = Client::new(instance, source, native)?;
@@ -235,7 +230,7 @@ impl<'id> Router<'id> {
     /// It shares this same DHT client/reader; no second DHT connection is opened.
     pub fn install_publisher(
         &mut self,
-        port: Box<dyn super::gap::storage::Port + 'id>,
+        port: Box<dyn Port + 'id>,
         limits: publication::Limits,
     ) -> Result<(), Error> {
         if self.closed || self.stopping || self.publisher.is_some() {

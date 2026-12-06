@@ -1,6 +1,6 @@
 //! Route original PEERSTORE replies and local durability events.
 mod claims;
-pub(super) use claims::{Claims, Remote, Store};
+pub(super) use claims::{Claims, Remote, ReplayClaimId, Store};
 
 use super::Communicator;
 use crate::{
@@ -33,8 +33,8 @@ impl Communicator<'_> {
         cx: &mut Context<'_>,
         ports: &mut impl ReplayHistory,
     ) -> Poll<Result<Activity, HostError>> {
-        while let Some((session, peer)) = self.peers.take_replay_close() {
-            self.histories.request_close(session, peer);
+        while let Some(claim) = self.peers.take_replay_close()? {
+            self.histories.request_close(claim)?;
         }
         if self.histories.poll_ready(&mut self.peers, ports)? {
             return Poll::Ready(Ok(Activity::Callback));
@@ -97,7 +97,7 @@ impl Communicator<'_> {
         first.map_or(Ok(()), Err)
     }
 
-    pub(super) fn ps_reply(&mut self, time: Time) -> Result<bool, Error> {
+    pub(super) fn dispatch_peerstore_reply(&mut self, time: Time) -> Result<bool, Error> {
         let Some(bytes) = self.peerstore.frame() else {
             return Ok(false);
         };

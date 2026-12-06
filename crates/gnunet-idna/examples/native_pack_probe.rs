@@ -1,6 +1,8 @@
 //! Actual native text-to-wire graph used by the external normal-C frontier tool.
 #![forbid(unsafe_code)]
-use gnunet_dns::{AbsoluteTime, Arena, Limits, NativeScratch, Packet, Query, Record};
+use gnunet_dns::{
+    AbsoluteTime, Arena, Limits, NativePacketStorage, NativeScratch, Packet, Query, Record,
+};
 use gnunet_idna::{Backend, Limits as ILimits, NativeProfile, Workspace};
 use std::{
     error::Error,
@@ -57,9 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         AbsoluteTime::UNIX_EPOCH,
         &backend,
         &mut scratch,
-        &mut arena,
-        &mut qs,
-        &mut rs,
+        NativePacketStorage::new(&mut arena, &mut qs, &mut rs),
         &mut out[..usize::from(maximum)],
         maximum,
     ) {

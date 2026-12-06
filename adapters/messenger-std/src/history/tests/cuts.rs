@@ -114,10 +114,6 @@ fn location(history: &History, hash: &Hash) -> Result<GraphOriginal, Fault> {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Compare working and selected custody across real worker receipts"
-)]
 async fn working_slots_release_only_after_a_selected_cut() -> Result<(), Box<dyn std::error::Error>>
 {
     let directory = Directory::new()?;
@@ -195,10 +191,6 @@ async fn working_slots_release_only_after_a_selected_cut() -> Result<(), Box<dyn
 }
 
 #[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "A physical publication error must preserve the selected page and working originals"
-)]
 async fn failed_page_replacement_keeps_both_generations_of_originals()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = Directory::new()?;

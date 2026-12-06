@@ -6,6 +6,8 @@ use gnunet_service_runtime::{
     framing::{Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame},
 };
 use gnunet_types::Error as Protocol;
+use gnunet_unix_communicator::NETWORK_LOOPBACK;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 use gnunet_wire::official::communicator::{DEFAULT_PEER_IDLE_TIMEOUT, Queue as WireQueue, Request};
 use std::{
     cell::Cell,
@@ -22,7 +24,13 @@ use tokio::time::{Instant, Sleep};
 use zeroize::Zeroizing;
 mod gate;
 mod identity;
+mod receive;
 mod transport;
+
+const DEFAULT_OUTPUT_FRAMES: usize = 8;
+// Admit the largest pair of IPC frames a single operation may enqueue.
+const OUTPUT_PROGRESS_BYTES: usize = 2 * MAX_MESSAGE_SIZE;
+
 /// Stable caller-owned allocation domain. Reusing a bounded runtime slot cannot
 /// make an old epoch/write/flow token belong to a new communicator allocation.
 #[derive(Default)]
@@ -82,13 +90,13 @@ pub struct Limits {
     pub queues: usize,
     /// Maximum actual outstanding incoming TRANSPORT callback debts.
     pub incoming: usize,
-    /// Retained immutable MQ output frames, at least4.
+    /// Retained immutable MQ output frames, at least four.
     pub output_frames: usize,
     /// Retained immutable MQ bytes, at least two maximum frames.
     pub output_bytes: usize,
     /// Maximum bytes per native stream IO step.
     pub io_slice: usize,
-    /// Actual OS datagram allowance, maximum65535; Darwin additionally2048.
+    /// Datagram allowance, capped at the native platform limit.
     pub datagram_bytes: usize,
     /// Requested socket send/receive buffer bounds (kernel returns real values).
     pub socket_buffer: usize,
@@ -110,9 +118,9 @@ impl Default for Limits {
         Self {
             queues: 256,
             incoming: 64,
-            output_frames: 8,
-            output_bytes: 524280,
-            io_slice: 65535,
+            output_frames: DEFAULT_OUTPUT_FRAMES,
+            output_bytes: DEFAULT_OUTPUT_FRAMES * MAX_MESSAGE_SIZE,
+            io_slice: MAX_MESSAGE_SIZE,
             datagram_bytes: native::DATAGRAM_LIMIT,
             socket_buffer: 1024 * 1024,
             operation: Duration::from_secs(30),
@@ -132,7 +140,7 @@ impl Limits {
             || self.incoming > 65535
             || self.output_frames < 4
             || self.output_frames > 65535
-            || self.output_bytes < 131070
+            || self.output_bytes < OUTPUT_PROGRESS_BYTES
             || self.io_slice == 0
             || self.socket_buffer == 0
         {
@@ -665,11 +673,6 @@ struct Debt {
     bound: Bound,
     written: bool,
 }
-struct Input {
-    source: Address,
-    packet: Zeroizing<Vec<u8>>,
-    bound: Bound,
-}
 fn bytes(n: usize) -> Result<Vec<u8>, Fault> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(|_| Protocol::Capacity)?;
@@ -711,8 +714,7 @@ pub struct Runtime<'id> {
     outputs: VecDeque<Output<'id>>,
     queues: PackedSlots<Queue>,
     debts: PackedSlots<Debt>,
-    buffer: Zeroizing<Vec<u8>>,
-    input: Option<Input>,
+    receive: receive::Receive,
     rx: Option<Bound>,
     pils_rx: Option<Bound>,
     registered: bool,
@@ -806,13 +808,13 @@ impl<'id> Runtime<'id> {
         outputs
             .try_reserve_exact(limits.output_frames)
             .map_err(|_| Protocol::Capacity)?;
-        let buffer = Zeroizing::new(bytes(cap)?);
+        let receive = receive::Receive::new(cap)?;
         let transport_gate = Arc::new(gate::Gate::new(parent.intersect(startup), clock.clone()));
         let connector_gate = transport_gate.clone();
         let transport = Channel::new_guarded(
             transport_source,
             FrameLimits {
-                frame_bytes: 65535,
+                frame_bytes: MAX_MESSAGE_SIZE,
                 ordinary: Budget {
                     frames: limits.output_frames,
                     bytes: limits.output_bytes,
@@ -834,11 +836,11 @@ impl<'id> Runtime<'id> {
             limits.profile,
             gnunet_pils_host::client::Limits {
                 pending_operations: 1,
-                frame_bytes: 65535,
+                frame_bytes: MAX_MESSAGE_SIZE,
                 io_slice_bytes: limits.io_slice,
             },
             gnunet_pils::HelloLimits {
-                maximum_input_bytes: 65535,
+                maximum_input_bytes: MAX_MESSAGE_SIZE,
                 maximum_address_bytes: 61440,
                 maximum_addresses: 256,
             },
@@ -873,8 +875,7 @@ impl<'id> Runtime<'id> {
             outputs,
             queues,
             debts,
-            buffer,
-            input: None,
+            receive,
             rx: None,
             pils_rx: None,
             registered: false,
@@ -934,19 +935,33 @@ impl<'id> Runtime<'id> {
         bound: Bound,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Fault> {
-        let epoch = self.epoch.ok_or(Protocol::NotReady)?;
-        let serial = self.next_write.checked_add(1).ok_or(Protocol::Overflow)?;
-        let id = Write { epoch, serial };
         let len = frame.len();
-        if !self.room(1, len) {
-            return Err(Protocol::WouldBlock.into());
-        }
+        let id = self.plan_output(len)?;
         self.transport
             .framing_mut()
             .ok_or(Protocol::NotReady)?
             .enqueue_owned(frame, id, Class::Ordinary)
             .map_err(|e| e.reason)?;
-        self.next_write = serial;
+        self.publish_output(id, len, role, bound, observe);
+        Ok(())
+    }
+    fn plan_output(&self, len: usize) -> Result<Write<'id>, Fault> {
+        let epoch = self.epoch.ok_or(Protocol::NotReady)?;
+        let serial = self.next_write.checked_add(1).ok_or(Protocol::Overflow)?;
+        if !self.room(1, len) {
+            return Err(Protocol::WouldBlock.into());
+        }
+        Ok(Write { epoch, serial })
+    }
+    fn publish_output(
+        &mut self,
+        id: Write<'id>,
+        len: usize,
+        role: Role,
+        bound: Bound,
+        observe: &mut impl FnMut(Event<'id>),
+    ) {
+        self.next_write = id.serial;
         if self.restoring
             && matches!(
                 role,
@@ -957,7 +972,7 @@ impl<'id> Runtime<'id> {
                     | Role::SendDown(_)
             )
         {
-            self.restore_fence = serial;
+            self.restore_fence = id.serial;
         }
         self.outputs.push_back(Output {
             id,
@@ -969,13 +984,12 @@ impl<'id> Runtime<'id> {
             write: id,
             bytes: len,
         });
-        Ok(())
     }
     fn queue_wire(&self, q: &Queue, credit: u64) -> WireQueue {
         WireQueue {
             id: q.id,
             peer: q.peer,
-            network: 1,
+            network: NETWORK_LOOPBACK,
             mtu: self.mtu as u32,
             length: credit,
             priority: 0,
@@ -1150,8 +1164,8 @@ impl<'id> Runtime<'id> {
         for d in self.debts.values() {
             target = target.min(d.bound.hard)
         }
-        if let Some(i) = &self.input {
-            target = target.min(i.bound.hard)
+        if let Some(bound) = self.receive.bound() {
+            target = target.min(bound.hard)
         }
         target
     }
@@ -1181,7 +1195,7 @@ impl<'id> Runtime<'id> {
                     .values()
                     .filter_map(|queue| queue.send.as_ref().map(|send| send.bound)),
             )
-            .chain(self.input.as_ref().map(|input| input.bound))
+            .chain(self.receive.bound())
             .chain(self.rx)
             .chain(self.pils_rx)
             .chain(self.identity.bound())
@@ -1468,127 +1482,6 @@ impl<'id> Runtime<'id> {
         // Mark as pending immutable result, avoiding duplicate ACK enqueue.
         let q = self.queues.get_mut(slot).ok_or(Protocol::Stale)?;
         q.send.as_mut().ok_or(Protocol::Stale)?.status = None;
-        Ok(true)
-    }
-    fn poll_network(
-        &mut self,
-        cx: &mut Context<'_>,
-        now: u64,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Poll<Result<(), Fault>> {
-        if !self.ready() || self.input.is_some() || self.debts.is_full() {
-            return Poll::Pending;
-        }
-        match self
-            .socket
-            .as_mut()
-            .ok_or(Protocol::Closed)?
-            .poll_receive(cx, &mut self.buffer)
-        {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
-            Poll::Ready(Ok(received)) => {
-                if received.truncated || received.ancillary_truncated || received.source.is_none() {
-                    if let Some(error) = received.source_error {
-                        observe(Event::RejectedSource(error));
-                    }
-                    self.statistics.invalid_inputs =
-                        self.statistics.invalid_inputs.saturating_add(1);
-                    observe(Event::RejectedInput {
-                        bytes: received.bytes,
-                        reason: Protocol::Malformed,
-                    });
-                    return Poll::Ready(Ok(()));
-                }
-                let n = received.bytes;
-                if n > self.buffer.len() {
-                    return Poll::Ready(Err(Protocol::Overflow.into()));
-                }
-                if let Err(reason) =
-                    gnunet_unix_communicator::Datagram::decode(&self.buffer[..n], self.mtu)
-                {
-                    self.statistics.invalid_inputs =
-                        self.statistics.invalid_inputs.saturating_add(1);
-                    observe(Event::RejectedInput { bytes: n, reason });
-                    return Poll::Ready(Ok(()));
-                }
-                let mut packet = Zeroizing::new(bytes(n)?);
-                packet.copy_from_slice(&self.buffer[..n]);
-                let source = received.source.ok_or(Protocol::Malformed)?;
-                self.input = Some(Input {
-                    source,
-                    packet,
-                    bound: self.operation(now)?,
-                });
-                Poll::Ready(Ok(()))
-            }
-        }
-    }
-    fn incoming(&mut self, now: u64, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Fault> {
-        if self.input.is_none() || !self.ready() || !self.room(2, 131070) {
-            return Ok(false);
-        }
-        let input = self.input.as_ref().ok_or(Protocol::Stale)?;
-        let data = gnunet_unix_communicator::Datagram::decode(&input.packet, self.mtu)?;
-        let peer = data.claimed_sender;
-        let Some((slot, queue)) = self.find_queue(&input.source, peer) else {
-            if self.queues.is_full() {
-                let input = self.input.take().ok_or(Protocol::Stale)?;
-                self.statistics.invalid_inputs = self.statistics.invalid_inputs.saturating_add(1);
-                observe(Event::RejectedInput {
-                    bytes: input.packet.len(),
-                    reason: Protocol::Capacity,
-                });
-                return Ok(true);
-            }
-            let address = Address::new(input.source.path())?;
-            self.queue_new(address, peer, true, now, observe)?;
-            return Ok(true);
-        };
-        if queue.failed_send() {
-            // Keep the original received datagram while the failed outgoing
-            // queue retires; the next turn can advertise a fresh queue.
-            return Ok(false);
-        }
-        if queue.source != self.epoch.ok_or(Protocol::NotReady)?.serial {
-            return self.announce_queue(slot, now, observe);
-        }
-        if !queue.announced {
-            return Ok(false);
-        }
-        let seq = self.next_flow.checked_add(1).ok_or(Protocol::Overflow)?;
-        let flow = seq.to_be_bytes();
-        let bound = input.bound;
-        let idle = Bound::new(now, self.limits.idle, self.parent)?;
-        let frame = encode(Request::Incoming {
-            flow_control: true,
-            flow_id: flow,
-            validity: u64::MAX,
-            peer,
-            neighbour: [0; 32],
-            message: data.message,
-        })?;
-        self.debts.reserve_slot()?;
-        let debt_slot = self
-            .debts
-            .insert_reserved(Debt {
-                flow,
-                peer,
-                bound,
-                written: false,
-            })
-            .map_err(|r| r.reason)?;
-        let key = IncomingKey {
-            slot: debt_slot,
-            flow,
-        };
-        if let Err(error) = self.enqueue(frame, Role::Incoming(key), bound, observe) {
-            let _removed = self.debts.remove_retaining_initial_capacity(debt_slot);
-            return Err(error);
-        }
-        self.input = None;
-        self.next_flow = seq;
-        self.queues.get_mut(slot).ok_or(Protocol::Stale)?.idle = idle;
         Ok(true)
     }
     fn step(

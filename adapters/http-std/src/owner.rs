@@ -1,8 +1,9 @@
 use crate::{
-    Counters, Error, Fault, HttpLimits, IoLease, Job, Method, Progress, Proxy, Redirects, Request,
+    Counters, Error, Fault, HttpLimits, IoLease, Job, Progress, Proxy, Redirects, Request,
     SocketDiagnostic, Tls, WireReport,
     exchange::{Exchange, exchange},
-    transport::{basic, socket, unescape, validate_uri},
+    request::{resolve_redirect, validate_uri},
+    transport::{Connector, basic, unescape},
 };
 use gnunet_client_host::resolution::SharedResolution;
 use gnunet_service_runtime::{clock::DeadlineGuard, network::SocketPolicy};
@@ -166,18 +167,13 @@ impl Client {
         if request.uri().len() > limits.uri_bytes {
             return Err(Fault::Capacity.into());
         }
-        if request.0.body.len() > limits.request_body_bytes {
+        if request.body_len() > limits.request_body_bytes {
             return Err(Fault::Capacity.into());
-        }
-        if request.method() == Method::SoapPost && request.redirects() != Redirects::None {
-            return Err(Fault::InvalidInput.into());
         }
         // Claim this original attempt before invoking caller clock/Resolver ports,
         // so a reentrant port cannot admit the same cloned intent twice. Later
         // admission errors require an explicit fresh Request, never an old replay.
-        if request.0.admitted.replace(true) {
-            return Err(Fault::StaleGeneration.into());
-        }
+        request.claim()?;
         let clock = resolution.clock();
         if Instant::now() >= original_hard {
             return Err(Fault::Deadline.into());
@@ -208,19 +204,17 @@ impl Client {
         let observations = progress.state.clone();
         let intent = request.clone();
         let task = Box::pin(async move {
+            let connector = Connector {
+                resolution: &resolution,
+                tls: &tls,
+                lease: &lease,
+                counts: &recording,
+                limits: &limits,
+                socket_policy: &socket_policy,
+            };
             for redirects in 0..=limits.redirects {
                 lease.check()?;
-                let (io, absolute) = socket(
-                    &url,
-                    proxy.as_deref(),
-                    &resolution,
-                    &tls,
-                    lease.clone(),
-                    recording.clone(),
-                    limits,
-                    &socket_policy,
-                )
-                .await?;
+                let (io, target) = connector.connect(&url, proxy.as_deref()).await?;
                 let inherited = if url.origin() == origin {
                     auth.as_deref().map(|a| a.as_slice())
                 } else {
@@ -230,8 +224,7 @@ impl Client {
                     io,
                     Exchange {
                         url: &url,
-                        absolute,
-                        proxy: proxy.as_deref(),
+                        target,
                         inherited_auth: inherited,
                         request: &intent,
                         lease: lease.clone(),
@@ -248,20 +241,7 @@ impl Client {
                         return Err(Fault::Capacity.into());
                     }
                     let location = reply.head.location.ok_or(Fault::Malformed)?;
-                    if location.len() > limits.uri_bytes {
-                        return Err(Fault::Capacity.into());
-                    }
-                    let next =
-                        url.join(std::str::from_utf8(&location).map_err(|_| Fault::Malformed)?)?;
-                    if next.as_str().len() > limits.uri_bytes {
-                        return Err(Fault::Capacity.into());
-                    }
-                    if !matches!(next.scheme(), "http" | "https")
-                        || https_only && next.scheme() != "https"
-                    {
-                        return Err(Fault::PermissionDenied.into());
-                    }
-                    url = validate_uri(next.as_str().as_bytes())?;
+                    url = resolve_redirect(&url, &location, limits.uri_bytes, https_only)?;
                     tokio::task::yield_now().await;
                     continue;
                 }

@@ -355,7 +355,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         self.device.io.is_helper()
     }
     /// Mandatory original helper wait after physical packet/MQ shutdown.
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     pub async fn reap_helper(&mut self) -> Option<tun::helper::Report> {
         self.device.io.reap_helper().await
     }

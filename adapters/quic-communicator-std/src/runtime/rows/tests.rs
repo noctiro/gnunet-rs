@@ -1,9 +1,12 @@
 //! Private loopback and TRANSPORT IPC, driven by provider readiness.
 use super::super::*;
 use crate::{
+    Profile,
     frame_pool::FramePool,
-    ipc::tests::{Directory, TestError},
-    tls::Profile,
+    ipc::{
+        SendBody,
+        tests::{Directory, TestError},
+    },
 };
 use gnunet_pils::{HelloLimits, MasterKey, Service};
 use gnunet_service_runtime::{
@@ -11,37 +14,59 @@ use gnunet_service_runtime::{
     local::{Listener, Stream},
     network::SocketPolicy,
 };
-use gnunet_wire::official::message_type as mt;
+use gnunet_wire::official::{
+    communicator::{QueueCreate, SEND_PREFIX},
+    message_type as mt,
+};
+use std::{
+    cell::Cell,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::oneshot,
     task::{LocalSet, spawn_local, yield_now},
 };
-use zeroize::Zeroizing;
 
 const PEER: [u8; 32] = [13; 32];
 const MESSAGES: [[u8; 6]; 2] = [[0, 6, 0, 1, 10, 11], [0, 6, 0, 2, 20, 21]];
-const REPLY: [u8; 4] = [0, 4, 0, 3];
+// Leave enough body bytes for the raw send to transfer its actual MQ backing.
+const REPLY: [u8; SEND_PREFIX + 16] = reply();
+
+const fn reply() -> [u8; SEND_PREFIX + 16] {
+    let mut body = [0xa5; SEND_PREFIX + 16];
+    let size = (body.len() as u16).to_be_bytes();
+    let kind = mt::DUMMY.value().to_be_bytes();
+    body[0] = size[0];
+    body[1] = size[1];
+    body[2] = kind[0];
+    body[3] = kind[1];
+    body
+}
 
 async fn peer(
     target: SocketAddr,
     profile: Profile,
     expected: [u8; 32],
-    limits: Limits,
+    mut limits: Limits,
     mut second: oneshot::Receiver<()>,
     complete: oneshot::Sender<()>,
 ) -> Result<(), TestError> {
+    // The fixture owns one link and one receive loan; the communicator under
+    // test has room for a second row so a duplicate cannot hit the row cap.
+    limits.backend.connections = 1;
     let start = Instant::now();
     let hard = start + limits.lifetime;
-    let mut endpoint = Endpoint::bind(
-        "127.0.0.1:0".parse()?,
+    let mut endpoint = Endpoints::bind(
+        Bindings::try_from(SocketAddr::new(target.ip(), 0))?.into(),
         Tls::fresh(profile, vec!["gnunet".into()])?,
         limits.backend,
         hard,
+        &SocketPolicy::default(),
     )
     .map_err(Fault::from)?;
     let mut connecting = endpoint
-        .dial(target, || Ok(()))
+        .dial(target, |_| Ok(()))
         .map_err(Fault::from)?
         .connecting;
     let connection = poll_fn(|cx| {
@@ -93,15 +118,15 @@ async fn peer(
         let mut progress = endpoint.poll_drivers(cx).map_err(Fault::from)?;
         let now = MonoInstant(micros(start.elapsed())?);
         match link.poll(cx, now)? {
-            raw::Step::ProviderAccepted {
+            application::Step::ProviderAccepted {
                 id, complete: true, ..
             } => {
                 link.take_accepted(id)?;
                 accepted += 1;
                 progress = true;
             }
-            raw::Step::Pending | raw::Step::Frame => {}
-            raw::Step::Fin => return Poll::Ready(Err("peer closed before reply".into())),
+            application::Step::Pending | application::Step::Frame => {}
+            application::Step::Fin => return Poll::Ready(Err("peer closed before reply".into())),
             _ => progress = true,
         }
         if !allow_second && let Poll::Ready(signal) = Pin::new(&mut second).poll(cx) {
@@ -113,8 +138,8 @@ async fn peer(
             && link.send_capacity(now)?
         {
             link.queue(
-                raw::SendId(sent as u64 + 1),
-                Zeroizing::new(message.to_vec()),
+                SendId(sent as u64 + 1),
+                SendBody::copy_from(message)?,
                 hard,
                 now,
             )?;
@@ -180,11 +205,7 @@ async fn incoming(
     })
     .await?;
     loop {
-        let len = usize::from(transport.read_u16().await?);
-        let mut bytes = vec![0; len];
-        let payload = bytes.get_mut(2..).ok_or("short IPC frame")?;
-        transport.read_exact(payload).await?;
-        bytes[..2].copy_from_slice(&(len as u16).to_be_bytes());
+        let bytes = read_message(transport).await?;
         if let Request::Incoming {
             flow_id,
             peer,
@@ -198,6 +219,50 @@ async fn incoming(
             return Ok(flow);
         }
     }
+}
+
+async fn read_message(transport: &mut Stream) -> Result<Vec<u8>, TestError> {
+    let len = transport.read_u16().await?;
+    let mut bytes = vec![0; usize::from(len)];
+    let payload = bytes.get_mut(2..).ok_or("short IPC frame")?;
+    transport.read_exact(payload).await?;
+    bytes[..2].copy_from_slice(&len.to_be_bytes());
+    Ok(bytes)
+}
+
+async fn duplicate_create_refused(
+    runtime: &mut Runtime<'_, '_, '_, '_, '_>,
+    transport: &mut Stream,
+    profile: Profile,
+    remote: SocketAddr,
+) -> Result<(), TestError> {
+    let uri = remote.to_string();
+    let (host, port) = uri.rsplit_once(':').ok_or("remote had no port")?;
+    let alias = format!("{}-{host}:0{port}", profile.prefix());
+    let request = QueueCreate::new([1; 4], [24; 32], alias.as_bytes())?;
+    let mut bytes = vec![0; request.encoded_len()];
+    request.encode(&mut bytes)?;
+    transport.write_all(&bytes).await?;
+    let response = async {
+        loop {
+            let bytes = read_message(transport).await?;
+            if let Request::Created(id, accepted) = Request::decode(&bytes)? {
+                return Ok::<_, TestError>((id, accepted));
+            }
+        }
+    };
+    let mut response = std::pin::pin!(response);
+    let result = poll_fn(|cx| {
+        if let Poll::Ready(result) = runtime.poll(cx, None, |_| {}) {
+            result?;
+            cx.waker().wake_by_ref();
+        }
+        response.as_mut().poll(cx)
+    })
+    .await?;
+    assert_eq!(result, (request.request_id(), false));
+    assert_eq!(runtime.rows.len(), 1);
+    Ok(())
 }
 
 async fn acknowledge(transport: &mut Stream, flow: [u8; 8]) -> std::io::Result<()> {
@@ -242,7 +307,7 @@ async fn expire_original_queue(
     Ok(())
 }
 
-async fn case(profile: Profile) -> Result<(), TestError> {
+async fn case(profile: Profile, loopback: IpAddr, phase: &Cell<&str>) -> Result<(), TestError> {
     let dir = Directory::new()?;
     let t = dir.socket("transport");
     let p = dir.socket("pils");
@@ -268,7 +333,7 @@ async fn case(profile: Profile) -> Result<(), TestError> {
     });
     let limits = Limits {
         backend: endpoint::Limits {
-            connections: 1,
+            connections: 2,
             bidi: 8,
             ..Default::default()
         },
@@ -286,10 +351,11 @@ async fn case(profile: Profile) -> Result<(), TestError> {
             pils: EndpointSource::unix_with_clock(p, clock),
             nat: None,
         },
-        "127.0.0.1:0".parse()?,
+        crate::Bindings::try_from(SocketAddr::new(loopback, 0))?.into(),
         Tls::fresh(profile, vec!["gnunet".into()])?,
         SocketPolicy::default(),
         async move |runtime| {
+            phase.set("TRANSPORT registration");
             wait_for(runtime, |event| {
                 matches!(event, Event::TransportRestored { .. }).then_some(())
             })
@@ -297,7 +363,7 @@ async fn case(profile: Profile) -> Result<(), TestError> {
             let (mut transport, _pils) = sources.await??;
             let (start_second, second) = oneshot::channel();
             let (complete, mut exchanged) = oneshot::channel();
-            let peer = spawn_local(peer(
+            let mut peer = spawn_local(peer(
                 runtime.local_addr()?,
                 profile,
                 local,
@@ -314,23 +380,37 @@ async fn case(profile: Profile) -> Result<(), TestError> {
 
             // Keep IPC at its exact frame cap until the real connection has
             // an announcement to publish. The actor above has its own waker.
+            phase.set("accept and prepare queue publication");
             poll_fn(|cx| {
+                if let Poll::Ready(result) = Pin::new(&mut peer).poll(cx) {
+                    result??;
+                    return Poll::Ready(Err("peer exited before the queue could publish".into()));
+                }
                 let endpoint = runtime.endpoint.as_mut().ok_or(Protocol::Closed)?;
                 let mut progress = endpoint.poll_drivers(cx).map_err(Fault::from)?;
                 if !runtime.rows.is_full()
                     && let Poll::Ready(connection) =
-                        endpoint.poll_accept(cx, || runtime.rows.reserve_slot())
+                        endpoint.poll_accept(cx, |route| runtime.rows.reserve_accept(route))
                 {
                     runtime.insert_connection(
                         connection.map_err(Fault::from)?,
                         Role::Acceptor,
                         None,
                     )?;
+                    phase.set("authenticate peer and prepare queue publication");
                     progress = true;
                 }
-                progress |= runtime.poll_connections(cx, runtime.mono()?, &mut |_| {})?;
+                let mut rejection = None;
+                progress |= runtime.poll_connections(cx, runtime.mono()?, &mut |event| {
+                    if let Event::Rejected(error) = event {
+                        rejection = Some(error);
+                    }
+                })?;
+                if let Some(error) = rejection {
+                    return Poll::Ready(Err(error.into()));
+                }
                 if runtime.rows.first_publication()?.is_some() {
-                    return Poll::Ready(Ok::<_, Fault>(()));
+                    return Poll::Ready(Ok::<_, TestError>(()));
                 }
                 if progress {
                     cx.waker().wake_by_ref();
@@ -339,6 +419,7 @@ async fn case(profile: Profile) -> Result<(), TestError> {
             })
             .await?;
 
+            phase.set("publish queue and receive first frame");
             let queue = wait_for(runtime, |event| match event {
                 Event::QueueWritten { queue, .. } => Some(queue),
                 _ => None,
@@ -351,13 +432,15 @@ async fn case(profile: Profile) -> Result<(), TestError> {
 
             // Keep the first FC outstanding while the reverse direction
             // progresses. HTTP/3 carries the reply on a separate GET stream.
-            let mut send = [0; 52];
-            send[..2].copy_from_slice(&52_u16.to_be_bytes());
+            phase.set("reverse exchange with outstanding flow control");
+            let mut send = [0; SEND_PREFIX + REPLY.len()];
+            let size = send.len() as u16;
+            send[..2].copy_from_slice(&size.to_be_bytes());
             send[2..4].copy_from_slice(&mt::TRANSPORT_SEND_MSG.value().to_be_bytes());
             send[4..8].copy_from_slice(&queue.to_be_bytes());
             send[8..16].copy_from_slice(&[1; 8]);
-            send[16..48].copy_from_slice(&PEER);
-            send[48..].copy_from_slice(&REPLY);
+            send[16..SEND_PREFIX].copy_from_slice(&PEER);
+            send[SEND_PREFIX..].copy_from_slice(&REPLY);
             transport.write_all(&send).await?;
             poll_fn(|cx| {
                 if let Poll::Ready(exchanged) = Pin::new(&mut exchanged).poll(cx) {
@@ -384,6 +467,7 @@ async fn case(profile: Profile) -> Result<(), TestError> {
             })
             .await?;
 
+            phase.set("deliver second frame after original flow control");
             acknowledge(&mut transport, first).await?;
             let second = incoming(runtime, &mut transport, MESSAGES[1]).await?;
             if first == second {
@@ -395,7 +479,30 @@ async fn case(profile: Profile) -> Result<(), TestError> {
                 _ => None,
             })
             .await?;
-            expire_original_queue(runtime, queue).await?;
+            let route = runtime
+                .rows
+                .queue_mut(queue)
+                .ok_or(Protocol::Stale)?
+                .row
+                .route;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                duplicate_create_refused(runtime, &mut transport, profile, route.label()),
+            )
+            .await
+            .map_err(|_| "duplicate CREATE did not receive a response")??;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                expire_original_queue(runtime, queue).await?;
+                while !runtime.rows.is_empty() {
+                    runtime.drive(None, |_| {}).await?;
+                    yield_now().await;
+                }
+                Ok::<_, TestError>(())
+            })
+            .await
+            .map_err(|_| "queue did not settle after its original expiry")??;
+            runtime.rows.reserve_create(route)?;
+            phase.set("runtime shutdown");
             let closed = runtime.shutdown(|_| {}).await;
             if closed.cleanup.is_some() {
                 return Err(format!("unexpected close result: {closed:?}").into());
@@ -407,12 +514,33 @@ async fn case(profile: Profile) -> Result<(), TestError> {
     .await
 }
 
-#[test]
-fn original_wakes_resume_publication_flow_control_and_expiry() -> Result<(), TestError> {
+fn original_wakes_resume_publication_flow_control_and_expiry(
+    loopback: IpAddr,
+) -> Result<(), TestError> {
     crate::ipc::tests::runtime()?.block_on(LocalSet::new().run_until(async {
-        tokio::time::timeout(Duration::from_secs(8), case(Profile::Raw)).await??;
-        #[cfg(feature = "h3-profile")]
-        tokio::time::timeout(Duration::from_secs(8), case(Profile::Http3)).await??;
+        let profiles = [
+            Profile::Raw,
+            #[cfg(feature = "h3-profile")]
+            Profile::Http3,
+        ];
+        for profile in profiles {
+            let phase = Cell::new("startup");
+            tokio::time::timeout(Duration::from_secs(8), case(profile, loopback, &phase))
+                .await
+                .map_err(|_| {
+                    format!("{profile:?} {loopback}: timed out during {}", phase.get())
+                })??;
+        }
         Ok(())
     }))
+}
+
+#[test]
+fn original_wakes_resume_publication_flow_control_and_expiry_ipv4() -> Result<(), TestError> {
+    original_wakes_resume_publication_flow_control_and_expiry(Ipv4Addr::LOCALHOST.into())
+}
+
+#[test]
+fn original_wakes_resume_publication_flow_control_and_expiry_ipv6() -> Result<(), TestError> {
+    original_wakes_resume_publication_flow_control_and_expiry(Ipv6Addr::LOCALHOST.into())
 }

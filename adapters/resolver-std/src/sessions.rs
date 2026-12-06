@@ -2,18 +2,15 @@
 
 use crate::{
     Limits,
-    io::{Session, Step, Stream},
+    io::{Session, Step, Stream, StreamLimits},
 };
 use gnunet_resolver_service_core::owner::{ClientId, Output, Resolver};
-use gnunet_resources::{PackedSlot, PackedSlots, try_reserve_bounded};
-use gnunet_service_runtime::readiness::ReadySlots;
-use gnunet_types::{
-    Error,
-    slot_heap::{Cell, Heap},
-};
+use gnunet_resources::{PackedSlot, PackedSlotHeap};
+use gnunet_service_runtime::readiness::ReadySources;
+use gnunet_types::Error;
 use std::{
     collections::HashMap,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -27,93 +24,106 @@ pub(super) enum Event {
 struct Local {
     client: ClientId,
     io: Session,
-    wake: Waker,
+    due: Option<Instant>,
+}
+
+struct Idle {
+    timeout: Duration,
+    index: PackedSlotHeap,
+}
+
+impl Idle {
+    fn deadline(&self) -> Result<Instant, Error> {
+        Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(Error::Overflow)
+    }
 }
 
 pub(super) struct Sessions {
-    rows: PackedSlots<Local>,
+    stream_limits: StreamLimits,
+    sources: ReadySources<Local>,
     // Core indices may differ from native slots, for instance while a close
     // effect still owns an index. The locator only covers live sockets.
     by_client: HashMap<u32, PackedSlot>,
-    ready: ReadySlots,
-    idle: Option<IdleDeadlines>,
+    idle: Option<Idle>,
 }
 
 impl Sessions {
     pub(super) fn new(limits: Limits) -> Result<Self, Error> {
+        if limits.max_connections == 0 {
+            return Err(Error::InvalidInput);
+        }
+        let stream_limits = StreamLimits::new(
+            limits.max_frame_bytes,
+            limits.max_pending_bytes,
+            limits.io_slice_bytes,
+        )?;
         Ok(Self {
-            rows: PackedSlots::new(limits.max_connections)?,
+            stream_limits,
+            sources: ReadySources::new(limits.max_connections)?,
             by_client: HashMap::new(),
-            ready: ReadySlots::new(limits.max_connections)?,
-            idle: (limits.idle_timeout != Duration::MAX)
-                .then(|| IdleDeadlines::new(limits.idle_timeout)),
+            idle: (limits.idle_timeout != Duration::MAX).then(|| Idle {
+                timeout: limits.idle_timeout,
+                index: PackedSlotHeap::default(),
+            }),
         })
     }
 
-    pub(super) fn admit(
-        &mut self,
-        core: &mut Resolver<'_>,
-        stream: Stream,
-        limits: Limits,
-    ) -> Result<(), Error> {
-        let slot = self.rows.reserve_slot()?;
-        let io = Session::new(stream, limits)?;
-        self.by_client.try_reserve(1).map_err(|_| Error::Capacity)?;
-        self.ready.reserve(slot.offset())?;
-        let deadline = if let Some(idle) = &mut self.idle {
-            idle.reserve(slot, self.rows.limit())?;
-            Some(idle.after(Instant::now())?)
-        } else {
-            None
-        };
-        self.rows.insert_reserved_with(|slot| {
-            let wake = self.ready.install(slot.offset())?;
-            let client = match core.connect() {
-                Ok(client) => client,
-                Err(error) => {
-                    self.ready.remove(slot.offset());
-                    return Err(error);
-                }
+    pub(super) fn admit(&mut self, core: &mut Resolver<'_>, stream: Stream) -> Result<(), Error> {
+        let limit = self.sources.rows().limit();
+        let idle = &mut self.idle;
+        let by_client = &mut self.by_client;
+        let bounds = self.stream_limits;
+        let slot = self.sources.insert(|slot| {
+            by_client.try_reserve(1).map_err(|_| Error::Capacity)?;
+            let due = if let Some(idle) = idle {
+                idle.index.reserve(slot, limit)?;
+                Some(idle.deadline()?)
+            } else {
+                None
             };
-            let old = self.by_client.insert(client.resource_id().index, slot);
+            let client = core.connect()?;
+            let old = by_client.insert(client.resource_id().index, slot);
             debug_assert!(old.is_none());
-            if let Some(idle) = &mut self.idle {
-                idle.set(slot, deadline);
-            }
-            Ok(Local { client, io, wake })
+            Ok(Local {
+                client,
+                io: Session::new(stream, bounds),
+                due,
+            })
         })?;
+        if let Some(idle) = idle {
+            idle.index.update(self.sources.rows(), slot, |row| row.due);
+        }
         Ok(())
     }
 
     fn slot(&self, client: ClientId) -> Option<PackedSlot> {
         let slot = *self.by_client.get(&client.resource_id().index)?;
-        (self.rows.get(slot)?.client == client).then_some(slot)
+        (self.sources.rows().get(slot)?.client == client).then_some(slot)
     }
 
     pub(super) fn get(&self, client: ClientId) -> Option<&Session> {
-        Some(&self.rows.get(self.slot(client)?)?.io)
+        Some(&self.sources.rows().get(self.slot(client)?)?.io)
     }
 
     pub(super) fn get_mut(&mut self, client: ClientId) -> Option<&mut Session> {
-        Some(&mut self.rows.get_mut(self.slot(client)?)?.io)
+        Some(&mut self.sources.get_mut(self.slot(client)?)?.io)
     }
 
-    pub(super) fn has_output_credit(&self, client: ClientId, limits: Limits) -> bool {
-        // Offer all frames the session could ever accept. The same answer
-        // for every output in this pass keeps the client's FIFO intact.
-        let max_frame = limits.max_frame_bytes.min(limits.max_pending_bytes);
+    pub(super) fn has_output_credit(&self, client: ClientId) -> bool {
         self.get(client)
-            .is_none_or(|io| io.pending() <= limits.max_pending_bytes - max_frame)
+            .is_none_or(|io| self.stream_limits.has_output_credit(io.pending()))
     }
 
-    pub(super) fn queue(&mut self, output: &Output<'_>, limits: Limits) -> Result<(), Error> {
+    pub(super) fn queue(&mut self, output: &Output<'_>) -> Result<(), Error> {
         let slot = self.slot(output.client).ok_or(Error::StaleGeneration)?;
-        let io = &mut self.rows.get_mut(slot).ok_or(Error::StaleGeneration)?.io;
+        let io = &mut self.sources.get_mut(slot).ok_or(Error::StaleGeneration)?.io;
         let was_empty = io.pending() == 0;
-        io.queue(output, limits)?;
+        io.queue(output, self.stream_limits)?;
         if was_empty {
             // A reader that had no TX has not registered a write wake.
-            self.ready.schedule(slot.offset());
+            self.sources.schedule(slot);
         }
         Ok(())
     }
@@ -122,60 +132,60 @@ impl Sessions {
         let Some(slot) = self.slot(client) else {
             return false;
         };
-        self.ready.remove(slot.offset());
-        drop(self.rows.remove(slot));
+        drop(self.sources.remove(slot));
         let old = self.by_client.remove(&client.resource_id().index);
         debug_assert_eq!(old, Some(slot));
         if let Some(idle) = &mut self.idle {
-            idle.remove(slot, self.rows.extent());
+            idle.index.remove(self.sources.rows(), slot, |row| row.due);
         }
-        let len = self.rows.len();
+        let len = self.len();
         if len == 0 {
             self.by_client = HashMap::new();
-        } else {
-            self.rows.reclaim_sparse_capacity();
-            if len <= self.by_client.capacity() / 4 {
-                self.by_client.shrink_to(len * 2);
-            }
+        } else if len <= self.by_client.capacity() / 4 {
+            self.by_client.shrink_to(len * 2);
         }
         true
     }
 
     pub(super) fn clear(&mut self) {
-        self.ready.clear();
-        self.rows.clear();
+        self.sources.clear();
         self.by_client = HashMap::new();
         if let Some(idle) = &mut self.idle {
-            *idle = IdleDeadlines::new(idle.timeout);
+            idle.index = PackedSlotHeap::default();
         }
     }
 
     pub(super) fn len(&self) -> usize {
-        self.rows.len()
+        self.sources.rows().len()
     }
 
     pub(super) fn pending_bytes(&self) -> usize {
-        self.rows.values().map(|local| local.io.pending()).sum()
+        self.sources
+            .rows()
+            .values()
+            .map(|local| local.io.pending())
+            .sum()
     }
 
     pub(super) fn next_idle(&self) -> Option<(Instant, ClientId)> {
-        let (at, slot) = self.idle.as_ref()?.first()?;
-        Some((at, self.rows.get(slot)?.client))
+        let rows = self.sources.rows();
+        let (at, slot) = self.idle.as_ref()?.index.first(rows, |row| row.due)?;
+        Some((at, rows.get(slot)?.client))
     }
 
-    pub(super) fn poll(&mut self, cx: &mut Context<'_>, io_bytes: usize) -> Poll<Event> {
-        if self.rows.is_empty() {
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Event> {
+        if self.sources.rows().is_empty() {
             return Poll::Pending;
         }
-        self.ready.begin(cx.waker());
-        while let Some(slot) = self.ready.pop().and_then(PackedSlot::from_offset) {
-            let Some(local) = self.rows.get_mut(slot) else {
+        self.sources.begin(cx.waker());
+        while let Some((slot, wake)) = self.sources.next_ready() {
+            let Some(local) = self.sources.get_mut(slot) else {
                 continue;
             };
             let client = local.client;
             let step = match local
                 .io
-                .poll(&mut Context::from_waker(&local.wake), io_bytes)
+                .poll(&mut Context::from_waker(&wake), self.stream_limits)
             {
                 Poll::Ready(step) => step,
                 Poll::Pending => continue,
@@ -183,12 +193,14 @@ impl Sessions {
             return Poll::Ready(match step {
                 Ok(Step::Progress { frame_ready }) => {
                     if let Some(idle) = &mut self.idle {
-                        let Ok(at) = idle.after(Instant::now()) else {
+                        let Ok(at) = idle.deadline() else {
                             return Poll::Ready(Event::Closed(client));
                         };
-                        idle.set(slot, Some(at));
+                        if local.due.replace(at) != Some(at) {
+                            idle.index.update(self.sources.rows(), slot, |row| row.due);
+                        }
                     }
-                    self.ready.schedule(slot.offset());
+                    self.sources.schedule(slot);
                     if frame_ready {
                         Event::Frame(client)
                     } else {
@@ -197,78 +209,15 @@ impl Sessions {
                 }
                 Ok(Step::BufferedFrame) => {
                     // Dispatch may fail before consuming the retained frame.
-                    self.ready.schedule(slot.offset());
+                    self.sources.schedule(slot);
                     Event::Frame(client)
                 }
                 Ok(Step::Eof) | Err(_) => Event::Closed(client),
             });
         }
-        if self.ready.is_pending() {
+        if self.sources.has_ready() {
             cx.waker().wake_by_ref();
         }
         Poll::Pending
-    }
-}
-
-#[derive(Default)]
-struct Deadline {
-    at: Option<Instant>,
-    rank: Cell,
-}
-
-struct IdleDeadlines {
-    timeout: Duration,
-    entries: Vec<Deadline>,
-    heap: Heap,
-}
-
-impl IdleDeadlines {
-    fn new(timeout: Duration) -> Self {
-        Self {
-            timeout,
-            entries: Vec::new(),
-            heap: Heap::default(),
-        }
-    }
-
-    fn after(&self, now: Instant) -> Result<Instant, Error> {
-        now.checked_add(self.timeout).ok_or(Error::Overflow)
-    }
-
-    fn reserve(&mut self, slot: PackedSlot, limit: usize) -> Result<(), Error> {
-        let additional = slot.after().saturating_sub(self.entries.len());
-        try_reserve_bounded(&mut self.entries, limit, additional)
-    }
-
-    fn set(&mut self, slot: PackedSlot, at: Option<Instant>) {
-        if slot.after() > self.entries.len() {
-            self.entries.resize_with(slot.after(), Deadline::default);
-        }
-        let offset = slot.offset();
-        if self.entries[offset].at == at {
-            return;
-        }
-        self.entries[offset].at = at;
-        self.heap.update(
-            &mut self.entries,
-            offset,
-            |entry| &mut entry.rank,
-            |entry, _| entry.at,
-        );
-    }
-
-    fn remove(&mut self, slot: PackedSlot, extent: usize) {
-        self.set(slot, None);
-        self.entries.truncate(extent);
-        if extent == 0 {
-            self.entries = Vec::new();
-        } else if extent <= self.entries.capacity() / 4 {
-            self.entries.shrink_to(extent * 2);
-        }
-    }
-
-    fn first(&self) -> Option<(Instant, PackedSlot)> {
-        let offset = self.heap.first(&self.entries, |entry| &entry.rank)?;
-        Some((self.entries[offset].at?, PackedSlot::from_offset(offset)?))
     }
 }

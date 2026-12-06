@@ -145,3 +145,96 @@ fn monitor_reports_original_removal_before_changes_and_keeps_exact_queue_counts(
     })?;
     check(engine.output().is_none())
 }
+
+#[test]
+fn monitor_fanout_shares_wire_bytes_and_retires_only_the_full_subscriber() -> Result<(), Error> {
+    let mut engine = Engine::new(Local.identity(), Limits::default())?;
+    let slow = engine.accept()?;
+    let first = engine.accept()?;
+    let second = engine.accept()?;
+    let peer = PeerId([7; 32]);
+    let report = Monitor {
+        peer: peer.0,
+        network: 1,
+        status: 0,
+        last_validation: 0,
+        valid_until: 0,
+        next_validation: 0,
+        rtt: 0,
+        pending_messages: 0,
+        pending_bytes: 0,
+        address: b"tcp-monitor",
+    };
+    let mut book = Book::new(Limits::default())?;
+    book.budget.bytes = 2 * Response::Monitor(report).encoded_len()?;
+    for client in [&slow, &first, &second] {
+        book.admit(client.clone(), peer, true, None, Pending::new(book.budget))?;
+    }
+
+    for status in -1..=1 {
+        let updated = Monitor { status, ..report };
+        Book::broadcast(&mut book.subscribers, updated);
+        let mut next = |index: usize| {
+            let Some(FrameStorage::Shared(frame)) = book.subscribers[index].pending.pop() else {
+                return Err(Error::NotFound);
+            };
+            assert_eq!(Response::decode(frame.bytes())?, Response::Monitor(updated));
+            Ok(frame)
+        };
+        assert!(next(1)?.ptr_eq(&next(2)?));
+    }
+    assert_eq!(book.subscribers[0].failed, Some(Error::Capacity));
+    assert!(book.subscribers[0].pending.pop().is_none());
+    for subscriber in &book.subscribers[1..] {
+        assert_eq!(subscriber.failed, None);
+    }
+    book.close(&second);
+    Book::broadcast(&mut book.subscribers, report);
+    assert!(matches!(
+        book.output(),
+        Some(Output::Frame {
+            client,
+            bytes: FrameStorage::Unique(_),
+        }) if client == first
+    ));
+    Ok(())
+}
+
+#[test]
+fn link_projection_assumes_only_a_validated_request_and_preserves_provider_failure()
+-> Result<(), Error> {
+    let mut engine = Engine::new(Local.identity(), Limits::default())?;
+    let monitor = subscribe(&mut engine, false, [0; 32])?;
+    let client = engine.accept()?;
+    let mut bytes = [0; wire::REQUEST_BYTES];
+    let peer = [7; 32];
+    let size = Request::Links {
+        include_unconfirmed: false,
+        peer,
+    }
+    .encode(&mut bytes)?;
+    let bytes = &bytes[..size];
+    let times = Times::shared_coordinate(9);
+    let mut projected = false;
+    let result = engine.receive_links_at(&monitor, bytes, times, &Local, |_, _| {
+        projected = true;
+        Ok(Links::direct())
+    });
+    assert!(matches!(result, Err(Error::PermissionDenied)));
+    assert!(!projected);
+    let before = engine.monotonic_now();
+    let result = engine.receive_links_at(&client, bytes, times, &Local, |_, selected| {
+        assert_eq!(selected, PeerId(peer));
+        Err(Error::NotReady)
+    });
+    assert!(matches!(result, Err(Error::NotReady)));
+    assert_eq!(engine.monotonic_now(), before);
+    assert!(engine.output().is_none());
+    assert_eq!(
+        engine.receive_links_at(&client, bytes, times, &Local, |_, _| Ok(Links::direct()))?,
+        ReceiveOutcome::Accepted
+    );
+    output(&mut engine, &client, |response| {
+        response == Response::LinksEnd
+    })
+}

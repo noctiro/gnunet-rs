@@ -2,69 +2,137 @@
 //! durably reserved timestamps and original signing/storage terminal results.
 //! No cached record can create an ADD lease or perform a side effect here.
 use crate::{
-    addresses::{AddressLease, LocalAddress},
+    Limits,
+    addresses::{AddressBudget, AddressLease, LocalAddress},
     own_wire,
 };
 use alloc::{sync::Arc, vec::Vec};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
+use gnunet_hello::{ADDRESS_EXPIRATION, BLOCK_HEADER_LEN, MESSAGE_FIXED_LEN};
 use gnunet_types::Error;
+use gnunet_wire::official::{MAX_MESSAGE_SIZE, peerstore, pils};
 
 /// Default public HELLO signature lifetime, two days in microseconds.
-pub const HELLO_TTL: u64 = 172_800_000_000;
+pub const HELLO_TTL: u64 = ADDRESS_EXPIRATION.as_micros();
 /// Paced local retry/renewal floor, independent of a cache lifetime hint.
 pub const REFRESH_FLOOR: u64 = 30_000_000;
 /// Finite renewal cap, including for a FOREVER communicator forecast.
 pub const REFRESH_CAP: u64 = HELLO_TTL / 4;
-// Ordinary public PEERSTORE record: fixed60B plus subsystem/key wire NULs.
-const OWN_RECORD_PREFIX_BYTES: usize = 60 + own_wire::SUBSYSTEM.len() + 1 + own_wire::KEY.len() + 1;
+const OWN_RECORD_PREFIX_BYTES: usize =
+    peerstore::RECORD_PREFIX + own_wire::SUBSYSTEM.len() + own_wire::KEY.len() + 2;
 
-/// Complete output bounds for the new own-record publisher. Existing public
-/// STORE and iterator wrappers are equally60B; the extra31B is relative to PILS.
+/// Checked address ownership and complete wire sizes for local publication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PublicationBounds {
-    /// Unique serialized URI bytes including NULs, conservatively bounded.
-    pub address_bytes: usize,
-    /// Complete actual PILS announcement envelope.
-    pub pils_bytes: usize,
-    /// Complete public binary HELLO PEERSTORE record.
-    pub hello_record_bytes: usize,
-    /// Maximum public purpose29 record, or zero when no ADD can be admitted.
-    pub own_record_bytes: usize,
+    addresses: AddressBudget,
+    address_bytes: usize,
+    pils_bytes: usize,
+    hello_record_bytes: usize,
+    own_record_bytes: usize,
 }
 impl PublicationBounds {
+    /// Check the engine's control capacity and the enclosing service frame limits.
+    ///
+    /// # Errors
+    /// Refuses invalid transport control budgets and unrepresentable output.
+    pub fn for_transport(
+        limits: Limits,
+        pils_frame: usize,
+        store_frame: usize,
+    ) -> Result<Self, Error> {
+        limits.validate_control()?;
+        Self::checked(
+            limits.control_messages,
+            limits.control_bytes,
+            pils_frame,
+            store_frame,
+        )
+    }
+
     /// Refuse inconsistent output budgets before any owner/port is activated.
+    ///
+    /// # Errors
+    /// Returns `Capacity` if growth cannot fit the wire or service limits.
     pub fn checked(
         records: usize,
         owned_bytes: usize,
         pils_frame: usize,
         store_frame: usize,
     ) -> Result<Self, Error> {
-        let address_bytes = crate::addresses::maximum_serialized_bytes(records, owned_bytes)?;
-        let pils_bytes = address_bytes.checked_add(176).ok_or(Error::Capacity)?;
-        let hello_record_bytes = address_bytes.checked_add(207).ok_or(Error::Capacity)?;
-        let own_record_bytes = if records == 0 || owned_bytes < 6 {
-            0
-        } else {
-            // One native n and URI n+2 charge2n+2 in the original book.
-            ((owned_bytes - 2) / 2)
-                .checked_add(213)
+        let addresses = AddressBudget::new(records, owned_bytes);
+        let address_bytes = addresses.maximum_serialized_bytes()?;
+        let pils_bytes = address_bytes
+            .checked_add(pils::PEER_UPDATE_PREFIX + BLOCK_HEADER_LEN)
+            .ok_or(Error::Capacity)?;
+        let hello_record_bytes = address_bytes
+            .checked_add(peerstore::HELLO_RECORD_OVERHEAD + MESSAGE_FIXED_LEN)
+            .ok_or(Error::Capacity)?;
+        let own_record_bytes = if let Some(native_bytes) = addresses.maximum_native_bytes() {
+            own_wire::maximum_value_bytes(native_bytes)?
+                .checked_add(OWN_RECORD_PREFIX_BYTES)
                 .ok_or(Error::Capacity)?
+        } else {
+            0
         };
         if pils_bytes > pils_frame
             || hello_record_bytes > store_frame
             || own_record_bytes > store_frame
-            || pils_bytes > u16::MAX as usize
-            || hello_record_bytes > u16::MAX as usize
-            || own_record_bytes > u16::MAX as usize
+            || pils_bytes > MAX_MESSAGE_SIZE
+            || hello_record_bytes > MAX_MESSAGE_SIZE
+            || own_record_bytes > MAX_MESSAGE_SIZE
         {
             return Err(Error::Capacity);
         }
         Ok(Self {
+            addresses,
             address_bytes,
             pils_bytes,
             hello_record_bytes,
             own_record_bytes,
         })
+    }
+
+    /// Maximum ADD count permitted by both the row and owned-byte budgets.
+    pub const fn address_records(self) -> usize {
+        self.addresses.records()
+    }
+
+    /// Upper bound on unique serialized URI bytes including their NULs.
+    pub const fn address_bytes(self) -> usize {
+        self.address_bytes
+    }
+
+    /// Complete PILS peer announcement size at the address-byte limit.
+    pub const fn pils_bytes(self) -> usize {
+        self.pils_bytes
+    }
+
+    /// Complete public binary HELLO PEERSTORE record at the address-byte limit.
+    pub const fn hello_record_bytes(self) -> usize {
+        self.hello_record_bytes
+    }
+
+    /// Maximum public purpose29 record, or zero when no ADD can be admitted.
+    pub const fn own_record_bytes(self) -> usize {
+        self.own_record_bytes
+    }
+
+    /// Maximum purpose29 payload before the PEERSTORE wrapper.
+    pub const fn own_value_bytes(self) -> usize {
+        self.own_record_bytes
+            .saturating_sub(OWN_RECORD_PREFIX_BYTES)
+    }
+
+    /// Bound the purpose29 record bodies and wrappers across all live ADDs.
+    ///
+    /// # Errors
+    /// Returns `Capacity` if the aggregate bound cannot fit a `usize`.
+    pub fn total_own_record_bytes(self) -> Result<usize, Error> {
+        let overhead = OWN_RECORD_PREFIX_BYTES + own_wire::maximum_value_bytes(0)?;
+        self.address_records()
+            .checked_mul(overhead)
+            .and_then(|bytes| bytes.checked_add(self.addresses.total_native_bytes()))
+            .ok_or(Error::Capacity)
     }
 }
 
@@ -237,7 +305,7 @@ impl Certificate {
         if value_bound > maximum_value_bytes
             || value_bound
                 .checked_add(OWN_RECORD_PREFIX_BYTES)
-                .is_none_or(|bytes| bytes > u16::MAX as usize)
+                .is_none_or(|bytes| bytes > MAX_MESSAGE_SIZE)
         {
             return Err(Error::Capacity);
         }

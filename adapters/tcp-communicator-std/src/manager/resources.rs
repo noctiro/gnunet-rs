@@ -11,7 +11,10 @@ impl<'a> Communicator<'a> {
     /// Old peer debt and every already-read service frame reached a boundary.
     #[must_use]
     pub fn identity_quiescent(&self) -> bool {
-        self.is_quiescent() && self.peerstore.input_idle() && self.transport.input_idle()
+        self.peers.is_quiescent() && self.shared_identity_quiescent()
+    }
+    fn shared_identity_quiescent(&self) -> bool {
+        self.shared_quiescent() && self.peerstore.input_idle() && self.transport.input_idle()
     }
     /// Release all session borrows while retaining the exact original IPC owners.
     /// Pending peer, replay, callback or copied output debt refuses the handoff.
@@ -21,19 +24,29 @@ impl<'a> Communicator<'a> {
         reason = "A refused handoff retains the original framing and authority without allocating another owner"
     )]
     pub fn into_resources(self) -> Result<Resources, Rejected<Self>> {
-        if !self.is_empty()
-            || self.history_tainted
+        if self.history_tainted
             || self.admission == Admission::Stopping
-            || !self.identity_quiescent()
+            || !self.shared_identity_quiescent()
         {
             return Err(Rejected {
                 reason: Error::WouldBlock,
                 value: self,
             });
         }
+        let peers = match self.peers.into_empty() {
+            Ok(peers) => peers,
+            Err(Rejected { reason, value }) => {
+                return Err(Rejected {
+                    reason,
+                    value: Self {
+                        peers: value,
+                        ..self
+                    },
+                });
+            }
+        };
         let Self {
             owner,
-            peers,
             pending_send_limit,
             command_limit,
             queue_capacity,
@@ -61,7 +74,7 @@ impl<'a> Communicator<'a> {
         Ok(Resources {
             original: Box::new(Communicator {
                 owner,
-                peers: peers.into_empty(),
+                peers,
                 pending_send_limit,
                 command_limit,
                 queue_capacity,

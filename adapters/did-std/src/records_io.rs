@@ -224,7 +224,7 @@ impl Client<'_, '_, '_> {
             }
             let mut scratch = Scratch::new(self.limits)?;
             let present = did::select(
-                records.records(),
+                records.records().iter(),
                 mutation.did,
                 &mut scratch.workspace(),
                 self.limits.json,
@@ -411,7 +411,7 @@ impl Client<'_, '_, '_> {
                         pending = None;
                         let mut scratch = Scratch::new(limits)?;
                         let selected = did::select(
-                            answer.result()?.records(),
+                            answer.records().iter(),
                             did,
                             &mut scratch.workspace(),
                             limits.json,

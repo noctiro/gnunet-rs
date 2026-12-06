@@ -1,8 +1,8 @@
 //! Endpoint admission and lookup on the current TRANSPORT source.
 use super::{
-    Profile, Slot, Slots, TxPolicy, frozen,
+    IpFamily, PeerTarget, Slot, Slots, TxPolicy, frozen,
     liveness::{Deadlines, LastActivity},
-    transport::{self, Queue, QueueAddress},
+    transport::{self, AddressText, Queue},
 };
 use gnunet_resources::{reclaim_sparse, try_reserve_bounded, validate_array_capacity};
 use gnunet_service_runtime::framing::{Budget, OwnedFrame};
@@ -22,7 +22,7 @@ use withdrawals::Withdrawals;
 #[derive(Clone, Copy)]
 pub(super) struct Path {
     pub(super) peer: PeerId,
-    pub(super) target: SocketAddr,
+    pub(super) target: PeerTarget,
     pub(super) socket: usize,
 }
 
@@ -67,7 +67,7 @@ enum Phase {
 }
 
 pub(super) struct Endpoint {
-    target: SocketAddr,
+    target: PeerTarget,
     socket: usize,
     generation: u64,
     network: u32,
@@ -78,8 +78,12 @@ pub(super) struct Endpoint {
 }
 
 impl Endpoint {
-    pub(super) fn target(&self) -> SocketAddr {
+    pub(super) const fn native_target(&self) -> PeerTarget {
         self.target
+    }
+
+    pub(super) fn target(&self) -> SocketAddr {
+        self.native_target().address()
     }
 
     pub(super) fn socket(&self) -> usize {
@@ -153,9 +157,19 @@ pub(super) struct EndpointPlan {
     pub(super) insert: InsertEndpoint,
 }
 
+impl EndpointPlan {
+    pub(super) fn lease(&self) -> crate::discovery::validation::QueueLease {
+        crate::discovery::validation::QueueLease {
+            slot: self.insert.slot,
+            generation: self.insert.endpoint.generation,
+        }
+    }
+}
+
 pub(super) struct InsertEndpoint {
     endpoint: Endpoint,
     ids: Reservation,
+    slot: Slot,
 }
 
 #[expect(
@@ -232,6 +246,10 @@ pub(super) struct Endpoints {
 }
 
 impl Endpoints {
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+
     pub(super) fn new(limit: usize, lifetime: NonZeroU64) -> Result<Self, Error> {
         let queues = limit
             .checked_mul(2)
@@ -350,6 +368,18 @@ impl Endpoints {
         Ok(())
     }
 
+    /// Revoke only the original endpoint, never the replacement in a reused
+    /// packed slot. This transition performs no allocation or native I/O.
+    pub(super) fn retire_lease(&mut self, lease: crate::discovery::validation::QueueLease) {
+        if let Some(endpoint) = self.rows.get_mut(lease.slot)
+            && endpoint.generation == lease.generation
+            && matches!(endpoint.phase, Phase::Live)
+        {
+            endpoint.phase = Phase::Retiring;
+            self.deadlines.mark_due(&self.rows, lease.slot);
+        }
+    }
+
     pub(super) fn block_withdrawal(&mut self, slot: Slot) -> Result<(), Error> {
         let endpoint = self.rows.get_mut(slot).ok_or(Error::Stale)?;
         if !matches!(endpoint.phase, Phase::WaitingForDowns(_)) {
@@ -409,7 +439,7 @@ impl Endpoints {
         socket: Option<usize>,
     ) -> Option<(Slot, &Endpoint)> {
         self.for_peer_from(peer, 0).find(|(_, endpoint)| {
-            endpoint.target == target && socket.is_none_or(|id| endpoint.socket == id)
+            endpoint.target() == target && socket.is_none_or(|id| endpoint.socket == id)
         })
     }
 
@@ -431,14 +461,15 @@ impl Endpoints {
     pub(super) fn prepare(
         &mut self,
         path: Path,
-        profile: Profile,
+        family: IpFamily,
         context: EndpointContext,
         classify: &mut impl FnMut(SocketAddr) -> io::Result<u32>,
     ) -> Result<EndpointAdmission, EndpointPlanError> {
-        if let Some((_, endpoint)) = self.contact(path.peer, path.target, Some(path.socket)) {
+        let target = path.target.address();
+        if let Some((_, endpoint)) = self.contact(path.peer, target, Some(path.socket)) {
             return Ok(EndpointAdmission::existing(endpoint));
         }
-        if !profile.accepts(path.target) {
+        if !family.matches_native(target) {
             return Err(Error::InvalidInput.into());
         }
         let slot = self.rows.reserve_slot()?;
@@ -448,10 +479,14 @@ impl Endpoints {
         let ids = self.queue_ids.reserve(1)?;
         let kx = ids.first();
         let generation = self.generation.checked_add(1).ok_or(Error::Overflow)?;
-        let network = classify(path.target).map_err(EndpointPlanError::Classification)?;
-        let mut policy = context.transmit;
-        policy.datagram_bytes = profile.datagram_bytes();
-        let sender = Sender::new(context.local, path.peer, policy, context.now)?;
+        let network = classify(target).map_err(EndpointPlanError::Classification)?;
+        let sender = Sender::new(
+            context.local,
+            path.peer,
+            crate::socket::layout_for(family),
+            context.transmit,
+            context.now,
+        )?;
         let endpoint = Endpoint {
             target: path.target,
             socket: path.socket,
@@ -467,13 +502,17 @@ impl Endpoints {
             phase: Phase::Live,
         };
         let queue = endpoint.queue(kx, u64::MAX, false)?;
-        let address = QueueAddress::new(path.target)?;
-        let frame = frozen(address.setup_size(), |out| {
+        let address = AddressText::new(target)?;
+        let frame = frozen(address.queue_setup_size(), |out| {
             queue.setup(address.bytes(), out)
         })?;
         Ok(EndpointAdmission::New(EndpointPlan {
             frame,
-            insert: InsertEndpoint { endpoint, ids },
+            insert: InsertEndpoint {
+                endpoint,
+                ids,
+                slot,
+            },
         }))
     }
 
@@ -489,6 +528,7 @@ impl Endpoints {
             .rows
             .insert_reserved(prepared.endpoint)
             .map_err(|r| r.reason)?;
+        debug_assert_eq!(slot, prepared.slot);
         self.generation = generation;
         let rank = self.peer_start(&peer, slot.offset());
         let first_for_peer =
@@ -519,17 +559,18 @@ impl Endpoints {
     ) -> Result<Option<QueueGrant>, Error> {
         let endpoint = self.rows.get_mut(slot).ok_or(Error::Stale)?;
         let queues = endpoint.queues;
+        let target = endpoint.target();
         let boxed_mtu = endpoint.sender.boxed_mtu();
         let prepared = endpoint.sender.prepare_acknowledgement(peer, ack, now)?;
         let effect = if let Some(delta) = prepared.delta().filter(|_| queues.source == source) {
             let address = queues
                 .boxed
                 .is_none()
-                .then(|| QueueAddress::new(endpoint.target))
+                .then(|| AddressText::new(target))
                 .transpose()?;
             let size = address
                 .as_ref()
-                .map_or(transport::QUEUE_UPDATE_BYTES, QueueAddress::setup_size);
+                .map_or(transport::QUEUE_UPDATE_BYTES, AddressText::queue_setup_size);
             if room.frames == 0 || room.bytes < size {
                 return Err(Error::WouldBlock);
             }

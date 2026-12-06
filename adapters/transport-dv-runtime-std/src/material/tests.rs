@@ -1,7 +1,7 @@
 //! Fixed lease and actual cache-boundary regressions. These do not create
 //! native services, worker receipts, provider secrets or interoperability proof.
 use super::*;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport_dv_crypto::Instance as CryptoInstance;
 
 fn check(value: bool) -> Result<(), Protocol> {

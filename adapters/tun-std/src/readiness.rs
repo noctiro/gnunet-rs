@@ -246,14 +246,14 @@ impl OwnedTun {
         if prefix > 128 {
             return Err(invalid("IPv6 prefix overflow"));
         }
-        if !self.epoch.current() || self.handle.is_none() {
+        if !self.epoch_ref().current() {
             return Err(io::ErrorKind::NotConnected.into());
         }
         if Instant::now() >= until {
             return Err(io::ErrorKind::TimedOut.into());
         }
         tokio::runtime::Handle::try_current().map_err(|e| io::Error::other(e.to_string()))?;
-        let info = crate::platform::verify(self.native_fd()?)?;
+        let info = crate::platform::verify(self.native_fd())?;
         if info.index != self.info.index || info.name != self.info.name {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -441,7 +441,7 @@ pub(crate) fn watch(
     if prefix > 128 {
         return Err(invalid("IPv6 prefix overflow"));
     }
-    crate::helper::check_interface(&epoch, &info, until).map_err(io::Error::other)?;
+    crate::admin::check_interface(&epoch, &info, until).map_err(io::Error::other)?;
     let target = Ipv6Target {
         epoch,
         interface: info,

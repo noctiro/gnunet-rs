@@ -4,7 +4,7 @@ mod jobs;
 
 use crate::{Failure, time::Bounds};
 use gnunet_client_host::EndpointSource;
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_hello::{AddressSet, Limits as HelloLimits};
 use gnunet_pils::{
     Profile,
@@ -116,12 +116,13 @@ pub struct Limits {
 }
 impl Default for Limits {
     fn default() -> Self {
+        let timing = gnunet_transport_dv_bridge_host::session::settings::Timing::default();
         Self {
             client: Default::default(),
-            source: Duration::from_secs(86400),
-            initial: Duration::from_secs(30),
-            input: Duration::from_secs(10),
-            retire: Duration::from_secs(2),
+            source: timing.source,
+            initial: timing.initial,
+            input: timing.input,
+            retire: timing.retirement,
             jobs: 24,
         }
     }

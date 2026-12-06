@@ -25,24 +25,22 @@ use gnunet_service_runtime::ListenerPreparation;
 #[cfg(unix)]
 pub use identity::ConfiguredIdentityMismatch;
 pub use identity::verify_configured_identity;
-pub use reporting::{AdmissionFailure, Report};
-use std::{
-    error::Error,
-    future::Future,
-    io::{self, Write},
-    path::Path,
-    sync::Arc,
-};
+use reporting::DefaultDiagnostics;
+pub use reporting::{AdmissionDiagnostics, AdmissionFailure, Report};
+use std::{error::Error, future::Future, io, path::Path, sync::Arc};
 
-fn stderr_admission(failure: AdmissionFailure) -> Result<(), Box<dyn Error>> {
-    writeln!(
-        io::stderr().lock(),
-        "nse unadmitted subscriber {:?}: {}",
-        failure.peer,
-        failure.error
-    )?;
-    Ok(())
+/// Lifecycle hooks driven by the same foreground NSE run.
+pub struct ForegroundHooks<R, S, O, D> {
+    /// Observe an activated peer after its original sources agree.
+    pub ready: R,
+    /// Request retirement of the original foreground run.
+    pub shutdown: S,
+    /// Observe native subscriber socket events during the run.
+    pub observe_socket: O,
+    /// Report subscriber admission failures and monitor diagnostic failure.
+    pub diagnostics: D,
 }
+
 /// Load official installation defaults followed by the selected/default user file.
 pub fn configuration(selected: Option<&Path>) -> Result<Configuration, Box<dyn Error>> {
     let project = Arc::new(ProjectData::default());
@@ -76,9 +74,7 @@ fn configured_limits(config: &Configuration, mut limits: Limits) -> Result<Limit
 pub fn unix_access(config: &Configuration) -> Result<UnixAccess, gnunet_config::Error> {
     let read = |key: &[u8]| {
         config
-            .get(b"NSE", key)
-            .map(|_| config.get_yesno(b"NSE", key))
-            .transpose()
+            .get_optional_yesno(b"NSE", key)
             .map(|v| v.unwrap_or(false))
     };
     Ok(UnixAccess {
@@ -139,11 +135,12 @@ pub async fn foreground_with_clock(
             clock,
             sources: Sources::Configured,
         },
-        ready,
-        shutdown,
-        observe,
-        stderr_admission,
-        || false,
+        ForegroundHooks {
+            ready,
+            shutdown,
+            observe_socket: observe,
+            diagnostics: DefaultDiagnostics::Stderr,
+        },
         NoStatistics,
         Some(std::future::ready(Ok(()))),
     )
@@ -169,12 +166,13 @@ pub async fn foreground_prepared(
         config,
         listeners,
         limits,
-        ready,
-        shutdown,
-        observe,
+        ForegroundHooks {
+            ready,
+            shutdown,
+            observe_socket: observe,
+            diagnostics: DefaultDiagnostics::Stderr,
+        },
         Arc::new(SystemClock),
-        stderr_admission,
-        || false,
         NoStatistics,
     )
     .await
@@ -185,24 +183,18 @@ pub async fn foreground_prepared(
 /// and Unix finish precede proof storage and all CORE/PILS/Host work. This keeps
 /// native proof/close/first-error behavior in the same shared driver as ordinary
 /// [`foreground_with_clock`], without a background task or identity mutation.
-/// `diagnostic_failed` observes the caller's original permanent output-failure
-/// latch; taking a diagnostic error must not reopen that gate while this future
-/// is live. The ordinary no-logger wrappers have no such latch.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit actual prepared listeners, canonical clock and diagnostic owner"
-)]
 #[cfg(unix)]
 pub async fn foreground_prepared_with_clock<F: StatisticsFactory>(
     config: &Configuration,
     listeners: ListenerPreparation,
     limits: Limits,
-    ready: impl FnMut(&BoundListeners, [u8; 32]) -> io::Result<()>,
-    shutdown: impl Future<Output = io::Result<()>>,
-    observe: impl FnMut(SocketEvent),
+    hooks: ForegroundHooks<
+        impl FnMut(&BoundListeners, [u8; 32]) -> io::Result<()>,
+        impl Future<Output = io::Result<()>>,
+        impl FnMut(SocketEvent),
+        impl AdmissionDiagnostics,
+    >,
     clock: Arc<dyn RuntimeClock>,
-    diagnostic: impl FnMut(AdmissionFailure) -> Result<(), Box<dyn Error>>,
-    diagnostic_failed: impl Fn() -> bool,
     statistics_factory: F,
 ) -> Result<Report<F::Report>, Box<dyn Error>> {
     verify_configured_identity(config)?;
@@ -216,11 +208,7 @@ pub async fn foreground_prepared_with_clock<F: StatisticsFactory>(
             clock,
             sources: Sources::Configured,
         },
-        ready,
-        shutdown,
-        observe,
-        diagnostic,
-        diagnostic_failed,
+        hooks,
         statistics_factory,
         Some(std::future::ready(Ok(()))),
     )
@@ -231,21 +219,18 @@ pub async fn foreground_prepared_with_clock<F: StatisticsFactory>(
 /// The notification is polled once, only after real activation and the synchronous
 /// ready observer. Its fixed native deadline observes the same shutdown and
 /// diagnostic latch; failure still closes original hosts, statistics and Resolver.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit original listeners, process ports, diagnostics and readiness future"
-)]
 pub async fn foreground_listening_with_clock<F: StatisticsFactory>(
     config: &Configuration,
     bound: BoundListeners,
     limits: Limits,
-    ready: impl FnMut(&BoundListeners, [u8; 32]) -> io::Result<()>,
+    hooks: ForegroundHooks<
+        impl FnMut(&BoundListeners, [u8; 32]) -> io::Result<()>,
+        impl Future<Output = io::Result<()>>,
+        impl FnMut(SocketEvent),
+        impl AdmissionDiagnostics,
+    >,
     notification: impl Future<Output = Result<(), Box<dyn Error>>>,
-    shutdown: impl Future<Output = io::Result<()>>,
-    observe: impl FnMut(SocketEvent),
     clock: Arc<dyn RuntimeClock>,
-    diagnostic: impl FnMut(AdmissionFailure) -> Result<(), Box<dyn Error>>,
-    diagnostic_failed: impl Fn() -> bool,
     statistics_factory: F,
 ) -> Result<Report<F::Report>, Box<dyn Error>> {
     verify_configured_identity(config)?;
@@ -258,11 +243,7 @@ pub async fn foreground_listening_with_clock<F: StatisticsFactory>(
             clock,
             sources: Sources::Configured,
         },
-        ready,
-        shutdown,
-        observe,
-        diagnostic,
-        diagnostic_failed,
+        hooks,
         statistics_factory,
         Some(notification),
     )

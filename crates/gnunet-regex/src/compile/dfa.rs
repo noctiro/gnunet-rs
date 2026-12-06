@@ -2,6 +2,9 @@
 
 use super::{Budget, BuildError, Limit, parser::Nfa, storage::Buffer};
 
+const WORD_BITS: usize = u64::BITS as usize;
+const ALPHABET_WORDS: usize = (u8::MAX as usize + 1).div_ceil(WORD_BITS);
+
 #[derive(Clone, Copy)]
 pub(super) struct Transition {
     pub byte: u8,
@@ -151,28 +154,30 @@ impl Workspace<'_> {
         self.subsets.clear();
         self.candidate.clear();
 
-        let words = nfa.nodes.len().div_ceil(64);
+        let words = nfa.node_count().div_ceil(WORD_BITS);
         self.candidate
             .resize(words, 0, budget.limits.subset_words, Limit::SubsetWords)?;
         insert(&mut self.candidate, nfa.start);
         closure(&nfa, &mut self.candidate, &mut self.stack, budget)?;
         self.add_row(nfa.end, budget)?;
 
-        let mut alphabet = [false; 256];
-        for arc in nfa.arcs {
+        let mut alphabet = [0; ALPHABET_WORDS];
+        for label in nfa.labels() {
             budget.step()?;
-            if let Some(byte) = arc.byte {
-                alphabet[usize::from(byte)] = true;
+            if let Some(byte) = label {
+                insert(&mut alphabet, usize::from(byte));
             }
         }
 
         let mut index = 0;
         while index < self.rows.len() {
             let first = self.edges.len();
-            for (byte, present) in alphabet.iter().copied().enumerate().skip(1) {
-                if !present {
-                    continue;
-                }
+            for byte in alphabet
+                .iter()
+                .copied()
+                .enumerate()
+                .flat_map(|(index, word)| members(index, word))
+            {
                 let byte = byte as u8;
                 let subset = &self.subsets[index * words..][..words];
                 if !successors(&nfa, subset, byte, &mut self.candidate, budget)? {
@@ -317,13 +322,39 @@ impl Workspace<'_> {
 }
 
 fn contains(set: &[u64], index: usize) -> bool {
-    set[index / 64] & (1u64 << (index % 64)) != 0
+    set[index / WORD_BITS] & (1u64 << (index % WORD_BITS)) != 0
 }
 
 fn insert(set: &mut [u64], index: usize) -> bool {
-    let old = contains(set, index);
-    set[index / 64] |= 1u64 << (index % 64);
-    !old
+    let word = &mut set[index / WORD_BITS];
+    let bit = 1u64 << (index % WORD_BITS);
+    let fresh = *word & bit == 0;
+    *word |= bit;
+    fresh
+}
+
+fn members(index: usize, mut word: u64) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        let rest = word.checked_sub(1)?;
+        let bit = word.trailing_zeros() as usize;
+        word &= rest;
+        Some(index * WORD_BITS + bit)
+    })
+}
+
+fn visit_subset(
+    subset: &[u64],
+    budget: &mut Budget,
+    mut visit: impl FnMut(usize, &mut Budget) -> Result<(), BuildError>,
+) -> Result<(), BuildError> {
+    for (index, &word) in subset.iter().enumerate() {
+        // Charge each visited node, and charge for scanning even empty words.
+        budget.charge(u64::from(word.count_ones().max(1)))?;
+        for node in members(index, word) {
+            visit(node, budget)?;
+        }
+    }
+    Ok(())
 }
 
 fn closure(
@@ -333,21 +364,15 @@ fn closure(
     budget: &mut Budget,
 ) -> Result<(), BuildError> {
     stack.clear();
-    for index in 0..nfa.nodes.len() {
-        budget.step()?;
-        if contains(set, index) {
-            stack.push(index, budget.limits.stack, Limit::ParserStack)?;
-        }
-    }
+    visit_subset(set, budget, |node, budget| {
+        stack.push(node, budget.limits.stack, Limit::ParserStack)
+    })?;
     while let Some(index) = stack.pop() {
-        let mut edge = nfa.nodes[index].head;
-        while edge != usize::MAX {
+        for arc in nfa.outgoing(index) {
             budget.step()?;
-            let arc = &nfa.arcs[edge];
             if arc.byte.is_none() && insert(set, arc.to) {
                 stack.push(arc.to, budget.limits.stack, Limit::ParserStack)?;
             }
-            edge = arc.next;
         }
     }
     Ok(())
@@ -360,24 +385,20 @@ fn successors(
     candidate: &mut [u64],
     budget: &mut Budget,
 ) -> Result<bool, BuildError> {
-    candidate.fill(0);
     let mut any = false;
-    for (index, node) in nfa.nodes.iter().enumerate() {
-        budget.step()?;
-        if !contains(subset, index) {
-            continue;
-        }
-        let mut edge = node.head;
-        while edge != usize::MAX {
+    visit_subset(subset, budget, |node, budget| {
+        for arc in nfa.outgoing(node) {
             budget.step()?;
-            let arc = &nfa.arcs[edge];
             if arc.byte == Some(byte) {
+                if !any {
+                    candidate.fill(0);
+                    any = true;
+                }
                 insert(candidate, arc.to);
-                any = true;
             }
-            edge = arc.next;
         }
-    }
+        Ok(())
+    })?;
     Ok(any)
 }
 

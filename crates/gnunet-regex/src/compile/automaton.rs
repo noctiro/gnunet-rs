@@ -120,10 +120,32 @@ mod tests {
     use crate::compile::{Limit, Limits};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assertions report graph regressions"
-    )]
+    fn sparse_subsets_compile_within_work_budget() -> Result<(), BuildError> {
+        let expression = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\xff";
+        let mut memory = GraphMemory::<80, 80, 80, 40, 80, 40, 2>::new();
+        let mut workspace = memory.workspace();
+        let mut budget = Budget {
+            limits: Limits {
+                work: 35_000,
+                ..Limits::default()
+            },
+            steps: 0,
+        };
+        let graph = workspace.build(expression, &mut budget)?;
+        assert_eq!(graph.len(), expression.len() + 1);
+        for (index, &byte) in expression.iter().enumerate() {
+            let row = graph.row(index);
+            assert!(!row.accept);
+            assert_eq!(row.edges.len(), 1);
+            assert_eq!((row.edges[0].byte, row.edges[0].to), (byte, index + 1));
+        }
+        let last = graph.row(expression.len());
+        assert!(last.accept);
+        assert!(last.edges.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn graph_compacts_equivalent_rows_after_capacity_refusal() -> Result<(), BuildError> {
         let mut memory = GraphMemory::<16, 20, 16, 8, 8, 4, 1>::new();
         let mut workspace = memory.workspace();

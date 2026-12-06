@@ -7,8 +7,7 @@ license.workspace = true
 
 [dependencies]
 gnunet-secretsharing-host.workspace = true
-gnunet-secretsharing-decrypt-host.workspace = true
-gnunet-pils.workspace = true
+gnunet-pils-host = { workspace = true, features = ["identity-store", "initial-signer"] }
 gnunet-client-host.workspace = true
 gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }

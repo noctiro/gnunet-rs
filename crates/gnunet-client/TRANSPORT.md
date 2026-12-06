@@ -77,25 +77,14 @@ admit the initial four-message service receive window for every admitted peer.
 The host needs its own byte/frame/backpressure budgets. Resource rejection is
 explicit; the client does not alter wire sizes or truncate messages to fit.
 
-## Deliberate internal choices and current limits
-
-Rust uses typed permits and explicit native progress, rather than copying the C
-callback/MQ internals. Internal backoff strategy is a host choice. The C cancel
-implementation contains source-level assumptions about its own envelope and
-window state; the Rust API instead requires honest unwritten/started cancellation
-facts and preserves a partial frame. This is a local API contract, not a claim
-that every C internal cancellation branch was executed or reproduced.
+## Input validation and reference probe
 
 The supported strict decoder rejects unknown message types, unknown START option
 bits, nonzero reserved fields, malformed nested frames and zero RECV_OK deltas.
 The owner rejects duplicate CONNECT, payload for unannounced peers and unearned
-SEND_OK credit above its initial window. These checks accept the observed normal
-current-profile traffic; they do not certify all unusual upstream race paths or
-future extensions. Complete profile/recovery acceptance remains separate work.
+SEND_OK credit above its initial window.
 
-`examples/transport-ipc-oracle.rs` is a std test observer using the production
-codecs and owner. `vectors`/`decode` support independent C comparison; `serve`
-hosts a bounded test conversation for a C public client; `probe` drives the
-Rust owner against an service socket. This observer is not a production
-async host or a replacement TRANSPORT implementation. C services used in these
-tests remain independent reference counterparts, not Rust production backends.
+`examples/transport-ipc-oracle.rs` uses the production codecs and owner.
+`vectors` and `decode` compare the wire formats, `serve` hosts a test
+conversation for a C public client, and `probe` drives the Rust client against
+a service socket.

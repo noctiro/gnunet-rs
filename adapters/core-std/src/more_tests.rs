@@ -429,7 +429,7 @@ async fn actual_pils_feed_binds_expiration_context_hash_and_explicit_profile_bef
     assert_eq!(initial.public_key(), service.identity().public_key());
     let hash = [99; 64];
     let key = master.with_active_seed(&hash, Profile::Reference029, |seed| {
-        gnunet_crypto::EddsaPrivateKey::from_seed(*seed)
+        gnunet_eddsa::EddsaPrivateKey::from_seed(*seed)
     })?;
     let mut empty = [];
     let builder = HelloBuilder::new(&mut empty, limits);

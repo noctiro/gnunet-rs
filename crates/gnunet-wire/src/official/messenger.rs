@@ -2,7 +2,7 @@
 //! general ACK, cancel, message delivery proof or room/member state machine.
 //! Encoded chat-message tails remain opaque; parse their envelope separately.
 pub use super::identity::KeyType;
-use super::{Frame, MessageHeader, MessageType, message_type as mt};
+use super::{Frame, HEADER_LEN, MAX_MESSAGE_SIZE, MessageHeader, MessageType, message_type as mt};
 use core::fmt;
 use gnunet_types::Error;
 /// Exact typed body grammar for every active kind.
@@ -18,11 +18,12 @@ pub mod padding;
 /// Explicit producer-endian and FILE-name serialization profile.
 pub mod profile;
 /// Packed room/epoch/encryption record structures.
+#[cfg(feature = "messenger-records")]
 pub mod records;
 /// Actual Messenger API version in this pin (0.8).
 pub const VERSION: u32 = 8;
 /// CREATE and DESTROY fixed frame size.
-pub const CONNECTION_LEN: usize = 4;
+pub const CONNECTION_LEN: usize = HEADER_LEN;
 /// Full room interaction container before any optional initial public key.
 pub const ROOM_LEN: usize = 228;
 /// Room/member identifier plus raw reset field.
@@ -33,6 +34,17 @@ pub const SEND_PREFIX: usize = 68;
 pub const GET_LEN: usize = 132;
 /// RECV prefix before the complete encoded message.
 pub const RECV_PREFIX: usize = 328;
+/// Largest unpadded original representable in a local RECEIVE frame.
+pub const MAX_RECEIVE_MESSAGE_BYTES: usize = MAX_MESSAGE_SIZE - RECV_PREFIX;
+/// Flags used by the service when delivering a RECEIVE message.
+pub mod receive_flag {
+    /// The receiving client sent the message.
+    pub const SENT: u32 = 1;
+    /// A peer sent the message independently of a room member.
+    pub const PEER: u32 = 4;
+    /// The service recently handled the message.
+    pub const RECENT: u32 = 8;
+}
 /// Opaque potentially sensitive body. Debug never exposes chat text, transcript,
 /// private/group payload, capability or other carried material. The borrowed
 /// view cannot erase its owner; use a zeroizing owner for retained frames.
@@ -140,6 +152,29 @@ fn put_room(out: &mut [u8], r: Room<'_>) {
     out[100..164].copy_from_slice(r.previous);
     out[164..228].copy_from_slice(r.epoch);
 }
+
+fn put_send_key(output: &mut [u8], key: &[u8; 64]) {
+    output[HEADER_LEN..SEND_PREFIX].copy_from_slice(key);
+}
+
+/// Write the official SEND header and room key without copying the message.
+/// The header declares the full IPC frame length, although the output need
+/// only have space for [`SEND_PREFIX`] bytes. Errors leave the output unchanged.
+pub fn encode_send_prefix(
+    key: &[u8; 64],
+    message_len: usize,
+    output: &mut [u8],
+) -> Result<usize, Error> {
+    let total = SEND_PREFIX
+        .checked_add(message_len)
+        .ok_or(Error::Overflow)?;
+    let header = MessageHeader::from_total_size(mt::MESSENGER_ROOM_SEND_MESSAGE, total)?;
+    let output = output.get_mut(..SEND_PREFIX).ok_or(Error::Capacity)?;
+    header.encode(output)?;
+    put_send_key(output, key);
+    Ok(SEND_PREFIX)
+}
+
 /// Actual active client-to-service IPC. CREATE has no key/name payload; OPEN
 /// and ENTRY may append one complete initial public key, unlike their replies.
 #[derive(Clone, Copy)]
@@ -203,11 +238,11 @@ impl<'a> Request<'a> {
         let frame = Frame::decode(bytes)?;
         match frame.header().message_type() {
             mt::MESSENGER_CONNECTION_CREATE => {
-                exact(bytes, 4)?;
+                exact(bytes, CONNECTION_LEN)?;
                 Ok(Self::Create)
             }
             mt::MESSENGER_CONNECTION_DESTROY => {
-                exact(bytes, 4)?;
+                exact(bytes, CONNECTION_LEN)?;
                 Ok(Self::Destroy)
             }
             kind @ (mt::MESSENGER_ROOM_OPEN | mt::MESSENGER_ROOM_ENTRY) => {
@@ -271,7 +306,7 @@ impl<'a> Request<'a> {
     /// Entire outer frame size. An inner message's semantic validity is separate.
     pub fn encoded_len(self) -> Result<usize, Error> {
         match self {
-            Self::Create | Self::Destroy => Ok(4),
+            Self::Create | Self::Destroy => Ok(CONNECTION_LEN),
             Self::Open { public_key, .. } | Self::Entry { public_key, .. } => {
                 size(self.message_type(), ROOM_LEN, public_key.map_or(0, |_| 36))
             }
@@ -297,7 +332,7 @@ impl<'a> Request<'a> {
             }
             Self::Close { room } | Self::Sync { room } => put_room(output, room),
             Self::Send { key, message } => {
-                output[4..68].copy_from_slice(key);
+                put_send_key(output, key);
                 output[SEND_PREFIX..n].copy_from_slice(message.expose());
             }
             Self::Get { key, hash } => {
@@ -348,7 +383,7 @@ pub enum Response<'a> {
         hash: &'a [u8; 64],
         /// Original epoch hash.
         epoch: &'a [u8; 64],
-        /// Original BE32 flags, including unknown bits.
+        /// Original producer-native flags, including unknown bits.
         flags: u32,
         /// Original sensitive encoded message bytes.
         message: SensitiveBytes<'a>,
@@ -397,7 +432,7 @@ impl<'a> Response<'a> {
                 })
             }
             mt::MESSENGER_ROOM_RECV_MESSAGE => {
-                let flags = u32::from_be_bytes(*array(bytes, 324)?);
+                let flags = profile.endian.read_u32(*array(bytes, 324)?);
                 Ok(Self::Receive {
                     key: array(bytes, 4)?,
                     sender: array(bytes, 68)?,
@@ -494,7 +529,7 @@ impl<'a> Response<'a> {
                 output[132..196].copy_from_slice(context);
                 output[196..260].copy_from_slice(hash);
                 output[260..324].copy_from_slice(epoch);
-                output[324..RECV_PREFIX].copy_from_slice(&flags.to_be_bytes());
+                output[324..RECV_PREFIX].copy_from_slice(&profile.endian.write_u32(flags));
             }
         }
         Ok(prefix)

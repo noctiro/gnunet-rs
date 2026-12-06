@@ -170,16 +170,42 @@ fn client(
     ))
 }
 fn response() -> Result<Vec<u8>, Failure> {
+    result_response(17, ipc::Chains::new(&[], 0)?)
+}
+fn result_response(id: u32, chain: ipc::Chains<'_>) -> Result<Vec<u8>, Failure> {
     let response = ipc::Response::Result {
-        kind: gnunet_wire::official::message_type::ABD_VERIFY_RESULT,
-        id: 17,
+        kind: ABD_VERIFY_RESULT,
+        id,
         found: 1,
-        chain: ipc::Chains::new(&[], 0)?,
+        chain,
         delegates: ipc::Delegates::new(&[], 0)?,
     };
     let mut bytes = vec![0; response.encoded_len()?];
     response.encode(&mut bytes)?;
     Ok(bytes)
+}
+fn large_response(id: u32) -> Result<Vec<u8>, Failure> {
+    let mut key = [3; ipc::KEY_BYTES];
+    key[..4].copy_from_slice(&ipc::EDKEY.to_be_bytes());
+    let key = ipc::Key::new(&key)?;
+    let attribute = vec![b'a'; 8 * 1024];
+    let chain = ipc::Chain {
+        issuer: key,
+        subject: key,
+        issuer_attribute: &attribute,
+        subject_attribute: None,
+    };
+    let mut encoded = vec![0; chain.encoded_len()?];
+    chain.encode(&mut encoded)?;
+    result_response(id, ipc::Chains::new(&encoded, 1)?)
+}
+
+async fn send_large_response(
+    mut peer: UnixStream,
+    response: Vec<u8>,
+) -> std::io::Result<(UnixStream, Vec<u8>)> {
+    peer.write_all(&response).await?;
+    Ok((peer, response))
 }
 
 #[test]
@@ -324,6 +350,69 @@ fn whole_original_request_still_accepts_exact_expected_response() -> Result<(), 
         let mut byte = [0; 1];
         if tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte)).await?? != 0 {
             return Err("terminal result left old MQ open".into());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn large_result_moves_the_native_receive_buffer() -> Result<(), Failure> {
+    runtime()?.block_on(async {
+        let directory = Directory::new()?;
+        let (mut client, listener) = client(&directory, false, 65535)?;
+        let (peer, epoch) = attached(&mut client, &listener).await?;
+        whole(&mut client).await?;
+        let writer = tokio::spawn(send_large_response(peer, large_response(17)?));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let original = loop {
+                if !matches!(client.drive().await?, Progress::Activity { .. }) {
+                    return Err("expected native response activity".into());
+                }
+                if let Some(frame) = client.channel.framing().and_then(|framed| framed.frame()) {
+                    break frame.as_ptr();
+                }
+            };
+            let Progress::Result {
+                observation,
+                receipt,
+            } = client.drive().await?
+            else {
+                return Err("expected whole response".into());
+            };
+            let (_peer, response) = writer.await??;
+            if !std::ptr::eq(observation.bytes().as_ptr(), original)
+                || observation.bytes() != response
+                || receipt.response_bytes != response.len()
+                || receipt.epoch.as_ref() != Some(&epoch)
+                || !client.closed
+            {
+                return Err("response did not retain its native allocation or receipt".into());
+            }
+            Ok::<(), Failure>(())
+        })
+        .await?
+    })
+}
+
+#[test]
+fn large_result_for_another_request_is_refused() -> Result<(), Failure> {
+    runtime()?.block_on(async {
+        let directory = Directory::new()?;
+        let (mut client, listener) = client(&directory, false, 65535)?;
+        let (peer, epoch) = attached(&mut client, &listener).await?;
+        whole(&mut client).await?;
+        let writer = tokio::spawn(send_large_response(peer, large_response(18)?));
+        let (loss, _) = lost(&mut client).await?;
+        let (_peer, response) = tokio::time::timeout(Duration::from_secs(2), writer).await???;
+        if !matches!(
+            loss.cause,
+            Cause::Failure(Error::Protocol(Fault::Malformed))
+        ) || loss.receipt.response_bytes != response.len()
+            || loss.receipt.epoch.as_ref() != Some(&epoch)
+            || !loss.receipt.request_written
+            || !client.closed
+        {
+            return Err("wrong request ID was accepted or lost original receipt facts".into());
         }
         Ok(())
     })

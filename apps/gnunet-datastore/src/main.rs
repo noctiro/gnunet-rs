@@ -75,10 +75,7 @@ fn run() -> Result<(), Failure> {
         options,
         std::env::args_os(),
         &program::Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     )?;
     let prepared = match prepared {
         Preparation::Ready(p) => *p,

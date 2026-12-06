@@ -11,12 +11,17 @@ pub use build::{
     plan,
 };
 pub use inline::{
-    InlineBuffers, InlineHint, VerifiedInline, automatic_inline_fits, hints, verify_inline,
+    InlineBuffers, InlineHint, MAX_INLINE_CONTENT_BYTES, VerifiedInline, automatic_inline_fits,
+    hints, inline_content_size, inline_metadata_window, verify_inline, verify_inline_payload,
 };
 pub use parse::{
     Entry, Event, Failure, Parser, Policy, Progress, RangeRef, Segment, Stage, Status, Summary,
 };
-pub use source::{SourceError, SourceParser, SourceProgress, VerifiedDirectory, VerifiedEntry};
+#[cfg(feature = "alloc")]
+pub use source::GrowingSourceParser;
+pub use source::{
+    ParsedEntry, SourceError, SourceParser, SourceProgress, VerifiedDirectory, VerifiedEntry,
+};
 
 /// Official eight-byte directory prefix.
 pub const MAGIC: &[u8; 8] = b"\x89GND\r\n\x1a\n";
@@ -104,7 +109,21 @@ impl core::error::Error for Error {}
 pub fn filename<'a>(items: impl IntoIterator<Item = metadata::Item<'a>>) -> Option<&'a [u8]> {
     items
         .into_iter()
-        .find_map(|item| (item.kind == 180).then(|| item.text()).flatten())
+        .filter(|item| item.kind == metadata::GNUNET_ORIGINAL_FILENAME)
+        .find_map(|item| item.text())
+}
+/// Project a directory member's original filename to its component. Official
+/// scanners append one `/` to directory names. The caller validates the
+/// component for its filesystem before opening or creating anything.
+pub fn member_filename<'a>(
+    items: impl Iterator<Item = metadata::Item<'a>> + Clone,
+) -> Option<&'a [u8]> {
+    let name = filename(items.clone())?;
+    Some(if claims_directory(items) == Some(true) {
+        name.strip_suffix(b"/").unwrap_or(name)
+    } else {
+        name
+    })
 }
 /// First textual MIME claim, using bounded ASCII case folding only.
 pub fn claims_directory<'a>(items: impl IntoIterator<Item = metadata::Item<'a>>) -> Option<bool> {

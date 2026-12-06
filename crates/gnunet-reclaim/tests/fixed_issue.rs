@@ -74,10 +74,6 @@ fn selected(output: &mut [u8]) -> Result<ValidatedIssue<'_>, Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "asserts issue record and response framing"
-)]
 fn prepares_official_record_order_and_one_presentation_per_credential() -> Result<(), Error> {
     let mut request = [0; 512];
     let issue = selected(&mut request)?;
@@ -178,7 +174,6 @@ fn prepares_official_record_order_and_one_presentation_per_credential() -> Resul
 }
 
 #[test]
-#[expect(clippy::panic_in_result_fn, reason = "checks exact reuse and refusal")]
 fn reuse_requires_the_private_descriptor_rp_and_exact_selection() -> Result<(), Error> {
     let mut request = [0; 512];
     let issue = selected(&mut request)?;
@@ -256,10 +251,6 @@ fn matches_row(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "asserts input, capacity and provider failures"
-)]
 fn validates_limits_and_provider_binding() -> Result<(), Error> {
     let mut request = [0; 512];
     assert!(matches!(

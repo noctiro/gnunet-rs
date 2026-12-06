@@ -29,7 +29,9 @@ EdDSA checks. Configured work0 explicitly skips authentication and gains none of
 that security credit. Distance remains the origin's signed claim, as in the
 reference verifier; local generation exposes its internal native-timestamp-byte
 profile without adding any wire field. Counter enumeration is only an internal
-search order. Work is caller-budgeted and never wraps a counter silently.
+search order. Hosts allocate `WorkBits::memory_blocks()` blocks of type
+`crypto::ProofBlock` and reuse them for proof admission and search. A zero
+threshold needs no scratch.
 
 Durable owners recover an absent state, a checkpoint with the first untested
 counter, a confirmed proof or exhausted search. A successful candidate can

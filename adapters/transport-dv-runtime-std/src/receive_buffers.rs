@@ -4,14 +4,15 @@ use super::packet_bytes::PacketBytes;
 use gnunet_transport::dv;
 use gnunet_transport_dv_crypto::{OpenBuffers, Opened, ReleasedBuffer, Task, cache::ReceiveEpoch};
 use gnunet_types::Error;
-use gnunet_wire::official::{FrameBuffer, HEADER_LEN};
+use gnunet_wire::official::{FrameBuffer, HEADER_LEN, MAX_MESSAGE_SIZE};
 use std::{fmt, mem, num::NonZeroUsize};
 use zeroize::Zeroize;
 
 const OVERHEAD: usize = dv::BOX_PREFIX + dv::PAYLOAD_PREFIX;
+const MIN_FRAME_BYTES: usize = OVERHEAD + HEADER_LEN;
 
 fn check_frame_ceiling(frame_bytes: usize) -> Result<(), Error> {
-    if (OVERHEAD + HEADER_LEN..=usize::from(u16::MAX)).contains(&frame_bytes) {
+    if (MIN_FRAME_BYTES..=MAX_MESSAGE_SIZE).contains(&frame_bytes) {
         Ok(())
     } else {
         Err(Error::InvalidInput)
@@ -96,8 +97,8 @@ impl<'scratch, 'out> ReceiveBuffers<'scratch, 'out> {
         })
     }
 
-    pub(super) fn matches(&self, frame_bytes: usize) -> bool {
-        frame_bytes <= self.frame_bytes
+    pub(super) fn supports_ceiling(&self, frame_bytes: usize) -> bool {
+        (MIN_FRAME_BYTES..=self.frame_bytes).contains(&frame_bytes)
     }
 
     /// Select one slot without taking its buffer or consuming capacity. An

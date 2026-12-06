@@ -57,6 +57,7 @@ pub(super) struct Layout {
     pub(super) bytes: usize,
     pub(super) language: Span,
     pub(super) work: u64,
+    pub(super) largest_block: usize,
 }
 
 pub(super) struct Table<'a> {
@@ -93,6 +94,14 @@ impl Table<'static> {
             edges: Buffer::heap(),
             bytes: Buffer::heap(),
         }
+    }
+
+    pub(super) fn backing_bytes(&self) -> Result<usize, BuildError> {
+        self.records
+            .backing_bytes()
+            .checked_add(self.edges.backing_bytes())
+            .and_then(|size| size.checked_add(self.bytes.backing_bytes()))
+            .ok_or(BuildError::Overflow)
     }
 }
 

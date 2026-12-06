@@ -5,7 +5,8 @@
 //! Carrier replacement requires another owner. Methods here manage only the
 //! official address-validation messages and local reachability lease.
 use crate::p2p::{CHALLENGE_PURPOSE, Challenge, MAX_VALIDITY, VALIDATION_INTERVAL, Validation};
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey};
+use gnunet_types::Entropy;
 use gnunet_types::{Error, MonoInstant, RelativeTime};
 use zeroize::Zeroizing;
 

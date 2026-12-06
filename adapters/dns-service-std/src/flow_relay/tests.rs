@@ -1,16 +1,61 @@
 //! Ordinary loopback socket adapter and pure endpoint checks; no provider runs.
-use super::{RelayLimits, TcpUpstream, same_endpoint};
+use super::{ApplicationDelivery, Phase, RelayLimits, TcpUpstream, same_endpoint};
 use std::{
     future::poll_fn,
     io,
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
+    task::Poll,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::Builder,
-    time::Instant,
 };
+
+#[test]
+fn a_coalesced_application_read_resumes_in_bounded_upstream_windows() {
+    let mut delivery = ApplicationDelivery {
+        bytes: b"abcdefg".to_vec().into(),
+        written: 0,
+        until: tokio::time::Instant::now() + Duration::from_secs(1),
+    };
+    for (expected, written) in [(b"abc", 1), (b"bcd", 3), (b"efg", 3)] {
+        assert!(
+            delivery
+                .poll_write(3, |bytes| {
+                    assert_eq!(bytes, expected);
+                    Poll::Pending
+                })
+                .is_pending()
+        );
+        assert!(matches!(
+            delivery.poll_write(3, |bytes| {
+                assert_eq!(bytes, expected);
+                Poll::Ready(Ok(written))
+            }),
+            Poll::Ready(Ok(count)) if count == written
+        ));
+    }
+    assert!(delivery.is_drained());
+}
+
+#[test]
+fn short_idle_timeout_starts_only_after_opening_finishes() {
+    let limits = RelayLimits {
+        idle_timeout: Duration::from_secs(1),
+        open_timeout: Duration::from_secs(10),
+        ..RelayLimits::default()
+    };
+    let start = tokio::time::Instant::now();
+    let opening = Phase::opening(start, limits);
+    let connected = start + Duration::from_secs(5);
+    assert_eq!(opening.deadline(), start + limits.open_timeout);
+    assert_eq!(
+        Phase::transferring(connected, limits).deadline(),
+        connected + limits.idle_timeout
+    );
+}
 
 #[test]
 fn endpoint_matching_keeps_the_original_zone_and_ignores_flow_labels() {
@@ -43,10 +88,6 @@ fn endpoint_matching_keeps_the_original_zone_and_ignores_flow_labels() {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Ordinary private TCP loopback verifies exact bytes and independent half-close, without constructing any native flow"
-)]
 fn socket_upstream_keeps_bytes_after_write_half_close_and_canceled_read_wait() -> io::Result<()> {
     const MAXIMUM: usize = 3;
     Builder::new_current_thread()
@@ -57,6 +98,7 @@ fn socket_upstream_keeps_bytes_after_write_half_close_and_canceled_read_wait() -
             let socket = TcpStream::connect(listener.local_addr()?).await?;
             let (mut peer, _) = listener.accept().await?;
             let mut upstream = TcpUpstream::socket(socket);
+            assert!(upstream.site_local_tcp_route().is_none());
             let query = [0, 5, 0x12, 0x34, 0, 0xff, 0, 0, 2, 0xab, 0xcd];
             let mut written = 0;
             while written < query.len() {

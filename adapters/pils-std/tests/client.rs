@@ -1,17 +1,19 @@
 //! Native AF_UNIX client progress, cancellation and local service composition.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible real socket regressions assert independent protocol and ownership facts"
-)]
+use gnunet_config::Configuration;
 use gnunet_pils::{
     HelloLimits, MasterKey, Profile, Service,
     client::{Completion, Identity, Inbound, Instance, KeyTarget},
 };
 use gnunet_pils_host::{
-    Host, Limits as ServiceLimits,
     client::{Client, EndpointSource, Limits, Progress},
+    identity as keys,
+    service::Limits as ServiceLimits,
+    startup,
 };
-use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
+use gnunet_service_runtime::{
+    BoundListeners, LocalListenerAccess,
+    clock::{RuntimeClock, SystemClock},
+};
 use gnunet_types::Error;
 use gnunet_wire::official::SignaturePurpose;
 use socket2::{Domain, SockAddr, Socket, Type};
@@ -25,64 +27,81 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{sync::oneshot, time::Instant};
+
+mod support;
+use support::Scratch;
+
+const ENDPOINT_FILE: &str = "socket";
+const KEY_FILE: &str = "peer.key";
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Server {
-    path: PathBuf,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<io::Result<usize>>>,
+    directory: Scratch,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<io::Result<u64>>>,
 }
 impl Server {
     fn new() -> Result<Self> {
-        let mut random = [0; 8];
-        getrandom::fill(&mut random)?;
-        let path =
-            std::env::temp_dir().join(format!("pils-native-{:016x}", u64::from_be_bytes(random)));
-        std::fs::create_dir(&path)?;
-        Self::at(path)
+        Self::at(Scratch::new()?)
     }
-    fn at(path: PathBuf) -> Result<Self> {
-        let listener = listener(&path.join("socket"))?;
-        let service = Service::<4096>::new(
-            MasterKey::from_seed([17; 32]),
-            Profile::Reference029,
-            SystemClock.sample()?.now.as_micros(),
-            hello(),
+    fn at(directory: Scratch) -> Result<Self> {
+        let mut config = Configuration::default();
+        let key = directory.0.join(KEY_FILE);
+        config.set_value(
+            b"PEER",
+            b"PRIVATE_KEY",
+            Some(&gnunet_native::os_bytes::encode(key.as_os_str())),
         )?;
-        let mut host = Host::new(
-            listener,
-            service,
+        let prepared = startup::prepare(
+            &config,
+            Arc::new(SystemClock),
             ServiceLimits {
                 clients: 8,
-                receive_bytes: 65535,
-                transmit_bytes: 262140,
-                accepts_per_step: 8,
-                address_bytes: 4096,
+                ..ServiceLimits::default()
             },
         )?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let path = directory.0.join(ENDPOINT_FILE);
+        let (stop, stopped) = oneshot::channel();
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
-            let mut requests = 0;
-            while !flag.load(Ordering::SeqCst) {
-                let now = SystemClock
-                    .sample()
-                    .map_err(io::Error::other)?
-                    .now
-                    .as_micros();
-                requests += host.poll_once(now)?.requests;
-                thread::sleep(Duration::from_millis(1));
-            }
-            Ok(requests)
+            runtime()?.block_on(async {
+                let bound = BoundListeners::bind_local(path, LocalListenerAccess::Owner).await?;
+                let report = startup::foreground_listening(
+                    prepared,
+                    bound,
+                    |_, _| ready.send(()).map_err(io::Error::other),
+                    async {
+                        let _requested_stop = stopped.await;
+                        Ok(())
+                    },
+                    |_| {},
+                    |_| Ok(()),
+                )
+                .await
+                .map_err(|error| io::Error::other(error.to_string()))?;
+                Ok(report.requests)
+            })
         });
-        Ok(Self {
-            path,
-            stop,
+        let mut server = Self {
+            directory,
+            stop: Some(stop),
             thread: Some(thread),
-        })
+        };
+        if let Err(error) = started.recv() {
+            server.finish()?;
+            return Err(error.into());
+        }
+        Ok(server)
     }
-    fn finish(&mut self) -> Result<usize> {
-        self.stop.store(true, Ordering::SeqCst);
+    fn endpoint(&self) -> PathBuf {
+        self.directory.0.join(ENDPOINT_FILE)
+    }
+    fn master_key(&self) -> io::Result<MasterKey> {
+        Ok(keys::load_existing(&self.directory.0.join(KEY_FILE))?.into_master_key())
+    }
+    fn finish(&mut self) -> Result<u64> {
+        drop(self.stop.take());
         let thread = self.thread.take().ok_or(Error::Stale)?;
         Ok(thread
             .join()
@@ -97,11 +116,10 @@ fn listener(path: &Path) -> io::Result<Socket> {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        drop(self.stop.take());
         if let Some(thread) = self.thread.take() {
             let _joined = thread.join();
         }
-        let _removed = std::fs::remove_dir_all(&self.path);
     }
 }
 fn hello() -> HelloLimits {
@@ -119,7 +137,7 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 fn client<'a>(instance: &'a mut Instance, server: &Server, slice: usize) -> Result<Client<'a, 4>> {
     Ok(Client::new(
         instance,
-        EndpointSource::unix(server.path.join("socket")),
+        EndpointSource::unix(server.endpoint()),
         Profile::Reference029,
         Limits {
             pending_operations: 4,
@@ -153,7 +171,7 @@ fn real_native_source_signs_owned_original_bytes_and_wait_deadline_does_not_canc
     runtime()?.block_on(async {
         let mut instance = Instance::new();
         let mut client = client(&mut instance, &server, 65535)?;
-        client.enable_local_key(MasterKey::from_seed([17; 32]))?;
+        client.enable_local_key(server.master_key()?)?;
         let identity = identity(&mut client).await?;
         assert_eq!(
             client.local_key().ok_or(Error::NotReady)?.public_key(),
@@ -349,7 +367,7 @@ mod clock_ports {
             b"pils",
             b"UNIXPATH",
             Some(&gnunet_native::os_bytes::encode(
-                server.path.join("socket").as_os_str(),
+                server.endpoint().as_os_str(),
             )),
         )?;
         let client = Client::new(
@@ -425,7 +443,7 @@ mod clock_ports {
         runtime()?.block_on(async {
             let mut instance = Instance::new();
             let (mut client, clock) = configured(&mut instance, &server)?;
-            client.enable_local_key(MasterKey::from_seed([17; 32]))?;
+            client.enable_local_key(server.master_key()?)?;
             let old = identity(&mut client).await?;
             let op = client.sign(&region()?, KeyTarget::Exact(old))?;
             let loss = client.reconnect()?;
@@ -765,17 +783,12 @@ fn dropped_pending_future_preserves_partial_announcement_and_fatal_secret_eof_re
 }
 #[test]
 fn initial_native_failure_retains_same_mq_then_attaches_without_replaying_identity() -> Result<()> {
-    let mut random = [0; 8];
-    getrandom::fill(&mut random)?;
-    let path =
-        std::env::temp_dir().join(format!("pils-initial-{:016x}", u64::from_be_bytes(random)));
-    std::fs::create_dir(&path)?;
-    // The eventual Server owns cleanup of the same directory.
+    let directory = Scratch::new()?;
     runtime()?.block_on(async {
         let mut instance = Instance::new();
         let mut client = Client::<4>::new(
             &mut instance,
-            EndpointSource::unix(path.join("socket")),
+            EndpointSource::unix(directory.0.join(ENDPOINT_FILE)),
             Profile::Reference029,
             Limits {
                 pending_operations: 4,
@@ -802,7 +815,7 @@ fn initial_native_failure_retains_same_mq_then_attaches_without_replaying_identi
         };
         assert_eq!(client.epoch(), Some(epoch));
         assert_eq!(client.pending(), 1);
-        let mut server = Server::at(path.clone())?;
+        let mut server = Server::at(directory)?;
         let mut connected = 0;
         let mut observed = 0;
         let mut written = 0;

@@ -1,13 +1,9 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite filesystem/receiver witnesses assert actual durable state and original IO boundaries."
-)]
 use super::*;
-use gnunet_crypto::Entropy;
+use gnunet_types::Entropy;
 use gnunet_udp_communicator_core::{
     Identity,
     receive::{Policy as RxPolicy, Receiver},
-    send::{Policy as TxPolicy, Sender},
+    send::{DatagramLayout, Policy as TxPolicy, Sender},
 };
 use std::{fs, path::PathBuf};
 use std::{
@@ -54,8 +50,8 @@ fn durable_receiver_restart_rejects_captured_kx_and_binds_both_identities() -> T
     let mut sender = Sender::new(
         a.peer(),
         b.peer(),
+        DatagramLayout::new(192)?,
         TxPolicy {
-            datagram_bytes: 192,
             secrets: 4,
             ..TxPolicy::default()
         },
@@ -113,16 +109,19 @@ fn durable_receiver_restart_rejects_captured_kx_and_binds_both_identities() -> T
 fn bounded_peer_namespace_and_monotime_reservations_survive_restart() -> Test {
     let scratch = Scratch::new()?;
     let local = [2; 32];
-    let mut journal = Journal::open(&scratch.0, local, 1)?;
+    let mut journal = Journal::open(&scratch.0, local, 2)?;
+    journal.commit_time(local, [3; 32], 42)?;
     journal.commit_time(local, [1; 32], 0)?;
     assert!(matches!(
         journal.commit_time(local, [1; 32], 0),
         Err(JournalError::Core(Error::Replay))
     ));
     assert!(matches!(
-        journal.commit_time(local, [3; 32], 1),
+        journal.commit_time(local, [4; 32], 1),
         Err(JournalError::Core(Error::Capacity))
     ));
+    assert_eq!(journal.commits(), 2);
+    journal.commit_time(local, [1; 32], 1)?;
     assert_eq!(journal.reserve_monotime(10, 64)?, (10, 73));
     let state = fs::read(scratch.0.join(DATA))?;
     assert!(matches!(
@@ -131,8 +130,9 @@ fn bounded_peer_namespace_and_monotime_reservations_survive_restart() -> Test {
     ));
     assert_eq!(fs::read(scratch.0.join(DATA))?, state);
     drop(journal);
-    let mut journal = Journal::open(&scratch.0, local, 1)?;
-    assert_eq!(journal.latest([1; 32])?, Some(0));
+    let mut journal = Journal::open(&scratch.0, local, 2)?;
+    assert_eq!(journal.latest([1; 32])?, Some(1));
+    assert_eq!(journal.latest([3; 32])?, Some(42));
     assert_eq!(journal.reserve_monotime(1, 2)?, (74, 75));
     Ok(())
 }
@@ -152,6 +152,7 @@ fn losing_the_writer_fence_after_rename_blocks_admission_until_recovery() -> Tes
             .file,
     )?;
     journal.commit_time(local, peer, 10)?;
+    let older = fs::read(live.join(DATA))?;
     gnunet_native::filesystem::validate_readonly(
         &journal
             .current
@@ -203,14 +204,6 @@ fn losing_the_writer_fence_after_rename_blocks_admission_until_recovery() -> Tes
     fs::rename(&original_pending, live.join(DATA))?;
     // Replacing the on-disk target with a different valid older snapshot must
     // not let recovery adopt it as the original pending transaction.
-    let older = Snapshot {
-        highwater: 0,
-        records: vec![Record {
-            peer,
-            monotonic: 10,
-        }],
-    }
-    .encode(local)?;
     fs::write(live.join(DATA), older)?;
     assert!(journal.recover().is_err());
     assert!(!journal.quiescent()?);
@@ -257,14 +250,9 @@ fn changed_committed_inode_cannot_authorize_reads_or_replace_newer_state() -> Te
         .initial();
 
     let path = scratch.0.join(DATA);
-    let newer = Snapshot {
-        highwater: 0,
-        records: vec![Record {
-            peer,
-            monotonic: 99,
-        }],
-    }
-    .encode(local)?;
+    let newer = Snapshot::default()
+        .advance_peer(peer, 99, 1)?
+        .encode(local)?;
     let mut edited = File::options().write(true).open(&path)?;
     edited.write_all(&newer)?;
     edited.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5_000))?;

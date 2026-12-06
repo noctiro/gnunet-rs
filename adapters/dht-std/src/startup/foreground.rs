@@ -1,11 +1,12 @@
-//! Actual standard SERVICE lifetime over one native DHT owner and one Resolver.
+//! Drive and retire one native DHT owner using its host's lifecycle controls.
 use super::{
     Cause, Ready, Settings,
-    control::{Mode, Reports},
-    resolver::{Cleanup, Resolver},
+    control::{Control, Reports},
 };
 use crate::{Error as HostError, Event, Instances, Ports, Progress, Report, Server};
-use gnunet_service_runtime::{BoundListeners, network::SocketPolicy};
+use gnunet_service_runtime::{
+    BoundListeners, network::SocketPolicy, network_change::NetworkChanges,
+};
 use std::{
     error::Error,
     fmt,
@@ -28,7 +29,7 @@ enum Reason {
 struct Failures {
     original: Option<Cause>,
     running: Option<HostError>,
-    resolver: Option<gnunet_resolver_broker::BrokerError>,
+    resolver: Option<Cause>,
     signal: Option<Cause>,
     cleanup: Option<HostError>,
     resolver_close: Option<Cause>,
@@ -62,7 +63,7 @@ impl Error for Failures {
         self.original
             .as_deref()
             .or_else(|| self.running.as_ref().map(|e| e as &dyn Error))
-            .or_else(|| self.resolver.as_ref().map(|e| e as &dyn Error))
+            .or(self.resolver.as_deref())
             .or(self.signal.as_deref())
             .or_else(|| self.cleanup.as_ref().map(|e| e as &dyn Error))
             .or(self.resolver_close.as_deref())
@@ -89,12 +90,12 @@ impl Grace {
     }
 }
 struct Random;
-impl gnunet_crypto::Entropy for Random {
+impl gnunet_types::Entropy for Random {
     fn fill(&mut self, output: &mut [u8]) -> Result<(), gnunet_types::Error> {
         getrandom::fill(output).map_err(|_| gnunet_types::Error::EntropyUnavailable)
     }
 }
-fn observe(event: Event, reports: Reports<'_>, ready: &mut Option<[u8; 32]>) {
+fn observe(event: Event, reports: impl Reports, ready: &mut Option<[u8; 32]>) {
     match event {
         Event::Ready { peer } => {
             *ready = Some(peer);
@@ -124,22 +125,65 @@ pub(super) async fn run(
     settings: &Settings,
     bound: &BoundListeners,
     ports: Ports,
-    mut resolver: Resolver,
-    cleanup: &Cleanup,
-    mut mode: Mode<'_>,
+    control: &mut impl Control,
     socket_policy: &SocketPolicy,
+    changes: NetworkChanges,
 ) -> Result<Report, Cause> {
-    let reports = mode.reports();
-    if mode.stopping().await? {
-        return Ok(Report::default());
+    let outcome = drive(settings, bound, ports, control, socket_policy, changes).await;
+    let resolver_close = control.close_resolver().err();
+    let mut failures = match outcome {
+        Ok(Some(failures)) => failures,
+        early => {
+            let result = early.map(|_| Report::default());
+            return combine_cleanup(result, resolver_close);
+        }
+    };
+    if failures.resolver_close.is_none() {
+        failures.resolver_close = resolver_close;
+    } else if let Some(error) = resolver_close {
+        failures.original = Some(Box::new(Pair {
+            original: failures.original.take(),
+            independent: error,
+        }));
+    }
+    failures.output = control.stopped(&failures.report).err();
+    let reports = control.reports();
+    reports.debug(
+        "dht.stopped",
+        format_args!(
+            "DHT actual report={:?}; reason={:?}",
+            failures.report, failures.reason
+        ),
+    );
+    failures.logging = reports.take_error();
+    if failures.failed() {
+        Err(Box::new(failures))
+    } else {
+        Ok(failures.report)
+    }
+}
+
+async fn drive(
+    settings: &Settings,
+    bound: &BoundListeners,
+    ports: Ports,
+    control: &mut impl Control,
+    socket_policy: &SocketPolicy,
+    changes: NetworkChanges,
+) -> Result<Option<Failures>, Cause> {
+    let reports = control.reports();
+    if control.stopping().await? {
+        return Ok(None);
     }
     let mut instances = Instances::default();
-    let mut server = Server::new_with_socket_policy(
+    let mut server = Server::configured(
         &mut instances,
         ports,
         settings.native,
         settings.blocks()?,
         socket_policy,
+        &settings.cache,
+        changes,
     )?;
     let listeners = bound.listeners();
     let mut random = Random;
@@ -152,7 +196,8 @@ pub(super) async fn run(
         loop {
             enum Turn {
                 Host(Result<Progress, HostError>),
-                Resolver(gnunet_resolver_broker::BrokerError),
+                Resolver(Cause),
+                Network(Cause),
                 Signal(Result<(), Cause>),
                 Guard(HostError),
                 Activity,
@@ -163,7 +208,7 @@ pub(super) async fn run(
                 if reports.failed() {
                     return Poll::Ready(Turn::Logger);
                 }
-                if let Poll::Ready(signal) = mode.poll_stop(cx) {
+                if let Poll::Ready(signal) = control.poll_stop(cx) {
                     return Poll::Ready(Turn::Signal(signal));
                 }
                 // These original hard guards cannot be hidden by a perpetually
@@ -176,13 +221,16 @@ pub(super) async fn run(
                     }
                     Ok(None) => {}
                 }
+                if let Err(error) = control.poll_network(cx) {
+                    return Poll::Ready(Turn::Network(error));
+                }
                 for offset in 0..2 {
                     if reports.failed() {
                         return Poll::Ready(Turn::Logger);
                     }
                     let resolving = (offset == 0) == resolver_first;
                     if resolving {
-                        match resolver.poll(cx, reports) {
+                        match control.poll_resolver(cx) {
                             Poll::Ready(Err(error)) => return Poll::Ready(Turn::Resolver(error)),
                             Poll::Ready(Ok(_)) => {
                                 resolver_first = false;
@@ -225,6 +273,7 @@ pub(super) async fn run(
                     failures.reason = Some(Reason::Failed);
                     break;
                 }
+                Turn::Network(error) => return Err(error),
                 Turn::Host(Ok(Progress::Closed)) => {
                     failures.reason = Some(Reason::NativeClosed);
                     break;
@@ -232,7 +281,7 @@ pub(super) async fn run(
                 Turn::Host(Ok(Progress::Ready | Progress::Activity)) | Turn::Activity => {}
             }
             if !announced && server.is_ready() {
-                if mode.stopping().await? {
+                if control.stopping().await? {
                     failures.reason = Some(if reports.failed() {
                         Reason::Logger
                     } else {
@@ -241,7 +290,8 @@ pub(super) async fn run(
                     break;
                 }
                 let peer = ready.ok_or("DHT readiness did not retain the actual identity event")?;
-                mode.announce(Ready { peer }, listeners.len(), settings)
+                control
+                    .announce(Ready { peer }, listeners.len(), settings)
                     .await?;
                 announced = true;
             }
@@ -259,7 +309,7 @@ pub(super) async fn run(
         while !server.is_closed() {
             enum End {
                 Progress(Result<Progress, HostError>),
-                Resolver(gnunet_resolver_broker::BrokerError),
+                Resolver(Cause),
                 Signal(Result<(), Cause>),
                 Expired,
                 Activity,
@@ -269,7 +319,7 @@ pub(super) async fn run(
                     return Poll::Ready(End::Expired);
                 }
                 reports.register(cx);
-                if let Poll::Ready(signal) = mode.poll_stop(cx) {
+                if let Poll::Ready(signal) = control.poll_stop(cx) {
                     return Poll::Ready(End::Signal(signal));
                 }
                 // Even a permanently failed Logger or clock cannot suppress the
@@ -279,7 +329,7 @@ pub(super) async fn run(
                     Poll::Pending => {}
                 }
                 if resolver_live && !reports.failed() {
-                    match resolver.poll(cx, reports) {
+                    match control.poll_resolver(cx) {
                         Poll::Ready(Err(error)) => return Poll::Ready(End::Resolver(error)),
                         Poll::Ready(Ok(_)) => return Poll::Ready(End::Activity),
                         Poll::Pending => {}
@@ -330,31 +380,22 @@ pub(super) async fn run(
         }
     }
     failures.report = server.into_report();
-    resolver.close();
-    let resolver_close = cleanup.take_error();
-    if failures.resolver_close.is_none() {
-        failures.resolver_close = resolver_close;
-    } else if let Some(error) = resolver_close {
-        failures.original = Some(Box::new(Pair {
-            original: failures.original.take(),
-            independent: error,
-        }));
-    }
-    failures.output = mode.stopped(&failures.report).err();
-    reports.debug(
-        "dht.stopped",
-        format_args!(
-            "DHT actual report={:?}; reason={:?}",
-            failures.report, failures.reason
-        ),
-    );
-    failures.logging = reports.take_error();
-    if failures.failed() {
-        Err(Box::new(failures))
-    } else {
-        Ok(failures.report)
+    Ok(Some(failures))
+}
+
+pub(super) fn combine_cleanup<T>(
+    result: Result<T, Cause>,
+    cleanup: Option<Cause>,
+) -> Result<T, Cause> {
+    match cleanup {
+        Some(independent) => Err(Box::new(Pair {
+            original: result.err(),
+            independent,
+        })),
+        None => result,
     }
 }
+
 #[derive(Debug)]
 struct Pair {
     original: Option<Cause>,

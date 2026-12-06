@@ -1,15 +1,16 @@
 //! Explicit native indexed, keyword and namespace storage publication.
 use super::service::{datastore_client, duration, target};
 use gnunet::{
-    crypto::gns::EdkeySecret,
     datastore_host::{Instance, ReservationSlot, Slot},
     fs::{Keywords, Limits as UriLimits, Uri, metadata},
     fs_host::{
         Buffers, Control,
         ipc::EndpointSource,
+        namespace::Publication,
         network::ublock::{PublishedUblocks, UblockFailure, UblockOptions, UblockProgress},
     },
 };
+use gnunet_crypto::gns::EdkeySecret;
 use std::{
     error::Error,
     ffi::OsStr,
@@ -200,10 +201,12 @@ pub(super) fn namespace(
                 .store_namespace(
                     client,
                     &secret,
-                    label,
-                    update,
-                    uri,
-                    metadata.as_ref(),
+                    Publication {
+                        identifier: label,
+                        update,
+                        uri,
+                        metadata: metadata.as_ref(),
+                    },
                     options,
                     |_| Control::Continue,
                 )

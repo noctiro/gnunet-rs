@@ -1,7 +1,7 @@
 //! Persistent searches and result delivery with bounded duplicate history.
 #![cfg(feature = "alloc")]
 
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_regex::{BlockEdge, Hash, accept::AcceptMaterial, encode_state, first_key};
 use gnunet_regex_service::{ClientId, Core, Error, JobId, Limits, Reply, Times, Work};
 use gnunet_wire::official::regex::{Request, StringBytes};
@@ -9,10 +9,6 @@ use gnunet_wire::official::regex::{Request, StringBytes};
 const INPUT: &[u8] = b"match";
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check query ownership, result delivery and expiry at each step"
-)]
 fn full_duplicate_cache_preserves_both_original_searches() -> Result<(), Error> {
     let mut core = Core::new(Limits {
         seen_results: 1,
@@ -90,10 +86,6 @@ fn full_duplicate_cache_preserves_both_original_searches() -> Result<(), Error> 
     Ok(())
 }
 
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check that each backend GET belongs to the original search"
-)]
 fn start_get(
     core: &mut Core,
     owner: &ClientId,

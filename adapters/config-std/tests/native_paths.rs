@@ -1,8 +1,4 @@
 //! Native filename contexts are explicit and do not mutate the process cwd.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert native path identity, explicit context isolation and finite resource refusal"
-)]
 use gnunet_config::Environment;
 use std::{
     cell::Cell,

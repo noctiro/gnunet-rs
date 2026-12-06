@@ -1,9 +1,8 @@
 //! Configuration for native listeners, service bounds and provider composition.
-use super::HelperPrograms;
-#[cfg(feature = "program")]
-use crate::server::ProviderMode;
+#[cfg(feature = "service")]
+use crate::settings::Reversal;
 use crate::{
-    manager::Failure,
+    Failure,
     server::{self, Mode},
 };
 use gnunet_config::Configuration;
@@ -20,9 +19,13 @@ pub struct Settings {
 #[cfg(feature = "program")]
 pub(crate) enum Work {
     Auto,
-    Managed(ProviderMode, Box<ProviderSettings>),
+    #[cfg(feature = "service")]
+    Discovery(Box<ProviderSettings>),
+    #[cfg(feature = "challenge")]
+    Test(crate::challenge::Settings),
 }
 
+#[cfg(feature = "service")]
 pub(crate) struct ProviderSettings {
     pub discovery: crate::settings::Settings,
     pub core: gnunet_nat::state::Limits,
@@ -35,11 +38,10 @@ pub(crate) struct ListenerSettings {
     pub grace: Duration,
 }
 fn number(c: &Configuration, section: &[u8], key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(if c.have_value(section, key) {
-        usize::try_from(c.get_number(section, key)?)?
-    } else {
-        default
-    })
+    Ok(c.get_optional_number(section, key)?
+        .map(usize::try_from)
+        .transpose()?
+        .unwrap_or(default))
 }
 fn duration(
     c: &Configuration,
@@ -47,11 +49,9 @@ fn duration(
     key: &[u8],
     default: Duration,
 ) -> Result<Duration, Failure> {
-    let d = if c.have_value(section, key) {
-        Duration::from_micros(c.get_time(section, key)?)
-    } else {
-        default
-    };
+    let d = c
+        .get_optional_time(section, key)?
+        .map_or(default, Duration::from_micros);
     if d.is_zero()
         || d.as_micros() > u128::from(u64::MAX)
         || Instant::now().checked_add(d).is_none()
@@ -71,18 +71,21 @@ impl Settings {
         let listener = ListenerSettings::read(c, mode)?;
         let work = match mode {
             Mode::Auto => Work::Auto,
-            Mode::Nat | Mode::Test => {
-                let mode = if mode == Mode::Nat {
-                    ProviderMode::Nat
-                } else {
-                    ProviderMode::Test
-                };
+            #[cfg(feature = "service")]
+            Mode::Nat => {
+                #[cfg(feature = "reversal")]
+                let discovery =
+                    crate::settings::Settings::read_with_reversal(c, Reversal::installed(c)?)?;
+                #[cfg(not(feature = "reversal"))]
                 let discovery = crate::settings::Settings::read(c)?;
-                Work::Managed(
-                    mode,
-                    Box::new(ProviderSettings::read(c, listener.native, discovery)?),
-                )
+                Work::Discovery(Box::new(ProviderSettings::read(
+                    c,
+                    listener.native,
+                    discovery,
+                )?))
             }
+            #[cfg(feature = "challenge")]
+            Mode::Test => Work::Test(crate::challenge::Settings::read(c)?),
         };
         Ok(Self { listener, work })
     }
@@ -93,22 +96,26 @@ impl Work {
     pub(crate) const fn mode(&self) -> Mode {
         match self {
             Self::Auto => Mode::Auto,
-            Self::Managed(ProviderMode::Nat, _) => Mode::Nat,
-            Self::Managed(ProviderMode::Test, _) => Mode::Test,
+            #[cfg(feature = "service")]
+            Self::Discovery(_) => Mode::Nat,
+            #[cfg(feature = "challenge")]
+            Self::Test(_) => Mode::Test,
         }
     }
 }
 
+#[cfg(feature = "service")]
 pub(super) fn embedded(
     c: &Configuration,
-    helper_programs: Option<HelperPrograms>,
+    reversal: Reversal,
 ) -> Result<(ListenerSettings, ProviderSettings), Failure> {
     let listener = ListenerSettings::read(c, Mode::Nat)?;
-    let discovery = crate::settings::Settings::read_embedded(c, helper_programs.map(|p| p.paths))?;
+    let discovery = crate::settings::Settings::read_with_reversal(c, reversal)?;
     let providers = ProviderSettings::read(c, listener.native, discovery)?;
     Ok((listener, providers))
 }
 
+#[cfg(feature = "service")]
 impl ProviderSettings {
     fn read(
         c: &Configuration,
@@ -145,17 +152,16 @@ impl ListenerSettings {
             first_input: duration(c, b"nat-rust", b"FIRST_INPUT_TIMEOUT", d.first_input)?,
             input_lifetime: duration(c, b"nat-rust", b"INPUT_LIFETIME", d.input_lifetime)?,
             output_lifetime: duration(c, b"nat-rust", b"OUTPUT_LIFETIME", d.output_lifetime)?,
-            transient_lifetime: if mode == Mode::Test {
-                duration(c, b"nat-rust", b"TRANSIENT_LIFETIME", d.transient_lifetime)?
-            } else {
-                d.transient_lifetime
+            transient_lifetime: match mode {
+                #[cfg(feature = "challenge")]
+                Mode::Test => {
+                    duration(c, b"nat-rust", b"TRANSIENT_LIFETIME", d.transient_lifetime)?
+                }
+                _ => d.transient_lifetime,
             },
         };
         let flag = |key: &[u8]| -> Result<bool, Failure> {
-            Ok(c.get(section, key)
-                .map(|_| c.get_yesno(section, key))
-                .transpose()?
-                .unwrap_or(false))
+            Ok(c.get_optional_yesno(section, key)?.unwrap_or(false))
         };
         Ok(Self {
             native,
@@ -176,10 +182,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert the parsed service policy"
-    )]
     fn auto_listener_does_not_parse_nat_discovery_settings() -> Result<(), Failure> {
         let mut config = Configuration::default();
         config.set_value(b"nat", b"USE_STUN", Some(b"YES"))?;
@@ -189,6 +191,7 @@ mod tests {
         let settings = Settings::read(&config, Mode::Auto)?;
         assert_eq!(settings.work.mode(), Mode::Auto);
         assert_eq!(settings.listener.native.clients, 9);
+        #[cfg(feature = "service")]
         assert!(Settings::read(&config, Mode::Nat).is_err());
         Ok(())
     }

@@ -1,28 +1,27 @@
 //! Fair polling of shared services and ready original peers.
 
-use super::{Activity, Communicator, HostError, OwnedFailure, Progress, ReplayHistory, SessionId};
-use gnunet_crypto::Entropy;
+use super::{
+    Activity, Communicator, HostError, OwnedFailure, Progress, ReplayHistory, SessionId,
+    service_io::Service, sessions::ReadyPeer,
+};
 use gnunet_tcp_communicator_core::session::Time;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use std::task::{Context, Poll};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Task {
-    PeerstoreWrite,
-    PeerstoreRead,
-    TransportWrite,
-    TransportRead,
+    ServiceWrite(Service),
+    ServiceRead(Service),
     Peers,
 }
 
 impl Task {
     fn next(self) -> Self {
         match self {
-            Self::PeerstoreWrite => Self::PeerstoreRead,
-            Self::PeerstoreRead => Self::TransportWrite,
-            Self::TransportWrite => Self::TransportRead,
-            Self::TransportRead => Self::Peers,
-            Self::Peers => Self::PeerstoreWrite,
+            Self::ServiceWrite(service) => Self::ServiceRead(service),
+            Self::ServiceRead(Service::Peerstore) => Self::ServiceWrite(Service::Transport),
+            Self::ServiceRead(Service::Transport) => Self::Peers,
+            Self::Peers => Self::ServiceWrite(Service::Peerstore),
         }
     }
 }
@@ -92,17 +91,11 @@ impl Communicator<'_> {
         let mut task = start;
         loop {
             let result = match task {
-                Task::PeerstoreWrite => self
-                    .poll_service_tx(cx, time, true)
+                Task::ServiceWrite(service) => self
+                    .poll_service_write(cx, time, service)
                     .map(|r| report(r, None)),
-                Task::PeerstoreRead => self
-                    .poll_service_rx(cx, time, true)
-                    .map(|r| report(r, None)),
-                Task::TransportWrite => self
-                    .poll_service_tx(cx, time, false)
-                    .map(|r| report(r, None)),
-                Task::TransportRead => self
-                    .poll_service_rx(cx, time, false)
+                Task::ServiceRead(service) => self
+                    .poll_service_read(cx, time, service)
                     .map(|r| report(r, None)),
                 Task::Peers => self.poll_peers(cx, time, ports, entropy),
             };
@@ -125,8 +118,8 @@ impl Communicator<'_> {
         entropy: &mut impl Entropy,
     ) -> Poll<Result<Progress, OwnedFailure>> {
         self.peers.begin_turn(time.now, cx.waker());
-        while let Some(slot) = self.peers.pop_ready() {
-            if let Poll::Ready(progress) = self.poll_peer(slot, cx, time, ports, entropy) {
+        while let Some(peer) = self.peers.pop_ready() {
+            if let Poll::Ready(progress) = self.poll_peer(peer, cx, time, ports, entropy) {
                 return Poll::Ready(progress);
             }
         }
@@ -138,12 +131,13 @@ impl Communicator<'_> {
 
     fn poll_peer(
         &mut self,
-        slot: usize,
+        peer: ReadyPeer,
         parent: &mut Context<'_>,
         time: Time,
         ports: &mut impl ReplayHistory,
         entropy: &mut impl Entropy,
     ) -> Poll<Result<Progress, OwnedFailure>> {
+        let ReadyPeer { slot, wake } = peer;
         let row = self.peers.ready_row(slot);
         let key = row.key;
         if row
@@ -155,7 +149,6 @@ impl Communicator<'_> {
             self.peers.schedule(slot);
             return Poll::Ready(report(Err(cause), Some(self.id(key))));
         }
-        let wake = row.wake.clone();
         let mut native = Context::from_waker(&wake);
         let phase = row.peer.core.phase();
         let first = row.task;

@@ -80,6 +80,7 @@ enum Reply {
     Missing,
     RejectedDelete,
     Corrupt,
+    Disconnect,
 }
 fn frame(stream: &mut TcpStream) -> Result<Vec<u8>, Failure> {
     let mut head = [0; 4];
@@ -91,6 +92,49 @@ fn frame(stream: &mut TcpStream) -> Result<Vec<u8>, Failure> {
     stream.read_exact(&mut data[4..])?;
     Ok(data)
 }
+
+fn response(reply: Reply, request: &[u8]) -> Result<Option<Vec<u8>>, Failure> {
+    let expected: u16 = if matches!(reply, Reply::RejectedDelete) {
+        1850
+    } else {
+        431
+    };
+    check(
+        request[2..4] == expected.to_be_bytes(),
+        "unexpected NAMECACHE operation",
+    )?;
+    if matches!(reply, Reply::Disconnect) {
+        return Ok(None);
+    }
+    let mut data = if matches!(reply, Reply::RejectedDelete) {
+        let mut data = vec![0, 12, 7, 59];
+        data.extend_from_slice(&request[4..8]);
+        data.extend_from_slice(&(-7_i32).to_be_bytes());
+        data
+    } else {
+        let block = if matches!(reply, Reply::Missing) {
+            &[][..]
+        } else {
+            BLOCK
+        };
+        let size = u16::try_from(16 + block.len())?;
+        let mut data = size.to_be_bytes().to_vec();
+        data.extend_from_slice(&432_u16.to_be_bytes());
+        data.extend_from_slice(&request[4..8]);
+        data.extend_from_slice(if block.is_empty() {
+            &[0; 8]
+        } else {
+            &BLOCK[104..112]
+        });
+        data.extend_from_slice(block);
+        data
+    };
+    if matches!(reply, Reply::Corrupt) {
+        *data.last_mut().ok_or("empty block")? ^= 1;
+    }
+    Ok(Some(data))
+}
+
 fn run(reply: Reply) -> Result<(), Failure> {
     let directory = Directory::new()?;
     let defaults = directory.0.join("defaults");
@@ -157,42 +201,12 @@ fn run(reply: Reply) -> Result<(), Failure> {
         request.len() == 72 && request[8..] == *QUERY,
         "command derived a different public query",
     )?;
-    let mut response = if matches!(reply, Reply::RejectedDelete) {
-        check(
-            request[2..4] == 1850_u16.to_be_bytes(),
-            "delete sent wrong operation",
-        )?;
-        let mut data = vec![0, 12, 7, 59];
-        data.extend_from_slice(&request[4..8]);
-        data.extend_from_slice(&(-7_i32).to_be_bytes());
-        data
+    if let Some(response) = response(reply, &request)? {
+        for part in response.chunks(5) {
+            stream.write_all(part)?;
+        }
     } else {
-        check(
-            request[2..4] == 431_u16.to_be_bytes(),
-            "lookup sent wrong operation",
-        )?;
-        let block = if matches!(reply, Reply::Missing) {
-            &[][..]
-        } else {
-            BLOCK
-        };
-        let size = u16::try_from(16 + block.len())?;
-        let mut data = size.to_be_bytes().to_vec();
-        data.extend_from_slice(&432_u16.to_be_bytes());
-        data.extend_from_slice(&request[4..8]);
-        data.extend_from_slice(if block.is_empty() {
-            &[0; 8]
-        } else {
-            &BLOCK[104..112]
-        });
-        data.extend_from_slice(block);
-        data
-    };
-    if matches!(reply, Reply::Corrupt) {
-        *response.last_mut().ok_or("empty block")? ^= 1;
-    }
-    for part in response.chunks(5) {
-        stream.write_all(part)?;
+        drop(stream);
     }
     let output = child.output()?;
     match reply {
@@ -217,6 +231,18 @@ fn run(reply: Reply) -> Result<(), Failure> {
             !output.status.success() && output.stdout.is_empty(),
             "corrupt block exposed plaintext or succeeded",
         )?,
+        Reply::Disconnect => {
+            let error = String::from_utf8_lossy(&output.stderr);
+            check(
+                !output.status.success()
+                    && output.stdout.is_empty()
+                    && error.contains("SourceLost")
+                    && error.contains("whole_local_write: true")
+                    && error.contains("actual_result: None")
+                    && error.contains("retired_original: Some"),
+                "lost reply did not retain the original write, loss and retired operation",
+            )?;
+        }
     }
     Ok(())
 }
@@ -235,4 +261,8 @@ fn normal_delete_preserves_signed_failure() -> Result<(), Failure> {
 #[test]
 fn normal_corrupt_lookup_exposes_no_plaintext() -> Result<(), Failure> {
     run(Reply::Corrupt)
+}
+#[test]
+fn normal_lookup_reports_loss_after_original_write() -> Result<(), Failure> {
+    run(Reply::Disconnect)
 }

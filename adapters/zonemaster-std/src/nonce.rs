@@ -1,13 +1,15 @@
 //! Durable per-official-storage-key expiration allocation before any sealing.
 //! No secret or record body is stored here. This is a private local namespace,
 //! not a GNUnet protocol, a key import format, or proof of unknown prior history.
-use gnunet_snapshot_host::backend::{Committed, Limits as StoreLimits, Namespace, Store};
+use gnunet_snapshot_host::backend::{
+    Committed, Continuity, Failure as StoreFailure, Loaded, Namespace, Update,
+};
 use gnunet_types::Error as Fault;
 use gnunet_zonemaster::material::{ExpirationRequest, Expirations};
 use std::{
     error::Error,
-    fmt, fs, io,
-    path::PathBuf,
+    fmt,
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, TryLockError,
         atomic::{AtomicBool, Ordering},
@@ -16,37 +18,85 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
-use zeroize::Zeroizing;
-const MAGIC: &[u8; 8] = b"GNSNON01";
-const HEADER: usize = 12;
-const ROW: usize = 72;
-const STORE_MAX: usize = 64 * 1024 * 1024;
+mod ledger;
+use ledger::{Capacity, Image, Prepared};
+
+const CONTENTION_RETRY: Duration = Duration::from_millis(2);
+
+#[derive(Clone, Debug)]
+enum Location {
+    Direct(PathBuf),
+    #[cfg(feature = "program")]
+    Managed {
+        root: PathBuf,
+        directory: PathBuf,
+    },
+}
+
+impl Location {
+    fn transact<T>(
+        &self,
+        continuity: &mut Continuity,
+        capacity: Capacity,
+        update: impl FnOnce(Update<'_>, Loaded) -> T,
+    ) -> Result<T, StoreFailure> {
+        let namespace = Namespace::GnsPublication;
+        let limits = capacity.store_limits();
+        match self {
+            Self::Direct(directory) => {
+                continuity.with_durable(namespace, directory, limits, update)
+            }
+            #[cfg(feature = "program")]
+            Self::Managed { root, directory } => {
+                continuity.with_provisioning(namespace, root, directory, limits, update)
+            }
+        }
+    }
+}
+
+pub(crate) fn absolute_without_parent(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
+}
 
 /// Explicit shared persistent namespace and lifetime-history bound. Construction
 /// performs no IO; the ordinary worker opens this selected directory only after
 /// UID/PROGRAM setup and actual source/job admission.
 #[derive(Clone, Debug)]
 pub struct Config {
-    directory: PathBuf,
-    keys: usize,
-    body_bytes: usize,
+    location: Location,
+    capacity: Capacity,
 }
 impl Config {
-    /// Select an absolute namespace. All cooperating publishers for a zone must
-    /// retain and select the same ledger; copying a key to an unrelated namespace
-    /// does not prove that its prior nonce history is known.
+    /// Select an absolute namespace with an existing, durable parent.
+    /// All cooperating publishers for a zone must retain and select the same ledger.
     pub fn new(directory: PathBuf, maximum_keys: usize) -> Result<Self, Fault> {
-        let body_bytes = maximum_keys
-            .checked_mul(ROW)
-            .and_then(|n| n.checked_add(HEADER))
-            .ok_or(Fault::Overflow)?;
-        if !directory.is_absolute() || maximum_keys == 0 || body_bytes > STORE_MAX {
+        if !absolute_without_parent(&directory) || directory.file_name().is_none() {
             return Err(Fault::InvalidInput);
         }
+        Self::with_location(Location::Direct(directory), maximum_keys)
+    }
+
+    /// Select an absolute namespace below a provisioned or service-managed root.
+    #[cfg(feature = "program")]
+    pub(crate) fn managed(
+        root: PathBuf,
+        directory: PathBuf,
+        maximum_keys: usize,
+    ) -> Result<Self, Fault> {
+        if !absolute_without_parent(&root)
+            || !absolute_without_parent(&directory)
+            || directory == root
+            || !directory.starts_with(&root)
+        {
+            return Err(Fault::InvalidInput);
+        }
+        Self::with_location(Location::Managed { root, directory }, maximum_keys)
+    }
+
+    fn with_location(location: Location, maximum_keys: usize) -> Result<Self, Fault> {
         Ok(Self {
-            directory,
-            keys: maximum_keys,
-            body_bytes,
+            location,
+            capacity: Capacity::new(maximum_keys)?,
         })
     }
 }
@@ -66,14 +116,7 @@ impl Failure {
             original: None,
         }
     }
-    fn io(stage: &'static str, error: io::Error) -> Self {
-        Self {
-            stage,
-            reason: Fault::Storage,
-            original: Some(Box::new(error)),
-        }
-    }
-    fn store(error: impl Into<Arc<gnunet_snapshot_host::backend::Failure>>) -> Self {
+    fn store(error: impl Into<Arc<StoreFailure>>) -> Self {
         let error = error.into();
         Self {
             stage: "qualified-store",
@@ -144,7 +187,7 @@ pub(crate) struct Granted {
 /// try-lock avoids redundant concurrent full-image loads in this same pool.
 pub(crate) struct Authority {
     config: Config,
-    serial: Mutex<()>,
+    serial: Mutex<Continuity>,
     failure: OnceLock<Arc<Failure>>,
     observed: AtomicBool,
     latest: Mutex<Option<Receipt>>,
@@ -153,7 +196,7 @@ impl Authority {
     pub(crate) fn new(config: Config) -> Self {
         Self {
             config,
-            serial: Mutex::new(()),
+            serial: Mutex::new(Continuity::default()),
             failure: OnceLock::new(),
             observed: AtomicBool::new(false),
             latest: Mutex::new(None),
@@ -216,20 +259,7 @@ impl Authority {
         cancel: &AtomicBool,
         hard: Instant,
     ) -> Result<Granted, Arc<Failure>> {
-        // Complete all predictable first-image admission before creating the
-        // final namespace. A normal cancellation after fresh open must finish
-        // that first durable image rather than leave a marked/missing store.
-        let first = request
-            .after(None)
-            .map_err(|e| Arc::new(Failure::state("assignment", e)))?;
-        let mut fresh = Zeroizing::new(Vec::new());
-        fresh
-            .try_reserve_exact(HEADER + ROW)
-            .map_err(|_| Arc::new(Failure::state("first-body-allocation", Fault::Capacity)))?;
-        fresh.extend_from_slice(MAGIC);
-        fresh.extend_from_slice(&1u32.to_be_bytes());
-        fresh.extend_from_slice(request.storage_key());
-        fresh.extend_from_slice(&first.maximum().to_be_bytes());
+        let mut fresh = None;
         let mut waiting = None;
         loop {
             if let Some(error) = self.failure.get() {
@@ -238,10 +268,10 @@ impl Authority {
             if let Some(reason) = Self::interruption(stop, cancel, hard) {
                 return Err(Failure::interrupted(reason, waiting));
             }
-            let guard = match self.serial.try_lock() {
+            let mut guard = match self.serial.try_lock() {
                 Ok(guard) => guard,
                 Err(TryLockError::WouldBlock) => {
-                    thread::sleep(Duration::from_millis(2));
+                    thread::sleep(CONTENTION_RETRY);
                     continue;
                 }
                 Err(TryLockError::Poisoned(_)) => {
@@ -254,149 +284,70 @@ impl Authority {
             if let Some(reason) = Self::interruption(stop, cancel, hard) {
                 return Err(Failure::interrupted(reason, waiting));
             }
-            let parent =
-                self.config.directory.parent().ok_or_else(|| {
-                    Arc::new(Failure::state("namespace-parent", Fault::InvalidInput))
-                })?;
-            fs::create_dir_all(parent)
-                .map_err(|e| self.fence(Failure::io("create-selected-parent", e)))?;
-            if let Some(reason) = Self::interruption(stop, cancel, hard) {
-                return Err(Failure::interrupted(reason, waiting));
+            // Preflight everything needed to commit the first image before
+            // opening a namespace that could still be created.
+            if !guard.is_bound() && fresh.is_none() {
+                fresh = Some(Prepared::initial(&request).map_err(Arc::new)?);
             }
-            let opened = Store::open(
-                Namespace::GnsPublication,
-                &self.config.directory,
-                StoreLimits {
-                    body_bytes: self.config.body_bytes,
-                },
-            );
-            let (mut store, loaded) = match opened {
-                Ok(opened) => opened,
-                Err(error)
-                    if (error.stage == "writer-lock" && error.reason == Fault::Conflict)
-                        || (error.stage == "initialization-pending"
-                            && error.reason == Fault::NotReady) =>
-                {
+            match self.config.location.transact(
+                &mut guard,
+                self.config.capacity,
+                |update, loaded| self.update(update, loaded, &request, fresh.take()),
+            ) {
+                Ok(result) => return result,
+                Err(error) if error.can_retry_open() => {
                     if waiting.is_none() {
                         waiting = Some(Arc::new(Failure::store(error)));
                     }
                     drop(guard);
-                    thread::sleep(Duration::from_millis(2));
-                    continue;
+                    thread::sleep(CONTENTION_RETRY);
                 }
                 Err(error) => return Err(self.fence(Failure::store(error))),
-            };
-            if loaded.namespace() != Namespace::GnsPublication
-                || store.namespace() != Namespace::GnsPublication
-            {
-                return Err(self.fence(Failure::state("namespace", Fault::Authentication)));
-            }
-            let generation = loaded.generation();
-            let created = loaded.created_directory();
-            let mut body = loaded.into_body();
-            let assigned = if generation == 0 {
-                if !created || !body.is_empty() {
-                    return Err(self.fence(Failure::state(
-                        "marked-canonical-image-required",
-                        Fault::Storage,
-                    )));
-                }
-                body = fresh;
-                first
-            } else {
-                let count = inspect(&body, self.config.keys)
-                    .map_err(|e| self.fence(Failure::state("canonical-body", e)))?;
-                let (at, previous) = find(&body, count, request.storage_key());
-                let assigned = request
-                    .after(previous)
-                    .map_err(|e| Arc::new(Failure::state("assignment-exhausted", e)))?;
-                let offset = HEADER + at * ROW;
-                if previous.is_none() {
-                    if count == self.config.keys {
-                        return Err(Arc::new(Failure::state(
-                            "lifetime-key-history-full",
-                            Fault::Capacity,
-                        )));
-                    }
-                    body.try_reserve_exact(ROW)
-                        .map_err(|_| Arc::new(Failure::state("body-growth", Fault::Capacity)))?;
-                    let old = body.len();
-                    body.resize(old + ROW, 0);
-                    body.copy_within(offset..old, offset + ROW);
-                    body[offset..offset + 64].copy_from_slice(request.storage_key());
-                    let next = u32::try_from(count + 1)
-                        .map_err(|_| Arc::new(Failure::state("body-count", Fault::Capacity)))?;
-                    body[8..12].copy_from_slice(&next.to_be_bytes());
-                }
-                body[offset + 64..offset + ROW].copy_from_slice(&assigned.maximum().to_be_bytes());
-                assigned
-            };
-            // Open admitted this non-recoverable local reservation transaction.
-            // No cancel/hard check splits fresh initialization from its commit.
-            // Any kernel IO may block; afterward the worker still refuses seal
-            // if its original interest/target ended. Consumed values never return.
-            let committed = store
-                .commit(generation, body)
-                .map_err(|e| self.fence(Failure::store(e)))?;
-            if committed.namespace() != Namespace::GnsPublication
-                || committed.generation() != store.generation()
-            {
-                return Err(self.fence(Failure::state("commit-binding", Fault::Stale)));
-            }
-            let receipt = Receipt {
-                committed,
-                allocations: assigned.allocations(),
-            };
-            match self.latest.lock() {
-                Ok(mut latest) => *latest = Some(receipt),
-                Err(poisoned) => *poisoned.into_inner() = Some(receipt),
-            }
-            drop(store);
-            drop(guard);
-            return Ok(Granted {
-                expirations: assigned,
-                receipt,
-            });
-        }
-    }
-}
-fn inspect(body: &[u8], maximum: usize) -> Result<usize, Fault> {
-    if body.len() < HEADER || &body[..8] != MAGIC {
-        return Err(Fault::Storage);
-    }
-    let count = u32::from_be_bytes(body[8..12].try_into().map_err(|_| Fault::Storage)?) as usize;
-    let length = count
-        .checked_mul(ROW)
-        .and_then(|n| n.checked_add(HEADER))
-        .ok_or(Fault::Overflow)?;
-    if count == 0 || count > maximum || length != body.len() {
-        return Err(Fault::Storage);
-    }
-    let mut previous: Option<&[u8]> = None;
-    for row in body[HEADER..].as_chunks::<ROW>().0 {
-        let key = &row[..64];
-        if previous.is_some_and(|old| old >= key) {
-            return Err(Fault::Storage);
-        }
-        previous = Some(key);
-    }
-    Ok(count)
-}
-fn find(body: &[u8], count: usize, key: &[u8; 64]) -> (usize, Option<u64>) {
-    let mut low = 0;
-    let mut high = count;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        let offset = HEADER + middle * ROW;
-        match body[offset..offset + 64].cmp(key.as_slice()) {
-            std::cmp::Ordering::Less => low = middle + 1,
-            std::cmp::Ordering::Greater => high = middle,
-            std::cmp::Ordering::Equal => {
-                let mut raw = [0; 8];
-                raw.copy_from_slice(&body[offset + 64..offset + ROW]);
-                return (middle, Some(u64::from_be_bytes(raw)));
             }
         }
     }
-    (low, None)
+
+    fn update(
+        &self,
+        update: Update<'_>,
+        loaded: Loaded,
+        request: &ExpirationRequest,
+        fresh: Option<Prepared>,
+    ) -> Result<Granted, Arc<Failure>> {
+        let prepared = if loaded.generation() == 0 {
+            if !loaded.created_directory() {
+                return Err(self.fence(Failure::state(
+                    "marked-canonical-image-required",
+                    Fault::Storage,
+                )));
+            }
+            fresh
+                .ok_or_else(|| self.fence(Failure::state("first-image-required", Fault::Storage)))?
+        } else {
+            let image = Image::recover(loaded.into_body(), self.config.capacity)
+                .map_err(|error| self.fence(Failure::state("canonical-body", error)))?;
+            image.assign(request).map_err(Arc::new)?
+        };
+        // Complete an admitted reservation without splitting initialization
+        // from its commit. The caller checks its interest again before sealing.
+        let Prepared { body, expirations } = prepared;
+        let committed = update
+            .commit(body)
+            .map_err(|error| self.fence(Failure::store(error)))?;
+        let receipt = Receipt {
+            committed,
+            allocations: expirations.allocations(),
+        };
+        match self.latest.lock() {
+            Ok(mut latest) => *latest = Some(receipt),
+            Err(poisoned) => *poisoned.into_inner() = Some(receipt),
+        }
+        Ok(Granted {
+            expirations,
+            receipt,
+        })
+    }
 }
+
+#[cfg(all(test, unix))]
+mod tests;

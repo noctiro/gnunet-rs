@@ -8,58 +8,26 @@
 extern crate alloc;
 
 pub mod bloom;
+#[cfg(feature = "plugins")]
 pub mod callbacks;
+#[cfg(feature = "dns")]
+pub mod dns;
+#[cfg(feature = "plugins")]
 pub mod plugins;
 /// Shared GNUnet PoW primitive with caller-owned work memory.
+#[cfg(feature = "revocation")]
 pub use gnunet_crypto::pow;
 pub mod regex;
 mod reply;
 pub use reply::Reply;
+#[cfg(feature = "revocation")]
 pub mod revocation;
 use gnunet_types::Error;
 /// Explicit resource/malformed error shared by core and caller plugin implementations.
 pub use gnunet_types::Error as ResourceError;
 /// Official64-byte SHA-512 result.
 pub type Hash = [u8; 64];
-/// Official GANA block number, including unknown values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BlockType(pub u32);
-impl BlockType {
-    /// Sentinel/wildcard, not a plugin-dispatched concrete type.
-    pub const ANY: Self = Self(0);
-    /// FS leaf content.
-    pub const FS_DBLOCK: Self = Self(1);
-    /// FS tree node.
-    pub const FS_IBLOCK: Self = Self(2);
-    /// FS local on-demand metadata, not an installed block plugin type.
-    pub const FS_ONDEMAND: Self = Self(6);
-    /// Legacy HELLO, not an installed default plugin type.
-    pub const LEGACY_HELLO: Self = Self(7);
-    /// DHT testing value.
-    pub const TEST: Self = Self(8);
-    /// FS universal signed result.
-    pub const FS_UBLOCK: Self = Self(9);
-    /// DNS service advertisement.
-    pub const DNS: Self = Self(10);
-    /// GNS encrypted record block.
-    pub const GNS_NAMERECORD: Self = Self(11);
-    /// Key revocation proof.
-    pub const REVOCATION: Self = Self(12);
-    /// DHT HELLO block.
-    pub const DHT_HELLO: Self = Self(13);
-    /// Regex state block.
-    pub const REGEX: Self = Self(22);
-    /// Signed regex accepting state.
-    pub const REGEX_ACCEPT: Self = Self(23);
-    /// Installed active contrib generic SET test plugin type.
-    pub const SET_TEST: Self = Self(24);
-    /// Installed active contrib CONSENSUS wrapper plugin type.
-    pub const CONSENSUS_ELEMENT: Self = Self(25);
-    /// Set intersection test.
-    pub const SETI_TEST: Self = Self(26);
-    /// Set union test.
-    pub const SETU_TEST: Self = Self(27);
-}
+pub use gnunet_types::BlockType;
 /// Exact `GNUNET_GenericReturnValue`, retaining NO versus SYSERR.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
@@ -71,6 +39,46 @@ pub enum ReturnValue {
     /// OK and YES have the same official value.
     Yes = 1,
 }
+/// One operation-time UTC sample, in absolute microseconds.
+pub trait Clock {
+    /// Read UTC at the original validation point; `u64::MAX` means never.
+    fn now(&mut self) -> u64;
+}
+impl<F: FnMut() -> u64> Clock for F {
+    fn now(&mut self) -> u64 {
+        self()
+    }
+}
+/// Key extraction result, independent of validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyResult {
+    /// Original callback status.
+    pub status: ReturnValue,
+    /// Bytes actually written, if any.
+    pub key: Option<Hash>,
+}
+
+#[cfg(feature = "revocation")]
+mod fields {
+    use gnunet_types::Error;
+
+    fn read<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], Error> {
+        bytes
+            .get(offset..)
+            .and_then(<[u8]>::first_chunk)
+            .copied()
+            .ok_or(Error::Truncated)
+    }
+
+    pub(super) fn be32(bytes: &[u8], offset: usize) -> Result<u32, Error> {
+        read(bytes, offset).map(u32::from_be_bytes)
+    }
+
+    pub(super) fn be64(bytes: &[u8], offset: usize) -> Result<u64, Error> {
+        read(bytes, offset).map(u64::from_be_bytes)
+    }
+}
+
 /// Official reply classification; block/signature checks are separate operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]

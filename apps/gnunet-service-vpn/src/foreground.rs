@@ -488,7 +488,7 @@ pub(super) async fn run(
             {
                 cleanup.retain(Stage::ConstructionTun, Box::new(lifecycle::TunLoss(loss)));
             }
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             if let Some(report) = device.reap_helper().await {
                 cleanup.helper(report);
             }
@@ -585,7 +585,7 @@ pub(super) async fn run(
     owners.retire();
     // Actual SIGKILL/pipe closure does not stand in for original wait/reap.
     // This future remains owned until that native wait returns its real result.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     if let Some(report) = owners.vpn.reap_helper().await {
         cleanup.helper(report);
     }

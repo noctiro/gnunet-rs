@@ -1,10 +1,5 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "WAL assertions follow fallible framing and I/O"
-)]
 
 use super::*;
-use gnunet_crypto::hash256;
 use gnunet_datastore::backend::Meta;
 use gnunet_wire::official::AbsoluteTime;
 use std::io;
@@ -57,7 +52,7 @@ fn original_record_bytes_span_bounded_writes_and_replay_reuses_delete_storage()
     assert_eq!(bytes, 18_656);
     assert_eq!(output.writes, 3);
     assert_eq!(
-        hash256(&output.bytes),
+        Sha256::digest(&output.bytes).as_slice(),
         [
             0x30, 0x77, 0x35, 0x64, 0x77, 0x89, 0xc5, 0xde, 0x49, 0xb2, 0x69, 0x58, 0x07, 0x1b,
             0x1a, 0xaa, 0x42, 0x71, 0x8a, 0xef, 0x1c, 0xad, 0xcd, 0xcf, 0xf3, 0x88, 0x64, 0x45,

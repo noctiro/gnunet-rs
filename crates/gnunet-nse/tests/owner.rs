@@ -1,9 +1,5 @@
 //! Original-instance, round, work and resource transitions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions exercise exact ownership/round/resource transitions."
-)]
-use gnunet_crypto::{EddsaPrivateKey, pow};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_nse::{
     crypto::{self, WorkBits},
     history::{self, HISTORY_SIZE},
@@ -446,7 +442,7 @@ fn foreign_tokens_identity_barrier_old_callbacks_and_close_are_bounded() -> Resu
 fn real_bounded_work_original_delay_and_unknown_persistence_retention() -> Result<(), Error> {
     let key = EddsaPrivateKey::from_seed([9; 32]);
     let public = *key.public_key().as_bytes();
-    let mut memory = vec![pow::Block::new(); pow::MEMORY_BLOCKS];
+    let mut memory = vec![crypto::ProofBlock::new(); crypto::PROOF_MEMORY_BLOCKS];
     let workbits = WorkBits::new(1)?;
     let mut invalid = None;
     for n in 0_u64..32 {
@@ -658,7 +654,7 @@ fn found_proof_rebinds_unsigned_previous_history_before_signing() -> Result<(), 
     let key = EddsaPrivateKey::from_seed([15; 32]);
     let public = *key.public_key().as_bytes();
     let bits = WorkBits::new(1)?;
-    let mut memory = vec![pow::Block::new(); pow::MEMORY_BLOCKS];
+    let mut memory = vec![crypto::ProofBlock::new(); crypto::PROOF_MEMORY_BLOCKS];
     let mut invalid = None;
     for n in 0_u64..32 {
         let raw = n.to_be_bytes();

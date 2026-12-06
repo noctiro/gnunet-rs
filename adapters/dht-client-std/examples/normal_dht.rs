@@ -38,7 +38,7 @@ async fn run(path: std::path::PathBuf) -> Result<(), Box<dyn Error>> {
         replication: 1,
         extended_query: &[],
     })?;
-    client.known(query, &[gnunet_crypto::hash512(b"unseen prefilter")])?;
+    client.known(query, &[gnunet_hash::hash512(b"unseen prefilter")])?;
     let monitor = client.monitor(Monitor {
         block_type: 0,
         get: 1,
@@ -116,11 +116,7 @@ async fn run(path: std::path::PathBuf) -> Result<(), Box<dyn Error>> {
                     let parsed = gnunet_hello::Hello::parse_url(
                         url,
                         &mut address_storage,
-                        gnunet_hello::Limits {
-                            maximum_input_bytes: 65535,
-                            maximum_address_bytes: 8192,
-                            maximum_addresses: 128,
-                        },
+                        gnunet_dht_client_host::DEFAULT_HELLO_OFFER_LIMITS,
                     )?;
                     let expected = [
                         0xc4, 0x28, 0x4f, 0xfe, 0xb1, 0x1b, 0xaf, 0x71, 0x3a, 0xe3, 0xe3, 0x6d,

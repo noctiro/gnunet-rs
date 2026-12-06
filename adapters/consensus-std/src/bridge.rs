@@ -1,6 +1,6 @@
 //! One actual session bridge; real SET sources remain separate original owners.
 use crate::{
-    Bounds, Error, Factory, Identity, Limits, Progress, SourceLossContext, SourceRefusal,
+    Bounds, Error, Factory, Limits, Progress, SourceLossContext, SourceRefusal,
     core::{self, Action, Completion, EffectId, OfferId, SetId, TaskId, Validator},
 };
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
@@ -64,11 +64,9 @@ struct LossWork<'id> {
     loss: set::SetLoss,
     cursor: usize,
 }
-/// One actual original core session. The ordinary SERVICE owns the real PILS
-/// client and IPC client; this bridge owns every native generic SET dependency.
-pub struct Bridge<'id, 'pils> {
+/// One core session and its SET resources. The service owns client IPC.
+pub struct Bridge<'id> {
     core: core::Session<'id>,
-    identity: Identity<'pils>,
     factory: Factory,
     limits: Limits,
     original: Bounds,
@@ -217,12 +215,11 @@ fn retire_uncreated_population<'id>(
     )?
     .ok_or_else(|| Fault::NotReady.into())
 }
-impl<'id, 'pils> Bridge<'id, 'pils> {
-    /// Construct from an actual verified original PILS observation and a frozen
-    /// real SET Factory. No source is inferred from peer order/configured bytes.
+impl<'id> Bridge<'id> {
+    /// Bind the configured peer to this roster before creating any SET operation.
     pub fn new(
         domain: &'id core::Instance,
-        identity: Identity<'pils>,
+        local_peer: [u8; 32],
         join: Join<'_>,
         factory: Factory,
         limits: Limits,
@@ -232,20 +229,9 @@ impl<'id, 'pils> Bridge<'id, 'pils> {
         limits.validate()?;
         let clock = factory.clock();
         let original = Self::clamp(clock.as_ref(), original, join.deadline)?;
-        if identity.expiration().as_micros() <= now {
-            return Err(Fault::Deadline.into());
-        }
-        let core = core::Session::new(
-            domain,
-            *identity.peer().as_bytes(),
-            join,
-            limits.core,
-            limits.set.abi,
-            now,
-        )?;
+        let core = core::Session::new(domain, local_peer, join, limits.core, limits.set.abi, now)?;
         Ok(Self {
             core,
-            identity,
             factory,
             limits,
             original,
@@ -1192,14 +1178,20 @@ impl<'id, 'pils> Bridge<'id, 'pils> {
                     let id = self.tasks[at].id;
                     let peer = self.tasks[at].peer;
                     let result = match value {
-                        set::ResultValue::AddLocal(element) => Some(core::SetEvent::AddLocal {
-                            element_type: element.element_type,
-                            data: &element.data,
-                        }),
-                        set::ResultValue::AddRemote(element) => Some(core::SetEvent::AddRemote {
-                            element_type: element.element_type,
-                            data: &element.data,
-                        }),
+                        set::ResultValue::AddLocal(element) => {
+                            let element = element.as_element();
+                            Some(core::SetEvent::AddLocal {
+                                element_type: element.element_type,
+                                data: element.data,
+                            })
+                        }
+                        set::ResultValue::AddRemote(element) => {
+                            let element = element.as_element();
+                            Some(core::SetEvent::AddRemote {
+                                element_type: element.element_type,
+                                data: element.data,
+                            })
+                        }
                         set::ResultValue::Done if terminal.is_some() => {
                             Some(core::SetEvent::Done {
                                 current_size: *current_size,
@@ -1400,7 +1392,7 @@ impl<'id, 'pils> Bridge<'id, 'pils> {
     }
     /// Stop all original dependency sockets/attempts without clock or allocation.
     /// Actual loss receipts stay in their pre-existing source slots; this grants
-    /// no semantic terminal/peer ACK and does not close caller-owned IPC/PILS.
+    /// no semantic terminal/peer ACK and does not close caller-owned IPC.
     pub fn retire_sources(&mut self) -> Result<(), Error> {
         if self.core.outcome().failure.is_none() && !self.core.outcome().client_done_written {
             return Err(Fault::NotReady.into());
@@ -1529,7 +1521,6 @@ impl<'id, 'pils> Bridge<'id, 'pils> {
     fn poll_normal(
         &mut self,
         cx: &mut Context<'_>,
-        current: Option<Identity<'pils>>,
         validator: &mut impl Validator,
     ) -> Poll<Result<Progress<'id>, Error>> {
         if let Some(progress) = self.queued() {
@@ -1546,15 +1537,6 @@ impl<'id, 'pils> Bridge<'id, 'pils> {
         if now >= self.original.expires {
             self.cancel(Fault::Deadline)?;
             return self.poll_retirement(cx, validator);
-        }
-        let valid = current.is_some_and(|identity| {
-            identity.epoch() == self.identity.epoch()
-                && identity.peer() == self.identity.peer()
-                && identity.expiration().as_micros() > now
-        });
-        if !valid {
-            self.cancel(Fault::Unavailable)?;
-            return Poll::Ready(Ok(Progress::Fault(Fault::Unavailable.into())));
         }
         if let Some(progress) = self.drain_loss(validator)? {
             return Poll::Ready(Ok(progress));
@@ -1595,16 +1577,13 @@ impl<'id, 'pils> Bridge<'id, 'pils> {
         self.clock_wait(cx)?;
         Poll::Pending
     }
-    /// Drive the original session with the caller's actual current PILS observation.
-    /// Root polls/reports that PILS owner first; a lost or changed source prevents
-    /// every new SET IO turn. No configured peer bytes substitute for this token.
+    /// Drive the same roster and SET operations until completion or cancellation.
     pub fn poll_progress(
         &mut self,
         cx: &mut Context<'_>,
-        current: Option<Identity<'pils>>,
         validator: &mut impl Validator,
     ) -> Poll<Result<Progress<'id>, Error>> {
-        match self.poll_normal(cx, current, validator) {
+        match self.poll_normal(cx, validator) {
             Poll::Ready(Err(error)) => {
                 let why = error.classified();
                 self.cancel(why)?;

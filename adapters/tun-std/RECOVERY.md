@@ -38,9 +38,11 @@ TUN can use `FreeBsdRecovery::begin_reopen` to qualify and close its original
 descriptor once. The result distinguishes a refused preflight, a verified
 transient lifetime with the original descriptor intact, and an unconfirmed
 close that retains the close error and checkpoint for cleanup.
-After a confirmed close, `FreeBsdReopen::open` opens the same devfs unit. A failed
-qualification or registration keeps any opened candidate for the next attempt.
-Both phases keep the original absolute recovery deadline.
+After a confirmed close, the recovery owner holds the interface and its checkpoint
+without a packet descriptor. `FreeBsdReopen::open` opens the same devfs unit.
+A failed qualification or registration keeps that candidate for retry. Only a
+qualified and registered candidate becomes an active packet source. These steps
+keep the original absolute recovery deadline.
 
 The physical candidate includes the retired epoch and requires fresh link,
 address, route and IPv6 readiness before packet admission. FreeBSD can clear
@@ -137,9 +139,9 @@ the original native retirement owner when metadata cleanup is incomplete. Indepe
 caller-owned, and manual native destruction can wait for those users.
 
 The lower-level `open_freebsd_exclusive` still leaves private record publication
-to its caller. Encoding or borrowing a selector is not a checkpoint. Creating intents with a complete native marker can be resolved without a
-previous on-disk selector; unmarked intents remain fenced. Native qualification and remaining consumers
-are tracked in [implementation status](../../IMPLEMENTATION_STATUS.md).
+to its caller. Encoding or borrowing a selector is not a checkpoint. Creating
+intents with a complete native marker can be resolved without a previous on-disk
+selector; unmarked intents remain fenced.
 
 Recovery requires the same intended jail/VNET and devfs administrative scope.
 The caller must serialize interface/device administration throughout creation,

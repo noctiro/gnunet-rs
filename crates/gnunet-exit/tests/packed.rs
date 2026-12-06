@@ -1,10 +1,6 @@
 //! One pure packed-inner debt model; write/ACK callbacks are explicit premises,
 //! not executed TUN/CADET/native interoperability or a device simulation.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "One focused model checks packed receipt scope and atomic bounded refusal"
-)]
 use gnunet_exit::{
     Address, AfProfile, Family, PeerProfiles,
     engine::{Config, Effect, Engine, Limits, Target},

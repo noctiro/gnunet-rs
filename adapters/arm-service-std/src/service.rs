@@ -8,6 +8,7 @@ mod foreground;
 mod readiness;
 mod reporting;
 mod settings;
+mod shutdown;
 #[cfg(unix)]
 mod unix;
 mod usage;

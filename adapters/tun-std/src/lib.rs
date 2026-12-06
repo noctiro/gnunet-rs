@@ -8,7 +8,7 @@ mod device;
 pub use device::{DeviceCleanupError, DeviceHandle, DeviceSetupError, IntoFdError};
 #[cfg(target_os = "freebsd")]
 pub use platform::InterfaceCleanupError;
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", feature = "helper-process"))]
 pub mod helper;
 #[cfg(all(test, target_os = "freebsd"))]
 #[path = "../tests/support/native_abi.rs"]

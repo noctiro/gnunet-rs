@@ -16,11 +16,16 @@ pub struct UnixAddressLayout {
     pub sockaddr_bytes: usize,
     /// Byte offset of the path field.
     pub path_offset: usize,
+    /// Width of the native path field in bytes.
+    pub path_bytes: usize,
 }
 
 /// Read the native structure layout without opening a socket.
 #[must_use]
 pub const fn unix_address_layout() -> UnixAddressLayout {
+    const fn array_len<T, const N: usize>(_: fn(&Local) -> &[T; N]) -> usize {
+        N
+    }
     #[cfg(unix)]
     type Family = libc::sa_family_t;
     #[cfg(windows)]
@@ -30,6 +35,7 @@ pub const fn unix_address_layout() -> UnixAddressLayout {
         family_bytes: size_of::<Family>(),
         sockaddr_bytes: size_of::<Local>(),
         path_offset: offset_of!(Local, sun_path),
+        path_bytes: array_len(|address| &address.sun_path),
     }
 }
 

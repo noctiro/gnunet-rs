@@ -58,10 +58,14 @@ impl<'id> Communicator<'id> {
             return Err(Error::Stale.into());
         };
         let peer = active.command.peer;
-        let target = chosen.selection.remote;
+        let target = match super::super::PortableEndpoint::new(chosen.selection.remote) {
+            Ok(target) => PeerTarget::from(target),
+            Err(error) => return self.burst_retired(Some(error)),
+        };
         let default = matches!(&chosen.selection.socket, SelectedSocket::Default(_))
             .then_some(active.command.default);
-        let existing = default.and_then(|index| self.endpoints.contact(peer, target, Some(index)));
+        let existing =
+            default.and_then(|index| self.endpoints.contact(peer, target.address(), Some(index)));
         if existing.is_some_and(|(_, endpoint)| endpoint.is_retiring()) {
             return Ok(None);
         }
@@ -98,9 +102,9 @@ impl<'id> Communicator<'id> {
                 }
             }
         };
-        let profile = match &staged_scan {
-            Some(socket) => socket.profile(),
-            None => default_socket.profile(),
+        let family = match &staged_scan {
+            Some(socket) => socket.family(),
+            None => default_socket.family(),
         };
         let context = self.endpoint_context(now);
         let (index, promotion) = if let Some(socket) = staged_scan {
@@ -120,7 +124,7 @@ impl<'id> Communicator<'id> {
             target,
             socket: index,
         };
-        let plan = match self.endpoints.prepare(path, profile, context, classify) {
+        let plan = match self.endpoints.prepare(path, family, context, classify) {
             Ok(plan) => plan,
             Err(EndpointPlanError::Protocol(error)) => {
                 drop(promotion);

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 mod client;
 mod scope;
-pub use client::{Client, Incoming, ResultRecord};
+pub use client::{Client, Element, Incoming, ResultRecord};
 /// Original CLIENT/clock/configuration failure.
 pub use gnunet_client_host::ConnectError as Error;
 /// Explicit endpoint selectors; no Resolver or service is constructed here.
@@ -11,6 +11,7 @@ pub use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution};
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::framing::{Accounting, Budget, Limits as FrameLimits};
 use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 /// Complete official SETI IPC/P2P codecs and explicit C RESULT ABI layout.
 pub use gnunet_wire::official::seti as ipc;
 pub use scope::{Epoch, Instance, Operation, WriteId};
@@ -71,8 +72,8 @@ impl Default for Limits {
                 frames: 64,
                 bytes: 1024 * 1024,
             },
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             retirement_grace_micros: 5_000_000,
             incoming_lifetime_micros: 30_000_000,
             result_layout: ipc::ResultLayout::native(),
@@ -94,8 +95,8 @@ impl Limits {
         self.framing().validate()?;
         if !(1..=4096).contains(&self.operations)
             || !(1..=4096).contains(&self.incoming)
-            || self.incoming_bytes < 40
-            || self.frame_bytes < 108
+            || self.incoming_bytes < ipc::REQUEST_PREFIX
+            || self.frame_bytes < ipc::EVALUATE_PREFIX
             || self.retirement_grace_micros == 0
             || self.incoming_lifetime_micros == 0
         {

@@ -247,7 +247,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 if !announced {
                     return self
                         .prepare_announcement(
-                            source, member, id, 60_000_000, entropy, now, deadline,
+                            source,
+                            member,
+                            id,
+                            AnnouncementTiming::refresh(now, deadline)?,
+                            entropy,
                         )
                         .map(Some);
                 }
@@ -306,7 +310,13 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 .is_some()
             {
                 return self
-                    .prepare_announcement(source, member, id, 60_000_000, entropy, now, deadline)
+                    .prepare_announcement(
+                        source,
+                        member,
+                        id,
+                        AnnouncementTiming::refresh(now, deadline)?,
+                        entropy,
+                    )
                     .map(Some);
             }
         }

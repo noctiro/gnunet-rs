@@ -15,7 +15,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::time::{Instant, Sleep};
 
@@ -61,55 +60,7 @@ impl std::error::Error for Error {
         }
     }
 }
-/// Explicit native per-MQ bounds. One original immutable callback frame per MQ.
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    /// Actual local MQ ceiling.
-    pub clients: usize,
-    /// Full official frame ceiling,20..65535.
-    pub frame_bytes: usize,
-    /// Syscall slice cap, positive.
-    pub io_slice_bytes: usize,
-    /// First accepted through actual INIT/read partial bound.
-    pub input_lifetime: Duration,
-    /// Actual callback queue through reply bound, never reset by progress.
-    pub callback_lifetime: Duration,
-    /// Canonical expiration poll cap.
-    pub maintenance: Duration,
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            clients: 16,
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
-            input_lifetime: Duration::from_secs(10),
-            callback_lifetime: Duration::from_secs(30),
-            maintenance: Duration::from_millis(50),
-        }
-    }
-}
-impl Limits {
-    fn validate(self) -> Result<(), Error> {
-        if !(1..=core::MAX_CLIENTS).contains(&self.clients)
-            || !(20..=65535).contains(&self.frame_bytes)
-            || self.io_slice_bytes == 0
-            || self.maintenance.is_zero()
-        {
-            return Err(Fault::InvalidInput.into());
-        }
-        for d in [
-            self.input_lifetime,
-            self.callback_lifetime,
-            self.maintenance,
-        ] {
-            if d.is_zero() || Instant::now().checked_add(d).is_none() {
-                return Err(Fault::InvalidInput.into());
-            }
-        }
-        Ok(())
-    }
-}
+pub use gnunet_dns_config::ServerLimits as Limits;
 /// Observed physical/local facts, never synthetic DNS answers or registration ACK.
 #[derive(Debug)]
 pub enum Event<'id> {
@@ -135,6 +86,7 @@ pub enum Event<'id> {
         state: core::OutputPhase,
     },
     /// Original packet output when its source admission closes.
+    #[cfg(dns_packet_sources)]
     PacketOutputLost {
         /// Original packet-source output.
         effect: Effect<'id>,
@@ -231,11 +183,9 @@ impl<'id> Server<'id> {
     ) -> Result<Self, Error> {
         limits.validate()?;
         tokio::runtime::Handle::try_current().map_err(|e| io::Error::other(e.to_string()))?;
+        let ipc_body = crate::core::wire::ReplyLimit::from_frame_bytes(limits.frame_bytes)?;
         if core.client_capacity() != limits.clients
-            || core
-                .payload_limit()
-                .checked_add(16)
-                .is_none_or(|n| n > limits.frame_bytes)
+            || core.payload_limit() > ipc_body.answer_bytes()
         {
             return Err(Fault::InvalidInput.into());
         }

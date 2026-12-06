@@ -19,10 +19,6 @@ fn row(uid: u64) -> Stored {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible setup precedes assertions about live UID order and rank"
-)]
 fn cross_page_eviction_reclaims_pages_and_keeps_exact_ranks() -> Result<(), TryReserveError> {
     let mut rows = Rows::default();
     let page = PAGE_ROWS as u64;
@@ -77,10 +73,6 @@ fn cross_page_eviction_reclaims_pages_and_keeps_exact_ranks() -> Result<(), TryR
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible row setup precedes assertions about committed replication ranks"
-)]
 fn replication_ranks_survive_replacement_deletion_and_page_merge() -> Result<(), TryReserveError> {
     let mut rows = Rows::default();
     let page = PAGE_ROWS as u64;

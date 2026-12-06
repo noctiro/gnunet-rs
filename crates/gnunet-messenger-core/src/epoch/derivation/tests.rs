@@ -1,9 +1,5 @@
 //! Parent-selection policy over explicit structural eligibility metadata.
 //! Real admission/MAC/decryption coverage lives in recipient::tests::derivation.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible structural policy assertions"
-)]
 use super::*;
 use crate::model::{node, structural_core};
 

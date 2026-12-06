@@ -1,6 +1,6 @@
 use super::reserved;
 use alloc::{collections::VecDeque, vec::Vec};
-use gnunet_crypto::hash512;
+use gnunet_hash::hash512;
 use gnunet_types::Error;
 
 type ResultHash = [u8; 64];

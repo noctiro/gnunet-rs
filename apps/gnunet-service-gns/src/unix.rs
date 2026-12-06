@@ -1,11 +1,12 @@
 //! Unix descriptor capture, daemon split and configured process identity.
-use super::{Cause, early, finish, foreground, lifecycle, settings};
-use std::io;
+use super::{Cause, early, finish, foreground};
+use gnunet_gns_service_host::startup;
+
 pub(super) fn run() -> Result<(), Cause> {
     use gnunet_program_host::{
         logging::Logger,
         policy::Level,
-        program::Environment,
+        program::{Environment, PreparationIo},
         reporting::Reporter,
         service::{self, Preparation},
         shared_clock::SharedClock,
@@ -28,10 +29,7 @@ pub(super) fn run() -> Result<(), Cause> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -72,7 +70,6 @@ pub(super) fn run() -> Result<(), Cause> {
         logger.refresh_process_after_fork();
     }
     let reports = Reporter::new(logger, clock.clone());
-    let cleanup = lifecycle::Cleanup::default();
     let result = (|| -> Result<(), Cause> {
         if let Some(notice) = notice {
             reports.warning(
@@ -88,7 +85,7 @@ pub(super) fn run() -> Result<(), Cause> {
             selected.configuration(),
         )?;
         clock.testing_skew(&config)?;
-        let settings = settings::Settings::read(&config)?;
+        let settings = startup::Settings::read(&config, &gnunet_config::ProcessEnvironment)?;
         let user = configured_user(&config, b"gns")?
             .as_deref()
             .map(resolve_user)
@@ -111,7 +108,7 @@ pub(super) fn run() -> Result<(), Cause> {
         if reports.failed() {
             return Ok(());
         }
-        let bound = runtime.block_on(pending.finish_with_access(settings.access.into()))?;
+        let bound = runtime.block_on(pending.finish_with_access(settings.access().into()))?;
         for error in bound.failures() {
             reports.warning(
                 "gns.listener.alternate",
@@ -128,22 +125,21 @@ pub(super) fn run() -> Result<(), Cause> {
                 .transpose()?
         };
         runtime.block_on(foreground::run(
-            foreground::Inputs {
-                config: &config,
+            startup::Inputs {
                 settings: &settings,
                 bound: &bound,
-                parent,
-                clock: clock.clone(),
-                reports: reports.clone(),
-                cleanup: cleanup.clone(),
+                clock: std::sync::Arc::new(clock.clone()),
+                socket_policy: Default::default(),
             },
+            parent,
+            &reports,
             async {
                 child.ready()?;
                 Ok(())
             },
         ))
     })();
-    let result = cleanup.finish(service::retain_diagnostic(result, reports.take_error()));
+    let result = service::retain_diagnostic(result, reports.take_error());
     let result = child
         .finish(result)
         .map_err(|error| Box::new(error) as Cause);

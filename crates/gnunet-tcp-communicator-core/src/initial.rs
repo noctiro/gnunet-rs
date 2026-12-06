@@ -4,7 +4,7 @@ use crate::{
     record::Direction,
     wire::{self, Confirmation},
 };
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey};
 use gnunet_session_crypto::{
     elligator::{self, Representative, Secret},
     exchange::{EcdhePublic, EcdheSecret},

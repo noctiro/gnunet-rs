@@ -303,10 +303,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "verify FIFO wraparound and generational membership after backpressure"
-    )]
     fn caller_backed_slot_queue_wraps_without_exceeding_capacity() -> Result<(), Error> {
         let first = Slot {
             index: 1,
@@ -351,10 +347,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "check wake order across a wrapped work buffer"
-    )]
     fn wake_appends_parked_slots_in_order_behind_ready_work() -> Result<(), Error> {
         let slot = |index| Slot {
             index,

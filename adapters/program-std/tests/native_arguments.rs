@@ -9,10 +9,6 @@ use std::ffi::OsString;
 use std::io;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The public parser must keep option callback bytes and final argument permutation across native encoding boundaries"
-)]
 fn native_option_values_and_environment_tokens_remain_lossless()
 -> Result<(), Box<dyn std::error::Error>> {
     let local = b"\xed\xa0\x80-\xe4\xb8\xad-\xf0\x9f\x9a\x80-\xed\xb0\x80";
@@ -56,10 +52,6 @@ fn native_option_values_and_environment_tokens_remain_lossless()
 
 #[cfg(windows)]
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Malformed Windows local bytes fail atomically instead of becoming replacement characters in arguments"
-)]
 fn malformed_windows_environment_does_not_return_partial_arguments() -> io::Result<()> {
     let error = append_environment([OsString::from("tool")], Some(b"valid \xff"))
         .err()

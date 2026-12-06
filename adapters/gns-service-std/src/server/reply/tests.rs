@@ -38,10 +38,6 @@ fn connection() -> IoResult<(Connection, TcpStream)> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions preserve the original completed result through a saturated FIFO and compare exact official reply bytes"
-)]
 fn blocked_output_retains_result_and_transfers_it_exactly_once()
 -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()

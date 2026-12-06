@@ -19,10 +19,6 @@ async fn receive(
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert actual receive and retirement facts"
-)]
 async fn scan_socket_reuses_a_retired_buffer_without_rebinding_live_receipts()
 -> Result<(), TestError> {
     let sender = UdpSocket::bind("127.0.0.1:0").await?;

@@ -9,19 +9,84 @@ license.workspace = true
 workspace = true
 
 [features]
+default = ["portable"]
+portable = [
+    "arm",
+    "arm-service",
+    "block",
+    "cadet",
+    "core",
+    "crypto",
+    "datastore",
+    "dns",
+    "dnsstub",
+    "fs",
+    "gns",
+    "gnscrypto",
+    "gnsrecord",
+    "hello",
+    "idna",
+    "nse",
+    "peerstore",
+    "pils-service",
+    "resolver-service",
+    "session-crypto",
+    "seti",
+    "statistics",
+    "tcp",
+    "transport",
+    "udp",
+    "vpn",
+]
+arm = ["dep:gnunet-arm-core"]
+arm-service = ["dep:gnunet-arm-service-core"]
+block = ["dep:gnunet-block"]
+cadet = ["dep:gnunet-cadet"]
+core = ["dep:gnunet-core"]
+crypto = ["dep:gnunet-crypto", "gnunet-crypto/zone-keys", "gnunet-crypto/symmetric"]
+datastore = ["dep:gnunet-datastore"]
+dns = ["dep:gnunet-dns"]
+dnsstub = ["dep:gnunet-dnsstub"]
+fs = ["dep:gnunet-fs"]
+gns = ["dep:gnunet-gns"]
+gnscrypto-verify = ["dep:gnunet-gnscrypto"]
+gnscrypto = ["gnscrypto-verify", "gnunet-gnscrypto/payload"]
+gnsrecord = ["dep:gnunet-gnsrecord"]
+hello = ["dep:gnunet-hello"]
+idna = ["dep:gnunet-idna"]
+nse = ["dep:gnunet-nse"]
+peerstore = ["dep:gnunet-peerstore"]
+pils = ["dep:gnunet-pils"]
+pils-service = ["pils", "gnunet-pils/service"]
+resolver-service = ["dep:gnunet-resolver-service-core"]
+session-crypto = [
+    "session-hpke",
+    "gnunet-session-crypto/cake",
+    "gnunet-session-crypto/elligator",
+    "gnunet-session-crypto/tcp",
+    "gnunet-session-crypto/udp",
+]
+session-hpke = ["dep:gnunet-session-crypto", "gnunet-session-crypto/hpke"]
+seti = ["dep:gnunet-seti"]
+statistics = ["dep:gnunet-statistics"]
+tcp = ["dep:gnunet-tcp-communicator-core"]
+transport = ["dep:gnunet-transport"]
+udp = ["dep:gnunet-udp-communicator-core"]
+vpn = ["dep:gnunet-vpn"]
+block-plugins = ["block", "gnunet-block/plugins"]
 direct-peer = ["dep:gnunet-direct-peer"]
 transport-quic = ["dep:gnunet-transport-quic"]
 official-quic-communicator = ["std", "transport-quic", "dep:gnunet-quic-communicator-host"]
 official-http3-communicator = ["official-quic-communicator", "gnunet-quic-communicator-host/h3-profile"]
 official-quic-program = ["official-quic-communicator", "gnunet-quic-communicator-host/program"]
 official-http3-program = ["official-http3-communicator", "gnunet-quic-communicator-host/program"]
-official-transport-dv-bridge = ["std", "official-transport", "official-transport-dv-runtime", "dep:gnunet-transport-dv-bridge-host"]
-official-transport-dv-runtime = ["std", "official-transport-dv-crypto", "official-transport-dv-store", "dep:gnunet-transport-dv-runtime-host"]
+official-transport-dv-bridge = ["std", "official-transport-ipc", "official-transport-dv-runtime", "dep:gnunet-transport-dv-bridge-host"]
+official-transport-dv-runtime = ["std", "official-transport-dv-pils", "official-transport-dv-store", "dep:gnunet-transport-dv-runtime-host"]
 official-transport-dv-store = ["std", "transport-dv-crypto", "dep:gnunet-transport-dv-store-host"]
 official-transport-server = ["std", "dep:gnunet-transport-service-host"]
 official-transport-program = ["official-transport-server", "gnunet-transport-service-host/program"]
 transport-dv-crypto = ["dep:gnunet-transport-dv-crypto"]
-official-transport-dv-crypto = ["std", "transport-dv-crypto", "dep:gnunet-transport-dv-crypto-host"]
+official-transport-dv-pils = ["std", "transport-dv-crypto", "dep:gnunet-transport-dv-pils-host"]
 unix-communicator = ["dep:gnunet-unix-communicator"]
 official-unix-communicator = ["std", "unix-communicator", "dep:gnunet-unix-communicator-host"]
 official-nse-client = ["std", "dep:gnunet-nse-client-host"]
@@ -30,7 +95,15 @@ official-zonemaster = ["std", "zonemaster-alloc", "dep:gnunet-zonemaster-host"]
 official-dns-tools = ["std", "dep:gnunet-dns-tools-host"]
 dns-interception = ["dep:gnunet-dns-interception"]
 dns-interception-alloc = ["dns-interception", "gnunet-dns-interception/alloc"]
-official-dns-server = ["std", "dns-interception-alloc", "dep:gnunet-dns-service-host"]
+official-apple-dns-provider = ["std", "dep:gnunet-apple-dns-provider-host"]
+official-dns-server = [
+    "std",
+    "dns-interception-alloc",
+    "dep:gnunet-dns-service-host",
+    "gnunet-dns-service-host/helper-process",
+    "gnunet-dns-service-host/helper-backend",
+    "gnunet-dns-service-host/tun-device",
+]
 hostlist = ["dep:gnunet-hostlist"]
 hostlist-alloc = ["hostlist", "gnunet-hostlist/alloc"]
 official-hostlist = ["std", "dep:gnunet-hostlist-host"]
@@ -38,6 +111,7 @@ official-pt = ["std", "dep:gnunet-pt-host"]
 testbed = ["dep:gnunet-testbed"]
 official-testbed = ["std", "dep:gnunet-testbed-host"]
 pt = ["dep:gnunet-pt"]
+pt-discovery = ["pt", "gnunet-pt/discovery"]
 pt-alloc = ["pt", "alloc", "gnunet-pt/alloc"]
 official-dns-client = ["std", "dep:gnunet-dns-client-host"]
 official-nat-test = ["std", "dep:gnunet-nat-test-host"]
@@ -67,14 +141,14 @@ reclaim = ["dep:gnunet-reclaim"]
 rest = ["dep:gnunet-rest", "json"]
 rest-oidc = ["rest", "gnunet-rest/oidc"]
 official-rest-server = ["std", "rest", "gnsrecord-text", "dep:gnunet-rest-host"]
-official-rest-oidc = ["official-rest-server", "rest-oidc", "gnunet-rest-host/oidc", "dep:gnunet-oidc-crypto-host"]
+official-rest-oidc = ["official-rest-server", "rest-oidc", "gnunet-rest-host/oidc", "dep:gnunet-oidc-signing-host"]
 official-reclaim-server = ["std", "reclaim-alloc", "reclaim-credentials", "dep:gnunet-reclaim-host"]
 official-reclaim-client = ["std", "dep:gnunet-reclaim-client-host"]
 messenger = ["dep:gnunet-messenger"]
 messenger-state = ["messenger", "dep:gnunet-messenger-core"]
 messenger-state-alloc = ["messenger-state", "alloc", "gnunet-messenger-core/alloc"]
 official-messenger-client = ["std", "dep:gnunet-messenger-client-host"]
-official-messenger-api = ["std", "dep:gnunet-messenger-host"]
+official-messenger-api = ["std", "dep:gnunet-messenger-api-host"]
 official-messenger-server = ["std", "dep:gnunet-messenger-service-host"]
 reclaim-alloc = ["reclaim", "alloc", "gnunet-reclaim/alloc"]
 reclaim-credentials = ["reclaim", "dep:gnunet-reclaim-credentials"]
@@ -96,7 +170,6 @@ official-regex-server = ["std", "regex-service-alloc", "dep:gnunet-regex-server-
 official-regex-service = ["official-regex-server", "dep:gnunet-regex-program-host"]
 regex-alloc = ["regex", "alloc", "gnunet-regex/alloc"]
 official-regex-client = ["std", "dep:gnunet-regex-client-host"]
-default = []
 official-vpn-server = ["std", "dep:gnunet-vpn-host"]
 official-exit = ["std", "exit-alloc", "official-cadet-client", "official-tun", "dep:gnunet-exit-host"]
 exit = ["dep:gnunet-exit"]
@@ -120,7 +193,7 @@ conversation-alloc = ["conversation", "gnunet-conversation/alloc"]
 official-conversation-server = ["std", "conversation-alloc", "dep:gnunet-conversation-host"]
 official-conversation-audio = ["std", "dep:gnunet-conversation-audio-host"]
 official-conversation-client = ["std", "dep:gnunet-conversation-client-host"]
-official-secretsharing-keygen = ["std", "secretsharing-alloc", "dep:gnunet-secretsharing-keygen-host"]
+official-secretsharing-keygen = ["std", "secretsharing-alloc", "secretsharing-fair", "dep:gnunet-secretsharing-keygen-host"]
 official-secretsharing-server = ["std", "secretsharing-alloc", "dep:gnunet-secretsharing-host"]
 official-uri-dispatch = ["std", "dep:gnunet-uri-host"]
 official-qr = ["std", "dep:gnunet-qr-host"]
@@ -128,6 +201,7 @@ official-secretsharing-decrypt = ["std", "secretsharing-alloc", "dep:gnunet-secr
 official-secretsharing-client = ["std", "dep:gnunet-secretsharing-client-host"]
 secretsharing = ["dep:gnunet-secretsharing"]
 secretsharing-alloc = ["secretsharing", "gnunet-secretsharing/alloc"]
+secretsharing-fair = ["secretsharing", "paillier", "gnunet-secretsharing/fair"]
 consensus = ["dep:gnunet-consensus"]
 consensus-alloc = ["consensus", "gnunet-consensus/alloc"]
 scalarproduct-paillier = ["dep:gnunet-scalarproduct-paillier"]
@@ -147,55 +221,77 @@ official-setu-client = ["std", "dep:gnunet-setu-client-host"]
 official-setu-server = ["std", "setu-zlib", "official-cadet-client", "dep:gnunet-setu-host"]
 fs-compression = ["alloc", "fs-codec", "gnunet-fs-codec/alloc"]
 alloc = [
-    "gnunet-cadet/alloc",
-    "gnunet-datastore/alloc",
-    "gnunet-fs/alloc",
-    "gnunet-gns/alloc",
+    "gnunet-cadet?/alloc",
+    "gnunet-datastore?/alloc",
+    "gnunet-fs?/alloc",
+    "gnunet-gns?/alloc",
     "gnunet-messenger-core?/alloc",
-    "gnunet-peerstore/alloc",
+    "gnunet-peerstore?/alloc",
     "gnunet-resources/alloc",
-    "gnunet-seti/alloc",
-    "gnunet-tcp-communicator-core/alloc",
+    "gnunet-seti?/alloc",
+    "gnunet-tcp-communicator-core?/alloc",
     "gnunet-transport-quic?/alloc",
-    "gnunet-transport/alloc",
+    "gnunet-transport?/alloc",
     "gnunet-types/alloc",
-    "gnunet-udp-communicator-core/alloc",
+    "gnunet-udp-communicator-core?/alloc",
 ]
 std = ["alloc", "gnunet-types/std", "gnunet-resources/std", "gnunet-messenger-core?/std"]
 official-fs = ["std", "dep:gnunet-fs-host"]
 official-fs-extraction = ["official-fs", "gnunet-fs-host/extraction"]
 official-fs-client = ["official-fs", "official-client", "gnunet-fs-host/service"]
-official-datastore = ["std", "dep:gnunet-datastore-host"]
-official-datastore-server = ["official-datastore", "gnunet-datastore-host/server"]
+official-datastore = ["std", "dep:gnunet-datastore-host", "gnunet-datastore-host/client"]
+official-datastore-backend = ["std", "dep:gnunet-datastore-host", "gnunet-datastore-host/backend"]
+official-datastore-server = ["std", "dep:gnunet-datastore-host", "gnunet-datastore-host/server"]
 official-fs-network = ["official-fs-client", "official-datastore", "gnunet-fs-host/network"]
 official-fs-auto-share = ["official-fs-network", "gnunet-fs-host/auto-share"]
-official-fs-server = ["official-fs-network", "official-cadet-client", "gnunet-fs-host/server"]
+official-fs-server = ["official-fs", "gnunet-fs-host/server"]
 official-nse = ["std", "dep:gnunet-nse-host"]
 official-core-client = ["std", "dep:gnunet-core-client-host"]
+cadet-service = ["cadet", "gnunet-cadet/service"]
+cadet-peer-engine = ["cadet-service", "gnunet-cadet/peer-engine"]
 official-cadet-client = ["std", "dep:gnunet-cadet-host"]
-official-cadet-server = ["std", "dep:gnunet-cadet-host"]
+official-cadet-server = ["official-cadet-client", "cadet-service", "gnunet-cadet-host/service"]
+official-cadet-peer-engine = ["official-cadet-server", "cadet-peer-engine", "gnunet-cadet-host/peer-engine"]
 official-dht-client = ["std", "dep:gnunet-dht-client-host"]
-official-gns-client = ["std", "dep:gnunet-gns-client-host"]
+official-dht-hello-offer = ["official-dht-client", "gnunet-dht-client-host/hello-offer"]
+gns-client = ["gnunet-client/gns"]
+official-gns-client = ["std", "gns-client", "dep:gnunet-gns-client-host"]
 official-core = ["official-client", "official-service", "dep:gnunet-core-host"]
-official-transport = ["official-service", "dep:gnunet-transport-host"]
+official-transport-ipc = ["official-service", "dep:gnunet-transport-ipc-host"]
 official-transport-observation = ["std", "dep:gnunet-transport-application-host"]
-official-pils = ["std", "dep:gnunet-pils-host"]
-official-pils-client = ["official-pils", "official-client", "gnunet-pils-host/client"]
-official-pils-server = ["official-pils", "gnunet-pils-host/service"]
+official-pils-identity-read = ["std", "dep:gnunet-pils-host", "gnunet-pils-host/identity-read"]
+official-pils-identity-store = ["official-pils-identity-read", "gnunet-pils-host/identity-store"]
+official-pils-client = ["official-client", "dep:gnunet-pils-host", "gnunet-pils-host/client"]
+official-pils-local-key = ["official-pils-client", "gnunet-pils-host/local-key"]
+official-pils-server = ["std", "dep:gnunet-pils-host", "gnunet-pils-host/service"]
 official-peerstore-client = ["std", "dep:gnunet-peerstore-client-host"]
+official-peerstore-bootstrap = ["std", "dep:gnunet-peerstore-host", "gnunet-peerstore-host/bootstrap"]
 official-seti-client = ["std", "dep:gnunet-seti-client-host"]
 official-seti-server = ["std", "official-cadet-client", "dep:gnunet-seti-host"]
-official-peerstore-server = ["std", "dep:gnunet-peerstore-host"]
+official-peerstore-server = ["std", "dep:gnunet-peerstore-host", "gnunet-peerstore-host/service"]
 official-tcp = ["official-service", "dep:gnunet-tcp-communicator-host"]
-official-client = ["std", "dep:gnunet-client-host", "dep:gnunet-resolver-broker"]
-official-ipc = ["official-client", "dep:gnunet-ipc-unix"]
+official-client = ["std", "dep:gnunet-client-host"]
+official-resolver-broker = ["official-client", "dep:gnunet-resolver-broker"]
+official-statistics = ["official-client", "dep:gnunet-statistics-host"]
+official-statistics-server = ["official-statistics", "gnunet-statistics-host/server"]
 official-config = ["std", "dep:gnunet-config"]
-official-dns = ["std", "dep:gnunet-dnsstub-host"]
+official-dnsstub = ["std", "dep:gnunet-dnsstub-host"]
 official-resolver = ["std", "dep:gnunet-resolver-host"]
-official-arm = ["official-client", "official-service", "dep:gnunet-arm-host", "dep:gnunet-arm-service-host"]
+official-arm-control = ["official-client", "official-service", "dep:gnunet-arm-client-host"]
 official-arm-server = ["std", "dep:gnunet-arm-service-host", "gnunet-arm-service-host/service"]
-official-service = ["std", "dep:gnunet-service-startup", "dep:gnunet-service-runtime"]
-official-program = ["official-config", "official-client", "official-service", "dep:gnunet-program-host", "gnunet-program-host/runtime", "gnunet-program-host/resolver-broker", "gnunet-program-host/service-runtime"]
+official-service = ["std", "dep:gnunet-service-runtime"]
+official-service-startup = ["official-service", "dep:gnunet-service-startup"]
+official-windows-service-supervisor = ["std", "dep:gnunet-windows-service-supervisor"]
+official-program = [
+    "official-config",
+    "official-client",
+    "official-service-startup",
+    "dep:gnunet-program-host",
+    "gnunet-program-host/resolver-broker",
+    "gnunet-program-host/parent-stop",
+    "gnunet-program-host/output",
+    "gnunet-program-host/service-runtime",
+]
 statistics-store = ["std", "dep:gnunet-statistics-store"]
 
 [dependencies]
@@ -229,8 +325,8 @@ gnunet-reclaim = { workspace = true, optional = true }
 gnunet-reclaim-host = { workspace = true, optional = true }
 gnunet-rest = { workspace = true, optional = true }
 gnunet-rest-host = { workspace = true, optional = true }
-gnunet-oidc-crypto-host = { workspace = true, optional = true }
-gnunet-messenger-host = { workspace = true, optional = true }
+gnunet-oidc-signing-host = { workspace = true, optional = true }
+gnunet-messenger-api-host = { workspace = true, optional = true }
 gnunet-messenger-service-host = { workspace = true, optional = true }
 gnunet-revocation-client-host = { workspace = true, optional = true }
 gnunet-revocation-host = { workspace = true, optional = true }
@@ -247,9 +343,9 @@ gnunet-regex = { workspace = true, optional = true }
 gnunet-regex-service = { workspace = true, optional = true }
 gnunet-regex-server-host = { workspace = true, optional = true }
 gnunet-regex-program-host = { workspace = true, optional = true }
-gnunet-vpn.workspace = true
+gnunet-vpn = { workspace = true, optional = true }
 gnunet-exit = { workspace = true, optional = true }
-gnunet-seti.workspace = true
+gnunet-seti = { workspace = true, optional = true }
 gnunet-paillier = { workspace = true, optional = true }
 gnunet-abd = { workspace = true, optional = true }
 gnunet-consensus = { workspace = true, optional = true }
@@ -258,45 +354,51 @@ gnunet-scalarproduct = { workspace = true, optional = true }
 gnunet-set = { workspace = true, optional = true }
 gnunet-rps = { workspace = true, optional = true }
 gnunet-setu = { workspace = true, optional = true }
-gnunet-cadet.workspace = true
+gnunet-cadet = { workspace = true, optional = true }
 gnunet-fs-codec = { workspace = true, optional = true }
-gnunet-fs.workspace = true
-gnunet-datastore.workspace = true
-gnunet-nse.workspace = true
-gnunet-block.workspace = true
+gnunet-fs = { workspace = true, optional = true }
+gnunet-datastore = { workspace = true, optional = true }
+gnunet-nse = { workspace = true, optional = true }
+gnunet-block = { workspace = true, optional = true }
 gnunet-types.workspace = true
-gnunet-arm-core.workspace = true
-gnunet-arm-service-core.workspace = true
+gnunet-arm-core = { workspace = true, optional = true }
+gnunet-arm-service-core = { workspace = true, optional = true }
 gnunet-resources.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
-gnunet-session-crypto.workspace = true
-gnunet-tcp-communicator-core.workspace = true
-gnunet-udp-communicator-core.workspace = true
+gnunet-crypto = { workspace = true, optional = true }
+gnunet-session-crypto = { workspace = true, optional = true }
+gnunet-tcp-communicator-core = { workspace = true, optional = true }
+gnunet-udp-communicator-core = { workspace = true, optional = true }
 gnunet-client.workspace = true
-gnunet-core.workspace = true
-gnunet-pils.workspace = true
-gnunet-peerstore.workspace = true
-gnunet-transport.workspace = true
-gnunet-gnsrecord.workspace = true
+gnunet-core = { workspace = true, optional = true }
+gnunet-pils = { workspace = true, optional = true }
+gnunet-peerstore = { workspace = true, optional = true }
+gnunet-transport = { workspace = true, optional = true }
+gnunet-gnsrecord = { workspace = true, optional = true }
 gnunet-gnsrecord-text = { workspace = true, optional = true }
 gnunet-zoneimport-core = { workspace = true, optional = true }
 gnunet-zoneimport-host = { workspace = true, optional = true }
-gnunet-gnscrypto.workspace = true
-gnunet-gns.workspace = true
-gnunet-hello.workspace = true
-gnunet-dns.workspace = true
-gnunet-idna.workspace = true
-gnunet-resolver-service-core.workspace = true
-gnunet-dnsstub.workspace = true
-gnunet-statistics.workspace = true
+gnunet-gnscrypto = { workspace = true, optional = true }
+gnunet-gns = { workspace = true, optional = true }
+gnunet-hello = { workspace = true, optional = true }
+gnunet-dns = { workspace = true, optional = true }
+gnunet-idna = { workspace = true, optional = true }
+gnunet-resolver-service-core = { workspace = true, optional = true }
+gnunet-dnsstub = { workspace = true, optional = true }
+gnunet-statistics = { workspace = true, optional = true }
 gnunet-config = { workspace = true, optional = true }
 gnunet-dnsstub-host = { workspace = true, optional = true }
 gnunet-statistics-store = { workspace = true, optional = true }
-gnunet-resolver-host = { workspace = true, optional = true }
+gnunet-resolver-host = { workspace = true, optional = true, features = ["system-dns"] }
+
+[target.'cfg(any(target_os = "macos", all(target_os = "ios", not(target_abi = "macabi")), target_os = "visionos"))'.dependencies]
+gnunet-apple-dns-provider-host = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 gnunet-unix-communicator-host = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+gnunet-windows-service-supervisor = { workspace = true, optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 gnunet-quic-communicator-host = { workspace = true, optional = true }
@@ -304,7 +406,7 @@ gnunet-transport-dv-bridge-host = { workspace = true, optional = true }
 gnunet-transport-dv-runtime-host = { workspace = true, optional = true }
 gnunet-transport-dv-store-host = { workspace = true, optional = true }
 gnunet-transport-service-host = { workspace = true, optional = true }
-gnunet-transport-dv-crypto-host = { workspace = true, optional = true }
+gnunet-transport-dv-pils-host = { workspace = true, optional = true }
 gnunet-dns-tools-host = { workspace = true, optional = true }
 gnunet-dns-service-host = { workspace = true, optional = true }
 gnunet-hostlist-host = { workspace = true, optional = true }
@@ -318,13 +420,13 @@ gnunet-exit-host = { workspace = true, optional = true }
 gnunet-tun-host = { workspace = true, optional = true }
 gnunet-nse-host = { workspace = true, optional = true }
 gnunet-core-host = { workspace = true, optional = true }
-gnunet-transport-host = { workspace = true, optional = true }
+gnunet-transport-ipc-host = { workspace = true, optional = true }
 gnunet-peerstore-host = { workspace = true, optional = true }
 gnunet-program-host = { workspace = true, optional = true }
 gnunet-tcp-communicator-host = { workspace = true, optional = true }
 gnunet-service-startup = { workspace = true, optional = true }
 gnunet-service-runtime = { workspace = true, optional = true }
-gnunet-arm-host = { workspace = true, optional = true }
+gnunet-arm-client-host = { workspace = true, optional = true }
 gnunet-arm-service-host = { workspace = true, optional = true }
 gnunet-consensus-host = { workspace = true, optional = true }
 gnunet-set-host = { workspace = true, optional = true }
@@ -355,7 +457,7 @@ gnunet-pils-host = { workspace = true, optional = true }
 gnunet-seti-client-host = { workspace = true, optional = true }
 gnunet-resolver-broker = { workspace = true, optional = true }
 gnunet-client-host = { workspace = true, optional = true }
-gnunet-ipc-unix = { path = "../../adapters/ipc-unix", optional = true }
+gnunet-statistics-host = { workspace = true, optional = true }
 gnunet-reclaim-client-host = { workspace = true, optional = true }
 gnunet-namestore-client-host = { workspace = true, optional = true }
 gnunet-identity-client-host = { workspace = true, optional = true }

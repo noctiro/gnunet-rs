@@ -18,7 +18,7 @@ use gnunet_service_runtime::{
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::{Error as ProtocolError, MonoInstant};
-use gnunet_wire::official::{MessageHeader, cadet::Request};
+use gnunet_wire::official::{MessageHeader, MessageType, cadet::Request};
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -225,7 +225,7 @@ struct Peer<'id> {
     framed: Framed<Origin<'id>>,
     // Unexpected enqueue rejection retains the exact original immutable body;
     // pure output must never be regenerated after its shared payload was freed.
-    held: Option<(OwnedFrame, Origin<'id>)>,
+    held: Option<(OwnedFrame, core::Output<'id>)>,
     input_blocked: Option<ProtocolError>,
     output_blocked: Option<ProtocolError>,
     cursor: u8,
@@ -405,9 +405,6 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         snapshot: management::Snapshot,
     ) -> Result<(), ProtocolError> {
         let limits = self.management.ok_or(ProtocolError::Unsupported)?;
-        if snapshot.bytes() > limits.snapshot_bytes || snapshot.records() > limits.records {
-            return Err(ProtocolError::Capacity);
-        }
         let peer = self
             .peers
             .values_mut()
@@ -416,7 +413,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         peer.management
             .as_mut()
             .ok_or(ProtocolError::StaleGeneration)?
-            .bind(query, snapshot)?;
+            .bind(query, snapshot, limits)?;
         self.changed();
         Ok(())
     }
@@ -921,16 +918,17 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             return Poll::Pending;
         };
         if let Some((frame, output)) = peer.held.take() {
-            match peer.framed.enqueue_owned(frame, output, Class::Ordinary) {
+            let origin = Origin::Application(output);
+            match peer.framed.enqueue_owned(frame, origin, Class::Ordinary) {
                 Ok(()) => {
                     peer.output_blocked = None;
                     self.report.outputs = self.report.outputs.saturating_add(1);
-                    Self::queued(output, observe);
+                    Self::queued(origin, observe);
                     return Poll::Ready(Ok(Progress::Activity));
                 }
                 Err(rejected) => {
                     let reason = rejected.reason;
-                    peer.held = Some(rejected.value);
+                    peer.held = Some((rejected.value.0, output));
                     if matches!(reason, ProtocolError::Capacity | ProtocolError::WouldBlock) {
                         return Self::mark_blocked(peer, BlockedAt::Output, reason, observe)
                             .map(Ok);
@@ -949,65 +947,32 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             return self.poll_management_output(slot, observe);
         }
         let client = peer.client;
-        let needed = match self.core.next_output_len(client) {
-            Ok(Some(needed)) => needed,
-            Ok(None) => return Poll::Pending,
-            Err(error) => {
-                return Poll::Ready(
-                    self.close_peer(slot, CloseCause::Fault(error.into()), observe)
-                        .map(|_| Progress::Activity),
-                );
-            }
-        };
-        // Both FIFO metadata and final body allocation precede irreversible
-        // service prepare/free. No fallible payload copy follows that commit.
-        if let Err(reason) = peer.framed.reserve(needed, Class::Ordinary) {
-            if matches!(reason, ProtocolError::Capacity | ProtocolError::WouldBlock) {
-                return Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok);
-            }
-            return Poll::Ready(
-                self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
-                    .map(|_| Progress::Activity),
-            );
-        }
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(needed).is_err() {
-            return Self::mark_blocked(peer, BlockedAt::Output, ProtocolError::Capacity, observe)
-                .map(Ok);
-        }
-        bytes.resize(needed, 0);
-        let prepared = match self.core.prepare_output(client, &mut bytes) {
+        let (output, frame) = match self.core.prepare_output_frame(client, |needed| {
+            peer.framed.reserve(needed, Class::Ordinary)
+        }) {
             Ok(Some(prepared)) => prepared,
-            Ok(None) => {
-                drop(OwnedFrame::new(bytes));
-                return Poll::Pending;
-            }
+            Ok(None) => return Poll::Pending,
             Err(reason @ (ProtocolError::Capacity | ProtocolError::WouldBlock)) => {
-                drop(OwnedFrame::new(bytes));
                 return Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok);
             }
             Err(error) => {
-                drop(OwnedFrame::new(bytes));
                 return Poll::Ready(
                     self.close_peer(slot, CloseCause::Fault(error.into()), observe)
                         .map(|_| Progress::Activity),
                 );
             }
         };
-        let output = Origin::Application(prepared.output());
-        let length = prepared.bytes().len();
-        bytes.truncate(length);
-        let frame = OwnedFrame::new(bytes);
-        match peer.framed.enqueue_owned(frame, output, Class::Ordinary) {
+        let origin = Origin::Application(output);
+        match peer.framed.enqueue_owned(frame, origin, Class::Ordinary) {
             Ok(()) => {
                 peer.output_blocked = None;
                 self.report.outputs = self.report.outputs.saturating_add(1);
-                Self::queued(output, observe);
+                Self::queued(origin, observe);
                 Poll::Ready(Ok(Progress::Activity))
             }
             Err(rejected) => {
                 let reason = rejected.reason;
-                peer.held = Some(rejected.value);
+                peer.held = Some((rejected.value.0, output));
                 if matches!(reason, ProtocolError::Capacity | ProtocolError::WouldBlock) {
                     Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok)
                 } else {
@@ -1028,55 +993,29 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             .peers
             .get_mut(slot)
             .ok_or(ProtocolError::StaleGeneration)?;
-        let stream = peer
-            .management
-            .as_ref()
-            .ok_or(ProtocolError::StaleGeneration)?;
-        let needed = match stream.next_len()? {
-            Some(n) => n,
-            None => return Poll::Pending,
-        };
-        if let Err(reason) = peer.framed.reserve(needed, Class::Ordinary) {
-            if matches!(reason, ProtocolError::Capacity | ProtocolError::WouldBlock) {
-                return Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok);
-            }
-            return Poll::Ready(
-                self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
-                    .map(|_| Progress::Activity),
-            );
-        }
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(needed).is_err() {
-            return Self::mark_blocked(peer, BlockedAt::Output, ProtocolError::Capacity, observe)
-                .map(Ok);
-        }
-        bytes.resize(needed, 0);
-        let output = peer
+        let mut queue = peer.framed.send_queue();
+        let queued = peer
             .management
             .as_mut()
             .ok_or(ProtocolError::StaleGeneration)?
-            .prepare(&mut bytes)?;
-        let origin = Origin::Management(output);
-        let frame = OwnedFrame::new(bytes);
-        match peer.framed.enqueue_owned(frame, origin, Class::Ordinary) {
-            Ok(()) => {
+            .enqueue(|output, frame| {
+                queue.enqueue_copy(frame, Origin::Management(output), Class::Ordinary)
+            });
+        match queued {
+            Ok(None) => Poll::Pending,
+            Ok(Some(output)) => {
                 peer.output_blocked = None;
                 self.report.outputs = self.report.outputs.saturating_add(1);
-                Self::queued(origin, observe);
+                Self::queued(Origin::Management(output), observe);
                 Poll::Ready(Ok(Progress::Activity))
             }
-            Err(rejected) => {
-                let reason = rejected.reason;
-                peer.held = Some(rejected.value);
-                if matches!(reason, ProtocolError::Capacity | ProtocolError::WouldBlock) {
-                    Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok)
-                } else {
-                    Poll::Ready(
-                        self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
-                            .map(|_| Progress::Activity),
-                    )
-                }
+            Err(reason @ (ProtocolError::Capacity | ProtocolError::WouldBlock)) => {
+                Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok)
             }
+            Err(reason) => Poll::Ready(
+                self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
+                    .map(|_| Progress::Activity),
+            ),
         }
     }
     fn poll_peer(
@@ -1324,9 +1263,9 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     pub fn consume_peer_drop(
         &mut self,
         channel: core::Channel<'id>,
-        message_type_bytes: [u8; 2],
+        message_type: MessageType,
     ) -> Result<bool, ProtocolError> {
-        let dropped = self.core.consume_peer_drop(channel, message_type_bytes)?;
+        let dropped = self.core.consume_peer_drop(channel, message_type)?;
         if dropped {
             self.changed();
         }

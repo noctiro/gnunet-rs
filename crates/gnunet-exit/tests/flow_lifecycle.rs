@@ -1,9 +1,5 @@
 //! Exercising timers and physical debts through the public EXIT engine.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Test the externally observed scheduling and retirement contract"
-)]
 use gnunet_exit::{
     Address, AfProfile, Family, PeerProfiles,
     engine::{Config, Effect, Engine, Input, InputBatch, Limits, Target, Tun},
@@ -11,7 +7,7 @@ use gnunet_exit::{
     policy::{InternetRules, Policy, Prefix},
 };
 use gnunet_types::{Error, MonoInstant};
-use gnunet_vpn::packet;
+use gnunet_wire::ip as packet;
 use gnunet_wire::official::vpn::PeerMessage;
 use std::num::NonZeroUsize;
 

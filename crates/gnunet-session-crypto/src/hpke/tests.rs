@@ -1,8 +1,4 @@
 //! Actual context-state regressions, not another primitive-only wrapper test.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact context state and error-path assertions form the source-derived tests."
-)]
 use super::*;
 use crate::{
     exchange::{EcdhePublic, EcdheSecret},
@@ -307,6 +303,21 @@ fn oneshot_lengths_explicit_entropy_and_safe_short_input_contracts() -> Result<(
     );
     assert_eq!(source.draws, 1);
     assert_eq!(full[55], 0xa5);
+    let mut in_place = [0xa5; 56];
+    in_place[ENCAPSULATION_BYTES..ENCAPSULATION_BYTES + 7].copy_from_slice(b"payload");
+    assert_eq!(
+        seal_oneshot_in_place(
+            recipient.public_key(),
+            b"info",
+            b"aad",
+            &mut in_place,
+            7,
+            &mut source
+        )?,
+        lengths
+    );
+    assert_eq!(in_place, full);
+    assert_eq!(source.draws, 2);
     let mut pt = [0; 7];
     open_oneshot(&recipient, b"info", b"aad", &full[..55], &mut pt)?;
     assert_eq!(&pt, b"payload");
@@ -330,8 +341,26 @@ fn oneshot_lengths_explicit_entropy_and_safe_short_input_contracts() -> Result<(
         ),
         Err(Error::Capacity)
     );
-    assert_eq!(source.draws, 1);
+    assert_eq!(source.draws, 2);
     assert_eq!(small, [0xa5; 54]);
+    assert_eq!(
+        seal_oneshot_in_place(
+            recipient.public_key(),
+            b"info",
+            b"aad",
+            &mut small,
+            7,
+            &mut source
+        ),
+        Err(Error::Capacity)
+    );
+    assert_eq!(&small[..ENCAPSULATION_BYTES], &[0xa5; ENCAPSULATION_BYTES]);
+    assert_eq!(
+        &small[ENCAPSULATION_BYTES..ENCAPSULATION_BYTES + 7],
+        &[0; 7]
+    );
+    assert_eq!(&small[ENCAPSULATION_BYTES + 7..], &[0xa5; 15]);
+    assert_eq!(source.draws, 2);
     source.fail = true;
     let mut unchanged = [0xa5; 55];
     assert_eq!(
@@ -346,7 +375,28 @@ fn oneshot_lengths_explicit_entropy_and_safe_short_input_contracts() -> Result<(
         Err(Error::Entropy)
     );
     assert_eq!(unchanged, [0xa5; 55]);
-    assert_eq!(source.draws, 2);
+    assert_eq!(source.draws, 3);
+    assert_eq!(
+        seal_oneshot_in_place(
+            recipient.public_key(),
+            b"info",
+            b"aad",
+            &mut unchanged,
+            7,
+            &mut source
+        ),
+        Err(Error::Entropy)
+    );
+    assert_eq!(
+        &unchanged[..ENCAPSULATION_BYTES],
+        &[0xa5; ENCAPSULATION_BYTES]
+    );
+    assert_eq!(
+        &unchanged[ENCAPSULATION_BYTES..ENCAPSULATION_BYTES + 7],
+        &[0; 7]
+    );
+    assert_eq!(&unchanged[ENCAPSULATION_BYTES + 7..], &[0xa5; TAG_BYTES]);
+    assert_eq!(source.draws, 4);
     Ok(())
 }
 #[test]
@@ -672,6 +722,7 @@ fn normal_c_public_contexts_and_rust_ciphertexts_accepted_by_c()
     Ok(())
 }
 
+#[cfg(feature = "elligator")]
 fn representable_secret() -> Result<elligator::Secret, Error> {
     // Existing Elligator source policy: a bounded caller search, no fixed-key
     // representability assumption or unbounded test RNG.
@@ -684,6 +735,7 @@ fn representable_secret() -> Result<elligator::Secret, Error> {
     Err(Error::Capacity)
 }
 
+#[cfg(feature = "elligator")]
 #[test]
 fn typed_elligator_base_psk_contexts_bind_full_representative_and_real_aead() -> Result<(), Error> {
     let recipient = EcdheSecret::from_bytes([9; 32]);
@@ -741,10 +793,12 @@ fn typed_elligator_base_psk_contexts_bind_full_representative_and_real_aead() ->
     Ok(())
 }
 
+#[cfg(feature = "elligator")]
 struct SetupEntropy {
     calls: usize,
     fail: bool,
 }
+#[cfg(feature = "elligator")]
 impl Entropy for SetupEntropy {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), Error> {
         self.calls += 1;
@@ -757,6 +811,7 @@ impl Entropy for SetupEntropy {
     }
 }
 
+#[cfg(feature = "elligator")]
 #[test]
 fn typed_elligator_refusals_precede_kem_and_entropy_and_attempts_remain_bounded()
 -> Result<(), Error> {

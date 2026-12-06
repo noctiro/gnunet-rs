@@ -18,5 +18,8 @@ gnunet-wire.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 zeroize.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }
+
 [lints]
 workspace = true

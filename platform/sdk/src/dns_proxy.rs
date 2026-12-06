@@ -1,17 +1,13 @@
 //! Application extension ABI for the shared Apple DNS service.
-#![expect(
-    unsafe_code,
-    reason = "Borrowed native objects and callback blocks cross the C ABI"
-)]
 
 use crate::{GnBytes, INVALID, OK, SETUP_ERROR, config};
 use block2::RcBlock;
-use gnunet_native::dns_proxy::provider::{
+use gnunet_apple_dns_provider_host::controller::{
     AppExtensionCallbacks, Controller, ProviderLimits, ShutdownHandle,
 };
+use gnunet_apple_dns_provider_host::run_provider;
 use std::{
     ffi::c_void,
-    io::Write,
     path::PathBuf,
     ptr,
     sync::{
@@ -36,6 +32,7 @@ struct Paths {
 
 impl Paths {
     /// The caller keeps all three ranges readable during conversion.
+    #[expect(unsafe_code, reason = "Copies the three borrowed C path ranges")]
     unsafe fn read(raw: &GnDnsProxyPaths) -> Option<Self> {
         // SAFETY: the caller lends the stated byte ranges for this call.
         unsafe {
@@ -51,7 +48,7 @@ impl Paths {
 struct GnDnsProxy {
     callbacks: AppExtensionCallbacks,
     shutdown: ShutdownHandle,
-    worker: thread::JoinHandle<()>,
+    worker: thread::JoinHandle<Result<(), String>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -60,6 +57,10 @@ struct GnDnsProxy {
 /// # Safety
 /// Lend the original NEDNSProxyProvider and its start block, readable paths,
 /// and a separate writable output. On error the block remains with the caller.
+#[expect(
+    unsafe_code,
+    reason = "Exported C ABI borrows the provider and start block and transfers the new owner"
+)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gnunet_dns_proxy_start(
     paths: *const GnDnsProxyPaths,
@@ -91,13 +92,7 @@ unsafe extern "C" fn gnunet_dns_proxy_start(
     let shutdown = controller.shutdown_handle();
     let Ok(worker) = thread::Builder::new()
         .name("gnunet-dns-provider".to_owned())
-        .spawn(move || {
-            if let Err(error) =
-                gnunet_service_dns::run_app_extension(controller, &resources, &binaries)
-            {
-                let _written = writeln!(std::io::stderr().lock(), "gnunet-dns-proxy: {error}");
-            }
-        })
+        .spawn(move || run_provider(controller, &resources, &binaries).map_err(|e| e.to_string()))
     else {
         return SETUP_ERROR;
     };
@@ -105,7 +100,9 @@ unsafe extern "C" fn gnunet_dns_proxy_start(
     // live through submission. Successful submission retains their owners.
     if unsafe { callbacks.start(provider, configuration, completion) }.is_err() {
         shutdown.request_shutdown();
-        let _joined = worker.join();
+        if worker.join().is_err() || !shutdown.resources_retired() {
+            return START_UNAVAILABLE;
+        }
         return SETUP_ERROR;
     }
     let owner = Box::new(GnDnsProxy {
@@ -119,11 +116,17 @@ unsafe extern "C" fn gnunet_dns_proxy_start(
     OK
 }
 
+const START_UNAVAILABLE: i32 = 3;
+
 /// Admits a flow only during the original live session.
 ///
 /// # Safety
 /// The handle remains live and the provider and flow come from the same
 /// NetworkExtension admission callback.
+#[expect(
+    unsafe_code,
+    reason = "Exported C ABI borrows the live owner and its original flow callback objects"
+)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gnunet_dns_proxy_accept(
     proxy: *const GnDnsProxy,
@@ -145,6 +148,10 @@ unsafe extern "C" fn gnunet_dns_proxy_accept(
 ///
 /// # Safety
 /// Lend the live host and the provider from its original stop callback.
+#[expect(
+    unsafe_code,
+    reason = "Exported C ABI borrows the live owner and provider for its original stop callback"
+)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gnunet_dns_proxy_stop(
     proxy: *const GnDnsProxy,
@@ -175,21 +182,66 @@ unsafe extern "C" fn gnunet_dns_proxy_stop(
     }
 }
 
-/// Consumes the host after failed startup or stop, and joins its original worker.
-/// Success requires the native stop receipt and termination of the worker.
+#[repr(i32)]
+enum WorkerExit {
+    Returned = 0,
+    ServiceError = 1,
+    Panicked = 2,
+    Invalid = 3,
+}
+
+#[repr(C)]
+struct GnDnsProxyExit {
+    worker: WorkerExit,
+    stop_completed: u8,
+    resources_retired: u8,
+    diagnostic_len: usize,
+}
+
+/// Consumes the host after failed startup or stop. The separate outcomes let
+/// an embedder report service failure even when the native resources retired.
 ///
 /// # Safety
-/// Transfer one live owning pointer. Run off the worker and its callbacks.
+/// Transfer one live owning pointer and, when non-null, a writable diagnostic
+/// buffer of `capacity` bytes. Run off the worker and its callbacks.
+#[expect(
+    unsafe_code,
+    reason = "Exported C ABI consumes the original owner and copies to the borrowed diagnostic buffer"
+)]
 #[unsafe(no_mangle)]
-unsafe extern "C" fn gnunet_dns_proxy_join(proxy: *mut GnDnsProxy) -> i32 {
+unsafe extern "C" fn gnunet_dns_proxy_finish(
+    proxy: *mut GnDnsProxy,
+    diagnostic: *mut u8,
+    capacity: usize,
+) -> GnDnsProxyExit {
     if proxy.is_null() {
-        return INVALID;
+        return GnDnsProxyExit {
+            worker: WorkerExit::Invalid,
+            stop_completed: 0,
+            resources_retired: 0,
+            diagnostic_len: 0,
+        };
     }
     // SAFETY: the caller transfers its unique owner and excludes new use.
     let proxy = unsafe { Box::from_raw(proxy) };
-    if proxy.worker.join().is_ok() && proxy.stopped.load(Ordering::Acquire) {
-        OK
-    } else {
-        SETUP_ERROR
+    let mut diagnostic_len = 0;
+    let worker = match proxy.worker.join() {
+        Ok(Ok(())) => WorkerExit::Returned,
+        Ok(Err(error)) => {
+            if !diagnostic.is_null() {
+                diagnostic_len = error.floor_char_boundary(capacity);
+                // SAFETY: the source owns this UTF-8 prefix; the caller lends a
+                // separate writable destination of at least diagnostic_len bytes.
+                unsafe { ptr::copy_nonoverlapping(error.as_ptr(), diagnostic, diagnostic_len) };
+            }
+            WorkerExit::ServiceError
+        }
+        Err(_) => WorkerExit::Panicked,
+    };
+    GnDnsProxyExit {
+        worker,
+        stop_completed: proxy.stopped.load(Ordering::Acquire).into(),
+        resources_retired: proxy.shutdown.resources_retired().into(),
+        diagnostic_len,
     }
 }

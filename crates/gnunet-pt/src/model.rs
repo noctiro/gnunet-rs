@@ -4,10 +4,6 @@ use crate::packet::{self, Address, AddressRecord, Families, Replacement, Rewrite
 use gnunet_wire::official::dns::{Decision, Request};
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "This public-byte model reports assertion failures through the test harness while propagating parser errors."
-)]
 fn rewrites_all_record_sections_with_actual_lease_ttls_and_opaque_ids() -> Result<(), Error> {
     let mut input = [0u8; 62];
     input[..12].copy_from_slice(&[0x12, 0x34, 0x81, 0xa0, 0, 1, 0, 1, 0, 1, 0, 1]);

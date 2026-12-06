@@ -11,6 +11,7 @@ pub use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution};
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::framing::{Accounting, Budget, Limits as FrameLimits};
 use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 /// Complete official SETU IPC/P2P codecs and explicit C native ABI.
 pub use gnunet_wire::official::setu as ipc;
 pub use scope::{Epoch, Instance, Operation, WriteId};
@@ -49,8 +50,8 @@ impl Default for Limits {
                 frames: 64,
                 bytes: 1024 * 1024,
             },
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             retirement_grace_micros: 5_000_000,
             incoming_lifetime_micros: 30_000_000,
             abi: ipc::Abi::native(),
@@ -72,8 +73,8 @@ impl Limits {
         self.abi.validate()?;
         if !(1..=4096).contains(&self.operations)
             || !(1..=4096).contains(&self.incoming)
-            || self.incoming_bytes < 40
-            || self.frame_bytes < 144
+            || self.incoming_bytes < ipc::INCOMING_PREFIX
+            || self.frame_bytes < ipc::EVALUATE_PREFIX
             || self.retirement_grace_micros == 0
             || self.incoming_lifetime_micros == 0
         {

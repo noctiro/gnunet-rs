@@ -3,11 +3,13 @@
 //! bookkeeping are separate facts. This module never spawns gnunet-publish or
 //! adopts the C .auto-share file. The caller owns the real Resolver and clock.
 mod catalog;
+mod location;
 mod runner;
 mod scan;
 mod worker;
 use crate::{durable::store, publication};
 use gnunet_types::Error as Protocol;
+pub use location::{ExternalState, Location};
 pub use runner::{Owner, PublicationFailure, RunFailure, RunReport};
 pub use scan::{ScanError, ScanLimits};
 use std::{
@@ -245,6 +247,8 @@ pub enum Error {
     Protocol(Protocol),
     /// Actual root/journal/version binding mismatch; no mutation is authorized.
     Binding(&'static str),
+    /// A namespace needed for restart could not confirm its naming barrier.
+    Durability(&'static str),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -256,6 +260,9 @@ impl fmt::Display for Error {
             Self::Protocol(e) => e.fmt(f),
             Self::Calendar(e) => e.fmt(f),
             Self::Task(e) => e.fmt(f),
+            Self::Durability(scope) => {
+                write!(f, "auto-share {scope} requires durable directory names")
+            }
             Self::WithCleanup { original, cleanup } => {
                 write!(f, "{original}; independent cleanup: {cleanup}")
             }
@@ -286,8 +293,19 @@ impl std::error::Error for Error {
             Self::WithCleanup { original, .. } => Some(original.as_ref()),
             Self::Client(e) => Some(e),
             Self::Catalog { original, .. } => Some(original.as_ref()),
-            Self::Binding(_) => None,
+            Self::Binding(_) | Self::Durability(_) => None,
         }
+    }
+}
+
+fn require_naming_barrier(
+    receipt: Option<gnunet_native::DirectorySync>,
+    scope: &'static str,
+) -> Result<(), Error> {
+    if receipt == Some(gnunet_native::DirectorySync::Synchronized) {
+        Ok(())
+    } else {
+        Err(Error::Durability(scope))
     }
 }
 impl From<std::io::Error> for Error {

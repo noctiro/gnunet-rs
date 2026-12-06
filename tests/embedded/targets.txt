@@ -1,0 +1,3 @@
+thumbv6m-none-eabi
+thumbv7em-none-eabi
+riscv32imac-unknown-none-elf

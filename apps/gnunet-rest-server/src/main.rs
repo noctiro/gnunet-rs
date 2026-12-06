@@ -47,7 +47,7 @@ fn run() -> Result<(), Failure> {
             defaults: Defaults::Native,
         },
         Default::default(), std::env::args_os(), &program::Environment::capture(),
-        &mut logger, &clock, &mut io::stdout().lock(), &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     );
     let reports = Reporter::new(logger, clock.clone());
     let result = (|| {

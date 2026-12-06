@@ -20,10 +20,6 @@ impl Entropy for RejectThenUnit {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The exact shared production encryption jobs are compared against independent small public Paillier algebra"
-)]
 fn witness_is_the_actual_unit_and_ordinary_encryption_keeps_identical_progress_and_bytes()
 -> Result<(), Error> {
     let pair = tiny_pair()?;
@@ -79,10 +75,6 @@ impl Entropy for ZeroNonce {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual failed, cancelled and exhausted witness jobs must never expose secret witness output"
-)]
 fn witness_entropy_failure_partial_and_ready_cancellation_and_rejection_budget_are_terminal()
 -> Result<(), Error> {
     let pair = tiny_pair()?;

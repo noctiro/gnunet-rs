@@ -1,11 +1,12 @@
 use crate::Failure;
 use gnunet_abd::Principal;
 use gnunet_config::Configuration;
+use gnunet_gnsrecord::RecordFlags;
 use gnunet_program_host::{
     getopt::Options,
     helpers::{self, Target},
 };
-use gnunet_wire::official::abd::RecordLayout;
+use gnunet_wire::official::abd::{self, RecordLayout};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -200,25 +201,37 @@ impl Arguments {
         let expiration = || get(&self.expiration, "--ttl", 256);
         let f = self.forward.get()? != 0;
         let b = self.backward.get()? != 0;
-        let direction = if !f && !b {
-            3
-        } else {
-            u16::from(f) | if b { 2 } else { 0 }
+        let direction = match (f, b) {
+            (true, false) => Direction::Forward,
+            (false, true) => Direction::Backward,
+            (false, false) | (true, true) => Direction::Both,
+        };
+        let scope = || -> Result<QueryScope, Failure> {
+            Ok(QueryScope {
+                issuer: issuer()?,
+                attribute: attr()?,
+                direction,
+            })
         };
         let private = self.private.get()? != 0;
+        let record_flags = if private {
+            RecordFlags::PRIVATE
+        } else {
+            RecordFlags::NONE
+        };
         let action = if flags[0] != 0 {
             Action::IssuerStore {
                 ego: ego()?,
                 attribute: get(&self.attribute, "--attribute record label", 255)?,
                 policy: Zeroizing::new(subject()?),
                 expiration: expiration()?,
-                private,
+                flags: record_flags,
             }
         } else if flags[1] != 0 {
             Action::SubjectStore {
                 ego: ego()?,
                 record: Zeroizing::new(get(&self.import, "--import", settings.text_bytes)?),
-                private,
+                flags: record_flags,
             }
         } else if flags[2] != 0 {
             let bytes = subject()?;
@@ -244,9 +257,7 @@ impl Arguments {
         } else if flags[3] != 0 {
             Action::Collect {
                 ego: ego()?,
-                issuer: issuer()?,
-                attribute: attr()?,
-                direction,
+                scope: scope()?,
             }
         } else {
             let delegates = self.delegates.with(|value| {
@@ -258,10 +269,8 @@ impl Arguments {
             })??;
             Action::Verify {
                 subject: public_key(&subject()?)?,
-                issuer: issuer()?,
-                attribute: attr()?,
+                scope: scope()?,
                 delegates: Zeroizing::new(delegates),
-                direction,
             }
         };
         if private
@@ -313,18 +322,48 @@ pub(super) struct Selection {
     pub action: Action,
     pub lifetime: Duration,
 }
+
+enum Direction {
+    Forward,
+    Backward,
+    Both,
+}
+
+pub(super) struct QueryScope {
+    issuer: Principal,
+    attribute: Vec<u8>,
+    direction: Direction,
+}
+impl QueryScope {
+    pub fn issuer(&self) -> &Principal {
+        &self.issuer
+    }
+
+    pub fn attribute(&self) -> &[u8] {
+        &self.attribute
+    }
+
+    pub fn resolution(&self) -> u16 {
+        match self.direction {
+            Direction::Forward => abd::FORWARD,
+            Direction::Backward => abd::BACKWARD,
+            Direction::Both => abd::BOTH,
+        }
+    }
+}
+
 pub(super) enum Action {
     IssuerStore {
         ego: Vec<u8>,
         attribute: Vec<u8>,
         policy: Zeroizing<Vec<u8>>,
         expiration: Vec<u8>,
-        private: bool,
+        flags: RecordFlags,
     },
     SubjectStore {
         ego: Vec<u8>,
         record: Zeroizing<Vec<u8>>,
-        private: bool,
+        flags: RecordFlags,
     },
     Sign {
         ego: Vec<u8>,
@@ -335,16 +374,12 @@ pub(super) enum Action {
     },
     Collect {
         ego: Vec<u8>,
-        issuer: Principal,
-        attribute: Vec<u8>,
-        direction: u16,
+        scope: QueryScope,
     },
     Verify {
         subject: Principal,
-        issuer: Principal,
-        attribute: Vec<u8>,
+        scope: QueryScope,
         delegates: Zeroizing<Vec<u8>>,
-        direction: u16,
     },
 }
 #[derive(Clone, Copy)]
@@ -365,23 +400,16 @@ impl Settings {
     pub fn read(c: &Configuration) -> Result<Self, Failure> {
         let section = b"abd-command-rust";
         let number = |key: &[u8], default: u64| -> Result<u64, Failure> {
-            Ok(c.get(section, key)
-                .map(|_| c.get_number(section, key))
-                .transpose()?
-                .unwrap_or(default))
+            Ok(c.get_optional_number(section, key)?.unwrap_or(default))
         };
         let size = |key: &[u8], default: usize| -> Result<usize, Failure> {
             Ok(usize::try_from(
-                c.get(section, key)
-                    .map(|_| c.get_size(section, key))
-                    .transpose()?
+                c.get_optional_size(section, key)?
                     .unwrap_or(u64::try_from(default)?),
             )?)
         };
         let life = c
-            .get(section, b"OPERATION_TIMEOUT")
-            .map(|_| c.get_time(section, b"OPERATION_TIMEOUT"))
-            .transpose()?
+            .get_optional_time(section, b"OPERATION_TIMEOUT")?
             .unwrap_or(120_000_000);
         let operation = Duration::from_micros(life);
         let output_bytes = size(b"OUTPUT_BYTES", 1 << 20)?;

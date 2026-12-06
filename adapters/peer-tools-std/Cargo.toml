@@ -4,20 +4,27 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+[features]
+default = []
+hello = ["dep:gnunet-hello", "dep:gnunet-peerstore-client-host", "dep:gnunet-wire", "dep:zeroize"]
+
 [dependencies]
 gnunet-client-host.workspace = true
 gnunet-config.workspace = true
-gnunet-hello.workspace = true
-gnunet-peerstore-client-host.workspace = true
+gnunet-hello = { workspace = true, optional = true }
+gnunet-peerstore-client-host = { workspace = true, optional = true }
 gnunet-pils.workspace = true
 gnunet-pils-host = { workspace = true, features = ["client"] }
-gnunet-program-host = { workspace = true, features = ["resolver-broker", "service-runtime"] }
+gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
 gnunet-resolver-broker.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
+gnunet-wire = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "net", "time", "signal"] }
-zeroize = { workspace = true, features = ["alloc"] }
+zeroize = { workspace = true, optional = true, features = ["alloc"] }
+[dev-dependencies]
+gnunet-pils = { workspace = true, features = ["service"] }
+tokio = { workspace = true, features = ["io-util", "macros", "test-util"] }
 [lints]
 workspace = true

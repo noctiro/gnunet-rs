@@ -73,7 +73,6 @@ impl<T> FramedSources<T> {
                 },
             })
         })?;
-        self.deadlines.attach(slot);
         self.deadlines
             .update(self.sources.rows(), slot, Entry::deadline);
         Ok(slot)

@@ -33,14 +33,14 @@ impl SharedFrame {
         }
     }
 
-    /// Share the original input allocation when it fits, or copy borrowed bytes.
+    /// Share the original input allocation when it fits, or copy the visible bytes.
     ///
     /// # Errors
     ///
     /// Capacity and allocation errors leave the input unchanged.
     pub fn try_retain(input: &mut FrameInput<'_>, capacity_limit: usize) -> Result<Self, Error> {
         let slot = Self::reserve()?;
-        let (body, ()) = input.try_retain(capacity_limit, |_| Ok(()))?;
+        let body = input.try_retain(capacity_limit)?;
         Ok(Self::commit(slot, body))
     }
 
@@ -137,24 +137,9 @@ impl FrameStorage {
         capacity_limit: usize,
         shared: bool,
     ) -> Result<Self, Error> {
-        let length = prefix
-            .len()
-            .checked_add(input.bytes().len())
-            .ok_or(Error::Overflow)?;
-        if length > capacity_limit {
-            return Err(Error::Capacity);
-        }
+        let range = 0..input.bytes().len();
         let reserve = || shared.then(SharedFrame::reserve).transpose();
-        let (slot, body) = match input.try_reframe(prefix, capacity_limit, reserve)? {
-            Some(reused) => reused,
-            None => {
-                let frame = OwnedFrame::copy_from_parts(prefix, input.bytes())?;
-                if frame.retained_bytes() > capacity_limit {
-                    return Err(Error::Capacity);
-                }
-                (reserve()?, frame)
-            }
-        };
+        let (body, slot) = input.reframe_with(range, prefix, capacity_limit, reserve)?;
         Ok(match slot {
             Some(slot) => Self::Shared(SharedFrame::commit(slot, body)),
             None => Self::Unique(body),

@@ -1,6 +1,6 @@
 //! Explicit user metadata, separate from extractor observations and query keys.
 //! Canonical English names/IDs from GNU libextractor's complete public table.
-use super::{Error, Policy, Value, add_named, copy, decoded, encode_values, md};
+use super::{Error, Policy, Values, decoded, encode_values, md};
 use std::mem::size_of;
 
 /// The canonical English name of a published GNU libextractor metadata type.
@@ -36,6 +36,7 @@ struct Entry {
 pub struct ManualMetadata {
     limits: ManualLimits,
     inputs: usize,
+    plain_bytes: usize,
     entries: Vec<Entry>,
 }
 impl ManualMetadata {
@@ -50,45 +51,65 @@ impl ManualMetadata {
         Ok(Self {
             limits,
             inputs: 0,
+            plain_bytes: 0,
             entries: Vec::new(),
         })
     }
-    /// Consume one exact UTF-8 TYPE:VALUE argument. C's descending table search
-    /// means duplicate canonical names select their highest public type number.
-    /// Unknown names keep the entire original argument as real type45. Locale
-    /// translations are not guessed; the selected profile is canonical English.
+    /// Add a UTF-8 TYPE:VALUE argument using canonical GNU libextractor names.
     pub fn push(&mut self, input: &[u8]) -> Result<(), Error> {
+        self.push_with_translations(input, |name| Ok(name.as_bytes()))
+            .map(|_| ())
+    }
+
+    /// Resolve canonical and translated names in descending type order. Returns
+    /// the matched type, or `None` when the whole argument was stored as "unknown".
+    /// A translation error leaves the input unconsumed.
+    pub fn push_with_translations<N: AsRef<[u8]>>(
+        &mut self,
+        input: &[u8],
+        mut translate: impl FnMut(&'static str) -> std::io::Result<N>,
+    ) -> Result<Option<u32>, Error> {
         if self.inputs >= self.limits.items || input.len() >= self.limits.bytes {
             return Err(Error::Limit);
         }
         if input.contains(&0) || std::str::from_utf8(input).is_err() {
             return Err(Error::Binding);
         }
-        let matched = input.iter().position(|b| *b == b':').and_then(|at| {
-            TYPE_NAMES
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, name)| name.as_bytes() == &input[..at])
-                .map(|(kind, _)| (kind as u32, &input[at + 1..]))
-        });
-        let (kind, value) = matched.unwrap_or((45, input));
-        let mut data = copy(value)?;
-        data.try_reserve_exact(1).map_err(|_| Error::Limit)?;
-        data.push(0);
-        if matches!(kind, 2 | 180) {
-            let mut normalized = super::zeros(data.len())?;
-            md::normalize_filename(kind, &data, &mut normalized)?;
-            data = normalized;
+        let after_name = |name: &[u8]| input.strip_prefix(name)?.strip_prefix(b":");
+        let mut matched = None;
+        if input.contains(&b':') {
+            for (kind, &name) in TYPE_NAMES.iter().enumerate().rev() {
+                let translated = translate(name)?;
+                if let Some(value) =
+                    after_name(name.as_bytes()).or_else(|| after_name(translated.as_ref()))
+                {
+                    matched = Some((kind as u32, value));
+                    break;
+                }
+            }
         }
-        self.inputs += 1;
+        let resolved_kind = matched.map(|(kind, _)| kind);
+        let (kind, value) = matched.unwrap_or((45, input));
         if self
             .entries
             .iter()
-            .any(|entry| entry.kind == kind && entry.data == data)
+            .any(|entry| entry.kind == kind && entry.data.strip_suffix(&[0]) == Some(value))
         {
-            return Ok(());
+            self.inputs += 1;
+            return Ok(resolved_kind);
         }
+        let value_bytes = value.len().checked_add(1).ok_or(Error::Limit)?;
+        let plain_bytes = self
+            .plain_bytes
+            .checked_add(md::ENTRY_BYTES + MANUAL_PLUGIN.len() + MANUAL_MIME.len())
+            .and_then(|n| n.checked_add(value_bytes))
+            .ok_or(Error::Limit)?;
+        if plain_bytes > self.limits.bytes - md::HEADER_BYTES {
+            return Err(Error::Limit);
+        }
+        let mut data = super::zeros(value_bytes)?;
+        data[..value.len()].copy_from_slice(value);
+        md::normalize_filename_in_place(kind, &mut data);
         self.entries.try_reserve(1).map_err(|_| Error::Limit)?;
         let projected = self
             .retained_bytes()?
@@ -98,9 +119,11 @@ impl ManualMetadata {
             return Err(Error::Limit);
         }
         self.entries.push(Entry { kind, data });
-        Ok(())
+        self.plain_bytes = plain_bytes;
+        self.inputs += 1;
+        Ok(resolved_kind)
     }
-    /// Actual distinct selected entries; no parsed argument is silently dropped.
+    /// Entries in the manual container after applying GNUnet insertion semantics.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -109,6 +132,11 @@ impl ManualMetadata {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+    /// Uncompressed metadata body length, excluding the common header.
+    #[must_use]
+    pub const fn plain_bytes(&self) -> usize {
+        self.plain_bytes
     }
     /// Actual owned capacities, including this value's metadata.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
@@ -121,40 +149,26 @@ impl ManualMetadata {
             |n, entry| n.checked_add(entry.data.capacity()).ok_or(Error::Limit),
         )
     }
-    fn merge(&self, values: &mut Vec<Value>, policy: Policy) -> Result<(), Error> {
-        for entry in &self.entries {
-            if let Some(existing) = values
-                .iter_mut()
-                .find(|v| v.kind == entry.kind && v.data == entry.data)
-            {
-                if existing.format == md::Format::CString {
-                    existing.format = md::Format::Utf8;
-                }
-                if existing.mime.is_none() {
-                    existing.mime = Some(copy(b"text/plain\0")?);
-                }
-                continue;
-            }
-            add_named(
-                values,
-                entry.kind,
-                md::Format::Utf8,
-                &entry.data,
-                Some(b"<gnunet>\0"),
-                Some(b"text/plain\0"),
-                policy,
-            )?;
+    fn items(&self) -> impl ExactSizeIterator<Item = md::Item<'_>> + DoubleEndedIterator {
+        self.entries
+            .iter()
+            .map(|entry| annotation(entry.kind, &entry.data))
+    }
+    fn merge(&self, values: &mut Values) -> Result<(), Error> {
+        for item in self.items() {
+            values.insert(item)?;
         }
         Ok(())
     }
-    /// Canonical standard metadata for an actual keyword re-publication. No
-    /// extractor is loaded. Count, retained bytes and final wire size are bounded.
-    pub fn encode(&self, policy: Policy) -> Result<Vec<u8>, Error> {
-        self.merge_wire(&[], policy)
+    fn policy(&self, mut policy: Policy) -> Policy {
+        policy.max_metadata_bytes = policy.max_metadata_bytes.min(self.limits.bytes);
+        policy
     }
-    /// Materialize the same standard metadata in caller workspaces, for the
-    /// existing Task/store_keywords APIs. The returned plan borrows only those
-    /// actual scratch buffers; it is never a self-reference or partial artifact.
+    /// Serialize this container directly as uncompressed FS v2 metadata.
+    pub fn encode(&self, policy: Policy) -> Result<Vec<u8>, Error> {
+        super::encode_items(self.items(), self.policy(policy))
+    }
+    /// Plan the same uncompressed metadata using caller-supplied workspaces.
     pub fn plan<'a>(
         &self,
         order: &'a mut [usize],
@@ -180,65 +194,154 @@ impl ManualMetadata {
         plain: &'a mut [u8],
         coded: &'a mut [u8],
         deflater: &mut impl md::Deflater,
-        mut policy: Policy,
+        policy: Policy,
         compression: md::Compression,
     ) -> Result<md::Plan<'a>, Error> {
-        policy.max_metadata_bytes = policy.max_metadata_bytes.min(self.limits.bytes);
-        policy.max_metadata_items = policy.max_metadata_items.min(256);
         let mut items = Vec::new();
         items
             .try_reserve_exact(self.entries.len())
             .map_err(|_| Error::Limit)?;
-        for entry in &self.entries {
-            items.push(md::Item {
-                kind: entry.kind,
-                format: md::Format::Utf8,
-                data: &entry.data,
-                plugin: Some(b"<gnunet>\0"),
-                mime: Some(b"text/plain\0"),
-            });
-        }
-        Ok(md::plan(
+        items.extend(self.items());
+        plan_annotations(
             &items,
             order,
             plain,
             coded,
             deflater,
-            md::Limits {
-                max_coded_bytes: policy.max_metadata_bytes,
-                max_plain_bytes: policy.max_metadata_bytes,
-                max_entries: policy.max_metadata_items,
-            },
-            md::Options {
-                compression,
-                max_output_bytes: policy.max_metadata_bytes,
-                ..Default::default()
-            },
-        )?)
+            self.policy(policy),
+            compression,
+        )
     }
-    pub(super) fn merge_wire(&self, base: &[u8], mut policy: Policy) -> Result<Vec<u8>, Error> {
-        policy.max_metadata_bytes = policy.max_metadata_bytes.min(self.limits.bytes);
-        policy.max_metadata_items = policy.max_metadata_items.min(256);
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(policy.max_metadata_items)
+
+    /// Plan the copied annotation container used by the reference KSK publisher.
+    /// Reinsertion starts at the last record for each equal-size group and can
+    /// merge filenames that became identical during their original insertion.
+    ///
+    /// # Errors
+    /// Refuses insufficient workspace, allocation, codec, or metadata bounds.
+    pub fn plan_keyword_copy<'a>(
+        &self,
+        order: &'a mut [usize],
+        plain: &'a mut [u8],
+        coded: &'a mut [u8],
+        deflater: &mut impl md::Deflater,
+        policy: Policy,
+        compression: md::Compression,
+    ) -> Result<md::Plan<'a>, Error> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(self.len())
             .map_err(|_| Error::Limit)?;
-        if !base.is_empty() {
-            for item in decoded(base, policy)?.items() {
-                add_named(
-                    &mut values,
-                    item.kind,
-                    item.format,
-                    item.data,
-                    item.plugin,
-                    item.mime,
-                    policy,
-                )?;
-            }
+        slots.resize(self.len(), None);
+        let mut copy = md::Set::new(&mut slots);
+        // Annotations already have normalized names. Only the borrowed record
+        // descriptors are reinserted; no filename copy workspace is needed.
+        for item in self.items().rev() {
+            copy.insert(item, &mut [])?;
         }
-        self.merge(&mut values, policy)?;
-        encode_values(&values, policy)
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(copy.len())
+            .map_err(|_| Error::Limit)?;
+        items.extend(copy.items());
+        plan_annotations(
+            &items,
+            order,
+            plain,
+            coded,
+            deflater,
+            self.policy(policy),
+            compression,
+        )
     }
+}
+
+fn plan_annotations<'a>(
+    items: &[md::Item<'_>],
+    order: &'a mut [usize],
+    plain: &'a mut [u8],
+    coded: &'a mut [u8],
+    deflater: &mut impl md::Deflater,
+    policy: Policy,
+    compression: md::Compression,
+) -> Result<md::Plan<'a>, Error> {
+    Ok(md::plan(
+        items,
+        order,
+        plain,
+        coded,
+        deflater,
+        md::Limits {
+            max_coded_bytes: policy.max_metadata_bytes,
+            max_plain_bytes: policy.max_metadata_bytes,
+            max_entries: policy.max_metadata_items,
+        },
+        md::Options {
+            compression,
+            max_output_bytes: policy.max_metadata_bytes,
+            ..Default::default()
+        },
+    )?)
+}
+
+/// The formatted date is captured once for the publication, including its wire terminator.
+pub(super) struct PublicationDate(Vec<u8>);
+
+impl PublicationDate {
+    pub(super) fn new(time: gnunet_types::AbsoluteTime) -> Result<Self, Error> {
+        let mut data = gnunet_native::time_text::absolute_time(time)?;
+        data.push(0);
+        Ok(Self(data))
+    }
+}
+
+const MANUAL_PLUGIN: &[u8] = b"<gnunet>\0";
+const MANUAL_MIME: &[u8] = b"text/plain\0";
+
+fn annotation(kind: u32, data: &[u8]) -> md::Item<'_> {
+    md::Item {
+        kind,
+        data,
+        format: md::Format::Utf8,
+        plugin: Some(MANUAL_PLUGIN),
+        mime: Some(MANUAL_MIME),
+    }
+}
+
+/// Apply the publisher's annotations after keyword selection, in the same order as gnunet-publish.
+pub(super) fn annotate(
+    base: &[u8],
+    mut policy: Policy,
+    manual: Option<&ManualMetadata>,
+    date: Option<&PublicationDate>,
+) -> Result<Vec<u8>, Error> {
+    if let Some(manual) = manual {
+        policy.max_metadata_bytes = policy.max_metadata_bytes.min(manual.limits.bytes);
+        policy.max_metadata_items = policy.max_metadata_items.min(256);
+    }
+    let mut values = Values::new(policy)?;
+    if !base.is_empty() {
+        for item in decoded(base, policy)?.items() {
+            values.insert(item)?;
+        }
+    }
+    if let Some(manual) = manual {
+        manual.merge(&mut values)?;
+    }
+    if let Some(date) = date {
+        // C deletes the first matching item from its stable, decreasing-size list.
+        if let Some((index, _)) = values
+            .items()
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.kind == 24)
+            .min_by_key(|(_, v)| std::cmp::Reverse(v.data.len()))
+        {
+            values.remove(index)?;
+        }
+        values.insert(annotation(24, &date.0))?;
+    }
+    encode_values(values.items(), policy)
 }
 
 // Public facts, not a provider load certificate. Complete selected GNU table,
@@ -569,6 +672,64 @@ mod tests {
         )?;
         check(m.push(b"title:bad\0input").is_err())
     }
+
+    #[test]
+    fn translated_names_follow_type_order_and_preserve_the_remaining_value() -> Result<(), Error> {
+        let mut m = ManualMetadata::default();
+        let translate = |name| {
+            Ok(match name {
+                "description" => b"title".as_slice(),
+                "author name" => b"author:nom".as_slice(),
+                _ => b"".as_slice(),
+            })
+        };
+        check(m.push_with_translations(b"title:A:B", translate)? == Some(46))?;
+        check(m.push_with_translations(b"author:nom:", translate)? == Some(13))?;
+        check(m.entries[0].data == b"A:B\0" && m.entries[1].data == b"\0")?;
+        check(m.push_with_translations(b"unknown:x", translate)? == Some(45))?;
+        check(m.push_with_translations(b"other:x", translate)?.is_none())?;
+        check(m.entries[3].kind == 45 && m.entries[3].data == b"other:x\0")
+    }
+
+    #[test]
+    fn catalog_failure_does_not_consume_annotation_capacity() -> Result<(), Error> {
+        let mut m = ManualMetadata::new(ManualLimits {
+            items: 1,
+            bytes: 1024,
+        })?;
+        let error = m.push_with_translations(b"title:A", |_| {
+            Err::<&[u8], _>(std::io::Error::other("catalog unavailable"))
+        });
+        check(matches!(error, Err(Error::Io(_))))?;
+        m.push(b"title:A")?;
+        check(m.len() == 1)
+    }
+    #[test]
+    fn filename_annotations_compare_raw_input_but_merge_stored_values() -> Result<(), Error> {
+        let mut manual = ManualMetadata::default();
+        manual.push(br"embedded filename:a\b")?;
+        manual.push(br"embedded filename:a\b")?;
+        manual.push(b"embedded filename:a/b")?;
+        let policy = Policy::default();
+        let wire = manual.encode(policy)?;
+        let raw = decoded(&wire, policy)?;
+        check(raw.items().len() == 2 && raw.items().all(|item| item == annotation(2, b"a/b\0")))?;
+
+        let mut order = [0; 2];
+        let mut plain = [0; 256];
+        let plan = manual.plan(&mut order, &mut plain, policy)?;
+        let mut planned = [0; 256];
+        let n = plan.write(&mut planned)?;
+        check(planned[..n] == wire)?;
+
+        let merged = annotate(&[], policy, Some(&manual), None)?;
+        check(
+            decoded(&merged, policy)?
+                .items()
+                .eq([annotation(2, b"a/b\0")]),
+        )
+    }
+
     #[test]
     fn actual_standard_plan_preserves_empty_value_and_provenance() -> Result<(), Error> {
         let mut m = ManualMetadata::default();

@@ -11,8 +11,38 @@ workspace = true
 [features]
 default = []
 alloc = []
+dns = ["dep:gnunet-eddsa", "dep:gnunet-hash"]
+plugins = ["dep:gnunet-hello", "dns", "revocation"]
+revocation = ["dep:gnunet-crypto"]
 
 [dependencies]
 gnunet-types.workspace = true
-gnunet-crypto = { workspace = true, features = ["pow"] }
-gnunet-hello.workspace = true
+gnunet-eddsa = { workspace = true, optional = true }
+gnunet-hash = { workspace = true, optional = true }
+gnunet-crypto = { workspace = true, features = ["pow", "zone-keys"], optional = true }
+gnunet-hello = { workspace = true, optional = true }
+sha2.workspace = true
+
+[[example]]
+name = "block_probe"
+required-features = ["plugins"]
+
+[[example]]
+name = "vectors"
+required-features = ["plugins"]
+
+[[test]]
+name = "callbacks"
+required-features = ["plugins"]
+
+[[test]]
+name = "creation_lifetimes"
+required-features = ["plugins"]
+
+[[test]]
+name = "owned_groups"
+required-features = ["alloc", "plugins"]
+
+[[test]]
+name = "plugins"
+required-features = ["plugins"]

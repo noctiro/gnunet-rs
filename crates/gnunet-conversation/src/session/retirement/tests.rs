@@ -1,7 +1,10 @@
 //! Public core transcripts with scripted local receipts; no native IO or C peer credit.
 use super::*;
-use crate::{Completion, Identity, Instance, Limits, RequestOutcome, crypto, wire::PeerControl};
+use crate::{
+    Completion, Identity, Instance, Limits, PeerDelivery, RequestOutcome, crypto, wire::PeerControl,
+};
 use gnunet_identity::{KeyType, SecretKey};
+use gnunet_types::{AbsoluteTime, MonoInstant};
 
 fn check(value: bool) -> Result<(), Error> {
     if value { Ok(()) } else { Err(Error::Conflict) }
@@ -232,12 +235,9 @@ fn transport_loss_finishes_the_admitted_local_frame_before_its_hangup() -> Resul
     connect(&mut session, identity, call, source)?;
     session.receive(
         &identity,
-        call,
-        source,
-        1,
-        Message::PeerAudio(&[1, 2]),
-        16,
-        1002,
+        PeerDelivery::new(call, source, 1, Message::PeerAudio(&[1, 2])),
+        MonoInstant(16),
+        AbsoluteTime::from_micros(1002),
     )?;
     let local = session.effect().ok_or(Error::NotReady)?.id();
     session.admit_effect(local)?;
@@ -276,17 +276,19 @@ fn source_loss_preserves_an_unsubmitted_local_ring_before_its_hangup() -> Result
     let signed = crypto::SignedRing::sign(&key()?, &port, identity.peer(), 1100)?;
     session.receive(
         &identity,
-        call,
-        source,
-        0,
-        Message::PeerRing {
-            reserved: 0,
-            expiration: signed.expiration(),
-            public_key: signed.public_key(),
-            signature: signed.signature(),
-        },
-        13,
-        1000,
+        PeerDelivery::new(
+            call,
+            source,
+            0,
+            Message::PeerRing {
+                reserved: 0,
+                expiration: signed.expiration(),
+                public_key: signed.public_key(),
+                signature: signed.signature(),
+            },
+        ),
+        MonoInstant(13),
+        AbsoluteTime::from_micros(1000),
     )?;
     let original = session.effect().ok_or(Error::NotReady)?.id();
     session.transport_lost(source, Error::Closed, None)?;
@@ -352,17 +354,61 @@ fn connect<'id>(
 ) -> Result<(), Error> {
     session.receive(
         &identity,
-        call,
-        source,
-        0,
-        Message::PeerControl(PeerControl::PickUp),
-        13,
-        1001,
+        PeerDelivery::new(call, source, 0, Message::PeerControl(PeerControl::PickUp)),
+        MonoInstant(13),
+        AbsoluteTime::from_micros(1001),
     )?;
     written(session, 14)?;
     written(session, 15)?;
     check(session.phase(call)? == Phase::Connected)
 }
+
+#[cfg(feature = "shared-frame")]
+#[test]
+fn local_audio_keeps_one_backing_until_write_settles() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let (mut session, identity, call, source) = calling(&mut instance, limits())?;
+    connect(&mut session, identity, call, source)?;
+    let idle = session.retained_bytes()?;
+    let audio = [7; 8 * 1024];
+    session.receive(
+        &identity,
+        PeerDelivery::new(call, source, 1, Message::PeerAudio(&audio)),
+        MonoInstant(16),
+        AbsoluteTime::from_micros(1002),
+    )?;
+    let effect = session.effect().ok_or(Error::NotReady)?;
+    let id = effect.id();
+    let Action::ClientFrame { frame, .. } = effect.action() else {
+        return Err(Error::Conflict);
+    };
+    let native = frame.shared_backing().ok_or(Error::Conflict)?.clone();
+    check(
+        session.retained_bytes()? == idle + native.retained_bytes()
+            && matches!(Message::decode(native.bytes())?, Message::Audio { cid: 0, data } if data == audio.as_slice()),
+    )?;
+
+    let credit = session.effects.back().ok_or(Error::NotReady)?.id();
+    check(session.admit_effect(credit) == Err(Error::NotReady))?;
+    session.admit_effect(id)?;
+    let terminal = session.complete_effect(id, Completion::Written, 17)?;
+    let Action::ClientFrame { frame, .. } = terminal.action else {
+        return Err(Error::Conflict);
+    };
+    check(
+        frame
+            .shared_backing()
+            .is_some_and(|frame| native.ptr_eq(frame)),
+    )?;
+    check(session.retained_bytes()? == idle)?;
+    let next = session.effect().ok_or(Error::NotReady)?;
+    check(matches!(
+        next.action(),
+        Action::ReceiveDone { delivery: 1, .. } if next.id() == credit
+    ))?;
+    written(&mut session, 18)
+}
+
 fn retired<'id>(
     session: &mut Session<'id>,
     call: CallId<'id>,
@@ -563,12 +609,9 @@ fn local_hangup_can_cancel_unsubmitted_client_audio_without_failing_the_line() -
     connect(&mut session, identity, call, source)?;
     session.receive(
         &identity,
-        call,
-        source,
-        1,
-        Message::PeerAudio(&[1]),
-        16,
-        1002,
+        PeerDelivery::new(call, source, 1, Message::PeerAudio(&[1])),
+        MonoInstant(16),
+        AbsoluteTime::from_micros(1002),
     )?;
     let original = session.effect().ok_or(Error::NotReady)?.id();
     session.admit_effect(original)?;
@@ -625,17 +668,19 @@ fn only_authenticated_incoming_ringing_needs_a_local_timeout_notice() -> Result<
             let signed = crypto::SignedRing::sign(&key()?, &port, identity.peer(), 1100)?;
             session.receive(
                 &identity,
-                call,
-                source,
-                0,
-                Message::PeerRing {
-                    reserved: 0,
-                    expiration: signed.expiration(),
-                    public_key: signed.public_key(),
-                    signature: signed.signature(),
-                },
-                13,
-                1000,
+                PeerDelivery::new(
+                    call,
+                    source,
+                    0,
+                    Message::PeerRing {
+                        reserved: 0,
+                        expiration: signed.expiration(),
+                        public_key: signed.public_key(),
+                        signature: signed.signature(),
+                    },
+                ),
+                MonoInstant(13),
+                AbsoluteTime::from_micros(1000),
             )?;
             written(&mut session, 14)?;
             written(&mut session, 15)?;
@@ -678,17 +723,19 @@ fn an_admitted_close_does_not_hide_another_calls_deadline_or_renew_its_bound() -
         let signed = crypto::SignedRing::sign(&key()?, &port, identity.peer(), 1100)?;
         session.receive(
             &identity,
-            call,
-            source,
-            0,
-            Message::PeerRing {
-                reserved: 0,
-                expiration: signed.expiration(),
-                public_key: signed.public_key(),
-                signature: signed.signature(),
-            },
-            13,
-            1000,
+            PeerDelivery::new(
+                call,
+                source,
+                0,
+                Message::PeerRing {
+                    reserved: 0,
+                    expiration: signed.expiration(),
+                    public_key: signed.public_key(),
+                    signature: signed.signature(),
+                },
+            ),
+            MonoInstant(13),
+            AbsoluteTime::from_micros(1000),
         )?;
         written(&mut session, 14)?;
         written(&mut session, 15)?;

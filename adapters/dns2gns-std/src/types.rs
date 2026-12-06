@@ -6,6 +6,7 @@ use gnunet_types::Error as Fault;
 use std::{
     fmt, io,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
+    ops::Deref,
     sync::Arc,
     time::Duration,
 };
@@ -47,7 +48,7 @@ pub struct Limits {
     /// Packet/parser/converted record ceilings.
     pub packet: packet::Limits,
     /// Native full-name lookup ceilings.
-    pub lookup: gnunet_gns_host::tld::Limits,
+    pub lookup: gnunet_gns_api_host::lookup::Limits,
     /// Native VPN allocation ceilings.
     pub vpn: gnunet_vpn_client_host::Limits,
     /// Synchronous temporary IDNA profile; no borrowed backend escapes parse.
@@ -61,7 +62,7 @@ impl Default for Limits {
             vpn_lease: Duration::from_secs(30 * 60),
             vpn_profile: gnunet_vpn_client_host::AfProfile::native(),
             packet: packet::Limits::default(),
-            lookup: gnunet_gns_host::tld::Limits::default(),
+            lookup: gnunet_gns_api_host::lookup::Limits::default(),
             vpn: gnunet_vpn_client_host::Limits::default(),
             idna_profile: gnunet_idna::NativeProfile::Libunistring1_5Unicode18_0,
         }
@@ -105,7 +106,7 @@ pub enum RequestError {
     /// Actual public packet/record conversion failure, without input bytes.
     Packet(packet::Failure),
     /// Actual full-name routing/source failure.
-    Lookup(gnunet_gns_host::tld::Cause),
+    Lookup(gnunet_gns_api_host::lookup::Cause),
     /// Actual ordinary DNS native owner failure.
     Dns(gnunet_dnsstub_host::HostError),
     /// Original ordinary DNS request cancellation failed independently.
@@ -185,7 +186,7 @@ pub struct RequestReport {
     /// Actual DNS pack counts/truncation, distinct from GNS source emptiness.
     pub packed: Option<gnunet_dns::PackReport>,
     /// Actual full-name source/cancellation/physical-close facts.
-    pub lookup: Option<gnunet_gns_host::tld::Diagnostics>,
+    pub lookup: Option<gnunet_gns_api_host::lookup::Diagnostics>,
     /// First original pre-attachment GNS connection error, even after success.
     pub gns_connect_error: Option<io::Error>,
     /// Actual observed GNS connection retry failures, saturating at u64::MAX.
@@ -217,6 +218,71 @@ pub struct RequestReport {
     /// Original failure, independently retained from cleanup outcomes.
     pub error: Option<RequestError>,
 }
+
+impl RequestReport {
+    pub(crate) const fn received(
+        serial: u64,
+        listener: usize,
+        peer: SocketAddr,
+        id: Option<[u8; 2]>,
+    ) -> Self {
+        Self {
+            serial,
+            listener,
+            peer,
+            id,
+            route: None,
+            gns_records: None,
+            skipped_records: 0,
+            packed: None,
+            lookup: None,
+            gns_connect_error: None,
+            gns_connect_failures: 0,
+            identity_connect_error: None,
+            identity_connect_failures: 0,
+            dns_admitted: false,
+            dns_cancelled: false,
+            dns_stopped: false,
+            dns_stop: None,
+            dns_rejected: 0,
+            dns_io: None,
+            dns_cancel_error: None,
+            vpn: Vec::new(),
+            reply_bytes: 0,
+            sent_bytes: None,
+            error: None,
+        }
+    }
+}
+
+/// A completed request report shared by runtime diagnostics and event consumers.
+#[derive(Clone)]
+pub struct SharedRequestReport(triomphe::Arc<RequestReport>);
+
+impl SharedRequestReport {
+    pub(crate) fn new(report: RequestReport) -> Self {
+        Self(triomphe::Arc::new(report))
+    }
+
+    pub(crate) fn publish(report: triomphe::UniqueArc<RequestReport>) -> Self {
+        Self(report.shareable())
+    }
+}
+
+impl Deref for SharedRequestReport {
+    type Target = RequestReport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SharedRequestReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
 /// Receive errors isolated from the shared listener's lifetime. These errors
 /// identify no client and establish no outcome for an earlier reply.
 #[derive(Debug, Default)]
@@ -240,7 +306,7 @@ pub struct Report {
     /// Actual original tasks still retained at snapshot.
     pub active: usize,
     /// First request with a failure/independent diagnostic; later reports emit events.
-    pub first_failure: Option<Arc<RequestReport>>,
+    pub first_failure: Option<SharedRequestReport>,
     /// Independent listener receive/address errors, at most one per family.
     pub listener_errors: [Option<io::Error>; 2],
     /// Isolated receive errors; original listener owners remain live.
@@ -256,7 +322,7 @@ pub struct Report {
 #[derive(Debug)]
 pub enum Event {
     /// Original request completed/failed, with no packet payload.
-    Request(Arc<RequestReport>),
+    Request(SharedRequestReport),
     /// One listener source failed and was closed.
     ListenerLost(usize),
     /// An isolated native receive failed; no packet or peer was identified.

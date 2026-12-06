@@ -1,14 +1,11 @@
 //! Original owned signing effects; no test service or fabricated peer result.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify original effect and signature authority"
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
     ClientId, Engine, Limits, Output, PeerId, Signer,
     p2p::{Challenge, Validation},
     signing::ValidationMode,
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 struct Deferred(PeerId);
 impl Signer for Deferred {

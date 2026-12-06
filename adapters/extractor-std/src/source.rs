@@ -56,6 +56,18 @@ impl Provider {
     pub fn extract_file<E>(
         &mut self,
         file: &File,
+        guard: impl FnMut() -> Result<(), E>,
+    ) -> Result<FileExtraction, Failure<E>> {
+        self.extract_file_with_output_limit(file, self.limits().output_bytes, guard)
+    }
+
+    /// Extract the original file with at most `output_bytes` of retained
+    /// callback data and record storage. A refusal fails this extraction;
+    /// it never returns an incomplete list or changes the next file's limits.
+    pub fn extract_file_with_output_limit<E>(
+        &mut self,
+        file: &File,
+        output_bytes: usize,
         mut guard: impl FnMut() -> Result<(), E>,
     ) -> Result<FileExtraction, Failure<E>> {
         guard().map_err(Failure::caller)?;
@@ -71,7 +83,7 @@ impl Provider {
             return Err(Failure::native(NativeError::Limit("source file extent")));
         }
         guard().map_err(Failure::caller)?;
-        let metadata = platform::extract(self, file, stamp, &mut guard)?;
+        let metadata = platform::extract(self, file, stamp, output_bytes, &mut guard)?;
         guard().map_err(Failure::caller)?;
         if !stamp.verify(file).map_err(Failure::native)? {
             return Err(Failure::native(NativeError::SourceChanged));

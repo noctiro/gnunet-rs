@@ -1,12 +1,12 @@
 use super::reports::Reports;
 use crate::startup::{
-    control::Signals,
-    foreground::{Failures, Stage},
+    control::Control,
+    drive::{Failures, Stage},
+    resolver::Resolver,
     settings::Settings,
 };
 use gnunet_pils::client::{Identity, Inbound};
 use gnunet_pils_host::client::{Client, Error as PilsError, LossCause, Progress};
-use gnunet_resolver_broker::{BrokerError, Driver, DriverEvent};
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_types::Error as ProtocolError;
 use std::{
@@ -19,7 +19,6 @@ use std::{
     time::Duration,
 };
 pub(super) type Pils<'a> = Client<'a, 1>;
-pub(super) type Resolver = Driver<16, 256>;
 #[cfg(test)]
 mod profile_tests;
 pub(super) mod recovery;
@@ -50,7 +49,7 @@ pub(super) struct Dependencies<'a, 'stats, 'stop> {
     pub statistics: crate::startup::statistics::Owner<'stats>,
     pub pils: Pils<'a>,
     pub resolver: Resolver,
-    pub signals: Signals<'stop>,
+    pub control: Control<'stop>,
     pub reporter: Reports,
     last_retry: Option<io::Error>,
     pub observer_recovery: recovery::Recovery,
@@ -125,25 +124,11 @@ impl Error for StartupTimeout {
             .map(|error| error as &(dyn Error + 'static))
     }
 }
-pub(super) fn resolver_event(reporter: &Reports, event: DriverEvent) {
-    match event {
-        DriverEvent::Lost { .. } | DriverEvent::Unavailable | DriverEvent::SocketRetry { .. } => {
-            reporter.warning(
-                "cadet.resolver.failed",
-                format_args!("cadet resolver: {event:?}"),
-            )
-        }
-        _ => reporter.debug(
-            "cadet.resolver.activity",
-            format_args!("cadet resolver: {event:?}"),
-        ),
-    }
-}
 impl<'a, 'stats, 'stop> Dependencies<'a, 'stats, 'stop> {
     pub(super) fn new(
         pils: Pils<'a>,
         resolver: Resolver,
-        signals: Signals<'stop>,
+        control: Control<'stop>,
         reporter: Reports,
         statistics: crate::startup::statistics::Owner<'stats>,
         recovery_timeout: Duration,
@@ -152,25 +137,14 @@ impl<'a, 'stats, 'stop> Dependencies<'a, 'stats, 'stop> {
             statistics,
             pils,
             resolver,
-            signals,
+            control,
             reporter,
             last_retry: None,
             observer_recovery: recovery::Recovery::new(recovery_timeout),
         }
     }
     pub(super) fn native_resolver_diagnostics(&mut self) {
-        if let Some(error) = self.resolver.take_io_error() {
-            self.reporter.warning(
-                "cadet.resolver.io",
-                format_args!("cadet resolver native IO: {error}"),
-            );
-        }
-        if let Some(error) = self.resolver.take_connect_error() {
-            self.reporter.warning(
-                "cadet.resolver.endpoint",
-                format_args!("cadet resolver endpoint: {error}"),
-            );
-        }
+        self.resolver.diagnose(&self.reporter);
     }
     // Inspect a ready result before permitting any further local application IO.
     // A healthy busy PILS source still gets only one bounded poll alongside MQs.
@@ -314,22 +288,19 @@ impl<'a, 'stats, 'stop> Dependencies<'a, 'stats, 'stop> {
         let reporter = self.reporter.clone();
         loop {
             let mut announced = None;
-            let mut resolved: Option<Result<gnunet_resolver_broker::Progress, BrokerError>> = None;
+            let mut resolved = None;
             let mut stopping = None;
             let mut timeout = None;
             {
                 let mut driving = std::pin::pin!(self.pils.drive(None));
-                let mut resolving = std::pin::pin!(
-                    self.resolver
-                        .drive_waiting(None, |event| resolver_event(&reporter, event))
-                );
+                let mut resolving = std::pin::pin!(self.resolver.drive_waiting(&reporter));
                 poll_fn(|cx| {
                     reporter.register(cx);
                     if reporter.failed() {
                         stopping = Some(Ok(()));
                         return Poll::Ready(());
                     }
-                    if let Poll::Ready(result) = self.signals.poll(cx) {
+                    if let Poll::Ready(result) = self.control.poll(cx) {
                         stopping = Some(result);
                         return Poll::Ready(());
                     }
@@ -386,7 +357,7 @@ impl<'a, 'stats, 'stop> Dependencies<'a, 'stats, 'stop> {
                 return None;
             }
             if let Some(Err(error)) = resolved {
-                failures.record(Stage::Resolver, Box::new(error));
+                failures.record(Stage::Resolver, error);
             }
             let identity = announced.and_then(|result| self.observe_startup(result, failures));
             if !failures.is_empty() || reporter.failed() {
@@ -405,8 +376,8 @@ impl<'a, 'stats, 'stop> Dependencies<'a, 'stats, 'stop> {
         if retired.iter().any(Option::is_some) {
             failures.record(Stage::Identity, Box::new(io::Error::other("PILS observation-only client unexpectedly retained an application operation at close")));
         }
-        if let Err(error) = self.resolver.disconnect() {
-            failures.record(Stage::Resolver, Box::new(error));
+        if let Err(error) = self.resolver.close() {
+            failures.record(Stage::Resolver, error);
         }
         self.native_resolver_diagnostics();
     }

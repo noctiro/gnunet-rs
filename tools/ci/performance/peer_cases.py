@@ -1,0 +1,99 @@
+"""Run the selected verified CORE workloads inside separate private networks."""
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import subprocess
+import sys
+
+
+TOOLS = Path(__file__).resolve().parents[2]
+TRANSPORTS = ("tcp", "udp")
+PEER_WORKLOADS = (
+    *(f"{transport}-{mode}" for mode in ("peers", "paced", "mixed") for transport in TRANSPORTS),
+    "peer-allocations",
+)
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    payload_bytes: int
+    window: int
+    operations: int
+    extra: tuple[str, ...] = ()
+    heap: bool = False
+
+    def report(self, transport):
+        return f"peer-{transport}-{self.name}"
+
+    def options(self):
+        return ("--payload-bytes", str(self.payload_bytes), "--window", str(self.window),
+                "--operations", str(self.operations), *self.extra)
+
+
+LATENCY = Case("latency", 64, 1, 2_000)
+THROUGHPUT = {"tcp": Case("throughput", 8192, 16, 12_000), "udp": Case("throughput", 512, 8, 6_000)}
+# Hold the payload, outstanding work and offer window constant across rates and transports.
+PACED_SECONDS = 8
+PACED = tuple(Case(f"paced-{rate}", 512, 16, PACED_SECONDS * rate,
+                   ("--offer-rate", str(rate), "--ack-deadline-ms", "25"))
+              for rate in (500, 2_000, 8_000))
+MIXED = Case("mixed", 512, 8, 6_000, ("--pairing", "mixed", "--trials", "2"))
+
+
+def cases(workload, transport):
+    throughput = THROUGHPUT[transport]
+    groups = []
+    if workload in ("all", f"{transport}-peers"):
+        groups.extend((LATENCY, throughput))
+    if workload in ("all", f"{transport}-paced"):
+        groups.extend(PACED)
+    if workload in ("all", f"{transport}-mixed"):
+        groups.append(MIXED)
+    if workload in ("all", "peer-allocations"):
+        groups.append(Case("allocations", throughput.payload_bytes, throughput.window, 512,
+                           ("--trials", "2", "--warmup", "64", "--timeout", "150"), heap=True))
+    return tuple(groups)
+
+
+def run_case(args, case, options):
+    argv = ["sh", TOOLS / "ci/reference/with-private-network.sh", f"peer_{args.transport}",
+            sys.executable, "-B", TOOLS / "performance/compare/peer.py",
+            "--reference", args.reference, "--transport", args.transport, "--family", "both",
+            "--rust-node-build", args.rust_node_build, "--rust-hello-build", args.rust_hello_build,
+            "--output", args.output / case.report(args.transport), *options]
+    print("Running:", *argv, flush=True)
+    return subprocess.run(argv, check=False).returncode
+
+
+def compare(args):
+    selected = cases(args.workload, args.transport)
+    if not selected:
+        raise ValueError(f"no {args.transport} peer workloads selected")
+    status = 0
+    for case in selected:
+        options = case.options()
+        if case.heap:
+            if args.valgrind is None:
+                print(f"{case.report(args.transport)} requires Valgrind", file=sys.stderr)
+                status = 1
+                continue
+            options += ("--valgrind", args.valgrind)
+        if run_case(args, case, options) != 0:
+            status = 1
+    return status
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workload", required=True, choices=("all", *PEER_WORKLOADS))
+    parser.add_argument("--transport", required=True, choices=TRANSPORTS)
+    for name in ("reference", "rust-node-build", "rust-hello-build", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--valgrind", type=Path)
+    return compare(parser.parse_args())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

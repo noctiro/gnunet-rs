@@ -129,8 +129,7 @@ comparison extents consume that work budget. A first-scalar inventory index
 limits candidate scans to relevant contraction widths.
 Named collating sequences are limited to 64 symbols. Allocation, native and budget
 failures propagate through the existing fallible policy API. Invalid syntax
-retains the source's preceding-rule-prefix behavior. Windows native runtime
-qualification remains in [implementation status](../../IMPLEMENTATION_STATUS.md).
+retains the source's preceding-rule-prefix behavior.
 
 ## Absolute calendar input
 
@@ -144,8 +143,7 @@ ISO month/year inputs use the first day instead of normalizing an initially zero
 day. Native calendar providers retain their own era/range constraints.
 Both program backends preserve the C-string prefix before NUL, return saturating
 microseconds and report invalid options through the existing public error API.
-Neither backend changes locale or TZ while parsing. Windows runtime qualification remains
-open in [implementation status](../../IMPLEMENTATION_STATUS.md).
+Neither backend changes locale or TZ while parsing.
 
 ## Process stderr
 
@@ -185,8 +183,5 @@ without a narrow-codepage conversion. The UCRT-only ABI has no gettext message
 category and is refused before loading. An unavailable export or failed binding
 is an enabled-NLS error. The explicit disabled-NLS profile remains separate.
 
-Translation/context clones retain their documented library and locale authority.
-The native loader test exercises Windows system exports. GNU gettext catalog
-selection remains a native acceptance case. See the
-[test matrix](../../tests/README.md#continuous-integration).
+Translation and context clones retain their library and locale authority.
 See [GNU directory binding](https://www.gnu.org/software/gettext/manual/gettext.html).

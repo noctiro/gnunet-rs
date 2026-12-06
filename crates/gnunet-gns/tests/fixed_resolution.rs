@@ -1,6 +1,5 @@
 //! Official signed block integration through the allocation-free owner.
 
-#![expect(clippy::panic_in_result_fn, reason = "Protocol boundary assertions")]
 
 use gnunet_crypto::gns::{EdkeySecret, PkeySecret};
 use gnunet_gns::fixed::{Effect, EffectKind, Instance, Resolver};
@@ -122,6 +121,67 @@ fn signed_pkey_delegation_and_edkey_shadow_keep_exact_get_and_reply_owner() -> R
     resolver.cancel(query)?;
     assert_eq!(resolver.outcome(query), Err(Error::Stale));
     assert_ne!(resolver.lookup(lookup)?, query);
+    Ok(())
+}
+
+#[test]
+fn repeated_lookup_keeps_the_witnessed_shadow_decision_after_rollback() -> Result<(), Error> {
+    let zone = ZoneSecret::Edkey(EdkeySecret::from_seed([88; 32]));
+    let mut wire = [0; 512];
+    let old = block(
+        &zone,
+        "host",
+        &[
+            record(RecordType::TXT, 10, RecordFlags::NONE, b"primary"),
+            record(RecordType::TXT, 30, RecordFlags::SHADOW, b"fallback"),
+        ],
+        &mut wire,
+    )?;
+    let lookup = Lookup {
+        zone: zone.public_key(),
+        name: "host",
+        record_type: RecordType::TXT,
+        policy: Policy::LocalOnly,
+        recursion_limit: 1,
+    };
+    let mut scope = Instance::new();
+    let mut resolver = Resolver::<1>::new(&mut scope);
+    let mut plain = [0; 256];
+    let mut reply = [0; 128];
+
+    let query = resolver.lookup(Lookup {
+        policy: Policy::CacheThenRemote,
+        ..lookup
+    })?;
+    let revocation = resolver.effect(query)?.ok_or(Error::NotReady)?.id;
+    resolver.revoked(revocation, false)?;
+    let cache = resolver.effect(query)?.ok_or(Error::NotReady)?.id;
+    resolver.cached(cache, None, 1001, &mut plain, &mut reply)?;
+    let remote = resolver.effect(query)?.ok_or(Error::NotReady)?.id;
+    assert!(!resolver.remote_block(remote, old, 9, &mut plain, &mut reply)?);
+    resolver.cancel(query)?;
+
+    for (now, expected) in [
+        (9, b"primary".as_slice()),
+        (11, b"fallback"),
+        (10, b"fallback"),
+        (9, b"fallback"),
+    ] {
+        let query = resolver.lookup(lookup)?;
+        let revocation = resolver.effect(query)?.ok_or(Error::NotReady)?.id;
+        resolver.revoked(revocation, false)?;
+        let cache = resolver.effect(query)?.ok_or(Error::NotReady)?.id;
+        resolver.cached(cache, Some(old), now, &mut plain, &mut reply)?;
+        let result = resolver
+            .outcome(query)?
+            .ok_or(Error::NotReady)?
+            .map_err(|_| Error::NotFound)?;
+        assert_eq!(result.records, 1);
+        let records = RecordSet::parse(&reply[..result.bytes], 1, 1)?;
+        let selected = records.iter().next().ok_or(Error::NotFound)??;
+        assert_eq!(selected.data, expected);
+        resolver.cancel(query)?;
+    }
     Ok(())
 }
 

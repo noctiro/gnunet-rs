@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+from candidate import all_features_manifest
 OWNERS = (
     "exchange::EcdheSecret",
     "exchange::DhSecret",
@@ -166,7 +167,8 @@ def run(args, output):
     package, target = select_package(metadata, manifest)
     workspace = Path(metadata["workspace_root"]).resolve()
     verifier = Path(__file__).resolve()
-    paths = [manifest, workspace / "Cargo.toml", workspace / "Cargo.lock", verifier]
+    paths = [manifest, workspace / "Cargo.toml", workspace / "Cargo.lock", verifier,
+             verifier.with_name("candidate.py")]
     paths += sorted(Path(target["src_path"]).resolve().parent.rglob("*.rs"))
     for extra in (workspace / "rust-toolchain.toml", workspace / ".cargo/config.toml"):
         if extra.is_file():
@@ -175,7 +177,7 @@ def run(args, output):
         raise ValueError("input manifest changed during metadata")
     before = snapshot(paths)
     save(output / "inputs-before.json", before)
-    proc, build_receipt = command(cargo + ["build", "--manifest-path", manifest,
+    proc, build_receipt = command(cargo + ["build", *all_features_manifest(manifest),
         "--target-dir", target_dir, "--target", host, "--offline", "--locked",
         "--lib", "--message-format=json"], cwd, env, output, "cargo-build")
     require_success(proc, "cargo-build")

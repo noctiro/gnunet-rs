@@ -567,6 +567,43 @@ fn put(c: &mut Configuration, s: &[u8], k: &[u8], v: &[u8]) {
     c.set_value(s, k, Some(v)).expect("config");
 }
 #[test]
+fn invalid_managed_local_policy_never_creates_a_listener() {
+    let directory = Directory::new();
+    let path = directory.0.join("invalid");
+    let mut config = Configuration::default();
+    let service = b"invalid";
+    put(&mut config, service, b"BINARY", b"/owned/fixture");
+    put(&mut config, service, b"START_ON_DEMAND", b"YES");
+    put(
+        &mut config,
+        service,
+        b"UNIXPATH",
+        path.as_os_str().as_encoded_bytes(),
+    );
+    put(&mut config, service, b"UNIX_MATCH_UID", b"malformed");
+    let registry = Registry::from_config(
+        &config,
+        &Env,
+        &ProjectData::default(),
+        &mut BinaryPathCache::new(),
+        Limits::default(),
+    )
+    .expect("registry");
+    runtime().block_on(async {
+        let mut host = ManagedListeners::new(1);
+        host.bind_registry(&config, &registry, &Env, 4)
+            .await
+            .expect("independent collection completes");
+        assert_eq!(host.len(), 0);
+        assert!(!path.exists());
+        assert!(matches!(
+            host.failures(),
+            [Failure::Bind { address: Address::Unix(_), error, .. }]
+                if error.kind() == io::ErrorKind::InvalidInput
+        ));
+    });
+}
+#[test]
 fn registry_cross_section_binding_and_permission_precedence_follow_source() {
     let directory = Directory::new();
     let path = directory.0.join("shared");

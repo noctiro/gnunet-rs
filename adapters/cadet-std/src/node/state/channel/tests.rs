@@ -1,8 +1,4 @@
 //! Post-authentication channel input and actual retained Book frame custody.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure cancellation regression asserts exact original channel and Book effects without a transport or authentication claim"
-)]
 use super::*;
 use gnunet_cadet::{connection, peer::ChannelOwner};
 use gnunet_wire::official::cadet_peer::{EncryptedBody, PathPeers, PeerMessage};
@@ -25,15 +21,17 @@ fn remote_destroy_revokes_queued_output_before_core_and_keeps_started_debt()
         let mut book = Book::new(
             &mut instance,
             [2; 32],
-            &mut neighbors,
-            connection::RouteStorage::new(
-                &mut routes,
-                &mut cid_order,
-                &mut endpoint_order,
-                &mut route_work,
-            )?,
-            &mut origins,
-            &mut frames,
+            connection::BookStorage {
+                neighbors: &mut neighbors,
+                routes: connection::RouteStorage::new(
+                    &mut routes,
+                    &mut cid_order,
+                    &mut endpoint_order,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             MonoInstant(0),
             connection::Limits::default(),
         )?;

@@ -1,14 +1,10 @@
 //! Real production owners exercise transcript, confirmation, loss and recovery.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Protocol regression assertions identify failed state transitions"
-)]
 use gnunet_core::{
     record::{EpochRejection, ReceiveError},
     session::{Event, Identity, Phase, Session},
     wire::{RECORD_PREFIX, WordOrder},
 };
-use gnunet_crypto::Entropy;
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 
 struct Random(u64, usize);

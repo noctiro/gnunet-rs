@@ -172,13 +172,66 @@ pub enum Resolution<'a> {
     /// Known namespace but unsupported method/path combination.
     MethodNotAllowed(Family),
 }
+/// Paths relative to the OpenID Connect issuer's mount.
+pub mod openid_path {
+    /// Issuer discovery metadata.
+    pub const DISCOVERY: &[u8] = b"/.well-known/openid-configuration";
+    /// Public signing keys.
+    pub const JWKS: &[u8] = b"/jwks.json";
+    /// Login and OAuth endpoint namespace; also the login cookie's path.
+    pub const NAMESPACE: &[u8] = b"/openid";
+    /// Authorization request endpoint.
+    pub const AUTHORIZE: &[u8] = b"/openid/authorize";
+    /// Login callback endpoint.
+    pub const LOGIN: &[u8] = b"/openid/login";
+    /// Token exchange endpoint.
+    pub const TOKEN: &[u8] = b"/openid/token";
+    /// UserInfo endpoint.
+    pub const USERINFO: &[u8] = b"/openid/userinfo";
+}
+
+/// The same route configuration applies to framed headers and complete requests.
+/// Only OpenID Connect endpoints move when an issuer supplies a mount path.
+#[derive(Clone, Copy, Default)]
+pub struct Router<'a> {
+    openid_prefix: &'a [u8],
+    decoded_prefix_len: usize,
+}
+impl<'a> Router<'a> {
+    /// Borrow the checked, URI-encoded issuer path without its trailing slash.
+    /// An empty path mounts the OpenID Connect routes at the HTTP root.
+    pub fn with_openid_prefix(openid_prefix: &'a [u8]) -> Result<Self, Error> {
+        Ok(Self {
+            openid_prefix,
+            decoded_prefix_len: decoded_len(openid_prefix)?,
+        })
+    }
+
+    /// Resolve a complete request using this issuer's paths.
+    pub fn resolve<'r>(
+        self,
+        request: &Request<'r>,
+        path: &'r mut [u8],
+    ) -> Result<Resolution<'r>, Error> {
+        resolve_parts(request.method(), request.target(), path, self)
+    }
+
+    /// Resolve a request head before the client sends its body.
+    pub fn resolve_head<'r>(
+        self,
+        head: &crate::http::RequestHead<'r>,
+        path: &'r mut [u8],
+    ) -> Result<Resolution<'r>, Error> {
+        resolve_parts(head.method(), head.target(), path, self)
+    }
+}
 /// Resolve a validated original HTTP request. Output path scratch must remain
 /// alive with the returned route. Query stays borrowed from original input.
 /// It strips one official trailing slash, validates percent escapes/UTF-8/NUL,
 /// and requires a namespace boundary rather than accepting accidental C prefix
 /// aliases such as /identityevil. No caller buffer is modified on capacity error.
 pub fn resolve<'a>(request: &Request<'a>, path: &'a mut [u8]) -> Result<Resolution<'a>, Error> {
-    resolve_parts(request.method(), request.target(), path)
+    Router::default().resolve(request, path)
 }
 /// Resolve the same checked method/target before a waiting client sends its
 /// body. It grants no body validity or native backend admission.
@@ -186,12 +239,13 @@ pub fn resolve_head<'a>(
     head: &crate::http::RequestHead<'a>,
     path: &'a mut [u8],
 ) -> Result<Resolution<'a>, Error> {
-    resolve_parts(head.method(), head.target(), path)
+    Router::default().resolve_head(head, path)
 }
 fn resolve_parts<'a>(
     method: &[u8],
     raw: &'a [u8],
     path: &'a mut [u8],
+    router: Router<'_>,
 ) -> Result<Resolution<'a>, Error> {
     let mark = raw.iter().position(|b| *b == b'?').unwrap_or(raw.len());
     let query = Query {
@@ -201,14 +255,22 @@ fn resolve_parts<'a>(
             &[]
         },
     };
-    let n = decode(&raw[..mark], path, false)?;
-    let path = &path[..if n > 1 && path[n - 1] == b'/' {
-        n - 1
-    } else {
-        n
-    }];
+    let raw_path = &raw[..mark];
+    let len = decode_path(raw_path, path)?;
+    let path = &path[..len];
+    let openid = raw_path
+        .strip_prefix(router.openid_prefix)
+        .filter(|suffix| suffix.first() == Some(&b'/'))
+        .and_then(|_| path.get(router.decoded_prefix_len..))
+        .filter(|suffix| {
+            within(suffix, openid_path::NAMESPACE)
+                || *suffix == openid_path::DISCOVERY
+                || *suffix == openid_path::JWKS
+        });
     let is = |m: &[u8]| method.eq_ignore_ascii_case(m);
-    let family = if within(path, b"/identity") || path == b"/sign" {
+    let family = if openid.is_some() {
+        Family::Openid
+    } else if within(path, b"/identity") || path == b"/sign" {
         Family::Identity
     } else if within(path, b"/namestore") {
         Family::Namestore
@@ -220,11 +282,6 @@ fn resolve_parts<'a>(
         Family::Config
     } else if within(path, b"/gns") {
         Family::Gns
-    } else if within(path, b"/openid")
-        || path == b"/.well-known/openid-configuration"
-        || path == b"/jwks.json"
-    {
-        Family::Openid
     } else {
         return Ok(Resolution::NotFound);
     };
@@ -363,17 +420,18 @@ fn resolve_parts<'a>(
             }
         }
         Family::Openid => {
-            if path == b"/openid/authorize" && (is(b"GET") || is(b"POST")) {
+            let path = openid.ok_or(Error::Conflict)?;
+            if path == openid_path::AUTHORIZE && (is(b"GET") || is(b"POST")) {
                 Some(Endpoint::Authorize)
-            } else if path == b"/openid/login" && is(b"POST") {
+            } else if path == openid_path::LOGIN && is(b"POST") {
                 Some(Endpoint::Login)
-            } else if path == b"/openid/token" && is(b"POST") {
+            } else if path == openid_path::TOKEN && is(b"POST") {
                 Some(Endpoint::Token)
-            } else if path == b"/openid/userinfo" && (is(b"GET") || is(b"POST")) {
+            } else if path == openid_path::USERINFO && (is(b"GET") || is(b"POST")) {
                 Some(Endpoint::Userinfo)
-            } else if path == b"/.well-known/openid-configuration" && is(b"GET") {
+            } else if path == openid_path::DISCOVERY && is(b"GET") {
                 Some(Endpoint::Discovery)
-            } else if path == b"/jwks.json" && is(b"GET") {
+            } else if path == openid_path::JWKS && is(b"GET") {
                 Some(Endpoint::Jwks)
             } else {
                 None
@@ -387,6 +445,14 @@ fn resolve_parts<'a>(
             query,
         }),
         None => Resolution::MethodNotAllowed(family),
+    })
+}
+fn decode_path(raw: &[u8], path: &mut [u8]) -> Result<usize, Error> {
+    let len = decode(raw, path, false)?;
+    Ok(if len > 1 && path[len - 1] == b'/' {
+        len - 1
+    } else {
+        len
     })
 }
 fn within(path: &[u8], prefix: &[u8]) -> bool {
@@ -486,20 +552,9 @@ impl core::fmt::Debug for Query<'_> {
 /// Capacity refusal changes nothing. Syntax failure may write scratch, which
 /// belongs to the original caller and must be erased if it contains private data.
 pub fn decode(input: &[u8], out: &mut [u8], plus: bool) -> Result<usize, Error> {
-    let mut n = 0usize;
-    let mut at = 0;
-    while at < input.len() {
-        if input[at] == b'%' {
-            hex(*input.get(at + 1).ok_or(Error::Malformed)?)?;
-            hex(*input.get(at + 2).ok_or(Error::Malformed)?)?;
-            at += 3;
-        } else {
-            at += 1;
-        }
-        n = n.checked_add(1).ok_or(Error::Overflow)?;
-    }
+    let n = decoded_len(input)?;
     let out = out.get_mut(..n).ok_or(Error::Capacity)?;
-    at = 0;
+    let mut at = 0;
     let mut written = 0;
     while at < input.len() {
         let b = if input[at] == b'%' {
@@ -520,16 +575,7 @@ pub fn decode(input: &[u8], out: &mut [u8], plus: bool) -> Result<usize, Error> 
     core::str::from_utf8(out).map_err(|_| Error::Malformed)?;
     Ok(n)
 }
-fn hex(b: u8) -> Result<u8, Error> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(Error::Malformed),
-    }
-}
-
-fn decode_octets(input: &[u8], out: &mut [u8], plus: bool) -> Result<usize, Error> {
+fn decoded_len(input: &[u8]) -> Result<usize, Error> {
     let mut n = 0usize;
     let mut at = 0;
     while at < input.len() {
@@ -542,8 +588,21 @@ fn decode_octets(input: &[u8], out: &mut [u8], plus: bool) -> Result<usize, Erro
         }
         n = n.checked_add(1).ok_or(Error::Overflow)?;
     }
+    Ok(n)
+}
+fn hex(b: u8) -> Result<u8, Error> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(Error::Malformed),
+    }
+}
+
+fn decode_octets(input: &[u8], out: &mut [u8], plus: bool) -> Result<usize, Error> {
+    let n = decoded_len(input)?;
     let out = out.get_mut(..n).ok_or(Error::Capacity)?;
-    at = 0;
+    let mut at = 0;
     let mut written = 0;
     while at < input.len() {
         let b = if input[at] == b'%' {

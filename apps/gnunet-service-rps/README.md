@@ -58,7 +58,3 @@ cleanup errors and original monitor Completed/Lost facts are retained. The
 service adds no detached worker or task. Internal valid-peer hints are rebuilt
 from the current discovery sources; no migration of C's private cache format is
 required or claimed.
-
-See [implementation status](../../IMPLEMENTATION_STATUS.md) for outstanding
-mixed-peer qualification. The conditional upstream malicious mode is not a
-normal service capability.

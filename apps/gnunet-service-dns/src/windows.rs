@@ -1,8 +1,9 @@
 //! Windows activation, configured identity and original parent readiness.
-use super::{Failure, finish, foreground, settings, startup_check};
+use super::{Failure, finish, startup_check};
+use gnunet_dns_service_host::configured::Service;
 use gnunet_program_host::{
     logging::Logger,
-    program::Environment,
+    program::{Environment, PreparationIo},
     reporting::Reporter,
     service::{self, Preparation},
     shared_clock::SharedClock,
@@ -10,27 +11,7 @@ use gnunet_program_host::{
 use gnunet_service_runtime::{Activation, BoundListeners, LocalListenerAccess};
 use gnunet_service_startup::{ParentRole, ReadyStatus};
 use std::process::ExitCode;
-use std::{fmt, io, time::Duration};
-
-#[derive(Debug)]
-struct ReadinessFailure {
-    original: Failure,
-    notification: Failure,
-}
-impl fmt::Display for ReadinessFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "DNS startup: {}; independent failure notification: {}",
-            self.original, self.notification
-        )
-    }
-}
-impl std::error::Error for ReadinessFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.original.as_ref())
-    }
-}
+use std::{io, time::Duration};
 
 pub(super) fn run() -> Result<ExitCode, Failure> {
     #[expect(
@@ -46,10 +27,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -104,19 +82,23 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             selected.configuration(),
         )?;
         clock.testing_skew(&config)?;
-        let settings = settings::Settings::read(&config)?;
-        settings.statistics.validate()?;
-        gnunet_service_startup::verify_configured_identity(&config, b"dns")?;
+        let dns = Service::new(config)?;
+        let local = dns.local_access();
+        gnunet_service_startup::verify_configured_identity(dns.configuration(), b"dns")?;
         let bound = if activation.is_empty() {
-            let access = if !settings.unix.match_uid && settings.unix.match_gid {
+            let access = if !local.match_uid && local.match_gid {
                 LocalListenerAccess::Group
             } else {
                 LocalListenerAccess::Owner
             };
-            runtime.block_on(BoundListeners::bind_configured(&config, b"dns", access))?
+            runtime.block_on(BoundListeners::bind_configured(
+                dns.configuration(),
+                b"dns",
+                access,
+            ))?
         } else {
             let _entered = runtime.enter();
-            BoundListeners::from_activation_with_access(activation, settings.unix)?
+            BoundListeners::from_activation_with_access(activation, local)?
         };
         for error in bound.failures() {
             reports.warning(
@@ -124,16 +106,8 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 format_args!("dns alternate listener: {error}"),
             );
         }
-        runtime.block_on(foreground::run(
-            foreground::Inputs {
-                config,
-                settings,
-                bound,
-                clock: clock.clone(),
-                reports: reports.clone(),
-            },
-            parent,
-            async {
+        runtime.block_on(
+            dns.run(bound, clock.clone(), reports.clone(), parent, async {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     if let Some(writer) = &mut ready {
                         writer.signal(ReadyStatus::AcceptRegistered).await?;
@@ -146,43 +120,10 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                     io::Error::new(io::ErrorKind::TimedOut, "DNS readiness submission deadline")
                 })??;
                 Ok(())
-            },
-        ))
+            }),
+        )
     })();
     let result = service::retain_diagnostic(result, reports.take_error());
-    let result = match result {
-        Err(original) => {
-            if let Some(writer) = ready.as_mut().filter(|writer| writer.intent().is_none()) {
-                let notice = runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        writer
-                            .signal(ReadyStatus::InitializationFailed)
-                            .await
-                            .map(|_| ())
-                            .map_err(|error| Box::new(error) as Failure)
-                    })
-                    .await
-                });
-                let notification = match notice {
-                    Ok(result) => result,
-                    Err(_) => Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "DNS failure notification deadline",
-                    )
-                    .into()),
-                };
-                match notification {
-                    Ok(()) => Err(original),
-                    Err(notification) => Err(Box::new(ReadinessFailure {
-                        original,
-                        notification,
-                    }) as Failure),
-                }
-            } else {
-                Err(original)
-            }
-        }
-        Ok(()) => Ok(()),
-    };
+    let result = runtime.block_on(service::finish_startup(result, ready));
     finish(result, &reports)
 }

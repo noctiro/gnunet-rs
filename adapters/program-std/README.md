@@ -14,8 +14,15 @@ protocol text encoding remains separate.
 - [Public API](API.md): preparation, scoped execution, logging and daemon ownership.
 - [Design](DESIGN.md): module boundaries and scheduling policy.
 - [Native contracts](NATIVE-CONTRACT.md): process, stream and locale capabilities.
-- `foreground::Stop`: original native/parent subscriptions, scheduler cancellation latch and selected diagnostic failure.
+- `resolver-broker`: scheduled PROGRAM execution with a shared Resolver and clock.
+- `parent-stop`: `foreground::Stop` combines native and parent subscriptions,
+  scheduler cancellation and selected diagnostic failure.
+- `service-ready`: `service::acknowledge_ready` waits for the original ready
+  notification, a stop request, a logging error or the deadline. Select this
+  when the caller already owns the listeners and process lifecycle.
 - [Binary I/O](BINARY_IO.md): bounded file/stdio requests and original-work retirement.
+- `output`: `output::BoundedOutput` owns bounded stdout or stderr writes and
+  observes native termination without enabling service startup or process supervision.
 
 A prepared main capability is distinct from option-processing output. Scoped
 execution owns bounded tasks; stopping or dropping it retires its work. Process
@@ -23,13 +30,13 @@ locale/stderr and daemonization require their documented native capabilities.
 
 ## Service startup
 
-`service::native::Application` supplies a service's configuration section,
+`service-runtime` exposes the complete driver. `service::native::Application`
+supplies a service's configuration section,
 validated settings, local credential policy and caller-driven business loop.
 The native driver owns once-only inheritance capture, SERVICE option selection,
 configuration loading, process identity, listener completion and one current-thread
 runtime. Applications retain their protocol, Resolver and independent cleanup
-owners. SET, SETI, SETU, CONSENSUS, CADET, Conversation, Messenger, SECRETSHARING,
-ABD, REGEX, RPS and RECLAIM use this driver.
+owners.
 
 Call `service::native::main::<Application>()` once as the fresh executable's first
 initialization, under its explicit unsafe inheritance contract. The application
@@ -51,19 +58,23 @@ process token, adopts native activation, and selects managed console detachment
 or qualified standalone re-exec. Selected diagnostics and physical application
 cleanup remain independent of parent readiness submission.
 
-`service-runtime` includes the Tokio-backed `runtime` feature. On Windows,
-`service::detach` composes the shared native
-startup and original-child retirement APIs for normal service executables.
-Call it outside an asynchronous context with the selected runtime and owned
-activation. Readiness or launch failure stays primary; independent retirement
-failure retains the original registry, bootstrap and listener owners in
-`DetachFailure` for explicit `retry_retirement`. Drop never kills or waits for a
-child. Protocol hosts and storage do not depend on this CLI composition.
+`runtime-clock` adapts `SharedClock` to the service `RuntimeClock` contract
+without selecting process startup or signals. `service-runtime` includes that
+bridge, the Tokio-backed `runtime`, bounded `output` and standalone service
+startup. Unix detaches through fork and setsid. On Windows, `service::detach`
+uses the [service supervisor](../windows-service-supervisor/README.md) to re-exec the
+current image and retire the original child on failure.
 
 `service::acknowledge_ready` drives one original startup notification under a
 fixed native deadline while observing the selected Reporter and native/parent
 stop. Keep its readiness writer outside the wait future to retain an admitted
-intent through cancellation. NAMECACHE and GNS use the same helper.
+intent through cancellation.
 `StopSubscription` also lets an application retain its cancellation state while
 delegating the same original native stop source. Readiness waits poll that wrapper
 rather than bypassing it or inferring a stop from an error number.
+
+On Windows, custom SERVICE entries pass their final result and original writer
+to `service::finish_startup` after cleanup. It gives failure notification five
+seconds and leaves an already admitted status intact. An entry that owns a
+structured cleanup report can instead record the error from
+`service::notify_startup_failure`.

@@ -2,7 +2,7 @@
 
 use crate::{Epoch, Mode, PacketError, Version, WriteId, prefix, version};
 use gnunet_wire::official::{FrameInput, HEADER_LEN, OwnedFrame};
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", feature = "helper-process"))]
 use gnunet_wire::official::{MessageHeader, message_type::VPN_HELPER};
 use std::{
     future::Future,
@@ -18,7 +18,7 @@ pub(crate) const HELPER_PREFIX: usize = HEADER_LEN + Mode::LinuxPi.prefix_len();
 #[derive(Clone, Copy)]
 pub(crate) enum Framing {
     Native(Mode),
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     Helper,
 }
 
@@ -26,13 +26,13 @@ impl Framing {
     const fn headroom(self) -> usize {
         match self {
             Self::Native(mode) => mode.prefix_len(),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper => HELPER_PREFIX,
         }
     }
 
     fn encode(self, v: Version, size: usize) -> io::Result<[u8; HELPER_PREFIX]> {
-        #[cfg(not(unix))]
+        #[cfg(not(all(target_os = "linux", feature = "helper-process")))]
         let _ = size;
         let mut header = [0; HELPER_PREFIX];
         match self {
@@ -40,7 +40,7 @@ impl Framing {
                 let native = prefix(mode, v);
                 header[..native.len()].copy_from_slice(&native);
             }
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper => {
                 MessageHeader::from_total_size(VPN_HELPER, size)
                     .map_err(|_| PacketError::TooLarge)?
@@ -147,6 +147,7 @@ impl Output {
         let id = WriteId {
             epoch: epoch.clone(),
             serial: next,
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             helper_prefix: 0,
         };
         self.alarm.start(timer);
@@ -175,7 +176,7 @@ impl Output {
         Some((&p.original, bytes))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     pub(crate) fn record_helper_prefix(&mut self, accepted: usize) {
         if let Some(p) = &mut self.pending {
             p.original.id.helper_prefix = accepted;
@@ -250,10 +251,6 @@ mod tests {
     use std::{cell::Cell, rc::Rc, task::Waker, time::Duration};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Verifies the deadline and storage of each original write"
-    )]
     fn cancelled_alarm_cannot_expire_the_replacement_write() -> io::Result<()> {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()

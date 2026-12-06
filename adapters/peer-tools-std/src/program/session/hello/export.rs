@@ -1,18 +1,19 @@
-//! Public identity observation, HELLO export and original PILS re-signing.
+//! Export a verified HELLO and optionally request a new signature from PILS.
 use super::super::{
-    ADDRESS_BYTES, Failure, Instant, Io, Mode, Owners, RuntimeClock, Settings, Signals, URL_BYTES,
-    Wake, Zeroizing, buffer, choose, diagnostic, hello_limits, output, peer_text, pils, print_pils,
+    Failure, Instant, Output, Owners, RuntimeClock, Signals, URL_BYTES, Zeroizing, buffer,
+    diagnostic, hello_limits, identity, output, pils,
 };
-use gnunet_hello::{AbsoluteTime, Hello};
-use gnunet_pils::client::{Completion, Inbound, KeyTarget, LocalKeyStatus, OperationId};
-use std::sync::Arc;
+use gnunet_hello::{AbsoluteTime, BLOCK_HEADER_LEN, Hello, HelloBuilder};
+use gnunet_pils::client::{Completion, Inbound, KeyTarget};
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
+use std::{ops::ControlFlow, sync::Arc};
 fn encoded(hello: Hello<'_>, binary: bool) -> Result<Zeroizing<Vec<u8>>, Failure> {
     let n = if binary {
         hello.message_len()?
     } else {
         hello.url_len()?
     };
-    if n > if binary { 65535 } else { URL_BYTES } {
+    if n > if binary { MAX_MESSAGE_SIZE } else { URL_BYTES } {
         return Err("public HELLO output exceeds configured native/text width".into());
     }
     let mut out = buffer(n + usize::from(!binary))?;
@@ -24,146 +25,77 @@ fn encoded(hello: Hello<'_>, binary: bool) -> Result<Zeroizing<Vec<u8>>, Failure
     }
     Ok(out)
 }
-struct SignedJob<'id> {
-    operation: OperationId<'id>,
-    identity: gnunet_pils::client::Identity<'id>,
-    expiry: AbsoluteTime,
-    announcement: gnunet_service_runtime::framing::OwnedFrame,
-}
-pub(crate) async fn observe_pils<'id>(
-    owners: &mut Owners<'id>,
+pub(crate) async fn export<'id>(
+    owners: &mut Owners<pils::Client<'id, 2>>,
     signals: &mut Signals,
-    stdout: &mut Io,
+    stdout: &mut Output,
     clock: &Arc<dyn RuntimeClock>,
-    settings: &Settings,
-    until: Instant,
+    binary: bool,
+    expiry: Option<u64>,
+    until: Option<Instant>,
 ) -> Result<(), Failure> {
-    let reports = owners.resolver.reports.clone();
-    let mut scratch = buffer(if settings.mode == Mode::Export {
-        ADDRESS_BYTES
-    } else {
-        0
-    })?;
-    let mut builder_bytes = buffer(
-        if settings.mode == Mode::Export && settings.expiry.is_some() {
-            ADDRESS_BYTES
-        } else {
-            0
-        },
-    )?;
-    let mut job: Option<SignedJob<'id>> = None;
-    let mut observations = 0u64;
-    let mut first = false;
+    let mut resolver_first = false;
+    let original = loop {
+        match identity::next(owners, signals, until, &mut resolver_first).await? {
+            ControlFlow::Break(reason) => return Err(reason.into()),
+            ControlFlow::Continue(pils::Progress::Inbound(Inbound::Identity {
+                identity, ..
+            })) => {
+                break identity;
+            }
+            ControlFlow::Continue(pils::Progress::Inbound(Inbound::Complete(_))) => {
+                return Err("unexpected crypto result on public-only PILS observation".into());
+            }
+            ControlFlow::Continue(_) => {}
+        }
+    };
+    let client = &mut owners.client;
+    let announced = client
+        .announcement()
+        .ok_or("current PILS announcement missing")?;
+    if *announced.identity() != original {
+        return Err("PILS identity event is not the current original source".into());
+    }
+    let block = announced.block();
+    let limits = hello_limits();
+    // Normalization only reorders NUL-delimited records. Reserve at most the
+    // received address length, subject to the same limit as the parser.
+    let address_bytes = block.len().saturating_sub(BLOCK_HEADER_LEN);
+    let mut scratch = buffer(address_bytes.min(limits.maximum_address_bytes))?;
+    let Some(relative) = expiry else {
+        let hello = Hello::parse_block_borrowing(block, &mut scratch, limits)?;
+        let bytes = encoded(hello, binary)?;
+        return output(stdout, &bytes, &mut owners.resolver, signals, until).await;
+    };
+    let (builder, _) = HelloBuilder::from_block(block, &mut scratch, limits)?;
+    let expiration =
+        AbsoluteTime::from_micros(clock.sample()?.now.as_micros().saturating_add(relative));
+    let request = client.sign_hello(&builder, expiration, KeyTarget::Exact(original))?;
+    diagnostic(
+        &owners.resolver.reports,
+        format_args!(
+            "actual PILS HELLO purpose7 admitted operation={request:?} epoch={:?}; no signature result yet",
+            original.epoch()
+        ),
+    );
+
+    // The same canonical addresses remain borrowed from scratch until the
+    // original signature completes, even if a newer announcement arrives.
     loop {
-        let client = owners.pils.as_mut().ok_or("PILS owner absent")?;
-        let event = match choose(
-            client.drive(Some(until)),
-            &mut owners.resolver,
-            Some(signals),
-            until,
-            first,
-        )
-        .await?
-        {
-            Wake::Provider(event) => event?,
-            Wake::Resolver => {
-                first = !first;
-                continue;
-            }
-            Wake::Signal => {
-                return if settings.mode == Mode::Identity && !settings.once {
-                    Ok(())
-                } else {
-                    Err("finite public-peer action canceled before its output completed".into())
-                };
-            }
-            Wake::Deadline => {
-                return if settings.mode == Mode::Identity && !settings.once {
-                    Ok(())
-                } else {
-                    Err("actual PILS public observation/signature was not received before original deadline".into())
-                };
-            }
+        let event = match identity::next(owners, signals, until, &mut resolver_first).await? {
+            ControlFlow::Break(reason) => return Err(reason.into()),
+            ControlFlow::Continue(event) => event,
         };
-        first = !first;
-        print_pils(&reports, &event);
         match event {
-            pils::Progress::Inbound(Inbound::Identity {
-                identity,
-                identity_changed,
-                local_key,
-            }) => {
-                if local_key != LocalKeyStatus::Disabled {
-                    return Err("public-only CLI unexpectedly obtained local-key authority".into());
-                }
-                observations = observations.saturating_add(1);
-                diagnostic(
-                    &reports,
-                    format_args!(
-                        "actual PILS public observation epoch={:?} revision={} changed={} coverage={:?}; observation-count={observations}",
-                        identity.epoch(),
-                        identity.revision(),
-                        identity_changed,
-                        identity.coverage()
-                    ),
-                );
-                if settings.mode == Mode::Identity {
-                    let text = peer_text(identity.peer().as_bytes())?;
-                    output(stdout, &text, &mut owners.resolver, signals, until).await?;
-                    if settings.once {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                if let Some(original) = &job {
-                    if original.identity.peer() != identity.peer()
-                        || original.identity.epoch() != identity.epoch()
-                    {
-                        return Err("original PILS signer source/key changed; original request is not replayed".into());
-                    }
-                    continue;
-                }
-                let client = owners.pils.as_mut().ok_or("PILS owner absent")?;
-                let announced = client
-                    .announcement()
-                    .ok_or("current PILS announcement missing")?;
-                if *announced.identity() != identity {
-                    return Err("PILS identity event is not the current original source".into());
-                }
-                let hello = Hello::parse_block(announced.block(), &mut scratch, hello_limits())?;
-                if let Some(relative) = settings.expiry {
-                    let expiration = AbsoluteTime::from_micros(
-                        clock.sample()?.now.as_micros().saturating_add(relative),
+            pils::Progress::Inbound(Inbound::Identity { identity, .. }) => {
+                if original.peer() != identity.peer() || original.epoch() != identity.epoch() {
+                    return Err(
+                        "original PILS signer source/key changed; original request is not replayed"
+                            .into(),
                     );
-                    // Fallible retention precedes original SIGN admission.
-                    let announcement =
-                        gnunet_service_runtime::framing::OwnedFrame::copy_from(announced.frame())?;
-                    let builder = hello.to_builder(&mut builder_bytes, hello_limits())?;
-                    let operation =
-                        client.sign_hello(&builder, expiration, KeyTarget::Exact(identity))?;
-                    diagnostic(
-                        &reports,
-                        format_args!(
-                            "actual PILS HELLO purpose7 admitted operation={operation:?} epoch={:?}; no signature result yet",
-                            identity.epoch()
-                        ),
-                    );
-                    job = Some(SignedJob {
-                        operation,
-                        identity,
-                        expiry: expiration,
-                        announcement,
-                    });
-                } else {
-                    let bytes = encoded(hello, settings.binary)?;
-                    output(stdout, &bytes, &mut owners.resolver, signals, until).await?;
-                    return Ok(());
                 }
             }
             pils::Progress::Inbound(Inbound::Complete(completion)) => {
-                let original = job
-                    .take()
-                    .ok_or("unexpected crypto result on public-only PILS observation")?;
                 match completion {
                     Completion::Signature {
                         operation,
@@ -171,11 +103,10 @@ pub(crate) async fn observe_pils<'id>(
                         signature,
                         announced,
                     } => {
-                        if operation != original.operation
-                            || peer != original.identity.peer()
-                            || !announced.is_some_and(|identity| {
-                                identity.peer() == peer
-                                    && identity.epoch() == original.identity.epoch()
+                        if operation != request
+                            || peer != original.peer()
+                            || !announced.is_some_and(|source| {
+                                source.peer() == peer && source.epoch() == original.epoch()
                             })
                         {
                             return Err(
@@ -183,25 +114,16 @@ pub(crate) async fn observe_pils<'id>(
                             );
                         }
                         let current = owners
-                            .pils
-                            .as_ref()
-                            .and_then(pils::Client::identity)
+                            .client
+                            .identity()
                             .ok_or("PILS original signer no longer current")?;
-                        if current.peer() != peer || current.epoch() != original.identity.epoch() {
+                        if current.peer() != peer || current.epoch() != original.epoch() {
                             return Err("original PILS signer retired before export".into());
                         }
-                        let update = gnunet_wire::official::pils::PeerUpdate::decode(
-                            original.announcement.bytes(),
-                        )?;
-                        let original_hello =
-                            Hello::parse_block(update.block, &mut scratch, hello_limits())?;
-                        let builder =
-                            original_hello.to_builder(&mut builder_bytes, hello_limits())?;
                         // The SDK verified the retained purpose bytes and original operation.
-                        let hello = builder.with_signature(peer, signature, original.expiry);
-                        let bytes = encoded(hello, settings.binary)?;
-                        output(stdout, &bytes, &mut owners.resolver, signals, until).await?;
-                        return Ok(());
+                        let bytes =
+                            encoded(builder.with_signature(peer, signature, expiration), binary)?;
+                        return output(stdout, &bytes, &mut owners.resolver, signals, until).await;
                     }
                     Completion::Failed {
                         operation,
@@ -220,13 +142,10 @@ pub(crate) async fn observe_pils<'id>(
                     }
                 }
             }
-            pils::Progress::Lost { .. } if job.is_some() => {
+            pils::Progress::Lost { .. } => {
                 return Err(
                     "original PILS signing MQ lost before result; no automatic sign replay".into(),
                 );
-            }
-            pils::Progress::Closed => {
-                return Err("PILS source closed before requested public result".into());
             }
             _ => {}
         }

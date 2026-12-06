@@ -1,8 +1,4 @@
 //! Receive epoch transitions exercised with real CAKE records.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible protocol tests assert wire and replay behavior"
-)]
 
 use gnunet_core::record::{EpochRejection, ReceiveError, Receiver, Sender};
 use gnunet_session_crypto::Prk;

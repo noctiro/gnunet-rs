@@ -3,40 +3,42 @@ use crate::{
     archive::CommittedRoomHistory, engine::Core, graph::*, room_storage::RoomDirectory,
     service_routing::service_alias_claim, state::*, *,
 };
-use gnunet_crypto::hash512;
+use crypto::signature::{HashedContent, HashedMessage};
+use gnunet_hash::hash512;
 use gnunet_types::Error as Fault;
-use wire::{
-    body::Body,
-    envelope::{Envelope, Kind},
-    message::Message,
-    padding,
-};
+use wire::{body::Body, envelope::Kind, message::MessageContent, padding};
 
+mod client;
+pub use client::ClientSend;
 #[cfg(feature = "alloc")]
 mod notification;
+mod peer;
+pub use peer::PeerReceive;
 
 struct OriginalFrame<'frame> {
-    message: Message<'frame>,
-    hash: Hash,
+    message: HashedMessage<'frame>,
     pad: padding::Decode,
     layout: OriginalLayout,
 }
 
 impl<'frame> OriginalFrame<'frame> {
+    fn hash(&self) -> &Hash {
+        self.message.digest()
+    }
+
+    fn bytes(&self) -> &'frame [u8] {
+        self.message.message().original().expose_encoded()
+    }
+
     fn decode(
         input: &'frame [u8],
         pad: padding::Decode,
         layout: OriginalLayout,
     ) -> Result<Self, Error> {
-        let message = Message::decode_with_profiles(
-            input,
-            layout.body_profile(Envelope::decode(input)?.header()?.kind)?,
-            layout.padding,
-            pad,
-        )?;
+        let content = MessageContent::decode(input, layout.padding, pad)?;
+        let profile = layout.body_profile(content.header().kind)?;
         Ok(Self {
-            hash: crypto::signature::message_hash(message),
-            message,
+            message: HashedMessage::new(content.decode_body(profile)?),
             pad,
             layout,
         })
@@ -57,13 +59,11 @@ struct FrameCommit<'turn, 'id, const ROOMS: usize> {
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Check the actual original signer. A JOIN is self-authenticating key
     /// introduction, not an established membership until its handler commits.
-    /// `hash` is the canonical digest computed at admission, also retained
-    /// as the history key for an original that awaits its signer.
+    /// Reuse the canonical digest for history lookup and every signer candidate.
     pub(crate) fn authenticate(
         &self,
         source: Source<'id>,
-        message: Message<'_>,
-        hash: &Hash,
+        original: &HashedMessage<'_>,
         meta: ReceiveMeta,
     ) -> Result<Option<Authentication>, Error> {
         self.check_source(source)?;
@@ -75,6 +75,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             return Err(Error::Permission);
         }
+        let message = original.message();
         let header = message.header();
         let mut result = None;
         if self.mode == Mode::Service
@@ -83,43 +84,42 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             // INFO is channel-local. Verify this original frame before any
             // historical hash hit can be considered a duplicate.
-            crypto::signature::verify_peer(message, &peer)?;
+            original.verify_peer(&peer)?;
             result = Some(Self::peer_auth(peer));
         } else if peer_kind(header.kind) {
             if let Body::Peer { peer } = message.body()
-                && crypto::signature::verify_peer(message, peer).is_ok()
+                && original.verify_peer(peer).is_ok()
             {
                 result = Some(Self::peer_auth(*peer));
             }
             if result.is_none()
                 && matches!(source_row.role, SourceRole::Peer(_))
-                && crypto::signature::verify_peer(message, header.sender_id).is_ok()
+                && original.verify_peer(header.sender_id).is_ok()
             {
                 result = Some(Self::peer_auth(*header.sender_id));
             }
             if result.is_none()
                 && let SourceRole::Peer(peer) = source_row.role
-                && crypto::signature::verify_peer(message, &peer).is_ok()
+                && original.verify_peer(&peer).is_ok()
             {
                 result = Some(Self::peer_auth(peer));
             }
             if result.is_none()
                 && let Some(peer) = self.local_peer
-                && crypto::signature::verify_peer(message, &peer).is_ok()
+                && original.verify_peer(&peer).is_ok()
             {
                 result = Some(Self::peer_auth(peer));
             }
             if result.is_none() {
                 for p in &room.queues.peers {
-                    if p.is_announced() && crypto::signature::verify_peer(message, &p.peer).is_ok()
-                    {
+                    if p.is_announced() && original.verify_peer(&p.peer).is_ok() {
                         result = Some(Self::peer_auth(p.peer));
                         break;
                     }
                 }
             }
         } else if let Body::Join { public_key, .. } = message.body() {
-            crypto::signature::verify_member(message, public_key)?;
+            original.verify_member(public_key)?;
             result = Some(Authentication {
                 owner: None,
                 session: None,
@@ -129,10 +129,13 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         } else {
             // Completed sessions can only authenticate an already-owned original
             // hash. Retained auth metadata survives deletion and key rotation.
-            if let Some(node) = room.find_node(hash).and_then(|s| room.history.get(s).ok())
+            if let Some(node) = room
+                .find_node(original.digest())
+                .and_then(|s| room.history.get(s).ok())
                 && let Some(auth) = node.auth
                 && auth.peer.is_none()
-                && crypto::signature::verify_member(message, wire::PublicKey::new(&auth.public)?)
+                && original
+                    .verify_member(wire::PublicKey::new(&auth.public)?)
                     .is_ok()
             {
                 result = Some(auth);
@@ -148,11 +151,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     {
                         continue;
                     }
-                    if crypto::signature::verify_member(
-                        message,
-                        wire::PublicKey::new(&session.public)?,
-                    )
-                    .is_ok()
+                    if original
+                        .verify_member(wire::PublicKey::new(&session.public)?)
+                        .is_ok()
                     {
                         result = Some(Authentication {
                             owner: Some(owner(session)),
@@ -309,15 +310,26 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     ) -> Result<Hash, Error> {
         self.check_service_ingress(source)?;
         let original = self.decode_incoming(source, input, layout)?;
+        self.receive_borrowed_decoded(source, meta, original, archive.as_ref())
+    }
+
+    fn receive_borrowed_decoded(
+        &mut self,
+        source: Source<'id>,
+        meta: ReceiveMeta,
+        original: OriginalFrame<'_>,
+        archive: Option<&CommittedRoomHistory<'_, '_>>,
+    ) -> Result<Hash, Error> {
+        let message = &original.message;
         if let Some(archive) = archive {
             let room = self.rooms.get(source.room)?;
-            self.check_working_history(source.room, &archive)?;
+            self.check_working_history(source.room, archive)?;
             // A current observation shadows older durable records. A detached
             // hit never reaches the admission path that can create a node.
-            if room.find_node(&original.hash).is_none()
-                && let Some((kind, signer)) = archive.detached_signer(&original.hash)?
+            if room.find_node(message.digest()).is_none()
+                && let Some((kind, signer)) = archive.detached_signer(message.digest())?
             {
-                let header = original.message.header();
+                let header = message.message().header();
                 if header.kind != kind {
                     return Err(Fault::Authentication.into());
                 }
@@ -325,18 +337,15 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     OriginalSigner::Member(public) => (public, None),
                     OriginalSigner::Peer(peer) => (Self::peer_auth(peer).public, Some(peer)),
                 };
-                layout.check_signer(public, peer)?;
+                original.layout.check_signer(public, peer)?;
                 let source = room.sources.get(source.slot)?;
                 if let Some(peer) = &peer {
                     if kind == Kind::INFO && source.role != SourceRole::Peer(*peer) {
                         return Err(Fault::Authentication.into());
                     }
-                    crypto::signature::verify_peer(original.message, peer)?;
+                    message.verify_peer(peer)?;
                 } else {
-                    crypto::signature::verify_member(
-                        original.message,
-                        wire::PublicKey::new(&public)?,
-                    )?;
+                    message.verify_member(wire::PublicKey::new(&public)?)?;
                 }
                 self.check_ingress_attribution(
                     source,
@@ -345,9 +354,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     peer.as_ref(),
                     meta,
                 )?;
-                return Ok(original.hash);
+                return Ok(*message.digest());
             }
         }
+        let input = original.bytes();
         let admission = self.check_decoded(source, meta, original)?;
         self.frame_commit()
             .0
@@ -397,7 +407,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         expected: &Hash,
     ) -> Result<Admission, Error> {
         let original = self.decode_incoming(source, input, OriginalLayout::same(self.profile))?;
-        let Body::Miss { peer } = original.message.body() else {
+        let message = original.message.message();
+        let Body::Miss { peer } = message.body() else {
             return Err(Error::Permission);
         };
         if peer == local {
@@ -411,7 +422,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         if room.history.has_ready() {
             return Err(Fault::WouldBlock.into());
         }
-        if original.message.header().previous != &room.last_message {
+        if message.header().previous != &room.last_message {
             return Err(Fault::StaleGeneration.into());
         }
         let target = *peer;
@@ -450,6 +461,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
 
     fn check_receive_capacity(&self, length: usize) -> Result<(), Error> {
         self.reserve_events(1)?;
+        self.check_frame_length(length)
+    }
+
+    fn check_frame_length(&self, length: usize) -> Result<(), Error> {
         if length > self.limits.frame_bytes {
             return Err(Fault::TooLarge.into());
         }
@@ -463,13 +478,14 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         original: OriginalFrame<'_>,
     ) -> Result<Admission, Error> {
         let OriginalFrame {
-            message: m,
-            hash,
+            message,
             pad,
             layout,
         } = original;
+        let hash = *message.digest();
+        let m = message.message();
         let room = self.rooms.get(source.room)?;
-        let auth = self.authenticate(source, m, &hash, meta)?;
+        let auth = self.authenticate(source, &message, meta)?;
         if let Some(auth) = auth {
             layout.check_signer(auth.public, auth.peer)?;
         }
@@ -650,7 +666,10 @@ impl<'id, const ROOMS: usize> FrameCommit<'_, 'id, ROOMS> {
             // delivery. Only the exact still-live original source and epoch
             // can promote that authenticated frame's frontier observation.
             #[cfg(feature = "alloc")]
-            if self.mode.is_client() && meta.flags & 8 != 0 && a.auth.is_some() {
+            if self.mode.is_client()
+                && meta.flags & wire::receive_flag::RECENT != 0
+                && a.auth.is_some()
+            {
                 let result = (|| {
                     let room = self.rooms.get_mut(source.room)?;
                     let slot = a.existing.ok_or(Fault::Conflict)?;
@@ -730,7 +749,7 @@ impl<'id, const ROOMS: usize> FrameCommit<'_, 'id, ROOMS> {
             parents: a.parents,
             references: a.references,
             frontier_applied: false,
-            frontier_recent: meta.flags & 8 != 0,
+            frontier_recent: meta.flags & wire::receive_flag::RECENT != 0,
             epoch: loss.map_or(meta.epoch, |loss| loss.epoch),
             epoch_indexed: self.mode != Mode::Service || loss.is_some(),
             kind: a.kind,

@@ -1,8 +1,4 @@
 //! Current C CORE layout boundaries and header-preview distinction.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible protocol tests assert independently specified boundaries"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     MessageHeader,
@@ -156,11 +152,10 @@ fn send_allows_complete_message_sequences_and_rejects_partial_suffix_atomically(
 #[cfg(feature = "alloc")]
 #[test]
 fn received_send_keeps_validation_and_the_original_exact_allocation() -> Result<(), Error> {
-    use gnunet_wire::official::{FrameInput, core::ReceivedRequest};
-    use zeroize::Zeroizing;
+    use gnunet_wire::official::{FrameBuffer, core::ReceivedRequest};
 
     let messages = [MSG.as_slice(), &[0, 4, 0x12, 0x34]].concat();
-    let mut wire = Zeroizing::new(vec![0; core::SEND_PREFIX + messages.len()]);
+    let mut wire = FrameBuffer::zeroed(core::SEND_PREFIX + messages.len(), 0)?;
     Request::Send {
         peer: PEER,
         priority: 7,
@@ -172,25 +167,26 @@ fn received_send_keeps_validation_and_the_original_exact_allocation() -> Result<
 
     let ReceivedRequest::Send {
         messages: input, ..
-    } = ReceivedRequest::decode(wire.as_slice().into())?
+    } = ReceivedRequest::decode(wire.bytes().into())?
     else {
         return Err(Error::Malformed);
     };
     assert_eq!(input.messages().bytes().as_ptr(), original);
-    let borrowed = input.retain()?;
+    let borrowed = input.retain(messages.len())?;
     assert_eq!(borrowed.bytes(), messages);
     assert_ne!(borrowed.bytes().as_ptr(), original);
 
-    let transfer = FrameInput::transferable(&mut wire, 0).ok_or(Error::NotReady)?;
+    let wire_capacity = wire.retained_bytes();
     let ReceivedRequest::Send {
         messages: input, ..
-    } = ReceivedRequest::decode(transfer)?
+    } = ReceivedRequest::decode(wire.input())?
     else {
         return Err(Error::Malformed);
     };
-    let owned = input.retain()?;
+    let owned = input.retain(wire_capacity)?;
     assert!(wire.is_empty());
     assert_eq!(owned.bytes().as_ptr(), original);
+    assert_eq!(owned.retained_bytes(), wire_capacity);
     assert_eq!(owned.messages().bytes(), borrowed.bytes());
     assert_eq!(owned.messages().sequence().largest(), MSG.len());
     Ok(())

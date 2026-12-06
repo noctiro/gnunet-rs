@@ -5,11 +5,13 @@ No DNS/public network is used: only two owned Unix peers, with child IP denied.
 import argparse,asyncio,json,os,re,shutil,struct,subprocess,tempfile,time,sys
 from pathlib import Path
 from _common import sha,local_snapshot,require_disjoint_output,require_lint_contract
-from normal_reference import load,compile_probe
+
 BASE=Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode=True
-sys.path.insert(0,str(BASE.parents[1]/"tools"))
-from rust_toolchain import rust_channel
+TOOLS = BASE.parents[1] / "tools"
+sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
+from arm_reference import load_with_builder_identity as load, compile_diagnostic_probe as compile_probe
+from rust_build.toolchain import rust_channel
 def save(p,v):p.write_text(json.dumps(v,indent=2)+'\n')
 async def frame(reader):
  h=await reader.readexactly(4);n,k=struct.unpack('!HH',h)

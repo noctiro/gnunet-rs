@@ -25,6 +25,7 @@ typedef struct GnNodeOptions {
     GnBytes udp4_bind;
     GnBytes udp6_bind;
     GnBytes dns_servers;
+    uint32_t peer_mode;
     uint32_t startup_timeout_ms;
     uint32_t drain_timeout_ms;
 } GnNodeOptions;
@@ -34,16 +35,22 @@ typedef struct GnNodeSnapshot {
     uint32_t has_ready;
     /* The peer identity at initial readiness. */
     uint8_t peer[32];
-    uint16_t tcp_port;
-    uint16_t udp4_port;
-    uint16_t udp6_port;
-    uint16_t quic_port;
-    uint16_t http3_port;
     uint16_t unix_mtu; /* Zero when the UNIX communicator is disabled. */
+    size_t listener_count; /* IP listeners present at initial readiness. */
 } GnNodeSnapshot;
 
+typedef struct GnNodeListener {
+    uint8_t transport;
+    uint8_t family; /* 4 for IPv4, 6 for IPv6. */
+    uint16_t port;
+    uint32_t scope_id;
+    uint32_t flow_info;
+    /* Address octets in network order. IPv4 uses the first four octets;
+     * remaining octets, scope_id and flow_info are zero. Integers are native. */
+    uint8_t address[16];
+} GnNodeListener;
+
 typedef struct GnVpnOptions {
-    uint32_t peer_mode;
     uint32_t packet_source;
     uint16_t maximum_packet;
     uint16_t ingress_packets;
@@ -76,7 +83,7 @@ typedef struct GnVpnCommand {
     GnVpnPrefix ipv4;
     GnVpnPrefix ipv6;
     uint32_t packet_len;
-    uint32_t remaining_ms;
+    uint32_t remaining_ms; /* Advisory snapshot; not a native submission deadline. */
 } GnVpnCommand;
 
 enum {
@@ -86,8 +93,11 @@ enum {
 };
 
 enum {
-    GNUNET_VPN_PEERS_LISTENING = 1,
-    GNUNET_VPN_PEERS_OUTBOUND_TCP = 2,
+    GNUNET_NODE_PEERS_LISTENING = 1,
+    GNUNET_NODE_PEERS_OUTBOUND_TCP = 2,
+};
+
+enum {
     GNUNET_VPN_APPLICATION_PACKETS = 1,
     GNUNET_VPN_UNIX_DESCRIPTOR = 2,
 };
@@ -109,6 +119,8 @@ enum {
     GNUNET_VPN_PACKET_UNKNOWN = 3,
     GNUNET_VPN_WAIT = 3,
     GNUNET_VPN_WOULD_BLOCK = 4,
+    GNUNET_VPN_EXPIRED = 5,
+    GNUNET_VPN_RETIRED = 6,
 };
 
 enum {
@@ -119,13 +131,24 @@ enum {
     GNUNET_NODE_FAILED = 4,
 };
 
+enum {
+    GNUNET_NODE_LISTENER_TCP = 1,
+    GNUNET_NODE_LISTENER_UDP = 2,
+    GNUNET_NODE_LISTENER_QUIC = 3,
+    GNUNET_NODE_LISTENER_HTTP3 = 4,
+};
+
 /* All ranges contain UTF-8 without a NUL terminator. Empty optional ranges
  * are permitted and may have a null pointer. Paths are absolute; state_dir
  * and ipc_dir are existing private directories. config_file is an optional
  * GNUnet configuration file. bootstrap_data_dir optionally selects an
  * absolute, stable application resource directory whose hellos child supplies
- * PEERSTORE bootstrap records. Bind strings contain numeric IP:port, with
- * brackets for IPv6. udp4_bind is required and udp6_bind is optional.
+ * PEERSTORE bootstrap records. Select an explicit peer_mode for either start
+ * entry point. In LISTENING each bind is optional; the binds and config_file
+ * must select at least one peer communicator together. Bind strings contain
+ * numeric IP:port, with brackets for IPv6.
+ * OUTBOUND_TCP requires all three binds to be empty and ignores configured
+ * peer listeners. Direct-IP DHTU must be disabled in configuration.
  * dns_servers is an optional whitespace-separated list of numeric endpoints
  * or bare numeric IP addresses (port 53). IPv6 interface scopes are numeric.
  * Both timeouts must be positive. All inputs are copied before start returns.
@@ -135,8 +158,7 @@ int32_t gnunet_node_start(const GnNodeOptions *options, GnNode **out);
 
 /* The application owns detour routing or socket protection for all upstream
  * traffic throughout the VPN. Establish it before any node sockets open.
- * Outbound TCP requires empty TCP/UDP bind strings. Application packets
- * require a positive ingress_packets. Descriptor mode sets ingress_packets
+ * Application packets require a positive ingress_packets. Descriptor mode sets ingress_packets
  * to zero; the kernel owns the receive queue. Supply two distinct writable
  * output slots; on failure both handles are null. The original controller
  * exists while the node is starting, so the provider can service route commands
@@ -167,16 +189,24 @@ int32_t gnunet_node_start_with_protected_vpn(const GnNodeOptions *options,
 int32_t gnunet_vpn_next(const GnVpn *vpn, uint32_t timeout_ms, GnVpnCommand *command,
                         uint8_t *packet, size_t capacity);
 
+/* Check the original token after preparing native arguments, just before an
+ * install or write. EXPIRED reports the original deadline; RETIRED reports
+ * cancellation, fencing or source retirement. INVALID means the token does
+ * not identify a current claim. The check does not consume the claim. Keep
+ * its exact completion, and always retire any original native settings. */
+int32_t gnunet_vpn_check_submission(const GnVpn *vpn, GnVpnToken token);
+
 /* Echo the original command token and a settled native outcome. Error details
  * are optional UTF-8 for failed operations. Removal asserts absence of the
- * original routes, including effects from late platform callbacks.
+ * original routes, including effects from late platform callbacks. RETIRED
+ * means the source has closed or a successful install only owes cleanup.
  */
 int32_t gnunet_vpn_route_complete(const GnVpn *vpn, GnVpnToken token, uint32_t outcome,
                                  GnBytes diagnostic);
 #if !defined(_WIN32)
 /* Successful install in descriptor mode. Rust duplicates the original live
- * nonblocking raw IP descriptor during this call. The application owns its
- * original system resource and keeps it through route removal.
+ * nonblocking raw IP descriptor during this call. RETIRED leaves the original
+ * resource with the application for cleanup and does not retain a duplicate.
  */
 int32_t gnunet_vpn_install_descriptor(const GnVpn *vpn, GnVpnToken token, int32_t fd);
 #endif
@@ -219,8 +249,17 @@ int32_t gnunet_node_notify_network_change(const GnNode *node);
  */
 int32_t gnunet_node_set_dns_servers(const GnNode *node, GnBytes dns_servers);
 
-/* Ready ports are the original local bindings. Zero marks an absent listener. */
+/* Copy the current phase and metadata from the first readiness observation.
+ * Check has_ready before reading readiness fields. The initial observation is
+ * retained through stop and failure. */
 int32_t gnunet_node_snapshot(const GnNode *node, GnNodeSnapshot *out);
+
+/* Copy every IP listener from initial readiness in transport and bind order.
+ * Size the caller's storage from a snapshot with has_ready set. No copy is
+ * made before readiness or when capacity is insufficient; returns INVALID.
+ * A null output is accepted only for an empty inventory with zero capacity.
+ * Additional slots beyond listener_count are left untouched. */
+int32_t gnunet_node_listeners(const GnNode *node, GnNodeListener *out, size_t capacity);
 
 /* Returns the total UTF-8 diagnostic length. Copies at most capacity bytes
  * without adding a NUL terminator. Query with a null pointer and zero capacity.

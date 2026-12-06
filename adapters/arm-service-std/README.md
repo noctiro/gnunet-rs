@@ -4,6 +4,8 @@
 and process/timer state machine over `gnunet-arm-service-core`.
 [gnunet-service-arm](../../apps/gnunet-service-arm/README.md) supplies the normal
 SERVICE entry. Wire messages follow the [central protocol contract](../../spec/gnunet/README.md).
+The [ARM source inventory](../../crates/gnunet-arm-service-core/UPSTREAM.md)
+records source anchors for registry selection, listeners and shutdown.
 
 ## Source and platform layers
 
@@ -24,8 +26,7 @@ Registry, address collection, framing, managed listeners and reactor scheduling
 share code across Linux, macOS, FreeBSD and Windows. Unix uses the shared exec
 helper and consuming PID waits; Windows uses native image creation, provider
 activation, qualified bootstrap and original-handle waits. Standalone SERVICE shares its foreground loop with
-separate Unix/Windows startup and native limit profiles. Native qualification and remaining entry points are
-tracked in [implementation status](../../IMPLEMENTATION_STATUS.md).
+separate Unix/Windows startup and native limit profiles.
 
 ## Configuration and public ownership
 
@@ -36,14 +37,12 @@ prefixes, options and per-service configuration retain their documented source
 meaning. Source-form GNUnet commands and SIMPLE executable/argv0/whole-options
 remain distinct. Local native bytes are not protocol text.
 
-The caller owns Registry/spec views, core scope/slots/frame storage, formal
-Owner, ManagedListeners, a dedicated external ChildRegistry, State, LIST scratch,
-a typed `process::LaunchContext`. Unix contexts borrow configuration, helper and
-environment; Windows contexts borrow an explicit native environment/cwd snapshot.
-Driver only borrows them. Reborrowing a driver
-retains original native capabilities, pending receipts, RX/TX and timers. Owner
-identity and immutable registry bindings are checked independently of slot reuse.
-An unrelated live/completed child never becomes a successful ARM reap.
+The caller owns the formal state, managed listeners, dedicated child registry,
+reactor state and LIST scratch. `State::new` fixes the service registry and the
+TCP and Unix admission policy for the lifetime of its control listeners.
+`Driver` borrows these owners and a platform launch context. Reborrowing retains
+the admission policy, pending native operations, partial frames and timers.
+See [reactor ownership](REACTOR.md#external-owners-and-cancellation).
 
 ## Native command arguments
 
@@ -102,10 +101,13 @@ preparation completes.
 
 Local paths and access are prepared through the shared
 [listener boundary](../service-runtime/README.md#configured-local-listeners).
-Unix uses private modes; Windows uses owner/primary-group/Everyone DACL policy.
-On Windows, malformed local access configuration fails the affected AF_UNIX
-endpoint before listener or account preparation. Independent endpoints remain
-eligible.
+The ARM control listener uses `UNIX_MATCH_UID` and `UNIX_MATCH_GID` in `[arm]`
+for both endpoint creation and admission. UID matching takes precedence. With
+neither option configured, ARM creates an owner-only endpoint. Clients must also
+be able to traverse its parent directory.
+Unix sets filesystem modes; Windows sets an owner, primary group or Everyone DACL.
+Malformed local access configuration fails the affected AF_UNIX endpoint before
+listener or account preparation. Independent endpoints remain eligible.
 TCP uses Unix address reuse or Windows exclusive address ownership. IPv6-only
 and backlog settings are applied before reactor registration. Inherited listeners
 acquire no new pathname cleanup authority. Linux abstract listeners retain the
@@ -141,16 +143,19 @@ changes. Cooperative settlement yields preserve unfinished effects.
 
 Managed listeners close before shutdown stop effects. Manual drain keeps ARM control
 IPC available until final cleanup. Persisted self-stop requester sockets remain
-owned until explicit State drop. Original child registries must be drained even
-when a driver view is dropped.
+owned until explicit State drop. An IPC self-stop and an external stop both arm
+the same TERM and KILL/reap deadlines; repeated requests keep the original
+deadlines. Original child registries must be drained even when a driver view is
+dropped.
 
 ## Reference tools
 
 `tools/verify.py` covers native listener profiles; `tools/reactor_verify.py`
 adds current-source C/Rust client/daemon combinations. Both require an unchanged
-normal official C build receipt. Generated sources, binaries and logs belong in
-a fresh directory beneath the repository's `target/` tree. The template mirrors
-current dependency kinds, features and platform guards; a mismatch is a failure.
+normal official C build receipt and a fresh output directory outside the input
+trees. They copy the ARM package, workspace manifest and lockfile, then use
+Cargo metadata to check the isolated package's dependencies, features and
+targets before building it.
 
 On Unix, `cargo xtask verify test` builds the production ARM spawn helper and
 passes its Cargo-reported path to the tests. For a direct package test run, set

@@ -1,10 +1,10 @@
 //! Serialized blocking index operations. Original jobs survive canceled waits.
 mod queue;
 use super::Error;
-use crate::index::Index;
+use crate::index::{Index, OnDemand, ResolvedBlock};
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::fs::Response;
+use gnunet_wire::official::{FrameBuffer, fs::Response};
 pub(super) use queue::Pending;
 use queue::{Queue, Refusal};
 use std::{
@@ -18,36 +18,109 @@ use std::{
     thread,
 };
 use tokio::sync::oneshot;
-pub(super) enum Task {
-    CollectGarbage,
+type Answer<T> = Result<T, Arc<Error>>;
+type Reply<T> = oneshot::Sender<Answer<T>>;
+
+pub(super) struct ListEntry {
+    pub(super) file_id: [u8; 64],
+    pub(super) frame: OwnedFrame,
+}
+
+enum Job {
+    CollectGarbage(Reply<()>),
     Register {
         file_id: [u8; 64],
         filename: Vec<u8>,
         device: u64,
         inode: u64,
+        reply: Reply<()>,
     },
-    Remove([u8; 64]),
-    Next(Option<[u8; 64]>),
+    Remove {
+        file_id: [u8; 64],
+        reply: Reply<()>,
+    },
+    Next {
+        after: Option<[u8; 64]>,
+        reply: Reply<Option<ListEntry>>,
+    },
     Resolve {
         query: [u8; 64],
-        record: [u8; 72],
+        record: OnDemand,
+        headroom: usize,
+        reply: Reply<ResolvedBlock>,
     },
 }
-pub(super) enum Output {
-    Maintained,
-    Registered,
-    Removed,
-    Entry {
-        file_id: [u8; 64],
-        frame: OwnedFrame,
-    },
-    End(OwnedFrame),
-    Resolved(Vec<u8>),
+
+fn index_error(error: crate::index::Error) -> Arc<Error> {
+    Arc::new(Error::Index(Box::new(error)))
 }
-struct Job {
-    task: Task,
-    result: oneshot::Sender<Result<Output, Arc<Error>>>,
+
+impl Job {
+    fn run(self, index: &mut Index, stop: &AtomicBool) {
+        match self {
+            Self::CollectGarbage(reply) => finish(reply, stop, || {
+                index.collect_garbage().map(|_| ()).map_err(index_error)
+            }),
+            Self::Register {
+                file_id,
+                filename,
+                device,
+                inode,
+                reply,
+            } => finish(reply, stop, || {
+                let filename = gnunet_config::Configuration::default()
+                    .expand_filename(&filename, &gnunet_config::ProcessEnvironment)
+                    .map_err(|error| Arc::new(Error::Configuration(error)))?;
+                index
+                    .register_with(file_id, &filename, device, inode, |_| {
+                        !stop.load(Ordering::Acquire)
+                    })
+                    .map(|_| ())
+                    .map_err(index_error)
+            }),
+            Self::Remove { file_id, reply } => finish(reply, stop, || {
+                index.remove(&file_id).map(|_| ()).map_err(index_error)
+            }),
+            Self::Next { after, reply } => finish(reply, stop, || {
+                let Some(entry) = index.entry_after(after.as_ref()).map_err(index_error)? else {
+                    return Ok(None);
+                };
+                let response = Response::IndexEntry {
+                    file_id: entry.file_id,
+                    filename: entry.filename,
+                };
+                let protocol_error = |error| Arc::new(Error::Protocol(error));
+                let size = response.encoded_len().map_err(protocol_error)?;
+                let mut frame = FrameBuffer::zeroed(size, 0).map_err(protocol_error)?;
+                response.encode(&mut frame).map_err(protocol_error)?;
+                Ok(Some(ListEntry {
+                    file_id: entry.file_id,
+                    frame: frame.freeze(),
+                }))
+            }),
+            Self::Resolve {
+                query,
+                record,
+                headroom,
+                reply,
+            } => finish(reply, stop, || {
+                index
+                    .resolve_owned(&query, record, headroom)
+                    .map_err(index_error)
+            }),
+        }
+    }
 }
+
+fn finish<T>(reply: Reply<T>, stop: &AtomicBool, run: impl FnOnce() -> Answer<T>) {
+    let result = if stop.load(Ordering::Acquire) {
+        Err(Arc::new(Error::Protocol(ProtocolError::Cancelled)))
+    } else {
+        run()
+    };
+    drop(reply.send(result));
+}
+
 /// Weak submission port into the one existing index owner's bounded queue.
 /// Cloning this port never opens an Index/WAL or keeps a shut-down worker alive.
 #[derive(Clone)]
@@ -58,22 +131,38 @@ pub struct IndexResolver {
 /// It holds no queue sender or admission permit. Dropping the wait leaves the
 /// original queued job with its worker and cannot keep worker shutdown alive.
 pub struct Resolution {
-    result: Option<oneshot::Receiver<Result<Output, Arc<Error>>>>,
+    result: Option<oneshot::Receiver<Answer<ResolvedBlock>>>,
 }
 impl IndexResolver {
     /// Admit a type6 descriptor to the one original index worker without waiting
     /// for queue capacity. Full is an explicit no-effect Capacity refusal.
     /// The original queued job verifies the ciphertext query before returning bytes.
-    pub fn resolve(&self, query: [u8; 64], record: [u8; 72]) -> Result<Resolution, Arc<Error>> {
+    pub fn resolve(
+        &self,
+        query: [u8; 64],
+        record: [u8; OnDemand::BYTES],
+    ) -> Result<Resolution, Arc<Error>> {
+        let record = OnDemand::decode(&record)
+            .map_err(|_| index_error(crate::index::Error::MalformedRecord))?;
+        self.resolve_with_headroom(query, record, 0)
+    }
+
+    pub(super) fn resolve_with_headroom(
+        &self,
+        query: [u8; 64],
+        record: OnDemand,
+        headroom: usize,
+    ) -> Result<Resolution, Arc<Error>> {
         let shared = self
             .shared
             .upgrade()
             .ok_or_else(|| Arc::new(Error::WorkerGone))?;
-        let (result, receiver) = oneshot::channel();
-        shared
-            .try_send(Job {
-                task: Task::Resolve { query, record },
-                result,
+        let receiver = shared
+            .try_send(|reply| Job::Resolve {
+                query,
+                record,
+                headroom,
+                reply,
             })
             .map_err(|error| match error {
                 Refusal::Full => Arc::new(Error::Protocol(ProtocolError::Capacity)),
@@ -87,6 +176,14 @@ impl IndexResolver {
 impl Resolution {
     /// Drive the original queued resolution once; no job or file read is replayed.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Vec<u8>, Arc<Error>>> {
+        self.poll_block(cx)
+            .map_ok(|block| block.into_frame().into_bytes())
+    }
+
+    pub(super) fn poll_block(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<ResolvedBlock, Arc<Error>>> {
         let Some(receiver) = &mut self.result else {
             return Poll::Ready(Err(Arc::new(Error::Protocol(ProtocolError::Stale))));
         };
@@ -95,9 +192,7 @@ impl Resolution {
             Poll::Ready(result) => {
                 self.result = None;
                 Poll::Ready(match result {
-                    Ok(Ok(Output::Resolved(bytes))) => Ok(bytes),
-                    Ok(Ok(_)) => Err(Arc::new(Error::Protocol(ProtocolError::Malformed))),
-                    Ok(Err(error)) => Err(error),
+                    Ok(answer) => answer,
                     Err(_) => Err(Arc::new(Error::WorkerGone)),
                 })
             }
@@ -113,20 +208,6 @@ pub(super) struct Worker {
     cancelled: Arc<AtomicBool>,
     joined: bool,
 }
-fn encode(response: Response<'_>) -> Result<OwnedFrame, Arc<Error>> {
-    let n = response
-        .encoded_len()
-        .map_err(|e| Arc::new(Error::Protocol(e)))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(n)
-        .map_err(|_| Arc::new(Error::Protocol(ProtocolError::Capacity)))?;
-    bytes.resize(n, 0);
-    response
-        .encode(&mut bytes)
-        .map_err(|e| Arc::new(Error::Protocol(e)))?;
-    Ok(OwnedFrame::new(bytes))
-}
 impl Worker {
     pub fn start(mut index: Index, capacity: usize) -> Result<Self, Arc<Error>> {
         if capacity == 0 || capacity > tokio::sync::Semaphore::MAX_PERMITS {
@@ -140,55 +221,7 @@ impl Worker {
             .name("gnunet-fs-index".to_owned())
             .spawn(move || {
                 while let Some(job) = receiver.blocking_recv() {
-                    let result = if stop.load(Ordering::Acquire) {
-                        Err(Arc::new(Error::Protocol(ProtocolError::Cancelled)))
-                    } else {
-                        match job.task {
-                            Task::CollectGarbage => index
-                                .collect_garbage()
-                                .map(|_| Output::Maintained)
-                                .map_err(|e| Arc::new(Error::Index(Box::new(e)))),
-                            Task::Register {
-                                file_id,
-                                filename,
-                                device,
-                                inode,
-                            } => gnunet_config::Configuration::default()
-                                .expand_filename(&filename, &gnunet_config::ProcessEnvironment)
-                                .map_err(|error| Arc::new(Error::Configuration(error)))
-                                .and_then(|filename| {
-                                    index
-                                        .register_with(file_id, &filename, device, inode, |_| {
-                                            !stop.load(Ordering::Acquire)
-                                        })
-                                        .map(|_| Output::Registered)
-                                        .map_err(|e| Arc::new(Error::Index(Box::new(e))))
-                                }),
-                            Task::Remove(file_id) => index
-                                .remove(&file_id)
-                                .map(|_| Output::Removed)
-                                .map_err(|e| Arc::new(Error::Index(Box::new(e)))),
-                            Task::Next(after) => match index.entry_after(after.as_ref()) {
-                                Ok(Some(entry)) => encode(Response::IndexEntry {
-                                    file_id: entry.file_id,
-                                    filename: entry.filename,
-                                })
-                                .map(|frame| Output::Entry {
-                                    file_id: entry.file_id,
-                                    frame,
-                                }),
-                                Ok(None) => encode(Response::IndexEnd).map(Output::End),
-                                Err(e) => Err(Arc::new(Error::Index(Box::new(e)))),
-                            },
-                            Task::Resolve { query, record } => index
-                                .resolve_owned(&query, &record)
-                                .map(Output::Resolved)
-                                .map_err(|e| Arc::new(Error::Index(Box::new(e)))),
-                        }
-                    };
-                    match job.result.send(result) {
-                        Ok(()) | Err(_) => {}
-                    }
+                    job.run(&mut index, &stop);
                 }
                 drop(index);
                 match exited.send(()) {
@@ -215,12 +248,49 @@ impl Worker {
             shared: Arc::downgrade(shared),
         })
     }
-    pub fn submit(&self, task: Task) -> Result<Pending, Arc<Error>> {
+    fn submit<T>(&self, make_job: impl FnOnce(Reply<T>) -> Job) -> Answer<Pending<T>> {
         let queue = self
             .queue
             .as_ref()
             .ok_or_else(|| Arc::new(Error::WorkerGone))?;
-        Ok(Pending::new(queue, task))
+        Ok(Pending::new(queue, make_job))
+    }
+    pub(super) fn collect_garbage(&self) -> Answer<Pending<()>> {
+        self.submit(Job::CollectGarbage)
+    }
+    pub(super) fn register(
+        &self,
+        file_id: [u8; 64],
+        filename: Vec<u8>,
+        device: u64,
+        inode: u64,
+    ) -> Answer<Pending<()>> {
+        self.submit(|reply| Job::Register {
+            file_id,
+            filename,
+            device,
+            inode,
+            reply,
+        })
+    }
+    pub(super) fn remove(&self, file_id: [u8; 64]) -> Answer<Pending<()>> {
+        self.submit(|reply| Job::Remove { file_id, reply })
+    }
+    pub(super) fn next(&self, after: Option<[u8; 64]>) -> Answer<Pending<Option<ListEntry>>> {
+        self.submit(|reply| Job::Next { after, reply })
+    }
+    pub(super) fn resolve(
+        &self,
+        query: [u8; 64],
+        record: OnDemand,
+        headroom: usize,
+    ) -> Answer<Pending<ResolvedBlock>> {
+        self.submit(|reply| Job::Resolve {
+            query,
+            record,
+            headroom,
+            reply,
+        })
     }
     pub async fn join(&mut self) -> Result<(), Arc<Error>> {
         // Weak external ports cannot admit more work after shutdown starts.
@@ -300,15 +370,15 @@ mod tests {
             let index = Index::open(&directory, Default::default())?;
             let mut worker = Worker::start(index, 2)?;
             let resolver = worker.resolver()?;
-            let mut resolution = resolver.resolve([0; 64], [0; 72])?;
-            let mut unissued = worker.submit(Task::Next(None))?;
+            let mut resolution = resolver.resolve([0; 64], [0; OnDemand::BYTES])?;
+            let mut unissued = worker.next(None)?;
             // Keep both public handles alive without polling the admitted read.
             // Neither may hold a sender which prevents the original thread EOF.
             tokio::time::timeout(std::time::Duration::from_secs(2), worker.join()).await??;
             if !worker.quiesced() {
                 return Err("index worker did not actually join".into());
             }
-            match resolver.resolve([0; 64], [0; 72]) {
+            match resolver.resolve([0; 64], [0; OnDemand::BYTES]) {
                 Err(error) if matches!(error.as_ref(), Error::WorkerGone) => {}
                 _ => return Err("weak resolver admitted work after worker shutdown".into()),
             }

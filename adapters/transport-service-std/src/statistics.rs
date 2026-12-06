@@ -4,7 +4,7 @@ use crate::Failure;
 use crate::owner::Statistics;
 use gnunet_client::statistics_handle::GetFlow;
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
-use gnunet_ipc_unix::{IpcError, handle};
+use gnunet_statistics_host::{IpcError, handle};
 use std::{
     future::Future,
     task::{Context, Poll},

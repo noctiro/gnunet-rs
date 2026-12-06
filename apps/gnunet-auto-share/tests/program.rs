@@ -18,8 +18,10 @@ fn help_runs_the_native_program_without_starting_publication()
         .into());
     }
     let text = std::str::from_utf8(&output.stdout)?;
-    if !text.contains("gnunet-auto-share") || !text.contains("DIRECTORY") {
-        return Err("native PROGRAM did not print its configured help".into());
+    for required in ["gnunet-auto-share", "DIRECTORY", "--initialize-state"] {
+        if !text.contains(required) {
+            return Err(format!("native PROGRAM help is missing {required}").into());
+        }
     }
     Ok(())
 }

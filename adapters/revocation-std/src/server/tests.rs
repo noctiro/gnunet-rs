@@ -1,13 +1,8 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert original slot and I/O outcomes"
-)]
-
 use super::{
     Client, CloseCause, Domain, Error, Event, Fault, InputSource, Instances, Limits, Ports,
     Progress, Server, Sources,
 };
-use crate::test_support::{TestDir, TestResult};
+use crate::test_support::{TestResult, private_directory};
 use gnunet_client_host::EndpointSource;
 use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
 use gnunet_revocation::{Certificate, RevocationConfig, ipc};
@@ -16,7 +11,6 @@ use gnunet_service_runtime::{
     local::{Listener as LocalListener, Stream},
     service::Listener,
 };
-use gnunet_snapshot_host::{Namespace, backend::Store};
 use gnunet_types::AbsoluteTime;
 use std::{
     future::{Future, poll_fn},
@@ -51,10 +45,8 @@ fn recover<'id>(
     instances: Instances<'id>,
     clock: Arc<dyn RuntimeClock>,
 ) -> TestResult<Server<'id>> {
-    let (store, loaded) = Store::open(Namespace::Revocation, root.join("db"), Default::default())?;
-    Ok(Server::recover(
-        store,
-        loaded,
+    Ok(Server::open(
+        &root.join("db"),
         instances,
         Sources {
             core: EndpointSource::unix_with_clock(root.join("core"), clock.clone()),
@@ -100,15 +92,15 @@ async fn attach(
 #[test]
 fn retired_client_cannot_reply_to_reused_slot_and_expiry_closes_every_original() -> TestResult {
     run(async {
-        let root = TestDir::new()?;
-        let path = root.0.join("ipc");
+        let root = private_directory()?;
+        let path = root.path().join("ipc");
         let local = LocalListener::bind(&path)?;
         let listener = Listener::Unix(&local);
         let mut core = gnunet_core_client_host::Instance::new();
         let setu = gnunet_setu_client_host::Instance::new();
         let clock = Arc::new(TestClock(AtomicU64::new(200)));
         let mut service = recover(
-            &root.0,
+            root.path(),
             Instances {
                 core: &mut core,
                 setu: &setu,
@@ -171,15 +163,15 @@ fn retired_client_cannot_reply_to_reused_slot_and_expiry_closes_every_original()
 #[test]
 fn waiting_certificate_resumes_when_the_other_verification_finishes() -> TestResult {
     run(async {
-        let root = TestDir::new()?;
-        let path = root.0.join("ipc");
+        let root = private_directory()?;
+        let path = root.path().join("ipc");
         let local = LocalListener::bind(&path)?;
         let listener = Listener::Unix(&local);
         let mut core = gnunet_core_client_host::Instance::new();
         let setu = gnunet_setu_client_host::Instance::new();
         let now = SystemClock.sample()?.now.as_micros();
         let mut service = recover(
-            &root.0,
+            root.path(),
             Instances {
                 core: &mut core,
                 setu: &setu,

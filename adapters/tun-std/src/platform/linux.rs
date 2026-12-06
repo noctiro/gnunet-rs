@@ -2,6 +2,8 @@
 use super::*;
 use crate::Mode;
 use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+mod reverse_path;
+pub(crate) use reverse_path::allow_asymmetric_ipv4;
 fn ioctl(fd: &impl AsRawFd, code: libc::c_ulong, req: &mut libc::ifreq) -> io::Result<()> {
     #[expect(
         unsafe_code,

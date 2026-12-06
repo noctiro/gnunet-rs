@@ -10,10 +10,12 @@ use crate::{
     direct_fragment_send::Sender,
     direct_validation::DirectValidation,
     dv::{BoxPacket, Learn},
-    p2p::{self, Challenge, Fragment, Validation},
+    p2p::{self, Challenge, Flow, Fragment, Validation},
 };
 use core::num::{NonZeroU16, NonZeroU64};
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy, fingerprint::View};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey};
+use gnunet_hash::fingerprint::View;
+use gnunet_types::Entropy;
 use gnunet_types::{Error, MonoInstant, Rejected, RelativeTime};
 use gnunet_wire::official::{Frame, FrameParts, MessageType, message_type as mt};
 
@@ -24,10 +26,8 @@ pub use crate::{
     direct_fragment_send::{Progress as SendProgress, Span as SendSpan},
 };
 
-const FLOW_SIZE: usize = 60;
-
 /// Scratch capacity sufficient for every control offered by this profile.
-pub const MAX_CONTROL_SIZE: usize = 120;
+pub const MAX_CONTROL_SIZE: usize = Validation::WIRE_LEN;
 
 /// Default number of concurrent input originals on a direct link.
 pub const DEFAULT_REASSEMBLIES: usize = 4;
@@ -338,7 +338,7 @@ impl<'scope, const N: usize> Link<'scope, N> {
         if now < self.flow.next_flow_at()? {
             return Ok(None);
         }
-        if scratch.len() < FLOW_SIZE {
+        if scratch.len() < Flow::PREFIX_LEN {
             return Err(Error::Capacity);
         }
         self.flow.send_flow(now, issue_stamp, |frame| {
@@ -711,7 +711,7 @@ mod tests {
             .ok_or(Error::NotReady)?;
 
         let credit = sender.outbound_credit(now)?;
-        let mut routed = gnunet_crypto::fingerprint::Original::new(&learn);
+        let mut routed = gnunet_hash::fingerprint::Original::new(&learn);
         let mut wire = [0; 128];
         let mut submit = |frame: FrameParts<'_>, span| {
             let length = frame.encode(&mut wire)?;

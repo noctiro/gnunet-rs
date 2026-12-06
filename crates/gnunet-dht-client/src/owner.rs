@@ -5,9 +5,8 @@ use alloc::{collections::VecDeque, vec::Vec};
 use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_types::{Error, Rejected};
 use gnunet_wire::official::{
-    AbsoluteTime, Frame, FrameInput, HEADER_LEN, MAX_MESSAGE_SIZE, OwnedFrame, message_type,
+    Frame, FrameInput, HEADER_LEN, MAX_MESSAGE_SIZE, OwnedFrame, message_type,
 };
-use zeroize::Zeroizing;
 
 mod commands;
 mod queries;
@@ -259,6 +258,7 @@ pub struct Received<'a> {
     epoch: Epoch<'a>,
     event: Event<'a>,
     frame: OwnedFrame,
+    result_payload_start: Option<usize>,
 }
 impl<'a> Received<'a> {
     /// Actual original physical stream.
@@ -286,6 +286,26 @@ impl<'a> Received<'a> {
     #[must_use]
     pub fn into_frame(self) -> OwnedFrame {
         self.frame
+    }
+    /// Take the block bytes of an admitted RESULT145 without decoding its metadata again.
+    ///
+    /// Allocations fitting `maximum_bytes` and containing at most the block size
+    /// plus the fixed RESULT header bytes are narrowed in place. Larger allocations
+    /// are replaced with a compact copy. The block's authenticity is unchanged.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` for other events, `TooLarge` if the block exceeds
+    /// `maximum_bytes`, or `Capacity` if compact backing cannot be allocated.
+    pub fn into_result_payload(mut self, maximum_bytes: usize) -> Result<OwnedFrame, Error> {
+        let start = self.result_payload_start.ok_or(Error::Unsupported)?;
+        let end = self.frame.len();
+        let len = end - start;
+        if len > maximum_bytes {
+            return Err(Error::TooLarge);
+        }
+        let retained = maximum_bytes.min(len + ipc::RESULT_FIXED_LEN);
+        self.frame.retain_range(start..end, retained)?;
+        Ok(self.frame)
     }
     /// Decode a RESULT145 without adding authenticity.
     pub fn result(&self) -> Result<ipc::ResultMessage<'_>, Error> {
@@ -706,23 +726,23 @@ impl<'a> Client<'a> {
     }
     /// Offer a parsed, unexpired, signature-checked official URL. The returned
     /// coverage is MetadataOnly for v0.29.1; no address authenticity is inferred.
+    #[cfg(feature = "hello-offer")]
     pub fn offer_hello(
         &mut self,
         url: &[u8],
         mut scratch: gnunet_hello::Scratch<'_>,
         limits: gnunet_hello::Limits,
-        now: AbsoluteTime,
+        now: gnunet_types::AbsoluteTime,
     ) -> Result<(OperationId<'a>, gnunet_hello::SignatureCoverage), Error> {
-        self.command_epoch()?;
-        let n = url.len().checked_add(5).ok_or(Error::Overflow)?;
-        if n > self.limits.frame_bytes {
-            return Err(Error::TooLarge);
-        }
+        let n = url
+            .len()
+            .checked_add(HEADER_LEN + 1)
+            .ok_or(Error::Overflow)?;
+        let slot = self.command_slot(n)?;
         let hello = scratch.parse_url(url, limits)?;
         let checked = hello.verify_at(gnunet_hello::SignatureProfile::Gnunet029, now)?;
         let coverage = checked.coverage();
-        let slot = self.command_slot(n)?;
-        let mut source = Zeroizing::new(bytes(n)?);
+        let mut source = zeroize::Zeroizing::new(bytes(n)?);
         ipc::encode_hello(Some(url), false, &mut source)?;
         let operation =
             slot.commit_checked(CommandKind::Offer, OwnedFrame::from_zeroizing(source))?;
@@ -916,7 +936,7 @@ impl<'a> Client<'a> {
     pub fn receive_input(
         &mut self,
         epoch: Epoch<'a>,
-        input: FrameInput<'_>,
+        mut input: FrameInput<'_>,
     ) -> Result<Received<'a>, Error> {
         self.check_epoch(epoch)?;
         let bytes = input.bytes();
@@ -931,13 +951,15 @@ impl<'a> Client<'a> {
                     return Ok(ignored(epoch, Ignored::Result));
                 };
                 let payload_offset = bytes.len() - result.payload.len();
-                let frame = self.retain_input(input)?;
-                let (get, history) = self.queries.observe(
-                    slot,
-                    &frame.bytes()[payload_offset..],
-                    self.limits.known_per_get,
-                    &mut self.sources,
-                )?;
+                let (frame, (get, history)) =
+                    input.try_retain_with(self.limits.frame_bytes, |bytes, _| {
+                        self.queries.observe(
+                            slot,
+                            &bytes[payload_offset..],
+                            self.limits.known_per_get,
+                            &mut self.sources,
+                        )
+                    })?;
                 return Ok(Received {
                     epoch,
                     event: Event::Result {
@@ -946,6 +968,7 @@ impl<'a> Client<'a> {
                         remembered: !matches!(history, ResultHistory::Untracked),
                     },
                     frame,
+                    result_payload_start: Some(payload_offset),
                 });
             }
             message_type::DHT_MONITOR_GET
@@ -991,6 +1014,7 @@ impl<'a> Client<'a> {
                     epoch,
                     event: Event::Hello { requests },
                     frame,
+                    result_payload_start: None,
                 });
             }
             _ => return Err(Error::Unsupported),
@@ -999,10 +1023,11 @@ impl<'a> Client<'a> {
             epoch,
             event,
             frame: self.retain_input(input)?,
+            result_payload_start: None,
         })
     }
     fn retain_input(&self, mut input: FrameInput<'_>) -> Result<OwnedFrame, Error> {
-        let (frame, ()) = input.try_retain(self.limits.frame_bytes, |_| Ok(()))?;
+        let frame = input.try_retain(self.limits.frame_bytes)?;
         Ok(frame)
     }
     /// Retire one original physical MQ after the host has stopped all its IO.
@@ -1058,6 +1083,7 @@ fn ignored<'a>(epoch: Epoch<'a>, reason: Ignored) -> Received<'a> {
         epoch,
         event: Event::Ignored(reason),
         frame: OwnedFrame::new(Vec::new()),
+        result_payload_start: None,
     }
 }
 fn collect_recipients<T>(mut ids: impl Iterator<Item = T> + Clone) -> Result<Vec<T>, Error> {

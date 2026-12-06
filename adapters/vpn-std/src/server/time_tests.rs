@@ -1,14 +1,11 @@
 //! Pure port fixtures use the real host activity epoch, without device access.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Focused clock-domain fixtures assert pure lifecycle and actual host admission boundaries"
-)]
 use super::*;
 use gnunet_service_runtime::clock::ClockSample;
 use gnunet_vpn::{
     Address, ClientSlot, FlowSlot, Instance, LeaseSlot, Limits as CoreLimits, PacketSlot, Phase,
-    Prefix, RequestSlot, Storage, packet,
+    Prefix, RequestSlot, Storage,
 };
+use gnunet_wire::ip as packet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 struct Adjustable {

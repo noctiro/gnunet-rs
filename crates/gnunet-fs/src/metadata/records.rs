@@ -11,6 +11,17 @@ pub enum Format {
     /// A final-NUL string in an unspecified encoding.
     CString = 3,
 }
+impl Format {
+    /// Importing the same type and payload may refine C string data to UTF-8.
+    /// The first format is retained for every other pair.
+    #[must_use]
+    pub const fn merge_duplicate(self, incoming: Self) -> Self {
+        match (self, incoming) {
+            (Self::CString, Self::Utf8) => Self::Utf8,
+            _ => self,
+        }
+    }
+}
 impl TryFrom<u32> for Format {
     type Error = EntryIssue;
     fn try_from(value: u32) -> Result<Self, EntryIssue> {
@@ -66,6 +77,11 @@ impl<'a> Item<'a> {
     /// Validate the visible text prefix as UTF8; no replacement/lossy conversion.
     pub fn utf8(self) -> Result<Option<&'a str>, core::str::Utf8Error> {
         self.text().map(core::str::from_utf8).transpose()
+    }
+    /// Length of this validated record in the uncompressed metadata body.
+    pub fn encoded_len(self) -> Result<usize, Error> {
+        self.validate()?;
+        self.wire_bytes()
     }
     pub(super) fn names(self) -> (Option<&'a [u8]>, Option<&'a [u8]>) {
         (self.plugin.map(name), self.mime.map(name))

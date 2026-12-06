@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions inspect actual unprivileged Windows event waits, canceled futures and callback-safe retirement"
-)]
 use super::*;
 use std::{
     os::windows::io::FromRawHandle,

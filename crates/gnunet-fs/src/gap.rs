@@ -15,13 +15,14 @@ mod frame_storage;
 mod group;
 /// Bounded history of actual DATASTORE service times.
 pub mod load;
+mod local;
 /// Real cover-budget claims and bounded randomized release over original IO.
 pub mod privacy;
 /// Historical scheduling policy for local outbound query plans.
 pub mod scheduling;
 pub mod storage;
 mod timing;
-use core::num::NonZeroU16;
+use core::{num::NonZeroU16, ops::Range};
 use gnunet_crypto::hash512;
 use gnunet_types::{AbsoluteTime, Error};
 /// Inline per-request official BLOCK Bloom bits, independent of result buffers.
@@ -166,6 +167,22 @@ impl Priority {
         }
     }
 }
+
+struct RequestGroup<'bytes, 'entropy> {
+    initial: group::Initial<'bytes, 'entropy>,
+    bloom_hash: Option<[u8; 64]>,
+}
+
+struct RouteRequest<'bytes, 'entropy> {
+    kind: BlockType,
+    key: &'bytes [u8; 64],
+    consumer: Consumer,
+    priority: Priority,
+    ttl_seconds: i32,
+    group: Option<RequestGroup<'bytes, 'entropy>>,
+    forwarding: Forwarding,
+}
+
 /// Caller-provided bounded reverse/local return-path slot.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PathSlot {
@@ -250,7 +267,7 @@ struct Query {
     forwards: u16,
     result_serial: u64,
     terminal: bool,
-    request_group: [u8; 64],
+    request_bloom_hash: Option<[u8; 64]>,
     forwarding: Forwarding,
     foreign: bool,
     result_source: StoredSource,
@@ -283,7 +300,8 @@ impl<'bytes> RouteSlot<'bytes> {
         }
     }
 
-    /// Allocate result bytes on admission and release them with their return paths.
+    /// Bound each result's full allocation, including local delivery headroom.
+    /// Allocate on admission and release when its return paths settle.
     #[cfg(feature = "alloc")]
     #[must_use]
     pub fn with_result_limit(bytes: usize) -> Self {
@@ -293,6 +311,11 @@ impl<'bytes> RouteSlot<'bytes> {
             result: frame_storage::Slot::limited(bytes),
             group: group::Group::empty(&mut []),
         }
+    }
+
+    fn stage_solicited(&mut self, frame: ResultFrame<'_>) -> Result<(), Error> {
+        // A local consumer can join the route while its positive is retained.
+        self.result.stage(frame, local::CLIENT_REPLY_HEADROOM)
     }
 }
 /// Explicit local resource/forwarding policy, independent of block expiration.
@@ -343,13 +366,20 @@ pub struct Selection {
 impl Selection {
     /// Admit one official D/I/UBLOCK/ANY query type and its original hash.
     pub const fn new(kind: BlockType, query: [u8; 64]) -> Result<Self, Error> {
+        match Self::check_kind(kind) {
+            Ok(()) => Ok(Self { kind, query }),
+            Err(error) => Err(error),
+        }
+    }
+
+    const fn check_kind(kind: BlockType) -> Result<(), Error> {
         if !matches!(
             kind,
             BlockType::ANY | BlockType::DBLOCK | BlockType::IBLOCK | BlockType::UBLOCK
         ) {
             return Err(Error::Unsupported);
         }
-        Ok(Self { kind, query })
+        Ok(())
     }
 
     /// Original official registry value.
@@ -358,10 +388,26 @@ impl Selection {
         self.kind
     }
 
-    const fn tracks_results(self) -> bool {
-        matches!(self.kind, BlockType::ANY | BlockType::UBLOCK)
+    const fn tracks_results(kind: BlockType) -> bool {
+        matches!(kind, BlockType::ANY | BlockType::UBLOCK)
     }
 }
+
+/// An original local GAP query and its return-path policy.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalQuery<'a> {
+    /// Checked block type and content hash.
+    pub selection: &'a Selection,
+    /// Tag used by the caller to associate results with its original request.
+    pub tag: u64,
+    /// Requested anonymity level, retained on the original return path.
+    pub anonymity: u32,
+    /// Offered forwarding priority, capped by the router's limits.
+    pub priority: u32,
+    /// Initial signed GET lifetime in seconds.
+    pub ttl_seconds: i32,
+}
+
 /// Original one-shot source job; retain its Route token through cancellation.
 #[derive(Clone, Copy, Debug)]
 pub struct Lookup<'id> {
@@ -792,7 +838,22 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
     /// Enumerate unresolved routes whose actual source terminal permits CORE
     /// forwarding. The caller chooses neighbors and bounded scheduling fairness.
     pub fn forwarding(&self) -> impl Iterator<Item = Route<'id>> + '_ {
-        self.routes.iter().enumerate().filter_map(|(slot, r)| {
+        self.forwarding_in(0..self.routes.len())
+    }
+
+    /// Find the first forwardable route strictly after `previous` in slot order.
+    ///
+    /// # Errors
+    /// Returns [`Error::StaleGeneration`] for a boundary no longer owned by
+    /// this router.
+    pub fn next_forwarding_route(&self, previous: Route<'id>) -> Result<Option<Route<'id>>, Error> {
+        let next = self.route(previous)?.slot + 1;
+        Ok(self.forwarding_in(next..self.routes.len()).next())
+    }
+
+    fn forwarding_in(&self, slots: Range<usize>) -> impl Iterator<Item = Route<'id>> + '_ {
+        slots.filter_map(|slot| {
+            let r = &self.routes[slot];
             r.record
                 .filter(|q| {
                     !q.retiring
@@ -824,8 +885,44 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
     }
     /// Enumerate positive return paths still awaiting actual consumer ownership.
     pub fn ready_returns(&self) -> impl Iterator<Item = Path<'id>> + '_ {
-        self.paths.iter().enumerate().filter_map(|(slot, p)| {
-            p.record
+        self.ready_returns_in(0..self.paths.len())
+    }
+
+    /// Find the first ready return strictly after `previous` in slot order.
+    ///
+    /// # Errors
+    /// Returns [`Error::StaleGeneration`] for a boundary no longer owned by
+    /// this router.
+    pub fn next_ready_return(&self, previous: Path<'id>) -> Result<Option<Path<'id>>, Error> {
+        let next = self.path(previous)?.slot + 1;
+        Ok(self.ready_returns_in(next..self.paths.len()).next())
+    }
+
+    /// Find a ready return in reverse slot order, strictly before `previous`.
+    /// Pass `None` to start at the end. The last returned path is still a
+    /// valid boundary after cancellation, until its slot is collected.
+    ///
+    /// # Errors
+    /// Returns [`Error::StaleGeneration`] for a boundary no longer owned by
+    /// this router.
+    pub fn previous_ready_return(
+        &self,
+        previous: Option<Path<'id>>,
+    ) -> Result<Option<Path<'id>>, Error> {
+        let end = match previous {
+            Some(path) => self.path(path)?.slot,
+            None => self.paths.len(),
+        };
+        Ok(self.ready_returns_in(0..end).next_back())
+    }
+
+    fn ready_returns_in(
+        &self,
+        slots: Range<usize>,
+    ) -> impl DoubleEndedIterator<Item = Path<'id>> + '_ {
+        slots.filter_map(|slot| {
+            self.paths[slot]
+                .record
                 .filter(|p| {
                     !p.done
                         && self.query(p.route).is_ok_and(|q| {
@@ -938,35 +1035,30 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             .ok_or(Error::Capacity)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original selection/return authority, TTL and independent reply group are explicit admission inputs"
-    )]
     fn admit(
         &mut self,
-        selection: Selection,
-        consumer: Consumer,
-        priority: Priority,
-        ttl: i32,
+        request: RouteRequest<'_, '_>,
         now: u64,
-        group: Option<group::Initial<'_, '_>>,
-        request_group: [u8; 64],
-        forwarding: Forwarding,
         commit: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Admission<'id>, Error> {
+        if self.stopping {
+            return Err(Error::Closed);
+        }
+        let RouteRequest {
+            kind,
+            key,
+            consumer,
+            priority,
+            ttl_seconds,
+            group,
+            forwarding,
+        } = request;
         let Consumer {
             target,
             forbidden,
             anonymity,
             foreign,
         } = consumer;
-        if self.stopping {
-            return Err(Error::Closed);
-        }
-        let multiple = selection.tracks_results();
-        if multiple && group.is_none() {
-            return Err(Error::NotReady);
-        }
         let old = self.routes.iter().enumerate().find_map(|(slot, r)| {
             r.record
                 .filter(|q| {
@@ -983,13 +1075,15 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                         })
                     };
                     !q.unsolicited
-                        && q.kind == selection.kind
-                        && q.key == selection.query
+                        && q.kind == kind
+                        && &q.key == key
                         && q.forwarding == forwarding
                         // A fresh local consumer can repeat a completed block.
                         // Keep the old owner and peer-loop tombstone unchanged.
                         && (!q.retiring || !matches!(target, Target::Local(_)) || same_target())
-                        && (!multiple || q.request_group == request_group && same_target())
+                        && group.as_ref().is_none_or(|group| {
+                            q.request_bloom_hash == group.bloom_hash && same_target()
+                        })
                 })
                 .map(|q| Ref {
                     slot,
@@ -1017,7 +1111,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                         .priority
                         .saturating_add(priority.forwarding)
                         .min(self.limits.max_priority);
-                    let deadline = i128::from(now) + i128::from(ttl) * 1_000_000;
+                    let deadline = i128::from(now) + i128::from(ttl_seconds) * 1_000_000;
                     if deadline > q.wire_deadline {
                         q.wire_deadline = deadline;
                         if let Some(path) = self.paths[slot].record.as_mut() {
@@ -1049,7 +1143,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let route_slot = if let Some(old) = old {
             old.slot
         } else {
-            self.vacant_route(group.as_ref().map_or(0, group::Initial::len), 0)?
+            self.vacant_route(group.as_ref().map_or(0, |group| group.initial.len()), 0)?
         };
         let route_serial = if let Some(old) = old {
             old.serial
@@ -1076,31 +1170,31 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                 .checked_sub(self.filter_heap_bytes)
                 .ok_or(Error::Overflow)?;
             let slot = &mut self.routes[route_slot];
-            if let Err(error) = slot.group.initialize(group, available) {
+            if let Err(error) = slot.group.initialize(group.initial, available) {
                 slot.group.reset();
                 return Err(error);
             }
-            true
+            Some(group.bloom_hash)
         } else {
-            false
+            None
         };
         if let Err(error) = commit() {
-            if staged_group {
+            if staged_group.is_some() {
                 self.routes[route_slot].group.reset();
             }
             return Err(error);
         }
         if old.is_none() {
             let slot = &mut self.routes[route_slot];
-            if staged_group {
+            if staged_group.is_some() {
                 self.filter_heap_bytes += slot.group.heap_bytes();
             }
             slot.record = Some(Query {
                 serial: route_serial,
-                kind: selection.kind,
-                key: selection.query,
+                kind,
+                key: *key,
                 priority: priority.forwarding.min(self.limits.max_priority),
-                wire_deadline: i128::from(now) + i128::from(ttl) * 1_000_000,
+                wire_deadline: i128::from(now) + i128::from(ttl_seconds) * 1_000_000,
                 started_us: now,
                 retain_until,
                 source: Source::Queued,
@@ -1110,7 +1204,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                 forwards: 0,
                 result_serial: 0,
                 terminal: false,
-                request_group,
+                request_bloom_hash: staged_group.flatten(),
                 forwarding,
                 foreign,
                 result_source: StoredSource::Unspecified,
@@ -1205,7 +1299,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             serial: route_serial,
         };
         let result = &mut self.routes[route_slot].result;
-        result.stage(ResultFrame::Encoded(frame))?;
+        result.stage(ResultFrame::Encoded(frame), 0)?;
         result.publish()?;
         self.routes[route_slot].record = Some(Query {
             serial: route_serial,
@@ -1222,7 +1316,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             forwards: 0,
             result_serial: 1,
             terminal: true,
-            request_group: [0; 64],
+            request_bloom_hash: None,
             forwarding: Forwarding::HOP_BY_HOP,
             foreign: false,
             result_source: StoredSource::Local(anonymity),
@@ -1274,107 +1368,55 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
     /// hop-by-hop CORE and emits no target/origin extension. Quantitative levels
     /// above 1 are refused until a real cover/mixing owner is composed.
     ///
-    /// This no-entropy convenience admits D/I; UBLOCK/ANY use start_with_seen.
-    pub fn start(
-        &mut self,
-        selection: Selection,
-        local_tag: u64,
-        anonymity: u32,
-        priority: u32,
-        ttl_seconds: i32,
-        now: u64,
-    ) -> Result<Admission<'id>, Error> {
-        if anonymity != 1 || selection.tracks_results() {
+    /// This no-entropy path admits D/I; UBLOCK/ANY use [`Self::start_with_seen`].
+    pub fn start(&mut self, query: LocalQuery<'_>, now: u64) -> Result<Admission<'id>, Error> {
+        if query.anonymity != 1 || Selection::tracks_results(query.selection.kind) {
             return Err(Error::Unsupported);
         }
-        self.admit(
-            selection,
-            Consumer::local(local_tag, anonymity),
-            Priority::unmetered(priority),
-            ttl_seconds,
-            now,
-            None,
-            [0; 64],
-            Forwarding::HOP_BY_HOP,
-            || Ok(()),
-        )
+        self.admit_local(query, now, None)
     }
+
     /// Start one original request with its actual whole-UBLOCK seen set. Entropy
     /// creates its official local Bloom group for ANY and UBLOCK. Every query
     /// retains its original anonymity level, including level zero.
-    /// Output above1 requires the matching live privacy permission,
+    /// Output above level 1 requires the matching live privacy permission,
     /// without adding an anonymity field or private RID to peer messages.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original local query policy and caller seen/entropy ports remain independent"
-    )]
     pub fn start_with_seen(
         &mut self,
-        selection: Selection,
-        local_tag: u64,
-        anonymity: u32,
-        priority: u32,
-        ttl_seconds: i32,
+        query: LocalQuery<'_>,
         now: u64,
         seen: &[[u8; 64]],
         entropy: &mut impl Entropy,
     ) -> Result<Admission<'id>, Error> {
-        let group = selection
-            .tracks_results()
-            .then_some(group::Initial::Local { seen, entropy });
+        let group = Selection::tracks_results(query.selection.kind).then_some(RequestGroup {
+            initial: group::Initial::Local { seen, entropy },
+            bloom_hash: None,
+        });
+        self.admit_local(query, now, group)
+    }
+
+    fn admit_local(
+        &mut self,
+        query: LocalQuery<'_>,
+        now: u64,
+        group: Option<RequestGroup<'_, '_>>,
+    ) -> Result<Admission<'id>, Error> {
         self.admit(
-            selection,
-            Consumer::local(local_tag, anonymity),
-            Priority::unmetered(priority),
-            ttl_seconds,
+            RouteRequest {
+                kind: query.selection.kind,
+                key: &query.selection.query,
+                consumer: Consumer::local(query.tag, query.anonymity),
+                priority: Priority::unmetered(query.priority),
+                ttl_seconds: query.ttl_seconds,
+                group,
+                forwarding: Forwarding::HOP_BY_HOP,
+            },
             now,
-            group,
-            [0; 64],
-            Forwarding::HOP_BY_HOP,
             || Ok(()),
         )
     }
 
-    /// Start forwarding after the caller has settled its direct local source
-    /// phase. A newly created route schedules no duplicate DATASTORE sweep.
-    /// A joined original retains its own queued or running source.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Uses the same original policy and entropy inputs as start_with_seen"
-    )]
-    pub fn start_forwarding_with_seen(
-        &mut self,
-        selection: Selection,
-        local_tag: u64,
-        anonymity: u32,
-        priority: u32,
-        ttl_seconds: i32,
-        now: u64,
-        seen: &[[u8; 64]],
-        entropy: &mut impl Entropy,
-    ) -> Result<Admission<'id>, Error> {
-        let original = self.start_with_seen(
-            selection,
-            local_tag,
-            anonymity,
-            priority,
-            ttl_seconds,
-            now,
-            seen,
-            entropy,
-        )?;
-        if !original.joined {
-            let route = self.route(original.route)?;
-            self.routes[route.slot]
-                .record
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .source = Source::Done;
-        }
-        Ok(original)
-    }
-
-    /// Accept-copy one complete actual neighbor GET. Missing RETURN_TO is the
+    /// Admit a complete neighbor GET. Missing RETURN_TO is the
     /// actual ingress; an explicit return-to must already be a connected neighbor.
     /// Unknown extensions are a refusal, never reinterpreted as a local origin.
     pub fn receive_get(
@@ -1455,7 +1497,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             return Err(Error::Closed);
         }
         let get = Get::decode(frame)?;
-        let selection = Selection::new(get.block_type, *get.query)?;
+        Selection::check_kind(get.block_type)?;
         if get.bitmap & !KNOWN_OPTIONS != 0 {
             return Err(Error::Unsupported);
         }
@@ -1519,30 +1561,38 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let ttl = i32::try_from(ttl - 10_000 - i64::from(random)).map_err(|_| Error::Overflow)?;
         let raw =
             (get.block_type == BlockType::UBLOCK && !get.bloom.is_empty()).then_some(get.bloom);
-        let group = if !selection.tracks_results() {
-            None
-        } else if let Some(raw) = raw {
-            Some(group::Initial::incoming(raw)?)
+        let group = if Selection::tracks_results(get.block_type) {
+            let initial = if let Some(raw) = raw {
+                group::Initial::incoming(raw)?
+            } else {
+                group::Initial::Local { seen: &[], entropy }
+            };
+            Some(RequestGroup {
+                initial,
+                bloom_hash: Some(hash512(get.bloom)),
+            })
         } else {
-            Some(group::Initial::Local { seen: &[], entropy })
+            None
         };
         let admission = self.admit(
-            selection,
-            Consumer {
-                target: Target::Peer(target),
-                forbidden: (1_u64 << ingress.slot) | (1_u64 << target.slot),
-                anonymity: 1,
-                foreign: !matches!(policy, Ingress::Loopback),
+            RouteRequest {
+                kind: get.block_type,
+                key: get.query,
+                consumer: Consumer {
+                    target: Target::Peer(target),
+                    forbidden: (1_u64 << ingress.slot) | (1_u64 << target.slot),
+                    anonymity: 1,
+                    foreign: !matches!(policy, Ingress::Loopback),
+                },
+                priority,
+                ttl_seconds: ttl,
+                group,
+                forwarding: Forwarding {
+                    replies,
+                    preferred_provider,
+                },
             },
-            priority,
-            ttl,
             now,
-            group,
-            hash512(get.bloom),
-            Forwarding {
-                replies,
-                preferred_provider,
-            },
             || {
                 if debit == 0 {
                     Ok(())
@@ -1675,9 +1725,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let key = Self::result_key(put, &digest)?;
         let state = self.preflight(route, put, &key, &digest, frame.len())?;
         if state == ResultState::Retained {
-            self.routes[route.slot]
-                .result
-                .stage(ResultFrame::Encoded(frame))?;
+            self.routes[route.slot].stage_solicited(ResultFrame::Encoded(frame))?;
             let _consumed =
                 self.commit_result(route, put.block_type, &digest, source, observed_us)?;
         }
@@ -1765,9 +1813,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         }
         let result = self.preflight(r, put, &key, &digest, size)?;
         if result == ResultState::Retained {
-            self.routes[r.slot]
-                .result
-                .stage(ResultFrame::Datastore(put))?;
+            self.routes[r.slot].stage_solicited(ResultFrame::Datastore(put))?;
             let _credit = self.commit_result(
                 r,
                 put.block_type,
@@ -1935,9 +1981,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                     .preflight(route, put, &key, &digest, frame.len())
                     .and_then(|found| {
                         if found == ResultState::Retained {
-                            self.routes[slot]
-                                .result
-                                .stage(ResultFrame::Encoded(frame))?;
+                            self.routes[slot].stage_solicited(ResultFrame::Encoded(frame))?;
                         }
                         Ok(found)
                     });
@@ -2158,25 +2202,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         };
         let neighbor = self.n(target);
         self.neighbor(neighbor)?;
-        let info = self.result_info(path)?;
-        let (level, relay, known, delayed) = match q.result_source {
-            StoredSource::Unspecified => (None, false, false, false),
-            StoredSource::Local(anonymity) => (Some(anonymity), false, true, anonymity != 0),
-            StoredSource::Peer { from, is_local } => {
-                (None, !is_local && from != target, true, true)
-            }
-        };
-        Ok(privacy::Requirement::reply(
-            self.r(ret.route),
-            path,
-            info.serial,
-            neighbor,
-            privacy::Class::new(mt::FS_PUT, info.block_type, info.bytes)?,
-            level,
-            relay,
-            known,
-            delayed,
-        ))
+        privacy::Requirement::reply(self.r(ret.route), path, neighbor, self.result_info(path)?)
     }
     /// Original absolute local residence target. A separate unadmitted policy
     /// hold may retire explicitly at this bound; it is never a wire absence.
@@ -2510,52 +2536,27 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let p = self.sending(tx)?;
         self.settle_send(p, false)
     }
-    /// Borrow an actual validated positive for a local caller. Copy/admit it to
-    /// the original consumer before commit_local; dropping this borrow does not.
-    pub fn local_result(&self, path: Path<'id>) -> Result<Option<(u64, &[u8])>, Error> {
-        let p = self.path(path)?;
-        let ret = self.paths[p.slot].record.ok_or(Error::StaleGeneration)?;
-        let q = self.query(ret.route)?;
-        let Target::Local(tag) = ret.target else {
-            return Err(Error::InvalidInput);
-        };
-        let bytes = self.routes[ret.route.slot].result.as_slice();
-        if ret.done || q.retiring || bytes.is_empty() || ret.delivered == q.result_serial {
-            return Ok(None);
-        }
-        Ok(Some((tag, bytes)))
-    }
-    /// Commit only actual local consumer ownership, independently of network IO.
-    pub fn commit_local(&mut self, path: Path<'id>) -> Result<(), Error> {
-        if self.local_result(path)?.is_none() {
-            return Err(Error::NotReady);
-        }
-        let p = self.path(path)?;
-        let route = self.paths[p.slot]
-            .record
-            .ok_or(Error::StaleGeneration)?
-            .route;
-        let q = self.query(route)?;
-        let ret = self.paths[p.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
-        ret.delivered = q.result_serial;
-        ret.done = q.terminal;
-        self.release_positive(route)
-    }
     fn release_positive(&mut self, route: Ref) -> Result<(), Error> {
         let q = self.query(route)?;
         if self.routes[route.slot].result.has_result()
-            && self.paths.iter().all(|p| {
-                p.record
-                    .is_none_or(|p| p.route != route || p.done || p.delivered == q.result_serial)
-            })
+            && self.positive_consumed(route, q.result_serial, None)
         {
-            self.routes[route.slot].result.clear();
-            self.retire_if_unused(route);
+            self.clear_positive(route);
         }
         Ok(())
+    }
+
+    fn positive_consumed(&self, route: Ref, serial: u64, delivering: Option<usize>) -> bool {
+        self.paths.iter().enumerate().all(|(slot, p)| {
+            delivering == Some(slot)
+                || p.record
+                    .is_none_or(|p| p.route != route || p.done || p.delivered == serial)
+        })
+    }
+
+    fn clear_positive(&mut self, route: Ref) {
+        self.routes[route.slot].result.clear();
+        self.retire_if_unused(route);
     }
     fn retire_if_unused(&mut self, r: Ref) {
         if self
@@ -2777,14 +2778,37 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
     pub fn collect(&mut self, route: Route<'id>, now: u64) -> Result<(), Error> {
         let r = self.route(route)?;
         let q = self.query(r)?;
-        if !q.retiring
-            || (!self.stopping && now < q.retain_until)
-            || q.source != Source::Done
-            || self.pending.is_some_and(|p| p.route == r)
-        {
+        if !self.can_collect(r, &q, now) {
             return Err(Error::WouldBlock);
         }
         self.clear_route(r)
+    }
+
+    /// Collect all eligible tombstones, returning the number released.
+    /// An unsettled source or native write keeps its original route.
+    pub fn collect_ready(&mut self, now: u64) -> Result<usize, Error> {
+        let mut collected = 0;
+        for slot in (0..self.routes.len()).rev() {
+            let Some(query) = self.routes[slot].record.as_ref() else {
+                continue;
+            };
+            let route = Ref {
+                slot,
+                serial: query.serial,
+            };
+            if self.can_collect(route, query, now) {
+                self.clear_route(route)?;
+                collected += 1;
+            }
+        }
+        Ok(collected)
+    }
+
+    fn can_collect(&self, route: Ref, query: &Query, now: u64) -> bool {
+        query.retiring
+            && (self.stopping || now >= query.retain_until)
+            && query.source == Source::Done
+            && !self.pending.is_some_and(|pending| pending.route == route)
     }
 
     fn clear_route(&mut self, r: Ref) -> Result<(), Error> {

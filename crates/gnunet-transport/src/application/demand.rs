@@ -1,4 +1,3 @@
-use super::Preference;
 use crate::{ClientId, PeerId};
 use alloc::{sync::Arc, vec::Vec};
 use gnunet_resources::{
@@ -10,6 +9,29 @@ use gnunet_types::Error;
 const RETRY_MIN: u32 = 1_000_000;
 const RETRY_MAX: u32 = 60_000_000;
 
+/// An address source's opaque continuation. Only that source interprets it.
+/// The scheduler stores it with the current demand; it carries no authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiscoveryCursor([u64; 2]);
+
+impl DiscoveryCursor {
+    /// Start a fresh source enumeration.
+    pub const START: Self = Self([0, 0]);
+
+    /// Encode a stable source position and an offset within that position.
+    /// The source defines both fields and reserves `(0, 0)` for a fresh scan.
+    #[must_use]
+    pub const fn from_position(position: u64, offset: u64) -> Self {
+        Self([position, offset])
+    }
+
+    /// Recover the fields in the originating source's coordinate system.
+    #[must_use]
+    pub const fn position(self) -> (u64, u64) {
+        (self.0[0], self.0[1])
+    }
+}
+
 /// One original address-discovery lease for a live application suggestion.
 /// A matching peer or integer alone cannot reconstruct its authority.
 #[derive(Clone, Debug)]
@@ -18,7 +40,7 @@ pub struct Discovery {
     slot: PackedSlot,
     attempt: u64,
     peer: PeerId,
-    cursor: usize,
+    cursor: DiscoveryCursor,
 }
 
 impl PartialEq for Discovery {
@@ -38,7 +60,7 @@ impl Discovery {
     /// Resume position within the source's bounded candidate enumeration.
     /// It is local scheduling metadata, not protocol correlation or authority.
     #[must_use]
-    pub const fn cursor(&self) -> usize {
+    pub const fn cursor(&self) -> DiscoveryCursor {
         self.cursor
     }
 }
@@ -48,7 +70,7 @@ enum Schedule {
     Waiting {
         due: u64,
         order: u64,
-        cursor: usize,
+        cursor: DiscoveryCursor,
         backoff: u32,
     },
     Leased {
@@ -71,7 +93,7 @@ impl Schedule {
         Self::Waiting {
             due: now,
             order,
-            cursor: 0,
+            cursor: DiscoveryCursor::START,
             backoff: RETRY_MIN,
         }
     }
@@ -99,10 +121,10 @@ impl Schedule {
         }
     }
 
-    fn complete(self, now: u64, cursor: usize, finished: bool) -> Result<Self, Error> {
+    fn complete(self, now: u64, resume: Option<DiscoveryCursor>) -> Result<Self, Error> {
         match self {
             Self::Leased { attempt, backoff } => {
-                let delay = if finished { backoff } else { RETRY_MIN };
+                let delay = if resume.is_none() { backoff } else { RETRY_MIN };
                 let due = now
                     .checked_add(u64::from(delay))
                     .filter(|&end| end != u64::MAX)
@@ -110,8 +132,8 @@ impl Schedule {
                 Ok(Self::Waiting {
                     due,
                     order: attempt,
-                    cursor: if finished { 0 } else { cursor },
-                    backoff: if finished {
+                    cursor: resume.unwrap_or(DiscoveryCursor::START),
+                    backoff: if resume.is_none() {
                         (backoff * 2).min(RETRY_MAX)
                     } else {
                         backoff
@@ -130,13 +152,13 @@ impl Schedule {
 struct Request {
     // Checked against the owning Engine before indexing the physical MQ.
     owner: u64,
-    preference: Preference,
+    peer: PeerId,
     schedule: Schedule,
 }
 
 impl Request {
     fn key(&self) -> (PeerId, u64) {
-        (self.preference.peer, self.owner)
+        (self.peer, self.owner)
     }
 
     fn deadline(&self) -> Option<(u64, u64)> {
@@ -147,7 +169,7 @@ impl Request {
     }
 
     fn holds(&self, id: &Discovery) -> bool {
-        self.preference.peer == id.peer && self.schedule.holds(id.attempt)
+        self.peer == id.peer && self.schedule.holds(id.attempt)
     }
 }
 
@@ -180,12 +202,12 @@ impl Demands {
     pub(crate) fn add(
         &mut self,
         owner: &ClientId,
-        preference: Preference,
+        peer: PeerId,
         now: u64,
         connected: bool,
     ) -> Result<(), Error> {
         let owner = owner.serial_in(&self.instance).ok_or(Error::Stale)?;
-        let rank = match self.search(owner, preference.peer) {
+        let rank = match self.search(owner, peer) {
             Ok(_) => return Err(Error::Conflict),
             Err(rank) => rank,
         };
@@ -202,7 +224,7 @@ impl Demands {
         try_reserve_bounded(&mut self.by_peer, limit, 1)?;
         entry.insert(Request {
             owner,
-            preference,
+            peer,
             schedule: if connected {
                 Schedule::Connected { order }
             } else {
@@ -210,7 +232,6 @@ impl Demands {
             },
         });
         self.by_peer.insert(rank, slot);
-        self.deadlines.attach(slot);
         self.deadlines
             .update(&self.requests, slot, Request::deadline);
         self.serial = order;
@@ -258,17 +279,11 @@ impl Demands {
     }
 
     pub(crate) fn peer_connection_changed(&mut self, peer: PeerId, now: u64, connected: bool) {
-        let first = self.by_peer.partition_point(|&slot| {
-            self.requests
-                .get(slot)
-                .is_some_and(|r| r.preference.peer < peer)
-        });
+        let first = self
+            .by_peer
+            .partition_point(|&slot| self.requests.get(slot).is_some_and(|r| r.peer < peer));
         for &slot in &self.by_peer[first..] {
-            let Some(request) = self
-                .requests
-                .get_mut(slot)
-                .filter(|r| r.preference.peer == peer)
-            else {
+            let Some(request) = self.requests.get_mut(slot).filter(|r| r.peer == peer) else {
                 break;
             };
             request.schedule = request.schedule.connection_changed(now, connected);
@@ -302,7 +317,7 @@ impl Demands {
             instance: self.instance.clone(),
             slot,
             attempt,
-            peer: request.preference.peer,
+            peer: request.peer,
             cursor,
         };
         request.schedule = Schedule::Leased { attempt, backoff };
@@ -316,8 +331,7 @@ impl Demands {
         &mut self,
         id: &Discovery,
         now: u64,
-        cursor: usize,
-        finished: bool,
+        resume: Option<DiscoveryCursor>,
     ) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.instance, &id.instance) {
             return Err(Error::Stale);
@@ -327,7 +341,7 @@ impl Demands {
             .get_mut(id.slot)
             .filter(|r| r.holds(id))
             .ok_or(Error::Stale)?;
-        request.schedule = request.schedule.complete(now, cursor, finished)?;
+        request.schedule = request.schedule.complete(now, resume)?;
         self.deadlines
             .update(&self.requests, id.slot, Request::deadline);
         Ok(())

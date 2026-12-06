@@ -1,21 +1,21 @@
-//! Focused recursive extraction over actual encrypted repository blocks.
-//! No FS fixture or service is running; a missing endpoint detects cache/inline misses.
+//! Recursive extraction over authenticated blocks and private native lookups.
+//! A missing endpoint detects unexpected cache or inline misses.
 #![cfg(all(any(unix, windows), feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible extraction tests assert real authenticated output and parent completion boundaries"
-)]
 use gnunet_fs::{
-    Content,
-    content::EncodedNode,
+    Content, Namespace, Uri,
+    content::{BLOCK_BYTES, EncodedNode},
     directory as dir,
     metadata::{self as md, Compression, Format, Item},
 };
 use gnunet_fs_codec::Compressor;
 use gnunet_fs_host::{
-    BlockSink, Buffers, Control, Insert, Limits, OWNER_MARKER_NAME, OutputDir, Repository,
+    BlockSink, Buffers, Control, IncompleteOutput, Insert, Limits, OWNER_MARKER_NAME, OutputDir,
+    Repository,
     ipc::EndpointSource,
-    network::{DownloadOptions, tree_download::TreeDownloadOptions},
+    network::{
+        DownloadContent, DownloadOptions, DownloadRequest, range,
+        tree_download::{IndexedDestination, TreeDownloadOptions},
+    },
 };
 use gnunet_types::AbsoluteTime;
 use std::{
@@ -24,7 +24,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
+#[path = "support/local_peer.rs"]
+mod local_peer;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct Temporary(PathBuf);
 impl Temporary {
@@ -90,17 +92,27 @@ fn entry_metadata(name: &[u8], directory: bool, hint: Option<&[u8]>) -> TestResu
         items.push(dir::MIME_ITEM);
     }
     if let Some(data) = hint {
-        items.push(Item {
-            kind: 174,
-            format: Format::Binary,
-            data,
-            plugin: None,
-            mime: None,
-        });
+        items.push(full_data(data));
     }
     metadata(&items)
 }
+fn full_data(data: &[u8]) -> Item<'_> {
+    Item {
+        kind: 174,
+        format: Format::Binary,
+        data,
+        plugin: None,
+        mime: None,
+    }
+}
 fn directory_bytes(entries: &[(Content, Vec<u8>)]) -> TestResult<Vec<u8>> {
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(content, metadata)| (content.uri(), metadata.as_slice()))
+        .collect();
+    directory_with_uris(&entries)
+}
+fn directory_with_uris(entries: &[(Uri<'_>, &[u8])]) -> TestResult<Vec<u8>> {
     let root_bytes = metadata(&[dir::MIME_ITEM])?;
     let root = dir::PreparedMetadata::validate(
         &root_bytes,
@@ -110,21 +122,17 @@ fn directory_bytes(entries: &[(Content, Vec<u8>)]) -> TestResult<Vec<u8>> {
     )?;
     let mut prefixes: Vec<_> = entries
         .iter()
-        .map(|(content, _)| Ok(vec![0; dir::PreparedEntry::prefix_bytes(content.uri())?]))
+        .map(|(uri, _)| Ok(vec![0; dir::PreparedEntry::prefix_bytes(*uri)?]))
         .collect::<Result<_, dir::Error>>()?;
     let mut records = Vec::new();
-    for ((content, bytes), prefix) in entries.iter().zip(&mut prefixes) {
+    for ((uri, bytes), prefix) in entries.iter().zip(&mut prefixes) {
         let metadata = dir::PreparedMetadata::validate(
             bytes,
             &mut [],
             &mut md::NoCodec,
             md::Limits::default(),
         )?;
-        records.push(dir::PreparedEntry::prepare(
-            content.uri(),
-            metadata,
-            prefix,
-        )?);
+        records.push(dir::PreparedEntry::prepare(*uri, metadata, prefix)?);
     }
     let mut placements = vec![dir::Placement::default(); records.len()];
     let plan = dir::plan(
@@ -153,6 +161,247 @@ impl BlockSink for Discard {
     fn insert_block(&mut self, _node: EncodedNode<'_>) -> gnunet_fs_host::Result<Insert> {
         Ok(Insert::Created(gnunet_fs_host::Retention::Volatile))
     }
+}
+
+#[test]
+fn indexed_recursion_reuses_complete_indices_at_official_paths() -> TestResult {
+    let temporary = Temporary::new()?;
+    let mut buffers = Buffers::new();
+    let data = b"authenticated nested file bytes";
+    let file = publish(&mut buffers, data, &mut Discard)?;
+    let nested_bytes =
+        directory_bytes(&[(file, entry_metadata(b"file.bin\0", false, Some(data))?)])?;
+    let nested = publish(&mut buffers, &nested_bytes, &mut Discard)?;
+    // Force a multi-block index while keeping the actual extraction small.
+    let padding = vec![0; gnunet_fs::content::BLOCK_BYTES / 2];
+    let root_bytes = directory_bytes(&[
+        (nested, entry_metadata(b"nested/\0", true, Some(&padding))?),
+        (
+            nested,
+            entry_metadata(b"already.gnd\0", true, Some(&padding))?,
+        ),
+        (
+            nested,
+            entry_metadata(b"marked.gnd/\0", true, Some(&padding))?,
+        ),
+    ])?;
+    assert!(root_bytes.len() > gnunet_fs::content::BLOCK_BYTES);
+    let root = publish(&mut buffers, &root_bytes, &mut Discard)?;
+    runtime()?.block_on(async {
+        for (index, extraction) in [("outer.gnd", "outer"), ("inner/.gnd", "inner")] {
+            let extraction = temporary.0.join(extraction);
+            let index = temporary.0.join(index);
+            fs::create_dir(&extraction)?;
+            fs::write(&index, &root_bytes)?;
+            for name in ["nested", "already", "marked.gnd"] {
+                fs::write(extraction.join(format!("{name}.gnd")), &nested_bytes)?;
+            }
+            let destination =
+                IndexedDestination::for_path(&index)?.ok_or("expected indexed destination")?;
+            let source = EndpointSource::unix(temporary.0.join("no-fs-service.sock"));
+            let policy = options(&source)?;
+            let done = timeout(
+                Duration::from_secs(3),
+                OutputDir::download_tree_indexed_resumable(
+                    &destination,
+                    DownloadRequest::new(source, root, policy),
+                    &mut buffers,
+                    IncompleteOutput::Keep,
+                    |_| Control::Continue,
+                ),
+            )
+            .await??;
+            assert_eq!(done.progress.directories_verified, 4);
+            assert_eq!(done.progress.files_committed, 3);
+            assert_eq!(fs::read(&index)?, root_bytes);
+            for name in ["nested", "already", "marked.gnd"] {
+                assert_eq!(
+                    fs::read(extraction.join(format!("{name}.gnd")))?,
+                    nested_bytes
+                );
+                assert_eq!(fs::read(extraction.join(name).join("file.bin"))?, data);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn indexed_recursion_refuses_a_file_that_collides_with_a_child_index() -> TestResult {
+    let temporary = Temporary::new()?;
+    let mut buffers = Buffers::new();
+    let index = temporary.0.join("tree.gnd");
+    let nested = publish(&mut buffers, &directory_bytes(&[])?, &mut Discard)?;
+    let data = b"a file must not take the child directory index name";
+    let file = publish(&mut buffers, data, &mut Discard)?;
+    let root_bytes = directory_bytes(&[
+        (nested, entry_metadata(b"nested/\0", true, None)?),
+        (file, entry_metadata(b"nested.gnd\0", false, Some(data))?),
+    ])?;
+    let root = publish(&mut buffers, &root_bytes, &mut Discard)?;
+    fs::write(&index, &root_bytes)?;
+    runtime()?.block_on(async {
+        let destination =
+            IndexedDestination::for_path(&index)?.ok_or("expected indexed destination")?;
+        let source = EndpointSource::unix(temporary.0.join("no-fs-service.sock"));
+        let policy = options(&source)?;
+        let failure = timeout(
+            Duration::from_secs(3),
+            OutputDir::download_tree_indexed_resumable(
+                &destination,
+                DownloadRequest::new(source, root, policy),
+                &mut buffers,
+                IncompleteOutput::Keep,
+                |_| Control::Continue,
+            ),
+        )
+        .await?
+        .err()
+        .ok_or("conflicting child index was accepted")?;
+        assert!(
+            std::iter::successors(Some(&failure as &dyn std::error::Error), |error| error
+                .source(),)
+            .filter_map(|error| error.downcast_ref::<io::Error>())
+            .any(|error| error.kind() == io::ErrorKind::AlreadyExists),
+            "{failure:?}"
+        );
+        assert_eq!(fs::read(&index)?, root_bytes);
+        assert!(!temporary.0.join("tree/nested.gnd").exists());
+        assert!(!temporary.0.join("tree/nested").exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn indexed_recursion_names_members_from_metadata_and_canonical_uri() -> TestResult {
+    fn text(kind: u32, data: &[u8]) -> Item<'_> {
+        Item {
+            kind,
+            format: Format::CString,
+            data,
+            plugin: None,
+            mime: None,
+        }
+    }
+    fn hint(data: &[u8]) -> Item<'_> {
+        Item {
+            format: Format::Binary,
+            ..text(174, data)
+        }
+    }
+
+    let temporary = Temporary::new()?;
+    let mut buffers = Buffers::new();
+    let index = temporary.0.join("tree.gnd");
+    let extracted = temporary.0.join("tree");
+    let titled_bytes = b"title";
+    let only_mime_bytes = b"mime";
+    let only_uri_bytes = b"URI";
+    let titled = publish(&mut buffers, titled_bytes, &mut Discard)?;
+    let only_mime = publish(&mut buffers, only_mime_bytes, &mut Discard)?;
+    let only_uri = publish(&mut buffers, only_uri_bytes, &mut Discard)?;
+    let nested_bytes = directory_bytes(&[])?;
+    let nested = publish(&mut buffers, &nested_bytes, &mut Discard)?;
+    let root_bytes = directory_bytes(&[
+        (
+            titled,
+            metadata(&[
+                text(46, b"Longer description has lower priority\0"),
+                text(4, b"Short\0"),
+                text(4, b"Selected title\0"),
+                text(1, b"image/jpeg\0"),
+                hint(titled_bytes),
+            ])?,
+        ),
+        (
+            only_mime,
+            metadata(&[text(1, b"application/pdf\0"), hint(only_mime_bytes)])?,
+        ),
+        (
+            only_uri,
+            metadata(&[text(1, b"Application/PDF\0"), hint(only_uri_bytes)])?,
+        ),
+        (nested, metadata(&[dir::MIME_ITEM, hint(&nested_bytes)])?),
+    ])?;
+    let body = |content: Content| -> TestResult<String> {
+        let uri = content.uri();
+        let mut bytes = vec![0; uri.encoded_len()?];
+        uri.encode(&mut bytes)?;
+        Ok(String::from_utf8(bytes)?
+            .strip_prefix("gnunet://fs/chk/")
+            .ok_or("expected CHK URI")?
+            .to_owned())
+    };
+    let root = publish(&mut buffers, &root_bytes, &mut Discard)?;
+    fs::write(&index, &root_bytes)?;
+    let invalid_index = temporary.0.join("invalid.gnd");
+    let invalid_bytes = directory_bytes(&[(
+        titled,
+        metadata(&[text(4, b"nested/output\0"), hint(titled_bytes)])?,
+    )])?;
+    let invalid_root = publish(&mut buffers, &invalid_bytes, &mut Discard)?;
+    fs::write(&invalid_index, &invalid_bytes)?;
+    runtime()?.block_on(async {
+        let destination =
+            IndexedDestination::for_path(&index)?.ok_or("expected indexed destination")?;
+        let source = EndpointSource::unix(temporary.0.join("no-fs-service.sock"));
+        let policy = options(&source)?;
+        let done = timeout(
+            Duration::from_secs(3),
+            OutputDir::download_tree_indexed_resumable(
+                &destination,
+                DownloadRequest::new(source, root, policy),
+                &mut buffers,
+                IncompleteOutput::Keep,
+                |_| Control::Continue,
+            ),
+        )
+        .await??;
+        assert_eq!(done.progress.directories_verified, 2);
+        assert_eq!(done.progress.files_committed, 3);
+        assert_eq!(
+            fs::read(extracted.join("Selected title.jpg"))?,
+            titled_bytes
+        );
+        assert_eq!(
+            fs::read(extracted.join(format!("{}.pdf", body(only_mime)?)))?,
+            only_mime_bytes
+        );
+        assert_eq!(fs::read(extracted.join(body(only_uri)?))?, only_uri_bytes);
+        let nested = body(nested)?;
+        assert_eq!(
+            fs::read(extracted.join(format!("{nested}.gnd")))?,
+            nested_bytes
+        );
+        assert!(extracted.join(nested).is_dir());
+
+        let invalid_destination =
+            IndexedDestination::for_path(&invalid_index)?.ok_or("expected indexed destination")?;
+        let source = EndpointSource::unix(temporary.0.join("no-fs-service.sock"));
+        let policy = options(&source)?;
+        let failure = OutputDir::download_tree_indexed_resumable(
+            &invalid_destination,
+            DownloadRequest::new(source, invalid_root, policy),
+            &mut buffers,
+            IncompleteOutput::Delete,
+            |_| Control::Continue,
+        )
+        .await
+        .err()
+        .ok_or("suggested metadata path was accepted")?;
+        assert_eq!(failure.progress.files_committed, 0);
+        assert!(
+            std::iter::successors(Some(failure.as_ref() as &dyn std::error::Error), |error| {
+                error.source()
+            },)
+            .filter_map(|error| error.downcast_ref::<io::Error>())
+            .any(|error| error.kind() == io::ErrorKind::InvalidInput),
+            "{failure:?}"
+        );
+        assert!(!temporary.0.join("invalid/nested").exists());
+        assert_eq!(fs::read(&invalid_index)?, invalid_bytes);
+        Ok(())
+    })
 }
 
 #[cfg(unix)]
@@ -231,8 +480,8 @@ fn recursive_files_overlap_without_occupying_other_admitted_destinations() -> Te
         let listener = UnixListener::bind(&socket)?;
         let source = EndpointSource::unix(socket.clone());
         let mut policy = options(&source)?;
-        policy.file_parallelism = NonZeroU32::MIN.saturating_add(2);
-        policy.transfer.request_parallelism = policy.file_parallelism;
+        policy.limits.file_parallelism = NonZeroU32::MIN.saturating_add(2);
+        policy.transfer.request_parallelism = policy.limits.file_parallelism;
         let server = async {
             let (mut directory, _) = listener.accept().await?;
             assert_eq!(query(&mut directory).await?, root.query);
@@ -265,9 +514,13 @@ fn recursive_files_overlap_without_occupying_other_admitted_destinations() -> Te
             }
             Ok::<_, Box<dyn std::error::Error>>(())
         };
-        let work = output.download_tree("tree", source, root, &mut buffers, None, policy, |_| {
-            Control::Continue
-        });
+        let work = output.download_tree(
+            "tree",
+            DownloadRequest::new(source, root, policy),
+            &mut buffers,
+            None,
+            |_| Control::Continue,
+        );
         let (finished, served) =
             timeout(Duration::from_secs(3), async { tokio::join!(work, server) }).await?;
         served?;
@@ -287,10 +540,11 @@ fn recursive_files_overlap_without_occupying_other_admitted_destinations() -> Te
                     .as_encoded_bytes()
                     .starts_with(b".gnunet-fs-"))
         );
-        // Reopen the tree, authenticate the directories again and reuse completed files.
+        // Reopen without a transfer deadline, reauthenticate directories and reuse completed files.
         let source = EndpointSource::unix(socket);
         let mut resume = options(&source)?;
-        resume.file_parallelism = policy.file_parallelism;
+        resume.transfer.deadline = AbsoluteTime::NEVER;
+        resume.limits.file_parallelism = policy.limits.file_parallelism;
         let server = async {
             let mut directories = vec![root, left, right];
             while !directories.is_empty() {
@@ -306,10 +560,8 @@ fn recursive_files_overlap_without_occupying_other_admitted_destinations() -> Te
         };
         let work = output.download_tree_resumable(
             "tree",
-            source,
-            root,
+            DownloadRequest::new(source, root, resume),
             &mut buffers,
-            resume,
             gnunet_fs_host::IncompleteOutput::Keep,
             |_| Control::Continue,
         );
@@ -354,7 +606,8 @@ fn cached_multi_path_content_and_official_directory_names_accept_verified_inline
             entry_metadata(b"inline.bin\0", false, Some(inline_bytes))?,
         ),
     ])?;
-    let root = publish(&mut buffers, &root_bytes, &mut cache)?;
+    let root = publish(&mut buffers, &root_bytes, &mut Discard)?;
+    let root_hint = DownloadContent::from_metadata(root, [full_data(&root_bytes)]);
     let mut output = OutputDir::open(&temporary.0)?;
     runtime()?.block_on(async {
         let source = EndpointSource::unix(temporary.0.join("no-fs-service.sock"));
@@ -363,11 +616,9 @@ fn cached_multi_path_content_and_official_directory_names_accept_verified_inline
             Duration::from_secs(3),
             output.download_tree(
                 "tree",
-                source,
-                root,
+                DownloadRequest::new(source, root_hint, policy),
                 &mut buffers,
                 Some(&mut cache),
-                policy,
                 |_| Control::Continue,
             ),
         )
@@ -395,18 +646,17 @@ fn cached_multi_path_content_and_official_directory_names_accept_verified_inline
 
         // A full optional-hint budget must leave the same tree retrievable.
         assert_eq!(publish(&mut buffers, inline_bytes, &mut cache)?, inline);
+        assert_eq!(publish(&mut buffers, &root_bytes, &mut cache)?, root);
         let source = EndpointSource::unix(temporary.0.join("no-fs-service.sock"));
         let mut policy = options(&source)?;
-        policy.max_total_inline_bytes = 0;
+        policy.limits.max_total_inline_bytes = 0;
         let cached = timeout(
             Duration::from_secs(3),
             output.download_tree(
                 "cache-only-tree",
-                source,
-                root,
+                DownloadRequest::new(source, root, policy),
                 &mut buffers,
                 Some(&mut cache),
-                policy,
                 |_| Control::Continue,
             ),
         )
@@ -417,6 +667,232 @@ fn cached_multi_path_content_and_official_directory_names_accept_verified_inline
             inline_bytes
         );
         Ok::<_, Box<dyn std::error::Error>>(())
+    })
+}
+
+#[test]
+fn whole_file_and_selected_range_authenticate_inline_content_before_delivery() -> TestResult {
+    let temporary = Temporary::new()?;
+    let source = || EndpointSource::unix(temporary.0.join("no-fs-service.sock"));
+    let mut cache = Repository::open(temporary.0.join("cache"))?;
+    let mut buffers = Buffers::new();
+    let mut plaintext = vec![0x11; BLOCK_BYTES];
+    plaintext.extend([0x22; 17]);
+    let content = publish(&mut buffers, &plaintext, &mut Discard)?;
+    let input = DownloadContent::from_metadata(content, [full_data(&plaintext)]);
+    let mut bad_bytes = plaintext.clone();
+    bad_bytes[0] ^= 1;
+    let bogus = DownloadContent::from_metadata(content, [full_data(&bad_bytes)]);
+
+    runtime()?.block_on(async {
+        let download = options(&source())?.transfer;
+        let mut output = Vec::new();
+        let whole = buffers
+            .download(
+                DownloadRequest::new(source(), input, download),
+                &mut output,
+                None,
+                |_| Control::Continue,
+            )
+            .await?;
+        assert_eq!(output, plaintext);
+        assert_eq!(whole.progress.blocks, 3);
+
+        let options = range::Options {
+            download,
+            native_deadline: Instant::now() + Duration::from_secs(2),
+        };
+        let start = BLOCK_BYTES as u64 + 3;
+        let selection = start..start + 7;
+        let mut rejected = Vec::new();
+        let refusal = buffers
+            .download_range(
+                DownloadRequest::new(
+                    source(),
+                    &range::Request::new(bogus, selection.clone()),
+                    range::Options {
+                        native_deadline: Instant::now() + Duration::from_millis(30),
+                        ..options
+                    },
+                ),
+                &mut rejected,
+                None,
+                |_| Control::Continue,
+            )
+            .await;
+        assert!(refusal.is_err());
+        assert!(rejected.is_empty());
+        for input in [input, bogus] {
+            let mut output = Vec::new();
+            let read = buffers
+                .download_range(
+                    DownloadRequest::new(
+                        source(),
+                        &range::Request::new(input, selection.clone()),
+                        options,
+                    ),
+                    &mut output,
+                    Some(&mut cache),
+                    |_| Control::Continue,
+                )
+                .await?;
+            // Corruption is outside the requested range: it still invalidates
+            // the inline hint, so this second run must use the original cache.
+            assert_eq!(output, [0x22; 7]);
+            assert_eq!(read.authenticated.blocks, 2);
+            assert!(matches!(read.completion, range::Completion::Verified(proof)
+                if proof.range() == selection));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn recursive_sks_uses_inline_content_and_resumes_from_the_original_signed_selection() -> TestResult
+{
+    use gnunet_crypto::{EddsaPublicKey, gns::EdkeySecret};
+    use gnunet_fs::ublock;
+    use gnunet_fs_host::durable::{Disposition, Task, TaskControl, store};
+    use gnunet_wire::official::fs::{
+        BlockType, ClientPut, Request, Response, SEARCH_LOOPBACK_ONLY,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve(listener: &local_peer::Listener, query: [u8; 64], wire: &[u8]) -> TestResult {
+        let (mut stream, _) = listener.accept().await?;
+        let size = stream.read_u16().await?;
+        let mut frame = vec![0; usize::from(size)];
+        frame
+            .get_mut(..2)
+            .ok_or("short FS frame")?
+            .copy_from_slice(&size.to_be_bytes());
+        stream.read_exact(&mut frame[2..]).await?;
+        assert!(matches!(Request::decode(&frame)?, Request::Search(request)
+            if request.query == query && request.block_type == BlockType::UBLOCK
+                && request.options == SEARCH_LOOPBACK_ONLY));
+        let response = Response::Put(ClientPut {
+            block_type: BlockType::UBLOCK,
+            expiration: AbsoluteTime::NEVER,
+            last_transmission: AbsoluteTime::UNIX_EPOCH,
+            num_transmissions: 0,
+            respect_offered: 0,
+            block: wire,
+        });
+        let mut reply = vec![0; response.encoded_len()?];
+        response.encode(&mut reply)?;
+        stream.write_all(&reply).await?;
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        Ok(())
+    }
+
+    let temporary = local_peer::Temporary::new()?;
+    let mut buffers = Buffers::new();
+    let mut cache = Repository::open(temporary.0.join("cache"))?;
+    let plaintext = b"the selected namespace advertisement is the only source";
+    let content = publish(&mut buffers, plaintext, &mut Discard)?;
+    let key = EdkeySecret::from_seed([0x6e; 32]);
+    let label = b"download";
+    let namespace = Namespace::new(EddsaPublicKey::from_bytes(key.public_key()), label)?;
+    let member = entry_metadata(b"owned-name.bin\0", false, None)?;
+    let directory = directory_with_uris(&[(Uri::Namespace(namespace), &member)])?;
+    let root = publish(&mut buffers, &directory, &mut cache)?;
+    let mut immediate_cache = Repository::open(temporary.0.join("immediate-cache"))?;
+    assert_eq!(
+        publish(&mut buffers, &directory, &mut immediate_cache)?,
+        root
+    );
+    let mut order = [0];
+    let mut scratch = [0; 512];
+    let items = [full_data(plaintext)];
+    let metadata = md::plan_uncompressed(
+        &items,
+        &mut order,
+        &mut scratch,
+        md::Limits::default(),
+        md::Options::default(),
+    )?;
+    let publisher = ublock::Publisher::namespace(&key, label, ublock::Limits::default())?;
+    let query = *publisher.context().query();
+    let mut wire = [0; 4096];
+    let advertisement = publisher.seal(b"", content.uri(), Some(&metadata), &mut wire)?;
+    let wire = advertisement.bytes();
+    let mut output = OutputDir::open(&temporary.0)?;
+
+    runtime()?.block_on(async {
+        let socket = temporary.0.join("fs.sock");
+        let listener = local_peer::Listener::bind(&socket).await?;
+        let source = || EndpointSource::unix(socket.clone());
+        let mut policy = options(&source())?;
+        policy.limits.max_total_inline_bytes = plaintext.len();
+        let immediate = output.download_tree(
+            "immediate",
+            DownloadRequest::new(source(), root, policy),
+            &mut buffers,
+            Some(&mut immediate_cache),
+            |_| Control::Continue,
+        );
+        let (done, served) = timeout(Duration::from_secs(3), async {
+            tokio::join!(immediate, serve(&listener, query, wire))
+        })
+        .await?;
+        served?;
+        assert_eq!(done?.progress.files_committed, 1);
+        assert_eq!(
+            fs::read(temporary.0.join("immediate/owned-name.bin"))?,
+            plaintext
+        );
+
+        // Pause after the namespace selection record is durable, before any
+        // child output. The root is the only object preloaded in the cache.
+        let task_path = temporary.0.join("task");
+        let limits = store::Limits::default();
+        let mut task = Task::create(
+            &task_path,
+            &mut output,
+            "durable",
+            root.uri(),
+            policy,
+            limits,
+        )?;
+        let mut after_root = None;
+        let first = task.run(
+            source(),
+            &mut buffers,
+            &mut cache,
+            options(&source())?.transfer.deadline,
+            |progress| {
+                if progress.output.directories_verified == 1
+                    && progress.state_records > *after_root.get_or_insert(progress.state_records)
+                {
+                    TaskControl::Pause
+                } else {
+                    TaskControl::Continue
+                }
+            },
+        );
+        let (paused, served) = timeout(Duration::from_secs(3), async {
+            tokio::join!(first, serve(&listener, query, wire))
+        })
+        .await?;
+        served?;
+        assert_eq!(paused?.disposition, Disposition::Paused);
+        let file = temporary.0.join("durable/owned-name.bin");
+        assert!(!file.exists());
+        drop(task);
+        drop(listener);
+
+        let mut task = Task::open(task_path, limits)?;
+        task.attach(&mut output)?;
+        let offline = EndpointSource::unix(temporary.0.join("no-service.sock"));
+        let deadline = options(&offline)?.transfer.deadline;
+        let finished = task
+            .run(offline, &mut buffers, &mut cache, deadline, |_| {
+                TaskControl::Continue
+            })
+            .await?;
+        assert_eq!(finished.disposition, Disposition::Complete);
+        assert_eq!(fs::read(file)?, plaintext);
+        Ok(())
     })
 }
 
@@ -443,11 +919,9 @@ fn authenticated_directory_with_invalid_late_record_never_publishes_queued_child
             Duration::from_secs(3),
             output.download_tree(
                 "tree",
-                source,
-                root,
+                DownloadRequest::new(source, root, policy),
                 &mut buffers,
                 Some(&mut cache),
-                policy,
                 |_| Control::Continue,
             ),
         )
@@ -489,18 +963,17 @@ fn cancellation_preserves_independent_temporary_cleanup_failure() -> TestResult 
     let tree = temporary.0.join("tree");
     runtime()?.block_on(async {
         let source = EndpointSource::unix(temporary.0.join("no-fs-service.sock"));
-        let policy = options(&source)?;
+        let mut policy = options(&source)?;
+        policy.transfer.deadline = AbsoluteTime::NEVER;
         let mut foreign_path = None;
         let mut fixture_error = None;
         let failed = timeout(
             Duration::from_secs(3),
             output.download_tree(
                 "tree",
-                source,
-                root,
+                DownloadRequest::new(source, root, policy),
                 &mut buffers,
                 Some(&mut cache),
-                policy,
                 |_| {
                     if foreign_path.is_none()
                         && let Ok(entries) = fs::read_dir(&tree)
@@ -567,15 +1040,14 @@ async fn expired_enclosing_transfer_refuses_tree_before_creating_output() -> Tes
     let mut output = OutputDir::open(&temporary.0)?;
     let source = EndpointSource::unix(temporary.0.join("unused.sock"));
     let mut policy = options(&source)?;
+    policy.transfer.deadline = AbsoluteTime::NEVER;
     policy.transfer.native_deadline = Some(tokio::time::Instant::now());
     let error = output
         .download_tree(
             "expired",
-            source,
-            root,
+            DownloadRequest::new(source, root, policy),
             &mut buffers,
             Some(&mut cache),
-            policy,
             |_| Control::Continue,
         )
         .await

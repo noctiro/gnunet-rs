@@ -60,6 +60,3 @@ response expiry plus grace as a separate ceiling. Repeated cancellation cannot
 renew either target. No suffix moves to another connection. Local Unknown means
 a lease may exist. Loss settles old operations without replay. New connections
 serve only explicit new intents. Drop closes original I/O.
-
-Native device and official peer qualification follow
-[implementation status](../../IMPLEMENTATION_STATUS.md).

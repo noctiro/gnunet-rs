@@ -6,7 +6,7 @@ mod clients;
 mod drive;
 mod timers;
 
-use self::clients::Sessions;
+use self::clients::{ControlListeners, Sessions};
 use crate::{
     framed,
     listeners::ManagedListeners,
@@ -21,7 +21,14 @@ use gnunet_arm_service_core::{
     TimerAction, TimerEffect, TimerId,
 };
 use gnunet_resources::{try_reserve_bounded_deque, validate_array_capacity};
-use gnunet_service_runtime::{BoundListeners, accepted::AcceptState, service::ServiceOptions};
+#[cfg(feature = "service")]
+use gnunet_service_runtime::LocalListenerAccess;
+use gnunet_service_runtime::{
+    BoundListeners,
+    acl::AccessPolicy,
+    credentials::UnixAccess,
+    framing::{HEADER_LEN, MAX_MESSAGE_SIZE},
+};
 use std::{
     collections::VecDeque,
     fmt,
@@ -132,10 +139,10 @@ impl Default for Limits {
         Self {
             clients: 32,
             services: 256,
-            frame_bytes: 65535,
-            tx_bytes: 262140,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            tx_bytes: 4 * MAX_MESSAGE_SIZE,
             tx_frames: 1025,
-            io_slice: 65535,
+            io_slice: MAX_MESSAGE_SIZE,
             settlement_budget: 64,
             diagnostics: 64,
             process: ProcessLimits::default(),
@@ -214,46 +221,101 @@ struct Child<'scope> {
     control: process::Control,
     service: usize,
 }
-#[derive(Clone, Copy)]
 enum Native<'scope> {
     Spawn {
         ticket: NativeTicket<'scope>,
         child: ChildId<'scope>,
         service: ServiceId<'scope>,
         pipe: bool,
+        stage: SpawnStage,
     },
     Term {
         ticket: NativeTicket<'scope>,
         child: ChildId<'scope>,
+        attempted: bool,
     },
+}
+enum SpawnStage {
+    Preparing {
+        #[cfg(windows)]
+        account: Option<process::AccountPreparation>,
+    },
+    Acknowledging(SpawnOutcome),
+}
+impl<'scope> From<NativeEffect<'_, 'scope>> for Native<'scope> {
+    fn from(effect: NativeEffect<'_, 'scope>) -> Self {
+        match effect {
+            NativeEffect::Spawn {
+                ticket,
+                child,
+                service,
+                pipe_control,
+                ..
+            } => Self::Spawn {
+                ticket,
+                child,
+                service,
+                pipe: pipe_control,
+                stage: SpawnStage::Preparing {
+                    #[cfg(windows)]
+                    account: None,
+                },
+            },
+            NativeEffect::Term { ticket, child } => Self::Term {
+                ticket,
+                child,
+                attempted: false,
+            },
+        }
+    }
+}
+struct ChildCompletion {
+    event: Reaped,
+    usage: Option<process::ResourceUsage>,
 }
 struct Timer<'scope> {
     id: TimerId<'scope>,
     at_utc: u64,
     sleep: Option<Pin<Box<Sleep>>>,
 }
+/// Control socket policy fixed for the lifetime of the reactor.
+#[derive(Default)]
+pub struct ControlAccess {
+    tcp: AccessPolicy,
+    unix: Option<UnixAccess>,
+}
+impl ControlAccess {
+    /// Pair the parsed TCP rules with the local policy, if explicitly configured.
+    pub const fn new(tcp: AccessPolicy, unix: Option<UnixAccess>) -> Self {
+        Self { tcp, unix }
+    }
+    #[cfg(feature = "service")]
+    pub(crate) fn local_listener_access(&self) -> LocalListenerAccess {
+        self.unix.map(Into::into).unwrap_or_default()
+    }
+    pub(crate) fn unix_access(&self) -> UnixAccess {
+        self.unix.unwrap_or_default()
+    }
+}
+
 /// Caller-owned physical reactor state. Dropping a Driver borrow does not drop
 /// this value, its partial stream cursors, leased operations or native mappings.
 /// The independent ChildRegistry must be retained and drained after final use.
 pub struct State<'scope, 'registry> {
     owner: Option<OwnerId<'scope>>,
-    registry: Option<&'registry Registry>,
-    control: Option<BoundListeners>,
-    control_accept: AcceptState,
+    registry: &'registry Registry,
+    control: Option<ControlListeners>,
+    access: ControlAccess,
     sessions: Sessions<'scope>,
     next_ordinary: usize,
     next_child: usize,
     children: Vec<Child<'scope>>,
     pending_native: Option<Native<'scope>>,
-    #[cfg(windows)]
-    pending_account: Option<process::AccountPreparation>,
-    spawn_outcome: Option<SpawnOutcome>,
-    term_attempted: bool,
     native_waiting: bool,
-    pending_reap: Option<Reaped>,
-    pending_usage: Option<process::ResourceUsage>,
+    // A poll can yield or be canceled after performing only part of a callback.
+    unreported_progress: bool,
+    pending_reap: Option<ChildCompletion>,
     resource_event: Option<ResourceEvent>,
-    unix_access: gnunet_service_runtime::credentials::UnixAccess,
     retired: bool,
     timer: Option<Timer<'scope>>,
     pending_timer: Option<TimerEffect<'scope>>,
@@ -266,13 +328,19 @@ pub struct State<'scope, 'registry> {
     counters: Counters,
 }
 impl<'scope, 'registry> State<'scope, 'registry> {
-    /// Validate the limits and take ownership of the control listeners and their
-    /// created-path guards. Client and child backing grows before admission.
-    pub fn new(control: BoundListeners, limits: Limits) -> Result<Self, Error> {
+    /// Fix the service inventory and admission policy and own the control
+    /// listeners. Client and child backing grows before admission.
+    pub fn new(
+        control: BoundListeners,
+        limits: Limits,
+        registry: &'registry Registry,
+        access: ControlAccess,
+    ) -> Result<Self, Error> {
         if limits.clients == 0
             || limits.services == 0
-            || !(4..=65535).contains(&limits.frame_bytes)
-            || limits.tx_bytes < 4
+            || registry.services().len() > limits.services
+            || !(HEADER_LEN..=MAX_MESSAGE_SIZE).contains(&limits.frame_bytes)
+            || limits.tx_bytes < HEADER_LEN
             || limits.tx_frames == 0
             || limits.io_slice == 0
             || limits.settlement_budget == 0
@@ -283,23 +351,18 @@ impl<'scope, 'registry> State<'scope, 'registry> {
         validate_array_capacity::<Diagnostic>(limits.diagnostics).map_err(|_| Error::Capacity)?;
         Ok(Self {
             owner: None,
-            registry: None,
-            control: Some(control),
-            control_accept: AcceptState::default(),
+            registry,
+            control: Some(ControlListeners::new(control)),
+            access,
             sessions: Sessions::new(limits.clients)?,
             next_ordinary: 0,
             next_child: 0,
             children: Vec::new(),
             pending_native: None,
-            #[cfg(windows)]
-            pending_account: None,
-            spawn_outcome: None,
-            term_attempted: false,
             native_waiting: false,
+            unreported_progress: false,
             pending_reap: None,
-            pending_usage: None,
             resource_event: None,
-            unix_access: Default::default(),
             retired: false,
             timer: None,
             pending_timer: None,
@@ -311,18 +374,6 @@ impl<'scope, 'registry> State<'scope, 'registry> {
             limits,
             counters: Counters::default(),
         })
-    }
-    /// Set explicit kernel Unix admission before this original state is bound
-    /// to any formal owner. Replacing a live source policy is refused.
-    pub fn set_unix_access(
-        &mut self,
-        access: gnunet_service_runtime::credentials::UnixAccess,
-    ) -> Result<(), Error> {
-        if self.initialized || self.owner.is_some() || self.retired {
-            return Err(Error::State);
-        }
-        self.unix_access = access;
-        Ok(())
     }
     /// Clock-free emergency physical IO retirement. This does not acknowledge
     /// pure listener/native/timer effects or claim managed children were reaped.
@@ -339,8 +390,12 @@ impl<'scope, 'registry> State<'scope, 'registry> {
         self.timer = None;
         self.pending_timer = None;
         #[cfg(windows)]
+        if let Some(Native::Spawn {
+            stage: SpawnStage::Preparing { account },
+            ..
+        }) = &mut self.pending_native
         {
-            self.pending_account = None;
+            *account = None;
         }
         report
     }
@@ -439,12 +494,10 @@ pub enum Activity {
 /// Borrowed driver; native ownership is always in external State/ChildRegistry.
 pub struct Driver<'view, 'scope, 'spec, 'slots, 'bytes, C> {
     owner: &'view mut Owner<'scope, 'spec, 'slots, 'bytes>,
-    registry: &'spec Registry,
     managed: &'view mut ManagedListeners<'scope>,
     children: &'view mut ChildRegistry,
     state: &'view mut State<'scope, 'spec>,
     launch: process::LaunchContext<'view>,
-    options: &'view ServiceOptions,
     rows: &'view mut [ServiceInfo<'spec>],
     clock: &'view mut C,
 }
@@ -459,30 +512,23 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     /// LaunchContext carries the native platform's explicit inputs. Unix callers
     /// prepare SIGCHLD before registry enumeration; Windows retains individual
     /// original-handle waits. No privilege, daemon or readiness success is implied.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit borrowed owners avoid a self-referential runtime"
-    )]
     pub fn new(
         owner: &'view mut Owner<'scope, 'spec, 'slots, 'bytes>,
-        registry: &'spec Registry,
         managed: &'view mut ManagedListeners<'scope>,
         children: &'view mut ChildRegistry,
         state: &'view mut State<'scope, 'spec>,
         launch: process::LaunchContext<'view>,
-        options: &'view ServiceOptions,
         rows: &'view mut [ServiceInfo<'spec>],
         clock: &'view mut C,
     ) -> Result<Self, Error> {
         if state.retired {
             return Err(Error::State);
         }
-        if let Some(original) = state.owner {
-            if original != owner.identity() {
-                return Err(Error::Mapping);
-            }
-        } else {
-            state.owner = Some(owner.identity());
+        if state
+            .owner
+            .is_some_and(|original| original != owner.identity())
+        {
+            return Err(Error::Mapping);
         }
         // Check the borrowed registry once. All native admissions through this
         // exclusive driver borrow publish their mapping before returning.
@@ -495,40 +541,36 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             return Err(Error::Mapping);
         }
         process::prepare(children)?;
-        if let Some(original) = state.registry {
-            if !std::ptr::eq(original, registry) {
-                return Err(Error::Mapping);
-            }
-        } else {
-            state.registry = Some(registry);
-        }
-        if registry.services().len() > state.limits.services
-            || rows.len() < registry.services().len()
-        {
+        let services = state.registry.services();
+        if rows.len() < services.len() {
             return Err(Error::Capacity);
         }
         if !state.initialized {
             if owner.phase() != Phase::Configuring {
                 return Err(Error::State);
             }
-            for (index, service) in registry.services().iter().enumerate() {
+            if owner.service(services.len()).is_some() {
+                return Err(Error::Mapping);
+            }
+            for (index, service) in services.iter().enumerate() {
                 let id = owner.service(index).ok_or(Error::Mapping)?;
                 let info = owner.info(id)?;
                 if info.name != service.name || info.binary != service.binary {
                     return Err(Error::Mapping);
                 }
             }
+            // Attachment can partially register listeners on error; retain the
+            // exact owner from that point forward.
+            state.owner = Some(owner.identity());
             managed.attach(owner)?;
             state.initialized = true;
         }
         Ok(Self {
             owner,
-            registry,
             managed,
             children,
             state,
             launch,
-            options,
             rows,
             clock,
         })
@@ -556,7 +598,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         &self,
         index: usize,
     ) -> Result<gnunet_arm_service_core::ServiceInfo<'spec>, Error> {
-        if index >= self.registry.services().len() {
+        if index >= self.state.registry.services().len() {
             return Err(Error::Mapping);
         }
         let id = self

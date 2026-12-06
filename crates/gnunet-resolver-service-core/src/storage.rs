@@ -12,7 +12,8 @@ pub struct Limits {
     pub max_name_bytes: usize,
     /// Maximum one RDATA blob (65535 supports the entire DNS width).
     pub max_record_bytes: usize,
-    /// Explicit Rust CNAME work bound, not an upstream compression constant.
+    /// Maximum CNAME edges followed per request across cache and DNS exchanges.
+    /// The next alias after this limit ends the request without rows.
     pub cname_hops: usize,
 }
 impl Limits {

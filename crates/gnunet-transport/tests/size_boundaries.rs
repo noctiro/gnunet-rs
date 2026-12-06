@@ -1,14 +1,45 @@
 //! Unequal official CORE/communicator prefixes and deferred-window safety.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check actual public admission and frame limits"
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
     Engine, Limits, Output, PeerId, Signer,
     p2p::{Challenge, Flow, Validation},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
+
+#[test]
+fn engine_preflight_rejects_unusable_or_overflowing_budgets() -> Result<(), Error> {
+    let peer = PeerId([1; 32]);
+    let exact_frame = Limits {
+        bytes: MAX_MESSAGE_SIZE,
+        ..Limits::default()
+    };
+    let cases = [
+        (
+            Limits {
+                bytes: MAX_MESSAGE_SIZE - 1,
+                ..exact_frame
+            },
+            Error::InvalidInput,
+        ),
+        (
+            Limits {
+                bytes: usize::MAX,
+                ..exact_frame
+            },
+            Error::Capacity,
+        ),
+    ];
+    for (limits, expected) in cases {
+        assert_eq!(limits.validate(), Err(expected));
+        assert_eq!(Engine::new(peer, limits).err(), Some(expected));
+    }
+    exact_frame.validate()?;
+    Engine::new(peer, exact_frame)?;
+    Ok(())
+}
+
 struct Key(EddsaPrivateKey);
 impl Signer for Key {
     fn identity(&self) -> PeerId {
@@ -51,6 +82,7 @@ fn full_core_range_defers_without_poisoning_tick_and_both_physical_envelopes_fit
     let comm = engine.accept()?;
     let core = engine.accept()?;
     let other = engine.accept()?;
+    assert_eq!(engine.client_count(), 3);
     let mut register = frame(1211, 16);
     register[4..8].copy_from_slice(&1u32.to_be_bytes());
     register[12..].copy_from_slice(b"tcp\0");
@@ -127,6 +159,7 @@ fn full_core_range_defers_without_poisoning_tick_and_both_physical_envelopes_fit
     // Closing the original CORE owner cancels all still-unadmitted originals,
     // without poisoning later shared ticks or another CORE owner.
     engine.close(&core)?;
+    assert_eq!(engine.client_count(), 2);
     assert_eq!(engine.snapshot().pending, 0);
     flow.sequence = 1;
     flow.inbound_window = u64::MAX;

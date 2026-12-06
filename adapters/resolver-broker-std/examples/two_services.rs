@@ -1,14 +1,14 @@
 //! Actual ARM+STATISTICS hosts sharing one caller-owned process Resolver reactor.
+use gnunet_arm_client_host::{ChildRegistry, ClientHost, Clock, LaunchLimits, LocalLauncher};
 use gnunet_arm_core::{
     FrameSlot,
     client::{Client, ConnectionStatus, Event, Inbound, OperationSlot},
     wire::ArmAbi,
 };
-use gnunet_arm_host::{ChildRegistry, ClientHost, Clock, LaunchLimits, LocalLauncher};
 use gnunet_client::{statistics::Selector, statistics_handle::GetFlow};
 use gnunet_config::Configuration;
-use gnunet_ipc_unix::handle::{Event as StatisticsEvent, StatisticsHandle};
 use gnunet_resolver_broker::{FamilyProfile, LiveConfiguration, Progress, SystemClock, broker};
+use gnunet_statistics_host::handle::{Event as StatisticsEvent, StatisticsHandle};
 use std::{
     error::Error,
     future::{Future, poll_fn},
@@ -148,7 +148,7 @@ async fn run(cfg: Configuration) -> Result {
             poll_fn(|cx| {
                 if let Poll::Ready(r) = control.as_mut().poll(cx) {
                     return Poll::Ready(r.map_err(io::Error::other).and_then(|p| {
-                        if p == gnunet_arm_host::Progress::WaitDeadline {
+                        if p == gnunet_arm_client_host::Progress::WaitDeadline {
                             Err(io::ErrorKind::TimedOut.into())
                         } else {
                             Ok(())
@@ -159,7 +159,7 @@ async fn run(cfg: Configuration) -> Result {
                     && let Poll::Ready(r) = stats.as_mut().poll(cx)
                 {
                     return Poll::Ready(r.map_err(io::Error::other).and_then(|p| {
-                        if p == gnunet_ipc_unix::handle::Progress::WaitDeadline {
+                        if p == gnunet_statistics_host::handle::Progress::WaitDeadline {
                             Err(io::ErrorKind::TimedOut.into())
                         } else {
                             Ok(())

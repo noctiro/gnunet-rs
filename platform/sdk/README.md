@@ -1,25 +1,22 @@
 # GNUnet node SDK
 
-The [C ABI](include/gnunet_node.h) gives Android, iOS and OpenHarmony
-applications one Rust node worker. It runs the same
-[embedded peer](../../adapters/node-std/README.md) as Rust callers.
+The [C ABI](include/gnunet_node.h) gives [Android](../android/README.md),
+[Apple](../apple/README.md) and [OpenHarmony](../openharmony/README.md)
+applications the same [embedded peer](../../adapters/node-std/README.md) as
+Rust callers.
 
 ## Inputs and capabilities
 
-Supply existing private state and IPC directories, numeric TCP and UDP binds,
-and two positive timeouts. The IPC path must fit the operating system's Unix
+Supply existing private state and IPC directories, a peer mode, and two
+positive timeouts. The IPC path must fit the operating system's Unix
 socket address. An optional absolute configuration file supplies the ordinary
 GNUnet settings. An optional DNS list supplies at most 32 numeric endpoints in
 preference order. Inputs are copied during `gnunet_node_start`.
 
-To use packaged HELLOs, install the assets in a stable filesystem data
-directory and supply its absolute path as `bootstrap_data_dir`. The
-[PEERSTORE importer](../../adapters/node-std/README.md#configuration-and-lifecycle)
-reads the `hellos` child. The SDK options and original configuration file
-remain separate inputs.
-
-Enable raw QUIC or HTTP/3 through `BINDTO` under the corresponding section in
-the configuration file. Each profile binds a separate UDP socket.
+Use `GNUNET_NODE_PEERS_LISTENING` to select any combination of numeric TCP,
+IPv4 UDP and IPv6 UDP binds. Enable raw QUIC or HTTP/3 through `BINDTO` in
+the corresponding section. Each profile binds a separate UDP socket. Select
+at least one communicator through the bind fields or configuration file.
 
 ```ini
 [communicator-quic]
@@ -29,12 +26,21 @@ BINDTO = 127.0.0.1:0
 BINDTO = 127.0.0.1:0
 ```
 
+Use `GNUNET_NODE_PEERS_OUTBOUND_TCP` with empty bind fields for app-scoped
+TCP dialing. This mode overrides configured peer listeners. Leave direct-IP
+DHTU disabled. Local service IPC stays available. The startup functions accept
+the same peer selection.
+
 `gnunet_node_start` returns the worker handle. `gnunet_node_snapshot` reports
-the original local readiness identity and bound ports. An optional port or
-`unix_mtu` of zero means the corresponding communicator is disabled.
+its current phase. Once `has_ready` is set, it also reports the original peer
+identity, listener count and UNIX MTU (zero when disabled). Allocate
+`listener_count` entries and call `gnunet_node_listeners` to copy all original
+TCP, UDP, QUIC and HTTP/3 bindings. Each entry contains the actual bound port,
+native IP address, and IPv6 scope and flow information. A short buffer is
+rejected without a partial copy. Outbound TCP mode has an empty inventory.
 On Unix hosts, configure [private UNIX datagrams](../../adapters/node-std/README.md#configuration-and-lifecycle)
-through `[communicator-unix]` and `UNIXPATH`. `has_ready` retains the ready
-snapshot through shutdown. A failed worker exposes an immutable UTF-8
+through `[communicator-unix]` and `UNIXPATH`. The original readiness remains
+readable through shutdown or failure. A failed worker exposes an immutable UTF-8
 diagnostic of up to 4096 bytes through `gnunet_node_error`.
 
 Call `gnunet_node_notify_network_change` from a host network callback to request
@@ -43,6 +49,47 @@ the DNS servers for the current network, call `gnunet_node_set_dns_servers`
 with the full list. This also requests a rescan. An empty list removes all
 upstreams. Pending snapshots can coalesce and a new network may reuse the same
 DNS addresses.
+
+## Bootstrap HELLOs
+
+Set `GNUNET_BOOTSTRAP_HELLO_DIR` to an absolute directory of trusted GNUnet
+HELLO files when building an app SDK. The [shared asset builder](../../tools/ci/stage-bootstrap-hellos.sh)
+writes `hellos.list` and `hellos/0000.hello` onward. It accepts up to 1024 files,
+65535 bytes per file and 4 MiB total. App SDKs ship no HELLOs by default and do
+not download any.
+
+Install the resources to private storage and pass the resulting absolute path
+as `bootstrap_data_dir` (or its platform wrapper's equivalent), separately from
+the configuration file. Keep that generation unchanged until the last node
+using it has stopped. The [PEERSTORE importer](../../adapters/node-std/README.md#configuration-and-lifecycle)
+reads `hellos` and verifies the signed records.
+
+## Rust GNS lookup
+
+Rust applications can start the same worker with `GnNode::start` and the
+[embedded node settings](../../adapters/node-std/README.md#configuration-and-lifecycle).
+After `is_ready()`, `lookup_gns` sends the official GNS request to the worker's
+private local socket. Supply the public starting zone and the requested record
+type explicitly. The caller runs the future on Tokio with I/O and time enabled.
+
+```rust
+use gnunet_node_sdk::{
+    GnNode,
+    gns::{LocalOptions, LookupError, Parameters, RecordType, Reply, ZoneKey},
+};
+use std::time::Duration;
+
+async fn lookup(node: &GnNode, zone: ZoneKey) -> Result<Reply, LookupError> {
+    let request = Parameters::new(zone, RecordType::A, LocalOptions::NO_DHT);
+    node.lookup_gns(request, b"www", Duration::from_secs(3)).await
+}
+```
+
+Each lookup owns its connection until it receives a reply, fails, reaches its
+deadline, or is dropped. Stopping the worker wakes pending lookups. An empty
+reply is a successful response containing no records. `reply.records()` borrows
+the retained frame, which can outlive the worker. Call `join` on a background
+thread or blocking task to wait for worker shutdown.
 
 ## Application VPN
 
@@ -56,13 +103,20 @@ close-on-exec duplicate during that call and retires it before the application
 removes the platform interface. Application packet mode exchanges bounded
 whole raw IP packets while retaining the same route and write receipts.
 
+After preparing native arguments, call `gnunet_vpn_check_submission` with the
+original install or write token immediately before invoking the platform.
+`remaining_ms` is advisory. An expired or retired claim must not start an
+effect; report absence or an unsent packet if nothing was submitted.
+The original completion still owns native cleanup. A successful install
+reported after expiry or retirement returns `GNUNET_VPN_RETIRED` and does
+not activate the packet path.
+
 Internet redirects use official REGEX exit discovery through the embedded
 node. Specify `[vpn-rust] EXIT_DISCOVERY=configured` when supplying fixed
 gateways in `CONFIGURED_EXITS`.
 [Exit policy](../../apps/gnunet-service-vpn/CONFIGURATION.md#exit-discovery)
 
-Set the peer mode to outbound TCP and leave bind strings empty to dial peers
-without a peer-facing listener. Establish upstream detour routing before
+Establish upstream detour routing before
 invoking `gnunet_node_start_with_vpn`.
 When the deployment protects individual Unix sockets, use
 `gnunet_node_start_with_protected_vpn`. The supplied callback borrows each
@@ -86,9 +140,7 @@ Build the static archive using the target's SDK toolchain.
 cargo build --locked --release -p gnunet-node-sdk --target TRIPLE
 ```
 
-The archive is named `libgnunet_node_sdk.a` on Unix targets. See the integrations for
-[Android](../android/README.md), [iOS](../ios/README.md) and
-[OpenHarmony](../openharmony/README.md).
+The archive is named `libgnunet_node_sdk.a` on Unix targets.
 
 The SDK build scripts stage the project license, [source notices](../../NOTICE.md)
 and `THIRD_PARTY_LICENSES.txt` for the Cargo runtime dependencies of all packaged

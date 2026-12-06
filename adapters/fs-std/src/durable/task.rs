@@ -1,15 +1,18 @@
 //! Explicit task creation, attachment, execution and settled lifecycle.
 use super::{
     Cause, Disposition, Failure, FileOptions, FileProgress, Manifest, Outcome, Phase, RootMode,
-    TaskControl, TaskProgress,
+    SearchOrigin, TaskControl, TaskProgress,
 };
 use super::{
     codec,
-    model::{Event, State},
+    model::{Event, SearchRoot, State},
     store::{self, Store},
 };
-use crate::network::tree_download::{TreeDownloadOptions, TreeDownloadProgress, driver};
-use crate::{Buffers, FileIdentity, OutputDir, Repository};
+use crate::network::{
+    DownloadRequest,
+    tree_download::{TreeDownloadOptions, TreeDownloadProgress, driver},
+};
+use crate::{Buffers, FileIdentity, OutputBinding, OutputDir, Repository, RevalidationWork};
 use gnunet_client_host::EndpointSource;
 use gnunet_fs::{Uri, directory::walk};
 use gnunet_types::AbsoluteTime;
@@ -133,10 +136,9 @@ struct RunDone {
     file: Option<crate::network::range::ReadRange>,
 }
 impl Task {
-    #[cfg(feature = "network")]
     pub(crate) fn directory_identity(&self) -> std::io::Result<crate::FileIdentity> {
         let session = lock(&self.session).map_err(std::io::Error::other)?;
-        crate::FileIdentity::of(session.store.directory())
+        Ok(session.store.directory_identity())
     }
     /// Create a new task manifest before creating its owned output root.
     pub fn create(
@@ -193,40 +195,72 @@ impl Task {
         parent: &mut OutputDir,
         relative: impl AsRef<Path>,
         root: Uri<'_>,
-        mut options: TreeDownloadOptions,
+        options: TreeDownloadOptions,
         mode: RootMode,
         limits: store::Limits,
     ) -> Result<Self, Box<Failure>> {
-        let result = (|| -> Result<Self, Cause> {
-            match root {
-                Uri::Content(_) => {}
-                Uri::Location(location) => options.transfer.target = *location.peer().as_bytes(),
-                _ => {
-                    return Err(Cause::State(
-                        "a durable root must be a directory CHK or LOC",
-                    ));
-                }
-            }
-            options.transfer.deadline = AbsoluteTime::from_micros(0);
-            options.transfer.native_deadline = None;
-            let mut uri = vec![0; root.encoded_len().map_err(crate::Error::from)?];
-            root.encode(&mut uri).map_err(crate::Error::from)?;
-            let manifest = Manifest {
-                root_uri: uri,
-                relative: relative.as_ref().to_path_buf(),
-                mode,
-                options,
-            };
-            manifest.validate()?;
-            let mut store = Store::create(path, limits)?;
-            let (kind, body) = codec::encode_event(&Event::Manifest(manifest))?;
-            store.append(kind, &body)?;
-            let state = State::load(&mut store)?;
-            Ok(Self::from_parts(store, state))
-        })();
-        let mut task = result.map_err(|cause| failure(relative.as_ref(), cause))?;
+        let relative = relative.as_ref();
+        let mut task =
+            Self::prepare_root(path.as_ref(), relative, root, mode, options, limits, None)
+                .map_err(|cause| failure(relative, cause))?;
         task.attach(parent)?;
         Ok(task)
+    }
+
+    /// Persist the original search choice before the search records the attachment.
+    pub(crate) fn prepare_associated(
+        path: &Path,
+        relative: &Path,
+        root: Uri<'_>,
+        mode: RootMode,
+        options: TreeDownloadOptions,
+        limits: store::Limits,
+        search_root: SearchRoot,
+    ) -> Result<Self, Box<Failure>> {
+        Self::prepare_root(
+            path,
+            relative,
+            root,
+            mode,
+            options,
+            limits,
+            Some(search_root),
+        )
+        .map_err(|cause| failure(relative, cause))
+    }
+
+    fn prepare_root(
+        path: &Path,
+        relative: &Path,
+        root: Uri<'_>,
+        mode: RootMode,
+        mut options: TreeDownloadOptions,
+        limits: store::Limits,
+        search_root: Option<SearchRoot>,
+    ) -> Result<Self, Cause> {
+        match root {
+            Uri::Content(_) => {}
+            Uri::Location(location) => options.transfer.target = *location.peer().as_bytes(),
+            _ => {
+                return Err(Cause::State("a durable root must be a CHK or LOC"));
+            }
+        }
+        options.transfer.deadline = AbsoluteTime::from_micros(0);
+        options.transfer.native_deadline = None;
+        let mut uri = vec![0; root.encoded_len().map_err(crate::Error::from)?];
+        root.encode(&mut uri).map_err(crate::Error::from)?;
+        let manifest = Manifest {
+            root_uri: uri,
+            relative: relative.to_path_buf(),
+            mode,
+            options,
+            search_root,
+        };
+        let (kind, body) = codec::encode_event(&Event::Manifest(manifest))?;
+        let mut store = Store::create(path, limits)?;
+        store.append(kind, &body)?;
+        let state = State::load(&mut store)?;
+        Ok(Self::from_parts(store, state))
     }
     /// Lock and load an existing task; no runtime or output is started.
     pub fn open(path: impl AsRef<Path>, limits: store::Limits) -> Result<Self, Box<Failure>> {
@@ -234,13 +268,21 @@ impl Task {
     }
     /// Open only the catalog's original directory before journal recovery can
     /// touch any replacement. The original typed history is then loaded normally.
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(crate) fn open_registered(
         path: impl AsRef<Path>,
         limits: store::Limits,
         expected: crate::FileIdentity,
     ) -> Result<Self, Box<Failure>> {
         Self::open_with(|| Store::open_registered(path, limits, expected))
+    }
+    pub(crate) fn open_associated_exact(
+        path: &Path,
+        limits: store::Limits,
+        physical: FileIdentity,
+        manifest: store::ManifestBinding,
+    ) -> Result<Self, Box<Failure>> {
+        Self::open_with(|| Store::open_exact(path, limits, physical, manifest))
     }
     fn open_with(open: impl FnOnce() -> Result<Store, store::Error>) -> Result<Self, Box<Failure>> {
         let result = (|| -> Result<Self, Cause> {
@@ -277,6 +319,20 @@ impl Task {
     /// Copy the immutable original task inputs and policy.
     pub fn manifest(&self) -> Result<Manifest, Cause> {
         Ok(lock(&self.session)?.state.manifest.clone())
+    }
+    pub(crate) fn search_origin(&self) -> Result<Option<SearchOrigin>, Cause> {
+        Ok(lock(&self.session)?
+            .state
+            .manifest
+            .search_root
+            .as_ref()
+            .map(|root| root.origin))
+    }
+    pub(crate) fn manifest_binding(&self) -> Result<store::ManifestBinding, Cause> {
+        lock(&self.session)?
+            .store
+            .manifest_binding()
+            .ok_or(Cause::State("download manifest is missing"))
     }
     /// Original random task identity used for output ownership markers.
     pub fn task_id(&self) -> Result<[u8; 32], Cause> {
@@ -486,15 +542,12 @@ impl Task {
                 file: Some(done.read),
             }),
             (RootMode::Directory, AttachedOutput::Directory(output)) => {
-                let mut target = super::target::Target::new(session, output);
+                let mut target =
+                    super::target::Target::new(session, output, &manifest.relative, cache);
                 driver::run(
                     &mut target,
-                    &manifest.relative,
-                    source,
-                    content,
+                    DownloadRequest::new(source, manifest.download_content(content), options),
                     buffers,
-                    Some(cache),
-                    options,
                     controlled,
                 )
                 .await
@@ -825,13 +878,17 @@ impl Task {
                         };
                         let verified = output
                             .revalidate_file(
-                                &entry.binding.path,
+                                OutputBinding {
+                                    relative: &entry.binding.path,
+                                    identity,
+                                    parent: Some(temporary.parent),
+                                },
                                 entry.binding.content,
-                                identity,
-                                Some(temporary.parent),
-                                buffers,
-                                cache,
-                                manifest.options.transfer.limits,
+                                RevalidationWork {
+                                    buffers,
+                                    cache,
+                                    limits: manifest.options.transfer.limits,
+                                },
                                 &mut guarded,
                             )
                             .map_err(Cause::Revalidate)?;

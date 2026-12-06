@@ -14,9 +14,9 @@ use core::ptr;
 pub use elements::{ElementSlot, SetSlot};
 use elements::{ElementTable, SetState};
 pub use exchange::bloom_parameters;
-use gnunet_crypto::hash512_parts;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 pub use gnunet_wire::official::seti::{PeerMessage, Request, Response};
+use sha2::{Digest, Sha512};
 pub use types::*;
 /// Exact GNUNET_SETI_element_hash: native uint16 size, native uint16 semantic
 /// type, then opaque data. Select the actual C profile; no endian hint is on wire.
@@ -26,7 +26,10 @@ pub fn element_hash(element: Element<'_>, native: NativeEndian) -> Result<[u8; 6
         NativeEndian::Little => (size.to_le_bytes(), element.element_type.to_le_bytes()),
         NativeEndian::Big => (size.to_be_bytes(), element.element_type.to_be_bytes()),
     };
-    Ok(hash512_parts(&[&size, &kind, element.data]))
+    let mut hash = Sha512::new_with_prefix(size);
+    hash.update(kind);
+    hash.update(element.data);
+    Ok(hash.finalize().into())
 }
 /// One bounded node owner. Mutable caller payload pools remain private, so an
 /// operation bitmap can retain original bytes while sets add/remove/reuse rows.
@@ -902,7 +905,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
     /// remains explicit and only bounded CPU work occurs; no network is created.
     pub fn progress_next(
         &mut self,
-        entropy: &mut impl gnunet_crypto::Entropy,
+        entropy: &mut impl Entropy,
     ) -> Result<Option<Operation<'id>>, Error> {
         for n in 0..self.operations.len() {
             let index = (self.operation_cursor + n) % self.operations.len();

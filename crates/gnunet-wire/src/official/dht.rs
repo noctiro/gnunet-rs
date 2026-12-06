@@ -15,8 +15,12 @@ use gnunet_types::Error;
 
 /// Peer-identity Bloom filter bytes, `src/service/dht/dht.h:34`.
 pub const PEER_BLOOM_LEN: usize = 128;
+const PATH_SIGNATURE_LEN: usize = 64;
+const PATH_SIGNER_LEN: usize = 32;
 /// One path entry: 64-byte EdDSA signature followed by the 32-byte signer identity.
-pub const PATH_ELEMENT_LEN: usize = 96;
+pub const PATH_ELEMENT_LEN: usize = PATH_SIGNATURE_LEN + PATH_SIGNER_LEN;
+/// Size of a truncated path's replacement predecessor identity.
+pub const TRUNCATED_PEER_LEN: usize = PATH_SIGNER_LEN;
 /// Fixed GET frame bytes, including the common header.
 pub const GET_FIXED_LEN: usize = 208;
 /// Fixed PUT frame bytes, including the common header.
@@ -65,17 +69,18 @@ impl core::ops::BitOr for RouteOptions {
 
 /// A borrowed path whose byte length is exactly divisible by the official entry size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Path<'a>(&'a [u8]);
+pub struct Path<'a>(&'a [[u8; PATH_ELEMENT_LEN]]);
 impl<'a> Path<'a> {
     /// Validate an externally owned serialized path; no signatures are verified here.
     pub fn new(bytes: &'a [u8]) -> Result<Self, Error> {
-        if !bytes.len().is_multiple_of(PATH_ELEMENT_LEN) {
+        let (entries, remainder) = bytes.as_chunks::<PATH_ELEMENT_LEN>();
+        if !remainder.is_empty() {
             return Err(Error::InvalidInput);
         }
-        if bytes.len() / PATH_ELEMENT_LEN > usize::from(u16::MAX) {
+        if entries.len() > usize::from(u16::MAX) {
             return Err(Error::TooLarge);
         }
-        Ok(Self(bytes))
+        Ok(Self(entries))
     }
     /// An empty path.
     #[must_use]
@@ -85,7 +90,7 @@ impl<'a> Path<'a> {
     /// Number of entries, rather than bytes.
     #[must_use]
     pub const fn len(self) -> usize {
-        self.0.len() / PATH_ELEMENT_LEN
+        self.0.len()
     }
     /// Whether the path contains no entries.
     #[must_use]
@@ -95,35 +100,50 @@ impl<'a> Path<'a> {
     /// Canonical serialized path bytes.
     #[must_use]
     pub const fn as_bytes(self) -> &'a [u8] {
-        self.0
+        self.0.as_flattened()
     }
-    /// Iterate the exact borrowed signature/predecessor pairs.
+    /// Iterate the exact borrowed signatures and their recorded signer identities.
     pub fn elements(self) -> impl ExactSizeIterator<Item = PathElement<'a>> + DoubleEndedIterator {
-        self.0
-            .as_chunks::<PATH_ELEMENT_LEN>()
-            .0
-            .iter()
-            .map(|bytes| PathElement { bytes })
+        self.0.iter().map(PathElement::from_bytes)
+    }
+    /// Drop `count` entries and borrow the last removed signer and retained path.
+    /// The signer is the predecessor of the first retained entry, if any.
+    /// A zero or out-of-range count returns [`Error::InvalidInput`].
+    pub fn drop_prefix(self, count: usize) -> Result<(&'a [u8; TRUNCATED_PEER_LEN], Self), Error> {
+        let (dropped, retained) = self.0.split_at_checked(count).ok_or(Error::InvalidInput)?;
+        let boundary = dropped.last().ok_or(Error::InvalidInput)?;
+        Ok((PathElement::from_bytes(boundary).signer(), Self(retained)))
     }
 }
 
 /// One structurally validated path element; its signature remains untrusted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PathElement<'a> {
-    bytes: &'a [u8],
+    signature: &'a [u8; PATH_SIGNATURE_LEN],
+    signer: &'a [u8; PATH_SIGNER_LEN],
 }
 impl<'a> PathElement<'a> {
+    /// Borrow a fixed-width path element without verifying its signature.
+    #[must_use]
+    pub fn from_bytes(bytes: &'a [u8; PATH_ELEMENT_LEN]) -> Self {
+        let (signature, signer) = bytes.split_at(PATH_SIGNATURE_LEN);
+        Self {
+            signature: &signature.as_chunks::<PATH_SIGNATURE_LEN>().0[0],
+            signer: &signer.as_chunks::<PATH_SIGNER_LEN>().0[0],
+        }
+    }
+
     /// Exactly 64 bytes of EdDSA signature.
     #[must_use]
-    pub fn signature(self) -> &'a [u8] {
-        &self.bytes[..64]
+    pub const fn signature(self) -> &'a [u8; PATH_SIGNATURE_LEN] {
+        self.signature
     }
     /// Exactly 32 bytes of the recorded signer identity.
     /// The legacy C field is named `pred`; its actual verifier uses it as the
     /// signing public key and obtains the predecessor from the previous entry.
     #[must_use]
-    pub fn predecessor(self) -> &'a [u8] {
-        &self.bytes[64..]
+    pub const fn signer(self) -> &'a [u8; PATH_SIGNER_LEN] {
+        self.signer
     }
 }
 
@@ -439,6 +459,55 @@ impl<'a> ResultMessage<'a> {
     }
 }
 
+/// One checked routing message. This does not authenticate the sender or block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerPacket<'a>(PeerMessage<'a>);
+
+/// Fields decoded from an official routing message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerMessage<'a> {
+    /// Search for a block.
+    Get(GetMessage<'a>),
+    /// Offer a block for storage and forwarding.
+    Put(PutMessage<'a>),
+    /// Answer a routed search.
+    Result(ResultMessage<'a>),
+}
+
+impl<'a> PeerPacket<'a> {
+    /// Check the message layout and borrow its original fields and payload.
+    pub fn from_frame(frame: Frame<'a>) -> Result<Self, Error> {
+        let message = match frame.header().message_type() {
+            message_type::DHT_P2P_GET => PeerMessage::Get(GetMessage::from_frame(frame)?),
+            message_type::DHT_P2P_PUT => PeerMessage::Put(PutMessage::from_frame(frame)?),
+            message_type::DHT_P2P_RESULT => PeerMessage::Result(ResultMessage::from_frame(frame)?),
+            _ => return Err(Error::Unsupported),
+        };
+        Ok(Self(message))
+    }
+
+    /// Decode exactly one routing message.
+    pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
+        Self::from_frame(Frame::decode(input)?)
+    }
+
+    /// Borrowed fields verified by the wire codec.
+    #[must_use]
+    pub const fn message(self) -> PeerMessage<'a> {
+        self.0
+    }
+
+    /// Route options of the original message.
+    #[must_use]
+    pub const fn options(self) -> RouteOptions {
+        match self.0 {
+            PeerMessage::Get(message) => message.options,
+            PeerMessage::Put(message) => message.options,
+            PeerMessage::Result(message) => message.options,
+        }
+    }
+}
+
 fn array<'a, const N: usize>(reader: &mut Reader<'a>) -> Result<&'a [u8; N], Error> {
     reader.take(N)?.try_into().map_err(|_| Error::Truncated)
 }
@@ -522,10 +591,21 @@ pub struct CoreEnvelope<'a> {
     inner: &'a [u8],
 }
 impl<'a> CoreEnvelope<'a> {
+    /// Fixed DHT_CORE prefix before the original complete network frame.
+    pub const PREFIX_LEN: usize = HEADER_LEN;
+
+    /// Size of the envelope for a complete inner frame, before allocating.
+    pub fn encoded_len_for(inner_len: usize) -> Result<usize, Error> {
+        if inner_len < HEADER_LEN {
+            return Err(Error::InvalidInput);
+        }
+        Ok(MessageHeader::new(message_type::DHT_CORE, inner_len)?.size())
+    }
+
     /// Validate one complete inner frame; no private fields are inserted.
     pub fn new(inner: &'a [u8]) -> Result<Self, Error> {
         Frame::decode(inner)?;
-        total_len(HEADER_LEN, &[inner])?;
+        Self::encoded_len_for(inner.len())?;
         Ok(Self { inner })
     }
     /// Decode exactly one outer wrapper and its complete inner frame.
@@ -543,7 +623,7 @@ impl<'a> CoreEnvelope<'a> {
     }
     /// Outer size includes its four-byte official header.
     pub fn encoded_len(self) -> Result<usize, Error> {
-        total_len(HEADER_LEN, &[self.inner])
+        Self::encoded_len_for(self.inner.len())
     }
     /// Encode only after full validation, preserving original bytes exactly.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
@@ -552,7 +632,7 @@ impl<'a> CoreEnvelope<'a> {
     /// Wrap a validated split frame directly in the final CORE buffer.
     pub fn encode_parts(inner: FrameParts<'a>, output: &mut [u8]) -> Result<usize, Error> {
         let [prefix, suffix] = inner.slices();
-        let size = total_len(HEADER_LEN, &[prefix, suffix])?;
+        let size = Self::encoded_len_for(inner.encoded_len())?;
         let mut writer = start(output, size, message_type::DHT_CORE)?;
         writer.put(prefix)?;
         writer.put(suffix)?;
@@ -564,10 +644,6 @@ impl<'a> CoreEnvelope<'a> {
 mod tests {
     use super::*;
 
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "check exact wire extents and untouched buffers"
-    )]
     fn check_prefix(
         payload: &[u8],
         encode: impl Fn(&mut [u8]) -> Result<usize, Error>,
@@ -660,10 +736,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "compare the split CORE encoding and capacity refusal with an official inner vector"
-    )]
     fn core_envelope_writes_one_exact_split_frame() -> Result<(), Error> {
         let wire = include_bytes!("../../tests/official_vectors/dht-result-tracked.bin");
         let result = ResultMessage::decode(wire)?;
@@ -683,5 +755,20 @@ mod tests {
         assert_eq!(CoreEnvelope::decode(&buf[..size])?.inner(), wire);
         assert!(buf[size..].iter().all(|&byte| byte == 0x5a));
         Ok(())
+    }
+
+    #[test]
+    fn core_envelope_size_checks_the_original_frame_and_outer_limit() {
+        let max = super::super::MAX_MESSAGE_SIZE;
+        let inner = max - CoreEnvelope::PREFIX_LEN;
+        assert_eq!(CoreEnvelope::encoded_len_for(inner), Ok(max));
+        assert_eq!(
+            CoreEnvelope::encoded_len_for(inner + 1),
+            Err(Error::TooLarge)
+        );
+        assert_eq!(
+            CoreEnvelope::encoded_len_for(HEADER_LEN - 1),
+            Err(Error::InvalidInput)
+        );
     }
 }

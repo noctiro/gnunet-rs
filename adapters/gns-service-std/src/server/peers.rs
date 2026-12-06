@@ -1,8 +1,7 @@
 //! Connection ownership, native readiness and admission credit.
 
 use super::{Fault, Limits, Peer, PeerId, peer::Credit};
-use crate::slot_fifo::{Fifo, Links};
-use gnunet_resources::{PackedSlot, PackedSlotHeap, PackedSlots};
+use gnunet_resources::{PackedSlot, PackedSlotHeap, PackedSlots, SlotFifo, SlotLinks};
 use gnunet_service_runtime::{connection::Connection, readiness::ReadySlots};
 use std::task::Waker;
 use tokio::time::Instant;
@@ -10,7 +9,7 @@ use tokio::time::Instant;
 struct Row<'p> {
     peer: Peer<'p>,
     wake: Waker,
-    admission: Links,
+    admission: SlotLinks,
 }
 
 impl Row<'_> {
@@ -18,12 +17,8 @@ impl Row<'_> {
         self.peer.deadline()
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "admission links only refer to live peer rows"
-    )]
-    fn admission(rows: &mut PackedSlots<Self>, slot: PackedSlot) -> &mut Links {
-        &mut rows.get_mut(slot).expect("live admission waiter").admission
+    fn admission(&mut self) -> &mut SlotLinks {
+        &mut self.admission
     }
 }
 
@@ -31,7 +26,7 @@ pub(super) struct Peers<'p> {
     rows: PackedSlots<Row<'p>>,
     ready: ReadySlots,
     deadlines: PackedSlotHeap,
-    admission: Fifo,
+    admission: SlotFifo,
 }
 
 impl<'p> Peers<'p> {
@@ -40,7 +35,7 @@ impl<'p> Peers<'p> {
             rows: PackedSlots::new(limit)?,
             ready: ReadySlots::new(limit)?,
             deadlines: PackedSlotHeap::default(),
-            admission: Fifo::default(),
+            admission: SlotFifo::default(),
         })
     }
 
@@ -82,9 +77,8 @@ impl<'p> Peers<'p> {
         entry.insert(Row {
             peer,
             wake,
-            admission: Links::default(),
+            admission: SlotLinks::default(),
         });
-        self.deadlines.attach(slot);
         Ok(id)
     }
 
@@ -108,8 +102,9 @@ impl<'p> Peers<'p> {
     }
 
     pub(super) fn remove(&mut self, slot: PackedSlot) -> Option<Peer<'p>> {
-        self.rows.get(slot)?;
-        self.admission.remove(&mut self.rows, slot, Row::admission);
+        if !self.admission.remove(&mut self.rows, slot, Row::admission) {
+            return None;
+        }
         self.ready.remove(slot.offset());
         let row = self.rows.remove_retaining_initial_capacity(slot)?;
         self.deadlines.remove(&self.rows, slot, Row::deadline);

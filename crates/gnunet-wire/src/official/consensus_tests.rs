@@ -45,6 +45,43 @@ fn normal_join_insert_context_and_marker_preserve_exact_types_and_signed_fields(
 }
 
 #[test]
+fn join_rejects_mismatched_peer_counts_before_writing_its_header() -> Result<(), Error> {
+    struct PeerCount<'a> {
+        peers: core::slice::Iter<'a, [u8; 32]>,
+        count: usize,
+    }
+    impl<'a> Iterator for PeerCount<'a> {
+        type Item = &'a [u8; 32];
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.peers.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.count, Some(self.count))
+        }
+    }
+    impl ExactSizeIterator for PeerCount<'_> {}
+
+    let header = JoinHeader {
+        session: [3; 64],
+        start: 7,
+        deadline: 19,
+    };
+    let peers = [[1; 32], [2; 32]];
+    let mut bytes = [0; 256];
+    for count in [1, 3] {
+        let roster = PeerCount {
+            peers: peers.iter(),
+            count,
+        };
+        check(header.encode(roster, &mut bytes) == Err(Error::Malformed))?;
+        check(bytes[..JOIN_PREFIX] == [0; JOIN_PREFIX])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn contested_marker_uses_exact_width_and_ignores_payload_type() -> Result<(), Error> {
     Block::decode(&[0x12, 0x34, 1])?.contested_marker()?;
     check(Block::decode(&[0, 0, 1, 0])?.contested_marker() == Err(Error::Malformed))?;

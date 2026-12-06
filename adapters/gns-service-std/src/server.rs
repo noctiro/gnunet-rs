@@ -1,5 +1,5 @@
 //! Official GNS500/501 frontend over the actual retained business Manager.
-use crate::{Bounds, Manager, Provider};
+use crate::{Bounds, Manager, RefreshProvider};
 use gnunet_client::gns::{self, Lookup as WireLookup, WireId};
 use gnunet_gns::{Failure, Policy, QueryId};
 use gnunet_resources::PackedSlot;
@@ -139,7 +139,7 @@ impl From<Fault> for Error {
     }
 }
 /// Actual bounded frontend observations; no event claims remote consumption.
-pub enum Event<'p, 'q, P: Provider> {
+pub enum Event<'p, 'q, P: RefreshProvider> {
     /// An actual client MQ was admitted.
     Accepted {
         /// Exact original client identity.
@@ -248,10 +248,9 @@ struct Reply {
     call: Option<PackedSlot>,
 }
 struct Peer<'p> {
-    id: PeerId<'p>,
     io: Framed<Reply>,
     input: Input,
-    calls: Owned,
+    calls: Owned<'p>,
     output: OutputDeadlines,
 }
 enum PeerStep {
@@ -276,7 +275,7 @@ enum InputStep<'p, 'q> {
 }
 /// Caller-driven frontend. Borrowing Manager keeps constructor failure from
 /// destroying an already live provider and lets the foreground finally retire it.
-pub struct Server<'p, 'q, P: Provider> {
+pub struct Server<'p, 'q, P: RefreshProvider> {
     owner: &'p u8,
     manager: &'p mut Manager<'q, P>,
     dns_owner: &'p gnunet_dns_client_host::Instance,
@@ -301,7 +300,7 @@ pub struct Server<'p, 'q, P: Provider> {
     logical: Option<Pin<Box<Deadline>>>,
     logical_at: Option<AbsoluteTime>,
 }
-impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
+impl<'p, 'q, P: RefreshProvider> Server<'p, 'q, P> {
     /// Construct explicit bounded owner state; no IO is started.
     pub fn new(
         instance: &'p mut Instance,
@@ -450,7 +449,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
         self.calls
             .disconnect(&mut peer.calls, |query| self.manager.cancel(query))?;
         Ok(Event::Closed {
-            peer: peer.id,
+            peer: peer.id(),
             cause,
             cancel_errors: peer.calls.cancel_errors,
             pending_frames,
@@ -469,7 +468,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
         }
         let transport = self.peers.next_deadline();
         let prepared = self.calls.next_deadline().and_then(|(at, peer)| {
-            (self.peers.get(peer.slot)?.id == peer).then_some((at, peer.slot))
+            (self.peers.get(peer.slot)?.id() == peer).then_some((at, peer.slot))
         });
         let Some((at, slot)) = transport.into_iter().chain(prepared).min() else {
             self.alarm = None;
@@ -591,7 +590,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
                     return Ok::<_, Fault>(None);
                 }
                 peer.end_input();
-                Ok(Some(peer.id))
+                Ok(Some(peer.id()))
             })
             .ok_or(Fault::Stale)??;
         Ok(queued.map(|peer| {
@@ -616,7 +615,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
                 if frame.get(2..4) != Some(kind.to_be_bytes().as_slice()) {
                     if self.options.tolerant {
                         peer.end_input();
-                        return Ok(InputStep::Ignored(peer.id));
+                        return Ok(InputStep::Ignored(peer.id()));
                     }
                     return Ok(InputStep::Closed(Fault::Unsupported));
                 }
@@ -666,7 +665,6 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
                 };
                 let query = match self.calls.admit(
                     &mut peer.calls,
-                    peer.id,
                     wire,
                     hard,
                     self.limits.per_peer,
@@ -686,7 +684,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
                 }
                 peer.end_input();
                 Ok(InputStep::Admitted {
-                    peer: peer.id,
+                    peer: peer.id(),
                     wire,
                     query,
                 })
@@ -801,7 +799,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
                         }
                     }
                 };
-                Ok::<_, Fault>((client.id, step))
+                Ok::<_, Fault>((client.id(), step))
             })
             .ok_or(Fault::Stale)??;
         let event = match step {

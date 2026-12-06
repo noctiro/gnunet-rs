@@ -1,9 +1,9 @@
 # Official VPN packet and lease/flow core
 
-The no_std/noalloc shared packet layer performs checked IPv4/IPv6/TCP/UDP/
-ICMP parsing, checksums, construction, rewrite and bounded ICMP quote handling. It preserves TCP options and raw wire fields, and exposes exact official service/
-gateway port tools. It does not infer authentication from an IP/checksum/tuple. Unsupported IP fragmentation/IPsec/active-routing cases are explicit errors. The active C ICMP translation range and raw code/rest behavior remain explicit;
-this is not an unbounded general-purpose RFC6145 router.
+The VPN engine uses the shared [IP codec](../gnunet-wire/src/ip.rs) for
+borrowed packet views, checksums, rewriting and bounded ICMP quotes. The
+[VPN/EXIT codec](../gnunet-wire/src/official/vpn.rs) defines official messages,
+peer AF numbers and ICMP translation rules.
 
 ## Bounded VPN lease/flow owner
 

@@ -35,8 +35,8 @@ pub use gnunet_transport_service_host as transport_service;
 #[cfg(feature = "transport-dv-crypto")]
 pub use gnunet_transport_dv_crypto as transport_dv_crypto;
 /// Optional original PILS sign/decapsulation jobs for real DV material.
-#[cfg(all(feature = "official-transport-dv-crypto", any(unix, windows)))]
-pub use gnunet_transport_dv_crypto_host as transport_dv_crypto_host;
+#[cfg(all(feature = "official-transport-dv-pils", any(unix, windows)))]
+pub use gnunet_transport_dv_pils_host as transport_dv_pils;
 
 /// Optional allocation-free testing-only UNIX communicator packet/address codec.
 #[cfg(feature = "unix-communicator")]
@@ -55,10 +55,20 @@ pub use gnunet_zonemaster as zonemaster;
 #[cfg(all(feature = "official-zonemaster", any(unix, windows)))]
 pub use gnunet_zonemaster_host as zonemaster_host;
 
+/// Native Apple DNS provider runtime and NetworkExtension callbacks.
+#[cfg(all(
+    feature = "official-apple-dns-provider",
+    any(
+        target_os = "macos",
+        all(target_os = "ios", not(target_abi = "macabi")),
+        target_os = "visionos"
+    )
+))]
+pub use gnunet_apple_dns_provider_host as apple_dns_provider;
 /// Optional allocation-free official DNS helper envelope and explicit phase core.
 #[cfg(feature = "dns-interception")]
 pub use gnunet_dns_interception as dns_interception;
-/// Optional native DNS interception SERVICE and original Rust helper ownership.
+/// Native DNS interception service and original Rust helper ownership.
 #[cfg(all(feature = "official-dns-server", any(unix, windows)))]
 pub use gnunet_dns_service_host as dns_service;
 
@@ -132,9 +142,9 @@ pub use gnunet_namestore as namestore;
 /// Optional NAMESTORE service with original durable snapshot worker receipts.
 #[cfg(all(feature = "official-namestore-server", any(unix, windows)))]
 pub use gnunet_namestore_host as namestore_host;
-/// Optional owned OIDC signing provider using AWS-LC native/assembly primitives.
+/// OIDC JWT signing, verification and key import backed by RustCrypto.
 #[cfg(all(feature = "official-rest-oidc", any(unix, windows)))]
-pub use gnunet_oidc_crypto_host as oidc_crypto;
+pub use gnunet_oidc_signing_host as oidc_signing;
 /// Optional allocation-free RECLAIM objects and active IPC codecs.
 #[cfg(feature = "reclaim")]
 pub use gnunet_reclaim as reclaim;
@@ -172,28 +182,28 @@ pub use gnunet_identity as identity;
 #[cfg(all(feature = "official-identity-server", any(unix, windows)))]
 pub use gnunet_identity_host as identity_host;
 
-/// Official ARM codec and pure client/monitor ownership with explicit native ABI.
-pub use gnunet_arm_core as arm;
 /// Optional real ARM control/monitor transport and caller-owned local launcher.
-#[cfg(all(feature = "official-arm", any(unix, windows)))]
-pub use gnunet_arm_host as arm_host;
+#[cfg(all(feature = "official-arm-control", any(unix, windows)))]
+pub use gnunet_arm_client_host as arm_client_host;
+/// Official ARM codec and pure client/monitor ownership with explicit native ABI.
+#[cfg(feature = "arm")]
+pub use gnunet_arm_core as arm;
 /// Borrowed ARM server transitions and explicit native effects; host resources are separate.
+#[cfg(feature = "arm-service")]
 pub use gnunet_arm_service_core as arm_service;
 /// Optional ARM registry, native listeners and standard SERVICE frontend.
-#[cfg(all(
-    any(feature = "official-arm", feature = "official-arm-server"),
-    any(unix, windows)
-))]
+#[cfg(all(feature = "official-arm-server", any(unix, windows)))]
 pub use gnunet_arm_service_host as arm_service_host;
 /// Official BLOCK registry, installed plugins, duplicate groups and proof of work.
+#[cfg(feature = "block")]
 pub use gnunet_block as block;
-/// Bounded official CADET application channel owner; peer routing is separate.
+/// Bounded CADET client. `cadet-service` adds local IPC and reliable channel state;
+/// `cadet-peer-engine` adds peer connections and encrypted tunnels.
+#[cfg(feature = "cadet")]
 pub use gnunet_cadet as cadet;
-/// Optional caller-driven CADET CLIENT/SERVICE application MQs and inspectors.
-#[cfg(all(
-    any(unix, windows),
-    any(feature = "official-cadet-client", feature = "official-cadet-server")
-))]
+/// Native CADET client and inspector. `official-cadet-server` hosts application IPC;
+/// `official-cadet-peer-engine` connects the service to CORE and PILS.
+#[cfg(all(feature = "official-cadet-client", any(unix, windows)))]
 pub use gnunet_cadet_host as cadet_host;
 /// Official service client protocols.
 pub mod clients;
@@ -204,6 +214,7 @@ pub use gnunet_client_host as client_host;
 #[cfg(feature = "official-config")]
 pub use gnunet_config as config;
 /// Official CAKE peer handshake/record engine; a full CORE service host is separate.
+#[cfg(feature = "core")]
 pub use gnunet_core as core;
 /// Optional caller-driven CORE application and continuous monitor clients.
 #[cfg(all(feature = "official-core-client", any(unix, windows)))]
@@ -211,20 +222,31 @@ pub use gnunet_core_client_host as core_client_host;
 /// Optional official CORE application/monitor and CAKE service host.
 #[cfg(all(feature = "official-core", any(unix, windows)))]
 pub use gnunet_core_host as core_host;
-/// Official cryptographic primitives and signature encodings.
+/// Peer signatures, GNS zone keys, record payload ciphers and hash primitives.
+#[cfg(feature = "crypto")]
 pub use gnunet_crypto as crypto;
 /// Allocation-free DATASTORE service decisions over an explicit storage port.
+#[cfg(feature = "datastore")]
 pub use gnunet_datastore as datastore;
 /// Optional native official DATASTORE client and independent server/backend.
-#[cfg(all(any(unix, windows), feature = "official-datastore"))]
+#[cfg(all(
+    any(unix, windows),
+    any(
+        feature = "official-datastore",
+        feature = "official-datastore-backend",
+        feature = "official-datastore-server"
+    )
+))]
 pub use gnunet_datastore_host as datastore_host;
 /// DNS packet names, records and checked encoders with explicit storage and UTC.
+#[cfg(feature = "dns")]
 pub use gnunet_dns as dns;
 /// Raw DNS UDP retry owner with explicit host effects and unverified responses.
+#[cfg(feature = "dnsstub")]
 pub use gnunet_dnsstub as dnsstub;
 /// Optional caller-driven raw DNS UDP host; responses still require validation.
-#[cfg(feature = "official-dns")]
-pub use gnunet_dnsstub_host as dns_host;
+#[cfg(feature = "official-dnsstub")]
+pub use gnunet_dnsstub_host as dnsstub_host;
 /// Optional EXIT policy/NAT algorithms; forwarding ownership requires exit-alloc.
 #[cfg(feature = "exit")]
 pub use gnunet_exit as exit;
@@ -232,6 +254,7 @@ pub use gnunet_exit as exit;
 #[cfg(all(feature = "official-exit", any(unix, windows)))]
 pub use gnunet_exit_host as exit_host;
 /// Official pure FS CHK/SKS/KSK/LOC URI artifacts; full file-sharing service is separate.
+#[cfg(feature = "fs")]
 pub use gnunet_fs as fs;
 /// Optional pure Rust metadata inflater; compression requires fs-compression/alloc.
 #[cfg(feature = "fs-codec")]
@@ -240,32 +263,50 @@ pub use gnunet_fs_codec as fs_codec;
 #[cfg(all(any(unix, windows), feature = "official-fs"))]
 pub use gnunet_fs_host as fs_host;
 /// Pure GNS authority and recursive resolver ownership.
+#[cfg(feature = "gns")]
 pub use gnunet_gns as gns;
-/// Official GNS label normalization, zone cryptography and encrypted record blocks.
+/// GNS label, query and signed-block verification; `gnscrypto` adds sealing and opening.
+#[cfg(feature = "gnscrypto-verify")]
 pub use gnunet_gnscrypto as gnscrypto;
 /// Official GNS records and typed zone identifiers.
+#[cfg(feature = "gnsrecord")]
 pub use gnunet_gnsrecord as gnsrecord;
 /// Official HELLO address sets, signed metadata, binary formats and URLs.
+#[cfg(feature = "hello")]
 pub use gnunet_hello as hello;
 /// Native DNS text conversion with explicit Unicode/library profiles and scratch.
+#[cfg(feature = "idna")]
 pub use gnunet_idna as idna;
-/// Optional deadline-bounded STATISTICS Unix/TCP service IPC.
-#[cfg(all(feature = "official-ipc", any(unix, windows)))]
-pub use gnunet_ipc_unix as ipc;
 /// Pure NSE service owner, crypto admission and weighted estimation; native hosting is separate.
+#[cfg(feature = "nse")]
 pub use gnunet_nse as nse;
 /// Optional caller-driven NSE host with actual CORE/PILS and fenced raw8 persistence.
 #[cfg(all(feature = "official-nse", any(unix, windows)))]
 pub use gnunet_nse_host as nse_host;
 /// Bounded PEERSTORE service with explicit storage and per-client output ownership.
+#[cfg(feature = "peerstore")]
 pub use gnunet_peerstore as peerstore;
-/// Optional durable PEERSTORE service and explicit bounded storage worker.
-#[cfg(all(feature = "official-peerstore-server", any(unix, windows)))]
+/// Native PEERSTORE hosting with optional signed bootstrap import and durable storage.
+#[cfg(all(
+    any(
+        feature = "official-peerstore-bootstrap",
+        feature = "official-peerstore-server"
+    ),
+    any(unix, windows)
+))]
 pub use gnunet_peerstore_host as peerstore_host;
-/// Official PILS identity derivation and service decisions with explicit profiles.
+/// PILS client protocol; `pils-service` adds the fixed-capacity identity service.
+#[cfg(feature = "pils")]
 pub use gnunet_pils as pils;
-/// Optional native PILS host and durable initial-key ownership.
-#[cfg(all(feature = "official-pils", any(unix, windows)))]
+/// Native PILS file, client and service APIs for the selected operations.
+#[cfg(all(
+    any(unix, windows),
+    any(
+        feature = "official-pils-identity-read",
+        feature = "official-pils-client",
+        feature = "official-pils-server"
+    )
+))]
 pub use gnunet_pils_host as pils_host;
 /// Optional shared official PROGRAM, GETOPT, logging and locale host primitives.
 #[cfg(all(feature = "official-program", any(unix, windows)))]
@@ -283,58 +324,72 @@ pub use gnunet_regex_server_host as regex_server_host;
 #[cfg(feature = "regex-service")]
 pub use gnunet_regex_service as regex_service;
 /// One explicit shared process Resolver domain and its unique I/O driver.
-#[cfg(all(feature = "official-client", any(unix, windows)))]
+#[cfg(all(feature = "official-resolver-broker", any(unix, windows)))]
 pub use gnunet_resolver_broker as resolver_broker;
 /// Optional real Unix/TCP/UDP Resolver service host with explicit native ports.
 #[cfg(all(feature = "official-resolver", any(unix, windows)))]
 pub use gnunet_resolver_host as resolver_host;
 /// Source-derived resolver daemon cache/lookup state with explicit borrowed storage.
+#[cfg(feature = "resolver-service")]
 pub use gnunet_resolver_service_core as resolver_service;
 /// Allocation-free resource primitives.
 pub use gnunet_resources as resources;
-/// Optional service listeners/readiness and the shared native process owner.
+/// Optional configured service listeners, framed IPC and native clocks.
 #[cfg(all(feature = "official-service", any(unix, windows)))]
 pub use gnunet_service_runtime as service_runtime;
-/// Optional early process startup primitives; full daemon/control reactor is separate.
-#[cfg(all(feature = "official-service", any(unix, windows)))]
+/// Optional fresh-process startup, activation and native identity transitions.
+#[cfg(all(feature = "official-service-startup", any(unix, windows)))]
 pub use gnunet_service_startup as service_startup;
-/// Official DHKEM/CAKE traffic and record primitives; handshake admission is separate.
+/// Session primitives selected by `session-hpke` or the complete `session-crypto` suite.
+#[cfg(any(feature = "session-hpke", feature = "session-crypto"))]
 pub use gnunet_session_crypto as session_crypto;
 /// Fixed-capacity official STATISTICS service state and effects.
+#[cfg(feature = "statistics")]
 pub use gnunet_statistics as statistics;
+/// Optional deadline-bounded STATISTICS Unix/TCP clients and publishers.
+/// Enable `official-statistics-server` to host the service engine.
+#[cfg(all(feature = "official-statistics", any(unix, windows)))]
+pub use gnunet_statistics_host as official_statistics;
 /// Optional official STATISTICS disk-format storage and recovery.
 #[cfg(feature = "statistics-store")]
 pub use gnunet_statistics_store as statistics_store;
 /// Official TRANSPORT codecs and optional alloc-backed direct reliable service engine.
+#[cfg(feature = "transport")]
 pub use gnunet_transport as transport;
 /// Optional actual native TRANSPORT monitoring and virtual-link listing client.
 #[cfg(all(feature = "official-transport-observation", any(unix, windows)))]
 pub use gnunet_transport_application_host::observation as transport_observation;
-/// Optional real TRANSPORT service host and owned replay journal.
-#[cfg(all(feature = "official-transport", any(unix, windows)))]
-pub use gnunet_transport_host as transport_host;
+/// Optional native IPC host for the TRANSPORT engine and its effect ports.
+#[cfg(all(feature = "official-transport-ipc", any(unix, windows)))]
+pub use gnunet_transport_ipc_host as transport_ipc_host;
 /// Optional verified native TUN ownership and explicit platform configuration.
 #[cfg(all(feature = "official-tun", any(unix, windows)))]
 pub use gnunet_tun_host as tun;
 /// Shared errors, units and internal resource identifiers.
 pub use gnunet_types as types;
 /// Shared allocation-free official VPN/EXIT IP packet and application port primitives.
+#[cfg(feature = "vpn")]
 pub use gnunet_vpn as vpn;
 /// Optional actual VPN IPC SERVICE; native forwarding ports remain caller-owned.
 #[cfg(all(feature = "official-vpn-server", any(unix, windows)))]
 pub use gnunet_vpn_host as vpn_host;
-/// Official GNUnet framing and P2P codecs.
-pub use gnunet_wire::official as wire;
+/// Optional Windows service launch, original-child readiness and retirement.
+#[cfg(all(windows, feature = "official-windows-service-supervisor"))]
+pub use gnunet_windows_service_supervisor as windows_service_supervisor;
+/// Official GNUnet framing, P2P codecs and raw IP packet formats.
+pub use gnunet_wire as wire;
 
 /// Allocation-free composition of one original TCP, TRANSPORT and CORE peer.
 #[cfg(feature = "direct-peer")]
 pub use gnunet_direct_peer as direct_peer;
-/// Official TCP record/session core; full communicator and CORE owners remain pending.
+/// Official TCP record and session core; the native communicator runs in a separate adapter.
+#[cfg(feature = "tcp")]
 pub use gnunet_tcp_communicator_core as tcp;
-/// Optional caller-driven TCP session host with actual official local service IPC.
+/// Optional caller-driven TCP session host with official local service IPC.
 #[cfg(all(feature = "official-tcp", any(unix, windows)))]
 pub use gnunet_tcp_communicator_host as tcp_host;
 /// Pure official UDP packet/session protocol; native UDP is a separate adapter.
+#[cfg(feature = "udp")]
 pub use gnunet_udp_communicator_core as udp;
 
 /// Optional RPS public identity types; actual protocol and sampler owners require rps-alloc.
@@ -357,7 +412,7 @@ pub use gnunet_abd as abd;
 #[cfg(feature = "consensus")]
 pub use gnunet_consensus as consensus;
 
-/// Actual original native CONSENSUS service and SET/PILS composition.
+/// Actual original native CONSENSUS service and generic SET composition.
 #[cfg(all(feature = "official-consensus-server", any(unix, windows)))]
 pub use gnunet_consensus_host as consensus_host;
 
@@ -386,6 +441,7 @@ pub use gnunet_set_host as set_host;
 pub use gnunet_setu as setu;
 
 /// Allocation-free SETI sets, snapshots and original Bloom-intersection effects.
+#[cfg(feature = "seti")]
 pub use gnunet_seti as seti;
 
 /// Optional real SETU SERVICE/CADET adapter with explicit source ownership.
@@ -409,7 +465,7 @@ pub use gnunet_abd_host as abd_host;
 #[cfg(feature = "conversation")]
 pub use gnunet_conversation as conversation;
 
-/// Original SECRETSHARING781 decryption over actual PILS and CONSENSUS sources.
+/// Original SECRETSHARING decryption with the configured signer and optional CONSENSUS.
 /// General fair-encryption, DKG and normal service dispatch are separate work.
 #[cfg(all(feature = "official-secretsharing-decrypt", any(unix, windows)))]
 pub use gnunet_secretsharing_decrypt_host as secretsharing_decrypt_host;
@@ -423,12 +479,12 @@ pub use gnunet_conversation_host as conversation_host;
 #[cfg(all(feature = "official-conversation-audio", any(unix, windows)))]
 pub use gnunet_conversation_audio_host as conversation_audio_host;
 
-/// Actual native SECRETSHARING first-round key-generation transcript owner.
+/// Staged native SECRETSHARING key-generation rounds for the official wire format.
 /// This stage does not produce a final share, FAIR proof or complete DKG.
 #[cfg(all(feature = "official-secretsharing-keygen", any(unix, windows)))]
 pub use gnunet_secretsharing_keygen_host as secretsharing_keygen_host;
 
-/// Native SECRETSHARING781 service. General780/final783 requires separate FAIR/DKG work.
+/// Native SECRETSHARING service for singleton generation and existing-share decryption.
 #[cfg(all(feature = "official-secretsharing-server", any(unix, windows)))]
 pub use gnunet_secretsharing_host as secretsharing_host;
 

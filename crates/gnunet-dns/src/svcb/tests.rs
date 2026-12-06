@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "assert DNS SVCB wire and endpoint semantics"
-)]
 
 use super::*;
 

@@ -3,6 +3,7 @@ use super::{
     super::{Record, read_name},
     Intent, State,
 };
+use sha2::{Digest, Sha256};
 use std::io;
 pub(super) const BYTES: usize = 256;
 pub(super) const FILE_BYTES: usize = 2 * BYTES;
@@ -33,14 +34,14 @@ impl Frame {
                 bytes[PAYLOAD..PAYLOAD + 128].copy_from_slice(&record.encode());
             }
         }
-        let checksum = gnunet_crypto::hash256(&bytes[..HASH]);
+        let checksum = Sha256::digest(&bytes[..HASH]);
         bytes[HASH..].copy_from_slice(&checksum);
         bytes
     }
     pub(super) fn decode(bytes: &[u8; BYTES]) -> io::Result<Self> {
         if &bytes[..8] != b"GNTUNJ01"
             || bytes[17..PAYLOAD].iter().any(|byte| *byte != 0)
-            || bytes[HASH..] != gnunet_crypto::hash256(&bytes[..HASH])
+            || bytes[HASH..] != Sha256::digest(&bytes[..HASH])[..]
         {
             return Err(invalid());
         }

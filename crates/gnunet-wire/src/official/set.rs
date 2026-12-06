@@ -10,14 +10,20 @@
 //! buckets. Cookies are opaque four-byte echoes. No ABI guessing or negotiation
 //! is added. Element-message alignment padding is ignored on input, as in C,
 //! and emitted canonically as zero.
-use super::{Frame, MessageHeader, MessageType, message_type as mt};
+use super::{Frame, HEADER_LEN, MAX_MESSAGE_SIZE, MessageHeader, MessageType, message_type as mt};
 use gnunet_types::Error;
+
+const ELEMENT_PADDING_OFFSET: usize = HEADER_LEN + size_of::<u16>();
+const PADDED_ELEMENT_PREFIX: usize = ELEMENT_PADDING_OFFSET + 2;
 
 /// Maximum single nested application context, including its own message header.
 pub const CONTEXT_MAX: usize = (1 << 16) - 1024;
+/// Largest payload in a local SET_ADD or SET_REMOVE frame. Result and peer
+/// frames have their own limits.
+pub const MAX_MUTATION_ELEMENT_BYTES: usize = MAX_MESSAGE_SIZE - PADDED_ELEMENT_PREFIX;
 /// Whole old SET union element prefix, including its header, type and padding.
 /// Both ordinary and full-transfer element messages use this exact extent.
-pub const UNION_ELEMENT_PREFIX: usize = 8;
+pub const UNION_ELEMENT_PREFIX: usize = PADDED_ELEMENT_PREFIX;
 /// Actual serialized old SET IBF bucket contribution: key8 + hash4 + count1.
 pub const IBF_BUCKET_BYTES: usize = 13;
 /// Actual uncompressed old SET strata count.
@@ -571,6 +577,9 @@ fn element(input: &[u8], kind_at: usize, data_at: usize) -> Result<Element<'_>, 
         data: input.get(data_at..).ok_or(Error::Truncated)?,
     })
 }
+fn padded_element(input: &[u8]) -> Result<Element<'_>, Error> {
+    element(input, HEADER_LEN, PADDED_ELEMENT_PREFIX)
+}
 fn lists<const N: usize>(input: &[u8], at: usize) -> Result<&[[u8; N]], Error> {
     let tail = input.get(at..).ok_or(Error::Truncated)?;
     let (values, remainder) = tail.as_chunks::<N>();
@@ -599,10 +608,10 @@ fn put32(out: &mut [u8], at: usize, value: u32) {
 fn put64(out: &mut [u8], at: usize, value: u64) {
     out[at..at + 8].copy_from_slice(&value.to_be_bytes());
 }
-fn put_element(out: &mut [u8], element: Element<'_>) {
-    put16(out, 4, element.element_type);
-    out[6..8].fill(0);
-    out[8..].copy_from_slice(element.data);
+fn put_padded_element(out: &mut [u8], element: Element<'_>) {
+    put16(out, HEADER_LEN, element.element_type);
+    out[ELEMENT_PADDING_OFFSET..PADDED_ELEMENT_PREFIX].fill(0);
+    out[PADDED_ELEMENT_PREFIX..].copy_from_slice(element.data);
 }
 fn put_list<const N: usize>(out: &mut [u8], values: &[[u8; N]]) {
     for (slot, value) in out.as_chunks_mut::<N>().0.iter_mut().zip(values) {
@@ -655,10 +664,10 @@ impl<'a> ClientRequest<'a> {
                 }
             }
             mt::SET_ADD => Self::Add {
-                element: element(input, 4, 8)?,
+                element: padded_element(input)?,
             },
             mt::SET_REMOVE => Self::Remove {
-                element: element(input, 4, 8)?,
+                element: padded_element(input)?,
             },
             mt::SET_CANCEL => {
                 fixed(input, 8)?;
@@ -721,7 +730,9 @@ impl<'a> ClientRequest<'a> {
                 context(c)?;
                 (112, c.len())
             }
-            Self::Add { element } | Self::Remove { element } => (8, element.data.len()),
+            Self::Add { element } | Self::Remove { element } => {
+                (PADDED_ELEMENT_PREFIX, element.data.len())
+            }
             Self::Iterate | Self::CopyLazyPrepare => (4, 0),
         };
         extent(self.kind(), prefix, payload)
@@ -763,7 +774,7 @@ impl<'a> ClientRequest<'a> {
                 put_options(out, 108, options);
                 out[112..].copy_from_slice(context);
             }
-            Self::Add { element } | Self::Remove { element } => put_element(out, element),
+            Self::Add { element } | Self::Remove { element } => put_padded_element(out, element),
             Self::Cancel { request_id } => put32(out, 4, request_id),
             Self::IterAck { send_more } => put32(out, 4, send_more),
             Self::CopyLazyConnect { cookie } => out[4..8].copy_from_slice(&cookie),
@@ -956,7 +967,7 @@ impl<'a> PeerMessage<'a> {
                 hashes: lists(input, 4)?,
             },
             mt::SET_P2P_ELEMENTS => Self::UnionElements {
-                element: element(input, 4, 8)?,
+                element: padded_element(input)?,
             },
             mt::SET_UNION_P2P_SE | mt::SET_UNION_P2P_SEC => {
                 prefix(input, abi.strata_len())?;
@@ -986,7 +997,7 @@ impl<'a> PeerMessage<'a> {
                 Self::UnionFullDone
             }
             mt::SET_UNION_P2P_FULL_ELEMENT => Self::UnionFullElement {
-                element: element(input, 4, 8)?,
+                element: padded_element(input)?,
             },
             mt::SET_INTERSECTION_P2P_ELEMENT_INFO => {
                 fixed(input, 8)?;
@@ -1138,7 +1149,7 @@ impl<'a> PeerMessage<'a> {
                 put_list(&mut out[4..], hashes)
             }
             Self::UnionElements { element } | Self::UnionFullElement { element } => {
-                put_element(out, element)
+                put_padded_element(out, element)
             }
             Self::UnionStrata { set_size, data, .. } => {
                 let wide = abi.wide();

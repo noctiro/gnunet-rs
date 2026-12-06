@@ -12,10 +12,13 @@ alloc = []
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
-gnunet-session-crypto.workspace = true
+gnunet-eddsa.workspace = true
+gnunet-session-crypto = { workspace = true, features = ["elligator", "tcp"] }
 zeroize.workspace = true
 subtle.workspace = true
+
+[dev-dependencies]
+gnunet-hash.workspace = true
 
 [lints]
 workspace = true

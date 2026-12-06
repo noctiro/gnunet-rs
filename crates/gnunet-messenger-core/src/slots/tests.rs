@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Slot lifecycle tests assert observable state using fallible setup"
-)]
 
 use super::*;
 use core::cell::Cell;

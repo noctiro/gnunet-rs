@@ -147,10 +147,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The assertions check the original stored rows and their independently derived JSON fields"
-    )]
     fn opaque_rows_and_invalid_jwt_fields_do_not_hide_other_credentials() -> Result<(), Error> {
         let limits = Limits::default();
         let mut output = Json::new(limits.output_bytes)?;
@@ -248,10 +244,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The assertions distinguish real resource and JSON output failures from unavailable metadata"
-    )]
     fn resource_and_encoding_failures_remain_errors() -> Result<(), Error> {
         let mut limits = Limits::default();
         limits.json.nodes = 1;

@@ -1,6 +1,6 @@
 //! Consume topology HELLO control at the authenticated CORE boundary.
 use crate::Application;
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_transport::direct_discovery::{
     Book, Limits, SignatureProfile, Snapshot, Update, is_hello_uri,
 };

@@ -1,8 +1,4 @@
 //! Bounded actual GAP local cover/permission models, not network anonymity proof.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible models assert actual original route/shape/write/cover and revoked-admission retirement"
-)]
 use gnunet_crypto::hash512;
 use gnunet_fs::{
     content::encode_data,
@@ -124,11 +120,13 @@ fn higher_queries_wait_for_real_equivalent_relay_writes_and_never_self_cover() -
     let four = get(&mut router, origin, [5; 64])?;
     let five = get(&mut router, origin, [6; 64])?;
     let own = router.start_with_seen(
-        Selection::new(BlockType::DBLOCK, [4; 64])?,
-        44,
-        3,
-        32,
-        60,
+        gap::LocalQuery {
+            selection: &Selection::new(BlockType::DBLOCK, [4; 64])?,
+            tag: 44,
+            anonymity: 3,
+            priority: 32,
+            ttl_seconds: 60,
+        },
         0,
         &[],
         &mut Draw(0),

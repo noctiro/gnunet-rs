@@ -4,7 +4,8 @@
 //! This does not start C CADET or demonstrate encrypted cross-peer CORE IO.
 use gnunet_cadet::{
     connection::{
-        self, Authentication, Book, FrameSlot, Neighbor, NeighborSlot, RouteSlot, RouteStorage,
+        self, Authentication, Book, BookStorage, FrameSlot, Neighbor, NeighborSlot, RouteSlot,
+        RouteStorage,
     },
     tunnel::{
         self, Context, Identity, Role, SkippedChainSlot, SkippedSlot, Storage, context,
@@ -17,14 +18,13 @@ use gnunet_cadet_host::{
     identity_dh::{Connecting, ContextSlot, JobSlot, Port, Step},
     time::Timebase,
 };
-use gnunet_crypto::Entropy;
 use gnunet_pils::{
     HelloLimits, Profile,
     client::{Inbound, Instance},
 };
 use gnunet_pils_host::client::{self as native, Client, LossCause, Progress};
 use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
-use gnunet_types::{Error, MonoInstant};
+use gnunet_types::{Entropy, Error, MonoInstant};
 use gnunet_wire::official::cadet_peer::{ChannelMessage, PathPeers, PeerMessage};
 use std::{
     error::Error as StdError,
@@ -376,7 +376,7 @@ async fn encrypted_keepalive<'id, 'route, 'sender>(
         return Err("modeled connection did not authorize exact encrypted endpoint".into());
     };
     let mut plain = [0; CAPACITY];
-    let received = receiver.open(receiver.scope(), input, &wire[..len], &mut plain)?;
+    let received = receiver.open(receiver.scope(), input, &mut plain)?;
     require(
         received.opened.bytes() == PLAIN
             && matches!(
@@ -431,30 +431,34 @@ async fn scenario<'id>(
     let mut c_book = Book::new(
         &mut ci,
         c_peer,
-        &mut cn,
-        RouteStorage::new(
-            &mut cr,
-            &mut cr_cid_order,
-            &mut cr_endpoint_order,
-            &mut cr_route_work,
-        )?,
-        &mut co,
-        &mut cf,
+        BookStorage {
+            neighbors: &mut cn,
+            routes: RouteStorage::new(
+                &mut cr,
+                &mut cr_cid_order,
+                &mut cr_endpoint_order,
+                &mut cr_route_work,
+            )?,
+            origins: &mut co,
+            frames: &mut cf,
+        },
         now,
         limits,
     )?;
     let mut r_book = Book::new(
         &mut ri,
         r_peer,
-        &mut rn,
-        RouteStorage::new(
-            &mut rr,
-            &mut rr_cid_order,
-            &mut rr_endpoint_order,
-            &mut rr_route_work,
-        )?,
-        &mut ro,
-        &mut rf,
+        BookStorage {
+            neighbors: &mut rn,
+            routes: RouteStorage::new(
+                &mut rr,
+                &mut rr_cid_order,
+                &mut rr_endpoint_order,
+                &mut rr_route_work,
+            )?,
+            origins: &mut ro,
+            frames: &mut rf,
+        },
         now,
         limits,
     )?;

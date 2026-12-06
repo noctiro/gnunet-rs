@@ -1,9 +1,13 @@
 use crate::{
     Element, Entropy, Error, Group, Limits, MembershipJob, Progress, Scalar, Subgroup,
-    field::{G, P, Pow, Pow1, Q, Sampler, mul},
+    field::{G, P, Pow, Pow1, Q, Sampler, mul, signed_generator},
 };
-use crypto_bigint::{CtAssign, Limb, U1024};
+use crypto_bigint::{Choice, CtAssign, Limb, U1024};
 use zeroize::{Zeroize, Zeroizing};
+
+mod decrypt;
+
+pub use decrypt::LocalDecryptJob;
 
 /// Owner-held canonical Zp plaintext, including zero and nonsubgroup residues.
 /// It has no implicit formatting/cloning; exports belong to the caller.
@@ -32,36 +36,24 @@ impl Plaintext {
         out
     }
 }
-enum Magnitude<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Zeroizing<[u8; 8]>),
-}
-impl Magnitude<'_> {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(b) => b,
-            Self::Owned(b) => b.as_ref(),
-        }
-    }
-}
-/// Original exponent-to-plaintext job. It first reduces an arbitrary immutable
-/// signed magnitude modulo q, one input byte per step, then computes g^x.
-pub struct PlaintextGenerate<'a> {
+struct Reduction<'a> {
     group: Group,
+    remaining: &'a [u8],
+    negative: Choice,
+    exponent: Zeroizing<U1024>,
+}
+/// Bounded exponent-to-plaintext job for the fixed ElGamal generator.
+pub struct PlaintextGenerate<'a> {
     limits: Limits,
-    input: Option<Magnitude<'a>>,
-    at: usize,
-    negative: bool,
-    exponent: Option<Zeroizing<U1024>>,
+    reduction: Option<Reduction<'a>>,
     pow: Option<Pow1>,
     result: Option<Plaintext>,
     failure: Option<Error>,
     taken: bool,
 }
 impl<'a> PlaintextGenerate<'a> {
-    /// Pin the caller's immutable original exponent for this job's lifetime.
-    /// Its explicit finite byte cap is the selected retained-input budget;
-    /// no secret MPI or pointer is stored outside the Rust borrow.
+    /// Reduce a borrowed signed magnitude modulo q, one input byte per step,
+    /// then compute the group power. The retained-input budget caps its length.
     pub fn from_signed_bytes(
         group: &Group,
         magnitude: &'a [u8],
@@ -73,56 +65,58 @@ impl<'a> PlaintextGenerate<'a> {
             return Err(Error::Capacity);
         }
         Ok(Self {
-            group: group.clone(),
             limits,
-            input: Some(Magnitude::Borrowed(magnitude)),
-            at: 0,
-            negative,
-            exponent: Some(Zeroizing::new(U1024::ZERO)),
+            reduction: Some(Reduction {
+                group: group.clone(),
+                remaining: magnitude,
+                negative: Choice::from_u8_lsb(u8::from(negative)),
+                exponent: Zeroizing::new(U1024::ZERO),
+            }),
             pow: None,
             result: None,
             failure: None,
             taken: false,
         })
     }
-    /// Generate the public API's g^exponent, handling i64::MIN without negating
-    /// it in signed arithmetic or invoking the fixed C overflow.
+    /// Compute the group power in 64 exponent steps, including for i64::MIN.
     pub fn from_i64(group: &Group, exponent: i64, limits: Limits) -> Result<Self, Error> {
         limits.validate()?;
+        let mut magnitude = Zeroizing::new(exponent.cast_unsigned());
+        let negative = Choice::from_u64_lsb(*magnitude >> (u64::BITS - 1));
+        let negated = Zeroizing::new(magnitude.wrapping_neg());
+        magnitude.ct_assign(&negated, negative);
+        let magnitude = Zeroizing::new(U1024::from_u64(*magnitude));
+        let base = signed_generator(negative)?;
         Ok(Self {
-            group: group.clone(),
             limits,
-            input: Some(Magnitude::Owned(Zeroizing::new(
-                exponent.unsigned_abs().to_be_bytes(),
-            ))),
-            at: 0,
-            negative: exponent < 0,
-            exponent: Some(Zeroizing::new(U1024::ZERO)),
-            pow: None,
+            reduction: None,
+            pow: Some(Pow::new(&base, &magnitude, u64::BITS, &group.p)?),
             result: None,
             failure: None,
             taken: false,
         })
     }
     fn step(&mut self) -> Result<(), Error> {
-        if let Some(input) = &self.input {
-            if self.at < input.bytes().len() {
-                let x = self.exponent.as_ref().ok_or(Error::NotReady)?;
-                let shifted = self.group.mul_q(x, &U1024::from_u32(256));
-                let next = self.group.add_q(
-                    &shifted,
-                    &U1024::from_u32(u32::from(input.bytes()[self.at])),
-                );
-                self.exponent = Some(next);
-                self.at += 1;
+        if let Some(reduction) = &mut self.reduction {
+            if let Some((&byte, remaining)) = reduction.remaining.split_first() {
+                let shifted = reduction
+                    .group
+                    .mul_q(&reduction.exponent, &U1024::from_u32(256));
+                let byte = Zeroizing::new(U1024::from_u8(byte));
+                reduction.exponent = reduction.group.add_q(&shifted, &byte);
+                reduction.remaining = remaining;
                 return Ok(());
             }
-            let mut x = self.exponent.take().ok_or(Error::NotReady)?;
-            if self.negative && *x != U1024::ZERO {
-                *x = Q.wrapping_sub(&x)
-            }
-            self.pow = Some(Pow::new(&G, &x, 1024, &self.group.p)?);
-            self.input = None;
+            let mut reduction = self.reduction.take().ok_or(Error::NotReady)?;
+            let complement = Zeroizing::new(Q.wrapping_sub(&reduction.exponent));
+            let negate = reduction.negative.and(!reduction.exponent.is_zero());
+            reduction.exponent.ct_assign(&complement, negate);
+            self.pow = Some(Pow::new(
+                &G,
+                &reduction.exponent,
+                U1024::BITS,
+                &reduction.group.p,
+            )?);
             return Ok(());
         }
         let pow = self.pow.as_mut().ok_or(Error::NotReady)?;
@@ -134,8 +128,7 @@ impl<'a> PlaintextGenerate<'a> {
     }
     fn fail(&mut self, e: Error) -> Error {
         let e = *self.failure.get_or_insert(e);
-        self.input = None;
-        self.exponent = None;
+        self.reduction = None;
         self.pow = None;
         self.result = None;
         e

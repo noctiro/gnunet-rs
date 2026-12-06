@@ -89,7 +89,7 @@ fn execute(startup: gnunet_service_startup::ClientStartup) -> Result<u8, Cause> 
         binary_name:b"gnunet-dns2gns",
         help:Some(b"Run the configured DNS2GNS UDP gateway. -d/--dns IP is the required numeric recursive DNS upstream, not a daemon flag. [DNS2GNS] BIND_TO and BIND_TO6 are required numeric listener addresses; PORT defaults to 53 only when absent (installed defaults may configure a different port). Each real query and VPN lease uses the gateway's original fixed bounds. Standard -c/-L/-l/-h/-v select actual configuration and diagnostics. Ctrl-C, TERM and parent control close and drain the same gateway/Resolver owners."),
         select_default_filename:true,defaults:Defaults::Native,
-    },selection.options(),std::env::args_os(),&program::Environment::capture(),&mut logger,&clock,&mut io::stdout().lock(),&mut io::stderr().lock());
+    },selection.options(),std::env::args_os(),&program::Environment::capture(),program::PreparationIo::stdio(&mut logger, &clock));
     let reporter = Reporter::new(logger, clock.clone());
     #[cfg(unix)]
     if let Some(notice) = startup.notice {

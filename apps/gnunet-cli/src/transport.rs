@@ -2,7 +2,7 @@
 //! Each record carries its actual source epoch. Only a real END plus complete
 //! output/flush is a completed snapshot; local stop never manufactures END.
 mod standalone;
-use crate::foreground::{Inherited, Signals, Stdout, capture};
+use crate::foreground::{Stdout, capture};
 use gnunet::transport_observation::{self as native, Client, Query, Response};
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
 use gnunet_program_host::{
@@ -14,7 +14,7 @@ use gnunet_program_host::{
     shared_clock::SharedClock,
 };
 use gnunet_service_runtime::clock::RuntimeClock;
-use gnunet_service_startup::ParentControl;
+use gnunet_service_startup::{ClientStartup, ParentControl, StopSignals};
 pub(crate) use standalone::run as run_official;
 use std::{
     cell::{Cell, RefCell},
@@ -374,7 +374,7 @@ async fn run_command(inputs: Inputs) -> Result<(), Failure> {
         driver: Some(resolver),
         shared: shared.clone(),
     };
-    let mut signals = Signals::new(parent)?;
+    let mut signals = StopSignals::for_client(parent)?;
     let original = native::Bounds::after(clock.as_ref(), command.duration)?;
     let hard = original.hard();
     let client = Client::new(endpoint, command.query, native::Limits::default(), original)?;
@@ -398,7 +398,7 @@ async fn run_command(inputs: Inputs) -> Result<(), Failure> {
             let turn = poll_fn(|cx| -> Poll<Result<Turn, Failure>> {
                 reports.register(cx);
                 if stop.get() || reports.failed() { return Poll::Ready(Ok(Turn::Stop)); }
-                match signals.poll(cx) { Poll::Ready(Ok(())) => return Poll::Ready(Ok(Turn::Stop)), Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())), Poll::Pending => {} }
+                match signals.poll_stop(cx) { Poll::Ready(Ok(())) => return Poll::Ready(Ok(Turn::Stop)), Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())), Poll::Pending => {} }
                 if global.as_mut().poll(cx).is_ready() { return Poll::Ready(Ok(Turn::Deadline)); }
                 if let Some(loss) = owner.get()?.poll_native_guard(cx) { return Poll::Ready(Ok(Turn::Native(native::Progress::Lost(loss)))); }
                 if let Some(alarm) = &mut row_alarm && alarm.as_mut().poll(cx).is_ready() { return Poll::Ready(Ok(Turn::RowDeadline)); }
@@ -660,10 +660,7 @@ fn run_program(
         options,
         argv,
         &program::Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     )?;
     let prepared = match prepared {
         Preparation::Ready(p) => *p,
@@ -812,7 +809,7 @@ fn grouped_request(args: &[Vec<u8>], selection: Selection) -> Result<Request, Fa
 
 fn run_selected(
     prepared: program::Prepared,
-    inherited: Inherited,
+    inherited: ClientStartup,
     clock: SharedClock,
     reports: Reporter,
     shared: Shared,
@@ -825,8 +822,12 @@ fn run_selected(
         config.set_value(b"transport", b"HOSTNAME", Some(b"localhost"))?;
         config.set_number(b"transport", b"PORT", 0)?;
     }
+    #[cfg(unix)]
     if let Some(notice) = inherited.notice {
-        reports.warning("transport.observation.parent", format_args!("{notice}"))
+        reports.warning(
+            "transport.observation.parent",
+            format_args!("parent control declaration: {notice:?}"),
+        )
     }
     if reports.failed() {
         return Err("selected TRANSPORT Logger failed before startup".into());

@@ -11,6 +11,7 @@ pub struct NativeScratch<'a> {
     text: &'a mut [u8],
     limits: Limits,
 }
+
 impl<'a> NativeScratch<'a> {
     /// Bind two disjoint caller slices; neither is allocated by this library.
     pub const fn new(work: &'a mut [u8], text: &'a mut [u8], limits: Limits) -> Self {
@@ -68,6 +69,42 @@ impl<'a> NativeScratch<'a> {
         })
     }
 }
+
+/// Caller storage for one native packet graph: object slots and the arena that
+/// backs their names and payloads. No storage is allocated by this view.
+pub struct NativePacketStorage<'arena, 'slots, 'data> {
+    arena: &'arena mut Arena<'data>,
+    queries: &'slots mut [Query<'data>],
+    records: &'slots mut [Record<'data>],
+}
+
+impl<'arena, 'slots, 'data> NativePacketStorage<'arena, 'slots, 'data> {
+    /// Bind one destination for all sections. The arena can still receive
+    /// disjoint allocations after a completed packet borrows the object slots.
+    pub const fn new(
+        arena: &'arena mut Arena<'data>,
+        queries: &'slots mut [Query<'data>],
+        records: &'slots mut [Record<'data>],
+    ) -> Self {
+        Self {
+            arena,
+            queries,
+            records,
+        }
+    }
+
+    fn check_slots(&self, counts: Counts) -> Result<(), Error> {
+        counts.validate_slots(self.queries.len(), self.records.len())
+    }
+
+    fn check_arena(&self, needed: usize) -> Result<(), Error> {
+        if needed > self.arena.remaining() {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Native prefix-pack result. A rejected native lookup makes full size unknown.
 pub struct NativePackReport {
@@ -279,6 +316,7 @@ struct Plan {
     native_size: Option<usize>,
     truncated: bool,
 }
+
 impl Plan {
     const fn new() -> Self {
         Self {
@@ -330,6 +368,12 @@ impl Plan {
         Ok(())
     }
 }
+
+enum Selection {
+    Whole(Counts),
+    Prefix(Counts),
+}
+
 impl<'s, 'a: 's> Packet<'s, 'a> {
     fn validate_native_source(
         self,
@@ -347,20 +391,22 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
         }
         Ok(())
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "All destination slots, text scratch and arena ownership remain explicit in this internal staging boundary."
-    )]
     fn selected_copy<'t, 'b: 't>(
         self,
-        counts: Counts,
+        selection: Selection,
         idna: &impl Idna,
         s: &mut NativeScratch<'_>,
-        a: &mut Arena<'b>,
-        queries: &'t mut [Query<'b>],
-        records: &'t mut [Record<'b>],
-        copy_trailing: bool,
+        destination: NativePacketStorage<'_, 't, 'b>,
     ) -> Result<Packet<'t, 'b>, Error> {
+        let NativePacketStorage {
+            arena,
+            queries,
+            records,
+        } = destination;
+        let (counts, tail) = match selection {
+            Selection::Whole(counts) => (counts, Some(self.trailing)),
+            Selection::Prefix(counts) => (counts, None),
+        };
         let mut qw = 0;
         let mut rw = 0;
         let result = (|| {
@@ -369,7 +415,7 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
                 .zip(&self.queries[..usize::from(counts.queries)])
             {
                 *slot = Query {
-                    name: semantic_result(s.lookup(q.name, idna, a))?,
+                    name: semantic_result(s.lookup(q.name, idna, arena))?,
                     kind: q.kind,
                     class: q.class,
                 };
@@ -381,14 +427,13 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
                 (self.additional, counts.additional),
             ] {
                 for r in &section[..usize::from(count)] {
-                    records[rw] = copy_record(*r, idna, s, a)?;
+                    records[rw] = copy_record(*r, idna, s, arena)?;
                     rw += 1;
                 }
             }
-            if copy_trailing {
-                a.copy(self.trailing)
-            } else {
-                Ok(&[][..])
+            match tail {
+                Some(tail) => arena.copy(tail),
+                None => Ok(&[][..]),
             }
         })();
         let trailing = match result {
@@ -420,21 +465,11 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
         self,
         idna: &impl Idna,
         s: &mut NativeScratch<'_>,
-        a: &mut Arena<'b>,
-        queries: &'t mut [Query<'b>],
-        records: &'t mut [Record<'b>],
+        destination: NativePacketStorage<'_, 't, 'b>,
     ) -> Result<Packet<'t, 'b>, Error> {
         self.validate_native_source(idna, s)?;
         let counts = self.counts()?;
-        let total = self
-            .answers
-            .len()
-            .checked_add(self.authority.len())
-            .and_then(|n| n.checked_add(self.additional.len()))
-            .ok_or(Error::Overflow)?;
-        if queries.len() < self.queries.len() || records.len() < total {
-            return Err(Error::Capacity);
-        }
+        destination.check_slots(counts)?;
         let mut needed = self.trailing.len();
         for q in self.queries {
             needed = needed
@@ -448,10 +483,8 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
                     .ok_or(Error::Overflow)?;
             }
         }
-        if needed > a.remaining() {
-            return Err(Error::Capacity);
-        }
-        self.selected_copy(counts, idna, s, a, queries, records, true)
+        destination.check_arena(needed)?;
+        self.selected_copy(Selection::Whole(counts), idna, s, destination)
     }
     /// Native C-style prefix packing: a semantic ToASCII refusal ends that
     /// section, sets TC and permits later sections. Source native-text failure
@@ -461,18 +494,12 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
     /// URI targets are opaque nonempty bytes, without a UTF8 or IDNA requirement;
     /// an interior NUL is refused here because native CString values cannot hold
     /// it. Raw URI encoding still preserves every target byte.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The codec keeps time, conversion capability, caller scratch, arena, object slots and wire capacity explicit without allocation."
-    )]
-    pub fn pack_native<'t, 'b: 't>(
+    pub fn pack_native(
         self,
         now: AbsoluteTime,
         idna: &impl Idna,
         s: &mut NativeScratch<'_>,
-        a: &mut Arena<'b>,
-        queries: &'t mut [Query<'b>],
-        records: &'t mut [Record<'b>],
+        destination: NativePacketStorage<'_, '_, '_>,
         out: &mut [u8],
         maximum: u16,
     ) -> Result<NativePackReport, Error> {
@@ -501,22 +528,14 @@ impl<'s, 'a: 's> Packet<'s, 'a> {
                 _ => plan.counts.additional = count,
             }
         }
-        let total = usize::from(plan.counts.answers)
-            + usize::from(plan.counts.authority)
-            + usize::from(plan.counts.additional);
-        if queries.len() < usize::from(plan.counts.queries)
-            || records.len() < total
-            || a.remaining() < plan.arena
-        {
-            return Err(Error::Capacity);
-        }
-        let mut canonical = self.selected_copy(plan.counts, idna, s, a, queries, records, false)?;
+        destination.check_slots(plan.counts)?;
+        destination.check_arena(plan.arena)?;
+        let mut canonical =
+            self.selected_copy(Selection::Prefix(plan.counts), idna, s, destination)?;
         if canonical.encoded_len()? != plan.selected_size {
             return Err(Error::InvalidInput);
         }
-        if plan.truncated {
-            canonical.flags |= 0x0200;
-        }
+        canonical.flags = canonical.packed_flags(plan.truncated);
         let written = canonical.encode(now, out)?;
         Ok(NativePackReport {
             written,

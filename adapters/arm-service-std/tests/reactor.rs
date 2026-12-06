@@ -1,17 +1,5 @@
 //! Actual local ARM IPC/process/readiness witnesses using the shared native port.
 #![cfg(unix)]
-#![expect(
-    clippy::expect_used,
-    reason = "Finite owned-resource fixtures require each actual setup/result"
-)]
-#![expect(
-    clippy::panic,
-    reason = "Unexpected native/wire state is a finite witness failure"
-)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite actual native outcome assertions fail the witness while setup errors propagate"
-)]
 use gnunet_arm_core::wire::{
     ArmAbi, List, MonitorStatus, Request, ResultCode, ResultReply, ServiceInfo, ServiceStatus,
     Status, WireId,
@@ -22,14 +10,14 @@ use gnunet_arm_service_core::{
 use gnunet_arm_service_host::{
     addresses::Address,
     listeners::ManagedListeners,
-    reactor::{Clock, Driver, Error, Limits, State, SystemClock},
+    reactor::{Clock, ControlAccess, Driver, Error, Limits, State, SystemClock},
     registry::{self, Registry},
 };
 use gnunet_config::{BinaryPathCache, Configuration, ProjectData};
-use gnunet_service_runtime::service::ServiceOptions;
 use gnunet_service_runtime::{
     Activation, BoundListeners,
-    process::{ChildRegistry, EnvironmentSnapshot},
+    connection::Connection,
+    process::{ChildRegistry, EnvironmentSnapshot, LaunchError},
 };
 use std::{
     cell::Cell,
@@ -51,7 +39,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UnixStream},
 };
-type Test = Result<(), Box<dyn StdError>>;
+type Test<T = ()> = Result<T, Box<dyn StdError>>;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Directory(PathBuf);
 impl Directory {
@@ -84,26 +72,27 @@ impl Drop for Children {
         }
     }
 }
-fn helper() -> &'static Path {
-    static HELPER: OnceLock<PathBuf> = OnceLock::new();
-    HELPER.get_or_init(|| {
-        let path = PathBuf::from(std::env::var_os("GNUNET_TEST_ARM_SPAWN_HELPER").expect(
-            "run cargo xtask verify test or set GNUNET_TEST_ARM_SPAWN_HELPER to the built helper",
-        ));
-        assert!(
-            path.is_absolute() && path.is_file(),
-            "invalid ARM spawn helper: {}",
-            path.display()
-        );
-        path
-    })
+fn helper() -> io::Result<&'static Path> {
+    static HELPER: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            let path = std::env::var_os("GNUNET_TEST_ARM_SPAWN_HELPER")
+                .map(PathBuf::from)
+                .ok_or("set GNUNET_TEST_ARM_SPAWN_HELPER to the built ARM spawn helper")?;
+            if !path.is_absolute() || !path.is_file() {
+                return Err(format!("invalid ARM spawn helper: {}", path.display()));
+            }
+            Ok(path)
+        })
+        .as_deref()
+        .map_err(|error| io::Error::other(error.as_str()))
 }
 fn runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
 }
-fn fixture() -> Result<PathBuf, Box<dyn StdError>> {
+fn fixture() -> Test<PathBuf> {
     static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     BUILT
         .get_or_init(|| {
@@ -125,7 +114,7 @@ fn fixture() -> Result<PathBuf, Box<dyn StdError>> {
         .clone()
         .map_err(Into::into)
 }
-fn config(directory: &Directory) -> Configuration {
+fn config(directory: &Directory) -> Test<Configuration> {
     let mut c = Configuration::default();
     for (k, v) in [
         (
@@ -135,11 +124,11 @@ fn config(directory: &Directory) -> Configuration {
         (b"START_USER_SERVICES", b"YES"),
         (b"START_SYSTEM_SERVICES", b"NO"),
     ] {
-        c.set_value(b"arm", k, Some(v)).expect("owned config");
+        c.set_value(b"arm", k, Some(v))?;
     }
-    c
+    Ok(c)
 }
-fn add(c: &mut Configuration, name: &[u8], binary: &Path, mode: &[u8], control: bool) {
+fn add(c: &mut Configuration, name: &[u8], binary: &Path, mode: &[u8], control: bool) -> Test {
     for (k, v) in [
         (b"TYPE".as_slice(), b"SIMPLE".as_slice()),
         (b"BINARY", b"/different/unexecuted/argv0"),
@@ -148,10 +137,11 @@ fn add(c: &mut Configuration, name: &[u8], binary: &Path, mode: &[u8], control: 
         (b"RUN_PER_USER", b"YES"),
         (b"PIPECONTROL", if control { b"YES" } else { b"NO" }),
     ] {
-        c.set_value(name, k, Some(v)).expect("fixture service");
+        c.set_value(name, k, Some(v))?;
     }
+    Ok(())
 }
-fn environment(directory: &Directory, mode: &str) -> EnvironmentSnapshot {
+fn environment(directory: &Directory, mode: &str) -> Result<EnvironmentSnapshot, LaunchError> {
     EnvironmentSnapshot::from_values(
         [
             (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
@@ -170,9 +160,8 @@ fn environment(directory: &Directory, mode: &str) -> EnvironmentSnapshot {
         ],
         directory.0.clone(),
     )
-    .expect("explicit child environment")
 }
-fn registry(c: &Configuration, e: &EnvironmentSnapshot) -> Registry {
+fn registry(c: &Configuration, e: &EnvironmentSnapshot) -> Result<Registry, registry::Error> {
     Registry::from_config(
         c,
         e,
@@ -180,7 +169,6 @@ fn registry(c: &Configuration, e: &EnvironmentSnapshot) -> Registry {
         &mut BinaryPathCache::new(),
         registry::Limits::default(),
     )
-    .expect("source registry")
 }
 fn row() -> ServiceInfo<'static> {
     ServiceInfo {
@@ -192,10 +180,10 @@ fn row() -> ServiceInfo<'static> {
         last_started_at: 0,
     }
 }
-fn encoded(request: Request<'_>) -> Vec<u8> {
-    let mut b = vec![0; request.encoded_len().expect("request length")];
-    request.encode(&mut b).expect("official request");
-    b
+fn encoded(request: Request<'_>) -> Test<Vec<u8>> {
+    let mut b = vec![0; request.encoded_len()?];
+    request.encode(&mut b)?;
+    Ok(b)
 }
 async fn frame(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
@@ -232,29 +220,39 @@ async fn alongside<C: Clock, F: Future>(
 async fn reply<C: Clock>(
     driver: &mut Driver<'_, '_, '_, '_, '_, C>,
     peer: &mut UnixStream,
-) -> Vec<u8> {
-    tokio::time::timeout(Duration::from_secs(3), alongside(driver, frame(peer)))
-        .await
-        .expect("bounded actual frame")
-        .expect("driver progress")
-        .expect("stream frame")
+) -> Test<Vec<u8>> {
+    Ok(tokio::time::timeout(Duration::from_secs(3), alongside(driver, frame(peer))).await???)
 }
 async fn pump<C: Clock>(
     driver: &mut Driver<'_, '_, '_, '_, '_, C>,
     predicate: impl Fn(&Driver<'_, '_, '_, '_, '_, C>) -> bool,
-) {
+) -> Test {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !predicate(driver) {
         assert!(Instant::now() < deadline, "actual host condition deadline");
-        match tokio::time::timeout(Duration::from_millis(5), driver.drive()).await {
-            Ok(Ok(_)) | Err(_) => {}
-            Ok(Err(e)) => panic!("driver error: {e}"),
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(5), driver.drive()).await {
+            let _activity = result?;
         }
     }
+    Ok(())
 }
-async fn shutdown<C: Clock>(driver: &mut Driver<'_, '_, '_, '_, '_, C>) {
+async fn drive_until_timeout<C: Clock>(driver: &mut Driver<'_, '_, '_, '_, '_, C>) -> Test {
+    if let Ok(error) = tokio::time::timeout(Duration::from_millis(10), async {
+        loop {
+            if let Err(error) = driver.drive().await {
+                break error;
+            }
+        }
+    })
+    .await
+    {
+        return Err(error.into());
+    }
+    Ok(())
+}
+async fn shutdown<C: Clock>(driver: &mut Driver<'_, '_, '_, '_, '_, C>) -> Test {
     driver.shutdown();
-    pump(driver, |d| d.phase() == Phase::Closed).await;
+    pump(driver, |d| d.phase() == Phase::Closed).await
 }
 macro_rules! owners {
     ($registry:ident,$managed:ident,$scope:ident,$slots:ident,$clients:ident,$ls:ident,$bytes:ident,$frames:ident,$owner:ident) => {
@@ -281,16 +279,16 @@ macro_rules! owners {
             &mut $frames,
             ArmAbi::U64Align8,
         )
-        .expect("bounded formal owner");
+        .map_err(Error::Core)?;
     };
 }
 #[test]
 fn actual_control_unix_test_list_fragment_cancel_unknown_and_malformed_eof() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let c = config(&dir);
-        let env = environment(&dir, "hold-control");
-        let registry = registry(&c, &env);
+        let c = config(&dir)?;
+        let env = environment(&dir, "hold-control")?;
+        let registry = registry(&c, &env)?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
         let mut managed = ManagedListeners::new(0);
@@ -302,48 +300,57 @@ fn actual_control_unix_test_list_fragment_cancel_unknown_and_malformed_eof() -> 
             io_slice: 1,
             ..Limits::default()
         };
-        let mut state = State::new(control, limits)?;
+        let mut state = State::new(control, limits, &registry, ControlAccess::default())?;
         let mut rows = [];
-        let mut clock = SystemClock;
-        let options = ServiceOptions::default();
+        let unavailable = Rc::new(Cell::new(false));
+        let mut clock = FaultClock {
+            fail: Rc::clone(&unavailable),
+        };
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+        pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
         let mut peer = UnixStream::connect(dir.0.join("arm.sock")).await?;
-        pump(&mut driver, |d| d.client_count() == 1).await;
-        let test = encoded(Request::Test);
+        let idle = UnixStream::connect(dir.0.join("arm.sock")).await?;
+        pump(&mut driver, |d| d.client_count() == 2).await?;
+
+        unavailable.set(true);
+        drive_until_timeout(&mut driver).await?;
+        let test = encoded(Request::Test)?;
         peer.write_all(&test[..2]).await?;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), async {
-                loop {
-                    driver.drive().await.expect("partial ordinary progress");
-                }
-            })
-            .await
-            .is_err()
-        );
+        drive_until_timeout(&mut driver).await?;
+        drop(idle);
+        pump(&mut driver, |d| d.client_count() == 1).await?;
+
         peer.write_all(&test[2..]).await?;
-        assert_eq!(reply(&mut driver, &mut peer).await, test);
+        let failure: Result<(), Error> = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let _activity = driver.drive().await?;
+            }
+        })
+        .await?;
+        assert!(matches!(failure, Err(Error::Clock(_))));
+        assert_eq!(driver.counters().received, 0);
+        unavailable.set(false);
+        assert_eq!(reply(&mut driver, &mut peer).await?, test);
+        assert_eq!(driver.counters().received, 1);
         peer.write_all(&[0, 4, 253, 232]).await?;
         peer.write_all(&encoded(Request::List {
             reserved: 7,
             id: WireId(91),
-        }))
+        })?)
         .await?;
-        let b = reply(&mut driver, &mut peer).await;
+        let b = reply(&mut driver, &mut peer).await?;
         let list = List::decode(ArmAbi::U64Align8, &b)?;
         assert!(list.is_empty());
         assert_eq!(list.id()?, WireId(91));
@@ -358,7 +365,7 @@ fn actual_control_unix_test_list_fragment_cancel_unknown_and_malformed_eof() -> 
             0
         );
         assert_eq!(driver.client_count(), 0);
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         assert!(!dir.0.join("arm.sock").exists());
         Ok(())
     })
@@ -367,41 +374,43 @@ fn actual_control_unix_test_list_fragment_cancel_unknown_and_malformed_eof() -> 
 fn actual_spawn_monitor_spelling_pipe_term_consuming_reap_and_original_argv0() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"running", &fixture()?, b"control", true);
-        let env = environment(&dir, "control");
+        let mut c = config(&dir)?;
+        add(&mut c, b"running", &fixture()?, b"control", true)?;
+        let env = environment(&dir, "control")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+        pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
         let mut monitor = UnixStream::connect(dir.0.join("arm.sock")).await?;
-        monitor.write_all(&encoded(Request::Monitor)).await?;
+        monitor.write_all(&encoded(Request::Monitor)?).await?;
         assert_eq!(
-            Status::decode(&reply(&mut driver, &mut monitor).await)?.status,
+            Status::decode(&reply(&mut driver, &mut monitor).await?)?.status,
             MonitorStatus::MONITORING_STARTED
         );
         let mut peer = UnixStream::connect(dir.0.join("arm.sock")).await?;
@@ -409,32 +418,32 @@ fn actual_spawn_monitor_spelling_pipe_term_consuming_reap_and_original_argv0() -
             reserved: 3,
             id: WireId(1),
             service: b"RuNnInG",
-        }))
+        })?)
         .await?;
-        let result = ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await)?;
+        let result = ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await?)?;
         assert_eq!(result.result, ResultCode::STARTING);
         assert_eq!(
-            Status::decode(&reply(&mut driver, &mut monitor).await)?.service,
+            Status::decode(&reply(&mut driver, &mut monitor).await?)?.service,
             b"running"
         );
         pump(&mut driver, |_| {
             std::fs::read_to_string(dir.0.join("trace")).is_ok_and(|s| s.contains("ready=1"))
         })
-        .await;
+        .await?;
         peer.write_all(&encoded(Request::Stop {
             reserved: 0,
             id: WireId(2),
             service: b"RuNnInG",
-        }))
+        })?)
         .await?;
-        let status = reply(&mut driver, &mut monitor).await;
+        let status = reply(&mut driver, &mut monitor).await?;
         let status = Status::decode(&status)?;
         assert_eq!(status.status, MonitorStatus::STOPPING);
         assert_eq!(status.service, b"RuNnInG");
-        let result = ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await)?;
+        let result = ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await?)?;
         assert_eq!(result.id, WireId(2));
         assert_eq!(result.result, ResultCode::STOPPED);
-        let status = reply(&mut driver, &mut monitor).await;
+        let status = reply(&mut driver, &mut monitor).await?;
         assert_eq!(Status::decode(&status)?.status, MonitorStatus::STOPPED);
         assert_eq!(driver.counters().spawned, 1);
         assert_eq!(driver.counters().reaped, 1);
@@ -442,7 +451,7 @@ fn actual_spawn_monitor_spelling_pipe_term_consuming_reap_and_original_argv0() -
         let trace = std::fs::read_to_string(dir.0.join("trace"))?;
         assert!(trace.contains("arg0=2f646966666572656e742f756e65786563757465642f6172677630"));
         assert!(trace.contains("control=15"));
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         Ok(())
     })
 }
@@ -450,12 +459,12 @@ fn actual_spawn_monitor_spelling_pipe_term_consuming_reap_and_original_argv0() -
 fn actual_two_listener_demand_preserves_kernel_queues_until_original_child_accepts() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"echo", &fixture()?, b"accept", false);
-        let env = environment(&dir, "accept");
+        let mut c = config(&dir)?;
+        add(&mut c, b"echo", &fixture()?, b"accept", false)?;
+        let env = environment(&dir, "accept")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(2);
         assert!(matches!(
             managed
@@ -479,37 +488,51 @@ fn actual_two_listener_demand_preserves_kernel_queues_until_original_child_accep
                 .map_err(Error::Listener)?,
             gnunet_arm_service_host::listeners::BindOutcome::Bound { .. }
         ));
-        let tcp = match managed.address(1) {
-            Some(Address::Tcp(a)) => *a,
-            _ => panic!("actual bound TCP"),
+        let Some(Address::Tcp(tcp)) = managed.address(1) else {
+            return Err("fixture did not bind its TCP listener".into());
         };
+        let tcp = *tcp;
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits {
+                settlement_budget: 1,
+                ..Limits::default()
+            },
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+        pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
         let mut unix = UnixStream::connect(dir.0.join("service.sock")).await?;
-        unix.write_all(b"queue").await?;
         let mut tcp = TcpStream::connect(tcp).await?;
+        // Neither the child nor either client can finish an exchange yet.
+        // Demand must return its own progress across cooperative yields.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while driver.counters().spawned == 0 {
+                driver.drive().await?;
+            }
+            Ok::<_, Error>(())
+        })
+        .await??;
+        unix.write_all(b"queue").await?;
         tcp.write_all(b"queue").await?;
         let mut u = [0; 11];
         let mut t = [0; 11];
@@ -524,11 +547,11 @@ fn actual_two_listener_demand_preserves_kernel_queues_until_original_child_accep
         .await???;
         assert_eq!(&u, b"child:queue");
         assert_eq!(&t, b"child:queue");
-        pump(&mut driver, |d| d.counters().reaped == 1).await;
+        pump(&mut driver, |d| d.counters().reaped == 1).await?;
         assert_eq!(driver.counters().spawned, 1);
         let trace = std::fs::read_to_string(dir.0.join("trace"))?;
         assert!(trace.contains("accepted=2"));
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         assert!(!dir.0.join("service.sock").exists());
         Ok(())
     })
@@ -549,37 +572,39 @@ impl Clock for FaultClock {
 fn admitted_child_and_lease_survive_clock_error_and_driver_reborrow() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"running", &fixture()?, b"hold-control", true);
+        let mut c = config(&dir)?;
+        add(&mut c, b"running", &fixture()?, b"hold-control", true)?;
         c.set_value(b"running", b"IMMEDIATE_START", Some(b"YES"))?;
         c.set_value(b"running", b"NOARMBIND", Some(b"YES"))?;
-        let env = environment(&dir, "hold-control");
+        let env = environment(&dir, "hold-control")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [row()];
         let flag = Rc::new(Cell::new(true));
         let mut clock = FaultClock { fail: flag.clone() };
-        let options = ServiceOptions::default();
         {
             let mut driver = Driver::new(
                 &mut owner,
-                &registry,
                 &mut managed,
                 &mut children.0,
                 &mut state,
                 gnunet_arm_service_host::process::LaunchContext {
                     config: &c,
-                    helper: helper(),
+                    helper: helper()?,
                     environment: &env,
                 },
-                &options,
                 &mut rows,
                 &mut clock,
             )?;
@@ -591,27 +616,25 @@ fn admitted_child_and_lease_survive_clock_error_and_driver_reborrow() -> Test {
         flag.set(false);
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+        pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
         assert_eq!(driver.counters().spawned, 1);
         assert!(
             tokio::time::timeout(Duration::from_millis(5), driver.drive())
                 .await
                 .is_err()
         );
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         assert_eq!(driver.counters().reaped, 1);
         Ok(())
     })
@@ -621,13 +644,13 @@ fn actual_host_child_capacity_refusal_has_no_ghost_and_does_not_block_original_t
 {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"first", &fixture()?, b"control", true);
-        add(&mut c, b"second", &fixture()?, b"control", true);
-        let env = environment(&dir, "control");
+        let mut c = config(&dir)?;
+        add(&mut c, b"first", &fixture()?, b"control", true)?;
+        add(&mut c, b"second", &fixture()?, b"control", true)?;
+        let env = environment(&dir, "control")?;
         let mut children = Children(ChildRegistry::new(1)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
@@ -635,48 +658,45 @@ fn actual_host_child_capacity_refusal_has_no_ghost_and_does_not_block_original_t
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
         let mut limits = Limits::default();
         limits.process.launch.max_children = 1;
-        let mut state = State::new(control, limits)?;
+        let mut state = State::new(control, limits, &registry, ControlAccess::default())?;
         let mut rows = [row(), row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+        pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
         let mut peer = UnixStream::connect(dir.0.join("arm.sock")).await?;
         peer.write_all(&encoded(Request::Start {
             reserved: 0,
             id: WireId(1),
             service: b"first",
-        }))
+        })?)
         .await?;
         assert_eq!(
-            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await)?.result,
+            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await?)?.result,
             ResultCode::STARTING
         );
         pump(&mut driver, |_| {
             std::fs::read_to_string(dir.0.join("trace")).is_ok_and(|s| s.contains("ready=1"))
         })
-        .await;
+        .await?;
         peer.write_all(&encoded(Request::Start {
             reserved: 0,
             id: WireId(2),
             service: b"second",
-        }))
+        })?)
         .await?;
-        let result = ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await)?;
+        let result = ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await?)?;
         assert_eq!(result.id, WireId(2));
         assert_eq!(result.result, ResultCode::START_FAILED);
         assert_eq!(driver.counters().spawned, 1);
@@ -691,10 +711,10 @@ fn actual_host_child_capacity_refusal_has_no_ghost_and_does_not_block_original_t
             reserved: 0,
             id: WireId(3),
             service: b"first",
-        }))
+        })?)
         .await?;
         assert_eq!(
-            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await)?.result,
+            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await?)?.result,
             ResultCode::STOPPED
         );
         assert_eq!(driver.counters().reaped, 1);
@@ -702,14 +722,14 @@ fn actual_host_child_capacity_refusal_has_no_ghost_and_does_not_block_original_t
             reserved: 0,
             id: WireId(4),
             service: b"second",
-        }))
+        })?)
         .await?;
         assert_eq!(
-            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await)?.result,
+            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut peer).await?)?.result,
             ResultCode::STARTING
         );
         assert_eq!(driver.counters().spawned, 2);
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         assert_eq!(driver.counters().reaped, 2);
         Ok(())
     })
@@ -718,42 +738,44 @@ fn actual_host_child_capacity_refusal_has_no_ghost_and_does_not_block_original_t
 fn actual_nonzero_exit_restarts_at_idle_and_final_shutdown_cancels_the_original_timer() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"repeat", &fixture()?, b"exit1", false);
+        let mut c = config(&dir)?;
+        add(&mut c, b"repeat", &fixture()?, b"exit1", false)?;
         c.set_value(b"repeat", b"IMMEDIATE_START", Some(b"YES"))?;
         c.set_value(b"repeat", b"NOARMBIND", Some(b"YES"))?;
-        let env = environment(&dir, "exit1");
+        let env = environment(&dir, "exit1")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.counters().reaped >= 3).await;
+        pump(&mut driver, |d| d.counters().reaped >= 3).await?;
         assert!(driver.counters().spawned >= 3);
         assert!(driver.service_info(0)?.backoff >= 2000);
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         let count = driver.counters().spawned;
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(
@@ -766,40 +788,110 @@ fn actual_nonzero_exit_restarts_at_idle_and_final_shutdown_cancels_the_original_
     })
 }
 #[test]
-fn empty_registry_driver_reborrow_rejects_foreign_owner_without_touching_original_stream() -> Test {
+fn driver_reborrow_keeps_control_access_and_rejects_a_foreign_owner() -> Test {
+    async fn rejects_loopback(
+        driver: &mut Driver<'_, '_, '_, '_, '_, SystemClock>,
+        address: std::net::SocketAddr,
+    ) -> Test {
+        let accepted = driver.counters().accepted;
+        let mut peer = tokio::net::TcpStream::connect(address).await?;
+        let _activity = tokio::time::timeout(Duration::from_secs(1), driver.drive()).await??;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0])).await??,
+            0
+        );
+        assert_eq!(driver.counters().accepted, accepted);
+        Ok(())
+    }
+
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let c = config(&dir);
-        let env = environment(&dir, "hold-control");
+        let mut c = config(&dir)?;
+        c.set_value(b"arm", b"REJECT_FROM", Some(b"127.0.0.1;"))?;
+        let env = environment(&dir, "hold-control")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
-        let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let address = tcp.local_addr()?;
+        let unix_path = dir.0.join("arm.sock");
+        let unix = std::os::unix::net::UnixListener::bind(&unix_path)?;
+        let control = BoundListeners::bind(
+            &c,
+            b"arm",
+            Activation {
+                sockets: vec![
+                    gnunet_service_runtime::ActivatedSocket::Unix(unix),
+                    gnunet_service_runtime::ActivatedSocket::Tcp(tcp),
+                ],
+            },
+        )
+        .await?;
+        let access = gnunet_service_runtime::acl::AccessPolicy::from_config(&c, b"arm")?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::new(access, None),
+        )?;
         let mut rows = [];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         {
             let mut driver = Driver::new(
                 &mut owner,
-                &registry,
                 &mut managed,
                 &mut children.0,
                 &mut state,
                 gnunet_arm_service_host::process::LaunchContext {
                     config: &c,
-                    helper: helper(),
+                    helper: helper()?,
                     environment: &env,
                 },
-                &options,
                 &mut rows,
                 &mut clock,
             )?;
-            pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+            pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
+            rejects_loopback(&mut driver, address).await?;
+
+            let queued_unix = [
+                UnixStream::connect(&unix_path).await?,
+                UnixStream::connect(&unix_path).await?,
+            ];
+            let mut rejected_tcp = TcpStream::connect(address).await?;
+            // Let the reactor publish both listeners' queued readiness before driving ARM.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            pump(&mut driver, |d| d.counters().accepted == 1).await?;
+            let _activity = tokio::time::timeout(Duration::from_secs(1), driver.drive()).await??;
+            assert_eq!(
+                driver.counters().accepted,
+                1,
+                "TCP gets the next accept turn"
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), rejected_tcp.read(&mut [0])).await??,
+                0,
+                "TCP admission still enforces its rejection policy"
+            );
+            drop(queued_unix);
+            pump(&mut driver, |d| {
+                d.counters().accepted == 2 && d.client_count() == 0
+            })
+            .await?;
+
+            let listener =
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+            let mut peer = TcpStream::connect(listener.local_addr()?).await?;
+            let (stream, _) = listener.accept().await?;
+            assert!(!driver.admit(Connection::from_tcp(stream))?);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0])).await??,
+                0
+            );
+            assert_eq!(driver.counters().accepted, 2);
         }
         let mut foreign_scope = OwnerScope::new();
         let mut foreign_clients = [ClientSlot::new()];
@@ -816,16 +908,14 @@ fn empty_registry_driver_reborrow_rejects_foreign_owner_without_touching_origina
         assert!(matches!(
             Driver::new(
                 &mut foreign,
-                &registry,
                 &mut managed,
                 &mut children.0,
                 &mut state,
                 gnunet_arm_service_host::process::LaunchContext {
                     config: &c,
-                    helper: helper(),
+                    helper: helper()?,
                     environment: &env
                 },
-                &options,
                 &mut rows,
                 &mut clock,
             ),
@@ -833,65 +923,62 @@ fn empty_registry_driver_reborrow_rejects_foreign_owner_without_touching_origina
         ));
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        let mut peer = UnixStream::connect(dir.0.join("arm.sock")).await?;
-        let test = encoded(Request::Test);
+        rejects_loopback(&mut driver, address).await?;
+        let mut peer = UnixStream::connect(unix_path).await?;
+        let test = encoded(Request::Test)?;
         peer.write_all(&test).await?;
-        assert_eq!(reply(&mut driver, &mut peer).await, test);
-        shutdown(&mut driver).await;
+        assert_eq!(reply(&mut driver, &mut peer).await?, test);
+        shutdown(&mut driver).await?;
         Ok(())
     })
 }
 #[test]
-#[expect(
-    clippy::drop_non_drop,
-    reason = "Explicitly end the borrowed view to inspect external persisted socket ownership"
-)]
 fn late_control_admission_survives_real_child_drain_and_persisted_requester_closes_on_owner_drop()
 -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"slow", &fixture()?, b"hold-control", true);
+        let mut c = config(&dir)?;
+        add(&mut c, b"slow", &fixture()?, b"hold-control", true)?;
         c.set_value(b"slow", b"IMMEDIATE_START", Some(b"YES"))?;
         c.set_value(b"slow", b"NOARMBIND", Some(b"YES"))?;
-        let env = environment(&dir, "hold-control");
+        let env = environment(&dir, "hold-control")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
@@ -899,37 +986,41 @@ fn late_control_admission_survives_real_child_drain_and_persisted_requester_clos
             d.phase() == Phase::Serving
                 && std::fs::read_to_string(dir.0.join("trace")).is_ok_and(|s| s.contains("ready=1"))
         })
-        .await;
+        .await?;
         let mut requester = UnixStream::connect(dir.0.join("arm.sock")).await?;
         requester
             .write_all(&encoded(Request::Stop {
                 reserved: 0,
                 id: WireId(1),
                 service: b"ARM",
-            }))
+            })?)
             .await?;
-        pump(&mut driver, |d| d.phase() == Phase::Draining).await;
+        pump(&mut driver, |d| d.phase() == Phase::Draining).await?;
         assert!(dir.0.join("arm.sock").exists());
-        let stopping =
-            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut requester).await)?;
+        let stopping = ResultReply::decode(
+            ArmAbi::U64Align8,
+            &reply(&mut driver, &mut requester).await?,
+        )?;
         assert_eq!(stopping.result, ResultCode::STOPPING);
         let mut late = UnixStream::connect(dir.0.join("arm.sock")).await?;
-        late.write_all(&encoded(Request::Test)).await?;
-        assert_eq!(reply(&mut driver, &mut late).await, encoded(Request::Test));
+        late.write_all(&encoded(Request::Test)?).await?;
+        assert_eq!(
+            reply(&mut driver, &mut late).await?,
+            encoded(Request::Test)?
+        );
         late.write_all(&encoded(Request::Start {
             reserved: 0,
             id: WireId(2),
             service: b"missing",
-        }))
+        })?)
         .await?;
         assert_eq!(
-            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut late).await)?.result,
+            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut late).await?)?.result,
             ResultCode::IN_SHUTDOWN
         );
-        pump(&mut driver, |d| d.phase() == Phase::Closed).await;
+        pump(&mut driver, |d| d.phase() == Phase::Closed).await?;
         assert_eq!(driver.counters().reaped, 1);
         assert!(!dir.0.join("arm.sock").exists());
-        drop(driver);
         assert_eq!(state.persisted_count(), 1);
         let mut byte = [0];
         assert!(
@@ -953,14 +1044,14 @@ fn late_control_admission_survives_real_child_drain_and_persisted_requester_clos
 fn expired_idle_restart_does_not_overtake_actual_fragmented_control_rx_or_nonempty_tx() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"repeat", &fixture()?, b"exit1", false);
+        let mut c = config(&dir)?;
+        add(&mut c, b"repeat", &fixture()?, b"exit1", false)?;
         c.set_value(b"repeat", b"IMMEDIATE_START", Some(b"YES"))?;
         c.set_value(b"repeat", b"NOARMBIND", Some(b"YES"))?;
-        let env = environment(&dir, "exit1");
+        let env = environment(&dir, "exit1")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
@@ -972,22 +1063,21 @@ fn expired_idle_restart_does_not_overtake_actual_fragmented_control_rx_or_nonemp
                 io_slice: 1,
                 ..Limits::default()
             },
+            &registry,
+            ControlAccess::default(),
         )?;
         let mut rows = [row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
@@ -995,15 +1085,18 @@ fn expired_idle_restart_does_not_overtake_actual_fragmented_control_rx_or_nonemp
         pump(&mut driver, |d| {
             d.phase() == Phase::Serving && d.client_count() == 1 && d.counters().reaped == 1
         })
-        .await;
+        .await?;
         assert_eq!(driver.counters().timer_callbacks, 0);
-        peer.write_all(&encoded(Request::Test)).await?;
-        assert_eq!(reply(&mut driver, &mut peer).await, encoded(Request::Test));
+        peer.write_all(&encoded(Request::Test)?).await?;
+        assert_eq!(
+            reply(&mut driver, &mut peer).await?,
+            encoded(Request::Test)?
+        );
         assert_eq!(driver.counters().spawned, 1);
         assert_eq!(driver.counters().timer_callbacks, 0);
-        pump(&mut driver, |d| d.counters().spawned >= 2).await;
+        pump(&mut driver, |d| d.counters().spawned >= 2).await?;
         assert!(driver.counters().timer_callbacks >= 1);
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         Ok(())
     })
 }
@@ -1018,63 +1111,57 @@ fn actual_idle_registration_survives_backward_utc_and_uses_original_absolute_tar
 -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"repeat", &fixture()?, b"exit1", false);
+        let mut c = config(&dir)?;
+        add(&mut c, b"repeat", &fixture()?, b"exit1", false)?;
         c.set_value(b"repeat", b"IMMEDIATE_START", Some(b"YES"))?;
         c.set_value(b"repeat", b"NOARMBIND", Some(b"YES"))?;
-        let env = environment(&dir, "exit1");
+        let env = environment(&dir, "exit1")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [row()];
         let now = Rc::new(Cell::new(10_000_000_000));
         let mut clock = FixedClock(now.clone());
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
         pump(&mut driver, |d| {
             d.counters().reaped == 1 && d.counters().timer_callbacks == 1
         })
-        .await;
+        .await?;
         let original = driver.service_info(0)?.restart_at;
         assert!(original > now.get());
         assert_eq!(driver.counters().timer_callbacks, 1);
         now.set(now.get() - 1_000_000);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), async {
-                loop {
-                    driver.drive().await.expect("retained timer hint");
-                }
-            })
-            .await
-            .is_err()
-        );
+        drive_until_timeout(&mut driver).await?;
         assert_eq!(driver.counters().spawned, 1);
         assert_eq!(driver.counters().timer_callbacks, 1);
         now.set(original);
-        pump(&mut driver, |d| d.counters().spawned == 2).await;
+        pump(&mut driver, |d| d.counters().spawned == 2).await?;
         assert_eq!(driver.counters().timer_callbacks, 2);
         assert_eq!(driver.service_info(0)?.last_started, original);
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         Ok(())
     })
 }
@@ -1082,9 +1169,9 @@ fn actual_idle_registration_survives_backward_utc_and_uses_original_absolute_tar
 fn every_managed_unix_path_is_closed_before_any_actual_control_term_byte() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
+        let mut c = config(&dir)?;
         for name in [b"first".as_slice(), b"second"] {
-            add(&mut c, name, &fixture()?, b"control", true);
+            add(&mut c, name, &fixture()?, b"control", true)?;
             c.set_value(name, b"IMMEDIATE_START", Some(b"YES"))?;
         }
         let paths = format!(
@@ -1112,7 +1199,7 @@ fn every_managed_unix_path_is_closed_before_any_actual_control_term_byte() -> Te
         )?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(2);
         for (index, name) in ["one.sock", "two.sock"].into_iter().enumerate() {
             assert!(matches!(
@@ -1131,22 +1218,24 @@ fn every_managed_unix_path_is_closed_before_any_actual_control_term_byte() -> Te
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [row(), row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
@@ -1155,9 +1244,9 @@ fn every_managed_unix_path_is_closed_before_any_actual_control_term_byte() -> Te
                 && std::fs::read_to_string(dir.0.join("trace"))
                     .is_ok_and(|s| s.matches("ready=1").count() == 2)
         })
-        .await;
+        .await?;
         assert!(dir.0.join("one.sock").exists() && dir.0.join("two.sock").exists());
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         assert_eq!(driver.counters().spawned, 2);
         assert_eq!(driver.counters().term_attempts, 2);
         assert_eq!(driver.counters().reaped, 2);
@@ -1168,22 +1257,18 @@ fn every_managed_unix_path_is_closed_before_any_actual_control_term_byte() -> Te
     })
 }
 #[test]
-#[expect(
-    clippy::drop_non_drop,
-    reason = "Explicitly discard and reconstruct the driver borrow while actual partial TX stays in external State"
-)]
 fn canceled_drive_retains_real_partial_list_tx_and_blocked_peer_does_not_block_other_control()
 -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"large", &fixture()?, b"none", false);
+        let mut c = config(&dir)?;
+        add(&mut c, b"large", &fixture()?, b"none", false)?;
         let binary = vec![b'x'; 60000];
         c.set_value(b"large", b"BINARY", Some(&binary))?;
-        let env = environment(&dir, "none");
+        let env = environment(&dir, "none")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         let specs = registry.specs();
         let mut scope = OwnerScope::new();
@@ -1199,7 +1284,7 @@ fn canceled_drive_retains_real_partial_list_tx_and_blocked_peer_does_not_block_o
             &mut frames,
             ArmAbi::U64Align8,
         )
-        .expect("bounded formal owner");
+        .map_err(Error::Core)?;
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
         let mut state = State::new(
             control,
@@ -1207,73 +1292,64 @@ fn canceled_drive_retains_real_partial_list_tx_and_blocked_peer_does_not_block_o
                 io_slice: 512,
                 ..Limits::default()
             },
+            &registry,
+            ControlAccess::default(),
         )?;
         let mut rows = [row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+        pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
         let (server, mut blocked) = UnixStream::pair()?;
         socket2::SockRef::from(&server).set_send_buffer_size(1024)?;
-        assert!(driver.admit(
-            gnunet_service_runtime::connection::Connection::from_unix(server),
-            gnunet_service_runtime::service::PeerAddress::Unix
-        )?);
+        assert!(driver.admit(Connection::from_unix(server))?);
         blocked
             .write_all(&encoded(Request::List {
                 reserved: 0,
                 id: WireId(77),
-            }))
+            })?)
             .await?;
-        pump(&mut driver, |d| d.counters().handed_off == 1).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), async {
-                loop {
-                    driver.drive().await.expect("partial actual TX progress");
-                }
-            })
-            .await
-            .is_err()
-        );
-        drop(driver);
+        pump(&mut driver, |d| d.counters().handed_off == 1).await?;
+        drive_until_timeout(&mut driver).await?;
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
         let mut other = UnixStream::connect(dir.0.join("arm.sock")).await?;
-        other.write_all(&encoded(Request::Test)).await?;
-        assert_eq!(reply(&mut driver, &mut other).await, encoded(Request::Test));
-        let bytes = reply(&mut driver, &mut blocked).await;
+        other.write_all(&encoded(Request::Test)?).await?;
+        assert_eq!(
+            reply(&mut driver, &mut other).await?,
+            encoded(Request::Test)?
+        );
+        let bytes = reply(&mut driver, &mut blocked).await?;
         let listing = List::decode(ArmAbi::U64Align8, &bytes)?;
         assert_eq!(listing.id()?, WireId(77));
-        assert_eq!(listing.get(0)?.expect("original row").binary, binary);
+        assert_eq!(
+            listing.get(0)?.ok_or("missing original list row")?.binary,
+            binary
+        );
         assert_eq!(driver.counters().handed_off, 2);
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         Ok(())
     })
 }
@@ -1283,8 +1359,8 @@ fn dedicated_registry_rejects_foreign_live_child_and_returns_foreign_actual_comp
     runtime()?.block_on(async {
         use gnunet_service_runtime::process::{self, NativeCommand, ProcessLimits, SpawnResult};
         let dir = Directory::new()?;
-        let c = config(&dir);
-        let env = environment(&dir, "none");
+        let c = config(&dir)?;
+        let env = environment(&dir, "none")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
         let target = fixture()?;
@@ -1301,37 +1377,39 @@ fn dedicated_registry_rejects_foreign_live_child_and_returns_foreign_actual_comp
         };
         let SpawnResult::Admitted(foreign) = process::spawn(
             &c,
-            helper(),
+            helper()?,
             command,
             ProcessLimits::default(),
             &mut children.0,
         )?
         else {
-            panic!("actual foreign fixture admission");
+            return Err("foreign fixture child was not admitted".into());
         };
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         assert!(matches!(
             Driver::new(
                 &mut owner,
-                &registry,
                 &mut managed,
                 &mut children.0,
                 &mut state,
                 gnunet_arm_service_host::process::LaunchContext {
                     config: &c,
-                    helper: helper(),
+                    helper: helper()?,
                     environment: &env
                 },
-                &options,
                 &mut rows,
                 &mut clock,
             ),
@@ -1346,25 +1424,20 @@ fn dedicated_registry_rejects_foreign_live_child_and_returns_foreign_actual_comp
         }
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        let error = driver
-            .drive()
-            .await
-            .expect_err("unrelated completed credit is not this daemon child");
-        let Error::ForeignCompletion(receipt) = error else {
-            panic!("actual foreign completion receipt");
+        let completion = driver.drive().await;
+        let Err(Error::ForeignCompletion(receipt)) = completion else {
+            return Err(format!("expected foreign completion receipt, got {completion:?}").into());
         };
         assert_eq!(receipt.child, foreign.child);
         assert_eq!(
@@ -1372,7 +1445,7 @@ fn dedicated_registry_rejects_foreign_live_child_and_returns_foreign_actual_comp
             gnunet_service_runtime::process::ChildExit::Exited(0)
         );
         assert_eq!(driver.counters().reaped, 0);
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         Ok(())
     })
 }
@@ -1381,9 +1454,9 @@ fn dedicated_registry_rejects_foreign_live_child_and_returns_foreign_actual_comp
 fn ready_clients_and_each_stream_direction_progress_before_an_earlier_backlog_drains() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let c = config(&dir);
-        let env = environment(&dir, "hold-control");
-        let registry = registry(&c, &env);
+        let c = config(&dir)?;
+        let env = environment(&dir, "hold-control")?;
+        let registry = registry(&c, &env)?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
         let mut managed = ManagedListeners::new(0);
@@ -1391,44 +1464,40 @@ fn ready_clients_and_each_stream_direction_progress_before_an_earlier_backlog_dr
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+        pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
         let (first, mut first_peer) = UnixStream::pair()?;
         let (second, mut second_peer) = UnixStream::pair()?;
-        assert!(driver.admit(
-            gnunet_service_runtime::connection::Connection::from_unix(first),
-            gnunet_service_runtime::service::PeerAddress::Unix
-        )?);
-        assert!(driver.admit(
-            gnunet_service_runtime::connection::Connection::from_unix(second),
-            gnunet_service_runtime::service::PeerAddress::Unix
-        )?);
+        assert!(driver.admit(Connection::from_unix(first))?);
+        assert!(driver.admit(Connection::from_unix(second))?);
         first_peer
-            .write_all(&encoded(Request::Test).repeat(32))
+            .write_all(&encoded(Request::Test)?.repeat(32))
             .await?;
         second_peer
             .write_all(&encoded(Request::List {
                 reserved: 0,
                 id: WireId(0x73),
-            }))
+            })?)
             .await?;
         for _ in 0..8 {
             let _activity = tokio::time::timeout(Duration::from_secs(1), driver.drive()).await??;
@@ -1449,8 +1518,8 @@ fn ready_clients_and_each_stream_direction_progress_before_an_earlier_backlog_dr
             first.is_ok(),
             "an active stream's own TX must progress while its RX stays ready"
         );
-        assert_eq!(first??, encoded(Request::Test));
-        shutdown(&mut driver).await;
+        assert_eq!(first??, encoded(Request::Test)?);
+        shutdown(&mut driver).await?;
         Ok(())
     })
 }
@@ -1459,11 +1528,11 @@ fn ready_clients_and_each_stream_direction_progress_before_an_earlier_backlog_dr
 fn queued_managed_demand_progresses_while_control_input_remains_ready() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"demand", &fixture()?, b"accept", false);
+        let mut c = config(&dir)?;
+        add(&mut c, b"demand", &fixture()?, b"accept", false)?;
         c.set_value(b"demand", b"START_ON_DEMAND", Some(b"YES"))?;
-        let env = environment(&dir, "accept");
-        let registry = registry(&c, &env);
+        let env = environment(&dir, "accept")?;
+        let registry = registry(&c, &env)?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
         let mut managed = ManagedListeners::new(1);
@@ -1480,35 +1549,34 @@ fn queued_managed_demand_progresses_while_control_input_remains_ready() -> Test 
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits::default())?;
+        let mut state = State::new(
+            control,
+            Limits::default(),
+            &registry,
+            ControlAccess::default(),
+        )?;
         let mut rows = [row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children.0,
             &mut state,
             gnunet_arm_service_host::process::LaunchContext {
                 config: &c,
-                helper: helper(),
+                helper: helper()?,
                 environment: &env,
             },
-            &options,
             &mut rows,
             &mut clock,
         )?;
-        pump(&mut driver, |d| d.phase() == Phase::Serving).await;
+        pump(&mut driver, |d| d.phase() == Phase::Serving).await?;
         let (control, mut peer) = UnixStream::pair()?;
-        assert!(driver.admit(
-            gnunet_service_runtime::connection::Connection::from_unix(control),
-            gnunet_service_runtime::service::PeerAddress::Unix
-        )?);
+        assert!(driver.admit(Connection::from_unix(control))?);
         let mut queued = UnixStream::connect(path).await?;
         queued.write_all(b"queue").await?;
-        peer.write_all(&encoded(Request::Test).repeat(64)).await?;
-        pump(&mut driver, |d| d.counters().spawned == 1).await;
+        peer.write_all(&encoded(Request::Test)?.repeat(64)).await?;
+        pump(&mut driver, |d| d.counters().spawned == 1).await?;
         assert!(
             driver.counters().received < 64,
             "ready managed demand must run before an earlier control backlog drains"
@@ -1517,100 +1585,86 @@ fn queued_managed_demand_progresses_while_control_input_remains_ready() -> Test 
         let read = alongside(&mut driver, queued.read_exact(&mut response)).await?;
         let _count = read?;
         assert_eq!(&response, b"child:queue");
-        shutdown(&mut driver).await;
+        shutdown(&mut driver).await?;
         Ok(())
     })
 }
 
 #[test]
-#[expect(
-    clippy::drop_non_drop,
-    reason = "Explicitly end the borrowed view to inspect external persisted socket ownership"
-)]
 fn persisted_self_stop_malformed_message_keeps_actual_socket_until_external_state_drop() -> Test {
     runtime()?.block_on(async {
         let dir = Directory::new()?;
-        let mut c = config(&dir);
-        add(&mut c, b"slow", &fixture()?, b"hold-control", true);
+        let mut c = config(&dir)?;
+        add(&mut c, b"slow", &fixture()?, b"hold-control", true)?;
         c.set_value(b"slow", b"IMMEDIATE_START", Some(b"YES"))?;
         c.set_value(b"slow", b"NOARMBIND", Some(b"YES"))?;
-        let env = environment(&dir, "hold-control");
+        let env = environment(&dir, "hold-control")?;
         let mut children = Children(ChildRegistry::new(8)?);
         children.0.prepare()?;
-        let registry = registry(&c, &env);
+        let registry = registry(&c, &env)?;
         let mut managed = ManagedListeners::new(0);
         owners!(
             registry, managed, scope, slots, clients, ls, bytes, frames, owner
         );
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
-        let mut state = State::new(control, Limits { clients: 2, ..Limits::default() })?;
+        let mut state = State::new(control, Limits { clients: 2, ..Limits::default() }, &registry, ControlAccess::default())?;
         let mut rows = [row()];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         let mut driver = Driver::new(&mut owner,
-&registry,
 &mut managed,
 &mut children.0,
 &mut state,
-gnunet_arm_service_host::process::LaunchContext { config: &c, helper: helper(), environment: &env },
-&options,
+gnunet_arm_service_host::process::LaunchContext { config: &c, helper: helper()?, environment: &env },
 &mut rows,
 &mut clock,)?;
         pump(&mut driver, |d| {
             d.phase() == Phase::Serving
                 && std::fs::read_to_string(dir.0.join("trace")).is_ok_and(|s| s.contains("ready=1"))
         })
-        .await;
+        .await?;
         let mut requester = UnixStream::connect(dir.0.join("arm.sock")).await?;
         requester
             .write_all(&encoded(Request::Stop {
                 reserved: 0,
                 id: WireId(1),
                 service: b"ARM",
-            }))
+            })?)
             .await?;
-        pump(&mut driver, |d| d.phase() == Phase::Draining).await;
+        pump(&mut driver, |d| d.phase() == Phase::Draining).await?;
         assert!(dir.0.join("arm.sock").exists());
         let stopping =
-            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut requester).await)?;
+            ResultReply::decode(ArmAbi::U64Align8, &reply(&mut driver, &mut requester).await?)?;
         assert_eq!(stopping.result, ResultCode::STOPPING);
         // Registered fixed-size type15 with five bytes: safe generic MQ error.
         requester.write_all(&[0, 5, 0, 15, 0]).await?;
-        pump(&mut driver, |d| d.client_count()==0).await;
+        pump(&mut driver, |d| d.client_count()==0).await?;
         assert_eq!(driver.phase(),Phase::Draining);
         assert_eq!(driver.counters().reaped,0);
-        drop(driver);
         let retained=state.persisted_count();
         let mut byte=[0];
         let observed=tokio::time::timeout(Duration::from_millis(30),requester.read(&mut byte)).await;
         assert!(observed.is_err(),"persisted requester was physically closed during child drain: read={observed:?}, retained={retained}");
         assert_eq!(retained,1);
         let mut driver=Driver::new(&mut owner,
-&registry,
 &mut managed,
 &mut children.0,
 &mut state,
-gnunet_arm_service_host::process::LaunchContext { config: &c, helper: helper(), environment: &env },
-&options,
+gnunet_arm_service_host::process::LaunchContext { config: &c, helper: helper()?, environment: &env },
 &mut rows,
 &mut clock,)?;
         assert_eq!(driver.counters().closed, 0);
         let (additional, mut additional_peer) = UnixStream::pair()?;
-        assert!(driver.admit(
-            gnunet_service_runtime::connection::Connection::from_unix(additional),
-            gnunet_service_runtime::service::PeerAddress::Unix,
-        )?);
+        assert!(driver.admit(Connection::from_unix(additional))?);
         let (excess, mut excess_peer) = UnixStream::pair()?;
-        assert!(matches!(driver.admit(
-            gnunet_service_runtime::connection::Connection::from_unix(excess),
-            gnunet_service_runtime::service::PeerAddress::Unix,
-        ), Err(Error::Capacity)));
+        assert!(matches!(
+            driver.admit(Connection::from_unix(excess)),
+            Err(Error::Capacity)
+        ));
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), excess_peer.read(&mut byte)).await??, 0);
         assert_eq!(driver.client_count(), 1);
-        pump(&mut driver, |d| d.phase() == Phase::Closed).await;
+        pump(&mut driver, |d| d.phase() == Phase::Closed).await?;
         assert_eq!(driver.counters().reaped, 1);
         assert!(!dir.0.join("arm.sock").exists());
-        drop(driver);
         assert_eq!(state.persisted_count(), 1);
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), additional_peer.read(&mut byte)).await??, 0);
         let mut byte = [0];

@@ -35,10 +35,6 @@ fn counter() -> (Arc<Counter>, Waker) {
     (count, waker)
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent owner and wake assertions in a fallible fixture test"
-)]
 fn backwards_adjustment_wakes_all_original_waits_and_returns_coherent_revision() -> Result<(), Error>
 {
     let clock = SharedClock::new(2, Arc::new(Wall(AtomicU64::new(100_000_000))))?;
@@ -65,10 +61,6 @@ fn backwards_adjustment_wakes_all_original_waits_and_returns_coherent_revision()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent owner and wake assertions in a fallible fixture test"
-)]
 fn changed_ready_poll_retains_waker_and_cancelled_wait_can_replace_it() -> Result<(), Error> {
     let clock = SharedClock::new(1, Arc::new(Wall(AtomicU64::new(1))))?;
     let mut subscriber = clock.subscribe()?;
@@ -85,10 +77,6 @@ fn changed_ready_poll_retains_waker_and_cancelled_wait_can_replace_it() -> Resul
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent owner and wake assertions in a fallible fixture test"
-)]
 fn drop_releases_only_its_original_slot_and_new_listener_has_no_old_wake() -> Result<(), Error> {
     let clock = SharedClock::new(2, Arc::new(Wall(AtomicU64::new(1))))?;
     let mut old = clock.subscribe()?;
@@ -113,10 +101,6 @@ fn drop_releases_only_its_original_slot_and_new_listener_has_no_old_wake() -> Re
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check clock access from an actual wake callback"
-)]
 fn wake_can_read_the_published_revision_without_holding_the_state_lock()
 -> Result<(), Box<dyn std::error::Error>> {
     struct ReadOnWake {
@@ -156,10 +140,6 @@ fn wake_can_read_the_published_revision_without_holding_the_state_lock()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent owner and wake assertions in a fallible fixture test"
-)]
 fn speedup_publishes_real_effect_while_stop_keeps_offset_and_does_not_forge_wake()
 -> Result<(), Box<dyn std::error::Error>> {
     let clock = SharedClock::new(1, Arc::new(Wall(AtomicU64::new(100_000_000))))?;
@@ -183,10 +163,6 @@ fn speedup_publishes_real_effect_while_stop_keeps_offset_and_does_not_forge_wake
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Old cleanup authority must not cancel the replacement speedup task"
-)]
 fn exact_stop_ticket_cannot_cancel_a_newly_started_replacement()
 -> Result<(), Box<dyn std::error::Error>> {
     let clock = SharedClock::new(0, Arc::new(Wall(AtomicU64::new(1))))?;
@@ -206,10 +182,6 @@ fn exact_stop_ticket_cannot_cancel_a_newly_started_replacement()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "FOREVER is a source sentinel, not a due timestamp even if the caller samples MAX"
-)]
 fn forever_speedup_ticket_never_becomes_due_at_max_and_failed_tick_is_atomic()
 -> Result<(), Box<dyn std::error::Error>> {
     use gnunet_program_host::clock::{Clock, Start};

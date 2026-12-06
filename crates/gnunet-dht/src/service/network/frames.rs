@@ -5,7 +5,7 @@ use crate::service::{
     storage::retained::{Interest, Retained},
 };
 use alloc::vec::Vec;
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,

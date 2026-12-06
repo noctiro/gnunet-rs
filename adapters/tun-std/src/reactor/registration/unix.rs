@@ -58,7 +58,7 @@ fn read_once(
         Poll::Ready(Ok(ready)) => ready,
     };
     match ready
-        .try_io(|io| nix::unistd::read(io.get_ref().descriptor()?, bytes).map_err(io::Error::from))
+        .try_io(|io| nix::unistd::read(io.get_ref().descriptor(), bytes).map_err(io::Error::from))
     {
         Err(_) => {
             // Cached Ready may not have stored a waker before try_io cleared it.
@@ -80,7 +80,7 @@ fn write_once(
         Poll::Ready(Ok(ready)) => ready,
     };
     match ready
-        .try_io(|io| nix::unistd::write(io.get_ref().descriptor()?, bytes).map_err(io::Error::from))
+        .try_io(|io| nix::unistd::write(io.get_ref().descriptor(), bytes).map_err(io::Error::from))
     {
         Err(_) => {
             // Cached Ready may not have stored a waker before try_io cleared it.

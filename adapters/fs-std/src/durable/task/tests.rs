@@ -1,8 +1,4 @@
 //! A physical crash-prefix fixture, not a native process-kill claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The fallible crash fixture asserts genuine content receipts and refusal boundaries"
-)]
 use super::{Task, lock};
 use crate::durable::{Cause, Disposition, EntryBinding, Phase, TempFact, model::Event, store};
 use crate::network::{
@@ -117,6 +113,125 @@ fn publish(buffers: &mut Buffers, cache: &mut Repository, bytes: &[u8]) -> TestR
         )?
         .content)
 }
+
+#[test]
+fn associated_range_revalidates_original_inline_bytes_without_its_download_cache() -> TestResult {
+    use crate::{
+        durable::{RootMode, SearchOrigin, SearchRoot, TaskControl},
+        network::range::Destination,
+        search::MetadataItem,
+    };
+    use gnunet_client_host::EndpointSource;
+
+    let temporary = Temporary::new()?;
+    let task_path = temporary.0.join("download");
+    let mut output = OutputDir::open(&temporary.0)?;
+    let name = Path::new("file.bin");
+    let final_path = temporary.0.join(name);
+    let bytes = b"whose bytes survive a restart";
+    let mut buffers = Buffers::new();
+    let content = publish(
+        &mut buffers,
+        &mut Repository::open(temporary.0.join("publication"))?,
+        bytes,
+    )?;
+    let origin = SearchOrigin {
+        search: [17; 32],
+        result: [91; 64],
+    };
+    let options = TreeDownloadOptions::new(DownloadOptions::new(AbsoluteTime::from_micros(0)));
+    let limits = store::Limits::default();
+    let selection = 6..11;
+    let mut task = Task::prepare_associated(
+        &task_path,
+        name,
+        content.uri(),
+        RootMode::File { selection },
+        options,
+        limits,
+        SearchRoot::new(
+            origin,
+            Arc::from([MetadataItem::from_item(Item {
+                kind: 174,
+                format: Format::Binary,
+                data: bytes,
+                plugin: Some(b"<gnunet>\0"),
+                mime: None,
+            })?]),
+        ),
+    )?;
+    let physical = task.directory_identity()?;
+    let manifest = task.manifest_binding()?;
+    assert_eq!(task.status()?.root, None);
+    task.attach(&mut output)?;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let run = |task: &mut Task,
+               cache: &mut Repository,
+               buffers: &mut Buffers,
+               endpoint: &str|
+     -> TestResult<crate::durable::Outcome> {
+        let source = EndpointSource::unix(temporary.0.join(endpoint));
+        let deadline =
+            AbsoluteTime::from_micros(source.clock().sample()?.now.as_micros() + 4_000_000);
+        runtime
+            .block_on(task.run(source, buffers, cache, deadline, |_| TaskControl::Continue))
+            .map_err(|error| -> Box<dyn std::error::Error> { error })
+    };
+    let mut first_cache = Repository::open(temporary.0.join("first-cache"))?;
+    let first = run(
+        &mut task,
+        &mut first_cache,
+        &mut buffers,
+        "original-unbound.sock",
+    )?;
+    assert_eq!(
+        first.file.ok_or("missing selected receipt")?.destination,
+        Destination::SinkCompleted
+    );
+    drop(first_cache);
+    drop(task);
+
+    let mut task = Task::open_associated_exact(&task_path, limits, physical, manifest)?;
+    assert_eq!(task.search_origin()?, Some(origin));
+    task.attach(&mut output)?;
+    let mut new_cache = Repository::open(temporary.0.join("new-empty-cache"))?;
+    let recovered = run(
+        &mut task,
+        &mut new_cache,
+        &mut buffers,
+        "replacement-unbound.sock",
+    )?;
+    assert_eq!(recovered.progress.revalidated_files, 1);
+    assert_eq!(
+        recovered
+            .file
+            .ok_or("missing recovered receipt")?
+            .destination,
+        Destination::ExistingFileCompared
+    );
+    let mut observed = fs::read(&final_path)?;
+    assert_eq!(&observed[6..11], &bytes[6..11]);
+    observed[8] ^= 1;
+    fs::write(&final_path, &observed)?;
+    let failure = run(
+        &mut task,
+        &mut new_cache,
+        &mut buffers,
+        "replacement-unbound.sock",
+    )
+    .err()
+    .ok_or("corrupted original file was accepted")?;
+    assert!(
+        matches!(failure.downcast_ref::<crate::durable::Failure>(), Some(failure) if matches!(&failure.cause, Cause::RangeRevalidate(error) if matches!(&error.operation, crate::Error::SourceChanged))),
+        "unexpected tampering refusal: {failure:?}"
+    );
+    assert_eq!(fs::read(&final_path)?, observed);
+    Ok(())
+}
+
 #[test]
 fn interrupted_cancel_reconciles_real_original_link_without_replacing_foreign_names() -> TestResult
 {
@@ -134,7 +249,7 @@ fn interrupted_cancel_reconciles_real_original_link_without_replacing_foreign_na
     let root = publish(&mut buffers, &mut cache, &directory_bytes)?;
     let mut parent = OutputDir::open(&temporary.0)?;
     let mut policy = TreeDownloadOptions::new(DownloadOptions::new(AbsoluteTime::from_micros(0)));
-    policy.max_namespace_bytes = 64;
+    policy.limits.max_namespace_bytes = 64;
     let mut task = Task::create(
         &task_path,
         &mut parent,
@@ -147,25 +262,23 @@ fn interrupted_cancel_reconciles_real_original_link_without_replacing_foreign_na
     // Derive the entry coordinates through the real authenticated parent parser
     // and original shared Paths/Walk admission; no VerifiedFile is fabricated.
     let mut instance = dir::walk::Instance::new();
-    let mut slots = vec![dir::walk::Slot::empty(); 2];
-    let mut names = [0; 64];
-    let mut owner = dir::walk::Walk::new(
+    let mut owner = dir::walk::GrowingWalk::new(
         &mut instance,
-        &mut slots,
-        &mut names,
         root,
         dir::walk::Kind::Directory,
         dir::walk::Limits {
             max_depth: 64,
             max_entries: 1,
-            max_total_bytes: policy.max_total_bytes,
+            max_total_bytes: policy.limits.max_total_bytes,
             max_queued: 2,
             shared: dir::walk::SharedPolicy::VisitAgain,
             cycles: dir::walk::CyclePolicy::Reject,
         },
+        policy.limits.max_namespace_bytes,
     )?;
     let mut paths = Paths {
         jobs: vec![Job {
+            index: None,
             id: root_id(root),
             parent: None,
             kind: dir::walk::Kind::Directory,
@@ -180,7 +293,7 @@ fn interrupted_cancel_reconciles_real_original_link_without_replacing_foreign_na
         &mut cache,
         root,
         Limits::default(),
-        policy.directory,
+        policy.limits.directory,
         |entry| paths.admit(&mut owner, work.id, Path::new(""), entry, policy),
     )?;
     owner.finish_directory(work.id, receipt)?;

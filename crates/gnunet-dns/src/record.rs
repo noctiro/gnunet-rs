@@ -344,6 +344,10 @@ pub struct Record<'a> {
     pub data: RData<'a>,
 }
 impl<'a> Record<'a> {
+    // Type, class, TTL and RDLENGTH, excluding the owner name.
+    pub(crate) const FIXED_FIELDS_LEN: usize = 3 * size_of::<u16>() + size_of::<u32>();
+    pub(crate) const MIN_ENCODED_LEN: usize = Name::ROOT.wire_len() + Self::FIXED_FIELDS_LEN;
+
     /// Empty placeholder for caller-owned object slots.
     pub const EMPTY: Self = Self {
         name: Name::ROOT,
@@ -373,7 +377,7 @@ impl<'a> Record<'a> {
         let data = self.data_len()?;
         self.name
             .wire_len()
-            .checked_add(10)
+            .checked_add(Self::FIXED_FIELDS_LEN)
             .and_then(|n| n.checked_add(data))
             .ok_or(Error::Overflow)
     }

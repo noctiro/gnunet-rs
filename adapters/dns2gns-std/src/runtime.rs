@@ -1,28 +1,28 @@
 //! Bounded fair caller polling. No native request future is detached or spawned.
 mod listener;
 mod task;
+mod tasks;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     BindOptions, Binding, Event, Failure, Limits, Ports, Progress, Report, RequestError,
-    RequestReport, StopReason,
-    budget::duration_micros,
+    RequestReport, SharedRequestReport, StopReason,
+    budget::{Lifetime, duration_micros},
     request::{self, Routes},
 };
 use gnunet_dnsstub_host::DatagramScratch;
-use gnunet_resources::PackedSlots;
-use gnunet_types::Error as Fault;
-use listener::Listener;
+use gnunet_service_runtime::clock::Bounds;
+use gnunet_types::{AbsoluteTime, Error as Fault};
+use listener::{Listener, ListenerId, ReplyRoute};
 use std::{
-    cell::Cell,
     io,
     net::SocketAddr,
-    rc::Rc,
     sync::Arc,
     task::{Context, Poll},
 };
 use task::{Step as TaskStep, Task};
+use tasks::Tasks;
 use tokio::time::Instant;
 
 /// One original gateway. Every active slot retains its exact original future
@@ -31,11 +31,11 @@ pub struct Runtime {
     listeners: [Option<Listener>; 2],
     routes: Arc<Routes>,
     limits: Limits,
-    tasks: PackedSlots<Task>,
+    tasks: Tasks,
     buffer: Vec<u8>,
     serial: u64,
     task_cursor: usize,
-    listener_cursor: usize,
+    listener_cursor: ListenerId,
     receive_first: bool,
     closing: bool,
     closed: bool,
@@ -69,8 +69,8 @@ impl Runtime {
                 return Err(fail(RequestError::Protocol(Fault::Conflict)));
             }
         }
-        let tasks = PackedSlots::new(limits.requests)
-            .map_err(|error| fail(RequestError::Protocol(error)))?;
+        let tasks =
+            Tasks::new(limits.requests).map_err(|error| fail(RequestError::Protocol(error)))?;
         let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(limits.packet.maximum_packet_bytes + 1)
@@ -109,7 +109,7 @@ impl Runtime {
             buffer,
             serial: 0,
             task_cursor: 0,
-            listener_cursor: 0,
+            listener_cursor: ListenerId::V4,
             receive_first: true,
             closing: false,
             closed: false,
@@ -130,21 +130,24 @@ impl Runtime {
         self.closing = true;
         self.listeners = [None, None];
         self.report.listeners_released = true;
-        for task in self.tasks.values() {
-            task.stop(StopReason::Shutdown);
-        }
+        self.tasks.stop();
     }
-    /// Native first: register original timers and drive only expired/canceled
+    /// Native first: register the earliest original deadline and drive expired/canceled
     /// original futures through synchronous source retirement. No clock is needed.
     pub fn poll_native_guard(
         &mut self,
         cx: &mut Context<'_>,
         observer: &mut impl FnMut(Event),
     ) -> Option<Progress> {
-        if self.closed {
+        if self.closed || (!self.tasks.poll_alarm(cx) && !self.tasks.has_retiring()) {
             return None;
         }
-        self.poll_tasks(cx, observer, Task::poll_stopping)
+        let progress = self.poll_tasks(cx, observer, Task::poll_stopping);
+        if progress.is_none() && self.tasks.poll_alarm(cx) {
+            // A later deadline may have elapsed after we passed its row.
+            cx.waker().wake_by_ref();
+        }
+        progress
     }
     /// Drive one fair native/query/send step. Each observable event returns
     /// immediately, allowing the original caller's permanent Logger gate.
@@ -214,14 +217,12 @@ impl Runtime {
     pub fn into_report(mut self) -> Report {
         self.begin_close();
         let unresolved = self.tasks.len();
-        self.tasks.clear();
         self.report.unresolved = unresolved;
         self.report.active = 0;
         self.report.quiescent = self.closed && unresolved == 0;
         self.report
     }
-    fn finish(&mut self, report: RequestReport, observer: &mut impl FnMut(Event)) {
-        let report = Arc::new(report);
+    fn finish(&mut self, report: SharedRequestReport, observer: &mut impl FnMut(Event)) {
         {
             let runtime = &mut self.report;
             runtime.active = self.tasks.len();
@@ -245,23 +246,16 @@ impl Runtime {
         let mut next = self.task_cursor;
         for _ in 0..self.tasks.len() {
             // Keep the original slot order when packed rows move on removal.
-            let slot = self
-                .tasks
-                .first_slot_from(next)
-                .or_else(|| self.tasks.first_slot_from(0))?;
+            let slot = self.tasks.next_from(next)?;
             next = slot.after();
-            let task = self.tasks.get_mut(slot)?;
-            let Poll::Ready(step) = poll(task, cx, &self.listeners) else {
+            let Poll::Ready(step) = self
+                .tasks
+                .poll(slot, |task| poll(task, cx, &self.listeners))?
+            else {
                 continue;
             };
             self.task_cursor = next;
-            if matches!(step, TaskStep::Finished)
-                && let Some(report) = self
-                    .tasks
-                    .remove_retaining_initial_capacity(slot)
-                    .and_then(Task::into_report)
-            {
-                self.tasks.reclaim_sparse_capacity();
+            if let TaskStep::Finished(report) = step {
                 self.finish(report, observer);
             }
             return Some(Progress::Activity);
@@ -276,8 +270,8 @@ impl Runtime {
         if self.tasks.is_full() {
             return Poll::Pending;
         }
-        for offset in 0..2 {
-            let index = (self.listener_cursor + offset) % 2;
+        for listener in [self.listener_cursor, self.listener_cursor.other()] {
+            let index = listener.index();
             let Some(socket) = self.listeners[index].as_ref() else {
                 continue;
             };
@@ -293,14 +287,14 @@ impl Runtime {
                     if errors.first.is_none() {
                         errors.first = Some(error);
                     }
-                    self.listener_cursor = (index + 1) % 2;
+                    self.listener_cursor = listener.other();
                     observer(Event::DatagramRejected(index));
                     return Poll::Ready(Progress::Activity);
                 }
                 Poll::Ready(Err(error)) => {
                     self.listeners[index] = None;
                     self.report.listener_errors[index] = Some(error);
-                    self.listener_cursor = (index + 1) % 2;
+                    self.listener_cursor = listener.other();
                     observer(Event::ListenerLost(index));
                     return Poll::Ready(Progress::Activity);
                 }
@@ -317,32 +311,8 @@ impl Runtime {
                             return Poll::Ready(Progress::Activity);
                         }
                     };
-                    let mut request_report = RequestReport {
-                        serial: self.serial,
-                        listener: index,
-                        peer: reply_path.peer(),
-                        id,
-                        route: None,
-                        gns_records: None,
-                        skipped_records: 0,
-                        packed: None,
-                        lookup: None,
-                        gns_connect_error: None,
-                        gns_connect_failures: 0,
-                        identity_connect_error: None,
-                        identity_connect_failures: 0,
-                        dns_admitted: false,
-                        dns_cancelled: false,
-                        dns_stopped: false,
-                        dns_stop: None,
-                        dns_rejected: 0,
-                        dns_io: None,
-                        dns_cancel_error: None,
-                        vpn: Vec::new(),
-                        reply_bytes: 0,
-                        sent_bytes: None,
-                        error: None,
-                    };
+                    let mut request_report =
+                        RequestReport::received(self.serial, index, reply_path.peer(), id);
                     let admitted = (|| {
                         if filled.len() > self.limits.packet.maximum_packet_bytes {
                             return Err(RequestError::Protocol(Fault::TooLarge));
@@ -363,8 +333,9 @@ impl Runtime {
                             .now
                             .as_micros()
                             .checked_add(micros)
-                            .filter(|until| *until != u64::MAX)
                             .ok_or(RequestError::Protocol(Fault::Overflow))?;
+                        let bounds = Bounds::from_targets(AbsoluteTime::from_micros(until), hard)
+                            .map_err(|_| RequestError::Protocol(Fault::Overflow))?;
                         if Instant::now() >= hard {
                             return Err(RequestError::Stopped(StopReason::NativeDeadline));
                         }
@@ -373,28 +344,31 @@ impl Runtime {
                             .try_reserve_exact(filled.len())
                             .map_err(|_| RequestError::Protocol(Fault::Capacity))?;
                         bytes.extend_from_slice(filled);
-                        Ok((bytes, until, hard))
+                        Ok((bytes, Lifetime::new(bounds)))
                     })();
-                    self.listener_cursor = (index + 1) % 2;
+                    self.listener_cursor = listener.other();
                     self.report.received = self.report.received.saturating_add(1);
                     let failed = match admitted {
                         Err(error) => {
                             request_report.error = Some(error);
                             Some(request_report)
                         }
-                        Ok((bytes, until, hard)) => match self.tasks.reserve_entry() {
+                        Ok((bytes, lifetime)) => match self.tasks.reserve_entry() {
                             Ok(entry) => {
-                                let cancel = Rc::new(Cell::new(None));
-                                let future = request::run(
-                                    bytes,
-                                    self.routes.clone(),
-                                    self.limits,
-                                    until,
-                                    hard,
-                                    cancel.clone(),
-                                    request_report,
-                                );
-                                entry.insert(Task::new(hard, cancel, reply_path, future));
+                                let reply_route = ReplyRoute::new(listener, reply_path);
+                                entry.insert_scheduled(Task::new(
+                                    lifetime,
+                                    reply_route,
+                                    |lifetime| {
+                                        request::run(
+                                            bytes,
+                                            self.routes.clone(),
+                                            self.limits,
+                                            lifetime,
+                                            request_report,
+                                        )
+                                    },
+                                ));
                                 None
                             }
                             Err(error) => {
@@ -404,7 +378,7 @@ impl Runtime {
                         },
                     };
                     if let Some(report) = failed {
-                        self.finish(report, observer);
+                        self.finish(SharedRequestReport::new(report), observer);
                     } else {
                         self.report.active = self.tasks.len();
                         cx.waker().wake_by_ref();

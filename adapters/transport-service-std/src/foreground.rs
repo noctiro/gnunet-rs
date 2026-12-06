@@ -21,16 +21,16 @@ use std::{
 use tokio::time::Instant;
 mod control;
 pub use control::Readiness;
-pub(crate) use control::{Entropy, Signals};
+pub(crate) use control::Signals;
 /// Completed native listeners, registered stop subscriptions and optional
 /// original parent notification. Callers prepare these before starting workers.
-pub struct Listening {
+pub struct Listening<'a> {
     /// Original sockets and local-path guards.
     pub bound: BoundListeners,
     /// Original native/parent stop subscriptions, already registered.
     pub stop: gnunet_service_startup::StopSignals,
     /// Original asynchronous parent notification, if the native entry needs one.
-    pub readiness: Option<Readiness>,
+    pub readiness: Option<Readiness<'a>>,
 }
 /// Run one actual service task in the existing PROGRAM scheduler/Resolver.
 /// An admitted disk job remains owned until its real worker completion/join.
@@ -39,7 +39,7 @@ pub async fn scheduled(
     prepared: Prepared,
     clock: SharedClock,
     settings: Settings,
-    listening: Listening,
+    listening: Listening<'static>,
     generation: Reservations,
 ) -> Result<(), Failure> {
     let reports = Reports::stderr();
@@ -147,7 +147,7 @@ pub async fn service(
     config: gnunet_config::Configuration,
     clock: SharedClock,
     settings: Settings,
-    listening: Listening,
+    listening: Listening<'_>,
     mut generation: Reservations,
     reports: Reports,
 ) -> Result<(), Failure> {
@@ -197,7 +197,7 @@ pub async fn service(
 async fn run(
     live: gnunet_client_host::LiveConfiguration,
     settings: Settings,
-    listening: Listening,
+    listening: Listening<'_>,
     mut resolver: gnunet_resolver_broker::Driver<64, 1024>,
     clock: Arc<dyn RuntimeClock>,
     mut generation: Reservations,
@@ -233,7 +233,7 @@ async fn run(
 async fn run_service(
     live: gnunet_client_host::LiveConfiguration,
     settings: &Settings,
-    listening: Listening,
+    listening: Listening<'_>,
     resolver: &mut gnunet_resolver_broker::Driver<64, 1024>,
     runtime: Arc<dyn RuntimeClock>,
     generation: &mut Reservations,
@@ -264,7 +264,7 @@ async fn run_service(
     // One process coordinate owner survives native session reallocations. A
     // failed old time profile is never repaired by minting a fake new anchor.
     let native_clock = Clock::new(runtime)?;
-    let mut stats_id = gnunet_ipc_unix::handle::Instance::new();
+    let mut stats_id = gnunet_statistics_host::handle::Instance::new();
     let mut stats = crate::statistics::Publisher::new(&mut stats_id, live, resolution)?;
     let mut foreign_base = 0u64;
     let mut failures = Vec::new();
@@ -430,7 +430,7 @@ impl Reports {
                     identity.peer()
                 ),
             ),
-            owner::Event::Transport(gnunet_transport_host::Step::MonitorRetired(r)) => self
+            owner::Event::Transport(gnunet_transport_ipc_host::Step::MonitorRetired(r)) => self
                 .diagnostic(format_args!(
                     "TRANSPORT original observation source {:?} retired: {:?}",
                     r.client, r.reason
@@ -438,10 +438,10 @@ impl Reports {
             owner::Event::NativeRetired(original) => self.diagnostic(format_args!(
                 "TRANSPORT original native retirement: {original:?}"
             )),
-            owner::Event::Transport(gnunet_transport_host::Step::InputRejected(r)) => {
+            owner::Event::Transport(gnunet_transport_ipc_host::Step::InputRejected(r)) => {
                 self.diagnostic(format_args!("TRANSPORT original input refused: {r:?}"))
             }
-            owner::Event::Transport(gnunet_transport_host::Step::AddressRejected(r)) => {
+            owner::Event::Transport(gnunet_transport_ipc_host::Step::AddressRejected(r)) => {
                 self.diagnostic(format_args!("TRANSPORT original ADD refused: {r:?}"))
             }
             owner::Event::ValidationFailed { reason, .. } => self.diagnostic(format_args!(
@@ -476,23 +476,28 @@ impl Reports {
             }) => self.diagnostic(format_args!(
                 "TRANSPORT actual retired stamp receipt did not match its original job"
             )),
-            owner::Event::ValidatedRetired(done) => {
+            owner::Event::AddressCacheFailed(error) => self.diagnostic(format_args!(
+                "TRANSPORT foreign-address cache stopped: {error}"
+            )),
+            owner::Event::AddressCacheWriteRetired(done) => {
                 match done.outcome {
-                    crate::validated::RetiredOutcome::Refused(code) => self.diagnostic(
-                        format_args!("TRANSPORT original validated STORE raw refusal: {code}"),
+                    crate::address_cache::RetiredWriteOutcome::Refused(code) => self.diagnostic(
+                        format_args!("TRANSPORT address cache STORE refused: {code}"),
                     ),
-                    crate::validated::RetiredOutcome::Ended { reason, submission } => self
+                    crate::address_cache::RetiredWriteOutcome::Ended { reason, submission } => self
                         .diagnostic(format_args!(
-                            "TRANSPORT original validated STORE retired: {reason:?}/{submission:?}"
+                            "TRANSPORT address cache STORE retired: {reason:?}/{submission:?}"
                         )),
-                    crate::validated::RetiredOutcome::Unknown => self.diagnostic(format_args!(
-                        "TRANSPORT original validated STORE has unknown processing outcome"
-                    )),
+                    crate::address_cache::RetiredWriteOutcome::Unknown => {
+                        self.diagnostic(format_args!(
+                            "TRANSPORT address cache STORE has unknown processing outcome"
+                        ))
+                    }
                     _ => {}
                 }
                 if let Some(error) = done.failure {
                     self.diagnostic(format_args!(
-                        "TRANSPORT original retired validated STORE failed: {error}"
+                        "TRANSPORT retired address cache STORE failed: {error}"
                     ));
                 }
             }

@@ -1,10 +1,6 @@
 //! One pure transport model of the actual full/delta protocol. The model's
 //! explicit write/close callbacks are not original-C/native interoperability.
 #![cfg(feature = "zlib")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "One focused pure protocol model asserts immutable original scopes and actual algorithm output"
-)]
 use gnunet_setu::{
     Codec,
     ibf::{BUCKET_WIRE_BYTES, Cell, Ibf, Order},

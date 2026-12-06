@@ -4,12 +4,12 @@ use super::{
     catalog::Location,
     prefix::{DATA, write_new},
 };
-use std::{ffi::OsStr, fs, io, path::Path};
+use std::{borrow::Cow, ffi::OsStr, fs, io, path::Path};
 
 const DEFAULT_PREFIX: &str = "/usr/local";
 
 pub(super) struct Assets {
-    recipe: Option<(&'static str, String)>,
+    recipe: (&'static str, Cow<'static, str>),
     documentation: &'static [u8],
 }
 
@@ -24,10 +24,10 @@ impl Assets {
                 ),
             ),
             Platform::Macos => (
-                &include_bytes!("../../../../platform/macos/node/README.md")[..],
+                &include_bytes!("../../../../platform/apple/macos/node/README.md")[..],
                 (
                     "org.gnunet.node.plist",
-                    include_str!("../../../../platform/macos/node/org.gnunet.node.plist.in"),
+                    include_str!("../../../../platform/apple/macos/node/org.gnunet.node.plist.in"),
                 ),
             ),
             Platform::FreeBsd => (
@@ -45,7 +45,12 @@ impl Assets {
                     );
                 }
                 return Ok(Self {
-                    recipe: None,
+                    recipe: (
+                        "register-gnunet-node.ps1",
+                        Cow::Borrowed(include_str!(
+                            "../../../../platform/windows/node/register-gnunet-node.ps1"
+                        )),
+                    ),
                     documentation: include_bytes!("../../../../platform/windows/node/README.md"),
                 });
             }
@@ -76,16 +81,15 @@ impl Assets {
             .replace("@GNUNET_EXECUTABLE@", &executable)
             .replace("@GNUNET_BOOTSTRAP_DATA@", &data);
         Ok(Self {
-            recipe: Some((name, recipe)),
+            recipe: (name, Cow::Owned(recipe)),
             documentation,
         })
     }
 
     pub(super) fn stage(&self, directory: &Path) -> io::Result<()> {
         fs::create_dir_all(directory)?;
-        if let Some((name, recipe)) = &self.recipe {
-            write_new(&directory.join(name), recipe.as_bytes())?;
-        }
+        let (name, recipe) = &self.recipe;
+        write_new(&directory.join(name), recipe.as_bytes())?;
         write_new(&directory.join("README.md"), self.documentation)
     }
 }

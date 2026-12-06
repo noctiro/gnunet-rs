@@ -19,10 +19,6 @@ fn route(id: RequestId, action: RouteAction) -> RouteRequest {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact native application handoff states"
-)]
 fn installed_route_controls_packet_admission_and_revocation() -> io::Result<()> {
     let budget = NonZeroU16::new(1280).ok_or(io::ErrorKind::InvalidInput)?;
     let (control, source) = channel(budget, NonZeroU16::MIN)?;
@@ -95,6 +91,10 @@ fn installed_route_controls_packet_admission_and_revocation() -> io::Result<()> 
         source.driver.cancel_write(packet_id),
         PacketOutcome::Unknown { exposed: true, .. }
     ));
+    assert_eq!(
+        control.check_submission(packet_id).err().map(|e| e.kind()),
+        Some(io::ErrorKind::Interrupted)
+    );
     control.complete_write(PacketCompletion {
         id: packet_id,
         outcome: PacketOutcome::Written { bytes: bytes.len() },
@@ -162,10 +162,6 @@ fn installed_route_controls_packet_admission_and_revocation() -> io::Result<()> 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the late route remains fenced until its receipt"
-)]
 fn cancelled_claim_cannot_be_overtaken_by_removal() -> io::Result<()> {
     let budget = NonZeroU16::new(1280).ok_or(io::ErrorKind::InvalidInput)?;
     let (control, source) = channel(budget, NonZeroU16::MIN)?;
@@ -188,10 +184,13 @@ fn cancelled_claim_cannot_be_overtaken_by_removal() -> io::Result<()> {
         source.driver.begin_route(remove).err().map(|e| e.kind()),
         Some(io::ErrorKind::WouldBlock)
     );
-    control.complete_route(RouteCompletion {
-        id: install,
-        outcome: RouteOutcome::Installed,
-    })?;
+    assert_eq!(
+        control.complete_route(RouteCompletion {
+            id: install,
+            outcome: RouteOutcome::Installed,
+        })?,
+        RouteSettlement::Retired
+    );
     source.driver.begin_route(remove)?;
     assert!(matches!(control.next(Duration::ZERO), Some(Command::Route(r)) if r.id == remove.id));
     control.complete_route(RouteCompletion {
@@ -205,4 +204,140 @@ fn cancelled_claim_cannot_be_overtaken_by_removal() -> io::Result<()> {
     ));
     assert!(source.close().is_some_and(|outcome| outcome.routes_absent));
     Ok(())
+}
+
+#[test]
+fn route_submission_checks_the_original_deadline_without_fencing_removal() -> io::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()?
+        .block_on(async {
+            let budget = NonZeroU16::new(1280).ok_or(io::ErrorKind::InvalidInput)?;
+            let (control, source) = channel(budget, NonZeroU16::MIN)?;
+            let mut source = Application::new(source)?;
+            let mut context = Context::from_waker(Waker::noop());
+            let install = route(source.issue()?, RouteAction::Install);
+            let other = source.issue()?;
+            source.driver.begin_route(install)?;
+            assert_eq!(
+                control.check_submission(install.id).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput)
+            );
+            assert!(matches!(control.next(Duration::ZERO), Some(Command::Route(r)) if r.id == install.id));
+            assert_eq!(
+                control.check_submission(other).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput)
+            );
+            let last_tick = Duration::from_nanos(1);
+            tokio::time::advance(install.deadline - Instant::now() - last_tick).await;
+            control.check_submission(install.id)?;
+            tokio::time::advance(last_tick).await;
+            assert_eq!(
+                control.check_submission(install.id).err().map(|e| e.kind()),
+                Some(io::ErrorKind::TimedOut)
+            );
+            control.complete_route(RouteCompletion {
+                id: install.id,
+                outcome: RouteOutcome::Failed {
+                    error: io::ErrorKind::TimedOut.into(),
+                    routes_absent: true,
+                },
+            })?;
+            assert!(matches!(
+                source.driver.poll_route(&mut context),
+                Poll::Ready(RouteCompletion {
+                    id, outcome: RouteOutcome::Failed { routes_absent: true, .. }
+                }) if id == install.id
+            ));
+            assert_eq!(
+                control.check_submission(install.id).err().map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidInput)
+            );
+
+            let late = route(source.issue()?, RouteAction::Install);
+            source.driver.begin_route(late)?;
+            assert!(matches!(control.next(Duration::ZERO), Some(Command::Route(r)) if r.id == late.id));
+            control.check_submission(late.id)?;
+            tokio::time::advance(late.deadline - Instant::now()).await;
+            assert_eq!(
+                control.complete_route(RouteCompletion {
+                    id: late.id,
+                    outcome: RouteOutcome::Installed,
+                })?,
+                RouteSettlement::Retired
+            );
+            assert!(matches!(
+                source.driver.poll_route(&mut context),
+                Poll::Ready(RouteCompletion {
+                    id, outcome: RouteOutcome::Failed { error, routes_absent: false }
+                }) if id == late.id && error.kind() == io::ErrorKind::TimedOut
+            ));
+
+            let remove = route(source.issue()?, RouteAction::Remove);
+            source.driver.begin_route(remove)?;
+            assert!(matches!(control.next(Duration::ZERO), Some(Command::Route(r)) if r.id == remove.id));
+            tokio::time::advance(remove.deadline - Instant::now()).await;
+            source.driver.cancel_route(remove.id);
+            control.fence_packets();
+            control.check_submission(remove.id)?;
+            control.complete_route(RouteCompletion {
+                id: remove.id,
+                outcome: RouteOutcome::Removed,
+            })?;
+            assert!(source.close().is_some_and(|outcome| outcome.routes_absent));
+            Ok(())
+        })
+}
+
+#[test]
+fn write_submission_checks_the_original_deadline_and_fence() -> io::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()?
+        .block_on(async {
+            let budget = NonZeroU16::new(1280).ok_or(io::ErrorKind::InvalidInput)?;
+            let (control, source) = channel(budget, NonZeroU16::MIN)?;
+            let mut source = Application::new(source)?;
+            let mut context = Context::from_waker(Waker::noop());
+            let install = route(source.issue()?, RouteAction::Install);
+            source.driver.begin_route(install)?;
+            assert!(matches!(control.next(Duration::ZERO), Some(Command::Route(r)) if r.id == install.id));
+            control.check_submission(install.id)?;
+            control.complete_route(RouteCompletion {
+                id: install.id,
+                outcome: RouteOutcome::Installed,
+            })?;
+            assert!(source.driver.poll_route(&mut context).is_ready());
+            let mut bytes = [0; 20];
+            bytes[0] = 0x45;
+            bytes[3] = 20;
+
+            let lifetime = Duration::from_secs(1);
+            for error_kind in [io::ErrorKind::TimedOut, io::ErrorKind::Interrupted] {
+                let id = source.issue()?;
+                let deadline = Instant::now() + lifetime;
+                source.driver.begin_write(PacketRequest { id, deadline }, &bytes)?;
+                assert!(matches!(control.next(Duration::ZERO), Some(Command::Write(p)) if p.request().id == id));
+                control.check_submission(id)?;
+                if error_kind == io::ErrorKind::TimedOut {
+                    tokio::time::advance(lifetime).await;
+                } else {
+                    control.fence_packets();
+                }
+                let error = control
+                    .check_submission(id)
+                    .err()
+                    .ok_or_else(|| io::Error::other("retired packet was eligible for submission"))?;
+                assert_eq!(error.kind(), error_kind);
+                control.complete_write(PacketCompletion { id, outcome: PacketOutcome::Unsent { error } })?;
+                assert!(matches!(
+                    source.driver.poll_write(&mut context),
+                    Poll::Ready(PacketCompletion { id: original, outcome: PacketOutcome::Unsent { error } })
+                        if original == id && error.kind() == error_kind
+                ));
+            }
+            Ok(())
+        })
 }

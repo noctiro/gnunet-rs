@@ -1,9 +1,6 @@
 //! Independent cryptographic and exact estimator boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check source-derived crypto/float boundaries."
-)]
-use gnunet_crypto::{EddsaPrivateKey, pow};
+use gnunet_crypto::pow;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_nse::{
     crypto::{self, Authentication, ReferenceEndian, WorkBits},
     history,
@@ -31,12 +28,13 @@ fn signed(key: &EddsaPrivateKey, proof: [u8; 8]) -> Result<[u8; 132], Error> {
 fn actual_argon_gate_signature_original_bytes_and_zero_mode() -> Result<(), Error> {
     let key = EddsaPrivateKey::from_seed([17; 32]);
     let public = *key.public_key().as_bytes();
-    let mut memory = vec![pow::Block::new(); pow::MEMORY_BLOCKS];
+    let work = WorkBits::new(1)?;
+    let mut memory = vec![crypto::ProofBlock::new(); work.memory_blocks()];
     let mut valid = None;
     let mut invalid = None;
     for n in 0_u64..64 {
         let proof = n.to_be_bytes();
-        if crypto::valid_proof(WorkBits::new(1)?, &public, &proof, &mut memory)? {
+        if crypto::valid_proof(work, &public, &proof, &mut memory)? {
             valid = Some(proof);
         } else {
             invalid = Some(proof);
@@ -47,34 +45,33 @@ fn actual_argon_gate_signature_original_bytes_and_zero_mode() -> Result<(), Erro
     }
     let good = signed(&key, valid.ok_or(Error::NotFound)?)?;
     assert_eq!(
-        crypto::admit(&good, WorkBits::new(1)?, &mut memory)?.authentication(),
+        crypto::admit(&good, work, &mut memory)?.authentication(),
         Authentication::SignatureAndWork
     );
     let bad_work = signed(&key, invalid.ok_or(Error::NotFound)?)?;
     assert_eq!(
-        crypto::admit(&bad_work, WorkBits::new(1)?, &mut memory).err(),
+        crypto::admit(&bad_work, work, &mut memory).err(),
         Some(Error::Authentication)
     );
     let mut bad_signature = good;
     bad_signature[100] ^= 1;
     assert_eq!(
-        crypto::admit(&bad_signature, WorkBits::new(1)?, &mut memory).err(),
+        crypto::admit(&bad_signature, work, &mut memory).err(),
         Some(Error::Authentication)
     );
     assert_eq!(
         crypto::admit(&bad_signature, WorkBits::new(0)?, &mut [])?.authentication(),
         Authentication::ZeroWorkUnauthenticated
     );
+    assert_eq!(WorkBits::new(0)?.memory_blocks(), 0);
     let mut hops = good;
     hops[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(
-        crypto::admit(&hops, WorkBits::new(1)?, &mut memory)?
-            .fields()
-            .signature,
+        crypto::admit(&hops, work, &mut memory)?.fields().signature,
         good[68..132]
     );
     assert_eq!(
-        crypto::admit(&good, WorkBits::new(1)?, &mut []).err(),
+        crypto::admit(&good, work, &mut []).err(),
         Some(Error::Capacity)
     );
     assert_eq!(crypto::SALT, *b"gnunet-nse-proof");
@@ -90,7 +87,7 @@ fn actual_argon_gate_signature_original_bytes_and_zero_mode() -> Result<(), Erro
 fn raw_proof_bytes_and_internal_timestamp_profiles_are_explicit() -> Result<(), Error> {
     let identity = core::array::from_fn(|i| i as u8);
     let proof = [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
-    let mut memory = vec![pow::Block::new(); pow::MEMORY_BLOCKS];
+    let mut memory = vec![crypto::ProofBlock::new(); crypto::PROOF_MEMORY_BLOCKS];
     let hash = crypto::proof_hash(&identity, &proof, &mut memory)?;
     let mut input = [0; 40];
     input[..8].copy_from_slice(&proof);
@@ -112,8 +109,8 @@ fn raw_proof_bytes_and_internal_timestamp_profiles_are_explicit() -> Result<(), 
     leading[2] = 0x10;
     assert_eq!(crypto::leading_zeros(&leading), 19);
     for profile in [ReferenceEndian::Little, ReferenceEndian::Big] {
-        let a = gnunet_crypto::hash512(&profile.timestamp(time));
-        let b = gnunet_crypto::hash512(&identity);
+        let a = gnunet_hash::hash512(&profile.timestamp(time));
+        let b = gnunet_hash::hash512(&identity);
         let xor = core::array::from_fn(|i| a[i] ^ b[i]);
         assert_eq!(
             crypto::matching_bits(time, &identity, profile),
@@ -185,7 +182,7 @@ fn actual_normal_c_default15_proof_signature_and_unsigned_hops() -> Result<(), E
     let mut lines = include_str!("fixtures/default15-C.txt").lines();
     let mut bytes = hex(lines.next().ok_or(Error::Truncated)?)?;
     let expected = hex(lines.next().ok_or(Error::Truncated)?)?;
-    let mut memory = vec![pow::Block::new(); pow::MEMORY_BLOCKS];
+    let mut memory = vec![crypto::ProofBlock::new(); crypto::PROOF_MEMORY_BLOCKS];
     let original = crypto::admit(&bytes, WorkBits::default(), &mut memory)?;
     assert_eq!(original.authentication(), Authentication::SignatureAndWork);
     let fields = original.fields();

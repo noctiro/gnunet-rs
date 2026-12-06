@@ -17,11 +17,13 @@ impl fmt::Display for ReadyLine<'_> {
         }
         endpoints(output, "tcp", &ready.tcp_addresses)?;
         endpoints(output, "udp", &ready.udp_addresses)?;
-        if let Some(address) = ready.quic_address {
-            write!(output, " quic={address}")?;
-        }
-        if let Some(address) = ready.http3_address {
-            write!(output, " http3={address}")?;
+        for (owner, addresses) in [
+            ("quic", &ready.quic_addresses),
+            ("http3", &ready.http3_addresses),
+        ] {
+            if !addresses.is_empty() {
+                endpoints(output, owner, addresses)?;
+            }
         }
         if let Some(mtu) = ready.unix_mtu {
             write!(output, " unix_mtu={mtu}")?;

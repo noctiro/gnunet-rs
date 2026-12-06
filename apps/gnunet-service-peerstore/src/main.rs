@@ -8,9 +8,9 @@ use std::{
 type Failure = Box<dyn Error>;
 mod control;
 mod foreground;
-mod hellos;
 mod reporting;
 mod settings;
+mod storage;
 #[derive(Debug)]
 struct Failures {
     original: Option<Failure>,

@@ -4,7 +4,13 @@ use crate::{
 };
 use alloc::vec::Vec;
 use crypto_bigint::U1024;
+use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
+
+/// Round-one commitment to the exact encoded constant coefficient.
+pub fn presecret_hash(constant: &[u8; crate::FIELD_BYTES]) -> [u8; 64] {
+    Sha512::digest(constant).into()
+}
 
 /// Original Shamir coefficient vector a0..a(t-1), with secret erasure per slot.
 /// It is never cloned or changed while any borrowed arithmetic job exists.
@@ -323,7 +329,7 @@ impl Commitments {
     /// Actual public constant-term commitment used by DKG round1.
     pub fn presecret_hash(&self) -> Result<[u8; 64], Error> {
         let first = self.members.first().ok_or(Error::InvalidInput)?;
-        Ok(gnunet_crypto::hash512(&first.to_bytes()))
+        Ok(presecret_hash(&first.to_bytes()))
     }
 }
 enum PolynomialView<'a> {

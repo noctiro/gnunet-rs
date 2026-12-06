@@ -70,7 +70,7 @@ struct Peer<'id> {
     closing: bool,
     remote_closed: bool,
     hard: Option<Instant>,
-    send: Option<(Transmission, OwnedFrame)>,
+    send: Option<Transmission>,
     input: Option<Input<'id>>,
 }
 enum Action<'id> {

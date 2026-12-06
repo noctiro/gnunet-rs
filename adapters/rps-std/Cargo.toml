@@ -5,14 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [dependencies]
-gnunet-rps = { path = "../../crates/gnunet-rps", default-features = false, features = ["alloc"] }
+gnunet-rps = { workspace = true, features = ["alloc", "crypto"] }
 gnunet-cadet-host.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
-getrandom.workspace = true
+gnunet-native.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 [lints]
 workspace = true

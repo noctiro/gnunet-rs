@@ -1,5 +1,7 @@
 use super::{
-    Bounds, CallLease, ClientOrigin, Control, LocalEvent, Mailbox, Origin, Registry, yield_once,
+    Bounds, ClientOrigin, Control, LocalEvent, Mailbox, Origin, Startup,
+    quota::{CallLease, CallQuota},
+    yield_once,
 };
 use crate::{CallSummary, Error, Limits, LineReport, Sources};
 use gnunet_cadet_host as cadet;
@@ -17,7 +19,6 @@ use std::{
     future::{Future, poll_fn},
     mem::size_of,
     pin::Pin,
-    rc::Rc,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
@@ -122,7 +123,7 @@ struct State<'s, 'p, 'c, 'slots> {
     last_now: u64,
     native_metadata: usize,
     control: Arc<Control>,
-    registry: Rc<Registry>,
+    quota: CallQuota,
     events: Mailbox,
     session: session::LineSession<'s, 'p>,
     source: Option<Source>,
@@ -224,7 +225,7 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
         if let Some(reason) = self.control.reason() {
             return Err(reason.into());
         }
-        if !self.registry.healthy() {
+        if !self.quota.healthy() {
             return Err(Fault::NotReady.into());
         }
         self.refresh()?;
@@ -278,15 +279,7 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
                     .ok_or(Fault::Overflow)
             })?;
         let core = self.session.core().map_or(Ok(0), Session::retained_bytes)?;
-        let envelope = self
-            .limits
-            .frame_bytes
-            .max(self.limits.cadet.frame_bytes)
-            .max(self.limits.pils.frame_bytes)
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(self.limits.hello.maximum_address_bytes))
-            .and_then(|n| n.checked_add(256 * 1024))
-            .ok_or(Fault::Overflow)?;
+        let envelope = self.limits.native_envelope_bytes()?;
         let events = self.events.retained()?;
         core.checked_add(self.io.storage_commitment_bytes()?)
             .and_then(|n| n.checked_add(call_table))
@@ -493,22 +486,21 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one original Line's explicitly scoped native sources, brands, bounds and controls"
-)]
 pub(crate) async fn run(
     io: Framed<ClientOrigin>,
     sources: Sources,
     limits: Limits,
-    origin: Origin,
-    first: Bounds,
-    startup: Bounds,
-    control: Arc<Control>,
-    registry: Rc<Registry>,
+    startup: Startup,
+    quota: CallQuota,
     events: Mailbox,
     tolerant: bool,
 ) -> LineReport {
+    let Startup {
+        origin,
+        first,
+        startup,
+        control,
+    } = startup;
     let mut report = LineReport {
         cadet_closed: true,
         pils_closed: true,
@@ -578,7 +570,7 @@ pub(crate) async fn run(
             last_now: origin.now()?,
             native_metadata,
             control,
-            registry,
+            quota,
             events,
             session: session::LineSession::new(&mut brand),
             source: None,

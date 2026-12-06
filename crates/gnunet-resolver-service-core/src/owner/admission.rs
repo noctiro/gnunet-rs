@@ -1,14 +1,16 @@
 //! Reserve a lookup, its first DNS question, and its effect before publication.
 
 use super::{
-    ClientId, DNS_TIMEOUT, Evaluation, LookupId, LookupName, LookupSource, Questions, State,
-    StoredEffect, StoredPayload, UdpLookup, UdpPhase,
+    DNS_TIMEOUT, Evaluation, LookupId, LookupIntent, LookupName, LookupSource, Questions, ReplyTo,
+    State, StoredEffect, StoredPayload, UdpLookup, UdpPhase,
     lookups::{Lookups, ReservedLookup},
     questions::ReservedQuestion,
     queue::{Effects, ReservedEffect},
 };
-use crate::cache::Cache;
-use gnunet_client::resolver::WireId;
+use crate::{
+    cache::{Cache, Recency},
+    lookup::Expansion,
+};
 use gnunet_dns::{Idna, Type};
 use gnunet_types::{Error, MonoInstant};
 
@@ -23,13 +25,12 @@ pub(super) fn first_question_kind(desired: u16) -> u16 {
 struct ReservedDatagram<'a, 'storage> {
     lookup: ReservedLookup<'a, 'storage>,
     question: ReservedQuestion<'a>,
-    desired: u16,
+    intent: LookupIntent,
     dns_id: [u8; 2],
 }
 
 struct ReservedStart<'a, 'storage> {
-    client: ClientId,
-    wire: WireId,
+    reply: ReplyTo,
     effect: ReservedEffect<'a>,
     datagram: Option<ReservedDatagram<'a, 'storage>>,
 }
@@ -39,23 +40,18 @@ impl ReservedStart<'_, '_> {
         let (effect, lookup) = if let Some(datagram) = self.datagram {
             let source = LookupSource::Udp(UdpLookup {
                 name: name(),
-                desired: datagram.desired,
+                intent: datagram.intent,
                 second: false,
                 dns_id: datagram.dns_id,
                 phase: UdpPhase::Queued,
             });
-            let lookup = datagram.lookup.publish(self.client, self.wire, source);
+            let lookup = datagram
+                .lookup
+                .publish(self.reply.client, self.reply.wire, source);
             let question = datagram.question.publish();
             (StoredEffect::Query { lookup, question }, Some(lookup))
         } else {
-            (
-                StoredEffect::Output {
-                    client: self.client,
-                    wire: self.wire,
-                    payload: StoredPayload::End,
-                },
-                None,
-            )
+            (self.reply.effect(StoredPayload::End), None)
         };
         self.effect.publish(effect);
         lookup
@@ -71,14 +67,13 @@ struct Admission<'a, 'storage> {
 impl<'a, 'storage> Admission<'a, 'storage> {
     fn reserve<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
         self,
-        client: ClientId,
-        wire: WireId,
+        reply: ReplyTo,
         name: &[u8],
-        desired: u16,
+        intent: LookupIntent,
         p: &mut Evaluation<'_, I, R>,
     ) -> Result<ReservedStart<'a, 'storage>, Error> {
         let dns_id = State::draw(p.random)?;
-        let kind = first_question_kind(desired);
+        let kind = first_question_kind(intent.desired);
         let datagram = match self
             .questions
             .reserve(name, kind, dns_id, p.idna, &mut p.text)
@@ -90,7 +85,7 @@ impl<'a, 'storage> Admission<'a, 'storage> {
                 Some(ReservedDatagram {
                     lookup,
                     question,
-                    desired,
+                    intent,
                     dns_id,
                 })
             }
@@ -99,8 +94,7 @@ impl<'a, 'storage> Admission<'a, 'storage> {
         };
         let effect = self.effects.reserve()?;
         Ok(ReservedStart {
-            client,
-            wire,
+            reply,
             effect,
             datagram,
         })
@@ -119,14 +113,13 @@ impl<'storage> State<'storage> {
 
     pub(super) fn start<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
         &mut self,
-        client: ClientId,
-        wire: WireId,
+        reply: ReplyTo,
         name: LookupName,
-        desired: u16,
+        intent: LookupIntent,
         p: &mut Evaluation<'_, I, R>,
     ) -> Result<Option<LookupId>, Error> {
         let (cache, admission) = self.admission();
-        let start = admission.reserve(client, wire, cache.pool.get(name.current())?, desired, p)?;
+        let start = admission.reserve(reply, cache.pool.get(name.current())?, intent, p)?;
         let lookup = start.publish(|| name);
         if lookup.is_none() {
             name.release(&mut cache.pool)?;
@@ -136,16 +129,17 @@ impl<'storage> State<'storage> {
 
     pub(super) fn start_uncached<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
         &mut self,
-        client: ClientId,
-        wire: WireId,
-        name_len: usize,
-        desired: u16,
+        reply: ReplyTo,
+        name: Expansion<&[u8]>,
+        intent: LookupIntent,
+        recency: [Recency; 2],
         p: &mut Evaluation<'_, I, R>,
     ) -> Result<Option<LookupId>, Error> {
         let (cache, admission) = self.admission();
         // The query encoder can reuse text scratch while reading the reserved name.
-        let name = cache.reserve_text(&p.text.work[..name_len])?;
-        let start = admission.reserve(client, wire, name.bytes(), desired, p)?;
+        let name = cache.reserve_query_name(name.bytes(p.text.work), recency)?;
+        let start = admission.reserve(reply, name.bytes(), intent, p)?;
+        let name = name.commit_recency()?;
         Ok(start.publish(|| LookupName::Original(name.publish())))
     }
 }

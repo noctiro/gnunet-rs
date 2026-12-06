@@ -10,7 +10,7 @@ use gnunet_program_host::{reporting::Reporter, shared_clock::SharedClock};
 use gnunet_resolver_broker::{LiveConfiguration, broker, native_profile};
 use gnunet_service_runtime::{BoundListeners, clock::RuntimeClock, service::ShutdownMode};
 use gnunet_service_startup::StopSignals;
-use gnunet_setu_host::server::{self, CloseCause, Event, Progress, Server};
+use gnunet_setu_host::server::{self, CloseCause, Event, Progress};
 use std::{
     error::Error,
     fmt,
@@ -243,31 +243,8 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
     )?;
     let mut resolver = Resolver::new(resolver, cleanup.clone());
     let source = EndpointSource::live(live, b"cadet", context.resolution_context());
-    let mut instance = gnunet_cadet_host::Instance::new();
-    let mut ports = Vec::new();
-    ports.try_reserve_exact(settings.native.ports)?;
-    ports.resize_with(settings.native.ports, gnunet_cadet_host::PortSlot::new);
-    let mut channels = Vec::new();
-    channels.try_reserve_exact(settings.native.channels)?;
-    channels.resize_with(
-        settings.native.channels,
-        gnunet_cadet_host::ChannelSlot::new,
-    );
-    let cadet = gnunet_cadet_host::Client::new(
-        &mut instance,
-        source,
-        &mut ports,
-        &mut channels,
-        settings.cadet,
-    )?;
-    let core = gnunet_setu::service::Service::new(settings.core, settings.abi)?;
-    let mut server = Server::new(
-        core,
-        cadet,
-        settings.native,
-        settings.options.clone(),
-        settings.access,
-    )?;
+    let mut owners = gnunet_setu_host::startup::Owners::new(&settings.service)?;
+    let mut server = owners.server(source)?;
     let listeners = bound.listeners();
     let mut failures = Failures::default();
     // Every fallible exit after ownership transfer reaches the same synchronous
@@ -388,8 +365,8 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
                         failures.reason = Some(StopReason::Logger);
                         break;
                     }
-                    if grace.is_none() && settings.options.shutdown == ShutdownMode::Soft {
-                        grace = Some(Grace::new(settings.shutdown_grace)?);
+                    if grace.is_none() && settings.service.shutdown() == ShutdownMode::Soft {
+                        grace = Some(Grace::new(settings.service.shutdown_grace())?);
                         server.request_shutdown(ShutdownMode::Soft);
                         failures.reason = Some(StopReason::Signal);
                     } else {

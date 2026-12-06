@@ -5,7 +5,7 @@ use crate::service::reserve_rows;
 use alloc::vec::Vec;
 use core::{
     alloc::Layout,
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     ops::Range,
 };
 use gnunet_types::Error;
@@ -19,6 +19,7 @@ pub(super) struct Route<'id> {
     pub(super) xquery: Vec<u8>,
     pub(super) filter: Filter,
     pub(super) until: u64,
+    pub(super) cache_generation: Option<NonZeroU64>,
 }
 
 // Only used within one staged owner operation. Removed slots can be reused.
@@ -64,6 +65,29 @@ pub(super) struct ReverseRoutes<'id> {
     free: Option<Slot>,
     limit: NonZeroUsize,
     deadlines: Deadlines,
+}
+
+/// Keep the original routes stable until their common RESULT commits.
+pub(super) struct PreparedSeen<'routes, 'id> {
+    routes: &'routes mut ReverseRoutes<'id>,
+    slots: Vec<Slot>,
+    hash: [u8; 64],
+}
+
+impl PreparedSeen<'_, '_> {
+    #[expect(
+        clippy::expect_used,
+        reason = "preparation checked each live route and the exclusive borrow prevents removal until commit"
+    )]
+    pub(super) fn apply(self) {
+        for slot in self.slots {
+            let route = self.routes.cells[slot.index()]
+                .route
+                .as_mut()
+                .expect("a prepared reverse route remains live");
+            route.filter.record_seen(self.hash);
+        }
+    }
 }
 
 impl<'id> ReverseRoutes<'id> {
@@ -145,13 +169,50 @@ impl<'id> ReverseRoutes<'id> {
         Ok(())
     }
 
+    pub(super) fn replace_request(
+        &mut self,
+        slot: Slot,
+        options: RouteOptions,
+        filter: Option<Filter>,
+        cache_generation: Option<NonZeroU64>,
+    ) {
+        if let Some(filter) = filter {
+            if let Some(route) = &mut self.cells[slot.index()].route {
+                route.options = options;
+                route.cache_generation = cache_generation;
+                route.filter = filter;
+            }
+        } else {
+            self.finish_request(slot, None);
+        }
+    }
+
     pub(super) fn finish_request(&mut self, slot: Slot, filter: Option<Filter>) {
         if let Some(filter) = filter {
             self.set_filter(slot, filter);
         } else {
-            self.remove_one(slot);
+            let _ = self.remove_one(slot);
             self.finish_removals(false);
         }
+    }
+
+    pub(super) fn prepare_seen(
+        &mut self,
+        slots: Vec<Slot>,
+        hash: [u8; 64],
+    ) -> Result<PreparedSeen<'_, 'id>, Error> {
+        for slot in &slots {
+            let route = self.cells[slot.index()]
+                .route
+                .as_mut()
+                .ok_or(Error::Stale)?;
+            route.filter.reserve_seen()?;
+        }
+        Ok(PreparedSeen {
+            routes: self,
+            slots,
+            hash,
+        })
     }
 
     pub(super) fn finish_replies(&mut self, key: &[u8; 64], updates: Vec<(Slot, Option<Filter>)>) {

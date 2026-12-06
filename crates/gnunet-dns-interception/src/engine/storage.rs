@@ -1,5 +1,8 @@
 //! Bounded storage for the shared phase machine.
 
+use crate::Query;
+#[cfg(feature = "alloc")]
+use crate::{OwnedQuery, query::copy_body};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
@@ -50,6 +53,22 @@ impl<T, const N: usize> DerefMut for Directory<T, N> {
     }
 }
 
+pub(super) enum Input<'a> {
+    Borrowed(Query<'a>),
+    #[cfg(feature = "alloc")]
+    Owned(OwnedQuery),
+}
+
+impl Input<'_> {
+    pub(super) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(query) => query.bytes(),
+            #[cfg(feature = "alloc")]
+            Self::Owned(query) => query.bytes(),
+        }
+    }
+}
+
 pub(super) enum Payload {
     Fixed(usize),
     #[cfg(feature = "alloc")]
@@ -92,13 +111,14 @@ impl Payloads<'_> {
         &mut self,
         row: usize,
         free: usize,
-        bytes: &[u8],
+        input: Input<'_>,
     ) -> Result<Payload, Error> {
-        if bytes.len() > free {
-            return Err(Error::Capacity);
-        }
-        match self {
-            Self::Fixed { bytes: arena, lane } => {
+        match (self, input) {
+            (Self::Fixed { bytes: arena, lane }, input) => {
+                let bytes = input.bytes();
+                if bytes.len() > free {
+                    return Err(Error::Capacity);
+                }
                 let cell = cell_mut(arena, *lane, row)?;
                 cell.get_mut(..bytes.len())
                     .ok_or(Error::Capacity)?
@@ -106,7 +126,17 @@ impl Payloads<'_> {
                 Ok(Payload::Fixed(bytes.len()))
             }
             #[cfg(feature = "alloc")]
-            Self::Shared => shared(bytes, free),
+            (Self::Shared, Input::Borrowed(query)) => {
+                copy_body(query.bytes(), free).map(Payload::Shared)
+            }
+            #[cfg(feature = "alloc")]
+            (Self::Shared, Input::Owned(query)) => {
+                let buffer = query.into_buffer();
+                if buffer.capacity() > free {
+                    return Err(Error::Capacity);
+                }
+                Ok(Payload::Shared(buffer))
+            }
         }
     }
 
@@ -143,7 +173,9 @@ impl Payloads<'_> {
                 buffer.extend_from_slice(additional);
             }
             #[cfg(feature = "alloc")]
-            (Self::Shared, current @ Payload::Shared(_)) => *current = shared(bytes, free)?,
+            (Self::Shared, current @ Payload::Shared(_)) => {
+                *current = Payload::Shared(copy_body(bytes, free)?);
+            }
             #[cfg(feature = "alloc")]
             _ => return Err(Error::Conflict),
         }
@@ -183,20 +215,4 @@ fn cell(bytes: &[u8], lane: usize, row: usize) -> Result<&[u8], Error> {
 
 fn cell_mut(bytes: &mut [u8], lane: usize, row: usize) -> Result<&mut [u8], Error> {
     bytes.chunks_exact_mut(lane).nth(row).ok_or(Error::Conflict)
-}
-
-#[cfg(feature = "alloc")]
-fn shared(bytes: &[u8], free: usize) -> Result<Payload, Error> {
-    if bytes.len() > free {
-        return Err(Error::Capacity);
-    }
-    let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(bytes.len())
-        .map_err(|_| Error::Capacity)?;
-    if buffer.capacity() > free {
-        return Err(Error::Capacity);
-    }
-    buffer.extend_from_slice(bytes);
-    Ok(Payload::Shared(Zeroizing::new(buffer)))
 }

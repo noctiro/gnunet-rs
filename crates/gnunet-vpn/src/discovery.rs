@@ -62,10 +62,6 @@ mod tests {
     };
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "One protocol model asserts official byte vectors, C-string validation and borrowed result paths"
-    )]
     fn official_regex_layouts_paths_c_strings_and_exit_searches() -> Result<(), Error> {
         let mut buffer = [0; 256];
         let n = exit_search(Address::V4([192, 1, 2, 3]), 2086, &mut buffer)?;

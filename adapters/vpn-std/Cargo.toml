@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[features]
+helper-process = ["gnunet-tun-host/helper-process"]
+
 [dependencies]
 gnunet-cadet-host.workspace = true
 gnunet-client-host.workspace = true
@@ -20,6 +24,7 @@ tokio = { workspace = true, features = ["rt", "net", "time"] }
 zeroize = { workspace = true, features = ["alloc"] }
 [dev-dependencies]
 gnunet-cadet.workspace = true
+gnunet-service-runtime = { workspace = true, features = ["signals"] }
 tokio = { workspace = true, features = ["io-util", "signal", "test-util"] }
 [lints]
 workspace = true

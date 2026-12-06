@@ -59,6 +59,21 @@ pub(crate) enum Step<'id> {
     WaitDeadline,
     Closed,
 }
+
+pub(crate) enum Retirement<'id> {
+    WriteExpired(WriteEnd<'id>),
+    Ended(SourceEnd<'id>),
+}
+
+impl<'id> From<Retirement<'id>> for Step<'id> {
+    fn from(retirement: Retirement<'id>) -> Self {
+        match retirement {
+            Retirement::WriteExpired(write) => Self::Retired(write),
+            Retirement::Ended(source) => Self::Ended(source),
+        }
+    }
+}
+
 pub(crate) enum InitialFrame {
     Register(OwnedFrame),
     AutoQuery(OwnedFrame),
@@ -461,22 +476,24 @@ impl<'id> Io<'id> {
         );
         Ok(())
     }
-    fn expiry(&mut self, now: Option<u64>) -> Result<Option<Step<'id>>, Error> {
+    fn expiry(&mut self, now: Option<u64>) -> Result<Option<Retirement<'id>>, Error> {
         let at = Instant::now();
         if self.hard.is_some_and(|bound| at >= bound)
             || now.is_some_and(|n| self.deadlines.until != u64::MAX && n >= self.deadlines.until)
         {
-            return Ok(Some(Step::Ended(self.end(Cause::Deadline, None))));
+            return Ok(Some(Retirement::Ended(self.end(Cause::Deadline, None))));
         }
         if self.input_hard.is_some_and(|bound| at >= bound)
             || now.is_some_and(|n| self.input_until.is_some_and(|bound| n >= bound))
         {
-            return Ok(Some(Step::Ended(self.end(Cause::InputDeadline, None))));
+            return Ok(Some(Retirement::Ended(
+                self.end(Cause::InputDeadline, None),
+            )));
         }
         if !self.initial_written
             && (at >= self.send_hard || now.is_some_and(|n| n >= self.deadlines.send_until))
         {
-            return Ok(Some(Step::Ended(
+            return Ok(Some(Retirement::Ended(
                 self.end(Cause::WriteDeadline, Some(self.initial_id())),
             )));
         }
@@ -484,7 +501,9 @@ impl<'id> Io<'id> {
             && (self.first_hard.is_some_and(|h| at >= h)
                 || now.is_some_and(|n| self.deadlines.first_input_until.is_some_and(|d| n >= d)))
         {
-            return Ok(Some(Step::Ended(self.end(Cause::FirstInputDeadline, None))));
+            return Ok(Some(Retirement::Ended(
+                self.end(Cause::FirstInputDeadline, None),
+            )));
         }
         if let Some(i) = self
             .pending
@@ -493,9 +512,11 @@ impl<'id> Io<'id> {
         {
             let id = self.pending[i].id;
             if id == self.initial_id() || self.pending[i].sent > 0 {
-                return Ok(Some(Step::Ended(self.end(Cause::WriteDeadline, Some(id)))));
+                return Ok(Some(Retirement::Ended(
+                    self.end(Cause::WriteDeadline, Some(id)),
+                )));
             }
-            return Ok(Some(Step::Retired(self.remove(i)?)));
+            return Ok(Some(Retirement::WriteExpired(self.remove(i)?)));
         }
         Ok(None)
     }
@@ -510,16 +531,16 @@ impl<'id> Io<'id> {
             .chain(self.input_hard)
             .min()
     }
-    fn register_native(&mut self, cx: &mut Context<'_>, wait: Option<Instant>) {
+    fn register_native(&mut self, cx: &mut Context<'_>, wait: Option<Instant>) -> bool {
         let Some(target) = self.native_target().into_iter().chain(wait).min() else {
             self.native = None;
-            return;
+            return false;
         };
         let native = self
             .native
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(target)));
         native.as_mut().reset(target);
-        let _ready = native.as_mut().poll(cx);
+        native.as_mut().poll(cx).is_ready()
     }
     fn read_one(
         &mut self,
@@ -560,7 +581,7 @@ impl<'id> Io<'id> {
                         .ok_or(Fault::Overflow)?;
                     self.input_until = Some(until);
                     self.input_hard = Some(hard);
-                    self.register_native(cx, wait);
+                    let _due = self.register_native(cx, wait);
                 }
                 if self.input_hard.is_some_and(|bound| Instant::now() >= bound) {
                     return Poll::Ready(Ok(Step::Ended(self.end(Cause::InputDeadline, None))));
@@ -582,18 +603,24 @@ impl<'id> Io<'id> {
         &mut self,
         cx: &mut Context<'_>,
         wait: Option<Instant>,
-    ) -> Result<Option<Step<'id>>, Error> {
+    ) -> Result<Option<Retirement<'id>>, Error> {
         if let Some(end) = self.deferred.take() {
-            return Ok(Some(Step::Ended(end)));
+            return Ok(Some(Retirement::Ended(end)));
         }
         if self.closed {
             return Ok(None);
         }
-        if let Some(step) = self.expiry(None)? {
-            return Ok(Some(step));
+        loop {
+            if let Some(retirement) = self.expiry(None)? {
+                return Ok(Some(retirement));
+            }
+            let wait = wait.filter(|at| *at > Instant::now());
+            if !self.register_native(cx, wait) {
+                return Ok(None);
+            }
+            // A timer elapsed before it could register the waker. Recheck
+            // retirement; elapsed observation and retry wakes are skipped.
         }
-        self.register_native(cx, wait);
-        Ok(None)
     }
     /// Native-only source guard, sharing the exact ordinary poll prefix. No
     /// clock sample, socket read/write or synthetic waiting event is produced.
@@ -601,19 +628,19 @@ impl<'id> Io<'id> {
         &mut self,
         cx: &mut Context<'_>,
         wait: Option<Instant>,
-    ) -> Poll<Step<'id>> {
+    ) -> Poll<Retirement<'id>> {
         match self.native_guard(cx, wait) {
-            Ok(Some(step)) => Poll::Ready(step),
+            Ok(Some(retirement)) => Poll::Ready(retirement),
             Ok(None) => Poll::Pending,
-            Err(error) => Poll::Ready(self.failed(error)),
+            Err(error) => Poll::Ready(Retirement::Ended(self.fail_source(error))),
         }
     }
-    fn failed(&mut self, error: Error) -> Step<'id> {
+    fn fail_source(&mut self, error: Error) -> SourceEnd<'id> {
         let cause = match error {
             Error::Clock(e) => Cause::Clock(e),
             other => Cause::Error(other),
         };
-        Step::Ended(self.end(cause, None))
+        self.end(cause, None)
     }
     fn inner(
         &mut self,
@@ -621,8 +648,8 @@ impl<'id> Io<'id> {
         wait: Option<Instant>,
         read: bool,
     ) -> Poll<Result<Step<'id>, Error>> {
-        if let Some(step) = self.native_guard(cx, wait)? {
-            return Poll::Ready(Ok(step));
+        if let Some(retirement) = self.native_guard(cx, wait)? {
+            return Poll::Ready(Ok(retirement.into()));
         }
         if self.closed {
             return Poll::Ready(Ok(Step::Closed));
@@ -641,8 +668,8 @@ impl<'id> Io<'id> {
             }
         }
         let now = self.clock.sample().map_err(Error::Clock)?.now.as_micros();
-        if let Some(step) = self.expiry(Some(now))? {
-            return Poll::Ready(Ok(step));
+        if let Some(retirement) = self.expiry(Some(now))? {
+            return Poll::Ready(Ok(retirement.into()));
         }
         if wait.is_some_and(|w| Instant::now() >= w) {
             return Poll::Ready(Ok(Step::WaitDeadline));
@@ -799,7 +826,7 @@ impl<'id> Io<'id> {
         read: bool,
     ) -> Poll<Step<'id>> {
         match self.inner(cx, wait, read) {
-            Poll::Ready(Err(error)) => Poll::Ready(self.failed(error)),
+            Poll::Ready(Err(error)) => Poll::Ready(Step::Ended(self.fail_source(error))),
             Poll::Ready(Ok(step)) => Poll::Ready(step),
             Poll::Pending => Poll::Pending,
         }

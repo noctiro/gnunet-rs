@@ -94,7 +94,7 @@ pub(in crate::service) struct Observed<'id> {
 
 pub(in crate::service) struct MonitorPrefix<'id> {
     pub recipients: MonitorRecipients<'id>,
-    pub prefix: Vec<u8>,
+    pub prefix: OutputBytes,
 }
 
 impl core::fmt::Debug for MonitorPrefix<'_> {
@@ -135,7 +135,7 @@ impl<'id> MonitorPlan<'_, 'id> {
         };
         Ok(MonitorPrefix {
             recipients: self.recipients,
-            prefix,
+            prefix: OutputBytes::owned(OwnedFrame::new(prefix)),
         })
     }
 }

@@ -270,7 +270,7 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
     /// # Errors
     /// Refuses an inconsistent borrowed page.
     pub fn detached_layout(
-        self,
+        &self,
         hash: &Hash,
     ) -> Result<Option<(wire::envelope::Kind, OriginalLayout)>, Error> {
         #[cfg(feature = "alloc")]
@@ -532,7 +532,7 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
     /// The original signer of an exact detached row, including member
     /// tombstones. This lends no live source or session authority.
     pub(crate) fn detached_signer(
-        self,
+        &self,
         hash: &Hash,
     ) -> Result<Option<(wire::envelope::Kind, OriginalSigner)>, Error> {
         #[cfg(feature = "alloc")]

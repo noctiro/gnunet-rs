@@ -1,8 +1,4 @@
 //! Deterministic route subscription recovery and retirement checks.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Recovery tests assert the native owner's visible events and retirement calls."
-)]
 
 use super::*;
 use std::{cell::Cell, rc::Rc, task::Waker};

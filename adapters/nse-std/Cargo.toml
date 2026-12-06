@@ -10,7 +10,7 @@ default = []
 
 [dependencies]
 gnunet-nse.workspace = true
-gnunet-crypto.workspace = true
+gnunet-nse-proof-host.workspace = true
 gnunet-pils.workspace = true
 gnunet-pils-host = { workspace = true, features = ["client"] }
 gnunet-core-client-host.workspace = true
@@ -22,14 +22,15 @@ gnunet-resolver-broker.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime.workspace = true
 gnunet-native.workspace = true
-gnunet-service-startup.workspace = true
-getrandom.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
 
 [dev-dependencies]
+gnunet-pils = { workspace = true, features = ["service"] }
 gnunet-client.workspace = true
-gnunet-program-host = { workspace = true, features = ["resolver-broker", "service-runtime"] }
-tokio = { workspace = true, features = ["io-util", "sync"] }
+gnunet-eddsa.workspace = true
+gnunet-hash.workspace = true
+gnunet-program-host = { workspace = true, features = ["runtime-clock"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt"] }
 
 [lints]
 workspace = true

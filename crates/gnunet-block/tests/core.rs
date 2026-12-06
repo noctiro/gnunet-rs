@@ -1,14 +1,11 @@
 //! Source-defined nullable groups, native bytes, wrapping size and caller capacity.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact source semantics and output atomicity assertions"
-)]
 use gnunet_block::{
     BlockType, GroupState, Hash, MergeOutcome, ReturnValue,
     bloom::{BloomGroup, NativeEndian, compute_size, mingle_hash, test_and_set},
-    group_merge, group_serialize, group_set_seen, pow,
+    group_merge, group_serialize, group_set_seen,
 };
 use gnunet_types::Error;
+use sha2::{Digest, Sha512};
 #[test]
 fn unsigned32_size_wrap_early_entry_cap_and_exact_native_mingle() {
     assert_eq!(compute_size(0, u32::MAX), 8);
@@ -20,12 +17,12 @@ fn unsigned32_size_wrap_early_entry_cap_and_exact_native_mingle() {
     bytes[64..].copy_from_slice(&0x1234_5678u32.to_le_bytes());
     assert_eq!(
         mingle_hash(&hash, 0x1234_5678, NativeEndian::Little),
-        gnunet_crypto::hash512(&bytes)
+        Sha512::digest(bytes).as_slice()
     );
     bytes[64..].copy_from_slice(&0x1234_5678u32.to_be_bytes());
     assert_eq!(
         mingle_hash(&hash, 0x1234_5678, NativeEndian::Big),
-        gnunet_crypto::hash512(&bytes)
+        Sha512::digest(bytes).as_slice()
     );
 }
 #[test]
@@ -54,7 +51,7 @@ fn raw_prefix_length_nonce_and_serialize_failures_preserve_real_semantics() -> R
     )?;
     assert_eq!(group.nonce(), 0x1234_5678);
     assert_eq!(group.bits(), [0; 8]);
-    let hash = gnunet_crypto::hash512(b"seen");
+    let hash = Sha512::digest(b"seen").into();
     assert!(!group.test_and_set(&hash));
     assert!(group.test_and_set(&hash));
     let mut too_short = [0xa5; 11];
@@ -134,7 +131,7 @@ fn rehash_rounds_and_merge_only_require_nonce_size_not_k_or_type() -> Result<(),
         5,
         NativeEndian::native(),
     )?;
-    let hash = gnunet_crypto::hash512(b"right");
+    let hash = Sha512::digest(b"right").into();
     assert!(!right.test_and_set(&hash));
     assert!(matches!(
         group_merge(Some(&mut left), Some(right))?,
@@ -202,8 +199,10 @@ fn absent_merge_callback_retains_second_owner_but_null_left_consumes_it() -> Res
     assert_eq!(drops.get(), 2);
     Ok(())
 }
+#[cfg(feature = "revocation")]
 #[test]
 fn pow_uses_caller_memory_and_short_scratch_cannot_change_output() -> Result<(), Error> {
+    use gnunet_block::pow;
     let mut short = vec![pow::Block::new(); pow::MEMORY_BLOCKS - 1];
     let mut output = [0xa5; 64];
     assert_eq!(
@@ -221,6 +220,7 @@ fn pow_uses_caller_memory_and_short_scratch_cannot_change_output() -> Result<(),
     assert_eq!(output, first);
     Ok(())
 }
+#[cfg(feature = "plugins")]
 #[test]
 fn builtin_restore_copies_raw_state_before_its_owner_is_released() -> Result<(), Error> {
     use gnunet_block::plugins::{Context, GroupSizing, Plugin};

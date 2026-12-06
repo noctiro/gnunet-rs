@@ -1,6 +1,7 @@
 //! Bounded relay directory with one readiness entry per live flow.
 use super::{RejectedRelay, RelayLimits, RelayProgress, RelayReport, TcpRelay, TcpUpstream};
-use gnunet_native::dns_proxy::{FlowId, TcpFlow};
+use gnunet_apple_dns_proxy::SiteLocalInterface;
+use gnunet_apple_dns_proxy::{FlowId, TcpFlow};
 use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::readiness::ReadySlots;
 use std::{
@@ -46,14 +47,7 @@ impl RelayPool {
     /// # Errors
     /// Refuses a zero or unrepresentable capacity or invalid operation bounds.
     pub fn new(capacity: usize, limits: RelayLimits) -> io::Result<Self> {
-        limits.validate(Instant::now())?;
-        if capacity == 0 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        capacity
-            .checked_mul(limits.buffer_bytes)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        limits.validate_pool(capacity, Instant::now().into_std())?;
         Ok(Self {
             relays: PackedSlots::new(capacity)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
@@ -84,8 +78,7 @@ impl RelayPool {
                 .map_err(io::Error::other)
                 .and_then(|entry| {
                     let offset = entry.slot().offset();
-                    self.ready.reserve(offset).map_err(io::Error::other)?;
-                    let wake = self.ready.install(offset).map_err(io::Error::other)?;
+                    let wake = self.ready.register(offset).map_err(io::Error::other)?;
                     Ok((entry, wake))
                 })
         };
@@ -109,6 +102,17 @@ impl RelayPool {
         };
         entry.insert(Relay { io: relay, wake });
         Ok(id)
+    }
+    pub(crate) fn admit_native(
+        &mut self,
+        flow: TcpFlow,
+        site_interface: Option<SiteLocalInterface>,
+    ) -> io::Result<FlowId> {
+        self.admit(flow, TcpUpstream::pending_native(site_interface))
+            .map_err(|mut rejected| {
+                rejected.flow.abort(&rejected.error);
+                rejected.error
+            })
     }
     /// Whether one more original flow can be admitted without evicting another.
     pub fn has_capacity(&self) -> bool {
@@ -214,10 +218,6 @@ mod tests {
     use std::{pin::pin, time::Duration};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert that a canceled wait does not change capacity or retirement"
-    )]
     fn a_new_wait_replaces_the_old_budget_without_closing_the_pool() -> io::Result<()> {
         let mut pool = RelayPool::new(32, RelayLimits::default())?;
         let mut cx = Context::from_waker(Waker::noop());

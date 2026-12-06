@@ -1,18 +1,20 @@
 //! One communicator process, with shared service MQs and generation-bound routes.
 use crate::{
-    Activity, Capacity, Clock, HostError, ServiceCause,
+    Activity, Capacity, Clock, HostError,
     history::{ReplayHistory, ReplayTask},
     link::Link,
-    peer::{Peer, input},
+    peer::{Carrier, Peer, input},
 };
 mod callbacks;
 mod drive;
 mod history;
 mod resources;
+mod service_io;
 mod sessions;
 use callbacks::{Callback, Callbacks};
 use drive::{EffectProgress, Task};
-use gnunet_crypto::{EddsaPublicKey, Entropy};
+use gnunet_eddsa::EddsaPublicKey;
+use gnunet_resources::{PackedSlot, try_reserve_bounded_deque};
 use gnunet_service_runtime::{
     connection::Connection,
     framing::{FrameParts, OwnedFrame},
@@ -21,9 +23,10 @@ use gnunet_tcp_communicator_core::{
     services::{self, Transport},
     session::{Effect, Phase, REPLAY_CAPACITY, ResultKind, Session, Ticket, Time},
 };
-use gnunet_types::{Error, Rejected};
+use gnunet_types::{Entropy, Error, Rejected};
 use history::{Claims, Remote, Store, replay_closing};
 pub use resources::Resources;
+use service_io::Service;
 use sessions::Sessions;
 use std::{
     alloc::Layout,
@@ -313,23 +316,18 @@ fn check_limit<T>(limit: usize) -> Result<(), Error> {
         .map_err(|_| Error::Capacity)
 }
 
-fn reserve_row<T>(rows: &mut VecDeque<T>, limit: usize) -> Result<(), Error> {
-    let len = rows.len();
-    if len >= limit {
-        return Err(Error::Capacity);
-    }
-    if len == rows.capacity() {
-        let capacity = len.saturating_mul(2).max(1).min(limit);
-        rows.try_reserve_exact(capacity - len)
-            .map_err(|_| Error::Capacity)?;
-    }
-    Ok(())
+/// The two connected service streams used by one TCP communicator.
+pub struct ServiceConnections {
+    /// PEERSTORE stream used by replay history operations.
+    pub peerstore: Connection,
+    /// TRANSPORT stream used for registration, addresses and traffic.
+    pub transport: Connection,
 }
 
 impl<'a> Communicator<'a> {
     /// Adopt exactly one genuinely connected service pair and register once.
     pub fn new(
-        services: [Connection; 2],
+        services: ServiceConnections,
         ipc: Capacity,
         capacity: ManagerCapacity,
     ) -> Result<Self, HostError> {
@@ -357,9 +355,8 @@ impl<'a> Communicator<'a> {
         check_limit::<Flow<'a>>(flow_limit)?;
         check_limit::<Outbound>(capacity.commands)?;
         check_limit::<PendingSend>(capacity.pending_sends)?;
-        let [ps, tr] = services;
-        let peerstore = Link::new(ps, ipc.ipc_bytes, ipc.ipc_frames)?;
-        let mut transport = Link::new_transport(tr, ipc.ipc_bytes, ipc.ipc_frames)?;
+        let peerstore = Link::new(services.peerstore, ipc.ipc_bytes, ipc.ipc_frames)?;
+        let mut transport = Link::new_transport(services.transport, ipc.ipc_bytes, ipc.ipc_frames)?;
         let mut scratch = [0; CONTROL_BYTES];
         let n = services::communicator_available(&mut scratch)?;
         transport.enqueue(&scratch[..n])?;
@@ -388,7 +385,7 @@ impl<'a> Communicator<'a> {
             peer_read: input::Scratch::default(),
             announce: false,
             admission: Admission::Open,
-            task_cursor: Task::PeerstoreWrite,
+            task_cursor: Task::ServiceWrite(Service::Peerstore),
             timer: Box::pin(tokio::time::sleep_until(tokio::time::Instant::now())),
             timer_key: None,
         })
@@ -445,16 +442,7 @@ impl<'a> Communicator<'a> {
         address: &[u8],
         network: u32,
     ) -> Result<SessionId, Rejected<(Box<Session<'a>>, Connection)>> {
-        let ready = match self.prepare(address) {
-            Ok(p) => p,
-            Err(reason) => {
-                return Err(Rejected {
-                    reason,
-                    value: (core, connection),
-                });
-            }
-        };
-        Ok(self.install(core, Some(connection), None, ready, network))
+        self.install(core, connection, self.prepare(address), network)
     }
     /// Adopt the same actual socket with a retained prefix and original proto
     /// bound. Refusal returns the original engine/socket; no bytes are reread.
@@ -467,27 +455,23 @@ impl<'a> Communicator<'a> {
         let prepared = (|| -> Result<Prepared, Error> {
             input.bounds.check(input.now)?;
             let mut ready = self.prepare(input.address)?;
-            ready.input = input::Pending::prefix(input.prefix)?;
+            ready.input = input::Pending::retain(input.prefix)?;
             ready.initial = Some(input.bounds);
             input.bounds.check(input.now)?;
             Ok(ready)
         })();
-        match prepared {
-            Ok(ready) => Ok(self.install(core, Some(connection), None, ready, input.network)),
-            Err(reason) => Err(Rejected {
-                reason,
-                value: (core, connection),
-            }),
-        }
+        self.install(core, connection, prepared, input.network)
     }
-    fn prepare(&mut self, address: &[u8]) -> Result<Prepared, Error> {
+    fn prepare(&self, address: &[u8]) -> Result<Prepared, Error> {
         if self.admission != Admission::Open
             || address.contains(&0)
             || address.len() > services::MAX_QUEUE_ADDRESS_BYTES
         {
             return Err(Error::InvalidInput);
         }
-        self.peers.reserve()?;
+        if self.peers.len() == self.peers.limit() {
+            return Err(Error::Capacity);
+        }
         let key = Key(self.generation.checked_add(1).ok_or(Error::Capacity)?);
         let next_qid = self.qid.checked_add(1).ok_or(Error::Capacity)?;
         let mut addr = Vec::new();
@@ -502,14 +486,22 @@ impl<'a> Communicator<'a> {
             initial: None,
         })
     }
-    fn install(
+    fn install<I: Into<Carrier<'a>>>(
         &mut self,
         core: Box<Session<'a>>,
-        peer: Option<Connection>,
-        connecting: Option<Connect<'a>>,
-        ready: Prepared,
+        carrier: I,
+        prepared: Result<Prepared, Error>,
         network: u32,
-    ) -> SessionId {
+    ) -> Result<SessionId, Rejected<(Box<Session<'a>>, I)>> {
+        let ready = match prepared {
+            Ok(ready) => ready,
+            Err(reason) => {
+                return Err(Rejected {
+                    reason,
+                    value: (core, carrier),
+                });
+            }
+        };
         let Prepared {
             key,
             next_qid,
@@ -517,26 +509,24 @@ impl<'a> Communicator<'a> {
             input,
             initial,
         } = ready;
-        self.peers.insert(
-            key,
-            Peer {
+        let qid = self.qid;
+        self.peers
+            .insert(key, (core, carrier), |(core, carrier)| Peer {
                 core,
-                peer,
-                connecting,
+                carrier: carrier.into(),
                 address,
                 network,
-                qid: self.qid,
+                qid,
                 queue: false,
                 reannounce: false,
                 input,
                 initial,
                 pending_send: None,
                 sends: VecDeque::new(),
-            },
-        );
+            })?;
         self.generation = key.0;
         self.qid = next_qid;
-        self.id(key)
+        Ok(self.id(key))
     }
     /// Admit one retained real native connect future and its outbound core.
     /// The future is polled by this manager and survives canceled drive waits.
@@ -548,16 +538,7 @@ impl<'a> Communicator<'a> {
         address: &[u8],
         network: u32,
     ) -> Result<SessionId, Rejected<(Box<Session<'a>>, Connect<'a>)>> {
-        let ready = match self.prepare(address) {
-            Ok(p) => p,
-            Err(reason) => {
-                return Err(Rejected {
-                    reason,
-                    value: (core, connecting),
-                });
-            }
-        };
-        Ok(self.install(core, None, Some(connecting), ready, network))
+        self.install(core, connecting, self.prepare(address), network)
     }
     /// Begin graceful close of exactly one original peer.
     pub fn finish(&mut self, id: &SessionId, time: Time) -> Result<(), HostError> {
@@ -596,10 +577,10 @@ impl<'a> Communicator<'a> {
     /// Physical peers, original callbacks and previously admitted service bytes drained.
     #[must_use]
     pub fn is_quiescent(&self) -> bool {
-        self.peers.iter().all(|row| {
-            let p = &row.peer;
-            p.core.phase() == Phase::Closed && p.sends.is_empty() && p.pending_send.is_none()
-        }) && self.histories.is_empty()
+        self.peers.is_quiescent() && self.shared_quiescent()
+    }
+    fn shared_quiescent(&self) -> bool {
+        self.histories.is_empty()
             && self.flows.is_empty()
             && self.commands.is_empty()
             && self.peerstore.empty()
@@ -628,10 +609,7 @@ impl<'a> Communicator<'a> {
         Ok(Some(RetiredSession { id, core }))
     }
     fn retire_at(&mut self, position: usize) -> Result<Box<Session<'a>>, Error> {
-        if !self.peers.ready_to_retire(position) {
-            return Err(Error::WouldBlock);
-        }
-        let p = self.peers.remove(position).ok_or(Error::Stale)?;
+        let p = self.peers.retire(position)?;
         if self.peers.is_empty() && self.flows.is_empty() && self.histories.is_empty() {
             self.flows = Callbacks::new();
             self.histories.release_storage();
@@ -857,7 +835,7 @@ impl<'a> Communicator<'a> {
         // the core; closing a route cannot cancel/replay an admitted record.
         Ok(true)
     }
-    fn tr_reply(&mut self, time: Time) -> Result<Option<Activity>, Error> {
+    fn dispatch_transport_message(&mut self, time: Time) -> Result<Option<Activity>, Error> {
         let Some(bytes) = self.transport.frame() else {
             return Ok(None);
         };
@@ -900,7 +878,7 @@ impl<'a> Communicator<'a> {
                         return Err(Error::WouldBlock);
                     } else {
                         let prefix = bytes.len() - message.len();
-                        reserve_row(&mut p.sends, self.pending_send_limit)?;
+                        try_reserve_bounded_deque(&mut p.sends, self.pending_send_limit, 1)?;
                         let message = self.transport.retain_body(prefix)?;
                         p.sends.push_back(PendingSend { send, message });
                     }
@@ -919,7 +897,7 @@ impl<'a> Communicator<'a> {
                     return Err(Error::WouldBlock);
                 }
                 let serial = self.command_serial.checked_add(1).ok_or(Error::Capacity)?;
-                reserve_row(&mut self.commands, self.command_limit)?;
+                try_reserve_bounded_deque(&mut self.commands, self.command_limit, 1)?;
                 let mut owned = Vec::new();
                 owned
                     .try_reserve_exact(address.len())
@@ -946,7 +924,7 @@ impl<'a> Communicator<'a> {
         &mut self,
         cx: &mut Context<'_>,
         ports: &mut impl ReplayHistory,
-        slot: usize,
+        slot: PackedSlot,
         time: Time,
         entropy: &mut impl Entropy,
     ) -> Result<EffectProgress, HostError> {
@@ -1070,7 +1048,8 @@ impl<'a> Communicator<'a> {
                         return Ok(EffectProgress::Deferred);
                     }
                     Poll::Ready(Err(error)) => {
-                        reply.fail()?;
+                        let scan = reply.task().scan_id();
+                        self.histories.drain(scan)?;
                         p.core.acknowledge(t, ResultKind::Failed, time, entropy)?;
                         return Err(error.into());
                     }
@@ -1220,9 +1199,7 @@ impl<'a> Communicator<'a> {
                 p.core.acknowledge(t, ResultKind::Success, time, entropy)?;
             }
             Effect::Close => {
-                p.peer = None;
-                p.connecting = None;
-                p.input = None;
+                p.close_carrier();
                 if let Some(peer) = p.core.target() {
                     self.histories.drain_awaiting_store(key, peer)?;
                 }
@@ -1231,96 +1208,6 @@ impl<'a> Communicator<'a> {
             }
         }
         Ok(EffectProgress::Applied(Activity::Admitted))
-    }
-    fn service_failure(&mut self, time: Time, ps: bool, cause: ServiceCause) -> HostError {
-        HostError::service_failure(ps, cause, || {
-            if ps {
-                self.peerstore_lost(time)
-            } else {
-                self.transport_lost(time)
-            }
-        })
-    }
-    fn poll_service_tx(
-        &mut self,
-        cx: &mut Context<'_>,
-        time: Time,
-        ps: bool,
-    ) -> Poll<Result<Activity, HostError>> {
-        if !ps
-            && self.admission != Admission::Open
-            && self.transport.online()
-            && let Some(wire_id) = self
-                .commands
-                .front()
-                .filter(|r| !r.claimed)
-                .map(|r| r.wire_id)
-        {
-            let attempt = (|| -> Result<(), HostError> {
-                let n = services::create_result(wire_id, false, &mut self.scratch)?;
-                self.transport.enqueue(&self.scratch[..n])?;
-                self.commands.pop_front();
-                Ok(())
-            })();
-            match attempt {
-                Ok(()) => return Poll::Ready(Ok(Activity::Admitted)),
-                Err(HostError::Core(Error::WouldBlock)) => {}
-                Err(error) => return Poll::Ready(Err(error)),
-            }
-        }
-        if !ps && self.announce && self.transport.online() {
-            let attempt = self.announce();
-            match attempt {
-                Ok(()) => return Poll::Ready(Ok(Activity::Admitted)),
-                Err(HostError::Core(Error::WouldBlock)) => {}
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
-        let result = if ps {
-            self.peerstore.poll_tx(cx)
-        } else {
-            self.transport.poll_tx(cx)
-        };
-        match result {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(Activity::Io)),
-            Poll::Ready(Err(error)) => {
-                Poll::Ready(Err(self.service_failure(time, ps, ServiceCause::Io(error))))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-    fn poll_service_rx(
-        &mut self,
-        cx: &mut Context<'_>,
-        time: Time,
-        ps: bool,
-    ) -> Poll<Result<Activity, HostError>> {
-        let callback = if ps {
-            self.ps_reply(time).map(|v| v.then_some(Activity::Callback))
-        } else {
-            self.tr_reply(time)
-        };
-        match callback {
-            Ok(Some(a)) => return Poll::Ready(Ok(a)),
-            Ok(None) | Err(Error::WouldBlock) => {}
-            Err(error) => {
-                return Poll::Ready(Err(self.service_failure(
-                    time,
-                    ps,
-                    ServiceCause::Protocol(error),
-                )));
-            }
-        }
-        let result = if ps {
-            self.peerstore.poll_rx(cx)
-        } else {
-            self.transport.poll_rx(cx)
-        };
-        match result {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(Activity::Io)),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(self.service_failure(time, ps, error))),
-            Poll::Pending => Poll::Pending,
-        }
     }
     /// Poll one fair task across shared service directions and ready peer slots.
     pub fn poll_step(

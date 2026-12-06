@@ -1,9 +1,6 @@
 //! Concrete actual actor/common-Job/native composition, no second Flow engine.
 use super::*;
-use gnunet_crypto::Entropy;
-use gnunet_service_runtime::service::Listener;
-use std::future::Future;
-use std::task::{Context, Poll};
+use gnunet_types::Entropy;
 
 /// Original common-transmit packet and immutable actual budget. Only this real
 /// bridge constructs it after matching its installed actually usable Actor path.
@@ -15,8 +12,9 @@ pub struct VirtualIntent<'id> {
     bypass: bool,
     policy: runtime::SendPolicy,
     budget: runtime::Budget,
+    wire_bytes: usize,
 }
-impl VirtualIntent<'_> {
+impl<'id> VirtualIntent<'id> {
     /// Exact original budget for the one shared actual DV stamp allocator.
     pub fn budget(&self) -> runtime::Budget {
         self.budget
@@ -24,6 +22,22 @@ impl VirtualIntent<'_> {
     /// Actual final target, not an invented direct queue.
     pub const fn target(&self) -> PeerId {
         self.target
+    }
+
+    /// Whether this prepared packet fits the current Actor output budget.
+    /// This reserves neither memory nor a durable stamp.
+    pub(super) fn output_ready<const N: usize>(
+        &self,
+        actor: &Actor<'id, '_, '_, '_, '_, N>,
+    ) -> Result<bool, Error> {
+        if actor.send_material_pending(self.target) {
+            return Ok(false);
+        }
+        match actor.check_output_capacity(self.wire_bytes) {
+            Ok(()) => Ok(true),
+            Err(Protocol::Capacity) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 /// Fixed facts for the exact original Actor-to-native transfer association.
@@ -73,9 +87,7 @@ impl<'id> Bridge<'id> {
         server: &Server,
         actor: &Actor<'id, '_, '_, '_, '_, N>,
     ) -> Result<Option<VirtualIntent<'id>>, Error> {
-        if !self.active || self.closing {
-            return Err(Protocol::Closed.into());
-        }
+        self.check_active(server, actor.epoch_id())?;
         let Some(packet) =
             server.dv_virtual_packet_where(|packet| !actor.send_material_pending(packet.target))
         else {
@@ -87,13 +99,14 @@ impl<'id> Bridge<'id> {
             .get(&packet.target)
             .filter(|p| p.id == generation)
             .ok_or(Protocol::Stale)?;
-        let hard = self
-            .native_epoch
-            .checked_add(std::time::Duration::from_micros(packet.until.0))
-            .ok_or(Protocol::Overflow)?
+        let hard = server
+            .dv_native_deadline(&self.source, packet.until)?
             .min(path.hard);
         if Instant::now() >= hard {
-            return Err(Protocol::Deadline.into());
+            return Ok(None);
+        }
+        if packet.bytes.len() > path.mtu.inner() {
+            return Err(Protocol::Conflict.into());
         }
         Ok(Some(VirtualIntent {
             id: packet.id(),
@@ -102,15 +115,16 @@ impl<'id> Bridge<'id> {
             target: packet.target,
             bypass: packet.without_fc,
             policy: path.policy,
+            wire_bytes: packet.bytes.len() + path.mtu.overhead(),
             budget: runtime::Budget {
                 until: actor.identity().expiration(),
                 hard,
             },
         }))
     }
-    /// Trusted low-level stamp port. Production dv_transmit consumes the actual
-    /// private persisted Scheduler::Stamp immediately before calling this. It
-    /// does not construct a verified stamp from this numeric wire scalar.
+    /// Submit with a stamp already consumed from the original durable range.
+    /// The shared session obtains it through its host port immediately before
+    /// this call; a numeric wire scalar alone does not establish durability.
     pub fn send_virtual<const N: usize>(
         &mut self,
         server: &mut Server,
@@ -119,9 +133,7 @@ impl<'id> Bridge<'id> {
         stamp: u64,
         entropy: &mut impl Entropy,
     ) -> Result<SendVirtual<'id>, Error> {
-        if !self.active || self.closing {
-            return Err(Protocol::Closed.into());
-        }
+        self.check_active(server, actor.epoch_id())?;
         original.budget.check_native()?;
         if server.dv_virtual_canceled(&original.id)
             || !self.paths.get(&original.target).is_some_and(|p| {
@@ -156,7 +168,7 @@ impl<'id> Bridge<'id> {
         token: Token<'id>,
         times: Times,
     ) -> Result<Queued, TaskFailure> {
-        self.check_task_source(server, times)?;
+        self.check_task_source(server, actor.epoch_id(), times)?;
         if self
             .parent_retired(server.engine(), actor, token)
             .map_err(TaskFailure::source)?
@@ -207,28 +219,24 @@ impl<'id> Bridge<'id> {
     pub(super) fn check_task_source(
         &self,
         server: &Server,
+        actor: runtime::EpochId<'id>,
         times: Times,
     ) -> Result<(), TaskFailure> {
-        if !self.active || self.closing {
-            return Err(TaskFailure::source(Protocol::Closed.into()));
-        }
-        if server.engine().dv_current_source() != Some(&self.source)
-            || !server.engine().dv_source_accepting()
-        {
-            return Err(TaskFailure::source(Protocol::Stale.into()));
-        }
+        self.check_active(server, actor)
+            .map_err(|error| TaskFailure::source(error.into()))?;
         server
             .engine()
             .validate_times(times)
             .map_err(|error| TaskFailure::source(error.into()))
     }
     /// Observe ONLY real packet/source facts. Ordinary native queue/exposure
-    /// callbacks have already run synchronously through poll_server/poll_tick.
+    /// callbacks have already run synchronously through the server turn.
     pub fn settle_send<const N: usize>(
         &mut self,
         server: &mut Server,
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
     ) -> Result<Option<SendProgress<'id>>, Error> {
+        self.check_binding(server, actor.epoch_id())?;
         if self.sends.is_empty() {
             return Ok(None);
         }
@@ -286,6 +294,7 @@ impl<'id> Bridge<'id> {
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
         token: Token<'id>,
     ) -> Result<(), Error> {
+        self.check_binding(server, actor.epoch_id())?;
         actor.retirement(token)?;
         let i = self
             .sends
@@ -313,6 +322,7 @@ impl<'id> Bridge<'id> {
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
         token: Token<'id>,
     ) -> Result<runtime::OutputFinished<'id, Origin>, Error> {
+        self.check_binding(server, actor.epoch_id())?;
         // Native retirement must not cancel a still-working Actor output.
         if actor.output_state(token)? != runtime::OutputProgress::Finished {
             return Err(Protocol::NotReady.into());
@@ -349,7 +359,7 @@ impl<'id> Bridge<'id> {
         // it cannot turn this completed ownership handoff into a lost result.
         Ok(output)
     }
-    fn parent_retired<const N: usize>(
+    pub(super) fn parent_retired<const N: usize>(
         &self,
         engine: &gnunet_transport::Engine,
         actor: &Actor<'id, '_, '_, '_, '_, N>,
@@ -360,7 +370,7 @@ impl<'id> Bridge<'id> {
             _ => false,
         })
     }
-    fn cancel_parent<const N: usize>(
+    pub(super) fn cancel_parent<const N: usize>(
         &mut self,
         server: &mut Server,
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
@@ -386,7 +396,7 @@ impl<'id> Bridge<'id> {
     /// Processing/ready work is really canceled; earlier native queue/partial
     /// work is physically retired on that same MQ, never reported as unsent.
     /// No clock, cloned payload, replacement source or wire CANCEL is required.
-    pub fn cancel_retired<const N: usize>(
+    pub(super) fn cancel_retired<const N: usize>(
         &mut self,
         server: &mut Server,
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
@@ -436,293 +446,8 @@ impl<'id> Bridge<'id> {
         }
         Ok(())
     }
-    /// Drive actual accepted MQs using the concrete actor observer. Dropping the
-    /// future/poll wait preserves every original cursor, token and budget.
-    pub fn poll_server<
-        S: Signer,
-        E: Entropy,
-        A: gnunet_transport_host::AddressStore,
-        const N: usize,
-    >(
-        &mut self,
-        server: &mut Server,
-        actor: &mut Actor<'id, '_, '_, '_, '_, N>,
-        cx: &mut Context<'_>,
-        listener: Option<Listener<'_>>,
-        times: Times,
-        ports: native::Ports<'_, S, E, A>,
-    ) -> Poll<Result<gnunet_transport_host::Step, Error>> {
-        match self.poll_guard(server, cx) {
-            Ok(true) => return Poll::Ready(Ok(gnunet_transport_host::Step::Progress)),
-            Ok(false) => {}
-            Err(e) => return Poll::Ready(Err(e)),
-        }
-        match self.cancel_retired(server, actor) {
-            Ok(true) => return Poll::Ready(Ok(gnunet_transport_host::Step::Progress)),
-            Ok(false) => {}
-            Err(e) => return Poll::Ready(Err(e)),
-        }
-        let mut observer = Observer {
-            bridge: &mut *self,
-            actor: &mut *actor,
-            failure: None,
-            cleanup: None,
-            retire: None,
-        };
-        let result = server.poll_step_observed_at(cx, listener, times, ports, &mut observer);
-        observer.finish(server, result)
-    }
-    /// Actual original timer/retry latch and common Jobs with synchronous native
-    /// callbacks. No fresh Tick is created while the original barrier is Pending.
-    pub fn poll_tick<E: Entropy, A: gnunet_transport_host::AddressStore, const N: usize>(
-        &mut self,
-        server: &mut Server,
-        actor: &mut Actor<'id, '_, '_, '_, '_, N>,
-        cx: &mut Context<'_>,
-        times: Times,
-        entropy: &mut E,
-        store: &mut A,
-    ) -> Poll<Result<gnunet_transport_host::Step, Error>> {
-        match self.cancel_retired(server, actor) {
-            Ok(true) => return Poll::Ready(Ok(gnunet_transport_host::Step::Progress)),
-            Ok(false) => {}
-            Err(e) => return Poll::Ready(Err(e)),
-        }
-        let mut observer = Observer {
-            bridge: &mut *self,
-            actor: &mut *actor,
-            failure: None,
-            cleanup: None,
-            retire: None,
-        };
-        let result = server.poll_tick_observed_at(cx, times, entropy, store, &mut observer);
-        observer.finish(server, result)
-    }
-    /// Retry an actual retained preflight only on its real resource policy wake;
-    /// does not replay IPC, reseal a queued BOX or refresh the parent's deadline.
-    pub fn poll_retry<E: Entropy, A: gnunet_transport_host::AddressStore, const N: usize>(
-        &mut self,
-        server: &mut Server,
-        actor: &mut Actor<'id, '_, '_, '_, '_, N>,
-        cx: &mut Context<'_>,
-        times: Times,
-        entropy: &mut E,
-        store: &mut A,
-    ) -> Poll<Result<gnunet_transport_host::Step, Error>> {
-        match self.cancel_retired(server, actor) {
-            Ok(true) => return Poll::Ready(Ok(gnunet_transport_host::Step::Progress)),
-            Ok(false) => {}
-            Err(e) => return Poll::Ready(Err(e)),
-        }
-        let mut observer = Observer {
-            bridge: &mut *self,
-            actor: &mut *actor,
-            failure: None,
-            cleanup: None,
-            retire: None,
-        };
-        let result = server.poll_retry_observed_at(cx, times, entropy, store, &mut observer);
-        observer.finish(server, result)
-    }
-    /// Bounded one-row cleanup of actual never-admitted staging after source,
-    /// path or parent deadline retirement. No actor/native fact is fabricated.
-    pub fn discard_retired(&mut self, server: &mut Server, times: Times) -> Result<bool, Error> {
-        Ok(server.dv_discard_retired(times)?)
-    }
-}
-struct Observer<'a, 'id, 'source, 'pils, 'slots, 'out, const N: usize> {
-    bridge: &'a mut Bridge<'id>,
-    actor: &'a mut Actor<'id, 'source, 'pils, 'slots, 'out, N>,
-    failure: Option<runtime::Error>,
-    cleanup: Option<Protocol>,
-    retire: Option<Token<'id>>,
-}
-impl<const N: usize> Observer<'_, '_, '_, '_, '_, '_, N> {
-    /// Consume this synchronous observation before another native operation.
-    /// All poll entrances use the same original-parent retirement and error
-    /// precedence; no observer borrow, task or receipt survives this handoff.
-    fn finish(
-        self,
-        server: &mut Server,
-        result: Poll<Result<gnunet_transport_host::Step, Protocol>>,
-    ) -> Poll<Result<gnunet_transport_host::Step, Error>> {
-        if let Some(token) = self.retire {
-            return Poll::Ready(
-                self.bridge
-                    .cancel_parent(server, self.actor, token)
-                    .map(|()| gnunet_transport_host::Step::Progress),
-            );
-        }
-        finish_observation(result, self.failure, self.cleanup)
-    }
-}
-fn finish_observation<T>(
-    result: Poll<Result<T, Protocol>>,
-    actor_failure: Option<runtime::Error>,
-    cleanup: Option<Protocol>,
-) -> Poll<Result<T, Error>> {
-    if let Some(cause) = actor_failure {
-        return Poll::Ready(Err(Error {
-            cause: Cause::Actor(cause),
-            cleanup: cleanup.map(Cause::Protocol),
-        }));
-    }
-    // Native protocol failures can also trigger a failed physical close. Keep
-    // that independent result even when no Actor error supplied a proxy cause.
-    result.map(|r| {
-        r.map_err(|cause| Error {
-            cause: Cause::Protocol(cause),
-            cleanup: cleanup.map(Cause::Protocol),
-        })
-    })
-}
-impl<const N: usize> native::NativeObserver for Observer<'_, '_, '_, '_, '_, '_, N> {
-    fn links(
-        &mut self,
-        original: &gnunet_transport::Engine,
-        selector: PeerId,
-    ) -> Result<gnunet_transport::monitor::Links, Protocol> {
-        if !self.bridge.active
-            || self.bridge.closing
-            || original.dv_current_source() != Some(&self.bridge.source)
-            || !original.dv_source_accepting()
-        {
-            return Err(Protocol::StaleGeneration);
-        }
-        let routing = self.actor.routing().map_err(|error| {
-            self.failure.get_or_insert(error);
-            Protocol::Io
-        })?;
-        self.bridge.project_links(original, &routing, selector)
-    }
-
-    fn ready(
-        &mut self,
-        parent: &engine::TransferId,
-        original: &gnunet_transport::Engine,
-    ) -> Result<native::NativeAdmission, Protocol> {
-        let Some(i) = self.bridge.sends.iter().position(|s| &s.native == parent) else {
-            return Err(Protocol::Stale);
-        };
-        let r = &self.bridge.sends[i];
-        if !r.actor_finished {
-            match self.bridge.parent_retired(original, self.actor, r.actor) {
-                Ok(true) => {
-                    self.retire = Some(r.actor);
-                    return Ok(native::NativeAdmission::Retiring);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    if let Cause::Actor(cause) = e.cause {
-                        self.failure.get_or_insert(cause);
-                    }
-                    return Err(Protocol::Stale);
-                }
-            }
-        }
-        if !self.bridge.active || self.bridge.closing {
-            return Err(Protocol::Deadline);
-        }
-        if Instant::now() >= r.budget.hard {
-            if !r.actor_finished {
-                self.retire = Some(r.actor);
-                return Ok(native::NativeAdmission::Retiring);
-            }
-            return Err(Protocol::Deadline);
-        }
-        let ready = if r.actor_finished || r.written {
-            self.actor.check_budget(r.budget)
-        } else {
-            self.actor.check_staged_output(r.actor)
-        };
-        if let Err(e) = ready {
-            if matches!(&e, runtime::Error::TaskBudgetExpired) && !r.actor_finished {
-                self.retire = Some(r.actor);
-                return Ok(native::NativeAdmission::Retiring);
-            }
-            self.failure.get_or_insert(e);
-            return Err(Protocol::Io);
-        }
-        Ok(native::NativeAdmission::Admit)
-    }
-    fn queued(&mut self, parent: &engine::TransferId) -> Result<(), Protocol> {
-        let Some(i) = self.bridge.sends.iter().position(|s| &s.native == parent) else {
-            return Err(Protocol::Stale);
-        };
-        if self.bridge.sends[i].queued || self.bridge.sends[i].actor_finished {
-            return Ok(());
-        }
-        if let Err(e) = self.actor.queued(self.bridge.sends[i].actor) {
-            self.failure.get_or_insert(e);
-            return Err(Protocol::Io);
-        }
-        self.bridge.sends[i].queued = true;
-        Ok(())
-    }
-    fn exposed(&mut self, parent: &engine::TransferId, bytes: usize) -> Result<(), Protocol> {
-        if bytes == 0 {
-            return Err(Protocol::InvalidInput);
-        }
-        let Some(i) = self.bridge.sends.iter().position(|s| &s.native == parent) else {
-            return Err(Protocol::Stale);
-        };
-        if self.bridge.sends[i].exposed
-            || self.bridge.sends[i].actor_finished
-            || self.bridge.sends[i].written
-        {
-            return Ok(());
-        }
-        if !self.bridge.sends[i].queued {
-            return Err(Protocol::Conflict);
-        }
-        if let Err(e) = self.actor.exposed(self.bridge.sends[i].actor) {
-            self.failure.get_or_insert(e);
-            return Err(Protocol::Io);
-        }
-        self.bridge.sends[i].exposed = true;
-        Ok(())
-    }
-    fn cleanup(&mut self, error: Protocol) {
-        self.cleanup.get_or_insert(error);
-    }
 }
 impl Bridge<'_> {
-    /// Register and enforce original inbox native deadlines before any actual
-    /// canonical sample. An already-expired blocked ACK waits on real output IO,
-    /// not an immediately-ready expired sleep busy loop.
-    pub fn poll_guard(&mut self, server: &mut Server, cx: &mut Context<'_>) -> Result<bool, Error> {
-        let Some(until) = server.dv_inbox_deadline() else {
-            self.alarm = None;
-            return Ok(false);
-        };
-        let due = self
-            .native_epoch
-            .checked_add(std::time::Duration::from_micros(until.0))
-            .ok_or(Protocol::Overflow)?;
-        let now = Instant::now();
-        if now >= due {
-            self.alarm = None;
-            let elapsed = now
-                .checked_duration_since(self.native_epoch)
-                .ok_or(Protocol::TimeUncertain)?;
-            let through = gnunet_types::MonoInstant(
-                u64::try_from(elapsed.as_micros()).map_err(|_| Protocol::Overflow)?,
-            );
-            return match server.dv_expire_inbox_native(&self.source, through) {
-                Ok(progress) => Ok(progress),
-                Err(Protocol::Capacity | Protocol::WouldBlock) => Ok(false),
-                Err(e) => Err(e.into()),
-            };
-        }
-        let alarm = self
-            .alarm
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
-        alarm.as_mut().reset(due);
-        if alarm.as_mut().poll(cx).is_ready() {
-            cx.waker().wake_by_ref();
-        }
-        Ok(false)
-    }
     /// Same parent/path/source is still locally eligible. This is not a new
     /// route or durability fact; actual Actor rechecks exact original route.
     pub fn intent_live(&self, server: &Server, intent: &VirtualIntent<'_>) -> bool {
@@ -734,59 +459,5 @@ impl Bridge<'_> {
                 .paths
                 .get(&intent.target)
                 .is_some_and(|p| p.id == intent.path)
-    }
-}
-impl Bridge<'_> {
-    /// Clock-free cleanup of original unadmitted complete/held DV inputs. The
-    /// same original physical source is closed before dropping any FC metadata.
-    pub fn discard_inbox(&mut self, server: &mut Server) -> Result<bool, Error> {
-        if !self.closing {
-            return Err(Protocol::NotReady.into());
-        }
-        Ok(server.dv_discard_unadmitted_source(&self.source)?)
-    }
-    /// Clock-free cleanup of every never-admitted original staging identity of
-    /// the retiring source; does not need synthetic Times after clock failure.
-    pub fn drain_unadmitted(&mut self, server: &mut Server) -> Result<bool, Error> {
-        if !self.closing {
-            return Err(Protocol::NotReady.into());
-        }
-        let mut progress = server.dv_discard_unadmitted_source(&self.source)?;
-        progress |= server.dv_discard_virtual_source(&self.source)?;
-        Ok(progress)
-    }
-}
-
-#[cfg(test)]
-mod observer_tests {
-    use super::*;
-
-    #[test]
-    fn native_primary_retains_independent_physical_cleanup() {
-        let actual =
-            finish_observation::<()>(Poll::Ready(Err(Protocol::Stale)), None, Some(Protocol::Io));
-        assert!(matches!(
-            actual,
-            Poll::Ready(Err(Error {
-                cause: Cause::Protocol(Protocol::Stale),
-                cleanup: Some(Cause::Protocol(Protocol::Io)),
-            }))
-        ));
-    }
-
-    #[test]
-    fn actor_failure_keeps_precedence_over_native_proxy_error() {
-        let actual = finish_observation::<()>(
-            Poll::Ready(Err(Protocol::Io)),
-            Some(runtime::Error::TaskBudgetExpired),
-            Some(Protocol::Capacity),
-        );
-        assert!(matches!(
-            actual,
-            Poll::Ready(Err(Error {
-                cause: Cause::Actor(runtime::Error::TaskBudgetExpired),
-                cleanup: Some(Cause::Protocol(Protocol::Capacity)),
-            }))
-        ));
     }
 }

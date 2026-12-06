@@ -454,7 +454,8 @@ impl<'id, 'slots> Server<'id, 'slots> {
             // Waiting for peer credit spends only the original operation
             // budget. The short local MQ write budget starts at admission.
             let hard = self.hard()?.min(operation_hard);
-            match self.cadet.send(original, 0, send.frame.bytes()) {
+            let frame = std::mem::take(&mut self.sends[i].frame);
+            match self.cadet.send_owned(original, 0, frame) {
                 Ok(transmit) => {
                     self.pending = Some(Pending {
                         transmit,
@@ -467,8 +468,14 @@ impl<'id, 'slots> Server<'id, 'slots> {
                     let _removed = self.sends.remove(i);
                     return Ok(true);
                 }
-                Err(error) if retry(&error) => {}
-                Err(error) => return Err(error.into()),
+                Err(rejected) => {
+                    // Refusal preserves this exact allocation and queue position.
+                    self.sends[i].frame = rejected.value;
+                    let error = cadet::Error::Protocol(rejected.reason);
+                    if !retry(&error) {
+                        return Err(error.into());
+                    }
+                }
             }
         }
         Ok(false)

@@ -1,8 +1,4 @@
 //! Original worker receipts, cancellation and reopening the exact DV format.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "check durable state and original worker outcomes"
-)]
 
 use super::{
     Admission, Cause, Event, Limits, NAMESPACE, PeerId, Protocol, Provider, Request, Shutdown,

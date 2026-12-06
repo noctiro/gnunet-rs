@@ -12,10 +12,11 @@ StateDirectory=gnunet-node
 StateDirectoryMode=0700
 RuntimeDirectory=gnunet-node
 RuntimeDirectoryMode=0700
+Environment=GNUNET_BOOTSTRAP_DATA=@GNUNET_BOOTSTRAP_DATA@
 ExecStart=@GNUNET_EXECUTABLE@ --systemd \
     --state-directory ${STATE_DIRECTORY} \
     --ipc-directory ${RUNTIME_DIRECTORY} \
-    --bootstrap-data-directory @GNUNET_BOOTSTRAP_DATA@ \
+    --bootstrap-data-directory ${GNUNET_BOOTSTRAP_DATA} \
     --outbound-tcp
 TimeoutStartSec=45s
 TimeoutStopSec=30s

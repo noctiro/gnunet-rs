@@ -1,8 +1,8 @@
 use crate::ipc;
 use gnunet_service_runtime::framing::{Accounting, Budget, Limits as Framing, OwnedFrame};
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 use std::{fmt, io, sync::Arc, time::Duration};
-use zeroize::Zeroizing;
 
 /// Actual original provider, protocol or syscall failure.
 #[derive(Debug)]
@@ -82,7 +82,8 @@ impl fmt::Debug for Epoch {
 /// Explicit frame/count resources and finite original native phase bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Actual complete request/reply extent,540 through65535 bytes.
+    /// Complete frame cap, from the smallest wire-shaped decrypt request up to
+    /// the official frame limit.
     pub frame_bytes: usize,
     /// Maximum positive bytes offered to one original read/write syscall.
     pub io_slice_bytes: usize,
@@ -98,9 +99,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
-            peers: 4096,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
+            peers: ipc::MAX_GENERATE_PARTICIPANTS,
             initial_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             input_timeout: Duration::from_secs(15),
@@ -110,7 +111,7 @@ impl Default for Limits {
 impl Limits {
     /// Validate the whole selected resource profile without any source or crypto.
     pub fn validate(self) -> Result<(), Error> {
-        if !(276 + ipc::SHARE_PREFIX..=65535).contains(&self.frame_bytes)
+        if !(ipc::MIN_DECRYPT_FRAME_SIZE..=MAX_MESSAGE_SIZE).contains(&self.frame_bytes)
             || self.io_slice_bytes == 0
             || self.peers > usize::from(u16::MAX)
         {
@@ -140,20 +141,6 @@ impl Limits {
         }
     }
 }
-pub(crate) fn freeze(input: &[u8], cap: usize) -> Result<OwnedFrame, Error> {
-    if input.len() > cap {
-        return Err(Fault::Capacity.into());
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    bytes
-        .try_reserve_exact(input.len())
-        .map_err(|_| Fault::Capacity)?;
-    if bytes.capacity() > cap {
-        return Err(Fault::Capacity.into());
-    }
-    bytes.extend_from_slice(input);
-    Ok(OwnedFrame::new(std::mem::take(&mut *bytes)))
-}
 /// Original serialized private share. No Debug or Clone exposes private bytes;
 /// complete owned storage is erased when this value drops.
 pub struct Share {
@@ -166,13 +153,14 @@ impl Share {
     pub fn copy_from(bytes: &[u8], limits: Limits) -> Result<Self, Error> {
         limits.validate()?;
         let value = ipc::Share::decode(bytes)?;
-        if value.len() > limits.peers {
+        if bytes.len() > limits.frame_bytes || value.len() > limits.peers {
             return Err(Fault::Capacity.into());
         }
-        Ok(Self {
-            storage: freeze(bytes, limits.frame_bytes)?,
-            offset: 0,
-        })
+        let storage = OwnedFrame::copy_from(bytes)?;
+        if storage.retained_bytes() > limits.frame_bytes {
+            return Err(Fault::Capacity.into());
+        }
+        Ok(Self { storage, offset: 0 })
     }
     /// Original canonical serialized representation, without a response header.
     #[must_use]
@@ -191,8 +179,7 @@ impl Share {
         self.storage.retained_bytes()
     }
 }
-/// Actual782 response in zeroizing original storage; raw status and plaintext
-/// remain available without treating the word as mathematical verification.
+/// An official `DECRYPT_DONE` response in zeroizing storage.
 pub struct Decryption {
     pub(crate) storage: OwnedFrame,
     pub(crate) success: u32,
@@ -203,14 +190,15 @@ impl Decryption {
     pub const fn success(&self) -> u32 {
         self.success
     }
-    /// Borrow exact original128-byte plaintext, including failed-response bytes.
-    pub fn plaintext(&self) -> Result<&[u8; ipc::FIELD_BYTES], Fault> {
-        self.storage
-            .bytes()
-            .get(8..136)
-            .ok_or(Fault::Truncated)?
-            .try_into()
-            .map_err(|_| Fault::Malformed)
+    /// Borrow the returned plaintext when the service reports a nonzero status.
+    #[must_use]
+    pub fn plaintext(&self) -> Option<&[u8; ipc::FIELD_BYTES]> {
+        if self.success == 0 {
+            return None;
+        }
+        // The client admits only exact DECRYPT_DONE frames. Their final field
+        // is the fixed-width plaintext.
+        self.bytes().last_chunk()
     }
     /// Complete original782 wire representation, not formatted secret text.
     #[must_use]

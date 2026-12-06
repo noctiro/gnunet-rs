@@ -50,8 +50,7 @@ fn run(startup: gnunet_service_startup::ClientStartup) -> Result<ExitCode, Failu
             defaults: Defaults::Native,
         },
         Default::default(), std::env::args_os(), &program::Environment::capture(),
-        &mut logger, &clock, &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     );
     let reports = reporting::Reports::new(logger, clock.clone());
     #[cfg(unix)]

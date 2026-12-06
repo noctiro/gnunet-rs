@@ -1,0 +1,30 @@
+[package]
+name = "gnunet-tcp-communicator-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[dependencies]
+gnunet-tcp-replay-host.workspace = true
+gnunet-native.workspace = true
+gnunet-nat-client-host.workspace = true
+gnunet-pils.workspace = true
+gnunet-pils-host = { workspace = true, features = ["local-key"] }
+gnunet-client-host.workspace = true
+gnunet-resolver-broker.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
+gnunet-config.workspace = true
+gnunet-tcp-communicator-core = { workspace = true, features = ["alloc"] }
+gnunet-tcp-communicator-host.workspace = true
+gnunet-service-runtime.workspace = true
+gnunet-eddsa.workspace = true
+gnunet-types.workspace = true
+socket2.workspace = true
+getrandom.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "io-util", "time"] }
+[dev-dependencies]
+gnunet-pils = { workspace = true, features = ["service"] }
+gnunet-pils-host = { workspace = true, features = ["service"] }
+tokio = { workspace = true, features = ["macros", "test-util", "time"] }
+[lints]
+workspace = true

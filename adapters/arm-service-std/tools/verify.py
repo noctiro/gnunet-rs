@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -17,8 +16,9 @@ sys.dont_write_bytecode = True
 PACKAGE = Path(__file__).resolve().parents[1]
 TOOLS = PACKAGE.parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from workspace import require_workspace_lints, stage, verify_candidate
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 PACKAGES = ("gnunet-arm-service-host", "gnunet-service-runtime", "gnunet-native")
 REQUIRED = {
     "all_services_remain_registered_and_head_insertion_order_is_preserved",
@@ -82,34 +82,6 @@ def snapshot(paths):
     return {str(p): sha(p) for p in sorted(paths, key=lambda p: os.fsencode(str(p)))}
 
 
-def lint_sections(text, prefix):
-    result = {}
-    for section in ("rust", "clippy", "rustdoc"):
-        found = re.search(r"(?ms)^\[" + re.escape(prefix + section)
-                          + r"\]\s*\n(.*?)(?=^\[|\Z)", text)
-        if not found:
-            raise ValueError("missing complete lint section: " + section)
-        result[section] = "\n".join(line.strip() for line in found.group(1).splitlines()
-                                    if line.strip() and not line.strip().startswith("#"))
-    return result
-
-
-def package_contract(package):
-    fields = ("name", "req", "source", "kind", "rename", "optional",
-              "uses_default_features", "target", "path")
-    dependencies = [{**{key: row.get(key) for key in fields},
-                     "features": sorted(row["features"])} for row in package["dependencies"]]
-    return {"dependencies": sorted(dependencies, key=lambda row: json.dumps(row, sort_keys=True)),
-            "features": {key: sorted(value) for key, value in package["features"].items()
-                         if key != "default" or value},
-            **{key: package[key] for key in ("name", "version", "edition", "license", "rust_version")}}
-
-
-def select(metadata, directory):
-    return next(row for row in metadata["packages"]
-                if Path(row["manifest_path"]).resolve() == directory / "Cargo.toml")
-
-
 def test_names(text, expected, required):
     names = re.findall(r"^test (.+?) \.\.\. ok$", text, re.M)
     docs = [name for name in names if ".rs - " in name]
@@ -132,7 +104,7 @@ def main():
             parser.error("output overlaps an input tree")
     out.mkdir(mode=0o700)
     commands = []
-    env = dict(os.environ, CARGO_TARGET_DIR=str(out / "target"), CARGO_BUILD_JOBS="2")
+    env = dict(os.environ, CARGO_TARGET_DIR=str(out / "target"), CARGO_BUILD_JOBS="1")
     started = time.monotonic()
 
     def run(label, argv, timeout=300, extra=None):
@@ -151,33 +123,19 @@ def main():
 
     channel = rust_channel(repo, args.toolchain)
     cargo = ["cargo", "+" + channel]
-    metadata = lambda path, locked=True: json.loads(run(
+    metadata = lambda path: json.loads(run(
         "metadata-" + str(len(commands)), cargo + ["metadata", "--manifest-path", path,
-        "--offline", "--format-version", "1"] + (["--locked"] if locked else [])))
+        "--offline", "--locked", "--format-version", "1"]))
     try:
         actual = metadata(repo / "Cargo.toml")
-        root_lints = lint_sections((repo / "Cargo.toml").read_text(), "workspace.lints.")
         for name in PACKAGES:
             package = next(row for row in actual["packages"] if row["name"] == name)
-            text = Path(package["manifest_path"]).read_text()
-            if not re.search(r"(?ms)^\[lints\]\s*\n\s*workspace\s*=\s*true\s*(?:\n|$)", text):
-                raise ValueError("production package lost root lint inheritance: " + name)
-        template = (PACKAGE / "Cargo.toml.in").read_text()
-        if lint_sections(template, "lints.") != root_lints:
-            raise ValueError("portable manifest does not retain the complete root lint contract")
-        generated = out / "rust"
-        generated.mkdir()
-        for name in ("src", "tests", "examples"):
-            shutil.copytree(PACKAGE / name, generated / name)
-        rendered = re.sub(r'"@REPOSITORY@/([^"\n]+)"',
-                          lambda match: json.dumps(str(repo / match.group(1))), template)
-        if "@REPOSITORY@" in rendered:
-            raise ValueError("unresolved portable manifest placeholder")
-        (generated / "Cargo.toml").write_text(rendered)
-        shutil.copy2(repo / "Cargo.lock", generated / "Cargo.lock")
-        isolated = metadata(generated / "Cargo.toml", False)
-        if package_contract(select(actual, PACKAGE)) != package_contract(select(isolated, generated)):
-            raise ValueError("generated dependencies/features differ from production")
+            require_workspace_lints(Path(package["manifest_path"]))
+        member = next(row for row in actual["packages"] if row["name"] == PACKAGES[0])
+        staged_root = out / "rust"
+        generated = stage(repo, PACKAGE, staged_root, member)
+        isolated = metadata(generated / "Cargo.toml")
+        verify_candidate(actual, Path(member["manifest_path"]).parent, repo, isolated, generated)
         sys.path.insert(0, str(repo / "tools/reference"))
         import build_reference
         normal = json.loads(reference.read_text())
@@ -192,13 +150,14 @@ def main():
         def discover():
             paths = files(PACKAGE) | {reference, repo / "Cargo.toml", repo / "Cargo.lock",
                     repo / "rust-toolchain.toml", repo / "rustfmt.toml",
-                    TOOLS / "rust_toolchain.py", TOOLS / "cargo_artifacts.py",
+                    TOOLCHAIN_SOURCE, ARTIFACTS_SOURCE,
                     repo / "tools/reference/build_reference.py",
                     repo / "crates/gnunet-arm-service-core/source-inventory.json"}
-            for package in [*isolated["packages"], *actual["packages"]]:
-                directory = Path(package["manifest_path"]).parent.resolve()
-                if package["source"] is None and directory != generated:
-                    paths |= files(directory)
+            local_sources = {Path(package["manifest_path"]).parent.resolve()
+                             for metadata_value in (actual, isolated)
+                             for package in metadata_value["packages"] if package["source"] is None}
+            for directory in local_sources - {generated}:
+                paths |= files(directory)
             for name, item in inventory["sources"].items():
                 path = source / name
                 if sha(path) != item["sha256"]:
@@ -214,14 +173,14 @@ def main():
             return snapshot(paths)
 
         before = discover()
-        generated_before = snapshot(files(generated))
+        generated_before = snapshot(files(staged_root))
         (out / "inputs-before.json").write_text(json.dumps(before, indent=2) + "\n")
         selection = sum((["-p", name] for name in PACKAGES), [])
         common = ["--locked", "--offline"]
         run("production-format", cargo + ["fmt", "--all", "--check"])
-        helper_build = run("shared-process-helper", cargo + ["build", "-p", "gnunet-arm-host",
+        helper_build = run("shared-process-helper", cargo + ["build", "-p", "gnunet-arm-client-host",
             "--bin", "gnunet-arm-spawn-helper", "--message-format=json", *common])
-        helper = CargoArtifacts(helper_build).binary("gnunet-arm-spawn-helper", repo / "adapters/arm-std/Cargo.toml")
+        helper = CargoArtifacts(helper_build).binary("gnunet-arm-spawn-helper", repo / "adapters/arm-client-std/Cargo.toml")
         helper_env = {"GNUNET_TEST_ARM_SPAWN_HELPER": str(helper)}
         text = run("production-tests", cargo + ["test", *selection, *common, "--", "--test-threads=1"],
                    extra=helper_env)
@@ -254,7 +213,7 @@ def main():
         if paired["status"] != "passed" or paired["case_count"] != 3 or not paired["inputs_unchanged"]:
             raise ValueError("normal C listener observation incomplete")
         after = discover()
-        if before != after or generated_before != snapshot(files(generated)):
+        if before != after or generated_before != snapshot(files(staged_root)):
             raise ValueError("input file set/content changed during verification")
         if build_reference.source_state(source) != normal["upstream"]:
             raise ValueError("official tracked/gitlink state changed")

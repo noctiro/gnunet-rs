@@ -1,6 +1,8 @@
 //! One actual CORE client and its observed source phase. Closing is a request;
 //! only the native Closed observation removes this owner from the Server.
-use super::{Bound, Context, core};
+use super::{Bound, Context, core, network};
+
+pub(super) const MAX_CORE_SENDS: usize = 64;
 
 pub(super) enum CorePhase<'id> {
     Connecting(Bound),
@@ -32,10 +34,11 @@ impl CorePhase<'_> {
 }
 
 pub(super) struct CoreSource<'id> {
-    pub(super) client: core::Client<'id, 256, 64>,
+    pub(super) client: core::Client<'id, 256, MAX_CORE_SENDS>,
     pub(super) phase: CorePhase<'id>,
     // Partial input is independent of connection readiness and its source lease.
     pub(super) input: Option<Bound>,
+    pub(super) frame_limit: network::PutFrameLimit,
 }
 impl CoreSource<'_> {
     /// Move the same client into retirement without creating a new lifetime.

@@ -63,7 +63,7 @@ fn execute() -> Result<(), Cause> {
         binary_name:b"gnunet-zoneimport",
         help:Some(b"Import newline-separated FQDNs from stdin through existing IDENTITY zones and NAMESTORE; continuously refresh from DNS after EOF. Arguments: DNS-IP... (numeric IPv4/IPv6, port53). -s/--size is an initial Rust name-table hint; -m/--minimum-expiration selects the DNS record minimum lifetime. Standard -c/-L/-l/-h/-v apply to the actual PROGRAM."),
         select_default_filename:true,defaults:Defaults::Native,
-    },selection.descriptors(),std::env::args_os(),&program::Environment::capture(),&mut logger,&clock,&mut io::stdout().lock(),&mut io::stderr().lock());
+    },selection.descriptors(),std::env::args_os(),&program::Environment::capture(),program::PreparationIo::stdio(&mut logger, &clock));
     let reporter = Reporter::new(logger, clock.clone());
     #[cfg(unix)]
     if let Some(notice) = early.notice {

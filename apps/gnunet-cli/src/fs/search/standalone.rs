@@ -160,6 +160,7 @@ pub(crate) fn run() -> Result<()> {
         b"gnunet-search",
         b"Search the configured FILESHARING service using keywords or a KSK/SKS URI. Use -b to print the search bookmark.",
         arguments.options(),
+        Default::default(),
     )? else { return Ok(()); };
     let main = prepared.main();
     let terms = terms(main.arguments)?;

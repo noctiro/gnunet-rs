@@ -6,7 +6,7 @@ mod tests;
 use super::{Crypto, denial::Sha1};
 use crate::Error;
 use ed448_goldilocks::{PUBLIC_KEY_LENGTH as ED448_POINT_BYTES, Signature, VerifyingKey};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use p256::ecdsa::signature::Verifier;
 use sha2::{Digest, Sha256, Sha384};
 

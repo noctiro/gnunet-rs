@@ -7,9 +7,9 @@ license.workspace = true
 [dependencies]
 gnunet-pt-host = { workspace = true, features = ["program"] }
 gnunet-config.workspace = true
-gnunet-program-host = { workspace = true, features = ["runtime", "resolver-broker", "service-runtime"] }
+gnunet-program-host.workspace = true
 gnunet-service-startup.workspace = true
-tokio = { workspace = true, features = ["rt", "time", "net", "signal"] }
+tokio = { workspace = true, features = ["rt", "time", "net"] }
 [dev-dependencies]
 gnunet-native.workspace = true
 [lints]

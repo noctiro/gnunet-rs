@@ -1,10 +1,19 @@
 //! Actual official NAT and per-registration configuration; Rust-only resource
 //! limits do not create private protocol or competing address authorization.
-use crate::{Error, helpers, stun};
+#[cfg(feature = "reversal")]
+mod helper_programs;
+#[cfg(feature = "reversal")]
+use crate::helpers;
+use crate::{Error, stun, work_settings};
 use gnunet_config::Configuration;
 use gnunet_nat::{address::SocketAddress, state::Options};
 use gnunet_types::Error as Fault;
-use std::{net::IpAddr, time::Duration};
+#[cfg(feature = "reversal")]
+pub use helper_programs::HelperPrograms;
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 /// Configuration failure retains its actual source class.
 #[derive(Debug)]
 pub enum ConfigError {
@@ -45,11 +54,7 @@ impl std::error::Error for ConfigError {
     }
 }
 fn yes(c: &Configuration, section: &[u8], key: &[u8], default: bool) -> Result<bool, ConfigError> {
-    Ok(if c.have_value(section, key) {
-        c.get_yesno(section, key)?
-    } else {
-        default
-    })
+    Ok(c.get_optional_yesno(section, key)?.unwrap_or(default))
 }
 fn time(
     c: &Configuration,
@@ -57,32 +62,17 @@ fn time(
     key: &[u8],
     default: u64,
 ) -> Result<Duration, ConfigError> {
-    let n = if c.have_value(section, key) {
-        c.get_time(section, key)?
-    } else {
-        default
-    };
-    let value = Duration::from_micros(n);
-    if n == 0 || n == u64::MAX || tokio::time::Instant::now().checked_add(value).is_none() {
-        return Err(Fault::InvalidInput.into());
-    }
-    Ok(value)
+    work_settings::time(c, section, key, default)
 }
+
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, ConfigError> {
-    let n = if c.have_value(b"nat-rust", key) {
-        usize::try_from(c.get_number(b"nat-rust", key)?).map_err(|_| Fault::Overflow)?
-    } else {
-        default
-    };
-    if n == 0 || n > 65536 {
-        return Err(Fault::Capacity.into());
-    }
-    Ok(n)
+    work_settings::number(c, key, default)
 }
+
 /// Original effective registration HOLE_EXTERNAL selector.
 #[derive(Clone, Debug)]
 pub enum External {
-    /// No configured external hole.
+    /// No usable configured external hole.
     None,
     /// Actual user-configured literal endpoint.
     Literal(SocketAddress),
@@ -96,6 +86,49 @@ pub enum External {
     /// Actual global external-IP monitor, with configured port.
     Auto(u16),
 }
+
+impl External {
+    fn read(raw: &[u8]) -> Result<Self, Fault> {
+        let raw = core::str::from_utf8(raw).map_err(|_| Fault::Malformed)?;
+        if raw.len() > 2048 || raw.as_bytes().contains(&0) {
+            return Err(Fault::TooLarge);
+        }
+
+        // A bracketed value is a numeric IPv6 endpoint. Like C, ignore a
+        // malformed one without starting DNS or closing the registration.
+        if let Some(raw) = raw.strip_prefix('[') {
+            let endpoint = raw.split_once("]:").and_then(|(host, port)| {
+                Some((host.parse::<Ipv6Addr>().ok()?, port.parse().ok()?))
+            });
+            return Ok(endpoint.map_or(Self::None, |(ip, port)| {
+                Self::Literal(SocketAddr::new(ip.into(), port).into())
+            }));
+        }
+
+        let (host, port) = raw.rsplit_once(':').ok_or(Fault::Malformed)?;
+        let port = port.parse().map_err(|_| Fault::Malformed)?;
+        if host.eq_ignore_ascii_case("AUTO") {
+            return Ok(Self::Auto(port));
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(Self::Literal(SocketAddr::new(ip, port).into()));
+        }
+        if host.is_empty()
+            || host.len() > 253
+            || host
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '[' || c == ']')
+        {
+            return Err(Fault::InvalidInput);
+        }
+        let mut name = Vec::new();
+        name.try_reserve_exact(host.len())
+            .map_err(|_| Fault::Capacity)?;
+        name.extend_from_slice(host.as_bytes());
+        Ok(Self::Dns { host: name, port })
+    }
+}
+
 /// Source-specific configuration resolved from the actual REGISTER section.
 #[derive(Clone, Debug)]
 pub struct Registration {
@@ -104,25 +137,45 @@ pub struct Registration {
     /// Original source's external address mode.
     pub external: External,
 }
-/// Capability and limits for original native NAT reversal helpers.
-#[derive(Clone, Debug)]
-pub struct Helpers {
-    /// Installed helper executables selected by the owner.
-    pub paths: helpers::Paths,
-    /// Resource and retirement bounds.
-    pub limits: helpers::Limits,
+/// Authority for raw NAT reversal. Ordinary discovery does not need it.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub enum Reversal {
+    /// Disable raw reversal while preserving ordinary address discovery.
+    #[default]
+    Disabled,
+    /// Use explicitly authorized observer and sender programs.
+    #[cfg(feature = "reversal")]
+    Programs(HelperPrograms),
 }
 
-impl Helpers {
-    fn configured(c: &Configuration, paths: helpers::Paths) -> Result<Self, ConfigError> {
-        Ok(Self {
-            paths,
-            limits: helpers::Limits {
-                children: number(c, b"MAX_HELPERS", 256)?,
-                ..helpers::Limits::default()
-            },
-        })
+impl Reversal {
+    #[cfg(feature = "service")]
+    pub(super) const fn uses_programs(&self) -> bool {
+        match self {
+            Self::Disabled => false,
+            #[cfg(feature = "reversal")]
+            Self::Programs(_) => true,
+        }
     }
+
+    #[cfg(all(feature = "program", feature = "service", feature = "reversal"))]
+    pub(crate) fn installed(c: &Configuration) -> Result<Self, ConfigError> {
+        Ok(Self::Programs(HelperPrograms {
+            paths: helpers::Paths {
+                server: c.suid_binary_path(b"gnunet-helper-nat-server")?,
+                client: c.suid_binary_path(b"gnunet-helper-nat-client")?,
+            },
+        }))
+    }
+}
+
+/// Capability and limits for original native NAT reversal helpers.
+#[cfg(feature = "reversal")]
+#[derive(Clone, Debug)]
+pub(crate) struct Helpers {
+    pub(crate) paths: helpers::Paths,
+    pub(crate) limits: helpers::Limits,
 }
 
 /// Explicit deployment authorization for scheduled outbound STUN probes.
@@ -141,8 +194,6 @@ pub struct Settings {
     pub enable_upnp: bool,
     /// Actual ENABLE_IPSCAN setting.
     pub enable_ipscan: bool,
-    /// Actual DISABLEV6 setting.
-    pub disable_v6: bool,
     /// Actual RETURN_LOCAL_ADDRESSES setting.
     pub return_local_addresses: bool,
     /// Configured complete interface-scan interval.
@@ -167,38 +218,17 @@ pub struct Settings {
     pub mappings: usize,
     /// Actual native interface limits.
     pub interfaces: gnunet_native::interfaces::Limits,
-    /// Original helper authority, if supplied by the deployment.
-    pub helpers: Option<Helpers>,
+    #[cfg(feature = "reversal")]
+    pub(crate) helpers: Option<Helpers>,
 }
 impl Settings {
-    /// Read actual official keys and explicit Rust metadata budgets. No socket,
-    /// helper launch, permission operation, key or system configuration is touched.
+    /// Read ordinary provider settings without selecting raw reversal authority.
     pub fn read(c: &Configuration) -> Result<Self, ConfigError> {
-        Self::read_with(c, || {
-            let paths = helpers::Paths {
-                server: c.suid_binary_path(b"gnunet-helper-nat-server")?,
-                client: c.suid_binary_path(b"gnunet-helper-nat-client")?,
-            };
-            Helpers::configured(c, paths).map(Some)
-        })
+        Self::read_with_reversal(c, Reversal::Disabled)
     }
 
-    #[cfg(feature = "service")]
-    pub(crate) fn read_embedded(
-        c: &Configuration,
-        helper_paths: Option<helpers::Paths>,
-    ) -> Result<Self, ConfigError> {
-        Self::read_with(c, || {
-            helper_paths
-                .map(|paths| Helpers::configured(c, paths))
-                .transpose()
-        })
-    }
-
-    fn read_with(
-        c: &Configuration,
-        helpers: impl FnOnce() -> Result<Option<Helpers>, ConfigError>,
-    ) -> Result<Self, ConfigError> {
+    /// Read provider settings and validate the budgets of any selected reversal programs.
+    pub fn read_with_reversal(c: &Configuration, reversal: Reversal) -> Result<Self, ConfigError> {
         let active_stun = if yes(c, b"nat", b"USE_STUN", false)? {
             Some(ActiveStun {
                 servers: stun::Servers::read(c)?.ok_or(Fault::InvalidInput)?,
@@ -208,20 +238,28 @@ impl Settings {
         } else {
             None
         };
-        let helpers = helpers()?;
-        let jobs = number(c, b"MAX_JOBS", 256)?;
+        #[cfg(feature = "reversal")]
+        let helpers = match reversal {
+            Reversal::Disabled => None,
+            Reversal::Programs(programs) => Some(Helpers {
+                paths: programs.paths,
+                limits: work_settings::helper_limits::<ConfigError>(c)?,
+            }),
+        };
+        #[cfg(not(feature = "reversal"))]
+        let Reversal::Disabled = reversal;
+        let jobs = work_settings::jobs::<ConfigError>(c)?;
         let mappings = number(c, b"MAX_MAPPINGS", 256)?;
         Ok(Self {
             enable_upnp: yes(c, b"nat", b"ENABLE_UPNP", true)?,
             enable_ipscan: yes(c, b"nat", b"ENABLE_IPSCAN", true)?,
-            disable_v6: yes(c, b"nat", b"DISABLEV6", false)?,
             return_local_addresses: yes(c, b"nat", b"RETURN_LOCAL_ADDRESSES", false)?,
             interface_interval: time(c, b"nat", b"IFC_SCAN_FREQUENCY", 900_000_000)?,
             dyndns_interval: time(c, b"nat", b"DYNDNS_FREQUENCY", 420_000_000)?,
             external_interval: time(c, b"nat", b"HOSTNAME_DNS_FREQUENCY", 1_200_000_000)?,
             stun_stale: time(c, b"nat", b"STUN_STALE", 3_600_000_000)?,
             active_stun,
-            job_timeout: time(c, b"nat-rust", b"JOB_TIMEOUT", 30_000_000)?,
+            job_timeout: work_settings::job_timeout::<ConfigError>(c)?,
             cleanup_timeout: time(c, b"nat-rust", b"CLEANUP_TIMEOUT", 1_000_000)?,
             mapping_interval: Duration::from_secs(300),
             jobs,
@@ -231,6 +269,7 @@ impl Settings {
                 addresses: number(c, b"MAX_INTERFACE_ADDRESSES", 1024)?,
                 name_bytes: 256,
             },
+            #[cfg(feature = "reversal")]
             helpers,
         })
     }
@@ -240,57 +279,16 @@ impl Settings {
         c: &Configuration,
         section: &[u8],
     ) -> Result<Registration, ConfigError> {
-        let mut options = Options {
+        let external = c
+            .get(section, b"HOLE_EXTERNAL")
+            .map_or(Ok(External::None), External::read)?;
+        let options = Options {
+            enable_upnp: self.enable_upnp,
             return_local_addresses: self.return_local_addresses,
-            disable_v6: self.disable_v6,
-            auto_external_port: None,
-        };
-        let external = if let Some(raw) = c.get(section, b"HOLE_EXTERNAL") {
-            let raw = core::str::from_utf8(raw).map_err(|_| Fault::Malformed)?;
-            if raw.len() > 2048 || raw.as_bytes().contains(&0) {
-                return Err(Fault::TooLarge.into());
-            }
-            let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
-                let (host, port) = rest.rsplit_once("]:").ok_or(Fault::Malformed)?;
-                (host, port)
-            } else {
-                raw.rsplit_once(':').ok_or(Fault::Malformed)?
-            };
-            let port: u16 = port.parse().map_err(|_| Fault::Malformed)?;
-            if host.eq_ignore_ascii_case("AUTO") {
-                options.auto_external_port = Some(port);
-                External::Auto(port)
-            } else if let Ok(ip) = host.parse::<IpAddr>() {
-                let address = match ip {
-                    IpAddr::V4(ip) => SocketAddress::V4 {
-                        ip: ip.octets(),
-                        port,
-                    },
-                    IpAddr::V6(ip) => SocketAddress::V6 {
-                        ip: ip.octets(),
-                        port,
-                        scope: 0,
-                        flow: 0,
-                    },
-                };
-                External::Literal(address)
-            } else {
-                if host.is_empty()
-                    || host.len() > 253
-                    || host
-                        .chars()
-                        .any(|c| c.is_control() || c.is_whitespace() || c == '[' || c == ']')
-                {
-                    return Err(Fault::InvalidInput.into());
-                }
-                let mut h = Vec::new();
-                h.try_reserve_exact(host.len())
-                    .map_err(|_| Fault::Capacity)?;
-                h.extend_from_slice(host.as_bytes());
-                External::Dns { host: h, port }
-            }
-        } else {
-            External::None
+            auto_external_port: match external {
+                External::Auto(port) => Some(port),
+                _ => None,
+            },
         };
         Ok(Registration { options, external })
     }
@@ -298,24 +296,78 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigError, Configuration, Settings, stun};
+    use super::{ConfigError, Configuration, External, Settings, SocketAddress, stun};
+    use std::net::Ipv6Addr;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert the selected policy while propagating fixture configuration errors"
-    )]
+    fn manual_ipv6_is_independent_of_nat_listener_configuration() -> Result<(), ConfigError> {
+        let mut config = Configuration::default();
+        config.set_value(b"nat", b"DISABLEV6", Some(b"YES"))?;
+        let settings = Settings::read(&config)?;
+        for value in [b"[::1]:31086".as_slice(), b"::1:31086"] {
+            config.set_value(b"test", b"HOLE_EXTERNAL", Some(value))?;
+            let registration = settings.registration(&config, b"test")?;
+            assert!(matches!(
+                registration.external,
+                External::Literal(SocketAddress::V6 { ip, port: 31086, flow: 0, scope: 0 })
+                    if ip == Ipv6Addr::LOCALHOST.octets()
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_bracketed_manual_endpoint_does_not_start_a_provider() -> Result<(), ConfigError> {
+        let mut config = Configuration::default();
+        let settings = Settings::read(&config)?;
+        for value in [
+            b"[localhost]:31086".as_slice(),
+            b"[127.0.0.1]:31086",
+            b"[AUTO]:31086",
+            b"[fe80::1%2]:31086",
+            b"[::1:31086",
+            b"[::1]:invalid",
+        ] {
+            config.set_value(b"test", b"HOLE_EXTERNAL", Some(value))?;
+            let registration = settings.registration(&config, b"test")?;
+            assert!(matches!(registration.external, External::None), "{value:?}");
+            assert_eq!(registration.options.auto_external_port, None);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "reversal")]
+    #[test]
+    fn only_explicit_reversal_reads_helper_budgets() -> Result<(), ConfigError> {
+        use super::{HelperPrograms, Reversal};
+        use crate::helpers::Paths;
+        use gnunet_types::Error as Fault;
+
+        let mut config = Configuration::default();
+        config.set_value(b"nat-rust", b"MAX_HELPERS", Some(b"0"))?;
+        assert!(Settings::read(&config)?.helpers.is_none());
+
+        let programs = Reversal::Programs(HelperPrograms {
+            paths: Paths {
+                server: "observer".into(),
+                client: "sender".into(),
+            },
+        });
+        assert!(matches!(
+            Settings::read_with_reversal(&config, programs),
+            Err(ConfigError::Host(crate::Error::Protocol(Fault::Capacity)))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn outbound_stun_requires_explicit_enablement_and_servers() -> Result<(), ConfigError> {
         let mut config = Configuration::default();
         config.set_value(b"nat", b"STUN_SERVERS", Some(b"127.0.0.1:3479 [::1]"))?;
-        assert!(
-            Settings::read_with(&config, || Ok(None))?
-                .active_stun
-                .is_none()
-        );
+        assert!(Settings::read(&config)?.active_stun.is_none());
 
         config.set_value(b"nat", b"USE_STUN", Some(b"YES"))?;
-        let selected = Settings::read_with(&config, || Ok(None))?.active_stun;
+        let selected = Settings::read(&config)?.active_stun;
         assert_eq!(
             selected
                 .as_ref()
@@ -325,7 +377,7 @@ mod tests {
 
         config.set_value(b"nat", b"STUN_SERVERS", None)?;
         assert!(stun::Servers::read(&config)?.is_none());
-        assert!(Settings::read_with(&config, || Ok(None)).is_err());
+        assert!(Settings::read(&config).is_err());
         Ok(())
     }
 }

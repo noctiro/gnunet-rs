@@ -39,6 +39,7 @@ fn whole_write_checks_its_original_target_before_retiring_it() -> Result<(), Box
             crate::encode(gnunet_wire::official::set::ClientRequest::Create { operation: 2 })?,
             Limits::default(),
             original,
+            ReceiveStorage::Reuse,
         )?;
         session.epoch = Some(Epoch::new());
         session.initialized = true;

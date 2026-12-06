@@ -1,12 +1,10 @@
 //! Allocation-free admission of one complete native Messenger IPC frame.
 
-use super::{ClientSend, EntryTarget};
-use crate::{Error, Hash, OriginalLayout, ShortHash, wire};
+use super::EntryTarget;
+use crate::{Hash, ShortHash, wire};
 use core::fmt;
 use gnunet_types::Error as Fault;
-use wire::{
-    PublicKey, Request, Room, SensitiveBytes, envelope::Envelope, message::Message, padding,
-};
+use wire::{PublicKey, Request, Room, SensitiveBytes};
 
 /// One structurally valid request on a native connection accepted by the service.
 /// The connection owner still admits room operations, membership and signatures.
@@ -214,23 +212,6 @@ impl<'frame> LocalSend<'frame> {
     pub const fn encoded(self) -> SensitiveBytes<'frame> {
         self.encoded
     }
-
-    /// Decode an unpadded candidate under the room source's declared layout.
-    /// The caller still authenticates it against that exact client and room.
-    ///
-    /// # Errors
-    /// Returns a framing, producer layout, or inadmissible message kind error.
-    pub fn decode(self, layout: OriginalLayout) -> Result<ClientSend<'frame>, Error> {
-        let bytes = self.encoded.expose();
-        let kind = Envelope::decode(bytes)?.header()?.kind;
-        let message = Message::decode_with_profiles(
-            bytes,
-            layout.body_profile(kind)?,
-            layout.padding,
-            padding::Decode::Absent,
-        )?;
-        Ok(ClientSend::new(message)?)
-    }
 }
 
 #[cfg(test)]
@@ -238,7 +219,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(clippy::panic_in_result_fn, reason = "Check original frame and scope")]
     fn entry_does_not_require_create_and_get_requires_a_resolved_lease() -> Result<(), Fault> {
         let key = [9; 64];
         let door = [3; 32];

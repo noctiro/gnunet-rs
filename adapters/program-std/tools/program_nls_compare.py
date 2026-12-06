@@ -6,7 +6,10 @@ unchanged normal Meson library's NLS0 evidence. No source/library is rewritten.
 import argparse,json,os,re,shlex,shutil,subprocess,time
 from pathlib import Path
 from _common import sha,require_disjoint_output
-from normal_reference import load,compile_probe
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/reference"))
+from arm_reference import load_with_builder_identity as load, compile_diagnostic_probe as compile_probe
 from logging_compare import DATE,date_boundary
 from native_gettext_compare import po
 BASE=Path(__file__).resolve().parents[1]
@@ -49,7 +52,7 @@ def main():
  for key in['repo','source','reference','rust','library','include','output']:p.add_argument('--'+key,type=Path,required=True)
  p.add_argument('--msgfmt',default='msgfmt');p.add_argument('--nls0',action='store_true');a=p.parse_args();r,normal=load(a.reference,a.source,a.repo);library=a.library.resolve(strict=True);header=(a.include/'libintl.h').resolve(strict=True);msgfmt=Path(shutil.which(a.msgfmt)or a.msgfmt).resolve(strict=True);ninja=Path(r['build'])/'build.ninja';edges=[line for line in ninja.read_text().splitlines()if line.startswith('build src/lib/util/libgnunetutil.')and ': c_LINKER 'in line];dependencies=[Path(v)for line in edges for v in shlex.split(line.split(' | ',1)[1])if '/libunistring' in v and not v.endswith('.a')];
  if len(dependencies)!=1:raise ValueError('actual normal util Unicode dependency missing/ambiguous')
- unistring=dependencies[0].resolve(strict=True);out=require_disjoint_output(a.output,[BASE,a.repo,a.source,Path(r['build']),Path(r['prefix']),a.reference.resolve().parent,library.parent,a.include,a.rust.parent]);out.mkdir(parents=True);protected=[Path(__file__),BASE/'tools/native_gettext_compare.py',BASE/'tools/logging_compare.py',BASE/'tools/normal_reference.py',BASE/'reference/program_nls.c',*list((BASE/'src').rglob('*.rs')),library,header,msgfmt,unistring,ninja,a.rust,*[a.source/'src/lib/util'/name for name in TUS]];inputs={str(v.resolve()):sha(v)for v in protected};save(out/'inputs-before.json',inputs);db=json.loads(Path(r['compile_commands']['path']).read_text());common_files=[v['file']for v in db if v['file'].endswith('/common_logging.c')];
+ unistring=dependencies[0].resolve(strict=True);out=require_disjoint_output(a.output,[BASE,a.repo,a.source,Path(r['build']),Path(r['prefix']),a.reference.resolve().parent,library.parent,a.include,a.rust.parent]);out.mkdir(parents=True);protected=[Path(__file__),BASE/'tools/native_gettext_compare.py',BASE/'tools/logging_compare.py',BASE/'reference/program_nls.c',*list((BASE/'src').rglob('*.rs')),library,header,msgfmt,unistring,ninja,a.rust,*[a.source/'src/lib/util'/name for name in TUS]];inputs={str(v.resolve()):sha(v)for v in protected};save(out/'inputs-before.json',inputs);db=json.loads(Path(r['compile_commands']['path']).read_text());common_files=[v['file']for v in db if v['file'].endswith('/common_logging.c')];
  if len(common_files)!=1:raise ValueError('normal logging file missing/ambiguous')
  cfile=common_files[0];objects=[];commands=[];env=os.environ.copy();rust=out/'rust-program-nls';shutil.copyfile(a.rust,rust);rust.chmod(0o700)
  if a.nls0:

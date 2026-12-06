@@ -51,7 +51,7 @@ pub(in crate::transport) fn spawn(options: &HelperOptions) -> io::Result<Spawned
         native
             .id()
             .ok_or_else(|| io::Error::other("DNS helper missing original PID"))
-            .and_then(crate::transport::check_group)
+            .and_then(crate::helper_group::check)
             .err()
     });
     Ok(Spawned {

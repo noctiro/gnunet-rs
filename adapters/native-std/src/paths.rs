@@ -13,6 +13,7 @@ pub use directory::open_directory;
 pub use discovery::profile_directory;
 pub use discovery::system_directory;
 pub use encoding::absolute_wide_path;
+pub use encoding::validate_win32_component;
 pub use file::Publication;
 pub use file::create_private_file;
 pub use file::exists;

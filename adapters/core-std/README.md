@@ -37,14 +37,20 @@ discarding that original received message. SEND_OK is flow control; no remote
 application delivery receipt is invented. Retiring a failed TRANSPORT MQ drops
 its peer generations, request reservations and unadmitted work before reconnect. Late SEND_OK for a disconnected peer is legal and does not retire other peers.
 
-The local peer limit declines excess CONNECT notifications without retiring the
-shared MQ or existing sessions. Their subsequent RECV messages are discarded
+CONNECT admission requires a free peer slot and an identity that can convert
+to a CAKE KEM key. The session retains that key across handshakes. A refused
+peer uses no slot and leaves existing sessions intact. Its RECV messages are discarded
 and return exactly one original receive credit; no session or refusal history
 is allocated. A later real CONNECT can use capacity released by a disconnect.
 The ingress module distinguishes these consumed admission outcomes from source
 framing/control failures and local host failures. Source failures retire the MQ;
 local host failures return their cause to the foreground. Reports retain fixed
 peer-refusal and unadmitted-record counters and the latest protocol-loss cause.
+
+A full peer control FIFO discards that peer's input before cryptographic
+processing and returns its TRANSPORT receive credit. Other peers continue on
+the shared connection. Association expiry remains armed during backpressure,
+and expires the old keys and queued ciphertext before admitting a late record.
 
 The record receiver classifies the two public epoch-policy refusals at the
 record-open boundary. Too-far future and expired-ring epochs discard only
@@ -88,11 +94,15 @@ the current empty-subscription wildcard behavior follow the official service. A 
 continue. Application payloads are not guaranteed remote delivery by this IPC.
 Subscribers to the same full notification or header preview can share its
 immutable bytes through partial writes. Each client retains its own FIFO,
-write cursor and queue limits.
+write cursor and queue limits. A full outbound notification for one remote
+message can reuse its SEND allocation after sealing. Each outbox accounts for
+the retained allocation and uses a compact copy when the original will not fit.
 
 SEND_REQUEST waits for both body capacity and room for its READY reply.
 A replacement cancels the previous claim. SEND consumes only its original
-peer reservation; a legal old partially written SEND arriving after
+peer reservation. Queued plaintext is charged by backing capacity, including
+any IPC prefix; if the receive allocation does not fit, only its message bytes
+are copied into the queue. A legal old partially written SEND arriving after
 that peer's disconnect is discarded. Before DISCONNECT, unissued reservations
 are removed; already queued READY stays ahead of it in the same FIFO. A later
 same-identity CONNECT starts fresh request ownership. The scheduler indexes the
@@ -131,11 +141,12 @@ generate the next frame.
 ## Native startup and cleanup
 
 The standard service has separate Unix descriptor/account and Windows
-SID/activation/bootstrap entries around one foreground. Unix `prepare_process`
-and synchronous `apply_identity` retain the original TCP/inherited listeners
-across the account transition. `PreparedProcess::finish` completes local binding
-and returns a `PreparedService` with its validated policy. Windows constructs the
-same type from completed native listeners after configured-SID verification.
+SID/activation/bootstrap entries around one foreground. On Unix, the `program`
+feature exposes `prepare_process` and synchronous `apply_identity`, which retain
+the original TCP/inherited listeners across the account transition.
+`PreparedProcess::finish` completes local binding and returns a `PreparedService`
+with its validated policy. Windows constructs the same type from completed
+native listeners after configured-SID verification.
 
 `foreground[_with_clock]` and `PreparedService::from_listening` verify the actual
 configured account without changing it. The caller owns account provisioning;

@@ -4,10 +4,27 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
 };
 #[cfg(target_os = "freebsd")]
-#[derive(Clone, Copy, Debug)]
-enum InterfaceClose {
-    Destroy,
-    Defer,
+#[derive(Debug)]
+pub(crate) struct InterfaceOwner {
+    pub(crate) lease: crate::platform::InterfaceLease,
+    defer: bool,
+}
+
+#[cfg(target_os = "freebsd")]
+impl InterfaceOwner {
+    pub(crate) fn retire(
+        self,
+    ) -> Result<Option<crate::recovery::Journal>, crate::InterfaceCleanupError> {
+        if self.defer {
+            Err(self.lease.deferred())
+        } else {
+            self.lease.retire()
+        }
+    }
+
+    pub(crate) fn deferred(self) -> crate::InterfaceCleanupError {
+        self.lease.deferred()
+    }
 }
 
 /// One native descriptor and its interface cleanup responsibility. Transferring
@@ -19,21 +36,18 @@ enum InterfaceClose {
 #[derive(Debug)]
 #[must_use]
 pub struct DeviceHandle {
-    fd: Option<OwnedFd>,
+    // Field order releases packet I/O before the administrative socket on drop.
+    fd: OwnedFd,
     #[cfg(target_os = "freebsd")]
-    pub(crate) interface: Option<crate::platform::InterfaceLease>,
-    #[cfg(target_os = "freebsd")]
-    interface_close: InterfaceClose,
+    interface: Option<InterfaceOwner>,
 }
 impl DeviceHandle {
     #[cfg(target_os = "freebsd")]
     pub(crate) fn recovery_parts(
         &mut self,
     ) -> io::Result<(&OwnedFd, &mut crate::platform::InterfaceLease)> {
-        Ok((
-            self.fd.as_ref().ok_or(io::ErrorKind::NotConnected)?,
-            self.interface.as_mut().ok_or(io::ErrorKind::NotConnected)?,
-        ))
+        let owner = self.interface.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        Ok((&self.fd, &mut owner.lease))
     }
     /// Original persistent FreeBSD selector. Persist it privately and durably
     /// before packet use when restart recovery is required. Transient and
@@ -41,45 +55,58 @@ impl DeviceHandle {
     #[cfg(target_os = "freebsd")]
     #[must_use]
     pub fn recovery_record(&self) -> Option<&crate::recovery::Record> {
-        self.interface
-            .as_ref()
-            .and_then(|lease| lease.recovery.as_deref())
+        self.interface().and_then(|lease| lease.recovery.as_deref())
     }
 
     #[cfg(target_os = "freebsd")]
-    pub(crate) fn persistent(interface: crate::platform::InterfaceLease) -> Self {
+    pub(crate) fn with_interface(fd: OwnedFd, lease: crate::platform::InterfaceLease) -> Self {
+        Self::with_owner(
+            fd,
+            InterfaceOwner {
+                lease,
+                defer: false,
+            },
+        )
+    }
+    #[cfg(target_os = "freebsd")]
+    pub(crate) fn with_owner(fd: OwnedFd, interface: InterfaceOwner) -> Self {
         Self {
-            fd: None,
+            fd,
             interface: Some(interface),
-            interface_close: InterfaceClose::Destroy,
         }
     }
     #[cfg(target_os = "freebsd")]
-    pub(crate) fn install_fd(&mut self, fd: OwnedFd) {
-        self.fd = Some(fd);
+    pub(crate) fn interface(&self) -> Option<&crate::platform::InterfaceLease> {
+        self.interface.as_ref().map(|owner| &owner.lease)
+    }
+    #[cfg(target_os = "freebsd")]
+    pub(crate) fn interface_mut(&mut self) -> Option<&mut crate::platform::InterfaceLease> {
+        self.interface.as_mut().map(|owner| &mut owner.lease)
+    }
+    #[cfg(target_os = "freebsd")]
+    pub(crate) fn into_managed(self) -> Result<(OwnedFd, InterfaceOwner), Self> {
+        match self {
+            Self {
+                fd,
+                interface: Some(owner),
+            } => Ok((fd, owner)),
+            unmanaged => Err(unmanaged),
+        }
     }
     pub(crate) fn from_fd(fd: OwnedFd) -> Self {
         Self {
-            fd: Some(fd),
+            fd,
             #[cfg(target_os = "freebsd")]
             interface: None,
-            #[cfg(target_os = "freebsd")]
-            interface_close: InterfaceClose::Destroy,
         }
     }
-    pub(crate) fn fd(&self) -> io::Result<&OwnedFd> {
-        self.fd.as_ref().ok_or(io::ErrorKind::NotConnected.into())
-    }
-    #[cfg(target_os = "freebsd")]
-    pub(crate) fn close_packet_fd(&mut self) -> io::Result<()> {
-        self.fd
-            .take()
-            .map_or(Ok(()), |fd| nix::unistd::close(fd).map_err(Into::into))
+    pub(crate) fn fd(&self) -> &OwnedFd {
+        &self.fd
     }
     pub(crate) fn defer_interface_cleanup(&mut self) {
         #[cfg(target_os = "freebsd")]
-        {
-            self.interface_close = InterfaceClose::Defer;
+        if let Some(owner) = self.interface.as_mut() {
+            owner.defer = true;
         }
     }
     /// Whether this owner retains interface cleanup after closing the descriptor.
@@ -101,14 +128,11 @@ impl DeviceHandle {
     /// # Errors
     /// Returns the unchanged owner in [`IntoFdError`] when separate interface
     /// cleanup is required. No resource is closed on refusal.
-    pub fn try_into_fd(mut self) -> Result<OwnedFd, IntoFdError> {
+    pub fn try_into_fd(self) -> Result<OwnedFd, IntoFdError> {
         if self.requires_interface_cleanup() {
             return Err(IntoFdError { handle: self });
         }
-        match self.fd.take() {
-            Some(fd) => Ok(fd),
-            None => Err(IntoFdError { handle: self }),
-        }
+        Ok(self.fd)
     }
     /// One FD close, then any required original interface destruction. Failure
     /// retains independent errors in DeviceCleanupError. No FD close is retried.
@@ -117,43 +141,20 @@ impl DeviceHandle {
     /// Returns an [`io::Error`] containing [`DeviceCleanupError`] on descriptor
     /// or interface cleanup failure. Interface cleanup can be retried through
     /// its retained owner; a descriptor close is never retried.
-    pub fn close(mut self) -> io::Result<()> {
-        self.close_inner()
-    }
-    #[cfg(target_os = "freebsd")]
-    pub(crate) fn retire(mut self) -> io::Result<Option<crate::recovery::Journal>> {
-        self.retire_inner()
-    }
-    #[cfg(target_os = "freebsd")]
-    fn close_inner(&mut self) -> io::Result<()> {
-        self.retire_inner().map(drop)
-    }
-    #[cfg(not(target_os = "freebsd"))]
-    fn close_inner(&mut self) -> io::Result<()> {
-        self.fd.take().map_or(Ok(()), |fd| {
-            nix::unistd::close(fd).map_err(|error| {
-                let cause = DeviceCleanupError::Descriptor(error.into());
-                io::Error::new(cause.primary().kind(), cause)
-            })
+    pub fn close(self) -> io::Result<()> {
+        #[cfg(target_os = "freebsd")]
+        return self.retire().map(drop);
+        #[cfg(not(target_os = "freebsd"))]
+        nix::unistd::close(self.fd).map_err(|error| {
+            let cause = DeviceCleanupError::Descriptor(error.into());
+            io::Error::new(cause.primary().kind(), cause)
         })
     }
     #[cfg(target_os = "freebsd")]
-    fn retire_inner(&mut self) -> io::Result<Option<crate::recovery::Journal>> {
-        let fd_error = self.close_packet_fd().err();
-        let interface = match self.interface.take() {
-            Some(owner) => match self.interface_close {
-                InterfaceClose::Destroy => owner.retire(),
-                InterfaceClose::Defer => Err(owner.deferred()),
-            },
-            None => Ok(None),
-        };
-        let error = match (fd_error, interface) {
-            (None, Ok(checkpoint)) => return Ok(checkpoint),
-            (Some(fd), Ok(_)) => DeviceCleanupError::Descriptor(fd),
-            (None, Err(interface)) => DeviceCleanupError::Interface(interface),
-            (Some(fd), Err(interface)) => DeviceCleanupError::Both { fd, interface },
-        };
-        Err(io::Error::new(error.primary().kind(), error))
+    pub(crate) fn retire(self) -> io::Result<Option<crate::recovery::Journal>> {
+        let fd = nix::unistd::close(self.fd).map_err(Into::into);
+        let interface = self.interface.map_or(Ok(None), InterfaceOwner::retire);
+        finish_freebsd_close(fd, interface)
     }
     pub(crate) fn setup_error(self, error: io::Error) -> io::Error {
         match self.cleanup_after_setup(error) {
@@ -165,35 +166,42 @@ impl DeviceHandle {
         self,
         error: io::Error,
     ) -> Result<io::Error, DeviceSetupError> {
-        match self.close() {
-            Ok(()) => Ok(error),
-            Err(cleanup) => Err(DeviceSetupError { error, cleanup }),
-        }
+        setup_failure(error, self.close())
     }
 }
+
+pub(crate) fn setup_failure(
+    error: io::Error,
+    cleanup: io::Result<()>,
+) -> Result<io::Error, DeviceSetupError> {
+    match cleanup {
+        Ok(()) => Ok(error),
+        Err(cleanup) => Err(DeviceSetupError { error, cleanup }),
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+pub(crate) fn finish_freebsd_close(
+    fd: io::Result<()>,
+    interface: Result<Option<crate::recovery::Journal>, crate::InterfaceCleanupError>,
+) -> io::Result<Option<crate::recovery::Journal>> {
+    let error = match (fd, interface) {
+        (Ok(()), Ok(checkpoint)) => return Ok(checkpoint),
+        (Err(fd), Ok(_)) => DeviceCleanupError::Descriptor(fd),
+        (Ok(()), Err(interface)) => DeviceCleanupError::Interface(interface),
+        (Err(fd), Err(interface)) => DeviceCleanupError::Both { fd, interface },
+    };
+    Err(io::Error::new(error.primary().kind(), error))
+}
+
 impl AsFd for DeviceHandle {
-    #[expect(
-        clippy::expect_used,
-        reason = "A live public handle always owns its FD; close/extraction consume it, and only private finalization can empty it"
-    )]
     fn as_fd(&self) -> BorrowedFd<'_> {
-        // A live public DeviceHandle always owns an FD. close/try_into_fd consume
-        // it, and the empty state exists only during its private finalization.
-        self.fd.as_ref().expect("live device handle").as_fd()
+        self.fd.as_fd()
     }
 }
 impl AsRawFd for DeviceHandle {
     fn as_raw_fd(&self) -> RawFd {
         self.as_fd().as_raw_fd()
-    }
-}
-impl Drop for DeviceHandle {
-    fn drop(&mut self) {
-        // SIOCIFDESTROY can wait for other open references. Only explicit close
-        // may perform that operation; ordinary descriptor release follows here.
-        // The remaining control socket is released with the fields, without an
-        // implicit interface-destruction attempt or retry.
-        drop(self.fd.take());
     }
 }
 
@@ -343,10 +351,6 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Check actual raw-owner transfer, peer EOF and refusal without manufacturing a qualified TUN"
-    )]
     use super::*;
     use std::{
         io::{Read, Write},
@@ -359,24 +363,23 @@ mod tests {
         let (left, mut peer) = UnixStream::pair()?;
         peer.set_read_timeout(Some(Duration::from_secs(1)))?;
         // Private FD ownership model only; no native TUN qualification occurs.
-        let epoch = crate::Epoch(std::rc::Rc::new(crate::Stamp {
-            alive: std::cell::Cell::new(true),
-            route_table: None,
-        }));
-        let owned = crate::OwnedTun {
-            handle: Some(DeviceHandle::from_fd(left.into())),
-            info: crate::Info {
+        let owned = crate::OwnedTun::verified(
+            DeviceHandle::from_fd(left.into()),
+            crate::Info {
                 name: "controlled-transfer".into(),
                 index: 0,
                 mode: crate::Mode::RawIp,
             },
-            limits: crate::Limits::default(),
-            epoch: epoch.clone(),
-            next_effect: 0,
-        };
-        let handle = owned.into_handle()?;
-        assert!(!epoch.current());
-        assert!(!handle.requires_interface_cleanup());
+            crate::Limits::default(),
+            None,
+        );
+        let epoch = owned.epoch();
+        let handle = owned.into_handle();
+        if epoch.current() || handle.requires_interface_cleanup() {
+            return Err(io::Error::other(
+                "transfer left authority with the old owner",
+            ));
+        }
         let fd = handle
             .try_into_fd()
             .map_err(|_| io::Error::other("ordinary descriptor transfer refused"))?;
@@ -384,9 +387,17 @@ mod tests {
         original.write_all(b"original")?;
         let mut bytes = [0; 8];
         peer.read_exact(&mut bytes)?;
-        assert_eq!(&bytes, b"original");
+        if &bytes != b"original" {
+            return Err(io::Error::other(
+                "transferred descriptor lost its original peer",
+            ));
+        }
         drop(original);
-        assert_eq!(peer.read(&mut bytes)?, 0);
+        if peer.read(&mut bytes)? != 0 {
+            return Err(io::Error::other(
+                "dropping the descriptor did not close its peer",
+            ));
+        }
         Ok(())
     }
     #[test]
@@ -394,8 +405,13 @@ mod tests {
         let (left, mut peer) = UnixStream::pair()?;
         peer.set_read_timeout(Some(Duration::from_secs(1)))?;
         let handle = DeviceHandle::from_fd(left.into());
-        assert!(crate::OwnedTun::from_handle(handle, crate::Limits::default()).is_err());
-        assert_eq!(peer.read(&mut [0])?, 0);
+        if crate::OwnedTun::from_handle(handle, crate::Limits::default()).is_ok()
+            || peer.read(&mut [0])? != 0
+        {
+            return Err(io::Error::other(
+                "refused qualification left its endpoint live",
+            ));
+        }
         Ok(())
     }
     #[test]
@@ -403,24 +419,22 @@ mod tests {
         let (left, mut peer) = UnixStream::pair()?;
         peer.set_read_timeout(Some(Duration::from_secs(1)))?;
         // Only a private ownership model, not a qualified native device.
-        let epoch = crate::Epoch(std::rc::Rc::new(crate::Stamp {
-            alive: std::cell::Cell::new(true),
-            route_table: None,
-        }));
-        let owned = crate::OwnedTun {
-            handle: Some(DeviceHandle::from_fd(left.into())),
-            info: crate::Info {
+        let owned = crate::OwnedTun::verified(
+            DeviceHandle::from_fd(left.into()),
+            crate::Info {
                 name: "controlled-owner".into(),
                 index: 0,
                 mode: crate::Mode::RawIp,
             },
-            limits: crate::Limits::default(),
-            epoch: epoch.clone(),
-            next_effect: 0,
-        };
-        assert!(crate::AsyncTun::new(owned).is_err());
-        assert!(!epoch.current());
-        assert_eq!(peer.read(&mut [0])?, 0);
+            crate::Limits::default(),
+            None,
+        );
+        let epoch = owned.epoch();
+        if crate::AsyncTun::new(owned).is_ok() || epoch.current() || peer.read(&mut [0])? != 0 {
+            return Err(io::Error::other(
+                "failed registration left its source active",
+            ));
+        }
         Ok(())
     }
 }

@@ -1,21 +1,15 @@
 //! Local GET scheduling across partial handoff, cancellation and retry refusal.
-#![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check scheduling after each network owner transition"
-)]
 
 use gnunet_block::{
     bloom::NativeEndian,
     plugins::{Context, Work},
 };
-use gnunet_crypto::Entropy;
 use gnunet_dht::{
     network::{self, JobKind, NetworkOwner, Policy},
     routing::Estimate,
     service::{BuiltinBlocks, Instance, Limits, LocalOwner, Outcome},
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::dht::{GetMessage, ipc};
 
 const KEY: [u8; 64] = [7; 64];

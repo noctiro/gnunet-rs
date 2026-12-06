@@ -7,7 +7,7 @@ use crate::{
     statistics,
 };
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
-use gnunet_ipc_unix::{handle, producer};
+use gnunet_statistics_host::{handle, producer};
 use gnunet_program_host::reporting::Reporter;
 use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver};
 use gnunet_service_runtime::clock::RuntimeClock;

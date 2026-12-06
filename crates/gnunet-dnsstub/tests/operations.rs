@@ -1,8 +1,4 @@
 //! Independent raw UDP owner, retry, endpoint and lifetime contracts.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite owner-state regressions fail on incorrect effects or authority."
-)]
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use gnunet_dnsstub::{
     Action, Admission, DEFAULT_RETRY, DnsStub, DropReason, Family, RequestId, SocketId,
@@ -88,6 +84,33 @@ fn servers_insert_at_head_and_existing_cursor_survives_new_insert() -> Result<()
     assert!(admit(&mut c, b"b", 0, 750_000)?.evicted.is_none());
     assert_eq!(send(&mut c, 750_000)?.2, endpoint(2));
     assert_eq!(send(&mut c, 1_000_000)?.2, endpoint(1));
+    Ok(())
+}
+#[test]
+fn additions_after_replacement_preserve_retry_order_and_duplicate_endpoints() -> Result<(), Error> {
+    let mut c = Core::new()?;
+    c.set_retry(Duration(1))?;
+    let preferred = endpoint(1);
+    let fallback = endpoint(2);
+    let added = v6();
+    c.replace_servers(&[preferred, fallback])?;
+    let active = admit(&mut c, b"q", 0, 0)?.request;
+    assert_eq!(send(&mut c, 0)?.2, preferred);
+
+    let added_id = c.add_dns_sa(added)?;
+    let duplicate_id = c.add_dns_sa(preferred)?;
+    assert_ne!(added_id, duplicate_id);
+    let mut endpoints = c.server_endpoints();
+    assert_eq!(endpoints.len(), 4);
+    assert_eq!(endpoints.next(), Some(preferred));
+    assert!(endpoints.eq([added, preferred, fallback]));
+    assert_eq!(c.add_dns_sa(endpoint(3)), Err(Error::Capacity));
+
+    for (now, expected) in (1..).zip([fallback, preferred, added, preferred, fallback]) {
+        let (request, _, destination) = send(&mut c, now)?;
+        assert_eq!(request, active);
+        assert_eq!(destination, expected);
+    }
     Ok(())
 }
 #[test]

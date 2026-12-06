@@ -1,9 +1,5 @@
 //! Peer INFO admission with real signatures and independent channel sources.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check public service admission outcomes"
-)]
 
 use gnunet_identity::SecretKey;
 use gnunet_messenger_core::{
@@ -82,7 +78,7 @@ fn info_admission_requires_the_channel_peer() -> Result<(), Error> {
     core.advance(room, 10)?;
     let attribution = core.service_attribution(room, &hash, None)?;
     assert_eq!(attribution.source, Some(source));
-    assert_eq!(attribution.sender, gnunet_crypto::hash512(&peer));
+    assert_eq!(attribution.sender, gnunet_hash::hash512(&peer));
 
     let another = core.attach_source(
         room,

@@ -155,10 +155,6 @@ pub fn internet_database_directory() -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions qualify bounded native-string transfer and refusal behavior"
-    )]
     fn registry_growth_keeps_native_units_and_rejects_invalid_success_extents() -> io::Result<()> {
         let mut calls = 0;
         let value = read_value(|buffer, bytes, kind| {
@@ -189,10 +185,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions distinguish absence from original query and resource failures"
-    )]
     fn absent_value_is_distinct_from_native_error_and_unbounded_growth() -> io::Result<()> {
         assert!(read_value(|_, _, _| ERROR_FILE_NOT_FOUND)?.is_none());
         let denied = read_value(|_, _, _| 5)

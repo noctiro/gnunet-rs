@@ -1157,10 +1157,6 @@ mod boundaries {
         }
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check original exit identities, combined capacity and actual wait4 observations"
-    )]
     fn resource_receipts_keep_credit_until_taken() -> Test {
         runtime()?.block_on(async {
             let mut registry = Registry(ChildRegistry::new(2)?);
@@ -1210,10 +1206,6 @@ mod boundaries {
         })
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "A real unrelated SIGCHLD must not strand actual owned-child death until the outer deadline"
-    )]
     fn unrelated_child_notification_cannot_suspend_the_next_owned_death() -> Test {
         runtime()?.block_on(async {
             let mut registry = Registry(ChildRegistry::new(1)?);
@@ -1367,10 +1359,6 @@ mod boundaries {
         // Actual directory acceptance/late-exec is separately run against C.
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual original child and private exhausted-counter outcomes are finite test invariants"
-    )]
     fn exhausted_admission_generation_cannot_block_original_signal_and_reap() -> Test {
         runtime()?.block_on(async {
             let mut registry = Registry(ChildRegistry::new(1)?);
@@ -1407,10 +1395,6 @@ mod boundaries {
         })
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Finite EINTR/zero seams must execute a real original-PID fallback kill and actual wait"
-    )]
     fn interrupted_and_zero_write_seams_execute_real_kill_without_false_pipe_success() -> Test {
         runtime()?.block_on(async {
             for interrupted in [true, false] {
@@ -1453,10 +1437,6 @@ mod boundaries {
         })
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Marker values are intentionally identical; token authority must use allocation identity in equality and hashing"
-    )]
     fn child_identity_uses_arc_address_and_token_keeps_old_identity_alive() -> Test {
         use std::hash::{Hash, Hasher};
         let first = ChildRegistry::new(1)?;

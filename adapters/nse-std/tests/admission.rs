@@ -1,8 +1,4 @@
 //! Actual kernel TCP/Unix admission without driving or inventing CORE/PILS/NSE effects.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual native admission must retain exact denial, capacity, EOF and inactive-owner observations"
-)]
 use gnunet_client_host::EndpointSource;
 use gnunet_config::Configuration;
 use gnunet_nse::owner;

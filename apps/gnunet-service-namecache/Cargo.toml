@@ -5,12 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["postgres", "sqlite"]
+postgres = ["gnunet-namecache-host/postgres", "dep:gnunet-postgres-host"]
+sqlite = ["gnunet-namecache-host/sqlite"]
+
 [dependencies]
 gnunet-config.workspace = true
-gnunet-ipc-unix.workspace = true
+gnunet-statistics-host.workspace = true
 gnunet-namecache = { workspace = true, features = ["alloc"] }
 gnunet-namecache-host.workspace = true
-gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
+gnunet-postgres-host = { workspace = true, optional = true }
+gnunet-program-host = { workspace = true, features = ["resolver-broker", "service-runtime"] }
 gnunet-resolver-broker.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true
@@ -22,3 +28,7 @@ workspace = true
 [dev-dependencies]
 gnunet-native.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+gnunet-service-startup = { workspace = true, features = ["supervisor"] }
+gnunet-service-runtime = { workspace = true, features = ["process"] }

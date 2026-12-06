@@ -11,6 +11,7 @@ use std::{
 
 /// Official `GNUNET_UTIL_VERSION` at the selected v0.29.1 source revision.
 pub const UTIL_VERSION: u32 = 0x000a_0104;
+const GNUNET_PROJECT_DIRNAME: &[u8] = b"gnunet";
 /// Metadata of the selected normal official Meson build profile. These fields
 /// describe preprocessor definitions, not implemented Rust feature coverage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,7 +66,7 @@ impl Default for ProjectData {
     fn default() -> Self {
         Self {
             libname: Some(b"libgnunetutil".to_vec()),
-            project_dirname: b"gnunet".to_vec(),
+            project_dirname: GNUNET_PROJECT_DIRNAME.to_vec(),
             binary_name: Some(b"gnunet-arm".to_vec()),
             env_varname: Some(b"GNUNET_PREFIX".to_vec()),
             env_varname_alt: None,
@@ -274,6 +275,8 @@ pub enum InstallationOrigin {
     Explicit,
     /// Project environment override (including an explicitly empty override).
     Environment,
+    /// Installation prefix configured by the package builder.
+    BuildPrefix,
     /// A project library mapped into this Linux process.
     MappedLibrary,
     /// Project anchor found through the exact C PATH search.
@@ -289,6 +292,21 @@ pub struct Installation {
     paths: [Option<PathBuf>; 9],
     origin: InstallationOrigin,
 }
+
+#[derive(Clone, Copy)]
+enum Location<'path> {
+    Observed(&'path Path),
+    Prefix(&'path Path),
+}
+
+impl<'path> Location<'path> {
+    fn path(self) -> &'path Path {
+        match self {
+            Self::Observed(path) | Self::Prefix(path) => path,
+        }
+    }
+}
+
 impl Installation {
     /// Empty explicit profile, useful for applications that intentionally have
     /// no installed defaults. Native discovery is separately named and fallible.
@@ -299,12 +317,25 @@ impl Installation {
             origin: InstallationOrigin::Explicit,
         }
     }
-    /// Native discovery. Linux mapped-image/PATH/executable ordering follows C.
+    /// Resolve the environment override, package build prefix, or native installation.
+    /// Native fallback on Linux follows C's mapped-image/PATH/executable ordering.
     /// A statically linked Rust program on Darwin has no GNUnet util dylib to
     /// discover. It uses the official executable/PATH fallbacks and resolves
     /// the containing library directory for installed libexec programs. An embedding
     /// with a distinct shared-library location supplies `from_locations`.
     pub fn discover(project: &ProjectData, environment: &impl Environment) -> Result<Self, Error> {
+        Self::discover_with_build_prefix(
+            project,
+            environment,
+            option_env!("GNUNET_BUILD_PREFIX").map(Path::new),
+        )
+    }
+
+    fn discover_with_build_prefix(
+        project: &ProjectData,
+        environment: &impl Environment,
+        build_prefix: Option<&Path>,
+    ) -> Result<Self, Error> {
         project.validate()?;
         let executable = std::env::current_exe()
             .ok()
@@ -330,6 +361,21 @@ impl Installation {
                     .map_err(|error| crate::io_error(&location, error))?
             };
             Some((location, InstallationOrigin::Environment))
+        } else if let Some(prefix) =
+            build_prefix.filter(|_| project.project_dirname == GNUNET_PROJECT_DIRNAME)
+        {
+            if !prefix.is_absolute()
+                || prefix.as_os_str().as_encoded_bytes().contains(&0)
+                || prefix
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(Error::InvalidInput);
+            }
+            let mut installation =
+                Self::from_location(project, Location::Prefix(prefix), executable.as_deref())?;
+            installation.origin = InstallationOrigin::BuildPrefix;
+            return Ok(installation);
         } else {
             #[cfg(target_os = "linux")]
             let mapped = mapped_library(project);
@@ -365,7 +411,11 @@ impl Installation {
                 ..Self::empty()
             });
         }
-        let mut result = Self::from_locations(project, &location, executable.as_deref())?;
+        let mut result = Self::from_location(
+            project,
+            Location::Observed(&location),
+            executable.as_deref(),
+        )?;
         result.origin = origin;
         Ok(result)
     }
@@ -377,12 +427,20 @@ impl Installation {
         self_location: Option<&Path>,
     ) -> Result<Self, Error> {
         project.validate()?;
+        Self::from_location(project, Location::Observed(location), self_location)
+    }
+
+    fn from_location(
+        project: &ProjectData,
+        location: Location<'_>,
+        self_location: Option<&Path>,
+    ) -> Result<Self, Error> {
         let mut result = Self::empty();
         for kind in PathKind::ALL {
             result.paths[kind.index()] = shape(
                 project,
                 if kind == PathKind::SelfPrefix {
-                    self_location.unwrap_or(location)
+                    self_location.map_or(location, Location::Observed)
                 } else {
                     location
                 },
@@ -427,8 +485,64 @@ fn executable_directory(project: &ProjectData, executable: &Path) -> Option<Path
 }
 
 #[cfg(test)]
-mod executable_tests {
-    use super::*;
+mod installation_tests {
+    use super::{
+        Environment, Error, Installation, InstallationOrigin, Path, PathKind, ProjectData,
+        executable_directory,
+    };
+    use std::{io, path::PathBuf};
+
+    struct EnvironmentOverride(Option<Vec<u8>>);
+
+    impl Environment for EnvironmentOverride {
+        fn variable(&self, name: &[u8]) -> Option<Vec<u8>> {
+            if name == b"GNUNET_PREFIX" {
+                self.0.clone()
+            } else {
+                None
+            }
+        }
+
+        fn current_dir(&self) -> io::Result<PathBuf> {
+            std::env::current_dir()
+        }
+    }
+
+    #[test]
+    fn build_prefix_selects_package_data_and_respects_explicit_override()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = ProjectData::default();
+        let prefix = std::env::temp_dir().join("lib/gnunet-test");
+        let without_override = EnvironmentOverride(None);
+        let installation =
+            Installation::discover_with_build_prefix(&project, &without_override, Some(&prefix))?;
+        if installation.origin() != InstallationOrigin::BuildPrefix
+            || installation.path(PathKind::Datadir) != Some(prefix.join("share/gnunet").as_path())
+        {
+            return Err("build prefix did not select its installed package data".into());
+        }
+
+        let disabled = EnvironmentOverride(Some(Vec::new()));
+        let installation =
+            Installation::discover_with_build_prefix(&project, &disabled, Some(&prefix))?;
+        if installation.origin() != InstallationOrigin::Environment
+            || installation.path(PathKind::Datadir).is_some()
+        {
+            return Err("an explicit empty GNUNET_PREFIX must disable data discovery".into());
+        }
+
+        if !matches!(
+            Installation::discover_with_build_prefix(
+                &project,
+                &without_override,
+                Some(Path::new("relative"))
+            ),
+            Err(Error::InvalidInput)
+        ) {
+            return Err("a relative build prefix must be rejected".into());
+        }
+        Ok(())
+    }
 
     #[test]
     fn installed_libexec_resolves_the_parent_library_directory()
@@ -528,8 +642,12 @@ mod windows;
 #[cfg(windows)]
 use windows::shape;
 #[cfg(not(windows))]
-fn shape(project: &ProjectData, location: &Path, kind: PathKind) -> Result<Option<PathBuf>, Error> {
-    let mut root = path_bytes(location)?.to_vec();
+fn shape(
+    project: &ProjectData,
+    location: Location<'_>,
+    kind: PathKind,
+) -> Result<Option<PathBuf>, Error> {
+    let mut root = path_bytes(location.path())?.to_vec();
     while root.len() > 1 && root.ends_with(b"/") {
         root.pop();
     }
@@ -537,7 +655,9 @@ fn shape(project: &ProjectData, location: &Path, kind: PathKind) -> Result<Optio
         return Ok(None);
     }
     let mut basedir = true;
-    if root.len() > 6
+    let infer_prefix = matches!(location, Location::Observed(_));
+    if infer_prefix
+        && root.len() > 6
         && (root[root.len() - 6..].eq_ignore_ascii_case(b"/lib32")
             || root[root.len() - 6..].eq_ignore_ascii_case(b"/lib64"))
     {
@@ -546,14 +666,15 @@ fn shape(project: &ProjectData, location: &Path, kind: PathKind) -> Result<Optio
         } else {
             root.truncate(root.len() - 6);
         }
-    } else if root.len() > 4
+    } else if infer_prefix
+        && root.len() > 4
         && (root[root.len() - 4..].eq_ignore_ascii_case(b"/bin")
             || root[root.len() - 4..].eq_ignore_ascii_case(b"/lib"))
     {
         root.truncate(root.len() - 4);
     }
     let mut multiarch = None;
-    if let Some(index) = root.windows(5).position(|v| v == b"/lib/") {
+    if infer_prefix && let Some(index) = root.windows(5).position(|v| v == b"/lib/") {
         let suffix = &root[index + 5..];
         if !suffix.contains(&b'/') {
             multiarch = Some(suffix.to_vec());

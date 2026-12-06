@@ -10,7 +10,11 @@ gnunet-types.workspace = true
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-config.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["time"] }
 zeroize = { workspace = true, features = ["alloc"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "rt"] }
+
 [lints]
 workspace = true

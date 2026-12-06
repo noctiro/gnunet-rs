@@ -1,6 +1,31 @@
-//! Borrowed notifications from the original client IPC source.
+//! Notifications from the original client IPC source.
 
 use super::*;
+use crate::bootstrap::PreparedBootstrapEcho;
+use gnunet_wire::official::OwnedFrame;
+use wire::profile::Profile;
+
+struct PreparedReceive<'id> {
+    source: Source<'id>,
+    meta: ReceiveMeta,
+    admission: Admission,
+    get: Option<Slot>,
+    send: Option<SendObservation<'id>>,
+}
+
+enum SendObservation<'id> {
+    Wire(Slot),
+    Bootstrap(PreparedBootstrapEcho<'id>),
+}
+
+impl SendObservation<'_> {
+    const fn completes(&self) -> bool {
+        match self {
+            Self::Wire(_) => true,
+            Self::Bootstrap(echo) => echo.completes(),
+        }
+    }
+}
 
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Borrowed original client IPC notification. A new RECEIVE copies its original
@@ -12,7 +37,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         response: wire::Response<'_>,
         now: u64,
     ) -> Result<(), Error> {
-        self.notification_profiled(source, response, ClientLayout::same(self.profile), now)
+        self.on_notification_profiled(source, response, ClientLayout::same(self.profile), now)
     }
     /// Apply the actual original notification with explicit original body,
     /// plaintext and identifier facts. This is a CLIENT port, not daemon ingress;
@@ -24,15 +49,38 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         layout: ClientLayout,
         now: u64,
     ) -> Result<(), Error> {
-        self.notification_profiled(source, response, layout, now)
+        if let Some((receive, bytes)) = self.prepare_notification(source, response, layout, now)? {
+            self.commit_receive(receive, bytes)?;
+        }
+        Ok(())
     }
-    fn notification_profiled(
+
+    /// Apply one original IPC frame, offering its allocation for history.
+    /// Only a newly retained RECEIVE may take storage. The entire backing is
+    /// charged when adopted; borrowed or disproportionate storage is copied.
+    /// A capacity refusal leaves the original frame intact for retry.
+    pub fn on_notification_frame(
         &mut self,
         source: Source<'id>,
-        response: wire::Response<'_>,
+        frame: &mut OwnedFrame,
+        profile: Profile,
         layout: ClientLayout,
         now: u64,
     ) -> Result<(), Error> {
+        let response = wire::Response::decode(frame.bytes(), profile)?;
+        if let Some((receive, _)) = self.prepare_notification(source, response, layout, now)? {
+            self.commit_receive(receive, IncomingWireRange::new(frame, wire::RECV_PREFIX)?)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_notification<'frame>(
+        &mut self,
+        source: Source<'id>,
+        response: wire::Response<'frame>,
+        layout: ClientLayout,
+        now: u64,
+    ) -> Result<Option<(PreparedReceive<'id>, &'frame [u8])>, Error> {
         if self.mode != Mode::Client {
             return Err(Error::Permission);
         }
@@ -80,10 +128,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         .padding,
                     layout.original,
                 )?;
-                if original.hash != *hash {
+                if original.hash() != hash {
                     return Err(Fault::Authentication.into());
                 }
-                self.check_receive_capacity(bytes.len())?;
+                self.check_frame_length(bytes.len())?;
                 let get = self.pending_wire(source, NativePurpose::Get, Some(hash));
                 let meta = ReceiveMeta {
                     epoch: *epoch,
@@ -92,34 +140,47 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     sender_hash: Some(*sender),
                     context: Some(*context),
                 };
-                let sender_id = *original.message.header().sender_id;
+                let sender_id = *original.message.message().header().sender_id;
                 let mut admission = self.check_decoded(source, meta, original)?;
-                let join_echo = if admission.kind == Kind::JOIN {
-                    admission.auth.map(|auth| (auth.public, sender_id))
+                let join = if admission.kind == Kind::JOIN
+                    && let Some(auth) = admission.auth
+                {
+                    self.prepare_bootstrap_echo(
+                        source,
+                        hash,
+                        auth.public,
+                        sender_id,
+                        admission.existing.filter(|_| admission.duplicate),
+                    )?
                 } else {
                     None
                 };
+                let send = if let Some(echo) = join {
+                    Some(SendObservation::Bootstrap(echo))
+                } else {
+                    self.pending_wire(source, NativePurpose::Send, Some(hash))
+                        .map(SendObservation::Wire)
+                };
+                // Reserve every observation in this turn before publishing the
+                // frame. The adapter retries an unchanged notification on backpressure.
+                self.reserve_events(
+                    usize::from(!admission.duplicate)
+                        + usize::from(get.is_some())
+                        + usize::from(send.as_ref().is_some_and(SendObservation::completes)),
+                )?;
                 admission.cipher_layout = Some(layout.plaintext);
                 admission.transcript_layout = Some(layout.transcript);
                 admission.identifier_order = layout.identifier_order;
-                self.frame_commit()
-                    .0
-                    .commit(source, meta, bytes, admission, 0)
-                    .map_err(|(error, _)| error)?;
-
-                if let Some(op) = get {
-                    self.finish_wire(source, op)?;
-                }
-                let owned_join = if let Some((public, sender)) = join_echo {
-                    self.observe_bootstrap_echo(source, *hash, public, sender)?
-                } else {
-                    false
-                };
-                if !owned_join
-                    && let Some(op) = self.pending_wire(source, NativePurpose::Send, Some(hash))
-                {
-                    self.finish_wire(source, op)?;
-                }
+                return Ok(Some((
+                    PreparedReceive {
+                        source,
+                        meta,
+                        admission,
+                        get,
+                        send,
+                    },
+                    bytes,
+                )));
             }
             wire::Response::Missing { key: k, hash } => {
                 if *k != key {
@@ -201,7 +262,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     && self.frontier_sync_in_flight(self.event_room(source.room))?
                 {
                     self.observe_frontier_sync(source, op, *r.previous, *r.epoch)?;
-                    return Ok(());
+                    return Ok(None);
                 }
                 self.finish_wire(source, op)?;
                 let row = self.rooms.get_mut(source.room)?;
@@ -229,6 +290,33 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     row.frontier_version.checked_add(1).ok_or(Fault::Overflow)?;
                 self.event(Event::RoomChanged(self.event_room(source.room), phase))?;
             }
+        }
+        Ok(None)
+    }
+
+    fn commit_receive(
+        &mut self,
+        receive: PreparedReceive<'id>,
+        input: impl IncomingFrame,
+    ) -> Result<(), Error> {
+        let PreparedReceive {
+            source,
+            meta,
+            admission,
+            get,
+            send,
+        } = receive;
+        self.frame_commit()
+            .0
+            .commit(source, meta, input, admission, 0)
+            .map_err(|(error, _)| error)?;
+        if let Some(op) = get {
+            self.finish_wire(source, op)?;
+        }
+        match send {
+            Some(SendObservation::Bootstrap(echo)) => self.apply_bootstrap_echo(echo)?,
+            Some(SendObservation::Wire(op)) => self.finish_wire(source, op)?,
+            None => {}
         }
         Ok(())
     }

@@ -2,7 +2,7 @@
 //! the queue. No native IO, AEAD grant or C interoperability is claimed here.
 use super::*;
 use alloc::vec;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_wire::official::communicator::{Characteristics, Queue as WireQueue, Request};
 
 fn check(value: bool) -> Result<(), Error> {
@@ -638,8 +638,7 @@ fn reliable_whole_transfer_keeps_the_original_allocation_within_the_byte_budget(
                 64,
                 f.engine.limits.bytes - f.engine.buffered_bytes() - bytes.len(),
             )?;
-            f.engine
-                .enqueue(None, offline, &filler, None, Traffic::Payload)?;
+            f.engine.enqueue(offline, &filler, None, Traffic::Payload)?;
         }
         let before = f.engine.buffered_bytes();
         let mut frame = FrameBuffer::copy_from(&bytes, headroom)?;
@@ -709,13 +708,8 @@ fn flow_bypass_box_progresses_past_an_ordinary_partial_fragment_without_spending
     for control_size in [250, 382] {
         let mut f = Fixture::new(true, 3)?;
         set_queue_mtu(&mut f, 256)?;
-        f.engine.enqueue(
-            Some(f.queue.route),
-            f.queue.peer,
-            &message(64, 512)?,
-            None,
-            Traffic::Payload,
-        )?;
+        f.engine
+            .enqueue(f.queue.peer, &message(64, 512)?, None, Traffic::Payload)?;
         let ordinary = f.engine.job_serial;
         f.pump()?;
         let Some(Output::Frame { client, bytes }) = f.engine.output() else {
@@ -852,13 +846,8 @@ fn a_partial_flow_bypass_box_does_not_hold_later_ordinary_data() -> Result<(), E
     )?;
     f.pump()?;
     let data = message(64, 40)?;
-    f.engine.enqueue(
-        Some(f.queue.route),
-        f.queue.peer,
-        &data,
-        None,
-        Traffic::Payload,
-    )?;
+    f.engine
+        .enqueue(f.queue.peer, &data, None, Traffic::Payload)?;
     let ordinary = f.engine.job_serial;
     f.pump()?;
     let original = f

@@ -151,9 +151,9 @@ impl Profiles {
         let hash = match signer {
             OriginalSigner::Member(p) => {
                 wire::PublicKey::new(&p)?;
-                gnunet_crypto::hash512(&p)
+                gnunet_hash::hash512(&p)
             }
-            OriginalSigner::Peer(p) => gnunet_crypto::hash512(&p),
+            OriginalSigner::Peer(p) => gnunet_hash::hash512(&p),
         };
         self.sender(hash, layout)
     }
@@ -298,7 +298,7 @@ impl Profiles {
         let record = RecordProfile {
             zone,
             kind,
-            hash: Some(gnunet_crypto::hash512(raw)),
+            hash: Some(gnunet_hash::hash512(raw)),
             profile,
         };
         self.check_record(&record)?;
@@ -316,7 +316,7 @@ impl Profiles {
         if self.records.is_empty() {
             return self.default_record;
         }
-        let hash = gnunet_crypto::hash512(raw);
+        let hash = gnunet_hash::hash512(raw);
         self.records
             .iter()
             .find(|r| r.zone == *zone && r.kind == kind && r.hash == Some(hash))
@@ -337,10 +337,6 @@ mod tests {
     use gnunet_gnsrecord::RecordType;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "A capacity refusal must not consume a record profile slot"
-    )]
     fn refused_store_leaves_room_for_the_next_record_profile() -> Result<(), Error> {
         let profile = Profile::LITTLE_255;
         let mut profiles = Profiles::new(1, profile, None, None, None)?;
@@ -382,7 +378,7 @@ pub enum LayoutRequirement {
 #[derive(Clone, Copy)]
 pub struct LayoutNeed<'a> {
     pub(crate) owner: u64,
-    pub(crate) epoch: native::Epoch<'a>,
+    pub(crate) epoch: ipc::Epoch<'a>,
     pub(crate) serial: u64,
     pub(crate) room: Room<'a>,
     pub(crate) hash: Hash,
@@ -399,7 +395,7 @@ impl std::fmt::Debug for LayoutNeed<'_> {
 }
 impl<'a> LayoutNeed<'a> {
     /// Original actual source epoch, not producer-origin identity.
-    pub const fn epoch(&self) -> native::Epoch<'a> {
+    pub const fn epoch(&self) -> ipc::Epoch<'a> {
         self.epoch
     }
     /// Exact original room generation.
@@ -441,7 +437,6 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                 && self.epoch == Some(need.epoch)
                 && held.epoch == need.epoch
                 && held.serial == need.serial
-                && !held.applied
                 && held.need.is_some_and(|original| {
                     original.serial == need.serial
                         && original.room == need.room
@@ -552,7 +547,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         let local = self.leases.iter().find_map(|l| {
             (l.source == source
                 && self.epoch == Some(l.epoch)
-                && l.kind == Some(native::Kind::Send)
+                && l.kind == Some(ipc::Kind::Send)
                 && l.binding.is_some_and(|b| b.message() == hash))
             .then_some(
                 l.layout

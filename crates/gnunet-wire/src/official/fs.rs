@@ -4,13 +4,17 @@
 //! local GET, PUT request, cancel, result identifier or search end frame. Close
 //! the operation's connection to cancel. This codec does not authenticate blocks
 //! or signatures. P2P PUT has a different layout and is not decoded here.
-use super::{AbsoluteTime, Frame, MessageHeader, MessageType, message_type as mt};
+use super::{AbsoluteTime, Frame, HEADER_LEN, MessageHeader, MessageType, message_type as mt};
 use gnunet_types::Error;
 
 /// The fixed SearchMessage prefix, including the common header.
 pub const SEARCH_PREFIX: usize = 112;
 /// The fixed local ClientPutMessage prefix, including the common header.
 pub const CLIENT_PUT_PREFIX: usize = 32;
+/// Total size of an FS LOC signature reply.
+pub const LOC_SIGNATURE_LEN: usize = HEADER_LEN + 4 + 8 + 64 + 32;
+/// The fixed FS index-list entry prefix before its NUL-terminated filename.
+pub const INDEX_LIST_ENTRY_PREFIX: usize = 72;
 /// Maximum number of 64-byte seen hashes in one official SearchMessage.
 pub const MAX_SEEN_HASHES: usize = 1022;
 /// Maximum seen hashes in a single frame, for bounded client owners.
@@ -50,6 +54,44 @@ impl BlockType {
     #[must_use]
     pub const fn value(self) -> u32 {
         self.0
+    }
+}
+
+/// Local DATASTORE descriptor for a file-backed DBLOCK. It is not a peer block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnDemand {
+    /// Whole plaintext file identifier.
+    pub file_id: [u8; 64],
+    /// Plaintext byte offset within the original indexed file.
+    pub offset: u64,
+}
+
+impl OnDemand {
+    /// Official DATASTORE block type of the descriptor.
+    pub const KIND: u32 = gnunet_types::BlockType::FS_ONDEMAND.0;
+    /// Exact bytes of the official `OnDemandBlock`.
+    pub const BYTES: usize = 72;
+
+    /// Encode the file hash followed by the big-endian byte offset.
+    #[must_use]
+    pub fn encode(self) -> [u8; Self::BYTES] {
+        let mut bytes = [0; Self::BYTES];
+        bytes[..64].copy_from_slice(&self.file_id);
+        bytes[64..].copy_from_slice(&self.offset.to_be_bytes());
+        bytes
+    }
+
+    /// Decode the file hash and original big-endian byte offset.
+    ///
+    /// # Errors
+    /// Refuses any input whose length differs from the official descriptor.
+    pub fn decode(value: &[u8]) -> Result<Self, Error> {
+        let original: &[u8; Self::BYTES] = value.try_into().map_err(|_| Error::Malformed)?;
+        let (file_id, offset) = original.split_at(64);
+        Ok(Self {
+            file_id: file_id.try_into().map_err(|_| Error::Malformed)?,
+            offset: u64::from_be_bytes(offset.try_into().map_err(|_| Error::Malformed)?),
+        })
     }
 }
 
@@ -350,7 +392,7 @@ impl<'a> Response<'a> {
                 }))
             }
             mt::FS_REQUEST_LOC_SIGNATURE => {
-                exact(bytes, 112)?;
+                exact(bytes, LOC_SIGNATURE_LEN)?;
                 check_purpose(bytes)?;
                 Ok(Self::LocSignature {
                     expiration: time(bytes, 8)?,
@@ -363,13 +405,13 @@ impl<'a> Response<'a> {
                 Ok(Self::IndexStarted)
             }
             mt::FS_INDEX_START_FAILED => Ok(Self::IndexFailed {
-                message: nul_payload(bytes, 4)?,
+                message: nul_payload(bytes, HEADER_LEN)?,
             }),
             mt::FS_INDEX_LIST_ENTRY => {
                 zero(bytes, 4)?;
                 Ok(Self::IndexEntry {
                     file_id: fixed(bytes, 8)?,
-                    filename: nul_payload(bytes, 72)?,
+                    filename: nul_payload(bytes, INDEX_LIST_ENTRY_PREFIX)?,
                 })
             }
             mt::FS_INDEX_LIST_END => {
@@ -407,13 +449,13 @@ impl<'a> Response<'a> {
                 b[4..8].copy_from_slice(&LOC_PURPOSE.to_be_bytes());
                 b[8..16].copy_from_slice(&expiration.to_be_bytes());
                 b[16..80].copy_from_slice(&signature);
-                b[80..112].copy_from_slice(&peer);
+                b[80..LOC_SIGNATURE_LEN].copy_from_slice(&peer);
             }
-            Self::IndexFailed { message } => put_nul(&mut b[4..], message),
+            Self::IndexFailed { message } => put_nul(&mut b[HEADER_LEN..], message),
             Self::IndexEntry { file_id, filename } => {
                 b[4..8].fill(0);
-                b[8..72].copy_from_slice(&file_id);
-                put_nul(&mut b[72..], filename);
+                b[8..INDEX_LIST_ENTRY_PREFIX].copy_from_slice(&file_id);
+                put_nul(&mut b[INDEX_LIST_ENTRY_PREFIX..], filename);
             }
             Self::Unknown(frame) => b[4..].copy_from_slice(frame.payload()),
             Self::IndexStarted | Self::IndexEnd | Self::Unindexed => {}
@@ -429,12 +471,15 @@ impl<'a> Response<'a> {
                 }
                 (mt::FS_PUT, length(CLIENT_PUT_PREFIX, put.block.len())?)
             }
-            Self::LocSignature { .. } => (mt::FS_REQUEST_LOC_SIGNATURE, 112),
+            Self::LocSignature { .. } => (mt::FS_REQUEST_LOC_SIGNATURE, LOC_SIGNATURE_LEN),
             Self::IndexStarted => (mt::FS_INDEX_START_OK, 4),
-            Self::IndexFailed { message } => (mt::FS_INDEX_START_FAILED, nul_length(4, message)?),
-            Self::IndexEntry { filename, .. } => {
-                (mt::FS_INDEX_LIST_ENTRY, nul_length(72, filename)?)
+            Self::IndexFailed { message } => {
+                (mt::FS_INDEX_START_FAILED, nul_length(HEADER_LEN, message)?)
             }
+            Self::IndexEntry { filename, .. } => (
+                mt::FS_INDEX_LIST_ENTRY,
+                nul_length(INDEX_LIST_ENTRY_PREFIX, filename)?,
+            ),
             Self::IndexEnd => (mt::FS_INDEX_LIST_END, 4),
             Self::Unindexed => (mt::FS_UNINDEX_OK, 4),
             Self::Unknown(frame) => {

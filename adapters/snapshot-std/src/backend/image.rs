@@ -2,15 +2,15 @@
 mod reader;
 mod stream;
 
-use super::{Body, Failure, HEADER, Limits, Namespace, failure, os};
-#[cfg(target_os = "freebsd")]
-use gnunet_crypto::Hash256State;
-use gnunet_crypto::hash512_parts;
+use super::{Body, Failure, HEADER, Namespace, failure, os};
 #[cfg(target_os = "freebsd")]
 use gnunet_native::filesystem::PrivateFileSnapshot;
 use gnunet_native::filesystem::{Directory, private_data_file_info};
 use gnunet_types::Error;
 pub use reader::RecoveryBody;
+#[cfg(target_os = "freebsd")]
+use sha2::Sha256;
+use sha2::{Digest, Sha512};
 use std::{
     ffi::OsStr,
     fs::File,
@@ -22,10 +22,18 @@ use zeroize::Zeroizing;
 const PREFIX: usize = 24;
 const CHUNK_BYTES: usize = 8192;
 
+fn checksum(prefix: &[u8], body: &[u8]) -> [u8; 64] {
+    Sha512::new()
+        .chain_update(prefix)
+        .chain_update(body)
+        .finalize()
+        .into()
+}
+
 #[derive(Default)]
 struct ReadbackDigest {
     #[cfg(target_os = "freebsd")]
-    state: Hash256State,
+    state: Sha256,
 }
 
 impl ReadbackDigest {
@@ -43,14 +51,32 @@ pub(super) struct Header {
     bytes: [u8; HEADER],
 }
 
+/// Identity of a canonical image, compared under the original namespace lease.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct Stamp {
+    pub(super) generation: NonZeroU64,
+    checksum: [u8; 64],
+}
+
+impl Stamp {
+    pub(super) fn new(generation: NonZeroU64, header: &[u8; HEADER]) -> Self {
+        let mut checksum = [0; 64];
+        checksum.copy_from_slice(&header[PREFIX..]);
+        Self {
+            generation,
+            checksum,
+        }
+    }
+}
+
 impl Header {
     pub(super) fn read(
         file: &mut File,
         namespace: Namespace,
-        limits: Limits,
+        body_limit: usize,
     ) -> Result<Self, Failure> {
         let len = file.metadata().map_err(|e| os("image-size", e))?.len();
-        if len < HEADER as u64 || len > limits.body_bytes as u64 + HEADER as u64 {
+        if len < HEADER as u64 || len > body_limit as u64 + HEADER as u64 {
             return Err(failure("image-size", Error::Storage, None));
         }
         let mut bytes = [0; HEADER];
@@ -77,23 +103,12 @@ impl Header {
         })
     }
 
-    pub(super) const fn generation(&self) -> u64 {
-        self.generation.get()
+    pub(super) fn stamp(&self) -> Stamp {
+        Stamp::new(self.generation, &self.bytes)
     }
 
     pub(super) const fn bytes(&self) -> &[u8; HEADER] {
         &self.bytes
-    }
-
-    pub(super) fn load(&self, file: &mut File) -> Result<Zeroizing<Vec<u8>>, Failure> {
-        let mut body = Zeroizing::new(Vec::new());
-        body.try_reserve_exact(self.len)
-            .map_err(|_| failure("load-allocation", Error::Capacity, None))?;
-        body.resize(self.len, 0);
-        file.read_exact(&mut body)
-            .map_err(|e| os("image-body", e))?;
-        self.verify_checksum(hash512_parts(&[&self.bytes[..PREFIX], &body]))?;
-        Ok(body)
     }
 
     fn verify_checksum(&self, actual: [u8; 64]) -> Result<(), Failure> {
@@ -101,6 +116,46 @@ impl Header {
             return Err(failure("image-checksum", Error::Storage, None));
         }
         Ok(())
+    }
+}
+
+/// Read directly into the returned allocation after the original is synced.
+pub(super) fn load(
+    directory: &Directory,
+    name: &OsStr,
+    file: &mut File,
+    header: &Header,
+) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    readback(
+        directory,
+        name,
+        file,
+        header.bytes(),
+        header.len,
+        |file, digest| {
+            let mut body = Zeroizing::new(Vec::new());
+            body.try_reserve_exact(header.len)
+                .map_err(|_| failure("load-allocation", Error::Capacity, None))?;
+            body.resize(header.len, 0);
+            file.read_exact(&mut body)
+                .map_err(|e| os("image-body", e))?;
+            require_end(file)?;
+            header.verify_checksum(checksum(&header.bytes[..PREFIX], &body))?;
+            digest.update(&body);
+            Ok(body)
+        },
+    )
+}
+
+fn require_end(file: &mut File) -> Result<(), Failure> {
+    let mut scratch = Zeroizing::new([0; 1]);
+    loop {
+        match file.read(&mut scratch[..]) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(failure("readback-mismatch", Error::Storage, None)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(os("readback-body", error)),
+        }
     }
 }
 
@@ -146,7 +201,7 @@ pub(super) fn write(
     head[8..16].copy_from_slice(&generation.to_be_bytes());
     head[16..PREFIX].copy_from_slice(&(body.len() as u64).to_be_bytes());
     if let Some(bytes) = body.contiguous() {
-        let checksum = hash512_parts(&[&head[..PREFIX], bytes]);
+        let checksum = checksum(&head[..PREFIX], bytes);
         head[PREFIX..].copy_from_slice(&checksum);
         file.write_all(&head)
             .map_err(|error| os("write-header", error))?;
@@ -185,10 +240,10 @@ pub(super) fn verify(
             return Err(failure("readback-mismatch", Error::Storage, None));
         }
         compared.map_err(|e| os("readback-body", e))?;
-        if !readback.complete().map_err(|e| os("readback-body", e))? {
+        if !readback.complete() {
             return Err(failure("readback-mismatch", Error::Storage, None));
         }
-        Ok(())
+        require_end(file)
     })
 }
 
@@ -222,7 +277,7 @@ fn readback<T>(
         // Use the exact bytes already verified to confirm a FreeBSD ctime
         // advance with a fresh, stable readback from the same selected file.
         #[cfg(target_os = "freebsd")]
-        PrivateFileSnapshot::with_sha256(before, digest.state.finish())
+        PrivateFileSnapshot::with_sha256(before, digest.state.finalize().into())
             .verify(directory, name, file)
             .map_err(|e| os("readback-drift", e))?;
         #[cfg(not(target_os = "freebsd"))]

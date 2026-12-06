@@ -40,6 +40,10 @@ Results retain size and a `ResultValue`: an ordinary element, local addition,
 remote addition, HALF_DONE, DONE or FAILURE. Element variants preserve the exact
 type and bytes, including type zero and zero-length data. Status-only variants
 carry no element; as in the C API, their wire element fields are ignored.
+`ElementOwned::as_element()` borrows the original type and payload. Large
+admitted elements move their receive backing. Small elements copy only the
+payload and leave the receive cache on the connection. Status markers and stale
+results borrow the frame for decoding without retaining it.
 Each operation retains its original result mode. FULL, REMOVED and ADDED deliver
 ordinary elements; SYMMETRIC delivers local/remote additions. A contradictory
 element status retires the source with `Error::UnexpectedResult` and all original

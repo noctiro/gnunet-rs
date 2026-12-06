@@ -1,13 +1,9 @@
 //! A saturated logical deadline is FOREVER, not immediately due.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Deadline assertions identify actual state changes"
-)]
 use gnunet_core::{
     session::{Event, Identity, Phase, Session},
     wire::WordOrder,
 };
-use gnunet_crypto::Entropy;
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 struct Random(u8);
 impl Entropy for Random {

@@ -1,7 +1,7 @@
 //! Unchanged DNS_HELPER/TUN_PI framing with preflight before output mutation.
 use super::Family;
 use gnunet_types::Error;
-use gnunet_vpn::packet::Packet;
+use gnunet_wire::ip::Packet;
 use gnunet_wire::official::{Frame, MessageHeader, message_type};
 
 /// MQ4 plus Linux TUN_PI4; native interface zones are not carried in this header.

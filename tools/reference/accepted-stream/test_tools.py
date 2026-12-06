@@ -66,9 +66,9 @@ class Guards(unittest.TestCase):
         with self.assertRaises(ValueError):verify.local_roles({'packages':[row,dict(row,id='two',manifest_path='/root/b/Cargo.toml')]},Path('/root'))
     def test_missing_or_changed_full_root_lints_are_visible(self):
         text='[workspace.lints.rust]\nwarnings="deny"\n[workspace.lints.clippy]\nunwrap_used="deny"\n[workspace.lints.rustdoc]\nbroken_intra_doc_links="deny"\n'
-        baseline=verify.lint(text,'workspace.lints.')
-        self.assertNotEqual(baseline,verify.lint(text.replace('unwrap_used="deny"','unwrap_used="warn"'),'workspace.lints.'))
-        with self.assertRaises(ValueError):verify.lint(text.replace('[workspace.lints.clippy]','[other]'),'workspace.lints.')
+        baseline=verify.workspace_lints(text)
+        self.assertNotEqual(baseline,verify.workspace_lints(text.replace('unwrap_used="deny"','unwrap_used="warn"')))
+        with self.assertRaises(ValueError):verify.workspace_lints(text.replace('[workspace.lints.clippy]','[other]'))
     def test_runtime_missing_duplicate_and_required_new_case_rejected(self):
         good=test_output();self.assertEqual(len(verify.tests(good)[0]),87)
         for changed in [good.replace('test '+verify.inventory()['groups']['ipc']['tests'][0]+' ... ok\n',''),good+'\ntest '+verify.inventory()['groups']['ipc']['tests'][0]+' ... ok',good.replace(sorted(verify.NEW_TESTS)[0].split('::')[-1],'fake_case')]:

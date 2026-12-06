@@ -136,7 +136,7 @@ impl Default for Limits {
             operation_lifetime: Duration::from_secs(180),
             retirement_grace: Duration::from_secs(5),
             gns_options: 0,
-            gns_recursion: 128,
+            gns_recursion: gnunet_gns_client_host::DEFAULT_RECURSION_DEPTH,
         }
     }
 }

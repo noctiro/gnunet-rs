@@ -1,13 +1,35 @@
 # gnunet-communicator-unix
 
-PROGRAM foreground for the installed official testing-only UNIX communicator. Configure `[communicator-unix] UNIXPATH` using a fresh caller-owned filename; existing names are refused. `USERNAME` uses shared privilege/NSS handling before reactor/native construction. `MAX_QUEUE_LENGTH` bounds original incoming callback debts (Rust default64, official C default8000; explicit configured values supported up to65535). The normal `transport`, `pils`, `statistics`, and `resolver` selectors use the same process configuration/clock/explicit Resolver broker. Startup captures parent FD ownership, rejects unexpected inherited listener resources, and registers parent/OS signal sources.
+Runs the testing-only UNIX communicator on Unix. Claimed sender identities
+are unauthenticated. Set `[communicator-unix] UNIXPATH` to a fresh socket path
+in a private directory, then run:
 
-`[communicator-unix-rust]` offers MAX_QUEUES(default256), OUTPUT_FRAMES(8), OUTPUT_BYTES(524280), IO_SLICE_BYTES(65535), DATAGRAM_BYTES(OS profile), SOCKET_BUFFER_BYTES(1048576), OPERATION_LIFETIME(30s), QUEUE_IDLE_TIMEOUT(5min), DAEMON_LIFETIME(1day), STARTUP_TIMEOUT(30s), and ENOBUFS_RETRY(1ms). The node-wide `[PILS] PROFILE` selects `reference029` (also `reference-0.29.1`, the default) or the official conditional `deterministic` profile. Optional `[communicator-unix-rust] PILS_PROFILE` must agree with an explicit node choice; conflicts fail before native startup. Clock rollback never renews a native target. This finite source keeps the original bound Unix socket/PILS owner across recoverable TRANSPORT MQ loss, retires old callback/payload debt and reannounces live metadata after a fresh registration. Fatal provider/clock/protocol/native-socket errors still close the original runtime. Initial startup applies only until its first READY; reconnect never renews the process lifetime or existing queue/operation bounds.
+```sh
+gnunet-communicator-unix -c gnunet.conf
+```
 
-READY follows public PILS identity and whole local registration/address writes; it says neither service ACK nor authenticated peer. SIGINT/SIGTERM and parent control cause physical original close, preserve source/cleanup failure reports and produce STOPPED with no remote delivery claim. The explicit PROGRAM task drives Runtime, the shared original-source statistics Producer and same Resolver fairly; no detached task or process-global pool is introduced. The Producer receives the exact same RuntimeClock Arc as that Resolver and Runtime selectors. Each original setter has its immutable native hard registered before canonical-clock/Resolver work. Whole local writes, permanent Loss/Unknown fencing, retired pending bytes and Destroyed metadata remain distinct in the retained report. No source is recreated to replay an uncertain counter delta.
+`[communicator-unix] MAX_QUEUE_LENGTH` bounds outstanding incoming callbacks
+(default 64 in Rust; 8000 in C). Explicit values up to 65535 are supported.
+`[PILS] PROFILE` selects the node's PILS profile. If set, the
+`[communicator-unix-rust] PILS_PROFILE` must agree with the node's explicit
+profile.
 
-The official nonpersistent C-UNIX metrics are `# queues active` (current queue inventory), `# bytes sent` (complete sendto bytes), `# network transmission failures` (failed native attempts), and `# transport transmission failures` (incoming debt failure). Existing `# invalid datagrams received`, `# incoming IPC frames written`, and `# actual incoming callbacks` remain explicitly Rust diagnostic counters. Their source is the original Runtime's saturating cumulative observations; these are lower bounds after saturation and never peer authentication or delivery receipts. Recovery events report exact old-source retirement and new-source publication, separately from delivery or authentication. Queue credit opens only after that source's whole SETUP write; pending old SENDs and callbacks are not replayed.
+| `[communicator-unix-rust]` setting | Default |
+| --- | --- |
+| `MAX_QUEUES` | 256 |
+| `OUTPUT_FRAMES` / `OUTPUT_BYTES` | 8 / 524280 |
+| `IO_SLICE_BYTES` / `SOCKET_BUFFER_BYTES` | 65535 / 1048576 |
+| `DATAGRAM_BYTES` | Native platform limit |
+| `OPERATION_LIFETIME` / `STARTUP_TIMEOUT` | 30 s / 30 s |
+| `QUEUE_IDLE_TIMEOUT` / `DAEMON_LIFETIME` | 5 min / 1 day |
+| `ENOBUFS_RETRY` | 1 ms |
 
-Any producer failure gates the next business poll and closes the original Runtime, keeping its first cause independent of Resolver/descriptor/path/stdout errors. Normal shutdown first physically closes that Runtime, then freezes its final snapshot including zero queue inventory and newly retired incoming debts. The same Producer and Resolver continue fair polling under one original5s native final bound; queued mutations are not treated as completed writes. Final publisher metadata and source counters are reported independently. PROGRAM cancellation and construction failures use caller-owned cleanup slots: immediate abort/Drop is recorded as retirement/Unknown, never as a successful drain, and original Resolver cleanup is retained even if the task was never polled.
+`READY` reports local registration and address writes. After a recoverable
+TRANSPORT disconnect the service keeps its socket and reannounces live queues;
+old work is not replayed. Shutdown closes the socket before the final
+STATISTICS drain, which has a five-second limit.
 
-Nonblocking I/O operations and finite resource debt are bounded; synchronous configuration/PROGRAM/NSS/path metadata/stdio/close calls retain their ordinary OS blocking contract, not a false force-interrupt guarantee. UNIX claimed identities are unauthenticated and this implementation does not qualify any CORE/UDP/DHT or other stopped transport scope.
+Official nonpersistent counters are `# queues active`, `# bytes sent`,
+`# network transmission failures` and `# transport transmission failures`.
+See the [UNIX communicator host](../../adapters/unix-communicator-std/README.md)
+for platform limits, queue credit and reconnect behavior.

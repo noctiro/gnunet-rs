@@ -7,12 +7,8 @@ write in full.
 
 ## Startup and configuration
 
-The shared [native SERVICE driver](../../adapters/program-std/README.md#service-startup)
-provides standard options, selected diagnostics, listeners, process identity,
-original parent control and bounded readiness submission. Unix prepares inherited
-and TCP listeners before privilege changes, then completes local endpoints under
-the configured identity. Windows verifies the process token, imports activation,
-and uses managed console detachment or qualified standalone re-exec.
+See [SERVICE startup](../../adapters/program-std/README.md#service-startup)
+for shared command options and native process setup.
 
 `[abd]` selects listeners, ACLs and service options. Missing Unix credential
 settings default to UID/GID matching on Unix and neither check on Windows.

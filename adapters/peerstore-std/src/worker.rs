@@ -1,6 +1,6 @@
 //! Explicit one-thread bounded storage worker. The foreground calls start and
 //! owns stop/drain/join; constructing the socket Server never creates a thread.
-use crate::backend::{Failure, Wal};
+use crate::backend::{Failure, Store};
 use gnunet_peerstore::{ScanQuery, ScanRow, Storage, StoreFrame};
 use gnunet_types::Error;
 use std::{
@@ -61,9 +61,9 @@ impl Completion {
 /// Original final worker report, only available after real thread termination.
 #[derive(Debug)]
 pub struct Stopped {
-    /// Actual directory-barrier availability observed by this original WAL.
-    pub directory_sync: gnunet_native::DirectorySync,
-    /// Original WAL uncertainty cause, independently retained.
+    /// Native WAL naming barrier receipt. SQLite owns its own file barriers.
+    pub directory_sync: Option<gnunet_native::DirectorySync>,
+    /// Original storage uncertainty or close failure.
     pub failure: Option<Failure>,
     /// Rows in the last known committed view; failure retains uncertainty.
     pub records: usize,
@@ -72,14 +72,14 @@ pub struct Stopped {
     /// Actual commands completed by the worker, including known refusals.
     pub completed: u64,
 }
-fn execute(wal: &mut Wal, command: Command) -> ResultData {
-    let unavailable = wal.poisoned();
+fn execute(storage: &mut Store, command: Command) -> ResultData {
+    let unavailable = storage.poisoned();
     match command {
         Command::Store(request) => {
             let result = if unavailable {
                 Err(Error::Cancelled)
             } else {
-                wal.store_frame(&request)
+                storage.store_frame(&request)
             };
             ResultData::Store { request, result }
         }
@@ -87,14 +87,14 @@ fn execute(wal: &mut Wal, command: Command) -> ResultData {
             let result = if unavailable {
                 Err(Error::Cancelled)
             } else {
-                wal.scan(query.filter(), query.after())
+                storage.scan(query.filter(), query.after())
             };
             ResultData::Scan(result)
         }
         Command::Expire(now) => ResultData::Expire(if unavailable {
             Err(Error::Cancelled)
         } else {
-            wal.expire(now)
+            storage.expire(now)
         }),
     }
 }
@@ -115,7 +115,7 @@ pub struct Worker {
 impl Worker {
     /// Explicitly start exactly one storage thread for the whole service.
     /// Commands and receipts retain FIFO order with bounded, demand-grown queues.
-    pub fn start(mut wal: Wal, capacity: usize) -> Result<Self, std::io::Error> {
+    pub fn start(mut storage: Store, capacity: usize) -> Result<Self, std::io::Error> {
         if !(1..=4096).contains(&capacity) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -130,7 +130,7 @@ impl Worker {
             .spawn(move || {
                 let mut completed = 0_u64;
                 while let Some(submitted) = commands.blocking_recv() {
-                    let data = execute(&mut wal, submitted.command);
+                    let data = execute(&mut storage, submitted.command);
                     completed = completed.saturating_add(1);
                     if results
                         .blocking_send(Completion {
@@ -142,13 +142,21 @@ impl Worker {
                         break;
                     }
                 }
-                Stopped {
-                    directory_sync: wal.directory_sync(),
-                    records: wal.records(),
-                    sequence: wal.sequence(),
-                    failure: wal.take_failure(),
+                let mut stopped = Stopped {
+                    directory_sync: storage.directory_sync(),
+                    records: storage.records(),
+                    sequence: storage.sequence(),
+                    failure: storage.take_failure(),
                     completed,
+                };
+                if let Err(close) = storage.close() {
+                    if let Some(original) = &mut stopped.failure {
+                        original.cleanup = Some(std::io::Error::other(close));
+                    } else {
+                        stopped.failure = Some(close);
+                    }
                 }
+                stopped
             })?;
         Ok(Self {
             domain,

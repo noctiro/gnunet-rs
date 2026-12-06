@@ -9,10 +9,10 @@ license.workspace = true
 alloc = ["dep:gnunet-resources", "gnunet-resources/alloc"]
 
 [dependencies]
-gnunet-crypto.workspace = true
 gnunet-resources = { workspace = true, optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

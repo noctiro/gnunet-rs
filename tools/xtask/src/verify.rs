@@ -1,20 +1,16 @@
 //! Current official implementation matrix; external reference runs are explicit.
 use std::{
-    env,
     error::Error,
-    ffi::OsString,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
-#[cfg(unix)]
-mod fixtures;
+mod binaries;
 mod output;
+mod reference;
 use output::{Recorder, combine};
 
 type CheckResult<T> = Result<T, Box<dyn Error>>;
-const DAEMON_BUILD_TARGET: &str = "target/daemon-reference-build";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
     Format,
@@ -40,8 +36,10 @@ const DEFAULT: &[Stage] = &[
     Stage::Embedded,
 ];
 const SOURCE: &[Stage] = &[Stage::Format, Stage::Policy];
-const NATIVE: &[Stage] = &[Stage::Portable, Stage::Profiles, Stage::Lint, Stage::Test];
-const USAGE: &str = "expected verify [all|source|native|format|lint|tools|profiles|portable|runtime|test|embedded|reference|daemon-reference] [--log-dir PATH]; reference requires GNUNET_REFERENCE_SOURCE and GNUNET_CONFIG_REFERENCE_SOURCE; daemon-reference requires GNUNET_REFERENCE_SOURCE and GNUNET_REFERENCE_BUILD";
+const NATIVE_CHECKS: [Stage; 3] = [Stage::Portable, Stage::Profiles, Stage::Lint];
+// One 32-bit target complements the desktop Clippy coverage for layout-dependent lints.
+const EMBEDDED_LAYOUT_TARGET: &str = "thumbv7em-none-eabi";
+const USAGE: &str = "expected verify [all|source|native|native-checks|format|lint|tools|profiles|portable|runtime|test|embedded|reference|daemon-reference] [--log-dir PATH]; reference requires GNUNET_REFERENCE_SOURCE and GNUNET_CONFIG_REFERENCE_SOURCE; daemon-reference requires GNUNET_REFERENCE_BUILD";
 
 impl Stage {
     const fn name(self) -> &'static str {
@@ -93,7 +91,8 @@ fn stages(group: Option<&str>) -> CheckResult<Vec<Stage>> {
     Ok(match group {
         None | Some("all") => DEFAULT.to_vec(),
         Some("source") => SOURCE.to_vec(),
-        Some("native") => NATIVE.to_vec(),
+        Some("native") => NATIVE_CHECKS.into_iter().chain([Stage::Test]).collect(),
+        Some("native-checks") => NATIVE_CHECKS.to_vec(),
         Some("format") => vec![Stage::Format],
         Some("lint") => vec![Stage::Lint],
         Some("tools") => vec![Stage::Tools],
@@ -109,18 +108,23 @@ fn stages(group: Option<&str>) -> CheckResult<Vec<Stage>> {
 }
 fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
     match stage {
-        Stage::Policy => Vec::new(),
-        Stage::Format => vec![
-            vec!["cargo", "fmt", "--all", "--", "--check"],
-            vec![
-                "cargo",
-                "fmt",
-                "--manifest-path",
-                "tests/embedded/noalloc/Cargo.toml",
-                "--",
-                "--check",
-            ],
-        ],
+        Stage::Format => Vec::new(),
+        Stage::Policy => vec![vec![
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "xtask",
+            "--",
+            "cargo_selection::",
+            "checks::",
+            "profiles::",
+            "node_stage::tests::",
+            "node_stage::build::tests::",
+            "node_stage::image::",
+            "licenses::tests::",
+            "verify::tests::",
+        ]],
         Stage::Lint => vec![
             vec![
                 "cargo",
@@ -190,10 +194,14 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
                 "cargo",
                 "test",
                 "-p",
-                "gnunet-pils-host",
-                "--lib",
+                "gnunet-pils",
+                "--no-default-features",
                 "--features",
-                "client",
+                "shared-frame",
+                "--test",
+                "client_storage",
+                "--test",
+                "shared_client",
                 "--locked",
             ],
             vec![
@@ -216,10 +224,6 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
                 "-p",
                 "gnunet-auto-share",
                 "-p",
-                "gnunet-datastore-host",
-                "-p",
-                "gnunet-service-datastore",
-                "-p",
                 "gnunet-service-fs",
                 "-p",
                 "gnunet-cadet-host",
@@ -230,12 +234,36 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
                 "-p",
                 "gnunet-namestore-host",
                 "-p",
+                "gnunet-namestore-storage",
+                "-p",
                 "gnunet-service-identity",
+                "--features",
+                "gnunet-fs-host/auto-share,gnunet-fs-host/server,gnunet-cadet-host/peer-engine",
+                "--all-targets",
+                "--locked",
+            ],
+            vec![
+                "cargo",
+                "test",
+                "-p",
+                "gnunet-datastore-host",
+                "--no-default-features",
+                "--features",
+                "backend,client,server",
+                "--all-targets",
+                "--locked",
+            ],
+            vec![
+                "cargo",
+                "test",
+                "-p",
+                "gnunet-service-datastore",
+                "-p",
+                "gnunet-service-namecache",
                 "-p",
                 "gnunet-service-namestore",
-                "--features",
-                "gnunet-fs-host/auto-share,gnunet-fs-host/server,gnunet-datastore-host/server",
-                "--all-targets",
+                "-p",
+                "gnunet-namestore-dbtool",
                 "--locked",
             ],
             vec![
@@ -266,7 +294,7 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
                 "-p",
                 "gnunet-service-startup",
                 "-p",
-                "gnunet-ipc-unix",
+                "gnunet-statistics-host",
                 "-p",
                 "gnunet-statistics-store",
                 "-p",
@@ -359,7 +387,7 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
                 }
                 commands.push(command);
             }
-            for tier in ["alloc", "std"] {
+            for tier in ["portable,alloc", "portable,std"] {
                 commands.push(vec![
                     "cargo",
                     "test",
@@ -373,134 +401,54 @@ fn commands(stage: Stage) -> Vec<Vec<&'static str>> {
             }
             commands
         }
-        Stage::Embedded => crate::checks::EMBEDDED_TARGETS
-            .iter()
-            .flat_map(|target| {
-                [
-                    vec![
-                        "cargo",
-                        "check",
-                        "-p",
-                        "gnunet",
-                        "--no-default-features",
-                        "--target",
-                        target,
-                        "--locked",
-                    ],
-                    vec![
-                        "cargo",
-                        "check",
-                        "--manifest-path",
-                        "tests/embedded/noalloc/Cargo.toml",
-                        "--no-default-features",
-                        "--target",
-                        target,
-                        "--locked",
-                    ],
-                ]
-            })
-            .collect(),
-        Stage::Reference => vec![vec![
-            "cargo",
-            "build",
-            "-p",
-            "gnunet-cli",
-            "--bin",
-            "gnunet-cli",
-            "--target-dir",
-            "target",
-            "--locked",
-        ]],
-        Stage::DaemonReference => vec![vec![
-            "cargo",
-            "build",
-            "-p",
-            "gnunet-cli",
-            "-p",
-            "gnunet-service-statistics",
-            "--bin",
-            "gnunet-cli",
-            "--bin",
-            "gnunet-statistics",
-            "--bin",
-            "gnunet-service-statistics",
-            "--no-default-features",
-            "--features",
-            "gnunet-cli/statistics",
-            "--target-dir",
-            DAEMON_BUILD_TARGET,
-            "--locked",
-        ]],
+        Stage::Embedded => {
+            let mut checks: Vec<_> = crate::checks::embedded_targets()
+                .flat_map(|target| {
+                    [
+                        vec![
+                            "cargo",
+                            "check",
+                            "-p",
+                            "gnunet",
+                            "--no-default-features",
+                            "--target",
+                            target,
+                            "--locked",
+                        ],
+                        vec![
+                            "cargo",
+                            "check",
+                            "--manifest-path",
+                            "tests/embedded/noalloc/Cargo.toml",
+                            "--no-default-features",
+                            "--target",
+                            target,
+                            "--locked",
+                        ],
+                    ]
+                })
+                .collect();
+            checks.push(vec![
+                "cargo",
+                "clippy",
+                "-p",
+                "gnunet-tcp-communicator-core",
+                "-p",
+                "gnunet-setu",
+                "--lib",
+                "--no-default-features",
+                "--target",
+                EMBEDDED_LAYOUT_TARGET,
+                "--locked",
+                "--",
+                "-D",
+                "warnings",
+            ]);
+            checks
+        }
+        Stage::Reference | Stage::DaemonReference => Vec::new(),
     }
 }
-fn reference_source(variable: &str, value: Option<OsString>) -> CheckResult<PathBuf> {
-    let value = value.filter(|value| !value.is_empty()).ok_or_else(|| {
-        format!("reference requires {variable} pointing to its clean pinned checkout")
-    })?;
-    let path = PathBuf::from(value).canonicalize()?;
-    if !path.is_dir() {
-        return Err(format!("{variable} must be a directory").into());
-    }
-    Ok(path)
-}
-/// Each oracle validates its own revision; retain distinct source arguments even
-/// when several comparisons share the same output root and invocation group.
-fn component_reference_args(
-    source: &Path,
-    configuration_source: &Path,
-    output: &Path,
-) -> Vec<Vec<OsString>> {
-    let mut commands = vec![reference_args(source, output)];
-    for (script, source, directory) in [
-        (
-            "adapters/config-std/tests/upstream_oracle.py",
-            configuration_source,
-            "configuration",
-        ),
-        (
-            "adapters/statistics-store/tests/upstream_oracle.py",
-            source,
-            "statistics-store",
-        ),
-    ] {
-        commands.push(vec![
-            script.into(),
-            "--source".into(),
-            source.as_os_str().to_owned(),
-            "--output".into(),
-            output.join(directory).into_os_string(),
-        ]);
-    }
-    commands
-}
-fn reference_args(source: &Path, output: &Path) -> Vec<OsString> {
-    vec![
-        "tools/interop/run_reference.py".into(),
-        "--source".into(),
-        source.as_os_str().to_owned(),
-        "--binary".into(),
-        "target/debug/gnunet-cli".into(),
-        "--output".into(),
-        output.as_os_str().to_owned(),
-    ]
-}
-fn daemon_reference_args(receipt: &Path, output: &Path) -> Vec<OsString> {
-    let binary = |name| format!("{DAEMON_BUILD_TARGET}/debug/{name}").into();
-    vec![
-        "tools/reference/statistics_daemons.py".into(),
-        "--reference".into(),
-        receipt.as_os_str().to_owned(),
-        "--rust-client".into(),
-        binary("gnunet-cli"),
-        "--rust-statistics".into(),
-        binary("gnunet-statistics"),
-        "--rust-service".into(),
-        binary("gnunet-service-statistics"),
-        "--output".into(),
-        output.as_os_str().to_owned(),
-    ]
-}
-
 fn check_platform(stages: &[Stage], unix: bool) -> CheckResult<()> {
     if !unix
         && stages.iter().any(|stage| {
@@ -533,82 +481,51 @@ pub(crate) fn verify_matrix(args: &[String]) -> CheckResult<()> {
 }
 
 fn verify_stage(stage: Stage, recorder: &mut Recorder) -> CheckResult<()> {
-    let source = if matches!(stage, Stage::Reference | Stage::DaemonReference) {
-        Some(reference_source(
-            "GNUNET_REFERENCE_SOURCE",
-            env::var_os("GNUNET_REFERENCE_SOURCE"),
-        )?)
-    } else {
-        None
-    };
-    let configuration_source = if stage == Stage::Reference {
-        Some(reference_source(
-            "GNUNET_CONFIG_REFERENCE_SOURCE",
-            env::var_os("GNUNET_CONFIG_REFERENCE_SOURCE"),
-        )?)
-    } else {
-        None
-    };
-    let reference_build = if stage == Stage::DaemonReference {
-        let path = PathBuf::from(env::var_os("GNUNET_REFERENCE_BUILD").filter(|value| !value.is_empty())
-                .ok_or("daemon-reference requires GNUNET_REFERENCE_BUILD pointing to build_reference.py's successful build-result.json")?).canonicalize()?;
-        if !path.is_file() {
-            return Err("reference build receipt must be a file".into());
+    match stage {
+        Stage::Format => {
+            // A workspace manifest selects its members; --all would revisit path dependencies.
+            for manifest in crate::worktree::workspace_manifests(Path::new("."))? {
+                recorder.run(
+                    Command::new("cargo")
+                        .args(["fmt", "--manifest-path"])
+                        .arg(manifest)
+                        .arg("--check"),
+                )?;
+            }
+            return Ok(());
         }
-        Some(path)
-    } else {
-        None
-    };
+        Stage::Reference => return reference::components(recorder),
+        Stage::DaemonReference => return reference::statistics(recorder),
+        _ => {}
+    }
     if stage == Stage::Policy {
-        recorder.check("dependencies", crate::checks::check_deps)?;
+        recorder.check("dependencies", || crate::checks::check_deps(None))?;
         recorder.check("features", crate::checks::check_features)?;
+        recorder.check("noalloc-graph", crate::checks::check_noalloc)?;
         recorder.check("lint-policy", crate::checks::check_lints)?;
+        recorder.check("implementation-paths", || {
+            crate::conformance::check_implementation_paths(Path::new("."))
+        })?;
         recorder.check("external-status", || {
             crate::external_contracts::check_external_release([])
         })?;
     }
     #[cfg(unix)]
     let arm_helper = matches!(stage, Stage::Test | Stage::Runtime)
-        .then(|| recorder.check("build gnunet-arm-spawn-helper", fixtures::arm_spawn_helper))
+        .then(|| binaries::build(recorder, [binaries::ARM_HELPER], &[]))
         .transpose()?;
     for command in commands(stage) {
         let (program, args) = command.split_first().ok_or("empty matrix command")?;
         let mut command = Command::new(program);
         command.args(args);
         #[cfg(unix)]
-        if let Some(helper) = &arm_helper {
-            command.env(fixtures::ARM_SPAWN_HELPER_ENV, helper);
+        if let Some([helper]) = &arm_helper {
+            command.env("GNUNET_TEST_ARM_SPAWN_HELPER", helper);
         }
         recorder.run(&mut command)?;
     }
     if stage == Stage::Embedded {
         recorder.check("noalloc", crate::checks::check_noalloc)?;
-    }
-    if let Some(source) = source {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let folder = if reference_build.is_some() {
-            "reference-daemons"
-        } else {
-            "reference"
-        };
-        let output = PathBuf::from(format!("target/{folder}/{nanos}-{}", std::process::id()));
-        if let Some(receipt) = reference_build {
-            recorder.check("external-status", || {
-                crate::external_contracts::check_external_release([])
-            })?;
-            recorder.command("python3", &daemon_reference_args(&receipt, &output))?;
-        } else {
-            let configuration_source =
-                configuration_source.ok_or("component reference has no configuration source")?;
-            for args in component_reference_args(&source, &configuration_source, &output) {
-                recorder.command("python3", &args)?;
-            }
-        }
-        writeln!(
-            io::stdout().lock(),
-            "reference report: {}/result.json",
-            output.display()
-        )?;
     }
     Ok(())
 }
@@ -620,7 +537,10 @@ mod tests {
     fn source_and_native_contracts_partition_global_policy_from_native_work() -> CheckResult<()> {
         let source = stages(Some("source"))?;
         let native = stages(Some("native"))?;
+        let mut hosted = stages(Some("native-checks"))?;
+        hosted.extend(stages(Some("test"))?);
         if source != [Stage::Format, Stage::Policy]
+            || hosted != native
             || native != [Stage::Portable, Stage::Profiles, Stage::Lint, Stage::Test]
             || native.iter().any(|stage| {
                 matches!(
@@ -710,7 +630,7 @@ mod tests {
             ("reference", Stage::Reference),
             ("daemon-reference", Stage::DaemonReference),
         ] {
-            if stages(Some(group))? != [stage] || commands(stage).is_empty() {
+            if stages(Some(group))? != [stage] {
                 return Err(format!("missing matrix group {group}").into());
             }
         }
@@ -745,7 +665,7 @@ mod tests {
                 return Err("facade native features entered portable CI".into());
             }
         }
-        for tier in ["alloc", "std"] {
+        for tier in ["portable,alloc", "portable,std"] {
             if !commands
                 .iter()
                 .any(|command| command.windows(2).any(|pair| pair == ["--features", tier]))
@@ -758,10 +678,13 @@ mod tests {
     #[test]
     fn embedded_checks_facade_and_independent_allocation_fixture() -> CheckResult<()> {
         let commands = commands(Stage::Embedded);
-        for target in crate::checks::EMBEDDED_TARGETS {
+        if !crate::checks::embedded_targets().any(|target| target == EMBEDDED_LAYOUT_TARGET) {
+            return Err("embedded layout lint target is not installed by CI".into());
+        }
+        for target in crate::checks::embedded_targets() {
             let target_jobs: Vec<_> = commands
                 .iter()
-                .filter(|command| command.contains(target))
+                .filter(|command| command[1] == "check" && command.contains(&target))
                 .collect();
             if target_jobs.len() != 2
                 || target_jobs.iter().any(|command| {
@@ -780,119 +703,15 @@ mod tests {
                 return Err(format!("missing facade or allocation fixture: {target}").into());
             }
         }
-        Ok(())
-    }
-    #[test]
-    fn reference_requires_source_and_uses_the_actual_official_cli() -> CheckResult<()> {
-        for variable in ["GNUNET_REFERENCE_SOURCE", "GNUNET_CONFIG_REFERENCE_SOURCE"] {
-            for value in [None, Some(OsString::new())] {
-                let Err(error) = reference_source(variable, value) else {
-                    return Err("reference ran without a reference tree".into());
-                };
-                if !error.to_string().contains(variable) {
-                    return Err("missing source error lost the required input name".into());
-                }
+        for package in ["gnunet-tcp-communicator-core", "gnunet-setu"] {
+            if !commands.iter().any(|command| {
+                command.starts_with(&["cargo", "clippy"])
+                    && command.windows(2).any(|pair| pair == ["-p", package])
+                    && command.contains(&EMBEDDED_LAYOUT_TARGET)
+                    && command.contains(&"--no-default-features")
+            }) {
+                return Err(format!("missing 32-bit lint coverage: {package}").into());
             }
-        }
-        let build = commands(Stage::Reference);
-        if !build[0].contains(&"gnunet-cli") || !build[0].contains(&"--bin") {
-            return Err("reference CLI is not built".into());
-        }
-        let argv = reference_args(
-            Path::new("/reference checkout"),
-            Path::new("target/reference/run"),
-        );
-        if argv.len() != 7
-            || argv[2] != "/reference checkout"
-            || argv[4] != "target/debug/gnunet-cli"
-            || argv[6] != "target/reference/run"
-        {
-            return Err("reference argv did not preserve exact paths".into());
-        }
-        Ok(())
-    }
-    #[test]
-    fn component_reference_routes_each_oracle_to_its_selected_source() -> CheckResult<()> {
-        let source = Path::new("/baseline reference");
-        let configuration_source = Path::new("/configuration reference");
-        let output = Path::new("target/reference run");
-        let commands = component_reference_args(source, configuration_source, output);
-        if commands.len() != 3 || commands[0] != reference_args(source, output) {
-            return Err("component reference lost its baseline protocol comparison".into());
-        }
-        for (args, script, source, directory) in [
-            (
-                &commands[1],
-                "adapters/config-std/tests/upstream_oracle.py",
-                configuration_source,
-                "configuration",
-            ),
-            (
-                &commands[2],
-                "adapters/statistics-store/tests/upstream_oracle.py",
-                source,
-                "statistics-store",
-            ),
-        ] {
-            if args.len() != 5
-                || args[0] != script
-                || args[1] != "--source"
-                || args[2] != source.as_os_str()
-                || args[3] != "--output"
-                || args[4] != output.join(directory).as_os_str()
-            {
-                return Err("component oracle source or output path was mixed or split".into());
-            }
-        }
-        Ok(())
-    }
-    #[test]
-    fn daemon_reference_builds_each_rust_participant_and_preserves_receipt_path() -> CheckResult<()>
-    {
-        let build = commands(Stage::DaemonReference);
-        let binaries: Vec<_> = build[0]
-            .windows(2)
-            .filter(|args| args[0] == "--bin")
-            .map(|args| args[1])
-            .collect();
-        if binaries
-            != [
-                "gnunet-cli",
-                "gnunet-statistics",
-                "gnunet-service-statistics",
-            ]
-            || !build[0].contains(&"--locked")
-            || !build[0].contains(&"--no-default-features")
-            || !build[0]
-                .windows(2)
-                .any(|args| args == ["--features", "gnunet-cli/statistics"])
-            || !build[0]
-                .windows(2)
-                .any(|args| args == ["--target-dir", DAEMON_BUILD_TARGET])
-        {
-            return Err("daemon reference is missing a production participant".into());
-        }
-        let args = daemon_reference_args(
-            Path::new("/reference build/result.json"),
-            Path::new("target/daemon proof"),
-        );
-        if !args.iter().map(OsString::as_os_str).eq([
-            "tools/reference/statistics_daemons.py",
-            "--reference",
-            "/reference build/result.json",
-            "--rust-client",
-            "target/daemon-reference-build/debug/gnunet-cli",
-            "--rust-statistics",
-            "target/daemon-reference-build/debug/gnunet-statistics",
-            "--rust-service",
-            "target/daemon-reference-build/debug/gnunet-service-statistics",
-            "--output",
-            "target/daemon proof",
-        ]
-        .into_iter()
-        .map(std::ffi::OsStr::new))
-        {
-            return Err("daemon reference argv changed a participant or split a path".into());
         }
         Ok(())
     }

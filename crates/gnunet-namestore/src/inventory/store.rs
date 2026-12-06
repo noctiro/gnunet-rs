@@ -1,7 +1,7 @@
 //! Prepare one immutable STORE after-image and its original notifications.
 
 use super::{
-    ChangeKind, Core, Decision, Delta, LabelScratch, OwnedRecords, Reply, Row, Shared, SharedLabel,
+    Core, Decision, Delta, LabelScratch, Mutation, OwnedRecords, Reply, Row, Shared, SharedLabel,
     blank, copy, decode_records, grow,
     image::{ImageRows, Relocation, RowIndex, slots},
 };
@@ -71,8 +71,20 @@ impl Core {
                 code = Code::RECORD_NOT_FOUND;
                 break;
             }
-            let expiry = previous_records
-                .map_or(Ok(0), |records| workspace.public_expiry(name, records, now))?;
+            let expiry = previous_records.map_or(Ok(0), |records| {
+                workspace.previous_floor(name, records, now)
+            })?;
+            let withdrawal = if at.is_some() {
+                previous.and_then(Row::withdrawal)
+            } else {
+                previous
+                    .zip(previous_records)
+                    .map(|(row, records)| {
+                        policy::private_horizon(name, records, row.withdrawal, now)
+                    })
+                    .transpose()?
+                    .flatten()
+            };
             let prepared = match workspace.prepare(
                 name,
                 set.records.records(),
@@ -93,7 +105,7 @@ impl Core {
                 (None, Some(row)) => row.label.clone(),
                 (None, None) => Shared::new(copy(name)?),
             };
-            let after = if prepared.records().is_empty() {
+            let after = if prepared.records().is_empty() && withdrawal.is_none() {
                 None
             } else {
                 if prepared.records().len() > self.limits.records_per_set {
@@ -107,6 +119,7 @@ impl Core {
                     records: OwnedRecords::serialize(prepared.records(), self.limits.record_bytes)?,
                     hint: None,
                     serial,
+                    withdrawal,
                 })
             };
             match (previous.is_some(), after.is_some()) {
@@ -136,24 +149,18 @@ impl Core {
             return Err(Error::Capacity);
         }
         let (rows, deltas) = settle(current, edits, row_count, zones)?;
-        self.plan(
-            rows,
-            deltas,
-            ChangeKind::Store,
-            Reply::Generic { code },
-            next,
-            leases,
-        )
+        self.plan(rows, deltas, Mutation::Store(code), next, leases)
+            .map(Decision::Prepared)
     }
 }
 
-struct Edit {
-    label: SharedLabel,
-    before: Option<RowIndex>,
-    after: Option<Row>,
+pub(super) struct Edit {
+    pub(super) label: SharedLabel,
+    pub(super) before: Option<RowIndex>,
+    pub(super) after: Option<Row>,
 }
 
-fn settle(
+pub(super) fn settle(
     current: &ImageRows,
     mut edits: Vec<Edit>,
     row_count: usize,
@@ -231,7 +238,7 @@ struct RecordScratch<'wire> {
 }
 
 impl<'wire> RecordScratch<'wire> {
-    fn public_expiry(
+    fn previous_floor(
         &mut self,
         label: &[u8],
         records: RecordSet<'_>,

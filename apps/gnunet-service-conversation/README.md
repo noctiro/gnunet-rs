@@ -7,11 +7,8 @@ remain distinct.
 
 ## Startup and configuration
 
-The shared [native SERVICE driver](../../adapters/program-std/README.md#service-startup)
-provides standard options, selected diagnostics, configured identity, listeners,
-original parent control and stop subscriptions. Unix uses privilege changes and
-fork detachment; Windows verifies the process token and uses native activation,
-managed console detachment or qualified standalone re-exec.
+See [SERVICE startup](../../adapters/program-std/README.md#service-startup)
+for shared command options and native process setup.
 
 `[conversation]` selects the official listener and service options. Missing Unix
 credential settings default to UID=NO/GID=YES on Unix and NO/NO on Windows.

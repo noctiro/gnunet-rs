@@ -1,5 +1,9 @@
 /target/
 /tests/embedded/noalloc/target/
+/platform/apple/.build/
+/platform/apple/.swiftpm/
+/platform/apple/gns-client/.build/
+/platform/apple/gns-client/.swiftpm/
 __pycache__/
 *.py[cod]
 .DS_Store

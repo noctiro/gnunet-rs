@@ -10,7 +10,7 @@ use gnunet_program_host::{
     reporting::Reporter,
     shared_clock::SharedClock,
 };
-use std::{cell::Cell, error::Error, ffi::OsString, io, rc::Rc, sync::Arc};
+use std::{cell::Cell, error::Error, ffi::OsString, rc::Rc, sync::Arc};
 type Failure = Box<dyn Error>;
 const SERVICE: &[u8] = b"statistics";
 struct Request {
@@ -110,10 +110,7 @@ fn run_program(
         options,
         argv,
         &environment,
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     )?;
     let prepared = match prepared {
         Preparation::Ready(p) => *p,
@@ -229,7 +226,7 @@ fn grouped_request(
 fn run_selected(
     kind: InvocationKind,
     prepared: program::Prepared,
-    inherited: crate::foreground::Inherited,
+    inherited: gnunet_service_startup::ClientStartup,
     clock: SharedClock,
     reports: Reporter,
 ) -> Result<driver::Report, Failure> {
@@ -252,8 +249,12 @@ fn run_selected(
         | Operation::Testbed(_, finite::Action::Set { .. }) => (65535, 16),
     };
     validate_names(&selector, capacity, prefix)?;
+    #[cfg(unix)]
     if let Some(notice) = inherited.notice {
-        reports.warning("statistics.parent", format_args!("{notice}"));
+        reports.warning(
+            "statistics.parent",
+            format_args!("parent control declaration: {notice:?}"),
+        );
     }
     if reports.failed() {
         return Err(reports.take_error().map_or_else(

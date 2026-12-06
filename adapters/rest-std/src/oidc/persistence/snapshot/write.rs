@@ -91,7 +91,7 @@ impl Image {
         out.write_all(&self.next.to_be_bytes())?;
         out.write_all(&self.now.to_be_bytes())?;
         out.write_all(&self.wall.to_be_bytes())?;
-        blob(out, &self.issuer.origin)?;
+        blob(out, self.issuer.url.original())?;
         blob(out, &self.issuer.login_ui)?;
         blob(
             out,

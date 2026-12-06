@@ -29,10 +29,6 @@ fn track<'c>(
 }
 
 #[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert bounded handoff and notification identities using real signed history"
-)]
 async fn retained_room_reopens_and_replays_through_live_backpressure() -> Result<(), Failure> {
     let directory = crate::test_support::Directory::new()?;
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
@@ -55,10 +51,8 @@ async fn retained_room_reopens_and_replays_through_live_backpressure() -> Result
     };
     let mut server = Server::<_, 1>::new(
         &mut core_instance,
-        &mut cadet_instance,
+        crate::server::CadetStorage::new(&mut cadet_instance, &mut ports, &mut channels),
         &mut pils_instance,
-        &mut ports,
-        &mut channels,
         core::Limits::default(),
         limits,
         Ports {

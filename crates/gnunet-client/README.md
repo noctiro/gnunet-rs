@@ -1,15 +1,17 @@
 # Official STATISTICS clients
 
-The low-level `statistics` module provides checked official message codecs,
-GET sessions and connection-local WATCH ownership. The `statistics_handle`
-module adds the long-lived queued service handle corresponding to the eight
-public operations in GNUnet v0.29.1 `gnunet_statistics_service.h`.
+The `statistics` module provides GET sessions and connection-local WATCH
+ownership. It exposes the [shared STATISTICS codec](../gnunet-wire/src/official/statistics.rs)
+used by both the client and service. The `statistics_handle` module implements
+the long-lived service handle from GNUnet v0.29.1 `gnunet_statistics_service.h`.
 
 ## Public interface
 
-The core is `no_std`, forbids unsafe code and performs no allocation or I/O. `StatisticsHandle<A, N, W, WW, T>` bounds action slots, owned name bytes, live
-logical watches, lifetime wire WIDs in one connection, and original GET lifetime
-reservations. The creating subsystem is owned; GET/WATCH selectors are copied. Only the host adapter resolves configuration, supplies time and drives sockets.
+The core is `no_std` and performs no I/O. `StatisticsHandle<A, N, W, WW, T>`
+bounds action slots, owned name bytes, live logical watches, lifetime wire WIDs
+in one connection, and GET reservations. The default storage is inline. Hosted
+owners can select `HeapNames` and set an outbound frame budget at construction.
+The host adapter resolves configuration, supplies time and drives sockets.
 
 `new(subsystem, enabled)` is lazy and returns None for disabled statistics. `set` and `update` report Queued/Coalesced/Noop, never remote execution. Pending
 setters with identical case-sensitive names coalesce across intervening GETs. Absolute sets replace; signed updates add with unsigned wrapping or clamp an
@@ -32,9 +34,11 @@ stream state from callback authority.
 copies can still consume a connection WID, but those WIDs map to tombstones. A new virtual connection discards stale queued registration copies and appends
 live subscriptions in original registration order after pending non-watch
 work. Fresh wire WIDs map to logical IDs independently of cancelled holes or
-reused slots. Names for watch callbacks come from original registration via
-`watch_selector`, not from untrusted notification bytes. WATCH_VALUE's raw flags
-and reserved field remain available; persistence follows the service's bit 2.
+reused slots. Watch callback names come from the original registration.
+Inline owners use `watch_selector` with caller scratch; hosted owners can use
+`retain_watch_names` to keep the existing name bytes alive during a callback.
+WATCH_VALUE's raw flags and reserved field remain available; persistence
+follows the service's bit 2.
 
 The host boundary owns at most two immutable envelopes. `next_request` encodes
 and admits only after the host preflights its buffer/queue. A first partial or
@@ -70,20 +74,11 @@ negation of INT64_MIN is undefined. The Rust owner preserves official
 frames and intended logical ownership without copying memory/identity bugs. The per-connection WID correction and premature/late confirmation rejection are
 explicitly documented behavioral safety differences, not a private protocol.
 
-## Checks and examples
+## Reference check
 
-Tests cover callbacks/cancellation, stream tombstones, coalescing, wrapping,
-logical/wire watch IDs, reconnect capacity reservation, terminal capacity,
-zero/partial/full MQ writes, generation/epoch exhaustion, backoff, destruction
-and historical mutation ambiguity. The deterministic C oracle executes original
-create/set/update/get/get_cancel/queue code with a controlled busy MQ seam under
-two compiler profiles. Its 17 rows are compared with a Rust owner trace. That evidence covers pending-action behavior; it does not certify all callback,
-watch, reconnect or complete daemon cases. Normal C library/service tests belong
-to the host interoperability harness and the complete API capability ledger.
+The handle oracle compares the original C pending-action logic with the Rust
+owner. Use the [reference test guide](../../tests/README.md) for daemon runs.
 
 ```sh
-cargo test -p gnunet-client --locked
-cargo clippy -p gnunet-client --all-targets --locked -- -D warnings
-cargo check -p gnunet-client --target thumbv6m-none-eabi --locked
 python3 crates/gnunet-client/tests/handle_c_oracle.py --source /path/to/pinned/gnunet --output /new/evidence/directory
 ```

@@ -1,0 +1,17 @@
+[package]
+name = "gnunet-transport-certificate-creation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gnunet-certificate-host = { workspace = true, features = ["files"] }
+
+[dev-dependencies]
+gnunet-test-fixtures.workspace = true
+p256 = { workspace = true, features = ["pem", "std"] }
+x509-parser.workspace = true
+
+[lints]
+workspace = true

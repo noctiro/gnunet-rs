@@ -41,9 +41,7 @@ impl Arguments {
         }
         let number = |key: &[u8], default: usize| -> Result<usize, Failure> {
             let value = config
-                .get(b"directory-rust", key)
-                .map(|_| config.get_number(b"directory-rust", key))
-                .transpose()?
+                .get_optional_number(b"directory-rust", key)?
                 .unwrap_or(u64::try_from(default)?);
             Ok(usize::try_from(value)?)
         };
@@ -82,9 +80,7 @@ impl Arguments {
         let timeout = self.timeout.get()?;
         let timeout = if timeout == 0 {
             config
-                .get(b"directory-rust", b"TOTAL_TIMEOUT")
-                .map(|_| config.get_time(b"directory-rust", b"TOTAL_TIMEOUT"))
-                .transpose()?
+                .get_optional_time(b"directory-rust", b"TOTAL_TIMEOUT")?
                 .unwrap_or(0)
         } else {
             timeout

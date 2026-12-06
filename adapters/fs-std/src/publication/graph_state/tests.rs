@@ -1,13 +1,9 @@
 //! Real local graph/Task WAL fixtures for structural binding and ordering only.
 //! STATUS bytes below are wire fixtures, not a native receipt or C acceptance.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible original-history cases assert graph/task binding and lifecycle gates"
-)]
 use super::*;
 use crate::{
     durable::store::{self, Store},
-    namespace::graph::{self, Graph, Record, TaskPrepared, TaskReceipt},
+    namespace::graph::{self, Graph, Record, RecordMetadata, TaskPrepared, TaskReceipt},
     network::BlockOptions,
     publication::{
         codec,
@@ -165,7 +161,7 @@ fn prepared(graph: &mut Graph, store: &Store, state: &TaskState) -> TestResult<T
             identifier,
             update,
             uri: Uri::parse(target_uri, gnunet_fs::Limits::default())?,
-            metadata: metadata.as_deref(),
+            metadata: metadata.as_deref().map(RecordMetadata::Encoded),
         },
     )?)
 }

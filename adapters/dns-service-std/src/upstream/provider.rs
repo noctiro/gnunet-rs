@@ -1,11 +1,11 @@
 //! Native fixed-peer UDP caches under the unchanged heap DNSSTUB owner.
 use super::{Event, Flow, HostError, ProviderUpstreamLimits, UpstreamRetirement};
 use crate::{UPSTREAM_SOCKETS, core};
+use gnunet_apple_dns_proxy::{Connection, provider::Session};
 use gnunet_dnsstub::{
     Action, AttemptId, Family, HeapDnsStub, RequestId, ServerId, SocketId, Stopped,
 };
 use gnunet_dnsstub_host::resolve_vacant_with_system_entropy;
-use gnunet_native::dns_proxy::{Connection, provider::Session};
 use gnunet_types::{Error, MonoInstant};
 use std::{io, net::SocketAddr, pin::Pin};
 use tokio::time::{Instant, Sleep};

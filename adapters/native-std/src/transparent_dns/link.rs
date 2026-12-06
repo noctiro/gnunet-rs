@@ -1,6 +1,6 @@
 //! Bounded kernel-origin route-link notifications without policy mutation.
 use super::NetworkNamespace;
-use crate::linux_netlink::{Header, Socket, aligned};
+use crate::linux_netlink::{Header, Protocol, Socket, aligned};
 use std::{
     ffi::CStr,
     fmt, io,
@@ -94,7 +94,7 @@ impl LinkQuery {
             .try_reserve_exact(EVENT_BUFFER_BYTES)
             .map_err(io::Error::other)?;
         buffer.resize(EVENT_BUFFER_BYTES, 0);
-        let socket = Socket::open(libc::NETLINK_ROUTE)?;
+        let socket = Socket::open(Protocol::Route)?;
         let namespace = NetworkNamespace::observe(socket.as_fd())?;
         Ok(Self {
             socket,
@@ -176,7 +176,7 @@ impl LinkQuery {
         if deadline <= now {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let sequence = self.advance_sequence(|| Socket::open(libc::NETLINK_ROUTE))?;
+        let sequence = self.advance_sequence(|| Socket::open(Protocol::Route))?;
         let header = Header {
             length: length as u32,
             kind: libc::RTM_GETLINK,
@@ -586,7 +586,7 @@ mod tests {
         if last != u32::MAX || query.socket.port() != original_port {
             return Err(invalid("query socket changed before sequence exhaustion"));
         }
-        let first = query.advance_sequence(|| Socket::open(libc::NETLINK_ROUTE))?;
+        let first = query.advance_sequence(|| Socket::open(Protocol::Route))?;
         if first != 1
             || query.socket.port() == original_port
             || query.namespace() != original_namespace
@@ -659,10 +659,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert bounded parser outcomes without opening any native socket"
-    )]
     fn complete_link_batches_preserve_actual_indices_and_reported_role() -> io::Result<()> {
         let mut bytes = packet(libc::RTM_NEWLINK, 7, LinkRole::Loopback)?;
         bytes.extend_from_slice(&packet(libc::RTM_DELLINK, 9, LinkRole::Network)?);
@@ -684,10 +680,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert the exact native notification and validate fixture construction"
-    )]
     fn original_name_is_preserved_and_must_have_one_valid_extent() -> io::Result<()> {
         let name = c"renamed";
         let add_name = |bytes: &mut Vec<u8>, payload: &[u8]| -> io::Result<()> {
@@ -774,10 +766,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert malformed/truncated/overrun records fail before claiming link observations"
-    )]
     fn incomplete_and_overrun_records_fail_closed() -> io::Result<()> {
         let valid = packet(libc::RTM_NEWLINK, 7, LinkRole::Network)?;
         let missing_index = packet(libc::RTM_DELLINK, 0, LinkRole::Network)?;

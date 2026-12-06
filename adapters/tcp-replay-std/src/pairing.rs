@@ -1,6 +1,6 @@
 //! V2 public frontier format and the actual bootstrap durability barrier. This
 //! parses only explicitly selected Rust public state, never any private key.
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_native::{
     DirectorySync,
     filesystem::{

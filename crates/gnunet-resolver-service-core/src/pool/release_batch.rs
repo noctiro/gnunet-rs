@@ -103,10 +103,6 @@ mod tests {
     use crate::pool::BlobSlot;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert pin and generation authority across rollback and commit"
-    )]
     fn failed_batch_restores_shared_pins_before_adjacent_final_releases() -> Result<(), Error> {
         let mut slots = [BlobSlot::EMPTY; 4];
         let mut storage = [0; 8];

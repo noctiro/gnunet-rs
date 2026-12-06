@@ -2,10 +2,10 @@
 mod indexes;
 mod state;
 
-use super::Origin;
+use super::{Origin, reply::Expected};
 use crate::{
-    Cancellation, Completion, Epoch, Kind, LocalReason, Operation, Outcome, Reply, SecretKey,
-    Submission, scope::Scope,
+    Cancellation, Completion, Epoch, Kind, LocalReason, Operation, Outcome, Reply, Submission,
+    scope::Scope,
 };
 use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::framing::{AdmissionFailure, OwnedFrame, WriteProgress};
@@ -31,8 +31,7 @@ pub(super) struct Written {
 pub(super) struct ReplyTarget<'a, 'id> {
     pub(super) operation: Operation<'id>,
     pub(super) rid: u32,
-    pub(super) kind: Kind,
-    pub(super) zone: Option<&'a SecretKey>,
+    pub(super) expected: &'a Expected,
 }
 
 pub(super) struct Operations<'id> {
@@ -101,8 +100,7 @@ impl<'id> Operations<'id> {
         Ok(ReplyTarget {
             operation: Self::token(self.scope, slot, state.serial),
             rid: state.rid,
-            kind: state.kind,
-            zone: state.expected_zone(self.epoch_serial(epoch)?)?,
+            expected: state.expected(self.epoch_serial(epoch)?)?,
         })
     }
 
@@ -117,8 +115,7 @@ impl<'id> Operations<'id> {
     pub(super) fn insert(
         &mut self,
         rid: u32,
-        kind: Kind,
-        zone: Option<SecretKey>,
+        expected: Expected,
         frame: OwnedFrame,
         deadline: OperationDeadline,
     ) -> Result<Operation<'id>, Fault> {
@@ -144,11 +141,11 @@ impl<'id> Operations<'id> {
         entry.insert(State {
             serial: operation.serial,
             rid,
-            kind,
+            kind: expected.kind(),
             len,
             phase: Phase::Active {
                 send: Send::Pending(frame),
-                zone,
+                expected,
                 deadline: Some(deadline),
             },
         });

@@ -32,7 +32,7 @@ impl Communicator<'_> {
             return Err(Error::Closed.into());
         }
         let report = Retirement {
-            peer: self.configuration.local,
+            peer: self.local,
             incoming: self.peers(),
             outgoing: self.endpoints(),
             transport_generation: self.transport_generation(),
@@ -48,6 +48,7 @@ impl Communicator<'_> {
             }
         }
         self.cancel_burst();
+        self.retire_discovery_routes();
         self.clear_routes();
         self.ack = None;
         for socket in self.sockets.defaults_mut() {
@@ -56,7 +57,6 @@ impl Communicator<'_> {
         self.sockets.clear_scans();
         if let Some(state) = &mut self.discovery {
             state.pending = [None, None];
-            state.hint = None;
             for row in &mut state.rows {
                 row.packet = None;
             }
@@ -98,7 +98,7 @@ impl Communicator<'_> {
         if !journal.quiescent()? {
             return Err(Error::OutcomeUnknown.into());
         }
-        self.configuration.local = identity.peer();
+        self.local = identity.peer();
         self.identity_phase = Phase::Active;
         Ok(())
     }

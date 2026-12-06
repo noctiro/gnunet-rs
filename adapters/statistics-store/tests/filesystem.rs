@@ -1,9 +1,5 @@
 //! Real database round trips, bounded replay and publication failures.
 #![cfg(any(unix, windows))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible filesystem tests assert actual data and failure outcomes"
-)]
 
 use gnunet_native::filesystem::Directory as NativeDirectory;
 use gnunet_statistics::{Reply, Selector, Set, Statistics};

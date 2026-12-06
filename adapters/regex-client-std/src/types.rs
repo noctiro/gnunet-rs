@@ -2,7 +2,10 @@
 use crate::{Epoch, Error, Job, WriteId, ipc::SearchResult};
 use gnunet_service_runtime::framing::{Accounting, Budget, Limits as FrameLimits};
 use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::{MAX_MESSAGE_SIZE, regex::RESULT_PREFIX};
 use std::{io, time::Duration};
+
+const MAX_RESULT_PATH_ENTRIES: usize = (MAX_MESSAGE_SIZE - RESULT_PREFIX) / size_of::<[u8; 32]>();
 /// Independent logical deadlines in the endpoint's original clock domain.
 #[derive(Clone, Copy, Debug)]
 pub struct Deadlines {
@@ -81,10 +84,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             retirement_grace_micros: 5_000_000,
-            path_entries: 2046,
+            path_entries: MAX_RESULT_PATH_ENTRIES,
         }
     }
 }
@@ -103,9 +106,9 @@ impl Limits {
     }
     pub(crate) fn validate(self) -> Result<(), ProtocolError> {
         self.framing().validate()?;
-        if self.frame_bytes < crate::ipc::RESULT_PREFIX
+        if self.frame_bytes < RESULT_PREFIX
             || self.retirement_grace_micros == 0
-            || self.path_entries > (65535 - crate::ipc::RESULT_PREFIX) / 32
+            || self.path_entries > MAX_RESULT_PATH_ENTRIES
         {
             return Err(ProtocolError::Capacity);
         }
@@ -267,32 +270,4 @@ pub struct ResultView<'buf, 'id> {
     pub observed_at: u64,
     /// Actual official peer and GET/PUT paths.
     pub result: SearchResult<'buf>,
-}
-/// One owned combined path allocation, preserving the original source identity.
-#[derive(Debug)]
-pub struct OwnedResult<'id> {
-    pub(crate) job: Job<'id>,
-    pub(crate) epoch: Epoch<'id>,
-    pub(crate) ordinal: u64,
-    pub(crate) observed_at: u64,
-    pub(crate) peer: [u8; 32],
-    pub(crate) path: Vec<[u8; 32]>,
-    pub(crate) get_len: usize,
-}
-impl<'id> OwnedResult<'id> {
-    /// Borrow exact original bytes/identities after one explicit ownership copy.
-    #[must_use]
-    pub fn view(&self) -> ResultView<'_, 'id> {
-        ResultView {
-            job: self.job,
-            epoch: self.epoch,
-            ordinal: self.ordinal,
-            observed_at: self.observed_at,
-            result: SearchResult {
-                peer: self.peer,
-                get_path: &self.path[..self.get_len],
-                put_path: &self.path[self.get_len..],
-            },
-        }
-    }
 }

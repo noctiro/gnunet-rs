@@ -1,7 +1,7 @@
 //! Pinned GNUnet DISK_glob semantics, not a POSIX shell glob implementation.
 #[cfg(not(windows))]
 use crate::bytes_path;
-use crate::diagnostic::{Argument as A, BorrowedObserver, Diagnostic, Level, Site};
+use crate::diagnostic::{Argument as A, BorrowedObserver, Diagnostic, Level, Site, Syscall};
 use crate::{Configuration, Error, io_error, path_bytes};
 use std::{
     fs,
@@ -138,20 +138,7 @@ pub(crate) fn matching_files(
         },
     );
     let entries = fs::read_dir(&directory).map_err(|error| {
-        cfg.syscall(
-            observer,
-            Some(b"util-disk"),
-            Site {
-                id: "config.disk.opendir",
-                file: b"disk.c",
-                function: b"GNUNET_DISK_directory_scan",
-                line: 906,
-            },
-            Level::WARNING,
-            b"opendir",
-            &directory,
-            &error,
-        );
+        cfg.syscall(observer, Syscall::OPEN_DIRECTORY, &directory, &error);
         io_error(&directory, error)
     })?;
     let mut paths = Vec::new();

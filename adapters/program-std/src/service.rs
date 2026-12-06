@@ -1,22 +1,25 @@
 //! Pinned SERVICE command options over the existing GETOPT and logging owners.
 //! Configuration selection is shared. The optional native service driver owns
 //! process startup; embedded callers can instead compose those boundaries.
-#[cfg(feature = "service-runtime")]
+#[cfg(feature = "service-ready")]
 mod acknowledgement;
 #[cfg(feature = "service-runtime")]
 pub mod native;
+#[cfg(all(windows, feature = "service-ready"))]
+mod startup_failure;
 use crate::{
-    config_observer,
     getopt::Options,
     helpers::{self, Filename, Target},
     logging::{Logger, Stamp},
     policy::{CallSite, Level},
-    program::{Environment, Failure},
+    program::{Environment, Failure, PreparationIo},
     shared_clock::SharedClock,
 };
-#[cfg(feature = "service-runtime")]
+#[cfg(feature = "service-ready")]
 pub use acknowledgement::acknowledge_ready;
 use gnunet_config::{Configuration, Environment as _, ProcessEnvironment, ProjectData};
+#[cfg(all(windows, feature = "service-ready"))]
+pub use startup_failure::{finish_startup, notify_startup_failure};
 use std::{
     ffi::OsString,
     fmt,
@@ -54,22 +57,61 @@ pub enum Preparation {
     },
 }
 
-/// Load the explicit SERVICE file or the optional XDG/user entrypoint, then the
-/// installed defaults. SERVICE does not use PROGRAM's `/etc` entrypoint search.
-/// Call after the daemon fork and before applying the configured identity.
+/// SERVICE configuration discovery or loading failed before startup.
+#[derive(Debug)]
+pub struct LoadConfigurationError {
+    entrypoint: Option<PathBuf>,
+    cause: gnunet_config::Error,
+}
+
+impl fmt::Display for LoadConfigurationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("could not load service configuration")?;
+        if let Some(path) = &self.entrypoint {
+            write!(f, " `{}`", path.display())?;
+        }
+        write!(f, ": {}", self.cause)
+    }
+}
+
+impl std::error::Error for LoadConfigurationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// Load installed defaults followed by the explicit SERVICE file or optional
+/// XDG/user entrypoint. SERVICE does not search PROGRAM's `/etc` paths.
+/// Load before applying the configured identity.
 pub fn load_configuration(
     project: Arc<ProjectData>,
     selected: Option<&Path>,
-) -> Result<Configuration, Failure> {
-    let mut config = Configuration::create(project.clone(), Default::default())?;
+) -> Result<Configuration, LoadConfigurationError> {
+    let failure = |entrypoint: Option<&Path>, cause| LoadConfigurationError {
+        entrypoint: entrypoint.map(Path::to_path_buf),
+        cause,
+    };
+    let mut config = Configuration::create(project, Default::default())
+        .map_err(|cause| failure(selected, cause))?;
+    let default_path;
     let path = match selected {
         Some(path) => {
-            if !std::fs::metadata(path)?.is_file() {
-                return Err(gnunet_config::Error::InvalidInput.into());
+            let metadata = std::fs::metadata(path).map_err(|error| {
+                failure(
+                    Some(path),
+                    gnunet_config::Error::Io {
+                        path: path.into(),
+                        error,
+                    },
+                )
+            })?;
+            if !metadata.is_file() {
+                return Err(failure(Some(path), gnunet_config::Error::InvalidInput));
             }
-            Some(path.to_path_buf())
+            Some(path)
         }
         None => {
+            let project = config.project_data();
             let raw = match ProcessEnvironment.variable(b"XDG_CONFIG_HOME") {
                 Some(mut base) => {
                     base.push(b'/');
@@ -79,37 +121,33 @@ pub fn load_configuration(
                 None => project.user_config_file.clone(),
             };
             match config.expand_filename(&raw, &ProcessEnvironment) {
-                Ok(path) => path.is_file().then_some(path),
+                Ok(path) => {
+                    default_path = path;
+                    default_path.is_file().then_some(default_path.as_path())
+                }
                 // An unexpandable home candidate is absent. SERVICE still loads
                 // its installed defaults, without trying PROGRAM's /etc files.
                 Err(gnunet_config::Error::Missing) => None,
-                Err(error) => return Err(error.into()),
+                Err(cause) => return Err(failure(None, cause)),
             }
         }
     };
-    config.load(path.as_deref())?;
+    config.load(path).map_err(|cause| failure(path, cause))?;
     Ok(config)
 }
 
 /// Exact active SERVICE option table: c,d,h,L,l,v. In particular -v is version;
 /// SERVICE does not register the separately available -V/--verbose helper.
 /// GNUNET_ARGS is a PROGRAM wrapper feature and is not appended by SERVICE.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Explicit parser/output/logger/clock owners preserve original SERVICE startup effects"
-)]
 pub fn prepare(
     service: &[u8],
     project: &ProjectData,
     arguments: impl IntoIterator<Item = OsString>,
     environment: &Environment,
-    logger: &mut Logger<'_>,
-    clock: &SharedClock,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+    mut io: PreparationIo<'_, '_, impl Write, impl Write>,
 ) -> Result<Preparation, Failure> {
-    logger.bind_clock(clock.clone());
-    logger.bind_installed_translations(project)?;
+    io.bind_clock();
+    io.logger.bind_installed_translations(project)?;
     let config = Target::new(Filename {
         path: None,
         error: None,
@@ -132,24 +170,19 @@ pub fn prepare(
     options.add(helpers::loglevel(loglevel.clone()));
     options.add(helpers::logfile(logfile.clone()));
     options.add(helpers::version(&project.version));
-    let translations = logger.translations();
-    let mut parsed = config_observer::operation(logger, clock, stderr, |observer| {
-        Ok::<_, std::convert::Infallible>(options.run_translated_observed(
-            service,
-            arguments,
-            environment.posixly_correct,
-            translations,
-            Some(observer),
-        ))
-    })?
-    .unwrap_or_else(|never| match never {});
-    stdout.write_all(&parsed.output.stdout)?;
-    stdout.flush()?;
-    stderr.write_all(&parsed.output.stderr)?;
-    stderr.flush()?;
-    if let Some(error) = parsed.output.failure.take() {
-        return Err(error.into());
-    }
+    let translations = io.logger.translations();
+    let mut parsed = io
+        .observe(|observer| {
+            Ok::<_, std::convert::Infallible>(options.run_translated_observed(
+                service,
+                arguments,
+                environment.posixly_correct,
+                translations,
+                Some(observer),
+            ))
+        })?
+        .unwrap_or_else(|never| match never {});
+    io.emit_options(&mut parsed.output)?;
     if parsed.code <= 0 {
         return Ok(Preparation::Stopped {
             successful: parsed.code == 0,
@@ -157,7 +190,7 @@ pub fn prepare(
     }
     let loglevel = loglevel.get()?;
     let logfile = logfile.get()?;
-    logger.setup_routed(
+    io.logger.setup_routed(
         service,
         loglevel.as_deref(),
         logfile
@@ -167,7 +200,7 @@ pub fn prepare(
             .as_deref(),
         &environment.logging,
         &Stamp::setup_now()?,
-        stderr,
+        &mut io.stderr,
     )?;
     Ok(Preparation::Ready(Selected {
         config: config.get()?.path,
@@ -254,10 +287,4 @@ pub fn retain_diagnostic<T>(
 }
 
 #[cfg(all(windows, feature = "service-runtime"))]
-mod windows;
-#[cfg(all(windows, feature = "service-runtime"))]
-pub use windows::DetachCause;
-#[cfg(all(windows, feature = "service-runtime"))]
-pub use windows::DetachFailure;
-#[cfg(all(windows, feature = "service-runtime"))]
-pub use windows::detach;
+pub use gnunet_windows_service_supervisor::{DetachCause, DetachFailure, detach};

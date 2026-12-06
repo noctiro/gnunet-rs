@@ -1,9 +1,5 @@
 //! One actual native IPC ownership model. The explicitly controlled CADET actor
 //! supplies official service IPC credits/metadata; this is not C/underlay interop.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "One focused actual socket model checks original bind/channel/processing/retirement frames"
-)]
 use gnunet_cadet_host as cadet;
 use gnunet_service_runtime::{
     credentials::UnixAccess,
@@ -12,7 +8,7 @@ use gnunet_service_runtime::{
 };
 use gnunet_setu::{
     service::{Limits as CoreLimits, Service},
-    wire::{Abi, Element, Options, Peer, Request, Response},
+    wire::{Abi, Element, Evaluate, Options, Peer, Request, Response},
 };
 use gnunet_setu_host::server::{Event, Limits, Progress, Server};
 use gnunet_wire::official::cadet::{Request as CRequest, Response as CResponse};
@@ -89,7 +85,7 @@ fn full_channel_table_drains_before_next_open() -> Result<(), Box<dyn Error>> {
             let mut set=UnixStream::connect(&app_path).await?;
             app_send(&mut set,Request::Create,abi).await?;app_send(&mut set,Request::Add(Element{kind:11,data:b"original"}),abi).await?;
             app_send(&mut set,Request::Accept{incoming,request:1,options:Options{force_full:1,..Options::default()}},abi).await?;
-            app_send(&mut set,Request::Evaluate{request:2,peer:[8;32],app:[4;64],options:Options::default(),context:None},abi).await?;
+            app_send(&mut set,Request::Evaluate(Evaluate{request:2,peer:[8;32],app:[4;64],options:Options::default(),context:None}),abi).await?;
             strata_rx.await?;app_send(&mut set,Request::Cancel{request:1},abi).await?;drop(listener);
             opened_rx.await?;app_send(&mut set,Request::Cancel{request:2},abi).await?;drop(set);
             Ok::<_,Box<dyn Error>>(())

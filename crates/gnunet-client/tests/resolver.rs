@@ -1,8 +1,4 @@
 //! Independent layout, normal C trace and lifecycle boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify externally defined protocol and state transitions."
-)]
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use gnunet_client::{
     resolver::{self, Family, FamilyProfile, Query, Reply, Request, Response, WireId},

@@ -1,8 +1,4 @@
 //! Finite resource and old-result authority tests; no peer/socket is started.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Public owner tests compare finite resource/epoch state and callback authority."
-)]
 use gnunet_client::{
     statistics::Selector,
     statistics_handle::{

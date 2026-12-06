@@ -7,22 +7,38 @@ license.workspace = true
 
 [features]
 default = []
+kdf = ["dep:gnunet-hash", "dep:gnunet-types", "dep:zeroize"]
+exchange = ["kdf", "dep:curve25519-dalek", "dep:sha2", "dep:subtle"]
+elligator = ["exchange", "dep:crypto-bigint"]
+aead = ["dep:chacha20", "dep:cipher", "dep:gnunet-types", "dep:poly1305", "dep:subtle", "dep:zeroize"]
+gcm = ["dep:aes", "dep:cipher", "dep:ctr", "dep:ghash", "dep:gnunet-types", "dep:subtle", "dep:zeroize"]
+transcript = ["dep:gnunet-hash"]
+cake = ["aead", "kdf", "transcript"]
+tcp = ["kdf", "dep:aes", "dep:ctr"]
+udp = ["gcm", "kdf"]
+hpke = ["aead", "exchange"]
+
+[[example]]
+name = "public_points"
+required-features = ["exchange"]
 
 [dependencies]
-gnunet-crypto.workspace = true
-gnunet-types.workspace = true
-curve25519-dalek.workspace = true
-crypto-bigint.workspace = true
-sha2.workspace = true
-zeroize.workspace = true
-subtle.workspace = true
-chacha20.workspace = true
-cipher.workspace = true
-aes.workspace = true
-ctr.workspace = true
-poly1305.workspace = true
-ghash.workspace = true
-polyval.workspace = true
+aes = { workspace = true, optional = true }
+chacha20 = { workspace = true, optional = true }
+cipher = { workspace = true, optional = true }
+crypto-bigint = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+curve25519-dalek = { workspace = true, optional = true }
+ghash = { workspace = true, optional = true }
+gnunet-hash = { workspace = true, optional = true }
+gnunet-types = { workspace = true, optional = true }
+poly1305 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
 
 [lints]
 workspace = true

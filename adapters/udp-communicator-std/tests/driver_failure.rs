@@ -1,9 +1,8 @@
 //! Actual fixed-session MQ rejection and terminal draining; no C interop claim.
 #![cfg(feature = "transport")]
 mod support;
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::connection::Connection;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::Identity;
 use gnunet_udp_communicator_host::{
     driver::{Activity, Capacity, Configuration, Driver},
@@ -88,7 +87,7 @@ impl Harness {
                 bytes: 65535,
                 io_slice: 1,
             },
-            transmit: socket.profile().sender_policy(),
+            transmit: Default::default(),
         };
         let driver = Driver::new(
             Connection::from_tcp(communicator),

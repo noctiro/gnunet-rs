@@ -1,22 +1,18 @@
 //! Actual ARM and STATISTICS hosts multiplex one explicit process Resolver MQ.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Owned socket/authority invariants are actual assertions"
-)]
+use gnunet_arm_client_host::{ChildRegistry, ClientHost, Clock, LaunchLimits, LocalLauncher};
 use gnunet_arm_core::{
     FrameSlot,
     client::{Client, Inbound, OperationSlot},
     wire::ArmAbi,
 };
-use gnunet_arm_host::{ChildRegistry, ClientHost, Clock, LaunchLimits, LocalLauncher};
 use gnunet_client::{
     resolver::{Reply as WireReply, Request, encode_response},
     statistics::Selector,
     statistics_handle::GetFlow,
 };
 use gnunet_config::Configuration;
-use gnunet_ipc_unix::handle::{Event as StatisticsEvent, StatisticsHandle};
 use gnunet_resolver_broker::{FamilyProfile, LiveConfiguration, Progress, SystemClock, broker};
+use gnunet_statistics_host::handle::{Event as StatisticsEvent, StatisticsHandle};
 use gnunet_wire::official::Frame;
 use std::{
     error::Error,
@@ -194,7 +190,7 @@ fn arm_and_statistics_share_fifo_and_keep_dns_subscription_after_arm_test_succes
                 &cfg,
                 ctx.resolution_context(),
                 b"s",
-                gnunet_ipc_unix::handle::Limits {
+                gnunet_statistics_host::handle::Limits {
                     max_frame_bytes: 512,
                     write_chunk_bytes: 1,
                 },
@@ -241,7 +237,10 @@ fn arm_and_statistics_share_fifo_and_keep_dns_subscription_after_arm_test_succes
                             return Poll::Ready(
                                 result
                                     .map(|p| {
-                                        assert_ne!(p, gnunet_arm_host::Progress::WaitDeadline);
+                                        assert_ne!(
+                                            p,
+                                            gnunet_arm_client_host::Progress::WaitDeadline
+                                        );
                                     })
                                     .map_err(io::Error::other),
                             );
@@ -254,7 +253,7 @@ fn arm_and_statistics_share_fifo_and_keep_dns_subscription_after_arm_test_succes
                                     .map(|p| {
                                         assert_ne!(
                                             p,
-                                            gnunet_ipc_unix::handle::Progress::WaitDeadline
+                                            gnunet_statistics_host::handle::Progress::WaitDeadline
                                         );
                                     })
                                     .map_err(io::Error::other),

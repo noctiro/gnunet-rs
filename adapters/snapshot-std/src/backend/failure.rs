@@ -24,6 +24,20 @@ pub struct Failure {
     pub io: Option<io::Error>,
     /// Independent owned temporary cleanup failure.
     pub cleanup: Option<io::Error>,
+    retry_open: bool,
+}
+impl Failure {
+    /// Whether recovery refused transient contention before any uncertain
+    /// publication. The caller owns its retry deadline and cancellation.
+    #[must_use]
+    pub const fn can_retry_open(&self) -> bool {
+        self.retry_open && matches!(self.exposure, Exposure::NotPublished) && self.cleanup.is_none()
+    }
+
+    pub(super) fn retry_open(mut self) -> Self {
+        self.retry_open = true;
+        self
+    }
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,6 +67,7 @@ pub(super) fn failure(stage: &'static str, reason: Error, io: Option<io::Error>)
         reason,
         io,
         cleanup: None,
+        retry_open: false,
     }
 }
 pub(super) fn os(stage: &'static str, e: io::Error) -> Failure {

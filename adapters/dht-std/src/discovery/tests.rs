@@ -1,33 +1,28 @@
 use super::*;
-use gnunet_crypto::{EddsaPrivateKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaSignature};
 use gnunet_hello::{HelloBuilder, SignatureProfile};
 use gnunet_service_runtime::clock::SystemClock;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact admitted bytes and unchanged cache after refusals"
-)]
-fn url_offer_retains_the_canonical_frame_only_after_admission() -> Result<(), Error> {
+fn url_offer_queues_bounded_dials_without_publishing_a_hello() -> Result<(), Error> {
     let url = include_bytes!("../../../../crates/gnunet-hello/tests/fixtures/normal.url");
-    let message = include_bytes!("../../../../crates/gnunet-hello/tests/fixtures/normal.message");
     let limits = Limits {
-        addresses: 2,
-        address_bytes: message.len(),
+        addresses: 3,
+        try_connect: false,
         ..Limits::default()
     };
     let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
-    let source = EndpointSource::unix_with_clock("unused-peerstore".into(), Arc::clone(&clock));
     let mut monitor = ps::Instance::new();
     let mut writer = ps::Instance::new();
-    let mut discovery = Discovery::new(&mut monitor, &mut writer, source, clock, limits, false)?;
+    let mut discovery = Discovery::new(&mut monitor, &mut writer, None, clock, limits)?;
 
-    assert!(discovery.offer_url(url, 0)?);
-    assert!(!discovery.offer_url(url, 0)?);
-    let original = &discovery.records[0];
-    assert_eq!(&original.message, message);
+    discovery.offer_url(url, 0)?;
+    discovery.offer_url(url, 0)?;
+    assert!(discovery.records.is_empty());
+    assert_eq!(discovery.hints.len(), 3);
+    let original = discovery.hints.front().ok_or(Fault::NotReady)?;
     let peer = EddsaPublicKey::from_bytes(original.peer);
-    let original_bytes = original.message.as_ptr();
+    let original_uri = original.uri.clone();
 
     let mut scratch = [0; 64];
     let mut builder = HelloBuilder::new(&mut scratch, limits.hello);
@@ -55,20 +50,22 @@ fn url_offer_retains_the_canonical_frame_only_after_admission() -> Result<(), Er
         Err(Error(cause)) if matches!(*cause, crate::Cause::Protocol(Fault::Capacity))
     ));
 
-    assert_eq!(discovery.records.len(), 1);
-    let retained = &discovery.records[0];
-    assert_eq!(retained.message.as_ptr(), original_bytes);
-    assert_eq!(&retained.message, message);
-    assert!(retained.cache_pending);
-    assert!(!retained.store_pending);
+    assert_eq!(discovery.hints.len(), 3);
+    let retained = discovery.hints.pop_front().ok_or(Fault::NotReady)?;
+    assert_eq!(retained.uri, original_uri);
+    assert_eq!(retained.peer, *peer.as_bytes());
+    // Another explicit command may retry an address whose previous hint was consumed.
+    discovery.offer_url(url, 0)?;
+    assert_eq!(
+        discovery.hints.back().ok_or(Fault::NotReady)?.uri,
+        original_uri
+    );
+    assert_eq!(discovery.hints.len(), 3);
+    assert!(discovery.records.is_empty());
     Ok(())
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the cache view and candidate cursor over one verified message"
-)]
 fn cache_and_dial_share_the_original_admitted_hello() -> Result<(), Error> {
     let mut scratch = [0; 128];
     let mut builder = HelloBuilder::new(

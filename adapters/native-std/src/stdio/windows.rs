@@ -157,50 +157,75 @@ impl std::error::Error for InstallationError {
     }
 }
 
-/// Unique, non-Send/non-Sync authority to install process stderr at startup.
-/// Dropping it releases the claim, not the installed destinations.
-pub struct ProcessStderr {
+#[derive(Debug)]
+struct ProcessClaim {
     _thread: PhantomData<Rc<()>>,
+}
+impl ProcessClaim {
+    fn acquire() -> io::Result<Self> {
+        CLAIMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| io::Error::other("process standard streams already claimed"))?;
+        Ok(Self {
+            _thread: PhantomData,
+        })
+    }
+}
+impl Drop for ProcessClaim {
+    fn drop(&mut self) {
+        CLAIMED.store(false, Ordering::Release);
+    }
+}
+
+/// Exclusive startup authority to install stderr; installed routes outlive it.
+#[derive(Debug)]
+pub struct ProcessStderr {
+    _claim: ProcessClaim,
 }
 impl ProcessStderr {
     /// Claim exclusive process standard-error installation authority.
     ///
+    /// # Errors
+    /// Returns an error if this module already has an active installation claim.
+    ///
     /// # Safety
-    /// All Rust/foreign standard-stream users, standard-handle mutation and child
-    /// spawning must be quiescent during each installation. Buffered streams must
-    /// be flushed first. No cached standard handle may span an installation.
-    /// Temporary UCRT descriptors can occupy previously closed slots 0, 1 or 2;
-    /// their Win32 table values are restored before publishing the destination.
-    /// While claimed, unrelated code must not close, replace or take ownership of
-    /// stderr. Installed Win32 handles remain process-owned borrowed handles after
-    /// this capability is dropped: GetStdHandle does not transfer their ownership.
-    /// The atomic claim coordinates this module's installation APIs only, not the rest of the process.
+    /// All Rust and foreign standard-stream users, CRT descriptor and standard
+    /// handle mutations, and child spawning must be quiescent during each
+    /// installation. Flush buffered streams first. No cached standard handle may
+    /// span an installation. While claimed, other code must not close, replace or
+    /// take ownership of stderr. `GetStdHandle` returns borrowed handles.
     #[expect(
         unsafe_code,
         reason = "Only the caller can establish process-wide standard-stream quiescence and ownership exclusion"
     )]
     pub unsafe fn claim() -> io::Result<Self> {
-        CLAIMED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| io::Error::other("process stderr capability already claimed"))?;
         Ok(Self {
-            _thread: PhantomData,
+            _claim: ProcessClaim::acquire()?,
         })
     }
 
-    /// Install independent duplicates of a borrowed file for Win32 stderr and
-    /// UCRT fd2. Original-file and capability drops do not close either stream.
-    /// Win32 stderr is inheritable; private preparation handles are not. CRT byte
-    /// output uses binary mode, with no newline or character-encoding translation.
-    /// A failure reports partial state; no fallible rollback is called success.
+    /// Install independent duplicates for Win32 stderr and binary UCRT fd2.
+    /// The Win32 duplicate is inheritable; both routes survive the caller's file
+    /// and claim drops.
+    ///
+    /// # Errors
+    /// Reports the installation phase and any partial changes or recovery failure.
     pub fn install(&mut self, file: &File) -> Result<(), InstallationError> {
         install(Slot::Error, file)
     }
 }
-impl Drop for ProcessStderr {
-    fn drop(&mut self) {
-        CLAIMED.store(false, Ordering::Release);
-    }
+
+/// # Safety
+/// The caller excludes all standard stream and descriptor users during setup.
+#[expect(
+    unsafe_code,
+    reason = "Only the caller can ensure process-wide stream exclusion"
+)]
+pub(super) unsafe fn suppress_output() -> io::Result<()> {
+    let _claim = ProcessClaim::acquire()?;
+    let sink = File::options().write(true).open("NUL")?;
+    install(Slot::Output, &sink).map_err(io::Error::other)?;
+    install(Slot::Error, &sink).map_err(io::Error::other)
 }
 
 #[derive(Clone, Copy)]

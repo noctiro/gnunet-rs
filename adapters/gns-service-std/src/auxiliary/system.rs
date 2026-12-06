@@ -1,7 +1,7 @@
 //! Default-system redirection through the foreground's original Resolver broker.
 use crate::{
     Bounds, Close, Operation, Value,
-    native::{Error, Report},
+    dependencies::{Error, Report},
 };
 use gnunet_gns::{Origin, Record, RecordFlags, RecordType};
 use gnunet_resolver_broker::{self as broker, Completion, Family, Reply};

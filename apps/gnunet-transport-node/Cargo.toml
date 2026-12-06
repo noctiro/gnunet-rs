@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [dependencies]
-gnunet-transport-runtime.workspace = true
+gnunet-transport-peerstore-runtime = { workspace = true, features = ["local-key"] }
 gnunet-service-startup.workspace = true
 gnunet-service-runtime.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }

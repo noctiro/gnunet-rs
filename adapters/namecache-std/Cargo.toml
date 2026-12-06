@@ -5,17 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+postgres = ["dep:gnunet-postgres-host", "dep:tokio-postgres"]
+sqlite = ["dep:gnunet-sqlite-host", "dep:rusqlite"]
+
 [dependencies]
 gnunet-namecache = { workspace = true, features = ["alloc", "shared-frame"] }
 gnunet-native.workspace = true
+gnunet-postgres-host = { workspace = true, optional = true }
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime.workspace = true
+gnunet-sqlite-host = { workspace = true, optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
+rusqlite = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "sync"] }
 
 [lints]
 workspace = true

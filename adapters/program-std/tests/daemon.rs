@@ -4,7 +4,7 @@ use gnunet_config::{Configuration, ProjectData};
 use gnunet_program_host::{
     daemon::{self, Registry},
     logging::Logger,
-    program::{Defaults, Environment, Failure},
+    program::{Defaults, Environment, Failure, PreparationIo},
     runtime::Scope,
     shared_clock::SharedClock,
 };
@@ -34,20 +34,13 @@ fn prepare(
         [OsString::from("owned")],
         Defaults::Explicit(None),
         &env(),
-        &mut logger,
-        clock,
-        &mut out,
-        &mut err,
+        PreparationIo::new(&mut logger, clock, &mut out, &mut err),
     )? {
         daemon::Preparation::Ready(ready) => Ok(*ready),
         daemon::Preparation::Stopped(_) => Err(gnunet_types::Error::Conflict.into()),
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Source newest-first order must survive repeated runs while actual closure state persists"
-)]
 fn newest_first_repeated_launch_and_original_nullable_configuration_are_preserved()
 -> Result<(), Failure> {
     let rt = runtime()?;
@@ -82,10 +75,6 @@ fn newest_first_repeated_launch_and_original_nullable_configuration_are_preserve
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "A bounded scheduler must reject the whole registry batch, never silently start a prefix"
-)]
 fn launch_capacity_is_atomic_and_no_daemon_callback_runs_after_failed_registration()
 -> Result<(), Failure> {
     let rt = runtime()?;
@@ -124,10 +113,6 @@ impl daemon::ServiceMain for Service {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Monolith must call the actual supplied service port before enqueueing registered daemon tasks"
-)]
 fn monolith_invokes_service_registration_then_source_daemon_queue() -> Result<(), Failure> {
     let rt = runtime()?;
     let clock = SharedClock::native(1)?;
@@ -153,10 +138,6 @@ fn monolith_invokes_service_registration_then_source_daemon_queue() -> Result<()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Internal source callsites retain their first cache even when later log_setup changes threshold"
-)]
 fn source_helper_log_sites_cache_first_enablement_across_setup_calls() -> Result<(), Failure> {
     use daemon::{Diagnostics, LoggingDiagnostics, Notice};
     let clock = SharedClock::native(0)?;
@@ -216,10 +197,6 @@ fn source_helper_log_sites_cache_first_enablement_across_setup_calls() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Legitimate callback registration must append only to the next source launch snapshot"
-)]
 fn callback_can_register_next_launch_without_aliasing_the_active_callback_or_owner()
 -> Result<(), Failure> {
     let rt = runtime()?;
@@ -275,10 +252,6 @@ impl daemon::Diagnostics for ReentrantNotice<'_> {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Synchronous log callbacks cannot add a new head to the source DLL iteration already in progress"
-)]
 fn diagnostic_registration_does_not_sneak_a_new_head_into_the_current_launch() -> Result<(), Failure>
 {
     let rt = runtime()?;

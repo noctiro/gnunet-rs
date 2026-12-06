@@ -23,12 +23,7 @@ async fn next<'id>(client: &mut Client<'id, '_>) -> Result<Step<'id>, Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The fixture checks exact ownership and bytes at the native admission boundary"
-)]
-fn owned_send_preserves_the_allocation_across_credit_refusal_and_admission() -> Result<(), Failure>
-{
+fn owned_send_preserves_refusals_and_bounds_retained_storage() -> Result<(), Failure> {
     const MESSAGE: [u8; 8] = [0, 8, 0x12, 0x34, 1, 2, 3, 4];
     const PRIORITY: u32 = 19;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -54,68 +49,69 @@ fn owned_send_preserves_the_allocation_across_credit_refusal_and_admission() -> 
         let channel = client.open([1; 32], [2; 64])?;
         assert!(matches!(next(&mut client).await?, Step::Written(_)));
 
-        let message = FrameBuffer::copy_from(&MESSAGE, DATA_PREFIX)?;
-        let address = message.as_ptr();
-        let Err(rejected) = client.send_owned(channel, PRIORITY, message) else {
-            return Err("send was admitted without credit".into());
-        };
-        assert_eq!(rejected.reason, ProtocolError::WouldBlock);
-        assert_eq!(rejected.value.as_ptr(), address);
-        assert_eq!(rejected.value.bytes(), MESSAGE);
-        assert!(client.pending_transmit().is_none());
+        for (headroom, reused) in [
+            (DATA_PREFIX + HEADER_LEN, true),
+            (client.limits.frame_bytes, false),
+        ] {
+            let message = FrameBuffer::copy_from(&MESSAGE, headroom)?;
+            let address = message.as_ptr();
+            let Err(rejected) = client.send_owned(channel, PRIORITY, message) else {
+                return Err("send was admitted without credit".into());
+            };
+            assert_eq!(rejected.reason, ProtocolError::WouldBlock);
+            assert_eq!(rejected.value.as_ptr(), address);
+            assert_eq!(rejected.value.bytes(), MESSAGE);
+            assert!(client.pending_transmit().is_none());
 
-        let mut ack = [0; gnunet_wire::official::cadet::CHANNEL_LEN];
-        Response::Ack {
-            channel: channel.wire_id(),
-        }
-        .encode(&mut ack)?;
-        service.write_all(&ack).await?;
-        assert!(matches!(
-            next(&mut client).await?,
-            Step::Credit { available: 1, .. }
-        ));
+            let mut ack = [0; gnunet_wire::official::cadet::CHANNEL_LEN];
+            Response::Ack {
+                channel: channel.wire_id(),
+            }
+            .encode(&mut ack)?;
+            service.write_all(&ack).await?;
+            assert!(matches!(
+                next(&mut client).await?,
+                Step::Credit { available: 1, .. }
+            ));
 
-        let transmit = client
-            .send_owned(channel, PRIORITY, rejected.value)
-            .map_err(|r| r.reason)?;
-        assert_eq!(client.channel_info(channel)?.send_credit, 0);
-        let mut observed = false;
-        let removed = client
-            .physical
-            .framing_mut()
-            .ok_or("missing native send queue")?
-            .remove_unwritten(
-                |origin, wire| {
-                    observed = true;
-                    assert_eq!(origin, transmit);
-                    assert_eq!(wire[DATA_PREFIX..].as_ptr(), address);
-                    assert_eq!(
-                        Request::decode(wire),
-                        Ok(Request::Data {
-                            channel: channel.wire_id(),
-                            priority: PRIORITY,
-                            messages: &MESSAGE,
-                        })
-                    );
-                    false
-                },
-                |_, _| {},
+            let transmit = client
+                .send_owned(channel, PRIORITY, rejected.value)
+                .map_err(|r| r.reason)?;
+            assert_eq!(client.channel_info(channel)?.send_credit, 0);
+            let mut observed = false;
+            let removed = client
+                .physical
+                .framing_mut()
+                .ok_or("missing native send queue")?
+                .remove_unwritten(
+                    |origin, wire| {
+                        observed = true;
+                        assert_eq!(origin, transmit);
+                        assert_eq!(wire[DATA_PREFIX..].as_ptr() == address, reused);
+                        assert_eq!(
+                            Request::decode(wire),
+                            Ok(Request::Data {
+                                channel: channel.wire_id(),
+                                priority: PRIORITY,
+                                messages: &MESSAGE,
+                            })
+                        );
+                        false
+                    },
+                    |_, _| {},
+                );
+            assert!(observed);
+            assert_eq!(removed, 0);
+            assert!(
+                matches!(next(&mut client).await?, Step::Written(result) if result.transmit == transmit)
             );
-        assert!(observed);
-        assert_eq!(removed, 0);
-        assert!(
-            matches!(next(&mut client).await?, Step::Written(result) if result.transmit == transmit)
-        );
+        }
         Ok::<(), Failure>(())
     }))??;
     Ok(())
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The fixture asserts original socket and allocation identity"
-)]
 fn blocked_data_keeps_and_transfers_original_receive_allocation() -> Result<(), Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

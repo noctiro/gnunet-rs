@@ -4,8 +4,7 @@ use curve25519_dalek::{
     scalar::Scalar,
     traits::Identity,
 };
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use zeroize::{Zeroize, Zeroizing};
 
 /// One exact interleaved Alice (g_i, h_i) pair of compressed Edwards points.

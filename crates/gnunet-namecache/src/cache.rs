@@ -1,14 +1,14 @@
 //! Actual bounded volatile storage for opaque official encrypted blocks.
-use crate::{Block, BlockInfo, InsertOutcome};
+use crate::{Block, BlockInfo, BorrowedBlock, InsertOutcome};
 use alloc::vec::Vec;
 use core::mem;
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,
-    namecache::{self as wire, Request, Response},
+    namecache::{self as wire, QUERY_LEN, Request, Response},
 };
 #[cfg(feature = "shared-frame")]
-use gnunet_wire::official::{FrameStorage, FrameView, OwnedFrame};
+use gnunet_wire::official::{FrameInput, FrameStorage, FrameView, OwnedFrame};
 
 /// Explicit finite allocation policy. Limits are internal resource bounds,
 /// not a different block encoding or a private NAMECACHE protocol.
@@ -53,9 +53,18 @@ impl Stats {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Change {
     /// A new or replacement block is now retained for this query.
-    Upsert([u8; wire::QUERY_LEN]),
+    Upsert([u8; QUERY_LEN]),
     /// The original block for this query was removed.
-    Delete([u8; wire::QUERY_LEN]),
+    Delete([u8; QUERY_LEN]),
+}
+
+/// Which version of a query a cache retains after a successful insertion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Retention {
+    /// Preserve the block with the greatest expiration, as in the SQL backends.
+    LatestExpiration,
+    /// Preserve the last block stored for the query, as in the flat-file backend.
+    LatestWrite,
 }
 
 /// Structurally decoded opaque ciphertext with its original allocation.
@@ -76,13 +85,18 @@ impl OwnedBlock {
     }
 
     /// The query derived from the carried block key.
-    pub const fn query(&self) -> &[u8; wire::QUERY_LEN] {
+    pub const fn query(&self) -> &[u8; QUERY_LEN] {
         &self.info.query
     }
 
     /// The original block expiration.
     pub const fn expiration(&self) -> AbsoluteTime {
         self.info.expiration
+    }
+
+    /// Borrow the exact encoded ciphertext, including its original metadata.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.body.bytes()
     }
 }
 
@@ -126,6 +140,8 @@ impl BlockStorage {
 enum BlockInput<'a> {
     Borrowed(&'a [u8]),
     Owned(BlockStorage),
+    #[cfg(feature = "shared-frame")]
+    Frame(FrameInput<'a>),
 }
 
 impl BlockInput<'_> {
@@ -133,6 +149,8 @@ impl BlockInput<'_> {
         match self {
             Self::Borrowed(bytes) => bytes,
             Self::Owned(body) => body.bytes(),
+            #[cfg(feature = "shared-frame")]
+            Self::Frame(frame) => frame.bytes(),
         }
     }
 
@@ -140,10 +158,16 @@ impl BlockInput<'_> {
         match self {
             Self::Borrowed(bytes) => bytes.len(),
             Self::Owned(body) => body.retained_bytes(),
+            #[cfg(feature = "shared-frame")]
+            Self::Frame(frame) => frame.bytes().len(),
         }
     }
 
-    fn into_storage(self) -> Result<BlockStorage, Error> {
+    fn into_storage<T>(
+        self,
+        #[cfg(feature = "shared-frame")] transfer_limit: usize,
+        admit: impl FnOnce(usize) -> Result<T, Error>,
+    ) -> Result<(BlockStorage, T), Error> {
         match self {
             Self::Borrowed(bytes) => {
                 let mut owned = Vec::new();
@@ -151,9 +175,20 @@ impl BlockInput<'_> {
                     .try_reserve_exact(bytes.len())
                     .map_err(|_| Error::Capacity)?;
                 owned.extend_from_slice(bytes);
-                Ok(block_storage(owned))
+                let admitted = admit(owned.capacity())?;
+                Ok((block_storage(owned), admitted))
             }
-            Self::Owned(body) => Ok(body),
+            Self::Owned(body) => {
+                let admitted = admit(body.retained_bytes())?;
+                Ok((body, admitted))
+            }
+            #[cfg(feature = "shared-frame")]
+            Self::Frame(mut frame) => {
+                let limit = transfer_limit.min(frame.bytes().len() + wire::BLOCK_PREFIX);
+                let (body, admitted) =
+                    frame.try_retain_with(limit, |_, capacity| admit(capacity))?;
+                Ok((body.into(), admitted))
+            }
         }
     }
 }
@@ -163,6 +198,7 @@ impl BlockInput<'_> {
 /// not a promise that any filesystem backend committed or can recover it.
 pub struct Cache {
     limits: Limits,
+    retention: Retention,
     rows: Vec<OwnedBlock>,
     block_bytes: usize,
 }
@@ -170,11 +206,17 @@ impl Cache {
     /// Create an empty cache without allocating. Index and ciphertext capacity
     /// count against the same byte budget as entries are admitted.
     pub fn new(limits: Limits) -> Result<Self, Error> {
+        Self::with_retention(limits, Retention::LatestExpiration)
+    }
+
+    /// Create an empty bounded cache using the selected replacement semantics.
+    pub fn with_retention(limits: Limits, retention: Retention) -> Result<Self, Error> {
         if limits.block_bytes > wire::MAX_WIRE_BLOCK_BYTES {
             return Err(Error::InvalidInput);
         }
         Ok(Self {
             limits,
+            retention,
             rows: Vec::new(),
             block_bytes: 0,
         })
@@ -187,29 +229,34 @@ impl Cache {
             metadata_bytes: self.rows.capacity() * ROW_BYTES,
         }
     }
-    fn locate(&self, query: &[u8; 64]) -> Result<usize, usize> {
+    fn locate(&self, query: &[u8; QUERY_LEN]) -> Result<usize, usize> {
         self.rows.binary_search_by(|row| row.info.query.cmp(query))
     }
-    fn entry(&self, query: &[u8; 64]) -> Option<&OwnedBlock> {
+    /// Borrow the retained block and its decoded metadata without parsing again.
+    pub fn retained_block(&self, query: &[u8; QUERY_LEN]) -> Option<&OwnedBlock> {
         self.locate(query).ok().map(|i| &self.rows[i])
     }
-    /// Lookup the greatest-expiration retained block, without signature checking
-    /// or decryption. As in the reference SQL backend, expiration removal is an
+    /// Lookup the retained block, without signature checking or decryption.
+    /// As in the reference SQL backend, expiration removal is an
     /// explicit maintenance operation; this raw lookup does not invent a miss
     /// from an unconsulted clock. Consumers still enforce their own expiry.
-    pub fn lookup(&self, query: &[u8; 64]) -> Result<Option<Block<'_>>, Error> {
+    pub fn lookup(&self, query: &[u8; QUERY_LEN]) -> Result<Option<Block<'_>>, Error> {
         self.retained_bytes(query).map(Block::decode).transpose()
     }
     /// Borrow the exact retained ciphertext without re-parsing the block.
-    pub fn retained_bytes(&self, query: &[u8; 64]) -> Option<&[u8]> {
-        self.entry(query).map(|entry| entry.body.bytes())
+    pub fn retained_bytes(&self, query: &[u8; QUERY_LEN]) -> Option<&[u8]> {
+        self.retained_block(query).map(OwnedBlock::as_bytes)
+    }
+    /// Borrow retained ciphertexts in query order without copying their buffers.
+    pub fn retained_blocks(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        self.rows.iter().map(OwnedBlock::as_bytes)
     }
     /// Build a lookup response using the retained ciphertext and decoded expiration.
-    pub fn lookup_reply(&self, rid: u32, query: &[u8; 64]) -> Response<'_> {
+    pub fn lookup_reply(&self, rid: u32, query: &[u8; QUERY_LEN]) -> Response<'_> {
         let (expiration, block) = self
-            .entry(query)
+            .retained_block(query)
             .map_or((AbsoluteTime::UNIX_EPOCH, &[][..]), |entry| {
-                (entry.info.expiration, entry.body.bytes())
+                (entry.expiration(), entry.as_bytes())
             });
         Response::Lookup {
             rid,
@@ -224,7 +271,7 @@ impl Cache {
     #[cfg(feature = "shared-frame")]
     pub fn lookup_frame(
         &mut self,
-        query: &[u8; wire::QUERY_LEN],
+        query: &[u8; QUERY_LEN],
     ) -> Option<(AbsoluteTime, FrameView<'_>)> {
         let index = self.locate(query).ok()?;
         let row = &mut self.rows[index];
@@ -236,7 +283,16 @@ impl Cache {
     /// The caller/client is responsible for public signature validation.
     /// Any allocation/size failure leaves the cache unchanged.
     pub fn insert(&mut self, bytes: &[u8]) -> Result<InsertOutcome, Error> {
-        self.insert_keyed(bytes).map(|(outcome, _)| outcome)
+        self.insert_keyed(BlockInput::Borrowed(bytes))
+            .map(|(outcome, _)| outcome)
+    }
+    /// Admit a borrowed, decoded block without deriving its query again.
+    ///
+    /// # Errors
+    /// A size or allocation refusal leaves the cache unchanged.
+    pub fn insert_borrowed(&mut self, block: BorrowedBlock<'_>) -> Result<InsertOutcome, Error> {
+        self.check_len(block.bytes.len())?;
+        self.insert_decoded(block.info, BlockInput::Borrowed(block.bytes))
     }
     /// Admit a decoded block without copying its buffer. The entire supplied
     /// capacity counts against the cache budget.
@@ -250,10 +306,13 @@ impl Cache {
         }
         Ok(())
     }
-    fn insert_keyed(&mut self, bytes: &[u8]) -> Result<(InsertOutcome, [u8; 64]), Error> {
-        self.check_len(bytes.len())?;
-        let info = BlockInfo::decode(bytes)?;
-        let outcome = self.insert_decoded(info, BlockInput::Borrowed(bytes))?;
+    fn insert_keyed(
+        &mut self,
+        input: BlockInput<'_>,
+    ) -> Result<(InsertOutcome, [u8; QUERY_LEN]), Error> {
+        self.check_len(input.bytes().len())?;
+        let info = BlockInfo::decode(input.bytes())?;
+        let outcome = self.insert_decoded(info, input)?;
         Ok((outcome, info.query))
     }
     fn insert_decoded(
@@ -265,11 +324,19 @@ impl Cache {
         let (previous, needed) = match location {
             Ok(i) => {
                 let old = &mut self.rows[i];
-                if let Some(retained) = old.info.retained(old.body.bytes(), info, input.bytes()) {
+                let retained = match self.retention {
+                    Retention::LatestExpiration => {
+                        old.info.retained(old.body.bytes(), info, input.bytes())
+                    }
+                    Retention::LatestWrite if old.body.bytes() == input.bytes() => {
+                        Some(InsertOutcome::AlreadyPresent)
+                    }
+                    Retention::LatestWrite => None,
+                };
+                if let Some(retained) = retained {
                     return Ok(retained);
                 }
-                if let BlockInput::Borrowed(bytes) = &input
-                    && old.body.try_overwrite(bytes)
+                if !matches!(&input, BlockInput::Owned(_)) && old.body.try_overwrite(input.bytes())
                 {
                     // Reuse already charged capacity when no reply owns the old bytes.
                     old.info = info;
@@ -288,15 +355,27 @@ impl Cache {
         let projected = retained
             .checked_add(input.required_capacity())
             .ok_or(Error::Overflow)?;
-        let mut maximum = self.index_limit(projected, needed)?;
-        let body = input.into_storage()?;
-        let used = retained
-            .checked_add(body.retained_bytes())
-            .ok_or(Error::Overflow)?;
-        if used != projected {
-            maximum = self.index_limit(used, needed)?;
-        }
-        self.fit_index(needed, maximum)?;
+        let maximum = self.index_limit(projected, needed)?;
+        #[cfg(feature = "shared-frame")]
+        let transfer_limit = {
+            // Optional IPC headroom must not force an otherwise unnecessary index rebuild.
+            let index = self.rows.capacity().clamp(needed, maximum);
+            self.limits.bytes - retained - index * ROW_BYTES
+        };
+        let (body, used) = input.into_storage(
+            #[cfg(feature = "shared-frame")]
+            transfer_limit,
+            |capacity| {
+                let used = retained.checked_add(capacity).ok_or(Error::Overflow)?;
+                let maximum = if used == projected {
+                    maximum
+                } else {
+                    self.index_limit(used, needed)?
+                };
+                self.fit_index(needed, maximum)?;
+                Ok(used)
+            },
+        )?;
         let entry = OwnedBlock { info, body };
         let result = match location {
             Ok(i) => {
@@ -365,7 +444,7 @@ impl Cache {
     /// Actually remove the query, returning false only when it was absent.
     /// Keeping only the greatest version makes this equivalent to deleting all
     /// SQL rows under that query; lower versions cannot become unexpired later.
-    pub fn delete(&mut self, query: &[u8; 64]) -> bool {
+    pub fn delete(&mut self, query: &[u8; QUERY_LEN]) -> bool {
         let Ok(i) = self.locate(query) else {
             return false;
         };
@@ -376,7 +455,7 @@ impl Cache {
         true
     }
     /// Walk the query keys eligible for explicit expiry without changing them.
-    pub fn expired_queries(&self, now: AbsoluteTime) -> impl Iterator<Item = &[u8; 64]> {
+    pub fn expired_queries(&self, now: AbsoluteTime) -> impl Iterator<Item = &[u8; QUERY_LEN]> {
         self.rows
             .iter()
             .filter(move |row| row.info.expiration < now)
@@ -400,8 +479,8 @@ impl Cache {
     pub fn expire_batch<E>(
         &mut self,
         now: AbsoluteTime,
-        scratch: &mut [[u8; wire::QUERY_LEN]],
-        persist: impl FnOnce(&[[u8; wire::QUERY_LEN]]) -> Result<(), E>,
+        scratch: &mut [[u8; QUERY_LEN]],
+        persist: impl FnOnce(&[[u8; QUERY_LEN]]) -> Result<(), E>,
     ) -> Result<usize, E> {
         let mut count = 0;
         for (slot, query) in scratch.iter_mut().zip(self.expired_queries(now)) {
@@ -451,17 +530,7 @@ impl Cache {
         match request {
             Request::Lookup { rid, query } => Ok((self.lookup_reply(rid, query), None)),
             Request::Cache { rid, block, .. } => {
-                let (result, change) = match self.insert_keyed(block) {
-                    Ok((InsertOutcome::Inserted | InsertOutcome::Replaced, query)) => {
-                        (wire::OK, Some(Change::Upsert(query)))
-                    }
-                    Ok((InsertOutcome::AlreadyPresent | InsertOutcome::RetainedNewer, _)) => {
-                        (wire::OK, None)
-                    }
-                    Err(Error::Capacity | Error::TooLarge) => (wire::SYSERR, None),
-                    Err(e) => return Err(e),
-                };
-                Ok((Response::Cache { rid, result }, change))
+                Self::cache_result(rid, self.insert_keyed(BlockInput::Borrowed(block)))
             }
             Request::Delete { rid, query } => {
                 let (result, change) = if self.delete(query) {
@@ -472,5 +541,38 @@ impl Cache {
                 Ok((Response::Delete { rid, result }, change))
             }
         }
+    }
+
+    /// Apply CACHE to the selected encrypted block, after the IPC prefix was decoded and skipped.
+    /// The existing entry is reused when possible. Otherwise, a bounded original allocation is
+    /// moved only after admission, or the ciphertext alone is copied to fit the cache budget.
+    ///
+    /// # Errors
+    /// Invalid blocks fail without changing the cache. Resource refusal returns the official
+    /// CACHE `SYSERR` and leaves the original input backing in place.
+    #[cfg(feature = "shared-frame")]
+    pub fn apply_cache_frame(
+        &mut self,
+        rid: u32,
+        frame: FrameInput<'_>,
+    ) -> Result<(Response<'static>, Option<Change>), Error> {
+        Self::cache_result(rid, self.insert_keyed(BlockInput::Frame(frame)))
+    }
+
+    fn cache_result(
+        rid: u32,
+        inserted: Result<(InsertOutcome, [u8; QUERY_LEN]), Error>,
+    ) -> Result<(Response<'static>, Option<Change>), Error> {
+        let (result, change) = match inserted {
+            Ok((InsertOutcome::Inserted | InsertOutcome::Replaced, query)) => {
+                (wire::OK, Some(Change::Upsert(query)))
+            }
+            Ok((InsertOutcome::AlreadyPresent | InsertOutcome::RetainedNewer, _)) => {
+                (wire::OK, None)
+            }
+            Err(Error::Capacity | Error::TooLarge) => (wire::SYSERR, None),
+            Err(error) => return Err(error),
+        };
+        Ok((Response::Cache { rid, result }, change))
     }
 }

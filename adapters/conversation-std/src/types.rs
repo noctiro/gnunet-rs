@@ -1,6 +1,7 @@
 use gnunet_client_host::{ConnectError, EndpointSource};
 use gnunet_service_runtime::{accepted::SocketEvent, clock::RuntimeClock, service::PeerAddress};
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::cadet::DATA_PREFIX;
 use std::{fmt, sync::Arc, time::Duration};
 
 /// Original provider, protocol, socket or source failure, without private frames.
@@ -211,8 +212,8 @@ impl Limits {
             || !(1..=64).contains(&self.work_units)
             || !(108..=65535).contains(&self.cadet.frame_bytes)
             || self.cadet.io_slice_bytes == 0
-            || self.cadet.max_payload_bytes > self.cadet.frame_bytes - 12
-            || self.cadet.max_payload_bytes < self.core.frame_bytes.min(64348)
+            || self.cadet.max_payload_bytes > self.cadet.frame_bytes - DATA_PREFIX
+            || self.cadet.max_payload_bytes < self.core.max_peer_frame_bytes()
             || self.cadet.max_send_credit == 0
             || self.pils.pending_operations != 1
             || !(176..=65535).contains(&self.pils.frame_bytes)
@@ -223,26 +224,7 @@ impl Limits {
         {
             return Err(Fault::InvalidInput.into());
         }
-        let input_buffers = self
-            .core
-            .calls
-            .checked_mul(self.cadet.frame_bytes)
-            .ok_or(Fault::Overflow)?;
-        let overhead = self
-            .frame_bytes
-            .max(self.cadet.frame_bytes)
-            .max(self.pils.frame_bytes)
-            .checked_mul(8)
-            .and_then(|v| v.checked_add(self.hello.maximum_address_bytes))
-            .and_then(|v| v.checked_add(256 * 1024))
-            .and_then(|v| v.checked_add(input_buffers))
-            .ok_or(Fault::Overflow)?;
-        if self
-            .core
-            .retained_bytes
-            .checked_add(overhead)
-            .is_none_or(|v| v > self.line_bytes)
-        {
+        if self.admission_bytes()? > self.line_bytes {
             return Err(Fault::Capacity.into());
         }
         for d in [
@@ -260,6 +242,33 @@ impl Limits {
         }
         u64::try_from(self.utc_uncertainty.as_micros()).map_err(|_| Fault::Overflow)?;
         Ok(())
+    }
+
+    /// Conservative allowance for native buffers and storage not itemized by the line.
+    pub(crate) fn native_envelope_bytes(self) -> Result<usize, Fault> {
+        const FRAME_ALLOWANCE: usize = 8;
+        const NATIVE_RESERVE_BYTES: usize = 256 * 1024;
+
+        self.frame_bytes
+            .max(self.cadet.frame_bytes)
+            .max(self.pils.frame_bytes)
+            .checked_mul(FRAME_ALLOWANCE)
+            .and_then(|n| n.checked_add(self.hello.maximum_address_bytes))
+            .and_then(|n| n.checked_add(NATIVE_RESERVE_BYTES))
+            .ok_or(Fault::Overflow)
+    }
+
+    pub(crate) fn admission_bytes(self) -> Result<usize, Fault> {
+        let envelope = self.native_envelope_bytes()?;
+        let buffers = self
+            .core
+            .calls
+            .checked_mul(self.cadet.frame_bytes)
+            .and_then(|n| n.checked_add(envelope))
+            .ok_or(Fault::Overflow)?;
+        buffers
+            .checked_add(self.core.retained_bytes)
+            .ok_or(Fault::Capacity)
     }
 }
 /// Bounded public call summary; serial/CID are diagnostics, never capabilities.

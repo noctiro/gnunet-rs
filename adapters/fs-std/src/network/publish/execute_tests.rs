@@ -1,9 +1,5 @@
 //! Real local DATASTORE frames, caller control and one original mutation owner.
 //! The socket peers are focused Rust fixtures, not original-C or FS artifact acceptance.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible native tests assert actual mutation certainty and original reply bytes"
-)]
 use super::{Submission, execute_controlled};
 use crate::local_peer::{Listener, Temporary};
 use crate::network::{Error, TimeLimit};

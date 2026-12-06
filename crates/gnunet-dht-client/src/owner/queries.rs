@@ -6,7 +6,9 @@ use super::{
 };
 use crate::{GetId, identity::Brand, ipc};
 use alloc::vec::Vec;
-use gnunet_resources::{PackedSlot, PackedSlots, try_reserve_bounded, validate_array_capacity};
+use gnunet_resources::{
+    PackedSlot, QueuedSlots, reclaim_sparse, try_reserve_bounded, validate_array_capacity,
+};
 use gnunet_types::Error;
 use gnunet_wire::official::OwnedFrame;
 use zeroize::Zeroizing;
@@ -95,7 +97,6 @@ struct Query {
     source: GetSource,
     known: KnownResults,
     phase: Phase,
-    ready: Links,
 }
 
 impl Query {
@@ -121,56 +122,6 @@ impl Query {
     }
 }
 
-#[derive(Default)]
-struct Links {
-    prev: Option<PackedSlot>,
-    next: Option<PackedSlot>,
-}
-
-#[derive(Default)]
-struct Ready {
-    first: Option<PackedSlot>,
-    last: Option<PackedSlot>,
-}
-
-impl Ready {
-    fn append(&mut self, rows: &mut PackedSlots<Query>, slot: PackedSlot) {
-        let Some(row) = rows.get_mut(slot) else {
-            return;
-        };
-        if row.work().is_none() || self.first == Some(slot) || row.ready.prev.is_some() {
-            return;
-        }
-        row.ready.prev = self.last;
-        if let Some(last) = self.last.and_then(|at| rows.get_mut(at)) {
-            last.ready.next = Some(slot);
-        } else {
-            self.first = Some(slot);
-        }
-        self.last = Some(slot);
-    }
-
-    fn remove(&mut self, rows: &mut PackedSlots<Query>, slot: PackedSlot) {
-        let Some(row) = rows.get_mut(slot) else {
-            return;
-        };
-        if self.first != Some(slot) && row.ready.prev.is_none() {
-            return;
-        }
-        let Links { prev, next } = core::mem::take(&mut row.ready);
-        if let Some(previous) = prev.and_then(|at| rows.get_mut(at)) {
-            previous.ready.next = next;
-        } else {
-            self.first = next;
-        }
-        if let Some(following) = next.and_then(|at| rows.get_mut(at)) {
-            following.ready.prev = prev;
-        } else {
-            self.last = prev;
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct Work {
     slot: PackedSlot,
@@ -180,11 +131,10 @@ pub(super) struct Work {
 
 pub(super) struct Queries<'a> {
     brand: Brand<'a>,
-    rows: PackedSlots<Query>,
+    rows: QueuedSlots<Query>,
     // Both the logical serial and the big-endian wire ID increase at admission.
     // Keep one compact order for binary searches in either namespace.
     order: Vec<PackedSlot>,
-    ready: Ready,
 }
 
 impl<'a> Queries<'a> {
@@ -192,9 +142,8 @@ impl<'a> Queries<'a> {
         validate_array_capacity::<PackedSlot>(limit)?;
         Ok(Self {
             brand,
-            rows: PackedSlots::new(limit)?,
+            rows: QueuedSlots::new(limit)?,
             order: Vec::new(),
-            ready: Ready::default(),
         })
     }
 
@@ -214,22 +163,18 @@ impl<'a> Queries<'a> {
         sources: &mut SourceBudget,
     ) -> Result<(), Error> {
         let source = GetSource::new(message, frame_bytes, sources)?;
-        self.rows.reserve_slot()?;
-        try_reserve_bounded(&mut self.order, self.rows.limit(), 1)?;
+        let limit = self.rows.limit();
+        let entry = self.rows.reserve_entry()?;
+        try_reserve_bounded(&mut self.order, limit, 1)?;
         let charge = source.charge();
-        let slot = self
-            .rows
-            .insert_reserved(Query {
-                serial: id.serial,
-                source,
-                known: KnownResults::default(),
-                phase: Phase::New,
-                ready: Links::default(),
-            })
-            .map_err(|rejected| rejected.reason)?;
+        let slot = entry.insert_scheduled(Query {
+            serial: id.serial,
+            source,
+            known: KnownResults::default(),
+            phase: Phase::New,
+        });
         sources.charge_reserved(charge);
         self.order.push(slot);
-        self.ready.append(&mut self.rows, slot);
         Ok(())
     }
 
@@ -248,6 +193,12 @@ impl<'a> Queries<'a> {
 
     fn row_mut(&mut self, slot: PackedSlot) -> Result<&mut Query, Error> {
         self.rows.get_mut(slot).ok_or(Error::Stale)
+    }
+
+    fn schedule_work(&mut self, slot: PackedSlot) {
+        if self.rows.get(slot).and_then(Query::work).is_some() {
+            self.rows.schedule(slot);
+        }
     }
 
     pub(super) fn request_id(&self, id: GetId<'a>) -> Result<ipc::RequestId, Error> {
@@ -271,7 +222,7 @@ impl<'a> Queries<'a> {
             return Err(Error::Stale);
         }
         row.known.add(hashes, limit, sources)?;
-        self.ready.append(&mut self.rows, slot);
+        self.schedule_work(slot);
         Ok(())
     }
 
@@ -288,14 +239,13 @@ impl<'a> Queries<'a> {
         }
         if !row.phase.stopping() {
             row.phase = Phase::StopReady;
-            self.ready.append(&mut self.rows, slot);
+            self.rows.schedule(slot);
         }
         Ok(Cancel::Draining)
     }
 
     pub(super) fn work(&self, frame_bytes: usize) -> Option<Work> {
-        let slot = self.ready.first?;
-        let row = self.rows.get(slot)?;
+        let (slot, row) = self.rows.scheduled_front()?;
         let kind = row.work()?;
         let bytes = match kind {
             Kind::Start => row.source.wire_len(),
@@ -347,8 +297,8 @@ impl<'a> Queries<'a> {
                 Action::Stop(id)
             }
         };
-        self.ready.remove(&mut self.rows, work.slot);
-        self.ready.append(&mut self.rows, work.slot);
+        self.rows.disarm(work.slot);
+        self.schedule_work(work.slot);
         Ok((action, OwnedFrame::new(data)))
     }
 
@@ -385,7 +335,6 @@ impl<'a> Queries<'a> {
         slot: PackedSlot,
         sources: &mut SourceBudget,
     ) -> Result<(), Error> {
-        self.ready.remove(&mut self.rows, slot);
         let row = self
             .rows
             .remove_retaining_initial_capacity(slot)
@@ -428,7 +377,8 @@ impl<'a> Queries<'a> {
     }
 
     pub(super) fn lost(&mut self, sources: &mut SourceBudget) {
-        self.ready = Ready::default();
+        // Move each surviving query to the tail in original admission order.
+        // Stopping rows leave both indexes and are never replayed.
         self.order.retain(|&slot| {
             let Some(row) = self.rows.get_mut(slot) else {
                 return false;
@@ -440,9 +390,9 @@ impl<'a> Queries<'a> {
                 return false;
             }
             row.phase = Phase::New;
-            row.ready = Links::default();
             row.known.reset_offered();
-            self.ready.append(&mut self.rows, slot);
+            self.rows.disarm(slot);
+            self.rows.schedule(slot);
             true
         });
         self.reclaim();
@@ -450,10 +400,7 @@ impl<'a> Queries<'a> {
 
     fn reclaim(&mut self) {
         self.rows.reclaim_sparse_capacity();
-        // Retain the small initial lookup allocation for isolated GET churn.
-        if self.order.is_empty() && self.order.capacity() > 4 {
-            self.order = Vec::new();
-        }
+        reclaim_sparse(&mut self.order);
     }
 
     pub(super) fn close(&mut self, sources: &mut SourceBudget) {
@@ -462,6 +409,5 @@ impl<'a> Queries<'a> {
         }
         self.rows.clear();
         self.order = Vec::new();
-        self.ready = Ready::default();
     }
 }

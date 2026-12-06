@@ -50,7 +50,8 @@ and START returns IN_SHUTDOWN. This follows the native manual-shutdown service
 behavior. The managed service listeners described above are distinct owners;
 closing them before TERM does not imply early closure of ARM's control listener.
 
-Final listener Close, timer Cancel, final child ShutdownTerm and generic shutdown reuse existing scoped capabilities rather than consuming ordinary operation/output counters. Tests force listener/timer/native/output counters to MAX and still complete the actual-report-driven cleanup chain, including zero client/frame storage. Ordinary new work may return Exhausted; no counter wraps or fake native handle is issued. Unexpected pure Owner Drop invokes no OS effect/callback and makes no completion claim: host retains responsibility for native owners and blocking/final cleanup.
+Final retirement reuses existing capabilities and can run after ordinary
+counters exhaust. The native host owns cleanup if the state machine is dropped.
 
 Optional monitor status is dropped by official policy only at logical MQ length>1024. If a source-eligible status cannot fit caller storage, the recipient is explicitly flagged for host closure, not silently counted as an official optional drop. `ReapReport.resource_closures` and `resource_closures()` make this bounded-resource profile visible. Host must actually close/disconnect these clients; resource-closing clients admit no more requests. This is a resource-exhaustion policy, not evidence that C with unbounded successful allocation behaves identically under that artificial limit.
 
@@ -71,7 +72,5 @@ python3 crates/gnunet-arm-service-core/verify.py \
   --output /absolute/fresh-output
 ```
 
-The verifier checks source bindings, manifest/dependency equality, core
-transitions, scope/frame compile failures with positive controls, workspace
-lints and allocation-free target builds. Generated output stays in the selected
-directory. See [the test guide](../../tests/README.md) for workspace execution.
+Use a new output directory. See the [test guide](../../tests/README.md) for
+workspace checks.

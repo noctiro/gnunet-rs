@@ -7,6 +7,7 @@ use gnunet_messenger_client_host::{
     Submission,
     ipc::{Request, Response, Room, SensitiveBytes},
 };
+use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::MessageHeader;
 use std::{error::Error, path::PathBuf, time::Duration};
@@ -21,6 +22,7 @@ const EPOCH: [u8; 64] = [11; 64];
 const DOOR: [u8; 32] = [3; 32];
 const MEMBER: [u8; 32] = [5; 32];
 const OPAQUE: &[u8] = b"PUBLIC MOCK encoded tail; no signed-message assertion";
+const LARGE_MESSAGE: [u8; 8192] = [0xa7; 8192];
 fn room() -> Room<'static> {
     Room {
         door: &DOOR,
@@ -59,9 +61,10 @@ async fn send(stream: &mut UnixStream, response: Response<'_>) -> Result<(), Fai
         gnunet_messenger_client_host::Profile::LITTLE_255,
         &mut bytes,
     )?;
-    for part in bytes.chunks(3) {
-        stream.write_all(part).await?;
-    }
+    // Split the header without making byte-sized writes for the large body.
+    let (first, rest) = bytes.split_at(3);
+    stream.write_all(first).await?;
+    stream.write_all(rest).await?;
     Ok(())
 }
 async fn eof(stream: &mut UnixStream) -> Result<(), Failure> {
@@ -117,7 +120,7 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
                     hash: &HASH,
                     epoch: &EPOCH,
                     flags: 0x80000000,
-                    message: SensitiveBytes::new(OPAQUE),
+                    message: SensitiveBytes::new(&LARGE_MESSAGE),
                 }
             }
             (3, Request::Get { key, hash }) => {
@@ -263,6 +266,7 @@ async fn model() -> Result<(), Failure> {
         Request::Sync { room: room() },
         Request::Close { room: room() },
     ];
+    let mut retained = None;
     for (index, request) in requests.into_iter().enumerate() {
         let operation = client.submit(request, Duration::from_secs(2))?;
         assert_eq!(written(&mut client, operation).await?, Kind::from(request));
@@ -292,7 +296,10 @@ async fn model() -> Result<(), Failure> {
                     message,
                     ..
                 },
-            ) => assert_eq!(message.expose(), OPAQUE),
+            ) => {
+                assert_eq!(message.expose(), &LARGE_MESSAGE);
+                retained = Some(n);
+            }
             (3, Response::Missing { hash, .. }) => assert_eq!(hash, &HASH),
             _ => return Err(Fault::Malformed.into()),
         }
@@ -300,6 +307,10 @@ async fn model() -> Result<(), Failure> {
     let destroy = client.submit(Request::Destroy, Duration::from_secs(2))?;
     assert_eq!(written(&mut client, destroy).await?, Kind::Destroy);
     assert!(client.epoch().is_none());
+    match retained.ok_or(Fault::NotReady)?.view()? {
+        Response::Receive { message, .. } => assert_eq!(message.expose(), &LARGE_MESSAGE),
+        _ => return Err(Fault::Malformed.into()),
+    }
     assert!(client.reconnect().is_err());
     let mut client = Client::new(&domain, EndpointSource::unix(path.clone()), limits)?;
     connected(&mut client).await?;
@@ -365,4 +376,106 @@ fn active_ipc_original_prefix_retirement_reconnect_and_input_bound() -> Result<(
         .enable_all()
         .build()?
         .block_on(async { tokio::time::timeout(Duration::from_secs(10), model()).await? })
+}
+
+async fn owned_submission() -> Result<(), Failure> {
+    let scratch = Scratch::new()?;
+    let path = scratch.0.join("m");
+    let listener = UnixListener::bind(&path)?;
+    let request = Request::Send {
+        key: &ROOM,
+        message: SensitiveBytes::new(&LARGE_MESSAGE),
+    };
+    let len = request.encoded_len()?;
+    let mut bytes = Vec::with_capacity(len + 64);
+    bytes.resize(len, 0);
+    request.encode(&mut bytes)?;
+    let expected = bytes.clone();
+    let original = OwnedFrame::new(bytes);
+    let capacity = original.retained_bytes();
+    let pointer = original.bytes().as_ptr();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        assert!(matches!(
+            Request::decode(&frame(&mut stream).await?)?,
+            Request::Create
+        ));
+        assert!(matches!(
+            Request::decode(&frame(&mut stream).await?)?,
+            Request::Get { .. }
+        ));
+        assert_eq!(frame(&mut stream).await?, expected);
+        assert_eq!(frame(&mut stream).await?, expected);
+        eof(&mut stream).await
+    });
+    let instance = Instance::new();
+    let limits = Limits {
+        operations: 1,
+        source_bytes: capacity,
+        ..Limits::default()
+    };
+    let mut client = Client::new(&instance, EndpointSource::unix(path), limits)?;
+    connected(&mut client).await?;
+    let until = Duration::from_secs(2);
+    let now = client.clock().sample()?.now.as_micros();
+    let expires = now.checked_add(2_000_000).ok_or(Fault::Overflow)?;
+    let hard = tokio::time::Instant::now() + until;
+    let blocker = client.submit(
+        Request::Get {
+            key: &ROOM,
+            hash: &HASH,
+        },
+        until,
+    )?;
+    let Err(rejected) = client.submit_frame_bounded(original, expires, hard) else {
+        return Err("an occupied queue accepted a second frame".into());
+    };
+    assert!(matches!(
+        rejected.error,
+        gnunet_messenger_client_host::Error::Protocol(Fault::WouldBlock)
+    ));
+    assert_eq!(rejected.frame.bytes().as_ptr(), pointer);
+    assert_eq!(rejected.frame.retained_bytes(), capacity);
+    assert_eq!(written(&mut client, blocker).await?, Kind::Get);
+
+    let (operation, kind) = client
+        .submit_frame_bounded(rejected.frame, expires, hard)
+        .map_err(|rejected| rejected.error)?;
+    assert_eq!(kind, Kind::Send);
+    assert_eq!(client.retained_bytes(), capacity);
+    assert_eq!(written(&mut client, operation).await?, Kind::Send);
+
+    let mut spacious = Vec::with_capacity(capacity + 1024);
+    spacious.resize(len, 0);
+    request.encode(&mut spacious)?;
+    let original = OwnedFrame::new(spacious);
+    let pointer = original.bytes().as_ptr();
+    let Err(rejected) = client.submit_frame_bounded(original, now, hard) else {
+        return Err("an expired frame was admitted after compaction".into());
+    };
+    assert!(matches!(
+        rejected.error,
+        gnunet_messenger_client_host::Error::Protocol(Fault::Timeout)
+    ));
+    assert_eq!(rejected.frame.bytes().as_ptr(), pointer);
+    assert_eq!(client.retained_bytes(), 0);
+    let (operation, _) = client
+        .submit_frame_bounded(rejected.frame, expires, hard)
+        .map_err(|rejected| rejected.error)?;
+    assert!(client.retained_bytes() <= capacity);
+    assert_eq!(written(&mut client, operation).await?, Kind::Send);
+    assert_eq!(client.retained_bytes(), 0);
+    let _closed = client.close();
+    peer.await??;
+    Ok(())
+}
+
+#[test]
+fn owned_ipc_returns_original_on_refusal_and_writes_exact_bytes() -> Result<(), Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), owned_submission()).await?
+        })
 }

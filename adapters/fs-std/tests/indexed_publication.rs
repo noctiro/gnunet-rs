@@ -1,9 +1,5 @@
 //! Actual local IPC peers for indexed publication; not original-C acceptance.
 #![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible publication cases assert original wire acknowledgements and actual source change boundaries"
-)]
 use gnunet_crypto::hash512;
 use gnunet_datastore_host::{
     Client, Instance, Limits as NativeLimits, ProtocolClient, ProtocolLimits, ReservationSlot, Slot,

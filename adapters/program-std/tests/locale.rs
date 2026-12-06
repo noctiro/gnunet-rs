@@ -4,10 +4,6 @@ use gnunet_program_host::{
     locale,
 };
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Literal source format values and positional translation order are independent expected outputs"
-)]
 fn reviewed_format_operands_preserve_bytes_positions_width_and_bulk_precision()
 -> std::io::Result<()> {
     assert_eq!(
@@ -45,10 +41,6 @@ fn untrusted_translated_formats_never_write_through_pointers_or_succeed_with_wro
     assert!(format::render(b"%999999999999999999999999999999s", &[A::Bytes(b"x")]).is_err());
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Disabled NLS is an explicit build profile, never fallback from a failed native backend"
-)]
 fn disabled_profile_owns_c_string_prefixes_and_source_plural_selection() -> std::io::Result<()> {
     let backend = locale::disabled();
     assert_eq!(backend.gettext(None, b"one\0two")?, b"one");
@@ -61,10 +53,6 @@ fn disabled_profile_owns_c_string_prefixes_and_source_plural_selection() -> std:
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Reject unsupported translated operand contracts without accepting accidental ABI shapes"
-)]
 fn wide_and_mixed_position_translations_are_errors_and_zero_alternate_forms_are_exact()
 -> std::io::Result<()> {
     use gnunet_program_host::format::{Argument as A, render};

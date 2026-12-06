@@ -86,46 +86,140 @@ required-features = ["vpn"]
 workspace = true
 
 [features]
-default = ["cadet", "did", "fs", "identity", "namestore", "peerstore", "reclaim", "regex", "revocation", "statistics", "transport", "vpn"]
-cadet = ["dep:gnunet", "gnunet/official-cadet-client"]
-did = ["runtime", "dep:gnunet", "gnunet/official-did-client"]
-fs = ["runtime", "dep:gnunet", "gnunet/official-fs-network", "gnunet/official-identity-client", "gnunet/fs-compression"]
-identity = ["dep:gnunet", "dep:gnunet-client-host", "dep:gnunet-config", "dep:gnunet-native", "dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-runtime", "gnunet/official-identity-client"]
-namestore = ["identity", "gnunet/official-namestore-client", "gnunet/gnsrecord-text"]
-peerstore = ["dep:gnunet", "gnunet/official-peerstore-client"]
-reclaim = ["runtime", "dep:gnunet", "gnunet/official-identity-client", "gnunet/official-reclaim-client", "gnunet/reclaim-credentials"]
-regex = ["runtime", "dep:gnunet", "gnunet/official-regex-client"]
-revocation = ["runtime", "dep:gnunet", "gnunet/revocation", "gnunet/official-identity-client", "gnunet/official-revocation-client"]
-statistics = ["runtime"]
-transport = ["runtime", "dep:gnunet", "gnunet/official-transport-observation"]
-vpn = ["runtime", "dep:gnunet", "gnunet/official-vpn-client"]
-runtime = ["dep:gnunet-native", "dep:gnunet-ipc-unix", "dep:gnunet-client", "dep:gnunet-client-host", "dep:gnunet-config", "dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-runtime", "dep:gnunet-service-startup", "dep:gnunet-types"]
+default = [
+    "cadet",
+    "did",
+    "fs",
+    "identity",
+    "namestore",
+    "peerstore",
+    "reclaim",
+    "regex",
+    "revocation",
+    "statistics",
+    "transport",
+    "vpn",
+]
+# Shared by commands that consume JSON and drive asynchronous IPC.
+command = ["dep:serde_json", "dep:tokio"]
+# Installed commands resolve configured endpoints on the caller's runtime.
+configured-client = [
+    "command",
+    "dep:gnunet-client-host",
+    "dep:gnunet-config",
+    "dep:gnunet-program-host",
+    "dep:gnunet-resolver-broker",
+    "gnunet-program-host/runtime-clock",
+]
+# STATISTICS and TRANSPORT accept inherited parent control and drain stdout.
+foreground = [
+    "configured-client",
+    "dep:gnunet-native",
+    "dep:gnunet-service-runtime",
+    "dep:gnunet-service-startup",
+    "dep:gnunet-types",
+    "dep:nix",
+    "gnunet-program-host/resolver-broker",
+]
+
+cadet = ["command", "dep:gnunet", "gnunet/official-cadet-client"]
+did = ["configured-client", "dep:gnunet-native", "dep:zeroize", "gnunet/official-did-client", "tokio/signal"]
+fs = [
+    "configured-client",
+    "dep:gnunet-crypto",
+    "dep:gnunet-native",
+    "dep:zeroize",
+    "gnunet-program-host/output",
+    "gnunet-service-runtime/signals",
+    "gnunet/fs",
+    "gnunet/fs-compression",
+    "gnunet/gnsrecord",
+    "gnunet/official-fs-extraction",
+    "gnunet/official-fs-network",
+    "gnunet/official-identity-client",
+    "tokio/sync",
+]
+identity = [
+    "configured-client",
+    "dep:gnunet-native",
+    "dep:zeroize",
+    "gnunet-service-runtime/signals",
+    "gnunet/gnsrecord",
+    "gnunet/official-identity-client",
+    "gnunet/session-hpke",
+]
+namestore = [
+    "configured-client",
+    "dep:gnunet-native",
+    "dep:zeroize",
+    "gnunet-service-runtime/signals",
+    "gnunet/gnsrecord",
+    "gnunet/gnsrecord-text",
+    "gnunet/idna",
+    "gnunet/official-identity-client",
+    "gnunet/official-namestore-client",
+    "tokio/signal",
+]
+peerstore = ["command", "gnunet/official-peerstore-client", "tokio/signal"]
+reclaim = [
+    "configured-client",
+    "dep:zeroize",
+    "gnunet/gnsrecord",
+    "gnunet/official-identity-client",
+    "gnunet/official-reclaim-client",
+    "gnunet/reclaim-credentials",
+    "tokio/signal",
+]
+regex = [
+    "configured-client",
+    "dep:gnunet-hash",
+    "gnunet-service-runtime/signals",
+    "gnunet/gnsrecord",
+    "gnunet/official-regex-client",
+    "tokio/signal",
+]
+revocation = [
+    "configured-client",
+    "dep:gnunet-crypto",
+    "dep:gnunet-native",
+    "dep:zeroize",
+    "gnunet-service-runtime/signals",
+    "gnunet/gnsrecord",
+    "gnunet/official-identity-client",
+    "gnunet/official-revocation-client",
+    "gnunet/revocation",
+    "tokio/signal",
+    "tokio/sync",
+]
+statistics = ["foreground", "dep:gnunet-client", "dep:gnunet-statistics-host"]
+transport = ["foreground", "gnunet/official-transport-observation"]
+vpn = ["configured-client", "gnunet/official-vpn-client", "gnunet/vpn", "tokio/signal"]
 
 [dependencies]
 gnunet = { path = "../../crates/gnunet", default-features = false, optional = true }
-serde_json = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["rt", "net", "time", "fs", "signal", "sync"] }
-zeroize.workspace = true
+gnunet-crypto = { workspace = true, features = ["zone-keys"], optional = true }
+gnunet-hash = { workspace = true, optional = true }
+serde_json = { workspace = true, features = ["std"], optional = true }
+tokio = { workspace = true, features = ["rt", "net", "time"], optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "io-util", "sync"] }
 
-# The continuous consumer uses the same original configured native statistics
-# owner/Clock/Resolver as services; one Runtime is created only for this command.
 [target.'cfg(any(unix, windows))'.dependencies]
 gnunet-native = { workspace = true, optional = true }
-gnunet-ipc-unix = { workspace = true, optional = true }
+gnunet-statistics-host = { workspace = true, optional = true }
 gnunet-client = { workspace = true, optional = true }
 gnunet-client-host = { workspace = true, optional = true }
 gnunet-config = { workspace = true, optional = true }
-gnunet-program-host = { workspace = true, features = ["resolver-broker"], optional = true }
+gnunet-program-host = { workspace = true, optional = true }
 gnunet-resolver-broker = { workspace = true, optional = true }
 gnunet-service-runtime = { workspace = true, optional = true }
 gnunet-service-startup = { workspace = true, optional = true }
 gnunet-types = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["poll", "fs"] }
+nix = { workspace = true, features = ["poll", "fs"], optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 socket2.workspace = true

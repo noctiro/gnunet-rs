@@ -18,10 +18,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Public ordinary HELLO namespace from the official PEERSTORE header.
-pub const SUBSYSTEM: &[u8] = b"peerstore";
-/// `GNUNET_PEERSTORE_HELLO_KEY`; values are binary HELLO_URI frames.
-pub const KEY: &[u8] = b"peerstore-peer-hello-uri";
+use gnunet_wire::official::peerstore::{HELLO_KEY, HELLO_SUBSYSTEM};
 const MAX_FILE_BYTES: usize = u16::MAX as usize;
 const READ_LIMIT: usize = MAX_FILE_BYTES + 1;
 const HELLO_LIMITS: Limits = Limits {
@@ -59,9 +56,7 @@ impl Directory {
     /// HELLO_DIRECTORY and MAX_INCLUDED_HELLOS are explicit Rust host policies.
     pub fn configured(config: &Configuration) -> Result<Option<Self>, gnunet_config::Error> {
         if !config
-            .get(b"peerstore", b"USE_INCLUDED_HELLOS")
-            .map(|_| config.get_yesno(b"peerstore", b"USE_INCLUDED_HELLOS"))
-            .transpose()?
+            .get_optional_yesno(b"peerstore", b"USE_INCLUDED_HELLOS")?
             .unwrap_or(false)
         {
             return Ok(None);
@@ -98,9 +93,7 @@ impl Directory {
         config: &Configuration,
     ) -> Result<Self, gnunet_config::Error> {
         let maximum = config
-            .get(b"peerstore-rust", b"MAX_INCLUDED_HELLOS")
-            .map(|_| config.get_number(b"peerstore-rust", b"MAX_INCLUDED_HELLOS"))
-            .transpose()?
+            .get_optional_number(b"peerstore-rust", b"MAX_INCLUDED_HELLOS")?
             .unwrap_or(1024);
         let maximum = usize::try_from(maximum).map_err(|_| gnunet_config::Error::Overflow)?;
         Self::new(path, maximum).map_err(|_| gnunet_config::Error::InvalidValue)
@@ -179,8 +172,8 @@ impl Included {
         Record {
             peer: self.peer,
             expiry: self.expiry,
-            subsystem: Some(SUBSYSTEM),
-            key: Some(KEY),
+            subsystem: Some(HELLO_SUBSYSTEM),
+            key: Some(HELLO_KEY),
             value: &self.value,
         }
     }

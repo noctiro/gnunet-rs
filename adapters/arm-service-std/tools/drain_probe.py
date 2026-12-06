@@ -2,11 +2,14 @@
 """Actual unchanged normal ARM daemon late-control admission during child drain."""
 import argparse,json,os,socket,struct,subprocess,sys,time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/reference"))
+import arm_reference
 PACKAGE=Path(__file__).resolve().parents[1]
 def main():
- p=argparse.ArgumentParser();p.add_argument('--repository',type=Path,required=True);p.add_argument('--upstream',type=Path,required=True);p.add_argument('--reference',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args();sys.path.insert(0,str(a.repository/'adapters/arm-std/tools'));import reference
- out=a.output.resolve();assert not out.exists() and not out.is_relative_to(PACKAGE) and not out.is_relative_to(a.repository);out.mkdir();ref,inputs=reference.load(a.reference,a.upstream,a.repository);inputs.update({str(path):reference.sha(path)for path in [Path(__file__),PACKAGE/'tools/drain_child.c',a.repository/'adapters/arm-std/tools/reference.py']});binary=Path(ref['artifacts']['service']['path']);assert reference.sha(binary)==ref['artifacts']['service']['sha256'];inputs[str(binary)]=reference.sha(binary)
- child=out/'owned-child';c=subprocess.run(['cc',str(PACKAGE/'tools/drain_child.c'),'-Wall','-Wextra','-Werror','-o',str(child)],capture_output=True);(out/'compile.stderr').write_bytes(c.stderr);assert c.returncode==0;inputs[str(child)]=reference.sha(child)
+ p=argparse.ArgumentParser();p.add_argument('--repository',type=Path,required=True);p.add_argument('--upstream',type=Path,required=True);p.add_argument('--reference',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
+ out=a.output.resolve();assert not out.exists() and not out.is_relative_to(PACKAGE) and not out.is_relative_to(a.repository);out.mkdir();ref,inputs=arm_reference.load(a.reference,a.upstream,a.repository);inputs.update({str(path):arm_reference.sha(path)for path in [Path(__file__),PACKAGE/'tools/drain_child.c']});binary=Path(ref['artifacts']['service']['path']);assert arm_reference.sha(binary)==ref['artifacts']['service']['sha256'];inputs[str(binary)]=arm_reference.sha(binary)
+ child=out/'owned-child';c=subprocess.run(['cc',str(PACKAGE/'tools/drain_child.c'),'-Wall','-Wextra','-Werror','-o',str(child)],capture_output=True);(out/'compile.stderr').write_bytes(c.stderr);assert c.returncode==0;inputs[str(child)]=arm_reference.sha(child)
  base=out/'base';base.mkdir();trace=out/'child.trace';endpoint=out/'arm.sock';cfg=out/'owned.conf';cfg.write_text('[paths]\nGNUNET_HOME = '+str(out/'home')+'\nDEFAULTCONFIG = '+str(cfg)+'\n[arm]\nUNIXPATH = '+str(endpoint)+'\nPORT = 0\nHOSTNAME = localhost\nSTART_SYSTEM_SERVICES = NO\nSTART_USER_SERVICES = YES\n[hold]\nTYPE = SIMPLE\nBINARY = distinct-argv-zero\nPREFIX = '+str(child)+'\nRUN_PER_USER = YES\nPIPECONTROL = NO\nNOARMBIND = YES\n')
  env={k:v for k,v in os.environ.items()if not k.startswith(('GNUNET_','LISTEN_'))};env.update(ref['runtime_environment'],GNUNET_BASE_CONFIG=str(base),GNUNET_ARM_DRAIN_TRACE=str(trace),LC_ALL='C');frames=[];checks=[];process=None;peers=[]
  def receive(peer):
@@ -47,5 +50,5 @@ def main():
    try:process.wait(timeout=3)
    except subprocess.TimeoutExpired:process.kill();process.wait(timeout=2)
   stdout.close();stderr.close()
- after,current=reference.load(a.reference,a.upstream,a.repository);assert ref==after and all(reference.sha(path)==value for path,value in inputs.items());result={'status':'passed','scope':'actual unchanged normal C ARM daemon; finite owned slow TERM child; no Rust equivalence claim','checks':checks,'count':len(checks),'actual_frames':frames,'inputs':inputs,'inputs_unchanged':True,'daemon_exit':process.returncode};(out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({'status':'passed','checks':len(checks),'result':str(out/'result.json')}))
+ after,current=arm_reference.load(a.reference,a.upstream,a.repository);assert ref==after and all(arm_reference.sha(path)==value for path,value in inputs.items());result={'status':'passed','scope':'actual unchanged normal C ARM daemon; finite owned slow TERM child; no Rust equivalence claim','checks':checks,'count':len(checks),'actual_frames':frames,'inputs':inputs,'inputs_unchanged':True,'daemon_exit':process.returncode};(out/'result.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps({'status':'passed','checks':len(checks),'result':str(out/'result.json')}))
 if __name__=='__main__':main()

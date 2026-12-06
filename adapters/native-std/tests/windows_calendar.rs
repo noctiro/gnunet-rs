@@ -11,10 +11,6 @@ use std::{
 };
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent UTC/Gregorian literals check native conversion and prevent local-zone leakage in UTC output"
-)]
 fn utc_and_explicit_locale_keep_calendar_zone_and_wide_literals() -> io::Result<()> {
     let utc = Calendar::from_epoch(1_700_000_000, Zone::Utc)?;
     let c = LocaleSnapshot::named(b"C")?;
@@ -50,10 +46,6 @@ fn utc_and_explicit_locale_keep_calendar_zone_and_wide_literals() -> io::Result<
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Malformed formats and range/capacity errors are ordinary failures, never invalid-parameter-handler process termination"
-)]
 fn invalid_native_formats_and_ranges_fail_without_global_error_handlers() -> io::Result<()> {
     let utc = Calendar::from_epoch(1_700_000_000, Zone::Utc)?;
     for pattern in ["%", "%#", "%n%Q", "%Q", "%##Y", "%EY"] {
@@ -76,10 +68,6 @@ fn invalid_native_formats_and_ranges_fail_without_global_error_handlers() -> io:
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Signed and expanded-year UTC fixtures must not be narrowed to the native 1970..3000 epoch"
-)]
 fn full_protocol_years_keep_real_numeric_and_iso_week_fields() -> io::Result<()> {
     let c = LocaleSnapshot::named(b"C")?;
     for (seconds, expected) in [

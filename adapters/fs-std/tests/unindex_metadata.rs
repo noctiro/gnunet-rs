@@ -1,10 +1,6 @@
 //! Selected extraction must finish before deletion; durable recovery reuses
 //! the actual first selection. These local wire peers are not C/P2P acceptance.
-#![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "These fallible regressions assert actual selection, native requests and persisted receipts"
-)]
+#![cfg(all(unix, feature = "network", feature = "extraction"))]
 use gnunet_datastore_host::{
     Client, Instance, Limits as NativeLimits, ProtocolClient, ProtocolLimits, ReservationSlot, Slot,
 };

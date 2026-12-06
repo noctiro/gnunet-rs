@@ -1,8 +1,7 @@
 //! Unix privilege, bind and inherited close-set startup order.
 use super::{Failure, foreground, reporting, settings};
-use gnunet_program_host::{
-    logging::Logger, policy::Level, service as lifecycle, shared_clock::SharedClock,
-};
+use gnunet_config::Configuration;
+use gnunet_program_host::{logging::Logger, policy::Level, shared_clock::SharedClock};
 use gnunet_service_runtime::{Activation, BoundListeners};
 use gnunet_service_startup::{
     ControlNotice, GroupsProfile, ParentControl, RebindHold, apply_privileges, configured_user,
@@ -11,8 +10,8 @@ use gnunet_service_startup::{
 
 /// Explicit original owners captured/selected by the fresh main process.
 pub struct Startup<'a, 'log> {
-    /// Actual standard SERVICE selection (not PROGRAM/GNUNET_ARGS).
-    pub selected: &'a lifecycle::Selected,
+    /// Loaded SERVICE configuration from the original invocation, before fork.
+    pub config: &'a Configuration,
     /// ARM-self CLOSE_LSOCKS route; never adopted as service listener sockets.
     pub inherited: RebindHold,
     /// Original optional parent-to-child signal control descriptor.
@@ -36,7 +35,7 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
         return Err("ARM SERVICE must start before an existing runtime".into());
     }
     let Startup {
-        selected,
+        config,
         inherited,
         parent,
         notice,
@@ -53,10 +52,9 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
             );
             reports.startup_check()?
         }
-        let config = settings::configuration(selected.configuration())?;
-        clock.testing_skew(&config)?;
-        let settings = settings::Settings::read(&config)?;
-        let user = configured_user(&config, b"arm")?
+        clock.testing_skew(config)?;
+        let settings = settings::Settings::read(config)?;
+        let user = configured_user(config, b"arm")?
             .as_deref()
             .map(resolve_user)
             .transpose()?;
@@ -65,7 +63,7 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
             .build()?;
         let prepared = {
             let _entered = runtime.enter();
-            BoundListeners::prepare_before_identity(&config, b"arm", Activation::default())?
+            BoundListeners::prepare_before_identity(config, b"arm", Activation::default())?
         };
         let privileges = apply_privileges(user.as_ref(), GroupsProfile::WithInitgroups)?;
         if user.is_some() {
@@ -76,10 +74,10 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
             );
             reports.startup_check()?
         }
-        // Unix is created under the actual target account, avoiding root-owned0700
-        // sockets unusable after USER. CLOSE_LSOCKS EOF is only an early-bind fact,
-        // never a replacement for the separate daemon parent's ready byte.
-        let bound = runtime.block_on(prepared.finish())?;
+        // Create the local socket under the actual target account. CLOSE_LSOCKS
+        // EOF reports early binding; the daemon parent receives readiness separately.
+        let bound =
+            runtime.block_on(prepared.finish_with_access(settings.local_listener_access()))?;
         for error in bound.failures() {
             reports.warning(
                 "arm.listener.alternate",
@@ -96,8 +94,8 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
             foreground::run(foreground::Inputs {
                 bound,
                 parent,
-                settings: &settings,
-                config: &config,
+                settings,
+                config,
                 clock,
                 reports: &reports,
                 ready,

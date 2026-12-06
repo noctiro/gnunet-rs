@@ -14,7 +14,7 @@ alloc = []
 dnssec-crypto = [
     "dep:crypto-bigint",
     "dep:ed448-goldilocks",
-    "dep:gnunet-crypto",
+    "dep:gnunet-eddsa",
     "dep:p256",
     "dep:p384",
     "dep:sha1",
@@ -27,7 +27,7 @@ gnunet-types.workspace = true
 gnunet-wire.workspace = true
 crypto-bigint = { workspace = true, optional = true }
 ed448-goldilocks = { workspace = true, optional = true }
-gnunet-crypto = { workspace = true, optional = true }
+gnunet-eddsa = { workspace = true, optional = true }
 p256 = { workspace = true, optional = true }
 p384 = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }

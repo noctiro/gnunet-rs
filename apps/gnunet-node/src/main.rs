@@ -22,18 +22,22 @@ use options::Options;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage: gnunet-node --state-directory PATH --ipc-directory PATH \
-[--config FILE] [--bootstrap-data-directory PATH] [--system-dns | --no-dns | --dns-server ADDR ...] \
-[--nat-helpers-directory PATH] \
+[--config FILE] [--bootstrap-data-directory PATH] [--no-dns | --dns-server ADDR ...] \
 [--startup-timeout-ms N] [--drain-timeout-ms N] \
-(--outbound-tcp | (--tcp-bind ADDR | --tcp-dual-stack PORT) --udp4-bind ADDR [--udp6-bind ADDR])";
+[--tcp-bind ADDR ... | --tcp-dual-stack PORT] [--udp4-bind ADDR] [--udp6-bind ADDR]\n\
+  Select at least one communicator with a bind option or --config.\n\
+  --outbound-tcp selects TCP dialing only and requires IP DHTU to be disabled.";
 
 fn run() -> Result<()> {
     let mut argv = std::env::args_os().skip(1);
     let first = argv.next();
     match first.as_deref().and_then(std::ffi::OsStr::to_str) {
-        #[cfg(any(
-            all(target_os = "linux", not(target_env = "ohos")),
-            target_os = "freebsd"
+        #[cfg(all(
+            feature = "system-dns",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "freebsd"
+            )
         ))]
         Some(gnunet_node_host::SYSTEM_DNS_WORKER_ARGUMENT) => {
             gnunet_node_host::serve_system_dns_worker(
@@ -71,9 +75,12 @@ fn run() -> Result<()> {
                 Some("-h" | "--help")
             ) {
                 writeln!(output, "{USAGE}")?;
+                #[cfg(feature = "nat-reversal")]
+                writeln!(output, "  NAT reversal: [--nat-helpers-directory PATH]")?;
+                #[cfg(feature = "system-dns")]
                 writeln!(
                     output,
-                    "  Resolver: default to system DNS where supported; --no-dns disables upstream lookups"
+                    "  Resolver: --system-dns uses system policy (the desktop default)"
                 )?;
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 writeln!(

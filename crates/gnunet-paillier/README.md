@@ -1,11 +1,9 @@
 # GNUnet Paillier primitive
 
-This independent `no_std` crate implements the arithmetic used by the
-installed old SCALARPRODUCT Paillier profile. It has no allocator, RNG singleton,
-network/file operation, native dependency, C FFI or hidden task. It uses existing
-RustCrypto crypto-bigint0.7.9 with zeroize, the existing explicit fallible
-`gnunet_crypto::Entropy` port and gnunet-types only; no new registry package or
-download is needed.
+This `no_std` crate implements the arithmetic for GNUnet's Paillier profile.
+Its jobs use `crypto-bigint` and `zeroize` for fixed-size arithmetic and receive
+randomness through the caller's `gnunet_types::Entropy` provider. They do not
+allocate, perform I/O or depend on the peer-signature and wire codecs.
 
 ## Wire format
 

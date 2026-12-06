@@ -1,11 +1,11 @@
-//! Fresh standalone child processes exercise real Windows stderr ownership.
+//! Fresh standalone child processes exercise real Windows standard streams.
 #[cfg(windows)]
 mod windows {
     use gnunet_native::{
         paths,
         stdio::{
             ConsoleDetachFailure, DetachedStderr, PreparedStderr, ProcessStderr,
-            Stdio as NativeStdio, detach_console,
+            Stdio as NativeStdio, detach_console, stdout_file, suppress_output,
         },
     };
     use std::{
@@ -60,30 +60,55 @@ mod windows {
     }
     #[expect(
         unsafe_code,
-        reason = "The child just installed a valid fd2; GetStdHandle is borrowed and _get_osfhandle queries only that known-live descriptor"
+        reason = "The fixture queries only installed child output descriptors and their borrowed Win32 slots"
     )]
-    fn check_independent_owners() -> io::Result<()> {
+    fn check_independent_owners(handle: u32, slot: i32) -> io::Result<()> {
         // SAFETY: no descriptor mutation occurs concurrently in this child.
-        let (win32, crt) = unsafe { (GetStdHandle(STD_ERROR_HANDLE), libc::get_osfhandle(2)) };
+        let (win32, crt) = unsafe { (GetStdHandle(handle), libc::get_osfhandle(slot)) };
         check(
             win32 as isize != crt,
-            "Win32 stderr aliases CRT-owned handle",
+            "Win32 output aliases CRT-owned handle",
         )
     }
     fn write_markers(prefix: &str) -> io::Result<()> {
-        check_independent_owners()?;
+        check_independent_owners(STD_ERROR_HANDLE, 2)?;
         io::stderr().write_all(format!("{prefix}:Rust\n").as_bytes())?;
-        let bytes = format!("{prefix}:CRT\n");
+        write_crt(2, format!("{prefix}:CRT\n").as_bytes())
+    }
+    fn write_crt(slot: i32, bytes: &[u8]) -> io::Result<()> {
         #[expect(
             unsafe_code,
-            reason = "Known-live installed fd2 receives one bounded byte buffer; the child excludes all mutation and the fixture checks the exact write count"
+            reason = "The fixture only writes bounded markers to known-live child descriptors"
         )]
         // SAFETY: buffer is live for the synchronous write and its length fits u32.
-        let count = unsafe { libc::write(2, bytes.as_ptr().cast(), bytes.len() as u32) };
+        let count = unsafe { libc::write(slot, bytes.as_ptr().cast(), bytes.len() as u32) };
         check(
             count == bytes.len() as i32,
-            "CRT stderr write failed or was short",
+            "CRT marker write failed or was short",
         )
+    }
+    #[expect(
+        unsafe_code,
+        reason = "This fresh child owns both output routes before any buffered stream users"
+    )]
+    fn redirect_child() -> io::Result<()> {
+        let mut original_stdout = stdout_file()?;
+        let stderr_claim = claim()?;
+        // SAFETY: the child is quiescent; the active test claim must refuse overlap.
+        check(
+            unsafe { suppress_output() }.is_err(),
+            "overlapping output claim",
+        )?;
+        drop(stderr_claim);
+        // SAFETY: all stream users are quiescent, and the original stdout is an owned duplicate.
+        unsafe { suppress_output()? };
+
+        check_independent_owners(STD_OUTPUT_HANDLE, 1)?;
+        io::stdout().write_all(b"stdout:Rust\n")?;
+        io::stdout().flush()?;
+        write_crt(1, b"stdout:CRT\n")?;
+        write_markers("stderr")?;
+        original_stdout.write_all(b"original stdout\n")
     }
     fn set_standard(which: u32, handle: HANDLE) -> io::Result<()> {
         #[expect(
@@ -136,6 +161,9 @@ mod windows {
         check(status == 0, "closing a known-live CRT slot failed")
     }
     fn child(case: &str, directory: &Path) -> io::Result<()> {
+        if case == "redirect-output" {
+            return redirect_child();
+        }
         if case.starts_with("stdout-") {
             let original = io::stdout().as_raw_handle();
             let mut output = gnunet_native::stdio::Output::stdout()?;
@@ -364,6 +392,22 @@ mod windows {
                 "stdout bytes or pinned identity changed",
             )?;
         }
+        let output = Command::new(std::env::current_exe()?)
+            .arg("--stderr-child")
+            .arg("redirect-output")
+            .arg(&directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()?;
+        check(
+            output.status.success(),
+            "combined output redirection failed",
+        )?;
+        check(
+            output.stdout == b"original stdout\n" && output.stderr.is_empty(),
+            "redirected stream bytes reached the original routes",
+        )?;
         for case in ["normal", "repeat", "closed-stderr", "closed-all"] {
             let path = directory.join(case);
             fs::create_dir(&path)?;

@@ -7,7 +7,60 @@ use gnunet_service_runtime::{
     service::{PeerAddress, ServiceOptions},
 };
 use gnunet_types::Error as Fault;
-use std::{io, rc::Rc, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+
+/// Explicit storage selection for a NAMECACHE service.
+#[derive(Debug)]
+pub enum Backend {
+    /// Bounded volatile memory with no state to recover.
+    Memory,
+    /// Private local storage with exclusive writer ownership.
+    Local(LocalStorage),
+    /// Validated PostgreSQL settings for the original database session.
+    #[cfg(feature = "postgres")]
+    Postgres(Box<gnunet_postgres_host::Settings>),
+}
+
+impl Backend {
+    /// Backend name used in service diagnostics.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Memory => "volatile-memory",
+            Self::Local(local) => local.name(),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(_) => "postgres",
+        }
+    }
+
+    /// Whether normal shutdown retains state for the next service instance.
+    #[must_use]
+    pub const fn is_persistent(&self) -> bool {
+        !matches!(self, Self::Memory)
+    }
+}
+
+/// Private file selected for NAMECACHE's local persistent storage.
+#[derive(Clone, Debug)]
+pub enum LocalStorage {
+    /// One atomically published, versioned flat file.
+    Flat(PathBuf),
+    /// One transactionally updated SQLite database.
+    #[cfg(feature = "sqlite")]
+    Sqlite(PathBuf),
+}
+
+impl LocalStorage {
+    /// The official backend selector used for startup diagnostics.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Flat(_) => "flat",
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(_) => "sqlite",
+        }
+    }
+}
 /// Actual original error. No native failure is replaced with a cache success.
 #[derive(Debug)]
 pub enum Error {
@@ -85,7 +138,8 @@ pub struct Limits {
     pub frame_bytes: usize,
     /// Per-source immutable output frames, including partial head.
     pub output_frames: usize,
-    /// Per-source retained immutable output bytes.
+    /// Per-source queued wire bytes, including the whole frame during a partial write.
+    /// Shared backing may retain up to `frame_bytes` additional bytes per source.
     pub output_bytes: usize,
     /// Maximum bytes attempted in one actual read/write syscall.
     pub io_slice_bytes: usize,
@@ -187,7 +241,7 @@ pub enum Event {
         /// Original frame serial.
         write: u64,
     },
-    /// Actual expired rows removed by the explicit clock maintenance.
+    /// Expired queries removed during lookup or clock maintenance.
     Expired {
         /// Actual removed distinct queries.
         count: usize,
@@ -214,7 +268,7 @@ pub struct Report {
     pub handled: u64,
     /// Actual complete local output writes.
     pub written: u64,
-    /// Actual queries discarded by expiry maintenance.
+    /// Queries discarded by expiry during lookup or maintenance.
     pub expired: u64,
 }
 /// Source and cache state sampled at shutdown.

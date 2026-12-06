@@ -3,7 +3,7 @@
 use super::{Brand, Peer, RoutingIdentity};
 use crate::{
     routing::{
-        BucketSlots, bucket,
+        BucketSlots, bucket, peer_key,
         roster::{self, Roster},
     },
     service::reserve_rows,
@@ -65,6 +65,25 @@ impl<'id> Peers<'id> {
         self.identities().any(|peer| peer.public() == identity)
     }
 
+    pub(super) fn wants_address(&self, public: &[u8; 32]) -> bool {
+        public != self.local.public()
+            && (self.contains_identity(public)
+                || (!self.is_full() && self.bucket_has_room(&peer_key(public))))
+    }
+
+    fn bucket_has_room(&self, key: &[u8; 64]) -> bool {
+        let local = self.local.key();
+        bucket(local, key).is_some_and(|wanted| {
+            self.rows.len() < self.bucket_size
+                || self
+                    .admitted()
+                    .filter(|(_, key)| bucket(local, key) == Some(wanted))
+                    .take(self.bucket_size)
+                    .count()
+                    < self.bucket_size
+        })
+    }
+
     pub(super) fn index(&self, peer: Peer<'id>) -> Result<PeerIndex, Error> {
         if peer.brand != self.brand {
             return Err(Error::InvalidInput);
@@ -83,6 +102,10 @@ impl<'id> Peers<'id> {
         Ok(&self.rows[self.index(peer)?.0].identity)
     }
 
+    pub(super) fn has_routing_slot(&self, peer: Peer<'id>) -> Result<bool, Error> {
+        Ok(roster::marked(&self.admitted, self.index(peer)?.0))
+    }
+
     pub(super) fn identities(&self) -> impl Iterator<Item = &RoutingIdentity> {
         self.rows.iter().map(|row| &row.identity)
     }
@@ -93,17 +116,8 @@ impl<'id> Peers<'id> {
         reserve_rows(&mut self.rows, index + 1, self.limit)?;
         reserve_rows(&mut self.admitted, words, roster::word_len(self.limit))?;
         let identity = RoutingIdentity::new(public);
-        let local = self.local.key();
         // A new row can take an unused slot but cannot displace an earlier row.
-        let admitted = bucket(local, identity.key()).is_some_and(|new_bucket| {
-            index < self.bucket_size
-                || self
-                    .admitted()
-                    .filter(|(_, key)| bucket(local, key) == Some(new_bucket))
-                    .take(self.bucket_size)
-                    .count()
-                    < self.bucket_size
-        });
+        let admitted = self.bucket_has_room(identity.key());
         self.rows.push(PeerRow { token, identity });
         self.admitted.resize(words, 0);
         if admitted {

@@ -1,14 +1,13 @@
 //! Original DHT logical intent, physical epochs and exact wire attempts.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Behavioral protocol tests assert original owners and exact refused transitions."
-)]
 use gnunet_dht_client::{
     Action, Cancel, Client, Event, Get, Ignored, Instance, Limits, Monitor, Outcome, ipc,
 };
 use gnunet_types::Error;
-use gnunet_wire::official::{AbsoluteTime, OwnedFrame, datastore, dht::Path};
+use gnunet_wire::official::{
+    AbsoluteTime, FrameBuffer, OwnedFrame, datastore,
+    dht::{PATH_ELEMENT_LEN, Path, RouteOptions},
+};
 fn query(key: &[u8; 64]) -> Get<'_> {
     Get {
         key,
@@ -71,6 +70,76 @@ fn zero_wire_id_is_opaque_and_original_result_is_delivered() -> Result<(), Error
     assert_eq!(received.result()?.payload, b"value");
     Ok(())
 }
+
+#[test]
+fn result_block_transfer_retains_only_bounded_backing() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut c = Client::new(&mut instance, Limits::default())?;
+    let key = [1; 64];
+    let q = c.get(query(&key))?;
+    let epoch = c.connect()?;
+    written(&mut c)?;
+    let block = [0x33; 1024];
+    let plain = ipc::ResultMessage {
+        block_type: 8,
+        options: 0,
+        put_path: Path::empty(),
+        get_path: Path::empty(),
+        id: c.request_id(q)?,
+        expiration: AbsoluteTime::NEVER,
+        key: &key,
+        truncated_peer: None,
+        payload: &block,
+    };
+    let routed = ipc::ResultMessage {
+        options: u32::from((RouteOptions::RECORD_ROUTE | RouteOptions::TRUNCATED).bits()),
+        put_path: Path::new(&[0x44; 3 * PATH_ELEMENT_LEN])?,
+        get_path: Path::new(&[0x55; PATH_ELEMENT_LEN])?,
+        truncated_peer: Some(&[0x66; 32]),
+        ..plain
+    };
+    let plain_len = plain.encoded_len()?;
+    for (result, limit, retained) in [
+        (plain, 2048, plain_len),
+        (routed, 2048, block.len()),
+        (plain, block.len(), block.len()),
+    ] {
+        let len = result.encoded_len()?;
+        let mut input = FrameBuffer::zeroed(len, 0)?;
+        result.encode(input.bytes_mut())?;
+        let block_start = input[len - block.len()..].as_ptr();
+        let received = c.receive_input(epoch, input.input())?;
+        assert!(input.is_empty());
+        assert_eq!(received.result()?, result);
+        let payload = received.into_result_payload(limit)?;
+        assert_eq!(payload.bytes(), &block);
+        assert_eq!(payload.retained_bytes(), retained);
+        if retained == len {
+            assert_eq!(payload.as_ptr(), block_start);
+        } else {
+            assert_ne!(payload.as_ptr(), block_start);
+        }
+    }
+
+    let mut bytes = vec![0; plain_len];
+    plain.encode(&mut bytes)?;
+    assert!(matches!(
+        c.receive(epoch, &bytes)?
+            .into_result_payload(block.len() - 1),
+        Err(Error::TooLarge)
+    ));
+    ipc::ResultMessage {
+        id: ipc::RequestId([0xff; 8]),
+        ..plain
+    }
+    .encode(&mut bytes)?;
+    assert!(matches!(
+        c.receive(epoch, &bytes)?.into_result_payload(block.len()),
+        Err(Error::Unsupported)
+    ));
+    Ok(())
+}
+
 #[test]
 fn foreign_instance_and_retired_epoch_never_address_new_query() -> Result<(), Error> {
     let (mut i, mut j) = (Instance::new(), Instance::new());
@@ -259,6 +328,44 @@ fn ready_queries_rotate_chunks_and_reuse_only_retired_slots() -> Result<(), Erro
 }
 
 #[test]
+fn reconnect_rebuilds_ready_order_without_replaying_a_queued_stop() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut c = Client::new(
+        &mut instance,
+        Limits {
+            gets: 3,
+            ..Limits::default()
+        },
+    )?;
+    let key = [19; 64];
+    let first = c.get(query(&key))?;
+    let stopping = c.get(query(&key))?;
+    let last = c.get(query(&key))?;
+    c.known(first, &[[1; 64]])?;
+    let old = c.connect()?;
+    assert_eq!(written(&mut c)?.0, Action::Get(first));
+    assert_eq!(written(&mut c)?.0, Action::Get(stopping));
+    assert_eq!(c.stop(stopping)?, Cancel::Draining);
+
+    c.lost(old)?;
+    assert_eq!(c.request_id(stopping), Err(Error::Stale));
+    let replacement = c.get(query(&key))?;
+    c.connect()?;
+    for get in [first, last, replacement] {
+        assert_eq!(written(&mut c)?.0, Action::Get(get));
+    }
+    assert_eq!(
+        written(&mut c)?.0,
+        Action::Known {
+            get: first,
+            count: 1
+        }
+    );
+    assert!(c.next_size().is_none());
+    Ok(())
+}
+
+#[test]
 fn explicit_known_duplicates_and_capacity_refusal_are_atomic_and_chunked() -> Result<(), Error> {
     let mut i = Instance::new();
     let mut c = Client::new(
@@ -339,7 +446,7 @@ fn full_optional_history_never_blocks_actual_results_or_fakes_retention() -> Res
     };
     assert_eq!(
         k.hashes.iter().copied().collect::<Vec<_>>(),
-        vec![gnunet_crypto::hash512(b"first")]
+        vec![gnunet_hash::hash512(b"first")]
     );
     Ok(())
 }
@@ -442,8 +549,8 @@ fn known_history_grows_on_demand_under_the_shared_source_budget() -> Result<(), 
         }
     );
     assert!(known.hashes.iter().copied().eq([
-        gnunet_crypto::hash512(b"first result"),
-        gnunet_crypto::hash512(b"next result"),
+        gnunet_hash::hash512(b"first result"),
+        gnunet_hash::hash512(b"next result"),
     ]));
     c.close();
     assert_eq!(c.snapshot().source_bytes, 0);
@@ -762,6 +869,7 @@ fn unsupported_todo152_never_completes_a_put() -> Result<(), Error> {
     assert_eq!(c.snapshot().operations, 1);
     Ok(())
 }
+#[cfg(feature = "hello-offer")]
 #[test]
 fn hello_offer_requires_actual_signature_expiry_and_preserves_metadata_only_coverage()
 -> Result<(), Error> {
@@ -774,7 +882,7 @@ fn hello_offer_requires_actual_signature_expiry_and_preserves_metadata_only_cove
     let mut storage = [0; 128];
     let mut builder = HelloBuilder::new(&mut storage, limits);
     builder.add_address(b"a://original")?;
-    let key = gnunet_crypto::EddsaPrivateKey::from_seed([55; 32]);
+    let key = gnunet_eddsa::EddsaPrivateKey::from_seed([55; 32]);
     let hello = builder.sign(
         &key,
         AbsoluteTime::from_micros(5),
@@ -795,6 +903,30 @@ fn hello_offer_requires_actual_signature_expiry_and_preserves_metadata_only_cove
         Err(Error::NotReady)
     ));
     c.connect()?;
+    for bounded in [
+        gnunet_hello::Limits {
+            maximum_input_bytes: url.len() - 1,
+            ..limits
+        },
+        gnunet_hello::Limits {
+            maximum_address_bytes: 1,
+            ..limits
+        },
+        gnunet_hello::Limits {
+            maximum_addresses: 0,
+            ..limits
+        },
+    ] {
+        assert!(matches!(
+            c.offer_hello(
+                url,
+                Scratch::Fixed(&mut scratch),
+                bounded,
+                AbsoluteTime::UNIX_EPOCH
+            ),
+            Err(Error::Capacity)
+        ));
+    }
     assert!(
         c.offer_hello(
             url,
@@ -822,8 +954,8 @@ fn hello_offer_requires_actual_signature_expiry_and_preserves_metadata_only_cove
         Outcome::Written
     );
     let unsigned = builder.with_signature(
-        gnunet_crypto::EddsaPublicKey::from_bytes([0; 32]),
-        gnunet_crypto::EddsaSignature::from_bytes([0; 64]),
+        gnunet_eddsa::EddsaPublicKey::from_bytes([0; 32]),
+        gnunet_eddsa::EddsaSignature::from_bytes([0; 64]),
         AbsoluteTime::from_micros(5),
     );
     let mut bad = [0; 1024];
@@ -837,6 +969,37 @@ fn hello_offer_requires_actual_signature_expiry_and_preserves_metadata_only_cove
         .is_err()
     );
     assert_eq!(c.snapshot().operations, 0);
+    Ok(())
+}
+#[cfg(feature = "hello-offer")]
+#[test]
+fn full_command_budget_refuses_hello_before_parsing() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut c = Client::new(
+        &mut instance,
+        Limits {
+            operations: 1,
+            ..Limits::default()
+        },
+    )?;
+    c.connect()?;
+    c.put(put(&[0; 64], b"pending"))?;
+    let before = c.snapshot();
+    let limits = gnunet_hello::Limits {
+        maximum_input_bytes: 128,
+        maximum_address_bytes: 64,
+        maximum_addresses: 1,
+    };
+    assert!(matches!(
+        c.offer_hello(
+            b"invalid",
+            gnunet_hello::Scratch::Fixed(&mut []),
+            limits,
+            AbsoluteTime::UNIX_EPOCH
+        ),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(c.snapshot(), before);
     Ok(())
 }
 #[test]

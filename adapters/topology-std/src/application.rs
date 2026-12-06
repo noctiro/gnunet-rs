@@ -1,5 +1,5 @@
 //! Actual official TRANSPORT application1300/1301, one bounded original change.
-use crate::{Bound, Error, Event};
+use crate::{Bound, Error, Event, alloc};
 use gnunet_client_host::{
     EndpointSource,
     channel::{Channel, ConnectionStep},
@@ -8,8 +8,8 @@ use gnunet_service_runtime::framing::{
     Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep,
 };
 use gnunet_topology::Control;
-use gnunet_transport::{PeerId, application::Preference};
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::transport_application::{PREFERENCE_BYTES, Preference, Request};
 use std::task::{Context, Poll};
 use tokio::time::Instant;
 #[derive(Clone, Copy)]
@@ -49,7 +49,7 @@ fn framing(io: usize) -> FrameLimits {
         frame_bytes: 65535,
         ordinary: Budget {
             frames: 2,
-            bytes: 88,
+            bytes: 2 * PREFERENCE_BYTES,
         },
         reserved: Budget::default(),
         accounting: Accounting::Retained,
@@ -81,30 +81,26 @@ impl Application {
         if !self.ready() {
             return Err(Fault::WouldBlock.into());
         }
-        let mut frames = Vec::new();
-        frames.try_reserve_exact(2).map_err(|_| Fault::Capacity)?;
-        let preference = Preference {
-            priority: 1,
-            peer: PeerId(peer),
-            bandwidth: 0,
-        };
-        for cancel in [true, false] {
-            if (cancel && job.before() == 0) || (!cancel && job.after() == 0) {
-                continue;
+        let preference = Preference::background(peer);
+        let requests = [
+            (job.before() != 0).then_some(Request::Cancel(preference)),
+            (job.after() != 0).then_some(Request::Suggest(preference)),
+        ];
+        let total = requests.iter().flatten().count();
+        let mut frames = [None, None];
+        for (request, slot) in requests.into_iter().zip(&mut frames) {
+            if let Some(request) = request {
+                let mut data = alloc(PREFERENCE_BYTES)?;
+                request.encode(&mut data)?;
+                *slot = Some(OwnedFrame::new(data));
             }
-            let mut data = Vec::new();
-            data.try_reserve_exact(44).map_err(|_| Fault::Capacity)?;
-            data.resize(44, 0);
-            preference.encode(cancel, &mut data)?;
-            frames.push(OwnedFrame::new(data));
         }
-        let total = frames.len();
         if total == 0 {
             return Err(Fault::InvalidInput.into());
         }
         let sequence = self.next.checked_add(1).ok_or(Fault::Overflow)?;
         self.next = sequence;
-        for (index, frame) in frames.into_iter().enumerate() {
+        for (index, frame) in frames.into_iter().flatten().enumerate() {
             if let Err(e) = self
                 .channel
                 .framing_mut()

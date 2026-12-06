@@ -14,11 +14,10 @@ direct-IP transport.
 
 ## Configuration and integration
 
-The [service or application guide](../../apps/gnunet-service-dht/README.md) owns executable configuration
-and startup. The [API reference](API.md) documents constructor inputs, limits,
-cancellation and cleanup requirements.
+[Program configuration](../../apps/gnunet-service-dht/README.md) · [Host API](API.md).
 
-The host allocates its 1 MiB Argon2 workspace when the first authenticated
+The host selects the DHT core’s `shared-frame` and `builtin-blocks` features.
+It allocates its 1 MiB Argon2 workspace when the first authenticated
 revocation proof needs it and reuses that allocation for later proofs.
 
 Local IPC allocates connection storage on admission and polls ready streams.
@@ -31,6 +30,15 @@ PEERSTORE and TRANSPORT endpoints. Supply the node's NSE endpoint to consume
 its live estimates. An absent NSE endpoint leaves the initial estimate in use
 unless the configured direct-IP underlay supplies one. Complete the stop future
 and keep the service running through retirement before stopping dependencies.
+
+The `program` feature adds the standalone service's Resolver, process stop
+signals and parent readiness. Both features use the same DHT driver.
+
+The optional `sqlite` and `postgres` features add volatile DATACACHE backends.
+The driver owns the bounded database worker. Both backends read rows incrementally
+and apply the same result byte and row limits before copying data into the reply.
+The DHT core retains query identity, validates returned rows and drops replies
+for retired requests. See [service configuration](../../apps/gnunet-service-dht/README.md#datacache).
 
 ## API documentation
 

@@ -18,8 +18,8 @@ pub use direct_queues::{DirectQueue, DirectQueueObservation, DirectQueues};
 pub(super) use paths::InstalledPath;
 pub use paths::PathId;
 use rx::RxBook;
-pub(super) use rx::{HeldSource, NativeOrigin};
-pub use rx::{InboxPacket, InboxRefusal, NativeInput};
+pub(super) use rx::{HeldSource, InboxInput, NativeOrigin, retry_inbox};
+pub use rx::{InboxId, InboxPacket, InboxRefusal, NativeInput};
 use sends::{Position as SendPosition, Receipt, SendFrame, Sends};
 use tx::TxBook;
 pub(super) use tx::VirtualPlan;
@@ -88,13 +88,6 @@ impl IngressId {
     pub fn source(&self) -> &Source {
         &self.source
     }
-}
-/// Reserved local flow debt and its exact physical queue.
-pub struct Incoming {
-    /// Original actual direct queue, not an invented DV queue.
-    pub queue: DirectQueue,
-    /// Move this value into the actual actor's original J.
-    pub origin: Ingress,
 }
 /// Local admission result, never a remote application acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,14 +170,7 @@ struct IngressRow {
     state: IngressState,
 }
 
-impl IngressRow {
-    fn is_prepared(&self) -> bool {
-        matches!(self.state, IngressState::Prepared)
-    }
-}
-
 enum IngressState {
-    Prepared,
     Active(Dispatch),
     Delivered,
     Failed(Error),
@@ -227,6 +213,10 @@ impl Book {
         self.sends.release_idle_storage(0);
         self.tx.release_idle_storage();
         self.rx.release_idle_storage();
+    }
+
+    fn ingress_slots_used(&self) -> usize {
+        self.ingresses.len() + self.rx.len()
     }
 
     fn retire_send(&mut self, position: SendPosition) -> Option<Receipt> {
@@ -325,6 +315,7 @@ impl Engine {
             .iter()
             .filter(|r| &r.source == source)
             .count()
+            + self.dv_bridge.rx.source_debts(source)
             + self.dv_bridge.tx_debts(source)
             + self
                 .held
@@ -374,6 +365,7 @@ impl Engine {
             .ingresses
             .iter()
             .any(|r| r.owner == *owner && r.carrier == peer && r.flow == Some(flow))
+            || self.dv_bridge.rx.flow_in_use(owner, peer, flow)
             || self
                 .held
                 .iter()
@@ -398,68 +390,6 @@ impl Engine {
         self.dv_bridge.source.as_ref()
     }
 
-    /// Reserve only bounded original FC metadata. The native input is NOT yet
-    /// consumed. On actual actor refusal call [`Self::dv_abort_prepared`].
-    pub fn dv_prepare_incoming(
-        &mut self,
-        source: &Source,
-        owner: &ClientId,
-        input: &[u8],
-        times: Times,
-    ) -> Result<Incoming, Error> {
-        self.dv_check_source(source)?;
-        self.validate_times(times)?;
-        let c = self.client(owner)?;
-        if self.clients[c].role != Role::Communicator {
-            return Err(Error::PermissionDenied);
-        }
-        let communicator::Request::Incoming {
-            flow_control,
-            flow_id,
-            peer,
-            message,
-            ..
-        } = communicator::Request::decode(input)?
-        else {
-            return Err(Error::Unsupported);
-        };
-        if !matches!(
-            Frame::decode(message)?.header().message_type().value(),
-            dv::LEARN_TYPE | dv::BOX_TYPE
-        ) {
-            return Err(Error::Unsupported);
-        }
-        if self.dv_bridge.ingresses.len() == self.limits.messages {
-            return Err(Error::Capacity);
-        }
-        if flow_control && self.dv_flow_in_use(owner, peer, flow_id) {
-            return Err(Error::Conflict);
-        }
-        let route = self
-            .routes
-            .for_peer(peer)
-            .find(|r| r.owner == *owner && r.valid_until() > times.monotonic().0)
-            .ok_or(Error::NotReady)?;
-        let queue = DirectQueue::from_route(route);
-        slots::reserve_vec(&mut self.dv_bridge.ingresses, self.limits.messages)?;
-        let serial = self.dv_bridge.next()?;
-        self.time_at(times)?;
-        self.dv_bridge.ingresses.push(IngressRow {
-            source: source.clone(),
-            serial,
-            owner: owner.clone(),
-            carrier: peer,
-            flow: flow_control.then_some(flow_id),
-            state: IngressState::Prepared,
-        });
-        Ok(Incoming {
-            queue,
-            origin: Ingress {
-                source: source.clone(),
-                serial,
-            },
-        })
-    }
     fn dv_ingress_index(&self, origin: &Ingress) -> Result<usize, Error> {
         self.dv_ingress_id(&origin.id())
     }
@@ -473,48 +403,20 @@ impl Engine {
             .position(|r| r.source == origin.source && r.serial == origin.serial)
             .ok_or(Error::Stale)
     }
-    /// Actual native actor admission occurred for this original prepared input.
-    /// This trusted port grants no authentication or processing success.
-    pub fn dv_input_admitted(&mut self, id: &IngressId) -> Result<(), Error> {
-        let i = self.dv_ingress_id(id)?;
-        if !self.dv_bridge.ingresses[i].is_prepared() {
-            return Err(Error::Conflict);
-        }
-        self.dv_bridge.ingresses[i].state = IngressState::Active(Dispatch::Packet);
-        Ok(())
-    }
-    /// Zero-admission callback returned its original opaque metadata separately.
-    /// Read-only identity can retire only a never-admitted reservation, not FC.
-    pub fn dv_abort_prepared(&mut self, id: &IngressId) -> Result<(), Error> {
-        let i = self.dv_ingress_id(id)?;
-        if !self.dv_bridge.ingresses[i].is_prepared() {
-            return Err(Error::Conflict);
-        }
-        self.dv_bridge.ingresses.swap_remove(i);
-        Ok(())
-    }
     /// Consume the real actor's original J after termination. Allocation refusal
     /// preserves it; an old source is never acknowledged on a new ClientId.
     pub fn dv_finish_incoming(&mut self, origin: Ingress) -> Result<IngressEnd, Rejected<Ingress>> {
         let result = (|| {
             let i = self.dv_ingress_index(&origin)?;
             let r = &self.dv_bridge.ingresses[i];
-            if self.client(&r.owner).is_err() {
-                return Ok((i, IngressEnd::OriginalSourceGone));
-            }
-            let end = if let Some(flow) = r.flow {
-                self.ack(r.owner.clone(), r.carrier, flow)?;
-                IngressEnd::AckQueued
-            } else {
-                IngressEnd::NoAck
-            };
+            let end = self.dv_settle_flow(r.owner.clone(), r.carrier, r.flow)?;
             Ok((i, end))
         })();
         match result {
             Ok((i, end)) => {
                 let row = self.dv_bridge.ingresses.swap_remove(i);
                 if let IngressState::Active(Dispatch::Assembly(body)) = row.state {
-                    self.buffered_other -= body.len();
+                    self.buffered_other -= body.charge();
                 }
                 Ok(end)
             }
@@ -539,7 +441,6 @@ impl Engine {
         self.dv_check_source(&origin.source)?;
         let i = self.dv_ingress_id(origin)?;
         match self.dv_bridge.ingresses[i].state {
-            IngressState::Prepared => return Err(Error::NotReady),
             IngressState::Delivered => return Ok(Delivery::AlreadyAccepted),
             IngressState::Failed(reason) => return Err(reason),
             IngressState::Active(_) => {}
@@ -563,7 +464,7 @@ impl Engine {
         };
         let mut dispatch = core::mem::take(dispatch);
         if let Dispatch::Assembly(body) = &dispatch {
-            self.buffered_other -= body.len();
+            self.buffered_other -= body.charge();
         }
         let result = self.dv_dispatch(
             peer,
@@ -577,7 +478,7 @@ impl Engine {
             Ok(()) => IngressState::Delivered,
             Err(Error::WouldBlock | Error::NotReady | Error::Capacity) => {
                 if let Dispatch::Assembly(body) = &dispatch {
-                    self.buffered_other += body.len();
+                    self.buffered_other += body.charge();
                 }
                 IngressState::Active(dispatch)
             }
@@ -598,8 +499,7 @@ impl Engine {
         // without reserving a second body if CORE cannot admit it yet.
         if reliable
             && !matches!(dispatch, Dispatch::Assembly(_))
-            && p2p::Reliable::decode(input.bytes())?.message.len()
-                > self.limits.bytes.saturating_sub(self.buffered_bytes())
+            && p2p::Reliable::decode(input.bytes())?.message.len() > self.receive_room()
         {
             return Err(Error::Capacity);
         }
@@ -626,7 +526,7 @@ impl Engine {
             Dispatch::Assembly(body) => {
                 // Assembly charge was just released. Reserve room to retain the
                 // complete body again if its inner dispatch is deferred.
-                if body.len() > self.limits.bytes.saturating_sub(self.buffered_bytes()) {
+                if body.charge() > self.receive_room() {
                     return Err(Error::TooLarge);
                 }
                 self.network_box(peer, &mut body.input()?, times, signer)?

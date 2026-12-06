@@ -1,8 +1,8 @@
 //! Official DHT/R5N protocol mechanisms and bounded service state.
 //!
-//! The local service profile is a volatile cache and original-MQ operation
-//! owner. Network routing/underlay and durable storage are separate capabilities
-//! under construction; local admission is never a replication/storage ACK.
+//! The default profile provides allocation-free routing and path verification.
+//! `alloc` enables local and network service owners with caller-supplied block
+//! validation; `builtin-blocks` supplies the GNUnet BLOCK registry adapter.
 #![no_std]
 #![forbid(unsafe_code)]
 #[cfg(feature = "alloc")]

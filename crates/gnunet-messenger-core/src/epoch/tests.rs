@@ -3,10 +3,6 @@ use crate::{model::structural_core, room_tables::EpochCell};
 use super::*;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the charged capacity and live snapshots across a refused admission"
-)]
 fn epoch_growth_reserves_its_slot_without_displacing_the_membership_snapshot() -> Result<(), Error>
 {
     let mut instance = Instance::new();
@@ -55,10 +51,6 @@ fn epoch_growth_reserves_its_slot_without_displacing_the_membership_snapshot() -
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the delayed charge and publication of an immutable member snapshot"
-)]
 fn late_epoch_spends_member_credit_only_when_its_parents_are_ready() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;

@@ -8,16 +8,19 @@ license="MPL-2.0"
 [features]
 default=[]
 [dependencies]
-gnunet-arm-host={path="@REPOSITORY@/adapters/arm-std",default-features=false}
+gnunet-arm-client-host={path="@REPOSITORY@/adapters/arm-client-std",default-features=false}
 gnunet-arm-core={path="@REPOSITORY@/crates/gnunet-arm-core",default-features=false}
 gnunet-config={path="@REPOSITORY@/adapters/config-std",default-features=false}
 gnunet-native={path="@REPOSITORY@/adapters/native-std",default-features=false}
 gnunet-client-host={path="@REPOSITORY@/adapters/client-std",default-features=false}
 gnunet-resolver-broker={path="@REPOSITORY@/adapters/resolver-broker-std",default-features=false}
 gnunet-program-host={path="@REPOSITORY@/adapters/program-std",default-features=false,features=["service-runtime"]}
-gnunet-service-runtime={path="@REPOSITORY@/adapters/service-runtime",default-features=false}
+gnunet-service-runtime={path="@REPOSITORY@/adapters/service-runtime",default-features=false,features=["signals"]}
 gnunet-types={path="@REPOSITORY@/crates/gnunet-types",default-features=false}
 tokio={version="1.54.1",default-features=false,features=["rt","net","time","io-util","signal","sync"]}
+
+[dev-dependencies]
+gnunet-test-fixtures={path="@REPOSITORY@/tests/native-fixtures"}
 
 [lints.rust]
 future_incompatible = { level = "deny", priority = -1 }
@@ -46,7 +49,6 @@ let_unit_value = "deny"
 mem_forget = "deny"
 missing_safety_doc = "deny"
 panic = "deny"
-panic_in_result_fn = "deny"
 print_stderr = "deny"
 print_stdout = "deny"
 redundant_clone = "deny"

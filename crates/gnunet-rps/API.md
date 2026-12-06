@@ -3,7 +3,9 @@
 All times are caller-supplied monotonic microseconds. `Instance::new()` lives
 outside `Service<'i>`; create with `Service::new(&mut instance, local_peer,
 main_hash, Config, Limits, now, random)`. Main hash is SHA512(b"rps").
-No KDF is run by the core. SubStart supplies its already-derived wire hash.
+SubStart supplies the derived port on the wire. With `crypto`,
+`subgroup_hash` derives it using the GNUnet KDF, salt `rps`, the shared
+value up to the first NUL and an empty context.
 
 ## Contract
 

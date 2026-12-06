@@ -14,7 +14,7 @@ gnunet-gnsrecord.workspace = true
 gnunet-idna.workspace = true
 gnunet-identity.workspace = true
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
+gnunet-wire = { workspace = true, features = ["namestore"] }
 subtle.workspace = true
 zeroize.workspace = true
 

@@ -1,8 +1,7 @@
 //! Source-exact X25519 and Ed25519/PKEY conversion, with separate DH/KEM owners.
 use crate::{Prk, hkdf_extract};
 use curve25519_dalek::{edwards::CompressedEdwardsY, montgomery::MontgomeryPoint};
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};

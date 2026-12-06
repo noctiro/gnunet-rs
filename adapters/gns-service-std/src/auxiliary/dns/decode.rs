@@ -1,9 +1,12 @@
 //! Synchronous DNS decoding and transfer to the recursive resolver's owned records.
 
-use super::{CoreError, Error, OwnedRecord, Reply, Run, canonical, copy_slice, zeroes};
+use super::{
+    CoreError, Error, OwnedRecord, Reply, Run, SigningData, canonical, copy_slice, zeroes,
+};
 use gnunet_dns::{
     AbsoluteTime, Arena, Limits, MAX_COMPRESSION_HOPS, MAX_WIRE_NAME_LENGTH, PacketDecodeError,
     PacketScratch, ParsedPacket, RData, Record, Type,
+    dnssec::{canonicalize_rdata, is_canonical_rdata},
 };
 use std::borrow::Cow;
 
@@ -43,6 +46,7 @@ impl Run {
                 AbsoluteTime::from_micros(now),
                 &mut arena,
                 wire_limits,
+                limits.arena_bytes,
                 |decoded| self.own_reply(decoded, input.len(), now, dnssec),
             );
             match result {
@@ -95,28 +99,7 @@ fn own_records(records: &[Record<'_>], now: u64, dnssec: bool) -> Result<Vec<Own
         .try_reserve_exact(records.clone().count())
         .map_err(Error::allocation)?;
     for record in records {
-        let raw = if let RData::Raw(bytes) = record.data {
-            Cow::Borrowed(bytes)
-        } else {
-            let mut bytes = zeroes(record.data_len()?)?;
-            record.data.encode(&mut bytes)?;
-            Cow::Owned(bytes)
-        };
-        let signed = if dnssec {
-            let mut canonical = zeroes(raw.len())?;
-            gnunet_dns::dnssec::canonical_rdata(record.kind.0, &raw, &mut canonical)?;
-            Some(canonical)
-        } else {
-            None
-        };
-        let data = if record.kind == Type::TXT {
-            txt(&raw)?
-        } else {
-            match raw {
-                Cow::Borrowed(bytes) => copy_slice(bytes)?,
-                Cow::Owned(bytes) => bytes,
-            }
-        };
+        let (data, signing) = own_rdata(*record, dnssec)?;
         let target = if let RData::Hostname(name) = record.data {
             Some(canonical(name.wire())?)
         } else {
@@ -125,17 +108,13 @@ fn own_records(records: &[Record<'_>], now: u64, dnssec: bool) -> Result<Vec<Own
         let expiration = record.expiration.as_micros();
         let ttl = expiration.saturating_sub(now) / 1_000_000;
         // RFC 2181 treats a TTL with its high bit set as zero.
-        let (expiration, ttl) = if ttl > i32::MAX as u64 {
-            (now, 0)
+        let expiration = if ttl > i32::MAX as u64 {
+            now
         } else {
-            (
-                expiration,
-                u32::try_from(ttl).map_err(|_| CoreError::Overflow)?,
-            )
+            expiration
         };
         owned.push(OwnedRecord {
-            signed,
-            ttl,
+            signing,
             name: canonical(record.name.wire())?,
             kind: record.kind.0,
             class: record.class,
@@ -145,6 +124,43 @@ fn own_records(records: &[Record<'_>], now: u64, dnssec: bool) -> Result<Vec<Own
         });
     }
     Ok(owned)
+}
+
+fn own_rdata(record: Record<'_>, dnssec: bool) -> Result<(Vec<u8>, SigningData), Error> {
+    let raw = if let RData::Raw(bytes) = record.data {
+        Cow::Borrowed(bytes)
+    } else {
+        let mut bytes = zeroes(record.data_len()?)?;
+        record.data.encode(&mut bytes)?;
+        Cow::Owned(bytes)
+    };
+    if record.kind == Type::TXT {
+        let payload = txt(&raw)?;
+        // DNSSEC signs the original character strings, including their lengths.
+        let signing = if dnssec {
+            SigningData::Canonical(own_bytes(raw)?)
+        } else {
+            SigningData::Unavailable
+        };
+        return Ok((payload, signing));
+    }
+    let signing = if !dnssec {
+        SigningData::Unavailable
+    } else if is_canonical_rdata(record.kind.0, &raw)? {
+        SigningData::Payload
+    } else {
+        let mut canonical = copy_slice(&raw)?;
+        canonicalize_rdata(record.kind.0, &mut canonical)?;
+        SigningData::Canonical(canonical)
+    };
+    Ok((own_bytes(raw)?, signing))
+}
+
+fn own_bytes(raw: Cow<'_, [u8]>) -> Result<Vec<u8>, Error> {
+    match raw {
+        Cow::Borrowed(bytes) => copy_slice(bytes),
+        Cow::Owned(bytes) => Ok(bytes),
+    }
 }
 
 fn txt(input: &[u8]) -> Result<Vec<u8>, Error> {
@@ -164,4 +180,45 @@ fn txt(input: &[u8]) -> Result<Vec<u8>, Error> {
         remaining = rest;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gnunet_dns::Name;
+
+    #[test]
+    fn signing_reuses_unchanged_rdata_and_retains_changed_wire_bytes() -> Result<(), Error> {
+        let records = [
+            Record {
+                kind: Type::A,
+                data: RData::Raw(b"\xc0\0\x02\x01"),
+                ..Record::EMPTY
+            },
+            Record {
+                kind: Type::CNAME,
+                data: RData::Hostname(Name::from_wire(b"\x01x\0")?),
+                ..Record::EMPTY
+            },
+            Record {
+                kind: Type::CNAME,
+                data: RData::Hostname(Name::from_wire(b"\x01X\0")?),
+                ..Record::EMPTY
+            },
+            Record {
+                kind: Type::TXT,
+                data: RData::Raw(b"\x01a\x01B"),
+                ..Record::EMPTY
+            },
+        ];
+        let records = own_records(&records, 0, true)?;
+        for record in &records[..2] {
+            assert!(matches!(record.signing, SigningData::Payload));
+        }
+        assert_eq!(records[2].data, b"\x01X\0");
+        assert_eq!(records[2].signing_data(), Some(&b"\x01x\0"[..]));
+        assert_eq!(records[3].data, b"aB");
+        assert_eq!(records[3].signing_data(), Some(&b"\x01a\x01B"[..]));
+        Ok(())
+    }
 }

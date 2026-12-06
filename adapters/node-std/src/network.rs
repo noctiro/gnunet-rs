@@ -6,12 +6,12 @@ use gnunet_service_runtime::network_change::{self, NetworkChange, NetworkChanges
 /// A host's thread-safe network-change notifier for one original node.
 #[derive(Clone)]
 pub struct NetworkChangeNotifier {
-    scans: [NetworkChange; 5],
+    scans: [NetworkChange; 6],
     resolver: UpstreamUpdates,
 }
 
 impl NetworkChangeNotifier {
-    /// Ask the running communicators and NAT to refresh their interface views.
+    /// Ask the running communicators, DHT and NAT to refresh their interface views.
     /// Hints can coalesce and do not carry network data or prove a refresh.
     pub fn notify(&self) {
         for target in &self.scans {
@@ -37,6 +37,7 @@ pub struct NetworkChanges {
     pub(crate) nat: ScanChanges,
     pub(crate) quic: ScanChanges,
     pub(crate) http3: ScanChanges,
+    pub(crate) dht: ScanChanges,
     pub(crate) resolver: UpstreamChanges,
 }
 
@@ -47,6 +48,7 @@ pub fn network_changes() -> (NetworkChangeNotifier, NetworkChanges) {
     let (notify_nat, nat) = network_change::channel();
     let (notify_quic, quic) = network_change::channel();
     let (notify_http3, http3) = network_change::channel();
+    let (notify_dht, dht) = network_change::channel();
     let (upstreams, resolver) = upstream_updates();
     (
         NetworkChangeNotifier {
@@ -56,6 +58,7 @@ pub fn network_changes() -> (NetworkChangeNotifier, NetworkChanges) {
                 notify_nat,
                 notify_quic,
                 notify_http3,
+                notify_dht,
             ],
             resolver: upstreams,
         },
@@ -65,6 +68,7 @@ pub fn network_changes() -> (NetworkChangeNotifier, NetworkChanges) {
             nat,
             quic,
             http3,
+            dht,
             resolver,
         },
     )

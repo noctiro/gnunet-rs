@@ -1,8 +1,4 @@
 //! Original CORE request/permit identity, immutable frame and peer lifecycle tests.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible protocol tests assert operation/epoch resource invariants"
-)]
 use gnunet_client::core::{
     ClassOrder, ConnectionEpoch, CoreClient, Direction, Event, HEADER_OUTBOUND, Instance, KxState,
     Monitor, MonitorEvent, Peer, PeerClass, PeerId, Request, Response, SendOperation, SendOutcome,
@@ -692,9 +688,23 @@ fn native_preflight_does_not_consume_the_source_view_or_request_id() -> Result<(
     assert_eq!(rejected.reason, Error::Capacity);
     assert_eq!(views.get(), 0);
     assert_eq!(short, [0xa5; 55]);
-    let (_, n) = owner
+    let mut refused_slot = None;
+    out.fill(0xa5);
+    let rejected =
+        match owner.request_send_with_reservation(local, 0, 0, rejected.value, &mut out, |slot| {
+            refused_slot = Some(slot);
+            Err(Error::Capacity)
+        }) {
+            Err(rejected) => rejected,
+            Ok(_) => return Err(Error::InvalidInput),
+        };
+    assert_eq!(rejected.reason, Error::Capacity);
+    assert_eq!(out, [0xa5; 128]);
+    let (admitted, n) = owner
         .request_send(local, 0, 0, rejected.value, &mut out)
         .map_err(|rejected| rejected.reason)?;
+    assert_eq!(Some(admitted.id().slot()), refused_slot);
+    assert_eq!(admitted.id().sequence().get(), 1);
     assert_eq!(request_id(&out[..n])?, 1);
     Ok(())
 }

@@ -161,10 +161,6 @@ mod tests {
     use gnunet_namestore::{Core, Filter, StreamLimits, StreamProgress, critical_type};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Verify live stream identity and a queued write across retirement and reuse"
-    )]
     fn moving_a_monitor_keeps_its_original_write_and_retired_generations_stale() -> Result<(), Error>
     {
         let core = Core::new(

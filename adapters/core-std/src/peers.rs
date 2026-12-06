@@ -36,7 +36,7 @@ impl<'key> Peer<'key> {
         // session API. CORE publishes the next session action to its monitors.
         let timeout = self.session.next_deadline();
         let deadline = if !self.controls.can_generate(budget) {
-            None
+            self.session.association_expiry()
         } else if self.session.phase() == Phase::Ready {
             Some(0)
         } else {
@@ -60,7 +60,7 @@ impl<'key> Peer<'key> {
                 class: monitor
                     .class
                     .map_or(PeerClass::UNKNOWN, |c| PeerClass(u32::from(c))),
-                state: monitor.state.wire().0,
+                state: monitor.state.wire(),
                 timeout,
                 access,
             },

@@ -48,7 +48,7 @@ impl Limits {
             _ => Fault::InvalidInput,
         })?;
         if N < 384
-            || N > 65524
+            || N > gnunet_messenger_core::wire::envelope::MAX_PADDED_MESSAGE_BYTES
             || self.operations < 4
             || self.core.operations_per_room < 4
             || self.identities == 0
@@ -61,10 +61,6 @@ impl Limits {
                 .is_none()
         {
             return Err(Fault::InvalidInput);
-        }
-        let scratch = N.checked_mul(2).ok_or(Fault::Overflow)?;
-        if scratch > self.bytes {
-            return Err(Fault::Capacity);
         }
         Ok(())
     }

@@ -1,23 +1,14 @@
 # Android node SDK
 
-The Android application library exposes one Rust GNUnet node through
-`org.gnunet.sdk.GnunetNode`. It targets Android API 24 and later and relies on
-the host's application and networking APIs. The JNI shared library links the
-Rust archive for the selected ABI using the [common SDK header](../sdk/include/gnunet_node.h).
+`org.gnunet.sdk.GnunetNode` embeds the [node SDK](../sdk/README.md) on Android
+API 24 and later.
 For an init-managed native node in a vendor image, see the
 [Android system integration](system/README.md).
 
 ## Android library build
 
-Use the [AAR build script](tools/README.md) to build the Rust archive, JNI
-library and Kotlin API for the ABIs in the [SDK profile](sdk-profile.properties):
-`arm64-v8a`, `armeabi-v7a` and `x86_64`. The 32-bit `x86` ABI is tracked as an
-[open dependency gap](../../IMPLEMENTATION_STATUS.md#known-limits).
-
-```sh
-bash platform/android/tools/build-sdk.sh --rust-targets
-bash platform/android/tools/build-sdk.sh
-```
+Follow the [AAR build guide](tools/README.md#requirements-and-invocation) for
+the current [ABI profile](sdk-profile.properties).
 
 ## Add the SDK to an app
 
@@ -60,61 +51,38 @@ node.requestStop()
 withContext(Dispatchers.IO) { node.close() }
 ```
 
-`start(Context, configFile)` takes an optional GNUnet configuration file and
+`start(Context, ...)` accepts an optional GNUnet configuration file and
 creates private state and IPC directories under `noBackupFilesDir`, so Android
-backups omit the peer key. First startup publishes the complete peer key and
-store directories with the [private publication contract](../../adapters/native-std/API.md#anchored-filesystem-operations),
-including on kernels without exclusive rename. It owns one default network
-callback until `requestStop()` or `close()`. A handoff or loss clears
-the old upstreams before the new network's `LinkProperties` supplies its DNS
-addresses. Callback data is matched to its original `Network`; late callbacks
-and reads cannot restore a retired network's DNS. API 24–25 use one background
-reader with one pending snapshot because ordered initial link-property
-callbacks are guaranteed only from API 26. The reader checks the default
-network before and after its read. [Android network callbacks](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)
+backups omit the peer key. It observes the default network until the node stops.
 
-The observer clears upstreams while Android Private DNS is active or strict. IPv6 DNS
-endpoints retain their numeric scope; an unscoped link-local endpoint is used
-only when the corresponding link's interface index can be obtained.
-[Private DNS properties](https://developer.android.com/reference/android/net/LinkProperties#isPrivateDnsActive())
+The default `PeerTransport.Listening()` binds peer listeners to loopback. Use
+`PeerTransport.Listening(tcpBind = ..., udp4Bind = ..., udp6Bind = ...)` to select
+numeric addresses for TCP, IPv4 UDP and IPv6 UDP independently. Set `tcpBind`
+to `null` for UDP-only or [configuration-only](../sdk/README.md#inputs-and-capabilities)
+listeners. Pass `peerTransport = GnunetNode.PeerTransport.OutboundTcp`
+to `GnunetNode.start` for [outbound TCP](../sdk/README.md#inputs-and-capabilities).
 
 ## Bootstrap HELLOs
 
-On a background thread, call `AndroidNodeOptions.installIncludedHellos(context)`
-to install the app's packaged HELLO files under `noBackupFilesDir`. Pass the
-returned directory as `bootstrapDataDirectory` to `GnunetNode.start`. Reuse
-the directory for subsequent starts. Installation publishes each complete asset
-version atomically. The same verified files reuse their directory, and an update
-keeps older directories available to existing owners. The existing `configFile`
-can still supply other node settings. Rust verifies the original HELLOs under the
-configured profile.
-
-For AAR packaging, set `GNUNET_BOOTSTRAP_HELLO_DIR` to a local directory of
-known HELLO files. Apps can also prepare the same `gnunet/hellos` and
-`gnunet/hellos.list` layout in their own assets with the shared [asset builder](../../tools/ci/stage-bootstrap-hellos.sh).
-The default AAR contains no bootstrap files. When supplying an already installed
-filesystem data directory, set `Options.bootstrapDataDirectory`.
+For [packaged HELLOs](../sdk/README.md#bootstrap-hellos), call
+`AndroidNodeOptions.installIncludedHellos(context)` on a background thread and
+pass its directory as `bootstrapDataDirectory`. Android reuses identical
+generations under `noBackupFilesDir`. Apps can stage the same `gnunet/` layout
+in their own assets or supply an existing filesystem data directory.
 
 ## Node status and DNS policy
 
-Use `start(Options)` for application-managed paths, numeric binds, configuration
-or DNS policy. `AndroidNodeOptions.fromContext()` remains a one-time options
-snapshot. Call `node.setDnsServers(listOf("192.0.2.53:53", "[fe80::53%4]:53"))`
-to replace at most 32 numeric upstreams on a starting or ready node;
-`setDnsServers(emptyList())` clears them. Updates are copied atomically and
-coalesced, and also request an address rescan. Supply only endpoints permitted
-by the application's DNS policy. With the owned default observer, subsequent
-link callbacks replace explicit updates. `notifyNetworkChange()` requests only
-a local address rescan. Default listener binds are loopback; select reachable
-interfaces explicitly for peer-facing traffic.
+`snapshot()` exposes the [common readiness and failure state](../sdk/README.md#inputs-and-capabilities).
+Read the unsigned IPv6 scope and flow values from `ListenerAddress.Ipv6`
+separately from its `Inet6Address`. Network observer failures appear in
+`Snapshot.networkError` and request stop.
 
-Keep the owner open while observing startup and stop. A `READY` snapshot
-carries the verified peer and bound communicator ports. The configuration file
-controls optional [QUIC and HTTP/3 listeners](../sdk/README.md#inputs-and-capabilities).
-A `FAILED` snapshot
-carries the native diagnostic. `requestStop` is idempotent, and `close` joins
-the original worker. Observer failures request stop and appear separately in
-`Snapshot.networkError`. The consuming app owns foreground service deployment.
+The default observer clears old upstreams on handoff and suppresses native DNS
+when Android Private DNS is active or strict. Link-local IPv6 DNS requires a
+known interface scope. For app-owned DNS policy, use `start(Options)` and
+`node.setDnsServers(listOf("192.0.2.53:53", "[fe80::53%4]:53"))`;
+an empty list clears upstreams. When the default observer is active, its next
+link update replaces the manual list.
 
 ## Android VPN
 
@@ -136,7 +104,8 @@ rejects sockets that Android does not protect.
 [Android descriptor and socket protection](https://developer.android.com/reference/android/net/VpnService)
 
 Use `AndroidNodeOptions.forVpn(context)` for private storage and an empty DNS
-configuration. The default `Upstream.SystemDefault` uses Android's protected
+configuration. Set `Options.peerTransport` to select the same transport modes
+as an ordinary node. The default `Upstream.SystemDefault` uses Android's protected
 socket routing. Physical-network callbacks request address rescans. Native
 DNS remains disabled because these callbacks cannot qualify the system
 network used for a particular protected socket.
@@ -152,10 +121,7 @@ Choose a new network for a new VPN node when the app's policy changes.
 [Android network-specific socket binding](https://developer.android.com/reference/android/net/Network#bindSocket(java.io.FileDescriptor)) ·
 [Android connectivity callbacks](https://developer.android.com/reference/android/net/ConnectivityManager#registerNetworkCallback(android.net.NetworkRequest,%20android.net.ConnectivityManager.NetworkCallback))
 
-Keep the returned node to observe readiness and await `close()` on a
-background thread for app-initiated shutdown. Android revocation or service
-destruction fences new packet I/O and socket protection before requesting
-shutdown. The join runs asynchronously.
-The route worker reports removal after the original Android descriptor closes.
-An uncertain close keeps the process reservation.
-Use `onVpnRetiring` to retire any additional app-owned VPN resources.
+For app-initiated shutdown, call `close()` on a background thread. Revocation
+or destruction fences new packets and socket protection while the worker
+retires. An uncertain descriptor close keeps the process reservation. Use
+`onVpnRetiring` to retire additional app-owned resources.

@@ -2,6 +2,7 @@
 
 use super::{Body, Hint, Inventory, Label, LabelScratch, Owner, Row, RowRef, checked_time};
 use crate::{Code, RecordType, SecretKey, SecretKeyView, policy};
+use core::num::NonZeroU64;
 use gnunet_gnsrecord::{RECORD_HEADER_LEN, validate_authoritative_iter};
 use gnunet_types::Error;
 use gnunet_wire::official::namestore::{RecordSets, Records, StoreSet};
@@ -12,6 +13,7 @@ pub(super) struct Delta<const D: usize> {
     pub(super) original: Option<usize>,
     pub(super) serial: Option<u64>,
     pub(super) records: Body<D>,
+    pub(super) withdrawal: Option<NonZeroU64>,
     pub(super) retired: Option<Retired>,
 }
 
@@ -20,7 +22,8 @@ pub(super) struct Delta<const D: usize> {
 pub(super) struct Retired {
     pub(super) label: Label,
     pub(super) serial: Option<u64>,
-    pub(super) floor: [u8; RECORD_HEADER_LEN],
+    pub(super) floor: Option<[u8; RECORD_HEADER_LEN]>,
+    pub(super) withdrawal: Option<NonZeroU64>,
 }
 
 impl<const D: usize> Delta<D> {
@@ -29,6 +32,7 @@ impl<const D: usize> Delta<D> {
         original: None,
         serial: None,
         records: Body::EMPTY,
+        withdrawal: None,
         retired: None,
     };
 
@@ -38,6 +42,7 @@ impl<const D: usize> Delta<D> {
         self.original = None;
         self.serial = None;
         self.records.clear();
+        self.withdrawal = None;
         if let Some(retired) = &mut self.retired {
             retired.label.bytes.zeroize();
             retired.floor.zeroize();
@@ -185,20 +190,31 @@ impl<const R: usize, const D: usize> AfterImage<'_, R, D> {
                     })
             };
             if let Some(old) = retired {
-                return Some(Records::new(&old.floor, 1).map(|records| RowRef {
+                return Some(
+                    old.floor
+                        .as_ref()
+                        .map_or_else(Records::empty, |floor| Records::new(floor, 1))
+                        .map(|records| RowRef {
+                            zone,
+                            label: old.label.bytes(),
+                            records,
+                            serial,
+                            hint: old.floor.is_some().then(hint).flatten(),
+                            withdrawal: old.withdrawal,
+                        }),
+                );
+            }
+            Some(replacement.records.view().map(|records| {
+                RowRef {
                     zone,
-                    label: old.label.bytes(),
+                    label: replacement.label.bytes(),
                     records,
                     serial,
-                    hint: hint(),
-                }));
-            }
-            Some(replacement.records.view().map(|records| RowRef {
-                zone,
-                label: replacement.label.bytes(),
-                records,
-                serial,
-                hint: replacement.retired.is_none().then(hint).flatten(),
+                    hint: (replacement.retired.is_none() && records.count() != 0)
+                        .then(hint)
+                        .flatten(),
+                    withdrawal: replacement.withdrawal,
+                }
             }))
         })
     }
@@ -460,6 +476,16 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
         let expiry = previous.map_or(Ok(0), |records| {
             policy::public_expiry(label.bytes(), records.records(), now, &mut stage.indices)
         })?;
+        let withdrawal = if let Some(index) = draft {
+            stage.delta[index].withdrawal
+        } else if let Some((row, records)) = original
+            .and_then(|i| self.inventory.rows[i].as_ref())
+            .zip(previous)
+        {
+            policy::private_horizon(label.bytes(), records.records(), row.withdrawal, now)?
+        } else {
+            None
+        };
 
         let existed = previous.is_some();
         let index = draft.unwrap_or(stage.len);
@@ -477,7 +503,7 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
             Err(Error::InvalidInput) => return Ok(Some(Code::RECORD_DATA_INVALID)),
             Err(error) => return Err(error),
         }
-        let exists = delta.records.count != 0;
+        let exists = delta.records.count != 0 || withdrawal.is_some();
         stage.len = stage.len.max(index + 1);
         let rows = revision.rows + usize::from(exists) - usize::from(existed);
         if rows > R {
@@ -490,6 +516,7 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
         delta.label = label;
         delta.original = original;
         delta.serial = exists.then_some(serial);
+        delta.withdrawal = withdrawal;
         revision.rows = rows;
         Ok(None)
     }
@@ -548,10 +575,15 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
                     && let Some(row) = &mut self.inventory.rows[slot]
                 {
                     row.records.clear();
-                    row.records.bytes[..RECORD_HEADER_LEN].copy_from_slice(&old.floor);
-                    row.records.used = RECORD_HEADER_LEN;
-                    row.records.count = 1;
+                    if let Some(floor) = &old.floor {
+                        row.records.bytes[..RECORD_HEADER_LEN].copy_from_slice(floor);
+                        row.records.used = RECORD_HEADER_LEN;
+                        row.records.count = 1;
+                    } else {
+                        row.hint = None;
+                    }
                     row.serial = serial;
+                    row.withdrawal = old.withdrawal;
                 }
             }
         }
@@ -562,7 +594,7 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
             for (delta, target) in stage.delta[..stage.len].iter_mut().zip(assignments) {
                 if let Some((serial, slot)) = delta.serial.zip(target) {
                     let records = core::mem::replace(&mut delta.records, Body::EMPTY);
-                    let hint = if preserve_hints && delta.retired.is_none() {
+                    let hint = if preserve_hints && delta.retired.is_none() && records.count != 0 {
                         self.inventory.rows[slot]
                             .as_mut()
                             .and_then(|row| row.hint.take())
@@ -575,6 +607,7 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
                         label: delta.label,
                         serial,
                         hint,
+                        withdrawal: delta.withdrawal,
                     });
                 }
             }

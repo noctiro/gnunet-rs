@@ -6,10 +6,9 @@ use crate::{
     wire::{INITIATOR_PAYLOAD, INITIATOR_PREFIX, WordOrder},
 };
 use core::convert::Infallible;
-use gnunet_crypto::{
-    EddsaPublicKey, Entropy,
-    fingerprint::{Buffer, View},
-};
+use gnunet_eddsa::EddsaPublicKey;
+use gnunet_hash::fingerprint::{Buffer, View};
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 use zeroize::Zeroize;
 
@@ -352,10 +351,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "check real CORE session and admission transitions"
-    )]
     fn retains_receive_responses_and_local_records_until_admission() -> Result<(), Error> {
         const APP: [u8; 9] = [0, 4, 2, 0, 0, 5, 2, 1, 0xab];
         let first = Identity::from_seed([1; 32]);

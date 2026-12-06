@@ -1,48 +1,48 @@
 //! Application-link progress and retirement on the original native stream.
 
-pub(super) mod ready;
 #[cfg(test)]
 mod tests;
 
-use crate::{Host, application::Applications, inc, io::Link, unknown_request};
+use crate::{
+    Host,
+    application::{Applications, Dispatch},
+    inc,
+    io::Link,
+};
 use gnunet_types::Error;
-use ready::Registration;
 use std::task::{Context, Poll};
 
 pub(super) struct ClientLink {
-    registration: Registration,
+    id: u64,
     link: Link,
     #[cfg(test)]
     polls: usize,
 }
 
 impl ClientLink {
-    pub(super) fn new(link: Link, registration: Registration) -> Self {
+    pub(super) fn new(id: u64, link: Link) -> Self {
         Self {
-            registration,
+            id,
             link,
             #[cfg(test)]
             polls: 0,
         }
     }
 
-    fn poll(&mut self, applications: &mut Applications, id: u64, tolerant: bool) -> Progress {
+    fn poll(
+        &mut self,
+        applications: &mut Applications,
+        tolerant: bool,
+        cx: &mut Context<'_>,
+    ) -> Progress {
         #[cfg(test)]
         {
             self.polls += 1;
         }
-        let waker = self.registration.waker();
-        drive(
-            &mut self.link,
-            applications,
-            id,
-            tolerant,
-            &mut Context::from_waker(&waker),
-        )
+        drive(&mut self.link, applications, self.id, tolerant, cx)
     }
 
     fn retire(mut self) {
-        drop(self.registration);
         self.link.retire();
     }
 }
@@ -57,12 +57,18 @@ enum Progress {
 impl Host<'_> {
     pub(super) fn poll_clients(&mut self, cx: &mut Context<'_>) -> bool {
         let mut work = false;
-        while let Some(id) = self.applications.ready().next() {
-            let Some(client) = self.clients.get_mut(&id) else {
+        self.clients.begin(cx.waker());
+        while let Some((slot, waker)) = self.clients.next_ready() {
+            let Some(client) = self.clients.get_mut(slot) else {
                 continue;
             };
+            let id = client.id;
             let progress = if self.applications.alive(id) {
-                client.poll(&mut self.applications, id, self.options.tolerant)
+                client.poll(
+                    &mut self.applications,
+                    self.options.tolerant,
+                    &mut Context::from_waker(&waker),
+                )
             } else {
                 Progress::Retire
             };
@@ -72,11 +78,11 @@ impl Host<'_> {
                     if matches!(progress, Progress::Request) {
                         inc(&mut self.report.requests);
                     }
-                    client.registration.schedule();
+                    self.clients.schedule(slot);
                     work = true;
                 }
                 Progress::Retire => {
-                    if let Some(client) = self.clients.remove(&id) {
+                    if let Some(client) = self.clients.remove(slot) {
                         client.retire();
                     }
                     self.applications.remove(id);
@@ -86,7 +92,7 @@ impl Host<'_> {
                 }
             }
         }
-        self.applications.ready().finish(cx.waker()) || work
+        self.clients.has_ready() || work
     }
 }
 
@@ -115,16 +121,16 @@ fn drive(
     work |= tx.is_ready() || rx.is_ready();
     // Backpressure keeps the original readable frame on this link.
     match link.with_frame_input(|input| applications.request(id, input)) {
-        Some(Ok(())) => {
+        Some(Ok(Dispatch::Handled)) => {
             link.release();
             return Progress::Request;
         }
         None | Some(Err(Error::WouldBlock)) => {}
-        Some(Err(Error::Unsupported)) if tolerant && link.frame().is_some_and(unknown_request) => {
+        Some(Ok(Dispatch::Unknown)) if tolerant => {
             link.release();
             return Progress::Activity;
         }
-        Some(Err(_)) => return Progress::Retire,
+        Some(Ok(Dispatch::Unknown) | Err(_)) => return Progress::Retire,
     }
     if work {
         Progress::Activity

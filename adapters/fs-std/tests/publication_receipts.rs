@@ -1,20 +1,16 @@
 //! Actual original DATASTORE receipts across durable publication failure boundaries.
 //! Local Rust peers exercise wire contracts; they grant no official-C acceptance.
 #![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native publication fixtures assert original receipts, signature proofs and retry generations"
-)]
 use gnunet_client_host::EndpointSource;
 use gnunet_datastore_host::Outcome as NativeOutcome;
 use gnunet_fs::{
-    Content, Uri, metadata as md,
+    Content, Keyword, Keywords, Uri, metadata as md,
     ublock::{Context, Limits as ArtifactLimits},
 };
 use gnunet_fs_host::{
     Buffers,
     durable::store,
-    namespace::key::KeyFile,
+    namespace::{Publication, key::KeyFile},
     network::BlockOptions,
     publication::{
         Cause, Control, Counts, Disposition, Effect, Limits, Phase, StopReason, Submission, Task,
@@ -117,8 +113,19 @@ fn keyword_task(path: &Path, query: &[u8]) -> TestResult<Task> {
 fn parking_keeps_the_original_lock_and_rechecks_the_wal() -> TestResult {
     let temporary = Temporary::new()?;
     let path = temporary.0.join("keywords");
-    let query = b"gnunet://fs/ksk/alpha+beta";
-    let task = keyword_task(&path, query)?;
+    let labels = [
+        Keyword::new(b"+literal", false)?,
+        Keyword::new(b"a\"b", true)?,
+        Keyword::new(b"+literal", true)?,
+    ];
+    let task = Task::create_keywords(
+        &path,
+        Keywords::new(&labels)?,
+        content().uri(),
+        None,
+        blocks(),
+        Limits::default(),
+    )?;
     let id = *task.task_id();
     let parked = task.park();
     let second_writer = Task::open(&path, store::Limits::default())
@@ -133,10 +140,27 @@ fn parking_keeps_the_original_lock_and_rechecks_the_wal() -> TestResult {
     let reloaded = parked.activate()?;
     assert_eq!(reloaded.task_id(), &id);
     assert_eq!(reloaded.status().phase, Phase::Ready);
-    assert!(matches!(
-        &reloaded.manifest().plan.artifact,
-        Artifact::Keywords { query_uri, .. } if query_uri == query
-    ));
+    let Artifact::Keywords { keywords, .. } = &reloaded.manifest().plan.artifact else {
+        return Err("expected retained keywords".into());
+    };
+    assert!(keywords.uri_bytes()?.is_none());
+    assert_eq!(
+        keywords
+            .iter()
+            .map(|term| (term.label, term.mandatory))
+            .collect::<Vec<_>>(),
+        [
+            (b"+literal".as_slice(), false),
+            (b"a\"b", true),
+            (b"+literal", true)
+        ]
+    );
+    for (label, put) in keywords.iter().zip(&reloaded.manifest().plan.puts) {
+        assert_eq!(
+            Context::keyword(label.label, ArtifactLimits::default())?.query(),
+            &put.key
+        );
+    }
     let parked = reloaded.park();
     let wal = path.join("records.wal");
     let mut bytes = fs::read(&wal)?;
@@ -259,10 +283,12 @@ fn sealed_repeated_keywords_and_deleted_namespace_key_accept_zero_and_other_posi
         let mut namespace = Task::create_namespace(
             &namespace_path,
             &key,
-            b"\xfforiginal",
-            b"\xfenext",
-            content().uri(),
-            Some(&metadata),
+            Publication {
+                identifier: b"\xfforiginal",
+                update: b"\xfenext",
+                uri: content().uri(),
+                metadata: Some(&metadata),
+            },
             blocks(),
             Limits::default(),
         )?;

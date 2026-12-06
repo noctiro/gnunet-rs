@@ -1,7 +1,10 @@
 //! Own a platform's original per-socket protection callback for a VPN worker.
 use super::{
-    GnNode, GnNodeOptions, GnVpn, GnVpnOptions, INVALID, SocketPolicy, clear_outputs, start,
+    GnVpn, GnVpnOptions,
+    ffi::{clear_outputs, start},
 };
+use crate::{GnNode, GnNodeOptions, INVALID};
+use gnunet_service_runtime::network::SocketPolicy;
 use std::{
     ffi::c_void,
     io,

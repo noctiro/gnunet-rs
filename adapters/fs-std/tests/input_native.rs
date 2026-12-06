@@ -1,9 +1,5 @@
 //! Original-directory enumeration and source identity on native filesystems.
 #![cfg(any(unix, windows))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native regression assertions compare independently created paths and original held objects"
-)]
 use gnunet_fs_host::input_tree::{InputDir, open_regular};
 use gnunet_native::filesystem::{Directory, EntryInfo, FileIdentity, file_info};
 use std::{

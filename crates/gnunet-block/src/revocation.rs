@@ -1,7 +1,7 @@
 //! Revocation plugin wire/key/PoW rules from fixed gnsrecord_pow.c.
 use crate::{
-    Hash, ReturnValue,
-    plugins::{Clock, KeyResult, RevocationConfig, be32, be64},
+    Clock, Hash, KeyResult, ReturnValue,
+    fields::{be32, be64},
     pow,
 };
 use gnunet_crypto::{gns, hash512, hash512_parts};
@@ -9,6 +9,26 @@ use gnunet_types::Error;
 /// Exact16-byte Argon2 salt; the C initializer fills its array with no NUL.
 pub const SALT: [u8; 16] = *b"GnsRevocationPow";
 const PROOF_BYTES: usize = 372;
+
+/// Snapshot of the two required REVOCATION configuration values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RevocationConfig {
+    /// Original unsigned32 WORKBITS; host parsing narrows the configured u64.
+    pub matching_bits: u32,
+    /// Original EPOCH_DURATION microseconds, including FOREVER.
+    pub epoch_duration: u64,
+}
+
+impl RevocationConfig {
+    /// Apply the same unsigned32 narrowing as the native service.
+    #[must_use]
+    pub const fn from_native_values(workbits: u64, epoch_duration: u64) -> Self {
+        Self {
+            matching_bits: workbits as u32,
+            epoch_duration,
+        }
+    }
+}
 
 /// A caller-owned source for reusable Argon2 work memory.
 pub trait Workspace {
@@ -424,11 +444,8 @@ mod boundaries {
         Ok(proof)
     }
 
+    #[cfg(feature = "plugins")]
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "check the allocation boundary after nested dispatch and certificate authentication"
-    )]
     fn only_authenticated_revocation_requests_scratch_through_nested_consensus() -> Result<(), Error>
     {
         use crate::{
@@ -494,10 +511,6 @@ mod boundaries {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert exact proof work identity and its caller-driven nonce cursor"
-    )]
     fn work_identity_requires_each_original_signature_and_ignores_only_ttl() -> Result<(), Error> {
         let config = RevocationConfig {
             matching_bits: 22,

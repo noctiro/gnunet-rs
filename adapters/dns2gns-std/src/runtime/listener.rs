@@ -48,6 +48,51 @@ impl ReplyPath {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ListenerId {
+    V4,
+    V6,
+}
+
+impl ListenerId {
+    pub(super) const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(super) const fn other(self) -> Self {
+        match self {
+            Self::V4 => Self::V6,
+            Self::V6 => Self::V4,
+        }
+    }
+}
+
+/// The original listener and native return path travel together through a task.
+pub(super) struct ReplyRoute {
+    listener: ListenerId,
+    path: ReplyPath,
+}
+
+impl ReplyRoute {
+    pub(super) const fn new(listener: ListenerId, path: ReplyPath) -> Self {
+        Self { listener, path }
+    }
+
+    pub(super) fn poll_send(
+        &self,
+        cx: &mut Context<'_>,
+        listeners: &[Option<Listener>; 2],
+        payload: &[u8],
+    ) -> Poll<Result<usize, super::RequestError>> {
+        let listener = listeners[self.listener.index()]
+            .as_ref()
+            .ok_or(super::RequestError::Closed)?;
+        listener
+            .poll_send(cx, &self.path, payload)
+            .map_err(super::RequestError::Send)
+    }
+}
+
 pub(super) struct Listener {
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
     socket: RegisteredIo<LocalDatagram>,

@@ -30,7 +30,8 @@ pub use budget::{
 pub use lease::{FrameLease, LeaseSource};
 #[cfg(feature = "alloc")]
 pub use packed::{
-    PackedEntry, PackedRound, PackedSlot, PackedSlotHeap, PackedSlotSet, PackedSlots,
+    PackedEntry, PackedRound, PackedSlot, PackedSlotHeap, PackedSlotSet, PackedSlots, QueuedEntry,
+    QueuedSlots, SlotFifo, SlotLinks, SlotRows,
 };
 pub use packet::{FixedResources, Frame, FrameMut, FrameView, PacketChain, ResourceSet, SealPlan};
 #[cfg(feature = "alloc")]

@@ -1,9 +1,5 @@
 //! Native official Resolver IPC over the same TCP path on every desktop target.
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check actual native TCP frames, echoed request IDs and original callback completion"
-)]
 use gnunet_client::resolver::{Query as WireQuery, Reply as WireReply, Request, encode_response};
 use gnunet_config::Configuration;
 use gnunet_resolver_broker::{

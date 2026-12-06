@@ -1,5 +1,7 @@
 use crate::{Epoch, Error, Operation, Profile, ipc};
-use gnunet_service_runtime::framing::{Accounting, Budget, Limits as Framing, OwnedFrame};
+use gnunet_service_runtime::framing::{
+    Accounting, Budget, HEADER_LEN, Limits as Framing, MAX_MESSAGE_SIZE, OwnedFrame,
+};
 use gnunet_types::Error as Fault;
 use std::{fmt, time::Duration};
 /// Bounded retained queue, individual frame, initial source and partial input.
@@ -9,9 +11,9 @@ pub struct Limits {
     pub profile: Profile,
     /// Outstanding frames including their exact partial-write metadata.
     pub operations: usize,
-    /// Actual allocated outbound payload capacity, outside one fixed RX buffer.
+    /// Retained capacity of outgoing payloads, excluding receive storage.
     pub source_bytes: usize,
-    /// Largest complete IPC frame, at most65535.
+    /// Largest complete IPC frame, within the official frame bounds.
     pub frame_bytes: usize,
     /// Actual per-poll read/write byte quantum.
     pub io_slice_bytes: usize,
@@ -25,9 +27,9 @@ impl Default for Limits {
         Self {
             profile: Profile::NATIVE_255,
             operations: 32,
-            source_bytes: 262140,
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            source_bytes: 4 * MAX_MESSAGE_SIZE,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             initial_lifetime: Duration::from_secs(10),
             input_lifetime: Duration::from_secs(5),
         }
@@ -37,9 +39,9 @@ impl Limits {
     pub(crate) fn validate(self) -> Result<(), Fault> {
         self.profile.validate()?;
         if self.operations == 0
-            || self.source_bytes < 4
+            || self.source_bytes < HEADER_LEN
             || self.frame_bytes < ipc::RECV_PREFIX
-            || self.frame_bytes > 65535
+            || self.frame_bytes > MAX_MESSAGE_SIZE
             || self.io_slice_bytes == 0
             || self.initial_lifetime.is_zero()
             || self.input_lifetime.is_zero()
@@ -165,7 +167,7 @@ pub struct Loss<'a> {
     /// Every still-unwritten original frame and its actual exposed prefix.
     pub reports: Vec<Report<'a>>,
 }
-/// Single zeroizing copy of one actual service notification. This grants no
+/// Retained zeroizing frame of one actual service notification. This grants no
 /// hash/signature validity, member identity or room/message authorization.
 pub struct Notification {
     pub(crate) frame: OwnedFrame,
@@ -176,11 +178,17 @@ impl Notification {
     pub fn view(&self) -> Result<ipc::Response<'_>, Fault> {
         ipc::Response::decode(self.frame.bytes(), self.profile)
     }
+    /// Offer the original allocation and its IPC profile to a receiver that
+    /// can take custody of admitted payload bytes. The receiver must leave the
+    /// frame intact on a retryable refusal.
+    pub fn offer_frame<T>(&mut self, accept: impl FnOnce(&mut OwnedFrame, Profile) -> T) -> T {
+        accept(&mut self.frame, self.profile)
+    }
     /// Complete original frame length, without disclosing payload bytes.
     pub fn len(&self) -> usize {
         self.frame.len()
     }
-    /// An admitted notification is never empty.
+    /// Whether the frame allocation has been taken after admission.
     pub fn is_empty(&self) -> bool {
         self.frame.is_empty()
     }

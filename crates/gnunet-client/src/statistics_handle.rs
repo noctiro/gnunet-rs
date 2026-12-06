@@ -6,7 +6,7 @@ use crate::statistics::{self, Response, Selector, Set, Statistic, WatchValue};
 use crate::statistics_owner::Brand;
 pub use crate::statistics_owner::Instance;
 use gnunet_types::{AbsoluteTime, Duration, Error, GenerationalId};
-use gnunet_wire::official::{Frame, HEADER_LEN, message_type};
+use gnunet_wire::official::{Frame, HEADER_LEN, MAX_MESSAGE_SIZE, message_type};
 
 mod storage;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -165,24 +165,13 @@ pub struct DestroyReport {
     pub unconfirmed_persistent_mutations: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Names<B> {
     bytes: B,
     subsystem: usize,
     name: usize,
 }
 impl<B: NameStorage> Names<B> {
-    fn checked_len(selector: Selector<'_>) -> Result<usize, Error> {
-        if selector.subsystem.contains(&0) || selector.name.contains(&0) {
-            return Err(Error::InvalidInput);
-        }
-        selector
-            .subsystem
-            .len()
-            .checked_add(selector.name.len())
-            .and_then(|n| n.checked_add(2))
-            .ok_or(Error::Overflow)
-    }
     fn copy(selector: Selector<'_>) -> Result<Self, Error> {
         Ok(Self {
             bytes: B::copy_parts(&[selector.subsystem, b"\0", selector.name, b"\0"])?,
@@ -199,6 +188,32 @@ impl<B: NameStorage> Names<B> {
     }
     fn byte_len(&self) -> usize {
         self.subsystem + self.name + 2
+    }
+}
+
+/// Original immutable selector bytes retained independently of a live watch.
+/// Owning the names does not grant authority to operate on the subscription.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[derive(Clone, Debug)]
+pub struct WatchNames(Names<HeapNames>);
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+impl WatchNames {
+    /// Borrow the original selector from this snapshot.
+    #[must_use]
+    pub fn selector(&self) -> Selector<'_> {
+        self.0.selector()
+    }
+}
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, const T: usize>
+    StatisticsHandle<'owner, A, N, W, WW, T, HeapNames>
+{
+    /// Retain the original names for a callback that may mutate this handle,
+    /// sharing their existing storage without allocating or copying bytes.
+    pub fn retain_watch_names(&self, id: WatchId<'owner>) -> Result<WatchNames, Error> {
+        Ok(WatchNames(self.live_watch_names(id)?.clone()))
     }
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -288,6 +303,7 @@ pub struct StatisticsHandle<
     instance: Brand<'owner>,
     subsystem: B,
     subsystem_len: usize,
+    max_frame_bytes: usize,
     actions: [Slot<'owner, B>; A],
     head: Option<usize>,
     tail: Option<usize>,
@@ -332,6 +348,17 @@ impl<
         subsystem: &[u8],
         enabled: bool,
     ) -> Result<Option<Self>, Error> {
+        Self::with_frame_limit(instance, subsystem, enabled, MAX_MESSAGE_SIZE)
+    }
+
+    /// Create a lazy owner with a smaller outbound frame budget. Requests
+    /// that exceed this budget are refused before consuming an action slot.
+    pub fn with_frame_limit(
+        instance: &'owner mut Instance,
+        subsystem: &[u8],
+        enabled: bool,
+        max_frame_bytes: usize,
+    ) -> Result<Option<Self>, Error> {
         if !enabled {
             return Ok(None);
         }
@@ -341,10 +368,14 @@ impl<
         if subsystem.len() > N {
             return Err(Error::Capacity);
         }
+        if !(HEADER_LEN..=MAX_MESSAGE_SIZE).contains(&max_frame_bytes) {
+            return Err(Error::InvalidInput);
+        }
         Ok(Some(Self {
             instance: Brand::new(instance),
             subsystem: B::copy_parts(&[subsystem])?,
             subsystem_len: subsystem.len(),
+            max_frame_bytes,
             actions: [Slot::EMPTY; A],
             head: None,
             tail: None,
@@ -386,16 +417,16 @@ impl<
             Err(Error::StaleGeneration)
         }
     }
-    fn check_names(selector: Selector<'_>, fixed: usize) -> Result<(), Error> {
-        let size = Names::<B>::checked_len(selector)?;
-        if size > N {
+    fn check_names<'name>(
+        &self,
+        selector: Selector<'name>,
+        frame_size: impl FnOnce(Selector<'name>) -> Result<usize, Error>,
+    ) -> Result<(), Error> {
+        if selector.encoded_names_len()? > N {
             return Err(Error::Capacity);
         }
-        if size
-            .checked_add(fixed)
-            .is_none_or(|size| size > usize::from(u16::MAX))
-        {
-            return Err(Error::TooLarge);
+        if frame_size(selector)? > self.max_frame_bytes {
+            return Err(Error::Capacity);
         }
         Ok(())
     }
@@ -585,7 +616,7 @@ impl<
             subsystem: &self.subsystem.as_ref()[..self.subsystem_len],
             name,
         };
-        Self::check_names(selector, Set::FIXED_SIZE)?;
+        self.check_names(selector, Set::encoded_len_for)?;
         let mut current = self.head;
         for _ in 0..A {
             let Some(index) = current else {
@@ -649,7 +680,7 @@ impl<
     /// Admit one GET and reserve its eventual continuation before any state changes.
     pub fn get(&mut self, selector: Selector<'_>) -> Result<GetId<'owner>, Error> {
         self.open()?;
-        Self::check_names(selector, HEADER_LEN)?;
+        self.check_names(selector, Selector::encoded_len)?;
         if self.get_reservations >= T {
             return Err(Error::Capacity);
         }
@@ -714,7 +745,7 @@ impl<
     /// be reused only with a fresh generation; connection WIDs are never reused.
     pub fn watch(&mut self, selector: Selector<'_>) -> Result<WatchId<'owner>, Error> {
         self.open()?;
-        Self::check_names(selector, HEADER_LEN)?;
+        self.check_names(selector, Selector::encoded_len)?;
         let index = self
             .watches
             .iter()
@@ -778,12 +809,7 @@ impl<
         id: WatchId<'owner>,
         output: &'a mut [u8],
     ) -> Result<Selector<'a>, Error> {
-        let index = self.watch_index(id)?;
-        let names = &self.watches[index]
-            .watch
-            .as_ref()
-            .ok_or(Error::Stale)?
-            .names;
+        let names = self.live_watch_names(id)?;
         if output.len() < names.byte_len() {
             return Err(Error::Capacity);
         }
@@ -792,6 +818,15 @@ impl<
             subsystem: &output[..names.subsystem],
             name: &output[names.subsystem + 1..names.subsystem + 1 + names.name],
         })
+    }
+
+    fn live_watch_names(&self, id: WatchId<'owner>) -> Result<&Names<B>, Error> {
+        let index = self.watch_index(id)?;
+        Ok(&self.watches[index]
+            .watch
+            .as_ref()
+            .ok_or(Error::Stale)?
+            .names)
     }
     /// Whether the next virtual MQ can be created now. After a connection error
     /// the persistent owner reconnects even when its action queue is currently empty.
@@ -1342,16 +1377,24 @@ impl<
         self.destroy = DestroyState::Closed;
         Ok(())
     }
+
+    /// Immediately retire an open handle and account for discarded work.
+    /// This operation needs no clock or processing confirmation.
+    pub fn discard(&mut self) -> Result<(), Error> {
+        self.open()?;
+        self.finish_destroy(DestroyOutcome::Discarded, Error::Cancelled)
+    }
+
     /// Begin official destruction once. sync_first defers only when a virtual MQ
     /// has non-transmitted envelopes, following the pinned API's actual condition.
     /// It drops queued GET/WATCH actions, drains setters/current GET, then emits
     /// DISCONNECT. The fixed shutdown deadline is five times the current backoff.
     /// Immediate cleanup is reported Discarded, never fabricated confirmation.
     pub fn begin_destroy(&mut self, sync_first: bool, now: AbsoluteTime) -> Result<(), Error> {
-        self.open()?;
         if !sync_first || self.connection.is_none() || self.mq_nontransmitted_length() == 0 {
-            return self.finish_destroy(DestroyOutcome::Discarded, Error::Cancelled);
+            return self.discard();
         }
+        self.open()?;
         let timeout = Duration(self.backoff.0.checked_mul(5).ok_or(Error::Overflow)?);
         let deadline = AbsoluteTime::from_micros(now.as_micros().saturating_add(timeout.0));
         self.begin_draining(deadline)
@@ -1366,10 +1409,10 @@ impl<
         now: AbsoluteTime,
         timeout: Duration,
     ) -> Result<(), Error> {
-        self.open()?;
         if !sync_first || self.connection.is_none() || self.mq_nontransmitted_length() == 0 {
-            return self.finish_destroy(DestroyOutcome::Discarded, Error::Cancelled);
+            return self.discard();
         }
+        self.open()?;
         self.drain_with_timeout(now, timeout)
     }
     /// Request the official processing barrier on the current connection even
@@ -1382,10 +1425,10 @@ impl<
         now: AbsoluteTime,
         timeout: Duration,
     ) -> Result<(), Error> {
-        self.open()?;
         if self.connection.is_none() {
-            return self.finish_destroy(DestroyOutcome::Discarded, Error::Cancelled);
+            return self.discard();
         }
+        self.open()?;
         self.drain_with_timeout(now, timeout)
     }
     fn drain_with_timeout(&mut self, now: AbsoluteTime, timeout: Duration) -> Result<(), Error> {
@@ -1601,10 +1644,6 @@ impl<
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible boundary tests force identifier/resource exhaustion and compare original retry limits"
-    )]
     extern crate std;
     use super::*;
     type H<'owner> = StatisticsHandle<'owner, 2, 8, 1, 2, 2>;

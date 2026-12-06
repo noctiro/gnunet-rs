@@ -1,5 +1,7 @@
 //! Once-only transfers of immutable core actions to their actual native owners.
 use super::*;
+use gnunet_wire::official::cadet::{DATA_PREFIX, MAX_APPLICATION_MESSAGE_SIZE};
+
 impl<'id, 'slots> Server<'id, 'slots> {
     pub(super) fn pending(
         &mut self,
@@ -314,7 +316,7 @@ impl<'id, 'slots> Server<'id, 'slots> {
                     return Ok(true);
                 }
                 let channel = source.channel;
-                if bytes.len() > gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE {
+                if bytes.len() > MAX_APPLICATION_MESSAGE_SIZE {
                     self.reject(id, Fault::TooLarge, observe)?;
                     return Ok(true);
                 }
@@ -322,31 +324,39 @@ impl<'id, 'slots> Server<'id, 'slots> {
                     return Ok(false);
                 }
                 let retained = self.sends.iter().try_fold(0usize, |sum, s| {
-                    sum.checked_add(s.charge).ok_or(Fault::Overflow)
+                    sum.checked_add(s.frame.retained_bytes())
+                        .ok_or(Fault::Overflow)
                 })?;
-                if retained
-                    .checked_add(bytes.len())
-                    .is_none_or(|n| n > self.limits.peer_bytes)
-                {
+                let remaining = self
+                    .limits
+                    .peer_bytes
+                    .checked_sub(retained)
+                    .ok_or(Fault::Conflict)?;
+                if bytes.len() > remaining {
                     return Ok(false);
                 }
-                let mut copy = buffer(bytes.len())?;
-                copy.copy_from_slice(bytes);
-                let charge = copy.capacity();
-                if retained
-                    .checked_add(charge)
-                    .is_none_or(|n| n > self.limits.peer_bytes)
-                {
+                // Reserve the final CADET header in the original allocation.
+                // A nearly full staging queue can still carry a compact payload,
+                // which CADET will copy into its separately bounded MQ.
+                let prepared = if bytes.len() + DATA_PREFIX <= remaining {
+                    match FrameBuffer::copy_from(bytes, DATA_PREFIX) {
+                        Ok(frame) if frame.retained_bytes() <= remaining => Some(frame),
+                        Ok(_) | Err(Fault::Capacity) => None,
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    None
+                };
+                let frame = match prepared {
+                    Some(frame) => frame,
+                    None => FrameBuffer::copy_from(bytes, 0)?,
+                };
+                if frame.retained_bytes() > remaining {
                     self.reject(id, Fault::Capacity, observe)?;
                     return Ok(true);
                 }
                 self.core.admit_effect(id)?;
-                self.sends.push_back(Send {
-                    id,
-                    channel,
-                    frame: OwnedFrame::new(copy),
-                    charge,
-                });
+                self.sends.push_back(Send { id, channel, frame });
                 Ok(true)
             }
             Action::ClosePeer { owner } => {

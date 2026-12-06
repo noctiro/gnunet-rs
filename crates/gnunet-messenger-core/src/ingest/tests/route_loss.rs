@@ -1,45 +1,39 @@
 use super::*;
+use gnunet_identity::SecretKey;
+use zeroize::Zeroizing;
 
 fn prepare_loss<'id>(
     core: &mut Core<'id>,
     room: Room<'id>,
     source: Source<'id>,
-    signer: &EddsaPrivateKey,
+    signer: &SecretKey,
     target: &ShortHash,
     now: u64,
 ) -> Result<(Binding<'id>, Hash), Error> {
-    let local = *signer.public_key().as_bytes();
+    let local = signer.public_key()?[4..]
+        .try_into()
+        .map_err(|_| Fault::Malformed)?;
     let operation = core.prepare_peer(source, local, Body::Miss { peer: target }, now, 100)?;
     let work = core
         .take_service_signing_work(room)?
         .ok_or(Fault::NotReady)?;
     let binding = work.binding;
     assert_eq!(binding.operation(), operation);
-    let mut bytes = [0; FRAME_BYTES];
-    let len = encode_signed_peer(
-        signer,
-        SigningHeader {
-            timestamp: AbsoluteTime::from_micros(work.timestamp),
-            sender_id: &work.sender,
-            previous: &work.previous,
-        },
-        work.kind,
-        SensitiveBytes::new(work.body.expose()),
-        PROFILE,
-        padding::Encode::Absent,
-        &mut bytes,
-    )?;
-    let bytes = &bytes[..len];
-    let hash = message_hash(Message::decode(bytes, PROFILE, padding::Decode::Absent)?);
-    core.complete_signature_from(binding, bytes, padding::Decode::Absent, now)?;
+    let hash = *binding.message();
+    let tagged = crypto::signature::sign_digest(signer, &hash)?;
+    core.complete_signature(binding, wire::envelope::Signature::new(&tagged)?, now)?;
     Ok((binding, hash))
 }
 
 #[test]
 fn route_loss_refuses_a_queued_replacement_and_withdraws_only_the_current_peer() -> Result<(), Error>
 {
-    let signer = EddsaPrivateKey::from_seed([15; 32]);
-    let local = *signer.public_key().as_bytes();
+    let mut key = Zeroizing::new([15; 36]);
+    key[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
+    let signer = SecretKey::from_serialized(&key[..])?;
+    let local = signer.public_key()?[4..]
+        .try_into()
+        .map_err(|_| Fault::Malformed)?;
     let peer = *EddsaPrivateKey::from_seed([42; 32]).public_key().as_bytes();
     let mut instance = Instance::new();
     let mut core = crate::model::structural_core(&mut instance)?;

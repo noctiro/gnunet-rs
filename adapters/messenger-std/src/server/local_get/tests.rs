@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "assert native GET backpressure, framing and cancellation contracts"
-)]
 
 use super::{Reply, Server};
 use crate::{
@@ -147,7 +143,7 @@ async fn send_request(
     socket: &mut TcpStream,
     request: wire::Request<'_>,
 ) -> Result<(), Failure> {
-    let mut input = [0; 512];
+    let mut input = vec![0; request.encoded_len()?];
     let len = request.encode(&mut input)?;
     socket.write_all(&input[..len]).await?;
     // Native polling binds the frame to its input deadline before dispatch.
@@ -164,6 +160,101 @@ async fn send_request(
     .await??;
     assert!(server.process_app(0, &mut |_| {})?);
     server.drain_events();
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_send_uses_the_ipc_budget_and_receives_a_larger_frame() -> Result<(), Failure> {
+    use crate::server::relay::LiveStep;
+
+    let mut core_instance = core::Instance::new();
+    let mut cadet_instance = cadet::Instance::new();
+    let mut pils_instance = pc::Instance::new();
+    let mut observer_instance = pc::Instance::new();
+    let mut ports = [cadet::PortSlot::new()];
+    let mut channels = [cadet::ChannelSlot::new()];
+    let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+    let now = clock.sample()?.now;
+    let limits = Limits {
+        clients: 1,
+        rooms: 1,
+        client_rooms: 1,
+        tunnels: 1,
+        deliveries: 2,
+        signatures: 1,
+        min_routers: 0,
+        frame_bytes: 65_200,
+        ..Limits::default()
+    };
+    let mut server = Host::new(
+        &mut core_instance,
+        crate::server::CadetStorage::new(&mut cadet_instance, &mut ports, &mut channels),
+        &mut pils_instance,
+        core::Limits::default(),
+        limits,
+        Ports {
+            options: ServiceOptions::default(),
+            unix: UnixAccess::default(),
+            clock: clock.clone(),
+            cadet: EndpointSource::unix_with_clock("/unused-cadet".into(), clock.clone()),
+            pils: EndpointSource::unix_with_clock("/unused-pils".into(), clock),
+        },
+        NoEntropy,
+    )?;
+    server.last_now = now.as_micros();
+    identify(&mut server, &mut observer_instance, now)?;
+    let key = [1; 64];
+    let index = server.ensure_room(key)?;
+    let room = server.rooms[index].as_ref().ok_or(Fault::NotFound)?.room;
+    let author = Member::attach(&mut server.core, room, 21)?;
+    let join = author.submit(
+        &mut server,
+        room,
+        &[0; 64],
+        Body::Join {
+            epoch: &[0; 64],
+            public_key: wire::PublicKey::new(&author.public)?,
+            hpke_key: wire::keys::HpkePublicKey::new(&[0; 36])?,
+        },
+        now,
+    )?;
+    while matches!(server.deliver_messages()?, LiveStep::Progress) {}
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut socket = admit(&mut server, &listener, 0, room, &author).await?;
+
+    let text = vec![b'x'; 64_800];
+    let mut original = vec![0; wire::MAX_RECEIVE_MESSAGE_BYTES];
+    let len = author.encode(
+        &join,
+        Body::Text {
+            text: wire::body::Text::new(&text)?,
+        },
+        now,
+        limits.profile,
+        &mut original,
+    )?;
+    let original = &original[..len];
+    let request = wire::Request::Send {
+        key: &key,
+        message: wire::SensitiveBytes::new(original),
+    };
+    assert!(len > core::carrier::MAX_FRAME_BYTES);
+    assert!(request.encoded_len()? <= limits.frame_bytes);
+    assert!(wire::RECV_PREFIX + len > limits.frame_bytes);
+    send_request(&mut server, &mut socket, request).await?;
+    server.core.advance(room, now.as_micros())?;
+    server.drain_events();
+    assert!(server.process_app(0, &mut |_| {})?);
+    assert!(matches!(server.deliver_messages()?, LiveStep::Progress));
+    assert!(server.app_output(0, &mut |_| {})?);
+    let mut output = vec![0; wire::RECV_PREFIX + len];
+    let response_len = read_output(&mut server, 0, &mut socket, &mut output).await?;
+    assert!(matches!(
+        Response::decode(&output[..response_len], limits.profile)?,
+        Response::Receive { key: room_key, flags, message, .. }
+            if *room_key == key && flags == (wire::receive_flag::SENT | wire::receive_flag::RECENT)
+                && message.expose() == original
+    ));
     Ok(())
 }
 
@@ -271,10 +362,8 @@ async fn get_replay_and_delete_use_selected_objects_after_restart() -> Result<()
         let mut channels = [cadet::ChannelSlot::new()];
         let mut server = Host::new(
             &mut state,
-            &mut cadet,
+            crate::server::CadetStorage::new(&mut cadet, &mut ports, &mut channels),
             &mut pils,
-            &mut ports,
-            &mut channels,
             core_limits,
             limits,
             ports_for(),
@@ -367,10 +456,8 @@ async fn get_replay_and_delete_use_selected_objects_after_restart() -> Result<()
     let mut channels = [cadet::ChannelSlot::new()];
     let mut server = Host::new(
         &mut state,
-        &mut cadet,
+        crate::server::CadetStorage::new(&mut cadet, &mut ports, &mut channels),
         &mut pils,
-        &mut ports,
-        &mut channels,
         core_limits,
         limits,
         ports_for(),
@@ -526,10 +613,8 @@ async fn get_replay_and_delete_use_selected_objects_after_restart() -> Result<()
     for apply_identity in [false, true] {
         let mut server = Host::new(
             &mut state,
-            &mut cadet,
+            crate::server::CadetStorage::new(&mut cadet, &mut ports, &mut channels),
             &mut pils,
-            &mut ports,
-            &mut channels,
             core_limits,
             limits,
             ports_for(),
@@ -621,10 +706,8 @@ async fn get_replies_resume_and_cancel_with_the_requesting_lease() -> Result<(),
     let mut channels = [cadet::ChannelSlot::new()];
     let mut server = Host::new(
         &mut core_instance,
-        &mut cadet_instance,
+        crate::server::CadetStorage::new(&mut cadet_instance, &mut ports, &mut channels),
         &mut pils_instance,
-        &mut ports,
-        &mut channels,
         core::Limits::default(),
         Limits {
             clients: 2,

@@ -1,26 +1,27 @@
-//! Shared CADET foreground for the native daemon and an embedded GNUnet node.
+//! Startup and shutdown of a CADET service on a caller-driven runtime.
 mod control;
-mod foreground;
+mod drive;
 mod identity;
 mod local;
 mod peer;
-mod readiness;
+#[cfg(feature = "program")]
+pub mod program;
 mod reports;
+mod resolver;
 mod settings;
-pub mod statistics;
-
-pub use settings::Settings;
+mod statistics;
 
 use self::{
-    control::{Signals, StopSource},
-    foreground::{Failures, Sources, Stage},
-    readiness::{Announcement, Destination},
+    control::Control,
+    drive::{Failures, Inputs, Stage},
     reports::Reports,
+    resolver::Resolver,
+    settings::Settings,
 };
 use crate::server::Report;
+use gnunet_client_host::EndpointSource;
 use gnunet_config::Configuration;
 use gnunet_native::filesystem::Directory;
-use gnunet_program_host::service::native::Context;
 use gnunet_service_runtime::{
     BoundListeners, LocalListenerAccess, clock::RuntimeClock, local::qualify_private_endpoints,
 };
@@ -31,49 +32,6 @@ use std::{
     path::{Component, PathBuf},
     sync::Arc,
 };
-
-/// Native process driver clock capacity for the CADET foreground.
-pub const PROCESS_CLOCK_SLOTS: usize = 4096;
-
-/// Drive the native executable with its original listener, diagnostics and parent control.
-/// Construct the diagnostic publisher with the same configuration, resolver and clock.
-pub async fn serve_process<'publisher>(
-    context: Context<'_, Settings>,
-    publisher: impl FnOnce(
-        statistics::PublisherContext,
-    ) -> Result<Box<dyn statistics::Publisher + 'publisher>, Box<dyn Error>>
-    + 'publisher,
-) -> Result<(), Box<dyn Error>> {
-    let Context {
-        config,
-        settings,
-        listeners,
-        signals,
-        clock,
-        reports,
-        readiness,
-    } = context;
-    let peers = settings.peer.enabled;
-    let reporter = Reports::process(reports.clone());
-    let announce = Announcement::new(Destination::Process(readiness, reports), reporter.clone());
-    let mut outcome = foreground::run(
-        settings,
-        listeners,
-        Sources::Process {
-            config,
-            publisher: Box::new(publisher),
-        },
-        Arc::new(clock),
-        Signals::new(StopSource::Process(signals)),
-        announce,
-        reporter,
-    )
-    .await?;
-    if let Err(error) = foreground::stopped(outcome.report, peers) {
-        outcome.failures.record(Stage::Output, Box::new(error));
-    }
-    outcome.finish().map(|_| ())
-}
 
 /// Direct local endpoints selected by the owner of an embedded GNUnet node.
 /// They must be distinct paths in the same private directory.
@@ -87,8 +45,6 @@ pub struct LocalEndpoints {
     pub core: PathBuf,
     /// The node's local TRANSPORT upstream for demand hints.
     pub transport: PathBuf,
-    /// The node's local Resolver service.
-    pub resolver: PathBuf,
     /// The node's optional local DHT service for remote path discovery.
     pub dht: Option<PathBuf>,
 }
@@ -96,16 +52,10 @@ pub struct LocalEndpoints {
 impl LocalEndpoints {
     fn qualify(&self) -> io::Result<Directory> {
         qualify_private_endpoints(
-            [
-                &self.cadet,
-                &self.pils,
-                &self.core,
-                &self.transport,
-                &self.resolver,
-            ]
-            .map(PathBuf::as_path)
-            .into_iter()
-            .chain(self.dht.as_deref()),
+            [&self.cadet, &self.pils, &self.core, &self.transport]
+                .map(PathBuf::as_path)
+                .into_iter()
+                .chain(self.dht.as_deref()),
         )
     }
 }
@@ -177,7 +127,7 @@ pub async fn serve_embedded(
             requested?;
             return Ok(Report::default());
         }
-        listeners = BoundListeners::bind_local(endpoints.cadet.clone(), LocalListenerAccess::Owner) => listeners?,
+        listeners = BoundListeners::bind_local(endpoints.cadet, LocalListenerAccess::Owner) => listeners?,
     };
     let mut on_ready = Some(on_ready);
     let mut notify = |notice| {
@@ -186,19 +136,32 @@ pub async fn serve_embedded(
             .ok_or_else(|| io::Error::other("CADET readiness already submitted"))?;
         callback(notice)
     };
+    let source =
+        |path: &std::path::Path| EndpointSource::unix_with_clock(path.to_owned(), clock.clone());
+    let pils = source(&endpoints.pils);
+    let peers = peer::Endpoints {
+        core: source(&endpoints.core),
+        dht: endpoints.dht.as_deref().map(source),
+        transport: source(&endpoints.transport),
+        dh: source(&endpoints.pils),
+        signing: source(&endpoints.pils),
+    };
     let reports = Reports::default();
-    let ready = Announcement::new(Destination::Embedded(&mut notify), reports.clone());
-    let result = foreground::run(
+    let result = drive::run(
         settings,
         &listeners,
-        Sources::Embedded(&endpoints),
-        clock,
-        Signals::new(StopSource::Embedded(stop.as_mut())),
-        ready,
-        reports,
+        Inputs {
+            pils,
+            peers,
+            resolver: Resolver::default(),
+            statistics: statistics::Owner::disabled(reports.clone()),
+            clock,
+            control: Control::embedded(stop.as_mut(), &mut notify),
+            reports,
+        },
     )
     .await
-    .and_then(foreground::Outcome::finish);
+    .and_then(drive::Outcome::finish);
     match listeners.close() {
         Ok(()) => result,
         Err(errors) => {

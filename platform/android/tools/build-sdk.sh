@@ -7,31 +7,35 @@ set -euo pipefail
 
 tools_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 profile="$tools_dir/sdk_profile.py"
-consumer_mode=
 case "${1:-}" in
     --sdk-packages)
         exec python3 -B "$profile" sdk-packages ;;
     --rust-targets)
         exec python3 -B "$profile" rust-targets ;;
-    --verify-consumer)
-        consumer_mode=build
-        shift ;;
-    --verify-consumer-runtime)
-        consumer_mode=runtime
-        shift ;;
     --help|-h)
-        printf '%s\n' 'Usage: bash platform/android/tools/build-sdk.sh [--verify-consumer | --verify-consumer-runtime]' \
+        printf '%s\n' 'Usage: bash platform/android/tools/build-sdk.sh [--verify-consumer | --verify-consumer-runtime] [--check-image-products]' \
             'Requires Linux x86_64 or macOS, Python3.11+, JDK17, ANDROID_HOME and packages from --sdk-packages.' \
             'Install the targets from --rust-targets first. Downloads a verified Gradle distribution.' \
             'Publishes a flat AAR and a ZIP with its Maven dependency metadata.' \
             '--verify-consumer also builds an app from the published Maven ZIP.' \
             '--verify-consumer-runtime also runs it on a managed Android emulator.' \
+            '--check-image-products checks the system image binaries for each ABI.' \
             'GNUNET_ANDROID_OUTPUT selects output (default target/android-sdk).' \
             'GNUNET_BOOTSTRAP_HELLO_DIR optionally supplies local bootstrap HELLO files.' \
             'GNUNET_ANDROID_BUILD_JOBS selects positive Cargo/Gradle concurrency (default 1).'
         exit 0 ;;
 esac
-if [[ $# != 0 ]]; then printf 'Unexpected build-sdk argument\n' >&2; exit 2; fi
+consumer_mode=
+check_images=false
+for option in "$@"; do
+    case "$option" in
+        --verify-consumer|--verify-consumer-runtime)
+            if [[ -n $consumer_mode ]]; then printf 'Select one consumer mode\n' >&2; exit 2; fi
+            if [[ $option == --verify-consumer ]]; then consumer_mode=build; else consumer_mode=runtime; fi ;;
+        --check-image-products) check_images=true ;;
+        *) printf 'Unknown build-sdk option: %s\n' "$option" >&2; exit 2 ;;
+    esac
+done
 
 repo=$(CDPATH='' cd -- "$tools_dir/../../.." && pwd)
 cd "$repo"
@@ -130,13 +134,15 @@ PY
 run_log gradle-unpack unzip -q "$zip" -d "$work"
 gradle="$work/gradle-$gradle_version/bin/gradle"
 
+# SDK and image commands pass their own --target; xtask runs on the build host.
+export CARGO_TARGET_DIR="$output/rust" CARGO_BUILD_JOBS="$jobs" CARGO_BUILD_TARGET=host-tuple
 while read -r abi target compiler; do
     driver="$bin/${compiler}${min_sdk}-clang"
     variable=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')
-    run_log "rust-$abi" env "CARGO_TARGET_${variable}_LINKER=$driver" \
-        "CC_${target//-/_}=$driver" "AR_${target//-/_}=$bin/llvm-ar" \
-        cargo rustc --locked --release --lib --jobs "$jobs" \
-        --target-dir "$output/rust" --target "$target" --color never -p gnunet-node-sdk \
+    tools=(env "CARGO_TARGET_${variable}_LINKER=$driver"
+        "CC_${target//-/_}=$driver" "AR_${target//-/_}=$bin/llvm-ar")
+    run_log "rust-$abi" "${tools[@]}" cargo rustc --locked --release --lib \
+        --target "$target" --color never -p gnunet-node-sdk \
         -- --print native-static-libs </dev/null
     if ! awk 'sub(/^note: native-static-libs: /, "") { print; found = 1; exit }
               END { if (!found) exit 1 }' "$logs/rust-$abi.log" >"$logs/$abi.libs"; then
@@ -153,6 +159,9 @@ while read -r abi target compiler; do
     done
     mkdir "$archives/$abi"
     cp "$output/rust/$target/release/libgnunet_node_sdk.a" "$archives/$abi/"
+    if "$check_images"; then
+        run_log "image-$abi" "${tools[@]}" cargo xtask check-image-products --target "$target" </dev/null
+    fi
 done <<< "$targets"
 
 sdk_notice_targets=()

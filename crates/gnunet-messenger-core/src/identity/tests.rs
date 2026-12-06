@@ -1,9 +1,5 @@
 //! Actual peer signatures and trusted owned-history projection, without native
 //! PILS/CADET/storage receipts. Configure/rotate are explicit local source facts.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Real cryptographic core cases assert original bytes, historical attribution and refusal atomicity"
-)]
 use super::*;
 use crate::CommittedArchive;
 use alloc::vec::Vec;
@@ -53,37 +49,46 @@ fn signed_peer<'id>(
     source: Source<'id>,
     key: &SecretKey,
     now: u64,
-) -> Result<(Binding<'id>, OwnedBytes), Error> {
+) -> Result<(Binding<'id>, SensitiveBuffer<1024>), Error> {
     let peer = peer(key)?;
+    let room = core.event_room(source.room);
+    let previous = core.service_state(room)?.previous;
     let op = core.prepare_peer(source, peer, Body::Peer { peer: &peer }, now, 1000)?;
     let Some(ServiceSignWork {
         binding,
         kind,
         public,
         sender,
-        previous,
-        timestamp,
-        ..
-    }) = core.take_service_signing_work(core.event_room(source.room))?
+    }) = core.take_service_signing_work(room)?
     else {
         return Err(Fault::NotReady.into());
     };
     assert_eq!(binding.operation(), op);
     assert_eq!(kind, Kind::PEER);
     assert_eq!(public, key.public_key()?);
+    assert_eq!(sender, peer);
     let mut signed = SensitiveBuffer::<1024>::new();
     signed.encode_signed(
         key,
         crypto::signature::SigningHeader {
-            timestamp: AbsoluteTime::from_micros(timestamp),
-            sender_id: &sender,
+            timestamp: AbsoluteTime::from_micros(now),
+            sender_id: &peer,
             previous: &previous,
         },
         Body::Peer { peer: &peer },
         PROFILE,
         padding::Encode::Absent,
     )?;
-    Ok((binding, OwnedBytes::copy_from(signed.expose())?))
+    Ok((binding, signed))
+}
+fn complete<'id>(
+    core: &mut Core<'id>,
+    binding: Binding<'id>,
+    key: &SecretKey,
+    now: u64,
+) -> Result<(), Error> {
+    let tagged = crypto::signature::sign_digest(key, binding.message())?;
+    core.complete_signature(binding, wire::envelope::Signature::new(&tagged)?, now)
 }
 struct Trusted(Zeroizing<Vec<u8>>);
 impl CommittedArchive for Trusted {
@@ -117,21 +122,23 @@ fn two_healthy_identities_preserve_signed_history_and_restore_no_current_authori
         None,
     )?;
     let original_source = source.observation();
-    let (old, bytes) = signed_peer(&mut core, source, &a, 10)?;
-    let original_a = Zeroizing::new(bytes.expose().to_vec());
+    let (old, original_a) = signed_peer(&mut core, source, &a, 10)?;
+    let draft_body = core.signing_body(old)?.as_ptr();
     let charge = core.charged_bytes();
     assert!(matches!(
         core.rotate_local_peer(pb),
         Err(Error::Protocol(Fault::NotReady))
     ));
     assert_eq!(core.charged_bytes(), charge);
-    core.complete_signature(old, bytes, padding::Decode::Absent, 11)
-        .map_err(|e| e.error)?;
+    complete(&mut core, old, &a, 11)?;
+    assert_eq!(core.charged_bytes(), charge);
     let original_wire = match &core.check_binding(old)?.job {
         Job::Wire {
             frame: Some(frame), ..
         } => {
             let bytes = core.work.expose(frame)?;
+            assert_eq!(bytes, original_a.expose());
+            assert_eq!(bytes[wire::envelope::HEADER_LEN..].as_ptr(), draft_body);
             (bytes.as_ptr(), bytes.len())
         }
         _ => return Err(Fault::Conflict.into()),
@@ -157,6 +164,13 @@ fn two_healthy_identities_preserve_signed_history_and_restore_no_current_authori
         Err(Error::Protocol(Fault::NotReady))
     ));
     let ha = core.service_commit_signature(old, 12)?;
+    assert_eq!(
+        core.message(room, &ha)?
+            .original()
+            .ok_or(Fault::NotFound)?
+            .as_ptr(),
+        original_wire.0
+    );
     core.retire_operation(old.operation())?;
     drain(&mut core, room)?;
     assert!(core.rotate_local_peer(pb)?);
@@ -172,10 +186,8 @@ fn two_healthy_identities_preserve_signed_history_and_restore_no_current_authori
         ),
         Err(Error::Permission)
     ));
-    let (new, bytes) = signed_peer(&mut core, source, &b, 20)?;
-    let original_b = Zeroizing::new(bytes.expose().to_vec());
-    core.complete_signature(new, bytes, padding::Decode::Absent, 21)
-        .map_err(|e| e.error)?;
+    let (new, original_b) = signed_peer(&mut core, source, &b, 20)?;
+    complete(&mut core, new, &b, 21)?;
     let hb = core.service_commit_signature(new, 22)?;
     core.retire_operation(new.operation())?;
     drain(&mut core, room)?;
@@ -254,10 +266,7 @@ fn two_healthy_identities_preserve_signed_history_and_restore_no_current_authori
     assert!(restored.local_peer.is_none());
     assert!(restored.rooms.get(restored_room.slot)?.sources.len() == 0);
     assert!(restored.rooms.get(restored_room.slot)?.operations.len() == 0);
-    for (hash, signer, bytes) in [
-        (ha, pa, original_a.as_slice()),
-        (hb, pb, original_b.as_slice()),
-    ] {
+    for (hash, signer, bytes) in [(ha, pa, original_a.expose()), (hb, pb, original_b.expose())] {
         let message = restored.message(restored_room, &hash)?;
         assert!(message.original().is_some_and(|raw| raw == bytes));
         assert_eq!(
@@ -347,9 +356,8 @@ fn identity_capacity_refusal_preserves_all_room_leases_and_original_signing_perm
     assert!(!core.is_own_signer(&pb));
     assert!(before.as_slice() == core.prepare_archive(1 << 20)?.into_body().as_slice());
     for source in [source_a, source_b] {
-        let (binding, bytes) = signed_peer(&mut core, source, &a, 10)?;
-        core.complete_signature(binding, bytes, padding::Decode::Absent, 11)
-            .map_err(|e| e.error)?;
+        let (binding, _) = signed_peer(&mut core, source, &a, 10)?;
+        complete(&mut core, binding, &a, 11)?;
         core.service_commit_signature(binding, 12)?;
         core.retire_operation(binding.operation())?;
     }

@@ -1,12 +1,12 @@
 //! Shared original-source observations and native/private/protocol path boundaries.
-use gnunet_native::filesystem::{Directory, EntryInfo, FileInfo};
-use std::{
-    borrow::Cow,
-    ffi::OsStr,
-    fs::File,
-    io,
-    path::{Component, Path, PathBuf},
-};
+#[cfg(feature = "network")]
+use gnunet_native::filesystem::Directory;
+use gnunet_native::filesystem::{EntryInfo, FileInfo};
+#[cfg(any(feature = "network", unix))]
+use std::path::PathBuf;
+use std::{borrow::Cow, fs::File, io, path::Path};
+#[cfg(feature = "network")]
+use std::{ffi::OsStr, path::Component};
 
 pub(crate) fn file_info(file: &File) -> io::Result<FileInfo> {
     match gnunet_native::filesystem::file_info(file)? {
@@ -18,6 +18,7 @@ pub(crate) fn file_info(file: &File) -> io::Result<FileInfo> {
     }
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn named_info(path: &Path) -> io::Result<FileInfo> {
     let (parent, name) = selected(path)?;
     match parent.entry_info(name)? {
@@ -29,11 +30,13 @@ pub(crate) fn named_info(path: &Path) -> io::Result<FileInfo> {
     }
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn open_exact(path: &Path) -> io::Result<File> {
     let (parent, name) = selected(path)?;
     parent.open_file(name)
 }
 
+#[cfg(feature = "network")]
 fn selected(path: &Path) -> io::Result<(Directory, &OsStr)> {
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let parent = path
@@ -43,6 +46,7 @@ fn selected(path: &Path) -> io::Result<(Directory, &OsStr)> {
     Ok((Directory::open(parent)?, name))
 }
 
+#[cfg(feature = "network")]
 pub(crate) fn absolute_normalized(path: &Path) -> bool {
     if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return false;
@@ -59,6 +63,7 @@ pub(crate) fn absolute_normalized(path: &Path) -> bool {
     rebuilt.as_os_str() == path.as_os_str()
 }
 
+#[cfg(any(feature = "network", unix))]
 pub(crate) fn owned_path(path: &Path) -> Result<PathBuf, gnunet_types::Error> {
     let mut owned = PathBuf::new();
     owned

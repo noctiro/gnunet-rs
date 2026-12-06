@@ -1,5 +1,5 @@
 //! Bounded per-call policy and owned native resolution/retirement facts.
-use gnunet_gns_host::tld;
+use gnunet_gns_api_host::lookup;
 use std::{fmt, io, net::IpAddr, time::Duration};
 /// Explicit host-address family; this is not a guessed native AF integer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,7 +50,7 @@ pub enum Error {
     /// Actual ordinary CLIENT endpoint/clock refusal.
     Endpoint(gnunet_client_host::ConnectError),
     /// Actual with-TLD query/source failure.
-    Lookup(tld::Cause),
+    Lookup(lookup::Cause),
     /// Actual shared Resolver failure.
     Resolver(gnunet_resolver_broker::BrokerError),
     /// Actual original source clock failure.
@@ -113,7 +113,7 @@ pub struct Report {
     /// Original principal failure, if any.
     pub error: Option<Error>,
     /// Actual original with-TLD retirement, with borrowed authority consumed.
-    pub lookup: Option<tld::Diagnostics>,
+    pub lookup: Option<lookup::Diagnostics>,
     /// Actual original GNS source loss cause.
     pub gns_loss: Option<gnunet_gns_client_host::LossCause>,
     /// Actual original IDENTITY source loss cause.
@@ -159,7 +159,6 @@ pub struct Completion {
     /// Original native and cleanup facts.
     pub report: Report,
 }
-#[cfg(unix)]
 impl Completion {
     pub(crate) fn failed(error: Error) -> Self {
         Self {

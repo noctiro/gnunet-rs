@@ -1,6 +1,6 @@
 use crate::resource::{self, bytes, reserve, sum};
 use crate::{Credential, Principal, Time};
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::{cell::Cell, fmt};
 use gnunet_types::Error;
 use gnunet_wire::official::abd::{self, Chain, Policy, RecordLayout};
@@ -322,14 +322,22 @@ impl<'i> Graph<'i> {
             .iter()
             .position(|n| n.principal == principal && n.attribute == attr)
     }
-    fn node(&mut self, principal: usize, attr: &[u8], backward: bool) -> Result<usize, Error> {
-        if let Some(n) = self.find_node(principal, attr) {
+    fn node(
+        &mut self,
+        principal: usize,
+        name: Cow<'_, [u8]>,
+        backward: bool,
+    ) -> Result<usize, Error> {
+        if let Some(n) = self.find_node(principal, &name) {
             return Ok(n);
         }
         if self.nodes.len() >= self.limits.roles {
             return Err(Error::Capacity);
         }
-        let name = resource::copy(attr, self.available()?)?;
+        let name = match name {
+            Cow::Borrowed(attr) => resource::copy(attr, self.available()?)?,
+            Cow::Owned(attr) => attr,
+        };
         let staged = bytes(&name)?;
         let available = self
             .available()?
@@ -424,7 +432,7 @@ impl<'i> Graph<'i> {
                 if self.current[source] == 0 {
                     continue;
                 }
-                let node = self.node(source, &atom.path[start..end], backward)?;
+                let node = self.node(source, Cow::Borrowed(&atom.path[start..end]), backward)?;
                 for target in 0..peers {
                     if self.next[target] != 0 {
                         continue;
@@ -506,6 +514,53 @@ impl<'i> Graph<'i> {
     }
 }
 
+/// Search directions accepted by ABD resolution policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Resolution {
+    /// Discover delegates from derived principals.
+    Forward,
+    /// Discover policies from the trust anchor and linked roles.
+    Backward,
+    /// Use both directions.
+    Both,
+}
+
+impl TryFrom<u16> for Resolution {
+    type Error = Error;
+
+    fn try_from(mask: u16) -> Result<Self, Self::Error> {
+        match mask {
+            abd::FORWARD => Ok(Self::Forward),
+            abd::BACKWARD => Ok(Self::Backward),
+            abd::BOTH => Ok(Self::Both),
+            _ => Err(Error::InvalidInput),
+        }
+    }
+}
+
+impl Resolution {
+    const fn forward(self) -> bool {
+        matches!(self, Self::Forward | Self::Both)
+    }
+
+    const fn backward(self) -> bool {
+        matches!(self, Self::Backward | Self::Both)
+    }
+}
+
+/// The exact proposition to resolve against the original GNS authorities.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryTarget<'a> {
+    /// Authority of the literal anchor label.
+    pub issuer: Principal,
+    /// Literal anchor label; linked rule bodies separately split on dots.
+    pub attribute: &'a [u8],
+    /// Principal whose membership must be established.
+    pub subject: Principal,
+    /// Directions for discovering evidence.
+    pub resolution: Resolution,
+}
+
 /// One original collect/verify resolution. Rows and fact indices never move or
 /// get evicted during its life; old native callbacks cannot bind a new lookup.
 pub struct Query<'i> {
@@ -515,7 +570,7 @@ pub struct Query<'i> {
     selected: Vec<usize>,
     goal: usize,
     subject: usize,
-    resolution: u16,
+    resolution: Resolution,
     deadline: u64,
     outcome: Option<Outcome>,
     rule_cursor: usize,
@@ -527,25 +582,15 @@ impl<'i> Query<'i> {
     /// Admit a query for one exact subject/anchor. The initial attribute is the
     /// literal anchor label, as in the public C API; linked bodies split on dots.
     /// No native lookup, signature, private key or clock is created implicitly.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "query authority, exact subject/role, direction, resource and original clock bounds are explicit"
-    )]
     pub fn new(
         instance: &'i Instance,
-        issuer: Principal,
-        attribute: &[u8],
-        subject: Principal,
-        resolution: u16,
+        target: QueryTarget<'_>,
         limits: Limits,
         deadline_us: u64,
         time: Time,
     ) -> Result<Self, Error> {
         limits.validate()?;
         time.validate()?;
-        if resolution == 0 || resolution & !abd::BOTH != 0 {
-            return Err(Error::InvalidInput);
-        }
         if time.monotonic_us >= deadline_us {
             return Err(Error::Deadline);
         }
@@ -581,15 +626,10 @@ impl<'i> Query<'i> {
             .checked_mul(limits.depth)
             .ok_or(Error::Overflow)?;
         reserve(&mut graph.scratch, max, max, available)?;
-        let issuer = graph.intern(issuer)?;
-        let subject = graph.intern(subject)?;
-        let attr = resource::normalize(attribute, limits.name_bytes, graph.available()?)?;
-        graph.budget = limits
-            .retained_bytes
-            .checked_sub(bytes(&attr)?)
-            .ok_or(Error::Capacity)?;
-        let goal = graph.node(issuer, &attr, resolution & abd::BACKWARD != 0)?;
-        graph.budget = limits.retained_bytes;
+        let issuer = graph.intern(target.issuer)?;
+        let subject = graph.intern(target.subject)?;
+        let attr = resource::normalize(target.attribute, limits.name_bytes, graph.available()?)?;
+        let goal = graph.node(issuer, Cow::Owned(attr), target.resolution.backward())?;
         Ok(Self {
             graph,
             rules: Vec::new(),
@@ -597,7 +637,7 @@ impl<'i> Query<'i> {
             selected: Vec::new(),
             goal,
             subject,
-            resolution,
+            resolution: target.resolution,
             deadline: deadline_us,
             outcome: None,
             rule_cursor: 0,
@@ -714,14 +754,13 @@ impl<'i> Query<'i> {
             self.graph.limits.name_bytes,
             self.available(value.retained_bytes())?,
         )?;
-        let staged = sum(&[value.retained_bytes(), bytes(&attr)?])?;
-        self.graph_budget(staged)?;
+        let staged = value.retained_bytes();
+        self.graph_budget(sum(&[staged, bytes(&attr)?])?)?;
         let issuer = self.graph.intern(issuer)?;
+        self.graph_budget(staged)?;
         let head = self
             .graph
-            .node(issuer, &attr, self.resolution & abd::BACKWARD != 0)?;
-        drop(attr);
-        let staged = value.retained_bytes();
+            .node(issuer, Cow::Owned(attr), self.resolution.backward())?;
         let atom = self.atom(subject, fields.subject_attribute, staged)?;
         let mut terms = Vec::new();
         let available = self.available(sum(&[staged, atom.retained()?])?)?;
@@ -1105,7 +1144,7 @@ impl<'i> Query<'i> {
                     atom,
                     member,
                     time,
-                    self.resolution & abd::BACKWARD != 0,
+                    self.resolution.backward(),
                     &mut self.uncertain,
                 )? {
                     matches = false;
@@ -1121,7 +1160,7 @@ impl<'i> Query<'i> {
             self.graph
                 .add_fact(head, member, r, self.rules[r].expiration)?;
             self.dirty = true;
-            if self.resolution & abd::FORWARD != 0 {
+            if self.resolution.forward() {
                 let principal = self.graph.nodes[head].principal;
                 self.graph.forward(principal)?;
             }

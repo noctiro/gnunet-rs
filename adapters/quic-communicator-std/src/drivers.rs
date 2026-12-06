@@ -275,7 +275,7 @@ impl Admission<'_> {
     ) -> Result<(Id, T), Construct<E, T>> {
         let capture = self.owner.runtime.capture().map_err(Construct::Protocol)?;
         let result = constructor(self.owner.runtime.clone());
-        let Some(future) = capture.finish() else {
+        let Some(future) = capture.finish().map_err(Construct::Protocol)? else {
             return match result {
                 Err(error) => Err(Construct::Backend(error)),
                 Ok(value) => Err(Construct::MissingDriver(value)),

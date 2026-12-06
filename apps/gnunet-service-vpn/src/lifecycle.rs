@@ -155,19 +155,23 @@ struct State {
     facts: Option<Facts>,
     #[cfg(windows)]
     packet_recovery: Option<crate::recovery::Report>,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     helper: Option<gnunet_tun_host::helper::Report>,
 }
 impl State {
+    fn failed(&self) -> bool {
+        self.errors.iter().any(Option::is_some) || self.helper_failure().is_some()
+    }
+
     fn helper_failure(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             self.helper
                 .as_ref()
                 .filter(|report| report.failed())
                 .map(|report| report as &(dyn std::error::Error + 'static))
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         {
             None
         }
@@ -194,7 +198,7 @@ impl Failed {
                 write!(f, "; {name}: {error}")?;
             }
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(helper) = &self.state.helper {
             write!(f, "; original helper={helper:?}")?;
         }
@@ -219,10 +223,15 @@ impl std::error::Error for Failed {
 }
 impl Cleanup {
     #[cfg(windows)]
+    pub fn failed(&self) -> bool {
+        self.0.borrow().failed()
+    }
+
+    #[cfg(windows)]
     pub fn packet_recovery(&self, report: crate::recovery::Report) {
         self.0.borrow_mut().packet_recovery = Some(report);
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn helper(&self, report: gnunet_tun_host::helper::Report) {
         self.0.borrow_mut().helper = Some(report);
     }
@@ -254,17 +263,14 @@ impl Cleanup {
         write!(out, "STOPPED vpn {facts}")?;
         #[cfg(windows)]
         write!(out, "; packet recovery={:?}", state.packet_recovery)?;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         write!(out, "; helper={:?}", state.helper)?;
         writeln!(out, "; actual independent errors retained separately")?;
         out.flush()
     }
     pub fn finish<T>(&self, result: Result<T, Failure>) -> Result<T, Failure> {
         let state = std::mem::take(&mut *self.0.borrow_mut());
-        if result.is_ok()
-            && state.errors.iter().all(Option::is_none)
-            && state.helper_failure().is_none()
-        {
+        if result.is_ok() && !state.failed() {
             result
         } else {
             Err(Box::new(Failed {

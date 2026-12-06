@@ -1,13 +1,9 @@
-//! Actual WAL, bounded storage worker, IPC credit and durable restart model.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert durable storage and wire observations"
-)]
+//! Durable storage, bounded worker, IPC credit and restart.
 use gnunet_peerstore::{
     self as core, Envelope, Filter, Monitor, Record, Request, Response, Storage,
 };
 use gnunet_peerstore_host::{
-    backend::{Limits as WalLimits, Wal},
+    backend::{Limits as StorageLimits, Location, Store},
     server::{CloseCause, Event, Limits, Progress, Server},
     worker::Worker,
 };
@@ -16,13 +12,20 @@ use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{Listener, ServiceOptions, ShutdownMode},
 };
-use std::{error::Error, fs, future::poll_fn, io::Write, path::PathBuf, sync::Arc, time::Duration};
+use std::{error::Error, fs, future::poll_fn, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::Instant,
 };
 type Failure = Box<dyn Error + Send + Sync>;
+
+fn open_wal(
+    directory: &std::path::Path,
+    limits: StorageLimits,
+) -> Result<Store, gnunet_peerstore_host::backend::Failure> {
+    Store::open(&Location::Wal(directory.to_path_buf()), limits)
+}
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Result<Self, Failure> {
@@ -96,14 +99,17 @@ fn late_store_receipt_keeps_original_identity_across_socket_reuse() -> Result<()
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = Listener::Tcp(&listener);
         let address = listener.local_addr()?;
-        let mut worker = Worker::start(Wal::open(&directory.0, WalLimits::default())?, 2)?;
+        let mut worker = Worker::start(open_wal(&directory.0, StorageLimits::default())?, 2)?;
         let mut instance = core::Instance::new();
         let service = core::Service::new_growing(
             &mut instance,
             1,
             2,
             32,
-            core::Limits { record_bytes: 512 },
+            core::Limits {
+                record_bytes: 512,
+                ..core::Limits::default()
+            },
         )?;
         let mut server = Server::new(
             service,
@@ -176,7 +182,7 @@ fn late_store_receipt_keeps_original_identity_across_socket_reuse() -> Result<()
 #[test]
 fn full_catalog_refuses_new_rows_and_replaces_exact_keys_before_reopen() -> Result<(), Failure> {
     let directory = Directory::new()?;
-    let limits = WalLimits {
+    let limits = StorageLimits {
         records: 3,
         live_bytes: 200,
         wal_bytes: 128 * 1024,
@@ -192,7 +198,7 @@ fn full_catalog_refuses_new_rows_and_replaces_exact_keys_before_reopen() -> Resu
         key: Some(b"k"),
     };
     {
-        let mut wal = Wal::open(&directory.0, limits)?;
+        let mut wal = open_wal(&directory.0, limits)?;
         assert_eq!(wal.store(record(b"a", 10), false)?, 1);
         assert_eq!(wal.store(record(b"b", 20), false)?, 2);
         assert_eq!(wal.store(other_subsystem, false)?, 3);
@@ -229,7 +235,7 @@ fn full_catalog_refuses_new_rows_and_replaces_exact_keys_before_reopen() -> Resu
         );
     }
 
-    let mut wal = Wal::open(&directory.0, limits)?;
+    let mut wal = open_wal(&directory.0, limits)?;
     let filter = Filter {
         peer: Some([4; 32]),
         subsystem: None,
@@ -268,10 +274,10 @@ fn full_catalog_refuses_new_rows_and_replaces_exact_keys_before_reopen() -> Resu
 fn replay_truncates_a_torn_entry_and_preserves_a_complete_bad_checksum() -> Result<(), Failure> {
     let directory = Directory::new()?;
     let path = directory.0.join("records.wal");
-    let limits = WalLimits::default();
+    let limits = StorageLimits::default();
     let permanent = record(b"older", u64::MAX);
     let committed = {
-        let mut wal = Wal::open(&directory.0, limits)?;
+        let mut wal = open_wal(&directory.0, limits)?;
         assert_eq!(wal.store(permanent, false)?, 1);
         assert_eq!(wal.store(record(b"expires", 10), false)?, 2);
         assert_eq!(wal.expire(11)?, 1);
@@ -283,7 +289,7 @@ fn replay_truncates_a_torn_entry_and_preserves_a_complete_bad_checksum() -> Resu
     let torn_at = complete.len() - 1;
     fs::write(&path, &complete[..torn_at])?;
     {
-        let wal = Wal::open(&directory.0, limits)?;
+        let wal = open_wal(&directory.0, limits)?;
         assert_eq!(wal.recovered_tail(), (torn_at - committed.len()) as u64);
         assert_eq!(wal.sequence(), 3);
         let filter = Filter {
@@ -298,7 +304,7 @@ fn replay_truncates_a_torn_entry_and_preserves_a_complete_bad_checksum() -> Resu
 
     complete[torn_at] ^= 1;
     fs::write(&path, &complete)?;
-    let Err(failure) = Wal::open(&directory.0, limits) else {
+    let Err(failure) = open_wal(&directory.0, limits) else {
         return Err("replay accepted a complete corrupt checksum".into());
     };
     assert_eq!(failure.stage, "wal-checksum");
@@ -307,9 +313,20 @@ fn replay_truncates_a_torn_entry_and_preserves_a_complete_bad_checksum() -> Resu
 }
 
 #[test]
-fn actual_wal_worker_monitor_and_restart_keep_original_uid_and_result() -> Result<(), Failure> {
+fn wal_worker_monitor_and_restart_preserve_store_results() -> Result<(), Failure> {
     let directory = Directory::new()?;
-    let limits = WalLimits {
+    check_worker_monitor_and_restart(&Location::Wal(directory.0.clone()))
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_worker_monitor_and_restart_preserve_store_results() -> Result<(), Failure> {
+    let directory = Directory::new()?;
+    check_worker_monitor_and_restart(&Location::Sqlite(directory.0.join("records.db")))
+}
+
+fn check_worker_monitor_and_restart(location: &Location) -> Result<(), Failure> {
+    let limits = StorageLimits {
         records: 8,
         live_bytes: 4096,
         wal_bytes: 512 * 1024,
@@ -321,28 +338,21 @@ fn actual_wal_worker_monitor_and_restart_keep_original_uid_and_result() -> Resul
         key: Some(b"k"),
     };
     {
-        let mut wal = Wal::open(&directory.0, limits)?;
-        assert!(Wal::open(&directory.0, limits).is_err());
-        assert_eq!(wal.store(record(b"a", 100), false)?, 1);
-        assert_eq!(wal.store(record(b"b", 100), false)?, 2);
-        assert_eq!(wal.store(record(b"c", 100), true)?, 3);
-        assert_eq!(wal.records(), 1);
-        assert_eq!(wal.expire(100)?, 0);
-        assert_eq!(wal.expire(101)?, 1);
-        assert_eq!(wal.sequence(), 4);
-        assert_eq!(wal.store(record(b"d", u64::MAX), false)?, 5);
+        let mut store = Store::open(location, limits)?;
+        assert!(Store::open(location, limits).is_err());
+        assert_eq!(store.store(record(b"a", 100), false)?, 1);
+        assert_eq!(store.store(record(b"b", 100), false)?, 2);
+        assert_eq!(store.store(record(b"c", 100), true)?, 3);
+        assert_eq!(store.records(), 1);
+        assert_eq!(store.expire(100)?, 0);
+        assert_eq!(store.expire(101)?, 1);
+        assert_eq!(store.sequence(), 4);
+        assert_eq!(store.store(record(b"d", u64::MAX), false)?, 5);
     }
-    {
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(directory.0.join("records.wal"))?;
-        file.write_all(b"torn")?;
-        file.sync_all()?;
-    }
-    let wal = Wal::open(&directory.0, limits)?;
-    assert_eq!(wal.recovered_tail(), 4);
+    let store = Store::open(location, limits)?;
     assert_eq!(
-        wal.next(filter, 0)?
+        store
+            .next(filter, 0)?
             .ok_or("missing committed row")?
             .sequence,
         5
@@ -363,9 +373,12 @@ fn actual_wal_worker_monitor_and_restart_keep_original_uid_and_result() -> Resul
                 &mut instance,
                 &mut clients,
                 &mut operations,
-                core::Limits { record_bytes: 512 },
+                core::Limits {
+                    record_bytes: 512,
+                    ..core::Limits::default()
+                },
             )?;
-            let mut worker = Worker::start(wal, 3)?;
+            let mut worker = Worker::start(store, 3)?;
             {
                 let mut server = Server::new(
                     service,
@@ -452,11 +465,12 @@ fn actual_wal_worker_monitor_and_restart_keep_original_uid_and_result() -> Resul
         .await??;
         Ok::<(), Failure>(())
     })?;
-    let wal = Wal::open(&directory.0, limits)?;
-    assert_eq!(wal.sequence(), 6);
-    assert_eq!(wal.records(), 2);
+    let store = Store::open(location, limits)?;
+    assert_eq!(store.sequence(), 6);
+    assert_eq!(store.records(), 2);
     assert_eq!(
-        wal.next(filter, 5)?
+        store
+            .next(filter, 5)?
             .ok_or("missing actual committed fresh record")?
             .record
             .value,
@@ -476,7 +490,7 @@ fn large_store_reaches_two_monitors_and_an_iterator_with_its_original_id() -> Re
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let listeners = [Listener::Tcp(&listener)];
-            let mut worker = Worker::start(Wal::open(&directory.0, WalLimits::default())?, 4)?;
+            let mut worker = Worker::start(open_wal(&directory.0, StorageLimits::default())?, 4)?;
             let mut instance = core::Instance::new();
             let service =
                 core::Service::new_growing(&mut instance, 3, 3, 32, core::Limits::default())?;

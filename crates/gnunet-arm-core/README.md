@@ -7,13 +7,19 @@ command behavior belongs to the [ARM application](../../apps/gnunet-arm/README.m
 
 ## Wire ABI
 
-Use `wire::ArmAbi` explicitly. The normal native C build/full headers establish Message16, RESULT24 and LIST_RESULT prefix24 (uint64 alignment8), ServiceInfo28, STATUS8. GNUNET_NETWORK_STRUCT_BEGIN is empty; these ARM structs are not globally packed. The align4 profile gives20/20 and is implemented explicitly but has no normal32-bit platform interoperability evidence. Rust pointer width and no_std cross-compilation never choose the peer ABI.
+Select `ArmAbi` for the peer's layout with the [wire codec](src/wire.rs).
+With 8-byte alignment, RESULT and the LIST_RESULT prefix are 24 bytes; with
+4-byte alignment, they are 20. A LIST_RESULT entry is 28 bytes in both profiles.
+Rust pointer width does not select the peer ABI.
 
-The `normal_bytes.c` reference helper constructs frames with unchanged official
-headers and native allocation/field assignments. `examples/wire_trace.rs`
-exposes the Rust codecs for independent byte comparison.
+The [reference helper](normal_bytes.c) constructs frames with unchanged official
+headers for comparison against the [Rust codec driver](examples/wire_trace.rs).
 
-Unknown result/monitor/list-status numeric values and nonzero existing reserved/padding bytes are accepted. Canonical encoders zero padding like MQ allocation. List indices may point into another string; every in-range eventual-NUL name/binary is checked before exposing rows, without UTF8 assumptions. The source C public exit status promotes ntohs to int, soFFFF becomes65535. Request totals65535 are legal and65536 rejects atomically. Legal framed unregistered directions are ignored per the owner handler registry; registered malformed input follows MQ-error processing.
+Decoding accepts unknown status values and nonzero reserved or padding bytes.
+List string offsets may point inside another string if an in-range NUL follows.
+Exit status is unsigned (`0xffff` is 65,535). Encoding zeros padding and
+rejects requests over 65,535 bytes. Unregistered message types are ignored;
+malformed messages of registered types take the MQ error path.
 
 ## Caller state and host contract
 
@@ -33,16 +39,7 @@ Local start of ARM itself when confirmed up queues asynchronous AlreadyStarted f
 
 ## Host interfaces
 
-Current tests execute codecs and core transitions. They cover exact maximum request size, native ABI tails, count/pool bounds, queued cancellation, list/result routing, EOF failure ordering, local startup deadlines/reports, original cleanup authority, aggregate compaction, stale generations and monitor retry ceiling. No C UB experiment is performed.
-
-`tools/public_pair.py` runs normal libgnunetarm and Rust owners in two
-owned Unix scenarios. All eight C public functions are invoked; control callbacks,
-monitor callbacks, outgoing frames and supplied peer bytes match per connection. Cross-connection interleaving is recorded without imposing a total order. This
-fixture does not replace either production ARM daemon.
-
-Native startup and readiness belong to the
-[ARM client adapter](../../adapters/arm-std/README.md). Registry, listener,
-child and shutdown ownership belong to the
-[service host](../../adapters/arm-service-std/README.md). Platform and
-interoperability qualification is tracked in
-[Implementation status](../../IMPLEMENTATION_STATUS.md).
+- [ARM client adapter](../../adapters/arm-client-std/README.md): connections and
+  native launch effects.
+- [ARM service core](../gnunet-arm-service-core/README.md): server state and
+  [C reference behavior](../gnunet-arm-service-core/UPSTREAM.md).

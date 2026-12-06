@@ -12,7 +12,7 @@ use open_buffers::{PlaintextBuffer, Scratch};
 /// Bounded exact live-source replay admission from authentic plaintext only.
 pub mod replay;
 use core::{cell::Cell, fmt};
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature, Entropy};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_session_crypto::{
     aead::{Payload, open_xchacha, xchacha20poly1305_seal},
     exchange::{EcdhePublic, EcdheSecret, kem_decapsulate, kem_encapsulate_random},
@@ -21,7 +21,7 @@ use gnunet_transport::{
     PeerId,
     dv::{self, BoxHeader, BoxPacket, Plaintext},
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use zeroize::{Zeroize, Zeroizing};
 /// Stable caller allocation domain, with checked counters and no Atomic64/global.
 #[derive(Default)]

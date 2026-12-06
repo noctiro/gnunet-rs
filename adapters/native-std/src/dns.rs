@@ -229,10 +229,6 @@ mod tests {
         unsafe_code,
         reason = "The fixture updates complete SDK fields and terminated UTF-16 inside its checked original aligned allocation"
     )]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions compare independent server and suffix projections of the same original snapshot"
-    )]
     fn adapter_suffix_keeps_its_native_index_and_cannot_discard_valid_servers() -> io::Result<()> {
         let mut snapshot = fixture()?;
         let base = snapshot.blocks.as_mut_ptr().cast::<u8>();

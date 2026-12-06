@@ -37,10 +37,6 @@ impl ClockSubscription for Changes {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Public scheduling assertions with fallible timer setup"
-)]
 fn original_fifo_and_clock_race() -> Result<(), Box<dyn std::error::Error>> {
     // Original higher job order differs from actual native admission order.
     let rows = [(0, Some(2), true), (1, Some(1), true), (2, None, false)];

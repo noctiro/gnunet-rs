@@ -72,7 +72,7 @@ fn execute() -> Result<u8, Cause> {
         binary_name:b"gnunet-communicator-udp",
         help:Some(b"GNUnet UDP communicator. Standard -c/-L/-l/-h/-v apply. Reads communicator-udp BINDTO/BINDTO6, DISABLE_V6, DISABLE_BROADCAST, REKEY_INTERVAL and REKEY_MAX_BYTES. Existing peer.PRIVATE_KEY must match verified PILS; no key is created. Rust resource limits and independent replay directory are selected in communicator-udp-rust."),
         select_default_filename:true, defaults:Defaults::Native,
-    }, Options::new(), std::env::args_os(), &program::Environment::capture(), &mut logger, &clock, &mut io::stdout().lock(), &mut io::stderr().lock());
+    }, Options::new(), std::env::args_os(), &program::Environment::capture(), program::PreparationIo::stdio(&mut logger, &clock));
     let reporter = Reporter::new(logger, clock.clone());
     let result = (|| -> Result<u8, Cause> {
         let prepared = match prepared? {

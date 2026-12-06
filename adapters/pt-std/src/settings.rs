@@ -18,25 +18,18 @@ pub struct Settings {
     pub resolver: gnunet_resolver_broker::Limits,
 }
 fn flag(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
-    Ok(if c.have_value(b"pt", key) {
-        c.get_yesno(b"pt", key)?
-    } else {
-        false
-    })
+    Ok(c.get_optional_yesno(b"pt", key)?.unwrap_or(false))
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(if c.have_value(b"pt-rust", key) {
-        usize::try_from(c.get_number(b"pt-rust", key)?)?
-    } else {
-        default
-    })
+    Ok(c.get_optional_number(b"pt-rust", key)?
+        .map(usize::try_from)
+        .transpose()?
+        .unwrap_or(default))
 }
 fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
-    let d = if c.have_value(b"pt-rust", key) {
-        Duration::from_micros(c.get_time(b"pt-rust", key)?)
-    } else {
-        default
-    };
+    let d = c
+        .get_optional_time(b"pt-rust", key)?
+        .map_or(default, Duration::from_micros);
     if d.is_zero()
         || d.as_micros() >= u128::from(u64::MAX)
         || tokio::time::Instant::now().checked_add(d).is_none()

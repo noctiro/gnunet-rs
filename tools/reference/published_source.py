@@ -11,7 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from reference_policy import published_target
+from reference.policy import published_target
 
 
 def stream_hash(stream):
@@ -116,6 +116,13 @@ def verify_signature(release, archive, signature, key, log):
     if (result.returncode or len(signatures) != 1 or len(signatures[0]) != 12
             or signatures[0][-1] != release.signer_fingerprint.encode("ascii")):
         raise ValueError("published release signature is not valid for the policy's signing key")
+
+
+def verify_recorded_signature(inputs):
+    """Check the recorded inputs again without modifying the producer's log."""
+    with tempfile.TemporaryDirectory(prefix="gnunet-signature-") as temporary:
+        verify_signature(published_target(), Path(inputs["archive"]["path"]), Path(inputs["signature"]["path"]),
+                         Path(inputs["signing_key"]["path"]), Path(temporary) / "signature.log")
 
 
 def stage(inputs, output):

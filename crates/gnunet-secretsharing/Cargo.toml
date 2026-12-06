@@ -8,12 +8,14 @@ license.workspace = true
 [features]
 default = []
 alloc = ["zeroize/alloc"]
+fair = ["dep:gnunet-paillier"]
 
 [dependencies]
 crypto-bigint.workspace = true
 zeroize.workspace = true
-gnunet-crypto.workspace = true
-gnunet-paillier.workspace = true
+gnunet-eddsa.workspace = true
+sha2.workspace = true
+gnunet-paillier = { workspace = true, optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 

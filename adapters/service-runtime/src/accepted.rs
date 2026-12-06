@@ -256,10 +256,6 @@ fn poll_accept(
 #[cfg(test)]
 mod tests {
     //! Real owner close/continuation checks with explicitly injected init policy.
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual resource invariants use assertions while setup errors propagate"
-    )]
     use super::*;
     #[cfg(unix)]
     use std::os::fd::AsRawFd;

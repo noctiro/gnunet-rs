@@ -25,18 +25,14 @@ pub(super) struct Settings {
 const SECTION: &[u8] = b"hostlist-rust";
 fn number(config: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
     Ok(config
-        .get(SECTION, key)
-        .map(|_| config.get_number(SECTION, key))
-        .transpose()?
+        .get_optional_number(SECTION, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn duration(config: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
     let micros = config
-        .get(SECTION, key)
-        .map(|_| config.get_time(SECTION, key))
-        .transpose()?
+        .get_optional_time(SECTION, key)?
         .unwrap_or(u64::try_from(default.as_micros())?);
     let duration = Duration::from_micros(micros);
     if micros == 0
@@ -86,14 +82,11 @@ impl Settings {
             limits.publication.retained_bytes,
         )?;
         limits.publication.entries = state.hellos;
-        limits.profile = match config
+        limits.profile = config
             .get(SECTION, b"HELLO_PROFILE")
-            .unwrap_or(b"reference029")
-        {
-            b"reference029" => gnunet_hello::SignatureProfile::Gnunet029,
-            b"deterministic" => gnunet_hello::SignatureProfile::DeterministicPidDerivation,
-            _ => return Err("HELLO_PROFILE must be reference029/deterministic".into()),
-        };
+            .map(gnunet_hello::SignatureProfile::from_label)
+            .transpose()?
+            .unwrap_or(gnunet_hello::SignatureProfile::Gnunet029);
         limits.core_order = match config
             .get(SECTION, b"CORE_CLASS_ORDER")
             .unwrap_or(b"native")

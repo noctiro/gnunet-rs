@@ -76,6 +76,25 @@ impl From<io::Error> for AdminFailure {
         Self::Kernel(e)
     }
 }
+
+/// Qualify an observed interface against the original live packet epoch.
+#[cfg(unix)]
+pub(crate) fn check_interface(
+    epoch: &Epoch,
+    info: &Info,
+    until: Instant,
+) -> Result<(), AdminFailure> {
+    if !epoch.current() || info.index == 0 {
+        return Err(AdminFailure::SourceRetired);
+    }
+    if Instant::now() >= until {
+        return Err(AdminFailure::Deadline);
+    }
+    if crate::platform::index(&info.name)? != info.index {
+        return Err(AdminFailure::SourceRetired);
+    }
+    Ok(())
+}
 /// Actual finite group of read-only kernel interface getters. Fields are private
 /// so a caller cannot manufacture a native receipt from configuration values.
 /// This is a time-local observation, not a persistent or atomic restore image.
@@ -193,7 +212,7 @@ impl NativeSnapshot {
     pub const fn close_error(&self) -> Option<&io::Error> {
         self.close_error.as_ref()
     }
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     pub(crate) fn take_close_error(&mut self) -> Option<io::Error> {
         self.close_error.take()
     }
@@ -201,7 +220,7 @@ impl NativeSnapshot {
 
 #[cfg(unix)]
 mod unix;
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", feature = "helper-process"))]
 pub(crate) use unix::snapshot;
 #[cfg(windows)]
 mod windows;

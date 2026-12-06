@@ -33,3 +33,28 @@ impl Default for Limits {
         }
     }
 }
+
+impl Limits {
+    pub(super) fn object_metadata_bytes(self, policy: super::Policy) -> usize {
+        policy
+            .max_metadata_bytes
+            .min(self.max_metadata_bytes)
+            .min(self.max_retained_metadata_bytes)
+            .min(self.metadata.max_coded_bytes)
+            .min(
+                self.metadata
+                    .max_plain_bytes
+                    .saturating_add(gnunet_fs::metadata::HEADER_BYTES),
+            )
+    }
+
+    /// Trimming can promote child entries and add publisher annotations after
+    /// extraction. The embedding bounds that final uncompressed container.
+    pub(crate) fn publication_metadata(self, policy: super::Policy) -> super::Policy {
+        super::Policy {
+            max_metadata_items: self.metadata.max_entries.min(256),
+            max_metadata_bytes: self.object_metadata_bytes(policy),
+            ..policy
+        }
+    }
+}

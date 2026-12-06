@@ -8,9 +8,9 @@ mod proof;
 /// Official SETU application and element format for durable revocations.
 pub mod replication;
 mod validation;
-pub use gnunet_block::plugins::{Clock, RevocationConfig};
+pub use gnunet_block::Clock;
 pub use gnunet_block::pow;
-pub use gnunet_block::revocation::Verification;
+pub use gnunet_block::revocation::{RevocationConfig, Verification};
 pub use mining::{Miner, MiningProgress};
 pub use proof::*;
 pub use validation::{Check, CheckedCertificate, OwnedCheck};

@@ -1,10 +1,13 @@
 //! Exact v0.29.1 byte fields, independent of native structs and allocators.
 use crate::PeerId;
 use gnunet_types::Error;
+use gnunet_wire::official::HEADER_LEN;
 /// Prefix shared by InitialKX and UDPBox: public selector32 then GCM tag16.
 pub const PREFIX: usize = 48;
 /// peer32, signature64 and monotonic timestampBE64.
 pub const CONFIRMATION: usize = 104;
+/// Unencrypted prefix and encrypted confirmation before the application body.
+pub const INITIAL_PREFIX: usize = PREFIX + CONFIRMATION;
 /// Complete purpose33 signed region (purpose8 + two peers64 + enc32 + time8).
 pub const HANDSHAKE_SIGNED: usize = 112;
 /// Official UDP backchannel ACK type.
@@ -68,7 +71,7 @@ pub struct Ack {
     pub cmac: [u8; 64],
 }
 fn prefix(input: &[u8], expected: u16, minimum: usize) -> Result<usize, Error> {
-    let h = input.get(..4).ok_or(Error::Truncated)?;
+    let h = input.get(..HEADER_LEN).ok_or(Error::Truncated)?;
     let n = usize::from(u16::from_be_bytes([h[0], h[1]]));
     if u16::from_be_bytes([h[2], h[3]]) != expected || n < minimum {
         return Err(Error::Malformed);
@@ -79,14 +82,19 @@ fn prefix(input: &[u8], expected: u16, minimum: usize) -> Result<usize, Error> {
     Ok(n)
 }
 impl Ack {
+    /// Complete fixed-width backchannel ACK, including its GNUnet header.
+    pub const WIRE_BYTES: usize = 72;
+
     /// Source encrypted ACK accepts extensions in its declared extent; tail is
     /// separate plaintext. Backchannel decoding below requires the exact72 bytes.
     pub fn decode_prefix(input: &[u8]) -> Result<(Self, usize), Error> {
-        let n = prefix(input, ACK, 72)?;
+        let n = prefix(input, ACK, Self::WIRE_BYTES)?;
         Ok((
             Self {
                 allowed: u32::from_be_bytes(input[4..8].try_into().map_err(|_| Error::Truncated)?),
-                cmac: input[8..72].try_into().map_err(|_| Error::Truncated)?,
+                cmac: input[8..Self::WIRE_BYTES]
+                    .try_into()
+                    .map_err(|_| Error::Truncated)?,
             },
             n,
         ))
@@ -94,40 +102,47 @@ impl Ack {
     /// Actual enc_notify_cb accepts only the exact complete72-byte message.
     pub fn decode_backchannel(input: &[u8]) -> Result<Self, Error> {
         let (ack, n) = Self::decode_prefix(input)?;
-        if n != 72 || input.len() != 72 {
+        if n != Self::WIRE_BYTES || input.len() != Self::WIRE_BYTES {
             return Err(Error::Malformed);
         }
         Ok(ack)
     }
     /// Emit one complete official ACK, before any optional payload/padding.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
-        let b = out.get_mut(..72).ok_or(Error::Capacity)?;
-        b[..2].copy_from_slice(&72u16.to_be_bytes());
+        let b = out.get_mut(..Self::WIRE_BYTES).ok_or(Error::Capacity)?;
+        b[..2].copy_from_slice(&(Self::WIRE_BYTES as u16).to_be_bytes());
         b[2..4].copy_from_slice(&ACK.to_be_bytes());
         b[4..8].copy_from_slice(&self.allowed.to_be_bytes());
         b[8..].copy_from_slice(&self.cmac);
-        Ok(72)
+        Ok(Self::WIRE_BYTES)
     }
 }
 /// Authenticated ordinary0x0020 encapsulation; distinct from initial Elligator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rekey(pub [u8; 32]);
 impl Rekey {
+    /// Width of the emitted rekey frame, including its message header.
+    pub const WIRE_BYTES: usize = 36;
+
     /// Source encrypted REKEY accepts a declared extent of at least36 bytes.
     pub fn decode_prefix(input: &[u8]) -> Result<(Self, usize), Error> {
-        let n = prefix(input, REKEY, 36)?;
+        let n = prefix(input, REKEY, Self::WIRE_BYTES)?;
         Ok((
-            Self(input[4..36].try_into().map_err(|_| Error::Truncated)?),
+            Self(
+                input[HEADER_LEN..Self::WIRE_BYTES]
+                    .try_into()
+                    .map_err(|_| Error::Truncated)?,
+            ),
             n,
         ))
     }
     /// Encode one complete36-byte official rekey header.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
-        let b = out.get_mut(..36).ok_or(Error::Capacity)?;
-        b[..2].copy_from_slice(&36u16.to_be_bytes());
+        let b = out.get_mut(..Self::WIRE_BYTES).ok_or(Error::Capacity)?;
+        b[..2].copy_from_slice(&(Self::WIRE_BYTES as u16).to_be_bytes());
         b[2..4].copy_from_slice(&REKEY.to_be_bytes());
-        b[4..].copy_from_slice(&self.0);
-        Ok(36)
+        b[HEADER_LEN..].copy_from_slice(&self.0);
+        Ok(Self::WIRE_BYTES)
     }
 }
 /// One source-compatible leading communicator control.
@@ -151,7 +166,7 @@ impl<'a> Body<'a> {
     /// Fixed C sends one application message, optionally preceded by one control.
     /// Its remaining padding can have a PAD header or just1..4 random bytes.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
-        let Some(h) = input.get(..4) else {
+        let Some(h) = input.get(..HEADER_LEN) else {
             return Ok(Self {
                 control: None,
                 message: None,
@@ -177,7 +192,7 @@ impl<'a> Body<'a> {
             }
             _ => (None, input),
         };
-        let Some(h) = rest.get(..4) else {
+        let Some(h) = rest.get(..HEADER_LEN) else {
             return Ok(Self {
                 control,
                 message: None,
@@ -186,7 +201,7 @@ impl<'a> Body<'a> {
         };
         let n = usize::from(u16::from_be_bytes([h[0], h[1]]));
         let kind = u16::from_be_bytes([h[2], h[3]]);
-        if n < 4 || n > rest.len() {
+        if n < HEADER_LEN || n > rest.len() {
             return if control.is_some() {
                 Ok(Self {
                     control,

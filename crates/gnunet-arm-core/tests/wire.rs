@@ -1,8 +1,4 @@
 //! Literal independent packed-byte checks; no C/OS/process execution.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact literal wire bytes and atomic errors."
-)]
 use gnunet_arm_core::wire::*;
 use gnunet_types::Error;
 

@@ -184,7 +184,7 @@ pub(crate) fn create(
         let native = handle.close();
         return Err(failed_checkpoint(journal, &intent, &record, error, native));
     }
-    match handle.interface.as_mut() {
+    match handle.interface_mut() {
         Some(lease) => lease.checkpoint = Some(Box::new(journal)),
         None => {
             let error = io::Error::other("created TUN lost its checkpoint retirement owner");

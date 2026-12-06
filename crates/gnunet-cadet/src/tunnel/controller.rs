@@ -1,8 +1,8 @@
 //! Caller-driven original KX/rekey controller. No I/O, allocator or background clock.
 //! One confirmed session, one candidate and one retained control output are bounded.
 use super::{
-    Context, Exchange, Identity, Limits as CryptoLimits, LocalKeys, Opened, Role, Scope, Session,
-    Snapshot as CryptoSnapshot, Storage, identity_dh,
+    Ciphertext, Context, Exchange, Identity, Limits as CryptoLimits, LocalKeys, Opened,
+    RatchetOnSend, Role, Scope, Session, Snapshot as CryptoSnapshot, Storage, identity_dh,
 };
 use crate::statistics::Metric;
 use crate::{
@@ -10,11 +10,10 @@ use crate::{
     peer,
 };
 use core::num::NonZeroU64;
-use gnunet_crypto::{Entropy, hash512};
+use gnunet_hash::hash512;
+use gnunet_types::Entropy;
 use gnunet_types::{Error, MonoInstant};
-use gnunet_wire::official::cadet_peer::{
-    CHANNEL_DESTROY_LEN, ChannelMessage, KX_AUTH_LEN, KX_FORCE_REPLY, PeerMessage,
-};
+use gnunet_wire::official::cadet_peer::{ChannelMessage, KX_AUTH_LEN, KX_FORCE_REPLY, PeerMessage};
 use subtle::ConstantTimeEq;
 
 /// Original cryptographic epoch within one uniquely allocated owned tunnel Context.
@@ -199,26 +198,47 @@ struct Live<'id, 'slots> {
     generation: u64,
     session: Session<'id, 'slots>,
 }
+struct InitialCandidate<'slots> {
+    generation: u64,
+    local: LocalKeys,
+    exchange: Exchange,
+    storage: Storage<'slots>,
+    retry: Retry,
+}
+impl<'slots> InitialCandidate<'slots> {
+    fn new(generation: u64, local: LocalKeys, storage: Storage<'slots>, retry: Retry) -> Self {
+        Self {
+            generation,
+            exchange: local.exchange(),
+            local,
+            storage,
+            retry,
+        }
+    }
+}
+struct InitialAuth {
+    proof: [u8; 64],
+    force_reply: bool,
+}
+enum IdentitySubmission {
+    Queued,
+    Submitted,
+}
+struct AwaitingIdentityDh<'id, 'slots> {
+    request: identity_dh::Request<'id>,
+    submission: IdentitySubmission,
+    local: LocalKeys,
+    authentication: Option<InitialAuth>,
+    storage: Storage<'slots>,
+    retry: Retry,
+}
 enum Candidate<'id, 'slots> {
-    Alice {
-        generation: u64,
-        local: LocalKeys,
-        exchange: Exchange,
-        storage: Storage<'slots>,
-        retry: Retry,
-    },
+    Alice(InitialCandidate<'slots>),
     Betty {
         live: Live<'id, 'slots>,
         retry: Retry,
     },
-    AwaitIdentityDh {
-        generation: u64,
-        local: LocalKeys,
-        remote: Exchange,
-        authentication: Option<([u8; 64], bool)>,
-        storage: Storage<'slots>,
-        retry: Retry,
-    },
+    AwaitIdentityDh(AwaitingIdentityDh<'id, 'slots>),
     AliceReady {
         live: Live<'id, 'slots>,
         retry: Retry,
@@ -227,26 +247,23 @@ enum Candidate<'id, 'slots> {
 impl Candidate<'_, '_> {
     fn generation(&self) -> u64 {
         match self {
-            Self::Alice { generation, .. } | Self::AwaitIdentityDh { generation, .. } => {
-                *generation
-            }
+            Self::Alice(candidate) => candidate.generation,
+            Self::AwaitIdentityDh(candidate) => candidate.request.generation.value(),
             Self::Betty { live, .. } | Self::AliceReady { live, .. } => live.generation,
         }
     }
     fn retry(&self) -> Retry {
         match self {
-            Self::Alice { retry, .. }
-            | Self::Betty { retry, .. }
-            | Self::AwaitIdentityDh { retry, .. }
-            | Self::AliceReady { retry, .. } => *retry,
+            Self::Alice(candidate) => candidate.retry,
+            Self::AwaitIdentityDh(candidate) => candidate.retry,
+            Self::Betty { retry, .. } | Self::AliceReady { retry, .. } => *retry,
         }
     }
     fn retry_mut(&mut self) -> &mut Retry {
         match self {
-            Self::Alice { retry, .. }
-            | Self::Betty { retry, .. }
-            | Self::AwaitIdentityDh { retry, .. }
-            | Self::AliceReady { retry, .. } => retry,
+            Self::Alice(candidate) => &mut candidate.retry,
+            Self::AwaitIdentityDh(candidate) => &mut candidate.retry,
+            Self::Betty { retry, .. } | Self::AliceReady { retry, .. } => retry,
         }
     }
 }
@@ -370,20 +387,14 @@ pub struct Received<'id, 'out> {
     pub opened: Opened<'id, 'out>,
 }
 /// Ciphertext for one channel attempt, committed to its original route and frame.
-pub struct QueuedChannel<'route> {
+pub struct QueuedChannel<'channel, 'route> {
+    /// Channel attempt installed only after the encrypted frame is retained.
+    pub attempt: peer::Attempt<'channel>,
     /// Original selected route allocation.
     pub route: Route<'route>,
     /// Original immutable Book frame. Admission does not imply native exposure.
     pub frame: connection::Frame<'route>,
 }
-/// Preflight/crypto refusal returns unconsumed original channel plaintext.
-pub struct RejectedChannel<'channel, 'plain> {
-    /// Actual original error, with no fabricated exposure/success.
-    pub reason: Error,
-    /// Same linear original Prepared; its parent channel still owns settlement.
-    pub prepared: peer::Prepared<'channel, 'plain>,
-}
-
 #[derive(Clone, Copy)]
 enum IdentityMode<'id> {
     Local(&'id Identity),
@@ -397,23 +408,12 @@ impl IdentityMode<'_> {
         }
     }
 }
-#[derive(Clone, Copy)]
-enum IdentityJobState {
-    Queued,
-    Submitted,
-    Retiring,
-}
-#[derive(Clone, Copy)]
-struct IdentityJob<'id> {
-    request: identity_dh::Request<'id>,
-    state: IdentityJobState,
-}
-
 /// Pure original-context KX/rekey owner; no private wire/FFI/default success port.
 pub struct Controller<'id, 'slots, 'route> {
     context: Context<'id>,
     identity: IdentityMode<'id>,
-    identity_job: Option<IdentityJob<'id>>,
+    // The detached native request survives expiry or close until the port settles it.
+    retiring_identity_dh: Option<identity_dh::Request<'id>>,
     authority: ResetAuthority<'route>,
     free: [Option<Storage<'slots>>; 2],
     active: Option<Live<'id, 'slots>>,
@@ -498,7 +498,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         Ok(Self {
             context,
             identity,
-            identity_job: None,
+            retiring_identity_dh: None,
             authority,
             free: [Some(stores.first), Some(stores.second)],
             active: None,
@@ -583,24 +583,24 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             return 5;
         }
         match self.candidate.as_ref() {
-            Some(Candidate::Alice { retry, .. }) => {
-                if retry.sent == 0 {
+            Some(Candidate::Alice(candidate)) => {
+                if candidate.retry.sent == 0 {
                     0
                 } else {
                     1
                 }
             }
             Some(
-                Candidate::AwaitIdentityDh {
+                Candidate::AwaitIdentityDh(AwaitingIdentityDh {
                     authentication: Some(_),
                     ..
-                }
+                })
                 | Candidate::AliceReady { .. },
             ) => 3,
-            Some(Candidate::AwaitIdentityDh {
+            Some(Candidate::AwaitIdentityDh(AwaitingIdentityDh {
                 authentication: None,
                 ..
-            }) => 2,
+            })) => 2,
             Some(Candidate::Betty { retry, .. }) => {
                 if retry.sent == 0 {
                     2
@@ -698,32 +698,29 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             }
         }
     }
+    fn release_candidate(&mut self, generation: u64, storage: Storage<'slots>) {
+        self.context.binding.admission(0);
+        self.put_storage(storage);
+        if self.intent.is_some_and(|i| i.generation == generation) {
+            self.intent = None;
+        }
+    }
     fn discard_candidate(&mut self) {
         if let Some(candidate) = self.candidate.take() {
             let generation = candidate.generation();
-            self.context.binding.admission(0);
             let storage = match candidate {
-                Candidate::Alice { storage, .. } | Candidate::AwaitIdentityDh { storage, .. } => {
-                    storage
+                Candidate::Alice(candidate) => candidate.storage,
+                Candidate::AwaitIdentityDh(candidate) => {
+                    if matches!(candidate.submission, IdentitySubmission::Submitted) {
+                        self.retiring_identity_dh = Some(candidate.request);
+                    }
+                    candidate.storage
                 }
                 Candidate::Betty { live, .. } | Candidate::AliceReady { live, .. } => {
                     live.session.recycle_storage()
                 }
             };
-            self.put_storage(storage);
-            if let Some(job) = self.identity_job.as_mut()
-                && job.request.generation.value() == generation
-            {
-                match job.state {
-                    IdentityJobState::Queued => self.identity_job = None,
-                    IdentityJobState::Submitted | IdentityJobState::Retiring => {
-                        job.state = IdentityJobState::Retiring
-                    }
-                }
-            }
-            if self.intent.is_some_and(|i| i.generation == generation) {
-                self.intent = None;
-            }
+            self.release_candidate(generation, storage);
         }
     }
     fn promote(&mut self, live: Live<'id, 'slots>) -> Generation<'id> {
@@ -752,7 +749,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         self.authorize(scope)?;
         self.time(now)?;
         self.expire_candidate();
-        if self.candidate.is_some() || self.identity_job.is_some() {
+        if self.candidate.is_some() || self.identity_dh_retiring() {
             return Ok(Event::CandidateBusy);
         }
         if self.context.binding.role == Role::Betty {
@@ -761,24 +758,22 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         self.start_alice(entropy)
     }
     fn start_alice(&mut self, entropy: &mut impl Entropy) -> Result<Event<'id>, Error> {
-        if self.identity_job.is_some() {
+        if self.pending_identity_dh().is_some() {
             return Ok(Event::CandidateBusy);
         }
         let free = self.free_index()?;
         let generation = self.next_generation.checked_add(1).ok_or(Error::Overflow)?;
         let expires = self.expires()?;
         let local = LocalKeys::generate(entropy)?;
-        let exchange = local.exchange();
         let storage = self.free[free].take().ok_or(Error::Capacity)?;
         self.next_generation = generation;
         self.context.binding.admission(generation);
-        self.candidate = Some(Candidate::Alice {
+        self.candidate = Some(Candidate::Alice(InitialCandidate::new(
             generation,
             local,
-            exchange,
             storage,
-            retry: Retry::new(self.limits.retry_micros, expires),
-        });
+            Retry::new(self.limits.retry_micros, expires),
+        )));
         self.schedule(Intent {
             generation,
             plan: Plan::Kx,
@@ -786,47 +781,44 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         });
         Ok(Event::Started(self.generation(generation)))
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original candidate scalars, exchanges, storage and immutable retry lifetime move together without cloning keys"
-    )]
     fn await_identity_dh(
         &mut self,
         source: identity_dh::Source<'id>,
-        generation: u64,
-        local: LocalKeys,
+        candidate: InitialCandidate<'slots>,
         remote: Exchange,
-        authentication: Option<([u8; 64], bool)>,
-        storage: Storage<'slots>,
-        retry: Retry,
-    ) {
+        authentication: Option<InitialAuth>,
+    ) -> Event<'id> {
+        let InitialCandidate {
+            generation,
+            local,
+            exchange,
+            storage,
+            retry,
+        } = candidate;
         self.context.binding.admission(generation);
         let request = identity_dh::Request {
             source,
             generation: self.generation(generation),
-            local: local.exchange(),
+            local: exchange,
             remote,
             role: self.context.binding.role,
             expires: retry.expires,
         };
-        self.candidate = Some(Candidate::AwaitIdentityDh {
-            generation,
+        self.candidate = Some(Candidate::AwaitIdentityDh(AwaitingIdentityDh {
+            request,
+            submission: IdentitySubmission::Queued,
             local,
-            remote,
             authentication,
             storage,
             retry,
-        });
-        self.identity_job = Some(IdentityJob {
-            request,
-            state: IdentityJobState::Queued,
-        });
+        }));
         if self
             .intent
             .is_some_and(|intent| intent.generation == generation)
         {
             self.intent = None;
         }
+        Event::AwaitIdentityDh(request.generation)
     }
     /// Explicitly select a new actual identity-DH source only after every old
     /// candidate/job retired. Confirmed cipher generation, counters and skipped
@@ -847,7 +839,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         if !source.is_live() {
             return Err(Error::StaleGeneration);
         }
-        if self.candidate.is_some() || self.identity_job.is_some() {
+        if self.candidate.is_some() || self.identity_dh_retiring() {
             return Err(Error::WouldBlock);
         }
         self.identity = IdentityMode::External(source);
@@ -857,13 +849,15 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
     /// candidate's actual backend retirement obligation. Metadata is not a result.
     #[must_use]
     pub fn pending_identity_dh(&self) -> Option<identity_dh::Request<'id>> {
-        self.identity_job.map(|job| job.request)
+        match self.candidate.as_ref() {
+            Some(Candidate::AwaitIdentityDh(candidate)) => Some(candidate.request),
+            _ => self.retiring_identity_dh,
+        }
     }
     /// Whether no further DH result may apply and actual original retirement is due.
     #[must_use]
     pub fn identity_dh_retiring(&self) -> bool {
-        self.identity_job
-            .is_some_and(|job| matches!(job.state, IdentityJobState::Retiring))
+        self.retiring_identity_dh.is_some()
     }
     fn identity_port(
         &self,
@@ -890,19 +884,15 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         port: &mut impl identity_dh::Port<'id>,
     ) -> Result<Event<'id>, Error> {
         self.identity_port(scope, port)?;
-        if self.identity_job.is_none() {
+        if self.pending_identity_dh().is_none() {
             return Ok(Event::Idle);
         }
         self.discard_candidate();
-        let Some(job) = self.identity_job else {
+        let Some(request) = self.retiring_identity_dh else {
             return Ok(Event::IdentityDhRetired);
         };
-        if matches!(job.state, IdentityJobState::Queued) {
-            self.identity_job = None;
-            return Ok(Event::IdentityDhRetired);
-        }
-        if port.retire(job.request)? {
-            self.identity_job = None;
+        if port.retire(request)? {
+            self.retiring_identity_dh = None;
             Ok(Event::IdentityDhRetired)
         } else {
             Ok(Event::IdentityDhRetiring)
@@ -927,35 +917,15 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         if self.identity_dh_retiring() {
             return self.retire_identity_dh(scope, port);
         }
-        let Some(job) = self.identity_job else {
+        let Some(Candidate::AwaitIdentityDh(candidate)) = self.candidate.as_mut() else {
             return Ok(if expired { Event::Expired } else { Event::Idle });
         };
-        let Some(Candidate::AwaitIdentityDh {
-            generation,
-            local,
-            remote,
-            retry,
-            ..
-        }) = self.candidate.as_ref()
-        else {
-            return Err(Error::StaleGeneration);
-        };
-        if job.request.generation != self.generation(*generation)
-            || job.request.local != local.exchange()
-            || job.request.remote != *remote
-            || job.request.role != self.context.binding.role
-            || job.request.expires != retry.expires
-        {
-            return Err(Error::StaleGeneration);
-        }
-        if matches!(job.state, IdentityJobState::Queued) {
-            match port.submit(job.request) {
+        let request = candidate.request;
+        if matches!(candidate.submission, IdentitySubmission::Queued) {
+            match port.submit(request) {
                 Ok(()) => {
-                    self.identity_job = Some(IdentityJob {
-                        request: job.request,
-                        state: IdentityJobState::Submitted,
-                    });
-                    return Ok(Event::IdentityDhSubmitted(job.request.generation));
+                    candidate.submission = IdentitySubmission::Submitted;
+                    return Ok(Event::IdentityDhSubmitted(request.generation));
                 }
                 Err(error @ (Error::Capacity | Error::WouldBlock)) => return Err(error),
                 Err(error) => {
@@ -964,55 +934,45 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
                 }
             }
         }
-        let is_kx = matches!(
-            self.candidate,
-            Some(Candidate::AwaitIdentityDh {
-                authentication: None,
-                ..
-            })
-        );
-        let result = port.finish(job.request, |identity_hash| {
+        let result = port.finish(request, |identity_hash| {
             Session::candidate_keys_with_identity_hash(
                 self.context.binding,
-                local,
-                *remote,
+                &candidate.local,
+                request.remote,
                 identity_hash,
             )
         });
-        let derived = match result {
+        let result = match result {
             Err(error) => {
                 self.discard_candidate();
                 return Err(error);
             }
             Ok(identity_dh::Completion::Pending) => return Ok(Event::Idle),
-            Ok(identity_dh::Completion::Finished(result)) => {
-                // Finished is the trusted port's original result/request actual
-                // retirement boundary. Even a bad callback result is consumed once.
-                self.identity_job = None;
-                match result {
-                    Ok(derived) => derived,
-                    Err(error) => {
-                        if is_kx {
-                            self.scope().statistics().add(Metric::UselessKx, 1);
-                        }
-                        self.discard_candidate();
-                        return Err(error);
-                    }
-                }
-            }
+            Ok(identity_dh::Completion::Finished(result)) => result,
         };
-        self.observe_root(&derived);
-        let Some(Candidate::AwaitIdentityDh {
-            generation,
+        // Finished settles the original request even if key derivation failed.
+        let Some(Candidate::AwaitIdentityDh(AwaitingIdentityDh {
             local,
             authentication,
             storage,
             retry,
             ..
-        }) = self.candidate.take()
+        })) = self.candidate.take()
         else {
             return Err(Error::StaleGeneration);
         };
+        let generation = request.generation.value();
+        let derived = match result {
+            Ok(derived) => derived,
+            Err(error) => {
+                if authentication.is_none() {
+                    self.scope().statistics().add(Metric::UselessKx, 1);
+                }
+                self.release_candidate(generation, storage);
+                return Err(error);
+            }
+        };
+        self.observe_root(&derived);
         let mut session = Session::from_candidate(
             self.context.binding,
             local,
@@ -1020,7 +980,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             storage,
             self.limits.crypto,
         );
-        if let Some((proof, force)) = authentication {
+        if let Some(InitialAuth { proof, force_reply }) = authentication {
             let remote = session.remote_exchange;
             if let Err(error) = session.verify_initial_auth(session.scope(), remote, &proof) {
                 // The one DH job already settled. Retain derived candidate keys
@@ -1040,7 +1000,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
                 generation,
                 session,
             });
-            if force || self.context.binding.role == Role::Alice {
+            if force_reply || self.context.binding.role == Role::Alice {
                 self.schedule(Intent {
                     generation: generation.serial,
                     plan: Plan::Auth {
@@ -1169,10 +1129,8 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             statistics.add(Metric::DuplicateKx, 1);
             return Ok(Event::Duplicate);
         }
-        if let Some(Candidate::AwaitIdentityDh {
-            remote: original, ..
-        }) = self.candidate.as_ref()
-            && *original == remote
+        if let Some(Candidate::AwaitIdentityDh(candidate)) = self.candidate.as_ref()
+            && candidate.request.remote == remote
         {
             statistics.add(Metric::DuplicateUnverifiedKx, 1);
             return Ok(Event::Duplicate);
@@ -1185,7 +1143,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         {
             statistics.add(Metric::RatchetKnown, 1);
         }
-        if self.candidate.is_some() || self.identity_job.is_some() {
+        if self.candidate.is_some() || self.identity_dh_retiring() {
             return Ok(Event::CandidateBusy);
         }
         let index = self.free_index()?;
@@ -1196,16 +1154,13 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             let storage = self.free[index].take().ok_or(Error::Capacity)?;
             self.next_generation = generation;
             statistics.add(Metric::FreshKx, 1);
-            self.await_identity_dh(
-                source,
+            let candidate = InitialCandidate::new(
                 generation,
                 local,
-                remote,
-                None,
                 storage,
                 Retry::new(self.limits.retry_micros, expires),
             );
-            return Ok(Event::AwaitIdentityDh(self.generation(generation)));
+            return Ok(self.await_identity_dh(source, candidate, remote, None));
         }
         let IdentityMode::Local(identity) = self.identity else {
             return Err(Error::NotReady);
@@ -1298,16 +1253,11 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
                 Ok(Event::NeedSignedReset)
             };
         };
-        if let Candidate::AwaitIdentityDh {
-            remote: original,
-            authentication,
-            ..
-        } = candidate
-        {
+        if let Candidate::AwaitIdentityDh(candidate) = candidate {
             return Ok(
-                if *original == remote
-                    && authentication.is_some_and(|(original, original_force)| {
-                        original == *proof && original_force == force
+                if candidate.request.remote == remote
+                    && candidate.authentication.as_ref().is_some_and(|original| {
+                        original.proof == *proof && original.force_reply == force
                     })
                 {
                     Event::Duplicate
@@ -1317,45 +1267,41 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             );
         }
         if let IdentityMode::External(source) = self.identity
-            && matches!(candidate, Candidate::Alice { .. })
+            && matches!(candidate, Candidate::Alice(_))
         {
-            if self.identity_job.is_some() {
+            if self.identity_dh_retiring() {
                 return Ok(Event::CandidateBusy);
             }
-            let Some(Candidate::Alice {
-                generation,
-                local,
-                storage,
-                retry,
-                ..
-            }) = self.candidate.take()
-            else {
+            let Some(Candidate::Alice(candidate)) = self.candidate.take() else {
                 return Err(Error::StaleGeneration);
             };
-            self.await_identity_dh(
+            return Ok(self.await_identity_dh(
                 source,
-                generation,
-                local,
+                candidate,
                 remote,
-                Some((*proof, force)),
-                storage,
-                retry,
-            );
-            return Ok(Event::AwaitIdentityDh(self.generation(generation)));
+                Some(InitialAuth {
+                    proof: *proof,
+                    force_reply: force,
+                }),
+            ));
         }
         let prepared = match candidate {
-            Candidate::Alice { local, .. } => {
+            Candidate::Alice(candidate) => {
                 let IdentityMode::Local(identity) = self.identity else {
                     return Err(Error::NotReady);
                 };
-                let derived =
-                    match Session::candidate_keys(self.context.binding, identity, local, remote) {
-                        Ok(derived) => derived,
-                        Err(error) => {
-                            self.bad_candidate();
-                            return Err(error);
-                        }
-                    };
+                let derived = match Session::candidate_keys(
+                    self.context.binding,
+                    identity,
+                    &candidate.local,
+                    remote,
+                ) {
+                    Ok(derived) => derived,
+                    Err(error) => {
+                        self.bad_candidate();
+                        return Err(error);
+                    }
+                };
                 self.observe_root(&derived);
                 if !bool::from(proof.ct_eq(&hash512(derived.keys.root.as_ref()))) {
                     self.scope().statistics().add(Metric::AuthFailure, 1);
@@ -1372,17 +1318,17 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
                 }
                 None
             }
-            Candidate::AwaitIdentityDh { .. } => return Ok(Event::CandidateBusy),
+            Candidate::AwaitIdentityDh(_) => return Ok(Event::CandidateBusy),
         };
         let candidate = self.candidate.take().ok_or(Error::StaleGeneration)?;
         let live = match (candidate, prepared) {
             (
-                Candidate::Alice {
+                Candidate::Alice(InitialCandidate {
                     generation,
                     local,
                     storage,
                     ..
-                },
+                }),
                 Some(prepared),
             ) => {
                 let mut session = Session::from_candidate(
@@ -1471,7 +1417,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         let Some(candidate) = self.candidate.as_ref() else {
             return Ok(Event::Idle);
         };
-        if matches!(candidate, Candidate::AwaitIdentityDh { .. }) {
+        if matches!(candidate, Candidate::AwaitIdentityDh(_)) {
             return Ok(Event::Idle);
         }
         let retry = candidate.retry();
@@ -1485,7 +1431,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         let generation = candidate.generation();
         let plan = if matches!(
             candidate,
-            Candidate::Alice { .. } | Candidate::AliceReady { .. }
+            Candidate::Alice(_) | Candidate::AliceReady { .. }
         ) {
             Plan::Kx
         } else {
@@ -1540,18 +1486,17 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         match intent.plan {
             Plan::Kx => {
                 let (generation, exchange) = match self.candidate.as_ref() {
-                    Some(Candidate::Alice {
-                        generation,
-                        exchange,
-                        ..
-                    }) => (*generation, *exchange),
+                    Some(Candidate::Alice(candidate)) => (candidate.generation, candidate.exchange),
                     Some(Candidate::AliceReady { live, .. }) => {
                         (live.generation, live.session.local_exchange)
                     }
-                    Some(Candidate::AwaitIdentityDh {
-                        generation, local, ..
-                    }) if self.context.binding.role == Role::Alice => {
-                        (*generation, local.exchange())
+                    Some(Candidate::AwaitIdentityDh(candidate))
+                        if self.context.binding.role == Role::Alice =>
+                    {
+                        (
+                            candidate.request.generation.value(),
+                            candidate.request.local,
+                        )
                     }
                     _ => return Err(Error::StaleGeneration),
                 };
@@ -1598,15 +1543,14 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
                     .as_mut()
                     .filter(|a| a.generation == intent.generation)
                     .ok_or(Error::StaleGeneration)?;
-                let plaintext = [0, 4, 3, 244];
                 Ok(live
                     .session
-                    .seal(
-                        live.session.scope(),
+                    .seal_channel(
                         route.connection(),
-                        &plaintext,
+                        ChannelMessage::KeepAlive,
                         output,
                         entropy,
+                        RatchetOnSend::IfPending,
                     )?
                     .bytes()
                     .len())
@@ -1997,8 +1941,8 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             let needed = match pending.plan {
                 Plan::Auth { .. } => self.live_generation(attempt.generation.serial),
                 Plan::Kx => {
-                    matches!(self.candidate.as_ref(), Some(Candidate::Alice { generation, .. })
-                    if *generation == attempt.generation.serial)
+                    matches!(self.candidate.as_ref(), Some(Candidate::Alice(candidate))
+                    if candidate.generation == attempt.generation.serial)
                 }
                 Plan::KeepAlive => false,
             };
@@ -2038,18 +1982,14 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         &mut self,
         scope: Scope<'id>,
         input: Endpoint<'route, '_>,
-        wire: &[u8],
         output: &'out mut [u8],
     ) -> Result<Received<'id, 'out>, Error> {
         self.endpoint(scope, &input)?;
         // The reactor services next_deadline() via tick() before incoming IO;
         // this method has no new clock argument and cannot read wall time.
         self.expire_candidate();
-        if !matches!(input.message(), PeerMessage::Encrypted { .. })
-            || PeerMessage::decode(wire)? != input.message()
-        {
-            return Err(Error::Authentication);
-        }
+        let ciphertext =
+            Ciphertext::try_from(input.message()).map_err(|_| Error::Authentication)?;
         if self.active.is_none()
             && !matches!(
                 self.candidate,
@@ -2059,11 +1999,11 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             let metric = if matches!(
                 self.candidate,
                 Some(
-                    Candidate::Alice { .. }
-                        | Candidate::AwaitIdentityDh {
+                    Candidate::Alice(_)
+                        | Candidate::AwaitIdentityDh(AwaitingIdentityDh {
                             authentication: Some(_),
                             ..
-                        }
+                        })
                 )
             ) {
                 Metric::EncryptedWithoutKx
@@ -2074,10 +2014,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         }
         let mut active_failure = None;
         if let Some(active) = self.active.as_mut() {
-            match active
-                .session
-                .authenticate(active.session.scope(), wire, output)
-            {
+            match active.session.authenticate(&ciphertext, output) {
                 Ok((size, header)) => {
                     let generation = Generation {
                         scope,
@@ -2089,7 +2026,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
                     if self.context.binding.role == Role::Betty
                         && matches!(
                             self.candidate,
-                            Some(Candidate::Betty { .. } | Candidate::AwaitIdentityDh { .. })
+                            Some(Candidate::Betty { .. } | Candidate::AwaitIdentityDh(_))
                         )
                     {
                         self.bad_candidate();
@@ -2118,9 +2055,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             }
             return Err(active_failure.unwrap_or(Error::NotReady));
         };
-        let result = live
-            .session
-            .authenticate(live.session.scope(), wire, output);
+        let result = live.session.authenticate(&ciphertext, output);
         let (size, header) = match result {
             Ok(result) => result,
             Err(error) => {
@@ -2148,65 +2083,44 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         })
     }
 
-    /// Seal one original channel preparation directly into its reserved Book
-    /// frame. A refusal returns the same preparation; successful admission
-    /// consumes it and retains the exact ciphertext for the physical attempt.
-    pub fn queue_channel<'channel, 'plain, const P: usize>(
+    /// Encode and seal one due channel message directly in Book storage.
+    /// On refusal the channel still owns the due message; no attempt is consumed.
+    pub fn queue_channel<'channel, const P: usize>(
         &mut self,
-        scope: Scope<'id>,
-        owner: &peer::ChannelOwner<'channel, '_, '_>,
-        prepared: peer::Prepared<'channel, 'plain>,
+        next: peer::NextOutput<'_, 'channel, '_, '_>,
         book: &mut Book<'route, '_, '_, P>,
-        now: MonoInstant,
+        route: Route<'route>,
         entropy: &mut impl Entropy,
-    ) -> Result<QueuedChannel<'route>, RejectedChannel<'channel, 'plain>> {
-        let preflight = (|| {
-            self.authorize(scope)?;
-            self.book(book)?;
-            if self.traffic_paused {
-                return Err(Error::NotReady);
-            }
-            let address = owner.address();
-            if owner.pending() != Some(prepared.attempt())
-                || owner.scope() != prepared.attempt().scope()
-                || address.local_peer != self.context.binding.local
-                || address.remote_peer != self.context.binding.peer
-            {
-                return Err(Error::StaleGeneration);
-            }
-            ChannelMessage::decode(prepared.bytes())?;
-            let route = book
-                .select(self.context.binding.peer)
-                .ok_or(Error::WouldBlock)?;
-            if self.active.is_none() {
-                return Err(Error::NotReady);
-            }
-            Ok::<_, Error>(route)
-        })();
-        let route = match preflight {
-            Ok(route) => route,
-            Err(reason) => return Err(RejectedChannel { reason, prepared }),
-        };
-        let Some(live) = self.active.as_mut() else {
-            return Err(RejectedChannel {
-                reason: Error::NotReady,
-                prepared,
-            });
-        };
-        match book.queue_encrypted(route, now, prepared.bytes().len(), |output| {
-            live.session
-                .seal(
-                    live.session.scope(),
-                    route.connection(),
-                    prepared.bytes(),
-                    output,
-                    entropy,
-                )
-                .map(|_| ())
-        }) {
-            Ok(frame) => Ok(QueuedChannel { route, frame }),
-            Err(reason) => Err(RejectedChannel { reason, prepared }),
+        ratchet: RatchetOnSend,
+    ) -> Result<QueuedChannel<'channel, 'route>, Error> {
+        self.authorize(self.scope())?;
+        self.book(book)?;
+        if self.traffic_paused {
+            return Err(Error::NotReady);
         }
+        let address = next.address();
+        if address.local_peer != self.context.binding.local
+            || address.remote_peer != self.context.binding.peer
+        {
+            return Err(Error::StaleGeneration);
+        }
+        let live = self.active.as_mut().ok_or(Error::NotReady)?;
+        let frame = book.queue_encrypted(
+            route,
+            &self.context.binding.peer,
+            next.time(),
+            next.header().size(),
+            |output| {
+                live.session
+                    .seal_channel(route.connection(), next.message(), output, entropy, ratchet)
+                    .map(|_| ())
+            },
+        )?;
+        Ok(QueuedChannel {
+            attempt: next.admit(),
+            route,
+            frame,
+        })
     }
     /// Queue an encrypted unknown-channel DESTROY on an eligible endpoint route.
     /// The Book reserves its final storage before sealing can advance the key.
@@ -2226,24 +2140,28 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         let route = book
             .select(self.context.binding.peer)
             .ok_or(Error::WouldBlock)?;
-        let mut plaintext = [0; CHANNEL_DESTROY_LEN];
-        ChannelMessage::Destroy {
+        let message = ChannelMessage::Destroy {
             reserved: 0,
             channel,
-        }
-        .encode(&mut plaintext)?;
+        };
         let live = self.active.as_mut().ok_or(Error::NotReady)?;
-        book.queue_encrypted(route, now, plaintext.len(), |output| {
-            live.session
-                .seal(
-                    live.session.scope(),
-                    route.connection(),
-                    &plaintext,
-                    output,
-                    entropy,
-                )
-                .map(|_| ())
-        })
+        book.queue_encrypted(
+            route,
+            &self.context.binding.peer,
+            now,
+            message.encoded_len()?,
+            |output| {
+                live.session
+                    .seal_channel(
+                        route.connection(),
+                        message,
+                        output,
+                        entropy,
+                        RatchetOnSend::IfPending,
+                    )
+                    .map(|_| ())
+            },
+        )
     }
     /// External canonical count/time policy may request the next permitted DH
     /// ratchet, never a counter reset or an unauthenticated key replacement.
@@ -2259,7 +2177,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         reason = "Keep the original bounded owner on refused noalloc pool return"
     )]
     pub fn into_stores(mut self) -> Result<Stores<'slots>, gnunet_types::Rejected<Self>> {
-        if !self.closed || self.pending.is_some() || self.identity_job.is_some() {
+        if !self.closed || self.pending.is_some() || self.identity_dh_retiring() {
             return Err(gnunet_types::Rejected {
                 value: self,
                 reason: Error::WouldBlock,

@@ -2,10 +2,6 @@
 //! Local Rust service peers exercise original wire requests and encrypted blocks;
 //! these fixtures are not original-C or whole-network interoperability acceptance.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Focused integration cases assert real signed advertisements, native outcomes and scoped settlement"
-)]
 
 use gnunet_fs::{
     Content, Keyword, Keywords, Uri,
@@ -71,15 +67,12 @@ fn session<'id>(
     identities: &'id mut [Instance],
     source: ipc::EndpointSource,
     deadline: AbsoluteTime,
-) -> Result<Session<'id, impl FnMut() -> Result<ipc::EndpointSource, ipc::Error>, 4>, search::Error>
-{
+) -> Result<Session<'id, 4>, search::Error> {
     let terms = [Keyword::new(KEYWORD, true)?];
     Session::new(
         Uri::Keywords(Keywords::new(&terms)?),
         identities,
-        // duplicate retains the same original Arc clock for the search and
-        // every detached native probe without opening another service socket.
-        move || source.duplicate(),
+        source,
         search::Options {
             anonymity: ANONYMITY,
             local_only: true,
@@ -245,7 +238,7 @@ fn automatic_driver_interleaves_real_hits_and_drains_a_quiet_partial_native_prob
             let mut visible=0;let mut successes=0;let mut cancellations=0;
             while let Some(event)=auto.next(&mut entropy).await? {
                 match event {
-                    Event::Search(step)=>match *step {
+                    Event::Search(step)=>match step {
                         Step::Result{..}=>visible+=1,
                         Step::Failed{cause,..}=>return Err(Box::new(cause) as Box<dyn std::error::Error>),
                         Step::Rejected{cause,..}=>return Err(Box::new(cause) as Box<dyn std::error::Error>),
@@ -291,6 +284,132 @@ fn automatic_driver_interleaves_real_hits_and_drains_a_quiet_partial_native_prob
             Ok::<_,Box<dyn std::error::Error>>(())
         };
         timeout(WAIT,async {tokio::try_join!(peer,client)}).await??;
+        Ok(())
+    })
+}
+
+#[test]
+fn selecting_a_download_retires_only_its_probe_before_admission() -> TestResult {
+    runtime()?.block_on(async {
+        let (socket, listener) = Socket::bind()?;
+        let selected = tree(b"selected download")?;
+        let unrelated = tree(b"unrelated to the download")?;
+        let (query, signed_selected) = advertisement(selected.content)?;
+        let (_, signed_unrelated) = advertisement(unrelated.content)?;
+        let source = ipc::EndpointSource::unix(socket.0.clone());
+        let end = deadline(&source, 5_000_000)?;
+        let (written, mut both_written) = tokio::sync::oneshot::channel();
+        let peer = async {
+            let (mut search, _) = listener.accept().await?;
+            advertise(&mut search, query, &signed_selected).await?;
+            search
+                .write_all(&reply(BlockType::UBLOCK, &signed_unrelated)?)
+                .await?;
+
+            let (mut first, _) = listener.accept().await?;
+            let (mut second, _) = listener.accept().await?;
+            let first_frame = request(&mut first).await?;
+            let second_frame = request(&mut second).await?;
+            let Request::Search(first_request) = Request::decode(&first_frame)? else {
+                return Err("expected the first actual probe request".into());
+            };
+            let (mut selected_socket, mut unrelated_socket) =
+                if first_request.query == selected.content.query {
+                    lookup(&first_frame, selected.content.query, BlockType::DBLOCK)?;
+                    lookup(&second_frame, unrelated.content.query, BlockType::DBLOCK)?;
+                    (first, second)
+                } else {
+                    lookup(&first_frame, unrelated.content.query, BlockType::DBLOCK)?;
+                    lookup(&second_frame, selected.content.query, BlockType::DBLOCK)?;
+                    (second, first)
+                };
+            written.send(()).map_err(|()| "probe driver stopped")?;
+            closed(&mut selected_socket).await?;
+            let (_, block) = unrelated
+                .blocks
+                .get(&unrelated.content.query)
+                .ok_or("unrelated data block missing")?;
+            unrelated_socket
+                .write_all(&reply(BlockType::DBLOCK, block)?)
+                .await?;
+            closed(&mut unrelated_socket).await?;
+            closed(&mut search).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let client = async {
+            let mut identities = [Instance::new()];
+            let mut auto =
+                Automatic::new(session(&mut identities, source, end)?, Policy::default())?;
+            let mut selected_result = None;
+            let mut entropy = TailEntropy;
+            loop {
+                tokio::select! {
+                    state = &mut both_written => {
+                        state?;
+                        break;
+                    }
+                    event = auto.next(&mut entropy) => {
+                        let Some(Event::Search(step)) = event? else {
+                            return Err("probe settled before selection".into());
+                        };
+                        if let Step::Result { result } = step {
+                            let record = auto.session().result(result).ok_or("missing result")?;
+                            let uri = record.uri(gnunet_fs::Limits::default())?;
+                            if matches!(uri, Uri::Content(content) if content == selected.content) {
+                                selected_result = Some(result);
+                            }
+                        }
+                    }
+                }
+            }
+            let result = selected_result.ok_or("selected result missing")?;
+            let options = network::DownloadOptions::new(end);
+            assert!(matches!(
+                auto.begin_download(result, options),
+                Err(search::Error::Protocol(ProtocolError::WouldBlock))
+            ));
+
+            let mut download = None;
+            let mut unrelated_observed = false;
+            while let Some(event) = auto.next(&mut entropy).await? {
+                match event {
+                    Event::Search(_) => continue,
+                    Event::Probe(report) => {
+                        let report = report.native;
+                        if report.result == result {
+                            let failure =
+                                report.observation.err().ok_or("expected cancellation")?;
+                            assert!(matches!(failure.cause(), network::Error::Cancelled(_)));
+                            assert!(failure.retired());
+                            assert_eq!(failure.queries_written(), 1);
+                            assert_eq!(
+                                (report.summary.cancelled(), report.summary.trials()),
+                                (1, 0)
+                            );
+                            download = Some(auto.begin_download(result, options)?);
+                        } else {
+                            assert_eq!(report.observation?.verified().content(), unrelated.content);
+                            assert_eq!(
+                                (report.summary.successes(), report.summary.trials()),
+                                (1, 1)
+                            );
+                            unrelated_observed = true;
+                        }
+                    }
+                    _ => return Err("unexpected probe failure".into()),
+                }
+                if download.is_some() && unrelated_observed {
+                    auto.stop_handle().request();
+                }
+            }
+            let download = download.ok_or("selected download not admitted")?;
+            assert_eq!(download.result(), result);
+            assert!(!download.is_attached());
+            assert!(unrelated_observed);
+            assert_eq!(auto.progress().settled, 2);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        timeout(WAIT, async { tokio::try_join!(peer, client) }).await??;
         Ok(())
     })
 }

@@ -9,8 +9,8 @@ ROOT=pathlib.Path(__file__).resolve().parent
 TOOLS=ROOT.parents[1]/"tools"
 sys.dont_write_bytecode=True
 sys.path.insert(0,str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 EXPECTED={'libidn2_archive':'f557911bf6171621e1f72ff35f5b1825bb35b52ed45325dcdee931e5d3c0787a','libunistring_archive':'5b0ecd46cbf225375f20ab4056197e66a7ac590e2684c069af407ae3383c9d81','ucd15':'cb1c663d053926500cd501229736045752713a066bd75802098598b7a7056177','ucd18':'7b3e555514060b92290d154f53655c5eb0fa62b16eb04c03434ff72d1a66a0d8'}
 COUNTS={'selected':174,'normal':95370,'normal15':95370,'normal18':100855,'scalar':3336189,'properties':134172,'idna15':50120,'alabels':2223872,'context':770860,'puny_fuzz':200000,'expanded_nfc':6,'invalid_utf8':130578,'parsed_label':1,'compressed_name':1233,'compressed_record':1,'dns_flags':65536,'dns_constants':1,'dns_header':65536}
 GNUNET_INPUTS={'src/include/gnunet_tun_lib.h':'4df0fd8a7749134b4bd64fc891924037dd4688e95060657298807a1b032ef419','src/lib/util/dnsparser.c':'9659bf2c49618c229d0b1ee91ecd1abb4a013708110193724d255e00acbc9ec8','src/include/gnunet_dnsparser_lib.h':'f5fb0c9441f5075113df938c74e7cc75b79135e4c4ca1738205a1fddc6493904'}
@@ -32,7 +32,7 @@ def main():
  cargo=['cargo','+'+channel];common=['--manifest-path',ROOT/'Cargo.toml','--target-dir',out/'cargo-target','--offline','--locked']
  meta=json.loads(run([*cargo,'metadata','--format-version','1','--manifest-path',ROOT/'Cargo.toml','--offline','--locked'],'cargo-metadata'))
  def inputs():
-  paths=[ROOT/'Cargo.toml',ROOT/'README.md',ROOT/'UPSTREAM.md',ROOT/'generate.py',ROOT/'verify.py',TOOLS/'cargo_artifacts.py',TOOLS/'rust_toolchain.py']
+  paths=[ROOT/'Cargo.toml',ROOT/'README.md',ROOT/'UPSTREAM.md',ROOT/'generate.py',ROOT/'verify.py',ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE]
   for sub in ['src','tests','tools','examples','data']:paths.extend(x for x in (ROOT/sub).rglob('*') if x.is_file() and '__pycache__' not in x.parts)
   for package in meta['packages']:
    if package['source'] is not None:continue

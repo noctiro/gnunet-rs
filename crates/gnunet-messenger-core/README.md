@@ -8,8 +8,9 @@ v0.29.1 commit `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`; the shared
 With default features, `Core::with_service_buffers` hosts rooms without an
 allocator. `alloc` adds heap-backed service storage and client state, including
 private-message decryption and group keys. Neither mode performs file or socket
-I/O or acquires entropy. Retained payloads and drafts have exclusive, zeroizing
-storage.
+I/O or acquires entropy. The core hashes message and history indexes with
+`gnunet-hash`; `gnunet-messenger` owns signature verification and encryption.
+Retained payloads and drafts have exclusive, zeroizing storage.
 
 The caller lends an exclusive `Instance` to Core. Public handles and provider
 bindings carry that instance's identity and their slot generations. The core
@@ -129,8 +130,9 @@ same byte limit, using only backed resident slots and detached rows.
 The owned SERVICE epoch hint index grows as authenticated messages add
 distinct hints; it preserves the first value for each exact hash.
 `Core::with_frame_pool` borrows the signed frame pool and its workspace, while
-`Core::with_fixed_history` also borrows the per-room message table, index and
-ready queue. Both use bounded allocations for the remaining room state. See
+`Core::with_fixed_history` takes `FixedHistoryBuffers`, which also includes the
+per-room message table, index and ready queue. Both use bounded allocations for
+the remaining room state. See
 [archive recovery](ARCHIVE.md#retained-facts-and-recovery) for the matching
 constructors.
 
@@ -297,9 +299,11 @@ the original proposal lifetime. APPEAL applies to room-wide announcements.
 With automatic group keys enabled, private rooms select parents from current
 authenticated announcements. A rotated ephemeral recipient key gets a new
 signed announcement for the same group key. Local refresh can proceed while
-remote announcements expire. An announcement's signing and send deadline stays
-within its signed recipient lifetime. The one-hour signed proposal has its own
-deadline.
+remote announcements expire. `AnnouncementTiming` takes the requested wire
+lifetime and the local sign/send deadline from one clock observation. The
+retained recipient key bounds both. Historical refresh derives the key
+identifier from the authenticated announcement. The one-hour signed proposal
+has its own deadline.
 Native signing and sending also honor both parent announcements' deadlines.
 The original local echo caps the next automatic retry wait at one minute.
 Expired proposals release their group slots after pending key work settles if
@@ -335,25 +339,31 @@ retrieval, fsync or durability; those remain external ports.
 
 A native client owner maps each original native epoch to the matching Source,
 feeds `on_notification`, drains `advance` while `has_work`, and handles work
-from `take_work`. Explicit bounded caller `SensitiveBuffer` scratch handles
-private/secret opening. The signer decodes Work::Sign.body and uses the actual
-IDENTITY/PILS owner and Messenger encoding; `complete_signature` verifies its exact
-original result again. The native owner decodes an Encoding::Ipc work frame
-and submits its original Request; Encoding::PeerMessage is an official raw signed
-peer frame for the peer transport. Deadline expiry requires physical
-source stop. Queued SEND never counts as delivery or successful membership.
+from `take_work`. Core encodes the body, including sealed PRIVATE and SECRET,
+in the final frame and retains it while signing. The signer receives the
+original binding, authorized public key, and message digest in `Work::Sign`.
+Use the official Messenger signature purpose and return only the tagged
+signature to `complete_signature`. Core verifies it and fills the signature
+field in place. The caller supplies bounded `SensitiveBuffer` scratch for
+opening PRIVATE and SECRET. The native IPC client takes ownership of
+`Encoding::Ipc` work bytes; the peer transport carries `Encoding::PeerMessage`
+as a raw signed peer message. Deadline expiry requires physical source stop.
+Queued SEND does not confirm delivery or membership.
 
-With caller-owned service buffers, use `take_work_into(room, &slot)` for general
-work or `take_service_signing_work_into(room, &slot)` for signing drafts. A busy
-or short `ByteSlot` leaves the job prepared. Dropping the returned byte owner
-erases the slot and makes it reusable. Sign the original draft, then submit
-the result with `complete_signature_from(binding, frame.expose(), padding, now)`.
-If the work pool cannot accept the signed result, keep the same frame and retry
-while the binding is live; the job stays taken. For a local service signer,
-`service_commit_signature(binding, now)` moves the prepared frame into history.
-If history is full, the job stays prepared with the original frame and charge.
-Retry the commit with the same binding before its deadline. See the
-[fixed-buffer signing example](tests/fixed_work.rs).
+Use `on_notification_frame` to offer a complete IPC allocation to Core.
+An admitted RECEIVE can keep the signed message in that allocation and charges
+the full capacity. Core keeps a compact copy when the backing is disproportionate
+to the message or exceeds the available budget. A capacity refusal leaves the
+notification intact; a duplicate does not take its storage.
+
+With caller-owned service buffers, use `take_service_signing_work(room)` for
+signing metadata or `take_work_into(room, &slot)` to take a prepared wire frame.
+A busy or short `ByteSlot` leaves wire work prepared; dropping the returned
+owner erases its slot. A full event queue leaves the signing draft taken;
+retry with the same signature before the original deadline. For a local
+service signer, `service_commit_signature(binding, now)` moves the prepared
+frame into history. If history is full, the job stays prepared with its
+original frame and charge. See the [fixed-buffer signing example](tests/fixed_work.rs).
 
 The official high-level close sequence is signed LEAVE whole-write, then a
 separate CLOSE; an outer owner composes `prepare_leave`, its Written fact,
@@ -362,11 +372,3 @@ changes, physical CADET/PILS/routing, daemon request/notification backpressure,
 NAMESTORE record jobs, owned history commit/recovery, application callbacks
 and frontend/REST delivery. Host adapters and service processes own these ports;
 this crate supplies the pure state boundary.
-
-## Testing
-
-Pure structural models use public mock buffers and supplied source facts. They
-exercise state transitions without establishing signature, AEAD, native storage
-or peer interoperability. Use the relevant [test profiles](../../tests/README.md)
-for those boundaries.
-

@@ -55,11 +55,11 @@ is retained with its original failing comparison.
 
 Marker-only `%2B` is a stable mandatory term with zero payload bytes. Official
 `GNUNET_FS_uri_ksk_create_from_args` emits it for the nonempty arguments `+` and
-`"+"`; C parse/format retains the mandatory flag and term count. Rust parses and
-encodes this artifact and permits `Keyword::new(b"", true)` to express it without
-copying the C command-line constructor API. The original candidate incorrectly
-rejected this term; its failing generator comparison remains separate historical
-evidence. `Keyword::is_empty` describes payload bytes, not the URI's term count.
+`"+"`; C and Rust retain the mandatory flag and term count. `Keyword::is_empty`
+describes label bytes, not the URI's term count. The literal term constructor
+also accepts C lookup labels that cannot round-trip through KSK. To avoid
+changing the lookup key or mandatory flag, canonical encoding refuses a term
+with quotes or an optional term that is empty or begins with `+`.
 
 Malformed or truncated percent escapes must have two hexadecimal digits. The C
 scanner's under-specified reads and unsafe quoted-separator counting are not

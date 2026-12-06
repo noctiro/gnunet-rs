@@ -1,8 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* Actual official-C public-API singleton780/783 -> encrypt ->781/782 caller.
- * No service startup, private Share input, replacement codec or FAIR claim.
- * Reference: 14698f19848af867f48a04521e274abd55972075.
- */
+/* Generate a singleton share, encrypt, and decrypt using the official C API. */
 #include <errno.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -365,6 +362,7 @@ run (void *cls, char *const *args, const char *filename,
 {
   struct GNUNET_HashCode session_id;
   const uint64_t now = GNUNET_TIME_absolute_get ().abs_value_us;
+  bool explicit_peer;
   char line[128];
   (void) cls;
   (void) filename;
@@ -372,9 +370,8 @@ run (void *cls, char *const *args, const char *filename,
   GNUNET_SCHEDULER_add_shutdown (&cleanup, NULL);
   scheduler_ready = 1;
   if ((NULL == args[0]) || (NULL == args[1]) || (NULL == args[2])
-      || (NULL != args[3]) || (52 != strlen (args[0]))
-      || (GNUNET_OK != GNUNET_CRYPTO_eddsa_public_key_from_string (
-            args[0], strlen (args[0]), &app.expected_peer.public_key))
+      || (NULL != args[3])
+      || (0 != strcmp (args[0], "empty") && 0 != strcmp (args[0], "explicit"))
       || (! parse_time (args[1], &app.start.abs_value_us))
       || (! parse_time (args[2], &app.deadline.abs_value_us))
       || (app.start.abs_value_us >= app.deadline.abs_value_us)
@@ -384,8 +381,14 @@ run (void *cls, char *const *args, const char *filename,
     finish (false, "invalid-original-intent");
     return;
   }
-  (void) snprintf (line, sizeof(line), "OPEN singleton peer=%s",
-                   GNUNET_i2s_full (&app.expected_peer));
+  if (GNUNET_OK != GNUNET_CRYPTO_get_peer_identity (cfg, &app.expected_peer))
+  {
+    finish (false, "configured-identity-unavailable");
+    return;
+  }
+  explicit_peer = 0 == strcmp (args[0], "explicit");
+  (void) snprintf (line, sizeof(line), "OPEN singleton roster=%s peer=%s",
+                   args[0], GNUNET_i2s_full (&app.expected_peer));
   event (line);
   if (! admit ())
     return;
@@ -394,7 +397,8 @@ run (void *cls, char *const *args, const char *filename,
   if (! admit ())
     return;
   app.session = GNUNET_SECRETSHARING_create_session (
-    cfg, 0, NULL, &session_id, app.start, app.deadline, 1, &secret_ready, NULL);
+    cfg, explicit_peer ? 1 : 0, explicit_peer ? &app.expected_peer : NULL,
+    &session_id, app.start, app.deadline, 1, &secret_ready, NULL);
   if (NULL == app.session)
     finish (false, "generate-open-failed");
 }
@@ -416,7 +420,7 @@ main (int argc, char **argv)
       || (0 != strcmp (argv[3], "-L")) || (0 != strcmp (argv[4], "ERROR")))
   {
     fprintf (stderr,
-             "usage: %s -c CONFIG -L ERROR LOCAL_PID52 START_US DEADLINE_US\n", argv[0]);
+             "usage: %s -c CONFIG -L ERROR empty|explicit START_US DEADLINE_US\n", argv[0]);
     return 2;
   }
   if (! arm_watchdog ())

@@ -1,9 +1,4 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert socket progress and wake ownership after fallible setup"
-)]
-
-use super::ready::ReadyClients;
+use super::ClientLink;
 use crate::{
     Error, Host, Identity, Limits, ServiceOptions,
     test_support::pair,
@@ -51,8 +46,14 @@ fn disconnected_host<'a>(
 }
 
 fn turn(host: &mut Host<'_>) -> bool {
-    host.applications.ready().begin();
     host.poll_clients(&mut Context::from_waker(Waker::noop()))
+}
+
+fn link<'a>(host: &'a Host<'_>, id: u64) -> Option<&'a ClientLink> {
+    host.clients
+        .rows()
+        .iter()
+        .find_map(|(_, client)| (client.id == id).then_some(client))
 }
 
 fn init(options: u32) -> Request<'static> {
@@ -62,38 +63,38 @@ fn init(options: u32) -> Request<'static> {
     }
 }
 
-#[test]
-fn ready_ids_are_ordered_once_per_turn_and_stale_wakes_are_ignored() -> Test {
-    let ready = ReadyClients::default();
-    let third = ready.register(3, 3)?;
-    let first = ready.register(1, 3)?;
-    let second = ready.register(2, 3)?;
-    let stale_waker = first.waker();
-    ready.begin();
-    assert_eq!(
-        [ready.next(), ready.next(), ready.next()],
-        [Some(1), Some(2), Some(3)]
-    );
-    assert!(!ready.finish(Waker::noop()));
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn application_retirement_holds_its_connection_slot_until_native_close() -> Test {
+    use gnunet_service_runtime::connection::Connection;
+    use tokio::net::UnixStream;
 
-    third.schedule();
-    first.schedule();
-    first.schedule();
-    ready.begin();
-    assert_eq!(ready.next(), Some(1));
-    first.schedule();
-    second.schedule();
-    assert_eq!(
-        [ready.next(), ready.next(), ready.next()],
-        [Some(2), Some(3), None]
-    );
-    assert!(ready.finish(Waker::noop()));
+    let identity = Identity::from_seed([10; 32]);
+    let mut host = disconnected_host(
+        &identity,
+        Limits {
+            max_clients: 1,
+            ..Limits::default()
+        },
+    )?;
+    let (first, _first_socket) = UnixStream::pair()?;
+    let first = host.attach_client(Connection::from_unix(first))?;
+    assert!(!turn(&mut host));
 
-    drop(first);
-    stale_waker.wake();
-    ready.begin();
-    assert_eq!(ready.next(), None);
-    assert!(!ready.finish(Waker::noop()));
+    host.applications.remove(first);
+    let (refused, _refused_socket) = UnixStream::pair()?;
+    assert!(matches!(
+        host.attach_client(Connection::from_unix(refused)),
+        Err(crate::HostError::Protocol(Error::Capacity))
+    ));
+
+    assert!(turn(&mut host));
+    assert!(link(&host, first).is_none());
+    let (replacement, _replacement_socket) = UnixStream::pair()?;
+    let replacement = host.attach_client(Connection::from_unix(replacement))?;
+    assert!(replacement > first);
+    assert!(!turn(&mut host));
+    assert_eq!(link(&host, replacement).ok_or(Error::NotReady)?.polls, 1);
     Ok(())
 }
 
@@ -106,10 +107,10 @@ async fn output_and_retirement_schedule_only_the_recipient() -> Test {
     let idle = host.attach_client(idle)?;
     let receiving = host.attach_client(receiving)?;
     assert!(!turn(&mut host));
-    assert_eq!(host.clients[&idle].polls, 1);
-    assert_eq!(host.clients[&receiving].polls, 1);
+    assert_eq!(link(&host, idle).ok_or(Error::NotReady)?.polls, 1);
+    assert_eq!(link(&host, receiving).ok_or(Error::NotReady)?.polls, 1);
     assert!(!turn(&mut host));
-    assert_eq!(host.clients[&receiving].polls, 1);
+    assert_eq!(link(&host, receiving).ok_or(Error::NotReady)?.polls, 1);
 
     command(&mut host.applications, receiving, init(FULL_INBOUND))?;
     let reply = alongside(&mut host, async { Ok(frame(&mut stream).await?) }).await?;
@@ -126,7 +127,7 @@ async fn output_and_retirement_schedule_only_the_recipient() -> Test {
     assert!(matches!(Response::decode(&traffic, ClassOrder::Little)?,
         Response::Traffic { peer: REMOTE, traffic: Traffic::Full(body), .. } if body == MESSAGE));
     assert!(!turn(&mut host));
-    assert_eq!(host.clients[&idle].polls, 1);
+    assert_eq!(link(&host, idle).ok_or(Error::NotReady)?.polls, 1);
 
     // The full notification cannot fit in a wire frame, so there is only a
     // retirement to deliver. The recipient has no pending socket I/O.
@@ -138,9 +139,9 @@ async fn output_and_retirement_schedule_only_the_recipient() -> Test {
         MessageSequence::decode(&oversized)?,
     );
     assert!(turn(&mut host));
-    assert!(!host.clients.contains_key(&receiving));
+    assert!(link(&host, receiving).is_none());
     assert_eq!(host.report().closed, 1);
-    assert_eq!(host.clients[&idle].polls, 1);
+    assert_eq!(link(&host, idle).ok_or(Error::NotReady)?.polls, 1);
     Ok(())
 }
 
@@ -192,7 +193,7 @@ async fn native_read_wakes_the_repolled_drive_without_revisiting_the_idle_link()
         .await?;
         assert_eq!(old.0.load(Ordering::Relaxed), 0);
     }
-    assert_eq!(host.clients[&id].polls, 1);
+    assert_eq!(link(&host, id).ok_or(Error::NotReady)?.polls, 1);
     let reply = alongside(&mut host, async { Ok(frame(&mut stream).await?) }).await?;
     assert!(matches!(
         Response::decode(&reply, ClassOrder::Little)?,
@@ -251,7 +252,7 @@ async fn retained_send_resumes_after_capacity_or_peer_changes_without_more_input
                 if let Poll::Ready(result) = host.poll(cx, &[], &mut |_| {}) {
                     return Poll::Ready(result);
                 }
-                if host.clients[&id].link.frame().is_some() {
+                if link(&host, id).is_some_and(|client| client.link.frame().is_some()) {
                     Poll::Ready(Ok(()))
                 } else {
                     Poll::Pending
@@ -259,7 +260,10 @@ async fn retained_send_resumes_after_capacity_or_peer_changes_without_more_input
             }),
         )
         .await??;
-        assert_eq!(host.clients[&id].link.frame(), Some(&wire[..used]));
+        assert_eq!(
+            link(&host, id).and_then(|client| client.link.frame()),
+            Some(&wire[..used])
+        );
         assert!(!turn(&mut host));
         assert_eq!(host.report().requests, 0);
         match release {
@@ -272,7 +276,13 @@ async fn retained_send_resumes_after_capacity_or_peer_changes_without_more_input
             Release::Disconnect => host.applications.remove_peer(REMOTE),
         }
         assert!(turn(&mut host));
-        assert!(host.clients[&id].link.frame().is_none());
+        assert!(
+            link(&host, id)
+                .ok_or(Error::NotReady)?
+                .link
+                .frame()
+                .is_none()
+        );
         assert_eq!(host.report().requests, 1);
         let next = host
             .applications

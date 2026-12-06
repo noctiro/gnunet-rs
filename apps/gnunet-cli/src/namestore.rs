@@ -1,5 +1,6 @@
 //! NAMESTORE commands with opaque IDENTITY lookup and original bounded MQs.
 mod orphans;
+mod record_text;
 mod recordline;
 mod standalone;
 mod zonefile;

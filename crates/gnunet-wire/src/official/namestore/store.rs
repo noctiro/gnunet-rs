@@ -192,10 +192,6 @@ mod tests {
     use gnunet_gnsrecord::{RecordFlags, RecordType};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions compare complete frames and untouched buffers."
-    )]
     fn prepared_store_matches_preencoded_wire() -> Result<(), Error> {
         let mut mock = [0x42; KEY_LEN];
         mock[..4].copy_from_slice(&KeyType::Eddsa.value().to_be_bytes());

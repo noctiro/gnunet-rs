@@ -24,29 +24,50 @@ pub(crate) struct FragmentSend {
 pub(crate) enum Traffic {
     Payload,
     Control,
-    DvPayload,
+    ValidationResponse,
+    RoutedValidationResponse(u64),
+    AddressChallenge(u64),
+    Flow,
+    DvPayload(u64),
     /// Carried DV control traffic still uses ordinary fragmentation and capacity.
-    DvFlowExempt,
+    DvFlowExempt(u64),
 }
 
 impl Traffic {
+    pub(crate) const fn route(self) -> Option<u64> {
+        match self {
+            Self::RoutedValidationResponse(route)
+            | Self::AddressChallenge(route)
+            | Self::DvPayload(route)
+            | Self::DvFlowExempt(route) => Some(route),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn is_control(self) -> bool {
-        matches!(self, Self::Control)
+        matches!(self, Self::Control | Self::AddressChallenge(_) | Self::Flow)
+            || self.is_validation_response()
+    }
+
+    pub(crate) const fn is_validation_response(self) -> bool {
+        matches!(
+            self,
+            Self::ValidationResponse | Self::RoutedValidationResponse(_)
+        )
     }
 
     pub(crate) const fn is_transfer(self) -> bool {
-        matches!(self, Self::DvPayload | Self::DvFlowExempt)
+        matches!(self, Self::DvPayload(_) | Self::DvFlowExempt(_))
     }
 
     pub(crate) const fn bypasses_flow(self) -> bool {
-        matches!(self, Self::Control | Self::DvFlowExempt)
+        self.is_control() || matches!(self, Self::DvFlowExempt(_))
     }
 }
 
 /// The immutable original belongs to the local submitter until explicit retirement.
 pub(crate) struct Job {
     pub(crate) id: u64,
-    pub(crate) route: Option<u64>,
     // Peer rows keep the same slot for the life of this Engine.
     pub(crate) peer_slot: usize,
     pub(crate) message: Payload,

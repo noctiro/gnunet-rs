@@ -1,7 +1,7 @@
 //! Direct DNS-body reply encoding; all size refusals precede output mutation.
 use super::{Family, ReplyTuple, helper};
 use gnunet_types::Error;
-use gnunet_vpn::packet::{self, UDP};
+use gnunet_wire::ip::{self as packet, UDP, UDP_HEADER_LEN};
 use gnunet_wire::official::{MessageHeader, message_type};
 
 /// Actual framing accepted by the selected original native or helper source.
@@ -28,7 +28,9 @@ impl ReplyTuple {
     /// Refuses overflow, IP/UDP length overflow and a complete helper frame
     /// exceeding 65535 bytes. The DNS engine's IPC bound is independent.
     pub fn encoded_len(&self, dns_bytes: usize, framing: Framing) -> Result<usize, Error> {
-        let udp = dns_bytes.checked_add(8).ok_or(Error::Overflow)?;
+        let udp = dns_bytes
+            .checked_add(UDP_HEADER_LEN)
+            .ok_or(Error::Overflow)?;
         if udp > usize::from(u16::MAX) {
             return Err(Error::TooLarge);
         }
@@ -65,7 +67,7 @@ impl ReplyTuple {
             )?),
         };
         let prefix = framing.prefix();
-        let mut udp = [0; 8];
+        let mut udp = [0; UDP_HEADER_LEN];
         udp[..2].copy_from_slice(&self.destination_port.to_be_bytes());
         udp[2..4].copy_from_slice(&self.source_port.to_be_bytes());
         // The checked tuple fixes equal families and UDP skeleton/lengths;

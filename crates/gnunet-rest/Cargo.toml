@@ -11,7 +11,7 @@ oidc = ["dep:gnunet-reclaim", "dep:gnunet-crypto", "dep:zeroize"]
 
 [dependencies]
 gnunet-reclaim = { workspace = true, optional = true }
-gnunet-crypto = { workspace = true, optional = true }
+gnunet-crypto = { workspace = true, features = ["zone-keys"], optional = true }
 zeroize = { workspace = true, optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

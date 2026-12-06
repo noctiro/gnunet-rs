@@ -1,12 +1,12 @@
 //! Engine-issued queue fixtures without native sockets or Actor IO.
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
     ClientId, Engine, Output, PeerId, Signer, Times,
     communicator::SEND_PREFIX_LEN,
     dv_bridge::DirectQueue,
     p2p::{Challenge, Validation},
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::communicator::{Characteristics, Queue, Request};
 
 pub(super) const LOCAL: PeerId = PeerId([1; 32]);

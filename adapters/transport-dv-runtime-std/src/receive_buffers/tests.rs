@@ -1,8 +1,9 @@
 use super::*;
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_session_crypto::exchange::EcdheSecret;
 use gnunet_transport::PeerId;
 use gnunet_transport_dv_crypto::{Instance, RecipientKey, cache, replay};
+use gnunet_types::Entropy;
 
 struct TestEntropy(u8);
 
@@ -17,10 +18,6 @@ impl Entropy for TestEntropy {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "verify the original allocation, byte charge and slot lifetime"
-)]
 fn owned_open_keeps_the_ingress_charge_until_the_original_receipt_ends() -> Result<(), Error> {
     const MESSAGE: [u8; HEADER_LEN] = [0, 4, 0, 0];
     const FRAME_BYTES: usize = OVERHEAD + MESSAGE.len();

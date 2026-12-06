@@ -62,8 +62,12 @@ impl<'a> Name<'a> {
         Ok(name)
     }
 
-    /// Borrow the first uncompressed DNS name and remaining field bytes.
-    pub(crate) fn uncompressed_prefix(wire: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
+    /// Borrow one uncompressed DNS name from the start of a field and return the remainder.
+    ///
+    /// # Errors
+    /// Rejects truncated names, invalid label lengths (including compression pointers),
+    /// and names that exceed the DNS wire limit.
+    pub fn uncompressed_prefix(wire: &'a [u8]) -> Result<(Self, &'a [u8]), Error> {
         let mut pos = 0;
         loop {
             let length = usize::from(*wire.get(pos).ok_or(Error::Truncated)?);
@@ -152,7 +156,7 @@ impl<'a> Name<'a> {
         let mut wire = [0; MAX_WIRE_NAME_LENGTH];
         let mut pos: usize = 0;
         if !input.is_empty() && input != b"." {
-            let input = input.strip_suffix(b".").unwrap_or(input);
+            let input = input.trim_suffix(b".");
             for label in input.split(|b| *b == b'.') {
                 if label.is_empty() {
                     if native {

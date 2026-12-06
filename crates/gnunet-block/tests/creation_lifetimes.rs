@@ -11,7 +11,7 @@ fn cargo(root: &Path, operation: &str, locked: bool) -> Result<Output, Box<dyn E
     command
         .args([operation, "--manifest-path"])
         .arg(root.join("Cargo.toml"))
-        .args(["--offline", "-j2", "--target-dir"])
+        .args(["--offline", "-j1", "--target-dir"])
         .arg(root.join("target"));
     if locked {
         command.arg("--locked");
@@ -19,10 +19,6 @@ fn cargo(root: &Path, operation: &str, locked: bool) -> Result<Output, Box<dyn E
     Ok(command.output()?)
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Compiler status and diagnostic assertions accompany fallible private fixture construction"
-)]
 fn borrowed_creation_retains_two_distinct_tags_and_rejects_each_early_owner_drop()
 -> Result<(), Box<dyn Error>> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -43,7 +39,7 @@ fn borrowed_creation_retains_two_distinct_tags_and_rejects_each_early_owner_drop
     fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname=\"block-borrow-lifetime\"\nversion=\"0.0.0\"\nedition=\"2024\"\n[workspace]\n[dependencies]\ngnunet-block={{path=\"{escaped}\"}}\n"
+            "[package]\nname=\"block-borrow-lifetime\"\nversion=\"0.0.0\"\nedition=\"2024\"\n[workspace]\n[dependencies]\ngnunet-block={{path=\"{escaped}\",features=[\"plugins\"]}}\n"
         ),
     )?;
     let fixture = include_str!("ui/borrowed.rs").replace(

@@ -1,8 +1,8 @@
 use crate::{Cause, display, settings::Settings};
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
 use gnunet_namecache_client_host::{
-    Cancellation, Client, Completion, Kind, LocalReason, LossCause, Operation, Outcome, Progress,
-    Submission,
+    Cancellation, Client, Completion, Error as ClientError, Kind, LocalReason, LossCause,
+    Operation, Outcome, Progress, Submission,
 };
 use gnunet_program_host::{program::Prepared, reporting::Reporter, shared_clock::SharedClock};
 use gnunet_resolver_broker::{BrokerError, Driver};
@@ -13,13 +13,13 @@ use std::{
     fmt,
     future::{Future, poll_fn},
     io,
-    pin::Pin,
+    pin::pin,
     rc::Rc,
     sync::Arc,
     task::Poll,
     time::Duration,
 };
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 
 #[derive(Debug)]
 pub(super) struct ProgramFailure {
@@ -47,7 +47,7 @@ impl std::error::Error for ProgramFailure {
 #[derive(Debug)]
 struct Failure {
     original: Option<Cause>,
-    cancel: Option<gnunet_namecache_client_host::Error>,
+    cancel: Option<ClientError>,
     drain: Option<Cause>,
     resolver: Option<BrokerError>,
     output: Option<io::Error>,
@@ -264,8 +264,7 @@ async fn run(
     parent: Option<ParentControl>,
 ) -> Result<Report, Cause> {
     let instance = gnunet_namecache_client_host::Instance::new();
-    let mut client = None;
-    let mut operation = None;
+    let mut exchange = None;
     let mut report = Report::default();
     let mut output = display::Output::new(io::stdout());
     let original: Result<(), Cause> = async {
@@ -296,7 +295,7 @@ async fn run(
         if stop.get() || reporter.failed() || Instant::now() >= hard {
             return Err("NAMECACHE stopped or original deadline elapsed before admission".into());
         }
-        client = Some(Client::new(
+        let client = Client::new(
             &instance,
             source,
             gnunet_namecache_client_host::Limits {
@@ -306,38 +305,12 @@ async fn run(
                 reconnect: false,
                 ..Default::default()
             },
-        )?);
-        let active = client.as_mut().ok_or("NAMECACHE client missing")?;
-        let token = if settings.delete {
-            active.delete(&query, until)?
-        } else {
-            active.lookup(&query, until)?
-        };
-        operation = Some(token);
-        report.operation = Some(token.diagnostic());
-        report.rid = Some(active.request_id(token)?);
-        let complete = wait(
-            active,
-            &mut resolver,
-            &mut signals,
-            &reporter,
-            &stop,
-            token,
-            hard,
-            &mut report,
-        )
-        .await?;
-        report.result = Some(receipt(&complete));
-        // The callback is real and the original request has left the client.
-        // Close its physical MQ before bounded CPU interpretation or potentially
-        // blocking stdout; neither operation needs an idle native connection.
-        report.physical_close = active.close().map(|loss| {
-            (
-                loss.epoch.map(|epoch| epoch.diagnostic()),
-                loss.operations,
-                loss.exposed,
-            )
-        });
+        )?;
+        let complete = exchange
+            .insert(Exchange::new(client, Deadline { hard, until }))
+            .submit(&query, settings.delete, &mut report)?
+            .wait(&mut resolver, &mut signals, &reporter, &stop, &mut report)
+            .await?;
         match complete.outcome {
             Outcome::Lookup(None) if !settings.delete => {
                 display::missing(&mut output, label.as_str())?
@@ -378,64 +351,13 @@ async fn run(
         Ok(())
     }
     .await;
-    let mut cancel = None;
-    let mut drain = None;
-    if let Some(client) = &mut client {
-        if report.result.is_none()
-            && let Some(operation) = operation
-        {
-            match client.cancel(operation) {
-                Ok(cancellation) => report.cancellation = Some(cancellation),
-                Err(error) => cancel = Some(error),
-            }
-        }
-        if let Some(loss) = client.close() {
-            report.physical_close = Some((
-                loss.epoch.map(|epoch| epoch.diagnostic()),
-                loss.operations,
-                loss.exposed,
-            ));
-        }
-        // close() has already physically retired the original MQ, even with a
-        // failed clock. These remaining polls consume its bounded local records;
-        // they do not send a suffix or infer the remote mutation outcome.
-        let hard = Instant::now().checked_add(Duration::from_secs(5));
-        if let Some(hard) = hard {
-            let mut timer = Box::pin(tokio::time::sleep_until(hard));
-            loop {
-                let event = poll_fn(|cx| {
-                    if timer.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(Err(
-                            "closed NAMECACHE completion-drain hard elapsed".into()
-                        ));
-                    }
-                    client
-                        .poll(cx, None)
-                        .map_err(|error| Box::new(error) as Cause)
-                })
-                .await;
-                match event {
-                    Ok(Progress::Closed) => break,
-                    Ok(Progress::Completed(completion)) if report.retired.is_none() => {
-                        report.retired = Some(receipt(&completion))
-                    }
-                    Ok(_) => {
-                        drain = Some("unexpected closed NAMECACHE completion observation".into());
-                        break;
-                    }
-                    Err(error) => {
-                        drain = Some(error);
-                        break;
-                    }
-                }
-            }
-        } else {
-            drain = Some("NAMECACHE completion-drain native deadline overflow".into());
-        }
-    }
+    let Retirement { cancel, drain } = match exchange.as_mut() {
+        Some(exchange) => exchange.retire(&mut report).await,
+        None => Retirement::default(),
+    };
     // Preserve actual Resolver errors independently. No new lookup is admitted
     // after NAMECACHE close, and Drop still physically closes a refused driver.
-    drop(client);
+    drop(exchange);
     report.resolver_io = resolver.take_io_error();
     report.resolver_connect = resolver.take_connect_error();
     let resolver_error = resolver.disconnect().err();
@@ -462,109 +384,231 @@ async fn run(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "One original operation and its caller-owned native, signal, Resolver and report lifetimes"
-)]
-async fn wait<'id>(
-    client: &mut Client<'id>,
-    resolver: &mut Driver<8, 1024>,
-    signals: &mut StopSignals,
-    reporter: &Reporter,
-    stop: &Cell<bool>,
-    original: Operation<'id>,
+struct Deadline {
     hard: Instant,
-    report: &mut Report,
-) -> Result<Completion<'id>, Cause> {
-    let mut alarm: Pin<Box<Sleep>> = Box::pin(tokio::time::sleep_until(hard));
-    let mut resolver_first = false;
-    loop {
-        let event = poll_fn(|cx| {
-            reporter.register(cx);
-            // Original native targets win over canonical Resolver/clock waits.
-            if let Some(event) = client.poll_native_guard(cx) {
-                return Poll::Ready(Ok(Some(event)));
+    until: u64,
+}
+
+enum Phase<'id> {
+    Unsubmitted,
+    Pending(Operation<'id>),
+    Completed,
+    Closed,
+}
+
+struct Exchange<'id> {
+    client: Client<'id>,
+    deadline: Deadline,
+    phase: Phase<'id>,
+}
+
+#[derive(Default)]
+struct Retirement {
+    cancel: Option<ClientError>,
+    drain: Option<Cause>,
+}
+
+impl<'id> Exchange<'id> {
+    fn new(client: Client<'id>, deadline: Deadline) -> Self {
+        Self {
+            client,
+            deadline,
+            phase: Phase::Unsubmitted,
+        }
+    }
+
+    fn submit(
+        &mut self,
+        query: &[u8; 64],
+        delete: bool,
+        report: &mut Report,
+    ) -> Result<Pending<'_, 'id>, Cause> {
+        if !matches!(self.phase, Phase::Unsubmitted) {
+            return Err("NAMECACHE exchange already submitted".into());
+        }
+        let operation = if delete {
+            self.client.delete(query, self.deadline.until)?
+        } else {
+            self.client.lookup(query, self.deadline.until)?
+        };
+        // Keep cancellation authority even if obtaining the wire RID fails.
+        self.phase = Phase::Pending(operation);
+        report.operation = Some(operation.diagnostic());
+        report.rid = Some(self.client.request_id(operation)?);
+        Ok(Pending {
+            exchange: self,
+            operation,
+        })
+    }
+
+    fn close_wire(&mut self, report: &mut Report) {
+        if let Some(loss) = self.client.close() {
+            report.physical_close = Some((
+                loss.epoch.map(|epoch| epoch.diagnostic()),
+                loss.operations,
+                loss.exposed,
+            ));
+        }
+    }
+
+    async fn retire(&mut self, report: &mut Report) -> Retirement {
+        let mut retirement = Retirement::default();
+        if let Phase::Pending(operation) = std::mem::replace(&mut self.phase, Phase::Closed) {
+            match self.client.cancel(operation) {
+                Ok(cancellation) => report.cancellation = Some(cancellation),
+                Err(error) => retirement.cancel = Some(error),
             }
-            if alarm.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(
-                    "original NAMECACHE operation native deadline elapsed".into()
-                ));
+        }
+        self.close_wire(report);
+        retirement.drain = self.drain(report).await.err();
+        retirement
+    }
+
+    async fn drain(&mut self, report: &mut Report) -> Result<(), Cause> {
+        // The socket is already closed, including when the shared clock fails.
+        // Poll only the local retained observations from that original owner.
+        let hard = Instant::now()
+            .checked_add(Duration::from_secs(5))
+            .ok_or("NAMECACHE completion-drain native deadline overflow")?;
+        let mut timer = pin!(tokio::time::sleep_until(hard));
+        loop {
+            let event = poll_fn(|cx| {
+                if timer.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(
+                        "closed NAMECACHE completion-drain hard elapsed".into()
+                    ));
+                }
+                self.client
+                    .poll(cx, None)
+                    .map_err(|error| Box::new(error) as Cause)
+            })
+            .await?;
+            match event {
+                Progress::Closed => return Ok(()),
+                Progress::Completed(completion) if report.retired.is_none() => {
+                    report.retired = Some(receipt(&completion));
+                }
+                _ => return Err("unexpected closed NAMECACHE completion observation".into()),
             }
-            if stop.get() || reporter.failed() {
-                return Poll::Ready(Err("NAMECACHE original task stopped".into()));
-            }
-            if let Poll::Ready(result) = signals.poll_stop(cx) {
-                result?;
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "NAMECACHE interrupted",
-                )
-                .into()));
-            }
-            resolver_first = !resolver_first;
-            for native in [!resolver_first, resolver_first] {
-                if native {
-                    if let Poll::Ready(result) = client.poll(cx, None) {
-                        return Poll::Ready(
-                            result.map(Some).map_err(|error| Box::new(error) as Cause),
-                        );
-                    }
-                } else {
-                    let progress = resolver.drive_waiting(None, |event| {
-                        reporter.debug("namecache.resolver.activity", format_args!("{event:?}"))
-                    });
-                    match std::pin::pin!(progress).as_mut().poll(cx) {
-                        Poll::Ready(Ok(_)) => return Poll::Ready(Ok(None)),
-                        Poll::Ready(Err(error)) => {
-                            return Poll::Ready(Err(Box::new(error) as Cause));
+        }
+    }
+}
+
+// Only successful submission creates this loan of the original exchange.
+struct Pending<'a, 'id> {
+    exchange: &'a mut Exchange<'id>,
+    operation: Operation<'id>,
+}
+
+impl<'id> Pending<'_, 'id> {
+    async fn wait(
+        self,
+        resolver: &mut Driver<8, 1024>,
+        signals: &mut StopSignals,
+        reporter: &Reporter,
+        stop: &Cell<bool>,
+        report: &mut Report,
+    ) -> Result<Completion<'id>, Cause> {
+        let Self {
+            exchange,
+            operation: original,
+        } = self;
+        let mut alarm = pin!(tokio::time::sleep_until(exchange.deadline.hard));
+        let mut resolver_first = false;
+        loop {
+            let event = poll_fn(|cx| {
+                reporter.register(cx);
+                // Original native targets win over canonical Resolver/clock waits.
+                if let Some(event) = exchange.client.poll_native_guard(cx) {
+                    return Poll::Ready(Ok(Some(event)));
+                }
+                if alarm.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(
+                        "original NAMECACHE operation native deadline elapsed".into(),
+                    ));
+                }
+                if stop.get() || reporter.failed() {
+                    return Poll::Ready(Err("NAMECACHE original task stopped".into()));
+                }
+                if let Poll::Ready(result) = signals.poll_stop(cx) {
+                    result?;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "NAMECACHE interrupted",
+                    )
+                    .into()));
+                }
+                resolver_first = !resolver_first;
+                for native in [!resolver_first, resolver_first] {
+                    if native {
+                        if let Poll::Ready(result) = exchange.client.poll(cx, None) {
+                            return Poll::Ready(
+                                result.map(Some).map_err(|error| Box::new(error) as Cause),
+                            );
                         }
-                        Poll::Pending => {}
-                    }
-                    if reporter.failed() {
-                        return Poll::Ready(Err("selected NAMECACHE Logger failed".into()));
+                    } else {
+                        let progress = resolver.drive_waiting(None, |event| {
+                            reporter.debug("namecache.resolver.activity", format_args!("{event:?}"))
+                        });
+                        match pin!(progress).as_mut().poll(cx) {
+                            Poll::Ready(Ok(_)) => return Poll::Ready(Ok(None)),
+                            Poll::Ready(Err(error)) => {
+                                return Poll::Ready(Err(Box::new(error) as Cause));
+                            }
+                            Poll::Pending => {}
+                        }
+                        if reporter.failed() {
+                            return Poll::Ready(Err("selected NAMECACHE Logger failed".into()));
+                        }
                     }
                 }
+                Poll::Pending
+            })
+            .await?;
+            match event {
+                Some(Progress::Completed(completion)) if completion.operation == original => {
+                    report.result = Some(receipt(&completion));
+                    // Retire the physical MQ before record interpretation or stdout.
+                    exchange.phase = Phase::Completed;
+                    exchange.close_wire(report);
+                    return Ok(completion);
+                }
+                Some(Progress::Queued { operation, .. }) if operation == original => {
+                    report.queued = true
+                }
+                Some(Progress::Written { operation, .. }) if operation == original => {
+                    report.written = true
+                }
+                Some(Progress::Lost { report, cause }) => {
+                    return Err(Box::new(SourceLost {
+                        epoch: report.epoch.map(|epoch| epoch.diagnostic()),
+                        operations: report.operations,
+                        exposed: report.exposed,
+                        cause,
+                    }));
+                }
+                Some(Progress::Unavailable(error)) => return Err(Box::new(error)),
+                Some(Progress::ConnectRetry { error, retry_after }) => reporter.debug(
+                    "namecache.connect.retry",
+                    format_args!("{error}; actual retry delay {retry_after:?}"),
+                ),
+                Some(
+                    Progress::Completed(_) | Progress::Queued { .. } | Progress::Written { .. },
+                ) => {
+                    return Err("foreign NAMECACHE operation observation".into());
+                }
+                Some(Progress::Closed) => {
+                    return Err("NAMECACHE closed without original completion".into());
+                }
+                Some(
+                    Progress::Connected(_)
+                    | Progress::Activity { .. }
+                    | Progress::Ignored { .. }
+                    | Progress::WaitDeadline,
+                )
+                | None => {}
             }
-            Poll::Pending
-        })
-        .await?;
-        match event {
-            Some(Progress::Completed(completion)) if completion.operation == original => {
-                return Ok(completion);
-            }
-            Some(Progress::Queued { operation, .. }) if operation == original => {
-                report.queued = true
-            }
-            Some(Progress::Written { operation, .. }) if operation == original => {
-                report.written = true
-            }
-            Some(Progress::Lost { report, cause }) => {
-                return Err(Box::new(SourceLost {
-                    epoch: report.epoch.map(|epoch| epoch.diagnostic()),
-                    operations: report.operations,
-                    exposed: report.exposed,
-                    cause,
-                }));
-            }
-            Some(Progress::Unavailable(error)) => return Err(Box::new(error)),
-            Some(Progress::ConnectRetry { error, retry_after }) => reporter.debug(
-                "namecache.connect.retry",
-                format_args!("{error}; actual retry delay {retry_after:?}"),
-            ),
-            Some(Progress::Completed(_) | Progress::Queued { .. } | Progress::Written { .. }) => {
-                return Err("foreign NAMECACHE operation observation".into());
-            }
-            Some(Progress::Closed) => {
-                return Err("NAMECACHE closed without original completion".into());
-            }
-            Some(
-                Progress::Connected(_)
-                | Progress::Activity { .. }
-                | Progress::Ignored { .. }
-                | Progress::WaitDeadline,
-            )
-            | None => {}
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
     }
 }

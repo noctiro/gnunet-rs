@@ -1,17 +1,12 @@
 //! Source clock owner deadlines, separate from native CLIENT socket retry.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite owned native local fixtures assert exact original GET and source task ordering"
-)]
-#[path = "../../ipc-unix/tests/support/clock_source.rs"]
-pub mod clock_source;
 use gnunet_client::{
     statistics::Selector,
     statistics_handle::{DestroyOutcome, GetFlow},
 };
 use gnunet_config::Configuration;
-use gnunet_ipc_unix::handle::{Event, Progress, StatisticsHandle};
 use gnunet_resolver_broker::{FamilyProfile, Limits, LiveConfiguration, broker};
+use gnunet_statistics_host::handle::{Event, Progress, StatisticsHandle};
+use gnunet_test_fixtures::clock;
 use gnunet_types::AbsoluteTime;
 use gnunet_wire::official::{MessageHeader, message_type};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,7 +66,7 @@ async fn alongside<'owner, F: Future>(
                     Poll::Pending
                 }
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(_)) => Poll::Ready(Err(gnunet_ipc_unix::IpcError::Closed)),
+                Poll::Ready(Ok(_)) => Poll::Ready(Err(gnunet_statistics_host::IpcError::Closed)),
             }
         }),
     )
@@ -92,7 +87,7 @@ async fn frame(socket: &mut LocalStream) -> io::Result<Vec<u8>> {
 #[test]
 fn configuration_refusal_owner_retry_obeys_shared_forward_revision_and_keeps_queued_get() -> Test {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-  let dir=Dir::new()?;let path=dir.0.join("statistics");let clock=Arc::new(clock_source::Adjustable::advancing(1_000_000,8)?);
+  let dir=Dir::new()?;let path=dir.0.join("statistics");let clock=Arc::new(clock::AdjustableClock::advancing(1_000_000,8)?);
   let(context,_driver)=broker::<4,64>(LiveConfiguration::new(cfg(b"resolver",&dir.0.join("unused"))?),Limits::default(),profile()?,clock.clone())?;
   let mut statistics_instance_1=gnunet_client::statistics_handle::Instance::new();
   let live=LiveConfiguration::new(Configuration::default());let mut host=Stats::from_live_config(&mut statistics_instance_1, live.clone(),context.resolution_context(),b"owner",Default::default())?.ok_or("disabled")?;
@@ -108,7 +103,7 @@ fn configuration_refusal_owner_retry_obeys_shared_forward_revision_and_keeps_que
 #[test]
 fn deferred_destruction_uses_original_shared_absolute_deadline_not_native_elapsed_time() -> Test {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-  let dir=Dir::new()?;let path=dir.0.join("statistics");let listener=LocalListener::bind(&path).await?;let clock=Arc::new(clock_source::Adjustable::frozen(1_000_000,8)?);
+  let dir=Dir::new()?;let path=dir.0.join("statistics");let listener=LocalListener::bind(&path).await?;let clock=Arc::new(clock::AdjustableClock::frozen(1_000_000,8)?);
   let(context,_driver)=broker::<4,64>(LiveConfiguration::new(cfg(b"resolver",&dir.0.join("unused"))?),Limits::default(),profile()?,clock.clone())?;
   let mut statistics_instance_2=gnunet_client::statistics_handle::Instance::new();
   let mut host=Stats::from_config(&mut statistics_instance_2, &cfg(b"statistics",&path)?,context.resolution_context(),b"owner",Default::default())?.ok_or("disabled")?;
@@ -126,7 +121,7 @@ fn deferred_destruction_uses_original_shared_absolute_deadline_not_native_elapse
 #[test]
 fn get_failure_continuation_changes_source_before_original_reconnect_registration() -> Test {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-  let dir=Dir::new()?;let path=dir.0.join("statistics");let listener=LocalListener::bind(&path).await?;let clock=Arc::new(clock_source::Adjustable::frozen(1_000_000,8)?);
+  let dir=Dir::new()?;let path=dir.0.join("statistics");let listener=LocalListener::bind(&path).await?;let clock=Arc::new(clock::AdjustableClock::frozen(1_000_000,8)?);
   let(context,_driver)=broker::<4,64>(LiveConfiguration::new(cfg(b"resolver",&dir.0.join("unused"))?),Limits::default(),profile()?,clock.clone())?;
   let mut statistics_instance_3=gnunet_client::statistics_handle::Instance::new();
   let mut host=Stats::from_config(&mut statistics_instance_3, &cfg(b"statistics",&path)?,context.resolution_context(),b"owner",Default::default())?.ok_or("disabled")?;
@@ -174,7 +169,7 @@ fn confirmation_finalization_is_sticky_ready_after_callback_instead_of_inline_de
 }
 
 struct FaultSource {
-    clock: clock_source::Adjustable,
+    clock: clock::AdjustableClock,
     failed: std::sync::atomic::AtomicBool,
     samples: AtomicU64,
     fail_at: AtomicU64,
@@ -203,7 +198,7 @@ impl gnunet_service_runtime::clock::RuntimeClock for FaultSource {
 }
 fn fault_source(capacity: usize) -> Result<Arc<FaultSource>, Box<dyn StdError>> {
     Ok(Arc::new(FaultSource {
-        clock: clock_source::Adjustable::frozen(1_000_000, capacity)?,
+        clock: clock::AdjustableClock::frozen(1_000_000, capacity)?,
         failed: std::sync::atomic::AtomicBool::new(false),
         samples: AtomicU64::new(0),
         fail_at: AtomicU64::new(u64::MAX),
@@ -240,7 +235,7 @@ fn constructor_reserves_distinct_clock_before_host_publication_and_disabled_owne
                 Ok(_) => return Err("exhausted waiter returned a host".into()),
             };
             match error {
-                gnunet_ipc_unix::IpcError::Io(error) => {
+                gnunet_statistics_host::IpcError::Io(error) => {
                     let marker = gnunet_client_host::resolution::PortError::from_io(&error)
                         .ok_or("missing source boundary")?;
                     assert_eq!(
@@ -514,7 +509,7 @@ fn failed_sample_after_get_failure_callback_preserves_original_admission_until_r
                     })
                     .await;
                 match result {
-                    Err(gnunet_ipc_unix::IpcError::Io(e)) => {
+                    Err(gnunet_statistics_host::IpcError::Io(e)) => {
                         let marker = gnunet_client_host::resolution::PortError::from_io(&e)
                             .ok_or("time source became native IO failure")?;
                         assert_eq!(
@@ -639,7 +634,7 @@ fn post_read_source_failure_retains_exact_complete_end_until_same_epoch_dispatch
                 })
                 .await;
             let error = match result {
-                Err(gnunet_ipc_unix::IpcError::Io(e)) => e,
+                Err(gnunet_statistics_host::IpcError::Io(e)) => e,
                 other => return Err(format!("post-read clock boundary missing: {other:?}").into()),
             };
             assert!(gnunet_client_host::resolution::PortError::from_io(&error).is_some());

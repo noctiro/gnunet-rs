@@ -1,7 +1,7 @@
 //! Official hello_add composition: exact iteration -> skip-newer or REPLACE store.
 use crate::*;
-use gnunet_peerstore_client_host::hello::{KEY, SUBSYSTEM};
 use gnunet_topology::VerifiedFrame;
+use gnunet_wire::official::peerstore::{HELLO_KEY, HELLO_SUBSYSTEM};
 use std::collections::VecDeque;
 
 mod incoming;
@@ -133,15 +133,15 @@ impl<'id> Port<'id> {
     pub fn synced(&self) -> Option<ps::Epoch<'id>> {
         self.synced
     }
-    pub fn begin_monitor(&mut self, until: u64) -> Result<bool, Error> {
+    pub fn begin_monitor(&mut self, until: Option<u64>) -> Result<bool, Error> {
         if self.monitor_op.is_some() {
             return Ok(false);
         }
         let op = self.monitor.monitor(
             ps::Filter {
                 peer: None,
-                subsystem: Some(SUBSYSTEM),
-                key: Some(KEY),
+                subsystem: Some(HELLO_SUBSYSTEM),
+                key: Some(HELLO_KEY),
             },
             true,
             until,
@@ -302,8 +302,8 @@ impl<'id> Port<'id> {
                         ps::Record {
                             peer: job.input.peer,
                             expiry: job.input.expiry,
-                            subsystem: Some(SUBSYSTEM),
-                            key: Some(KEY),
+                            subsystem: Some(HELLO_SUBSYSTEM),
+                            key: Some(HELLO_KEY),
                             value: message.as_ref(),
                         },
                         1,
@@ -467,7 +467,7 @@ impl<'id> Port<'id> {
                     return Err(Fault::Stale.into());
                 }
                 let stored = record.record()?.record;
-                if stored.subsystem != Some(SUBSYSTEM) || stored.key != Some(KEY) {
+                if stored.subsystem != Some(HELLO_SUBSYSTEM) || stored.key != Some(HELLO_KEY) {
                     return Err(Fault::Malformed.into());
                 }
                 if stored.value.is_empty() {

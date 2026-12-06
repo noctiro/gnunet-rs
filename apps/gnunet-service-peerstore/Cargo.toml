@@ -9,7 +9,7 @@ license.workspace = true
 gnunet-config.workspace = true
 gnunet-hello.workspace = true
 gnunet-peerstore = { workspace = true, features = ["alloc"] }
-gnunet-peerstore-host.workspace = true
+gnunet-peerstore-host = { workspace = true, features = ["bootstrap", "sqlite"] }
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }
 gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true

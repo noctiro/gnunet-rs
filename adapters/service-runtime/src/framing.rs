@@ -3,107 +3,29 @@
 //! Framing reports bytes, never service credit, authentication or processing.
 //! Ready RX storage is retained until explicitly released. A started TX frame
 //! can only drain on its original socket or be discarded by retiring that MQ.
-mod outbound;
+mod limits;
 mod receive;
-mod send_queue;
-mod short_frames;
+mod transmit;
 
 use crate::connection::Connection;
 use gnunet_types::{Error, Rejected};
+use gnunet_wire::official::FrameBuffer;
 pub use gnunet_wire::official::{
     FrameInput, FrameParts, FrameStorage, HEADER_LEN, MAX_MESSAGE_SIZE, OwnedFrame, SharedFrame,
     SharedFrameTail,
 };
-use outbound::OutboundFrame;
-pub use outbound::{FixedFrameSpare, PrefixedFrame};
-use receive::validate_read_limits;
+pub use limits::{Accounting, Budget, Class, Limits};
 pub use receive::{
-    BufferedReadStep, FrameReadError, FrameReader, ReceiveAhead, ReceiveLayout, ReceiveStorage,
+    BufferedReadStep, FrameReadError, FrameReader, ReadBounds, ReceiveAhead, ReceiveLayout,
+    ReceiveStorage,
 };
-pub use send_queue::{SendQueue, StagedFrames};
-use short_frames::ShortFrames;
 use std::{
-    collections::VecDeque,
     io,
-    pin::Pin,
     task::{Context, Poll},
 };
-use tokio::io::AsyncWrite;
+use transmit::FrameTx;
+pub use transmit::{FixedFrameSpare, PrefixedFrame, SendQueue, StagedFrames};
 
-// Keep small allocations warm without pinning peak capacity on idle streams.
-const IDLE_REUSE_BYTES: usize = 4 * 1024;
-
-/// Queue accounting selected by the enclosing domain's original budget.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Accounting {
-    /// Charge whole admitted frame lengths until each completes.
-    Retained,
-    /// Charge remaining wire bytes, reclaiming every actual positive write.
-    /// Physical storage also includes one written prefix and caller Vec capacity.
-    Remaining,
-}
-/// Explicit queue resources; these fields carry no protocol meaning.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Budget {
-    /// Maximum original frame records.
-    pub frames: usize,
-    /// Maximum charged wire bytes under the selected accounting policy.
-    pub bytes: usize,
-}
-/// Original owner limits. A domain decides which messages may use extra budget.
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    /// Receive and outgoing single-frame limit, from 4 through 65535.
-    pub frame_bytes: usize,
-    /// Ordinary shared frame/byte capacity.
-    pub ordinary: Budget,
-    /// Additional capacity, explicitly selected by the domain for control work.
-    pub reserved: Budget,
-    /// Domain's original wire-byte accounting policy.
-    pub accounting: Accounting,
-    /// Maximum bytes offered in one native read/write operation; nonzero.
-    pub io_slice_bytes: usize,
-}
-impl Limits {
-    /// Validate native frame/queue resources without allocating or opening IO.
-    pub fn validate(self) -> Result<(), Error> {
-        validate_read_limits(self.frame_bytes, self.io_slice_bytes)?;
-        if self.ordinary.frames == 0 || self.ordinary.bytes < HEADER_LEN {
-            return Err(Error::Capacity);
-        }
-        self.ordinary
-            .frames
-            .checked_add(self.reserved.frames)
-            .ok_or(Error::Capacity)?;
-        let bytes = self
-            .ordinary
-            .bytes
-            .checked_add(self.reserved.bytes)
-            .ok_or(Error::Capacity)?;
-        if self.accounting == Accounting::Remaining {
-            bytes.checked_add(self.frame_bytes).ok_or(Error::Capacity)?;
-        }
-        Ok(())
-    }
-
-    fn budget(&self, class: Class) -> Budget {
-        match class {
-            Class::Ordinary => self.ordinary,
-            Class::Reserved => Budget {
-                frames: self.ordinary.frames + self.reserved.frames,
-                bytes: self.ordinary.bytes + self.reserved.bytes,
-            },
-        }
-    }
-}
-/// Queue budget selection, without inspecting any business message type.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Class {
-    /// Use only ordinary limits.
-    Ordinary,
-    /// Use the ordinary limits plus the explicit additional budget.
-    Reserved,
-}
 /// One physical RX step. EOF is not a processed frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadStep {
@@ -151,138 +73,6 @@ pub struct StreamWriteProgress {
 }
 /// Admission failure returns the unchanged original bytes and opaque identity.
 pub type AdmissionFailure<Origin, Body = OwnedFrame> = Rejected<(Body, Origin)>;
-struct Out<Origin> {
-    frame: OutboundFrame,
-    origin: Origin,
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum WritePhase {
-    Open,
-    Closing,
-    Closed,
-}
-struct FrameTx<Origin> {
-    phase: WritePhase,
-    output: VecDeque<Out<Origin>>,
-    short: ShortFrames,
-    // FIFO writes can advance only the head; every later frame is unwritten.
-    head_written: usize,
-    retained: usize,
-    body_capacity: usize,
-}
-impl<Origin> Default for FrameTx<Origin> {
-    fn default() -> Self {
-        Self {
-            phase: WritePhase::Open,
-            output: VecDeque::new(),
-            short: ShortFrames::default(),
-            head_written: 0,
-            retained: 0,
-            body_capacity: 0,
-        }
-    }
-}
-impl<Origin> FrameTx<Origin> {
-    fn charge(&self, accounting: Accounting) -> usize {
-        match accounting {
-            Accounting::Retained => self.retained,
-            Accounting::Remaining => self.remaining(),
-        }
-    }
-
-    fn remaining(&self) -> usize {
-        self.retained - self.head_written
-    }
-
-    fn capacity(&self, limits: &Limits, bytes: usize, budget: Budget) -> bool {
-        if self.phase != WritePhase::Open || !(HEADER_LEN..=limits.frame_bytes).contains(&bytes) {
-            return false;
-        }
-        self.output.len() < budget.frames
-            && bytes <= budget.bytes.saturating_sub(self.charge(limits.accounting))
-    }
-
-    fn push<Body: Into<OutboundFrame>>(
-        &mut self,
-        frame: Body,
-        origin: Origin,
-        body_capacity: usize,
-    ) -> Result<(), AdmissionFailure<Origin, Body>> {
-        let Some(capacity) = self.body_capacity.checked_add(body_capacity) else {
-            return Err(Rejected {
-                reason: Error::Overflow,
-                value: (frame, origin),
-            });
-        };
-        self.body_capacity = capacity;
-        self.publish_reserved(frame.into(), origin);
-        Ok(())
-    }
-
-    fn publish_reserved(&mut self, frame: OutboundFrame, origin: Origin) {
-        self.retained += frame.len();
-        self.output.push_back(Out { frame, origin });
-    }
-
-    fn release_body(&mut self, frame: OutboundFrame, spare: Option<&mut FixedFrameSpare>) -> usize {
-        let len = frame.len();
-        self.retained -= len;
-        self.body_capacity -= frame.external_bytes();
-        match frame {
-            OutboundFrame::Short(frame) => self.short.release(frame),
-            frame => {
-                if let Some(spare) = spare {
-                    spare.recover(frame);
-                }
-            }
-        }
-        len
-    }
-
-    fn commit_written(
-        &mut self,
-        mut bytes: usize,
-        mut spare: Option<&mut FixedFrameSpare>,
-    ) -> usize {
-        let mut completed = 0;
-        while bytes != 0 {
-            let Some(head) = self.output.front() else {
-                break;
-            };
-            let len = head.frame.len();
-            let suffix = len - self.head_written;
-            if bytes < suffix {
-                self.head_written += bytes;
-                return completed;
-            }
-            let Some(out) = self.output.pop_front() else {
-                break;
-            };
-            self.release_body(out.frame, spare.as_deref_mut());
-            self.head_written = 0;
-            bytes -= suffix;
-            completed += 1;
-        }
-        debug_assert_eq!(bytes, 0, "a native write cannot exceed the offered frames");
-        completed
-    }
-
-    fn trim_idle(&mut self) {
-        if !self.output.is_empty() {
-            return;
-        }
-        let table = self.output.capacity() * size_of::<Out<Origin>>();
-        let remaining = if table > IDLE_REUSE_BYTES {
-            self.output = VecDeque::new();
-            0
-        } else {
-            IDLE_REUSE_BYTES - table
-        };
-        if self.short.retained_bytes() > remaining {
-            self.short = ShortFrames::default();
-        }
-    }
-}
 /// One physical connection with private persistent RX/TX state.
 ///
 /// Removing a started frame, swapping the socket or clearing its queue is not
@@ -294,7 +84,8 @@ pub struct Framed<Origin: Copy, Ahead = ()> {
     // Close the physical owner (and its dependent lease) before wiping buffers.
     rx: Option<FramedRx<Ahead>>,
     tx: FrameTx<Origin>,
-    limits: Limits,
+    // Keep the checked bounds even after the physical reader retires.
+    receive_bounds: ReadBounds,
 }
 
 struct FramedRx<Ahead> {
@@ -314,24 +105,30 @@ impl<Origin: Copy> Framed<Origin> {
         limits: Limits,
         receive: ReceiveStorage,
     ) -> Result<Self, Error> {
-        limits.validate()?;
+        Self::with_receive_limit(connection, limits, limits.frame_bytes, receive)
+    }
+
+    /// Use an independent receive frame limit without widening it to match
+    /// outgoing responses. The receive header is checked before allocating a body.
+    ///
+    /// # Errors
+    /// Returns [`Error::Capacity`] if either frame limit, the queue budget, or
+    /// the I/O slice size is invalid.
+    pub fn with_receive_limit(
+        connection: Connection,
+        limits: Limits,
+        receive_frame_bytes: usize,
+        receive: ReceiveStorage,
+    ) -> Result<Self, Error> {
+        let (send, receive_bounds) = limits.checked(receive_frame_bytes)?;
         Ok(Self::from_parts(
             connection,
-            limits,
-            FrameTx::default(),
+            FrameTx::new(send),
+            receive_bounds,
             receive,
             (),
         ))
     }
-    fn with_tx(
-        connection: Connection,
-        limits: Limits,
-        tx: FrameTx<Origin>,
-        receive: ReceiveStorage,
-    ) -> Self {
-        Self::from_parts(connection, limits, tx, receive, ())
-    }
-
     /// Poll at most one exact native RX operation on this original connection.
     /// A terminal error requires retiring or dropping this owner before a new
     /// epoch/connection. It retains partial storage until then; canceled waits
@@ -381,12 +178,12 @@ impl<Origin: Copy, const N: usize> Framed<Origin, ReceiveAhead<N>> {
         limits: Limits,
         receive: ReceiveStorage,
     ) -> Result<Self, Error> {
-        limits.validate()?;
+        let (send, receive_bounds) = limits.checked(limits.frame_bytes)?;
         let ahead = ReceiveAhead::new(limits.frame_bytes)?;
         Ok(Self::from_parts(
             connection,
-            limits,
-            FrameTx::default(),
+            FrameTx::new(send),
+            receive_bounds,
             receive,
             ahead,
         ))
@@ -421,23 +218,18 @@ impl<Origin: Copy, const N: usize> Framed<Origin, ReceiveAhead<N>> {
 impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     fn from_parts(
         connection: Connection,
-        limits: Limits,
         tx: FrameTx<Origin>,
+        receive_bounds: ReadBounds,
         receive: ReceiveStorage,
         ahead: Ahead,
     ) -> Self {
         Self {
             rx: Some(FramedRx {
-                reader: FrameReader::with_valid_limits(
-                    connection,
-                    limits.frame_bytes,
-                    limits.io_slice_bytes,
-                    receive,
-                ),
+                reader: receive_bounds.bind_with_storage(connection, receive),
                 ahead,
             }),
             tx,
-            limits,
+            receive_bounds,
         }
     }
     /// Dynamic storage attributed to this connection: RX capacity, TX owner-table
@@ -447,60 +239,29 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     /// owner metadata, allocator overhead and socket buffers are separate.
     /// This reads no payload and performs no allocation, native IO or mutation.
     pub fn retained_storage_bytes(&self) -> Result<usize, Error> {
-        self.storage_bytes(self.rx.as_ref().map_or(0, |rx| rx.reader.capacity()))
+        self.storage_bytes(self.rx.as_ref().map_or(0, |rx| rx.reader.retained_bytes()))
     }
     /// Current TX storage plus the live connection's maximum RX allocation.
     /// Use this for an admission budget that must cover later receive growth.
     /// TX admissions can change this value; inline metadata is accounted separately.
     pub fn storage_commitment_bytes(&self) -> Result<usize, Error> {
-        let rx_bytes = if self.rx.is_some() {
-            self.limits.frame_bytes
-        } else {
-            0
-        };
+        let rx_bytes = self.rx.as_ref().map_or(0, |rx| rx.reader.frame_limit());
         self.storage_bytes(rx_bytes)
     }
     fn storage_bytes(&self, rx_bytes: usize) -> Result<usize, Error> {
         self.tx
-            .output
-            .capacity()
-            .checked_mul(std::mem::size_of::<Out<Origin>>())
-            .and_then(|table| table.checked_add(self.tx.body_capacity))
-            .and_then(|tx_bytes| tx_bytes.checked_add(self.tx.short.retained_bytes()))
-            .and_then(|tx_bytes| tx_bytes.checked_add(rx_bytes))
+            .retained_bytes()?
+            .checked_add(rx_bytes)
             .ok_or(Error::Overflow)
     }
     /// Change only the explicit extra budget, without reordering admitted work.
     pub fn set_reserved(&mut self, budget: Budget) -> Result<(), Error> {
-        self.limits
-            .ordinary
-            .frames
-            .checked_add(budget.frames)
-            .ok_or(Error::Capacity)?;
-        let total = self
-            .limits
-            .ordinary
-            .bytes
-            .checked_add(budget.bytes)
-            .ok_or(Error::Capacity)?;
-        if self.limits.accounting == Accounting::Remaining {
-            total
-                .checked_add(self.limits.frame_bytes)
-                .ok_or(Error::Capacity)?;
-        }
-        let charged = self.charged_bytes();
-        if self.tx.output.len() > self.limits.ordinary.frames + budget.frames
-            || charged > self.limits.ordinary.bytes + budget.bytes
-        {
-            return Err(Error::WouldBlock);
-        }
-        self.limits.reserved = budget;
-        Ok(())
+        self.tx.set_reserved(budget)
     }
     /// Charged wire bytes under this owner's declared accounting policy.
     #[must_use]
     pub fn charged_bytes(&self) -> usize {
-        self.tx.charge(self.limits.accounting)
+        self.tx.charged_bytes()
     }
     /// Actual queued suffix bytes, independent of accounting and peer delivery.
     #[must_use]
@@ -510,42 +271,37 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     /// Actual bytes already written from the currently incomplete head frame.
     #[must_use]
     pub fn written_prefix_bytes(&self) -> usize {
-        self.tx.head_written
+        self.tx.written_prefix_bytes()
     }
     /// Original identity of the FIFO head, including during a partial write.
     /// Observing it neither transfers a frame nor advances the write cursor.
     #[must_use]
     pub fn front_origin(&self) -> Option<Origin> {
-        self.tx.output.front().map(|frame| frame.origin)
+        self.tx.front_origin()
     }
     /// Original queued frame count, including a partially written head.
     #[must_use]
     pub fn queued_frames(&self) -> usize {
-        self.tx.output.len()
+        self.tx.queued_frames()
+    }
+    /// Inspect the original queued metadata in FIFO order, including a
+    /// partially written head. Completed and cancelled frames are absent.
+    pub fn queued_origins(&self) -> impl ExactSizeIterator<Item = &Origin> {
+        self.tx.queued_origins()
     }
     /// Explicit logical wire capacity. This is not an exact RSS bound.
     #[must_use]
     pub fn capacity(&self, bytes: usize, class: Class) -> bool {
-        self.tx
-            .capacity(&self.limits, bytes, self.limits.budget(class))
+        self.tx.capacity(bytes, class)
     }
     /// Borrow outgoing admission and cancellation without access to the stream.
     pub fn send_queue(&mut self) -> SendQueue<'_, Origin> {
-        SendQueue {
-            tx: &mut self.tx,
-            limits: &self.limits,
-        }
+        self.tx.send_queue()
     }
     /// Borrow the original complete input and disjoint outgoing queue together.
     /// The input stays retained until released by this connection's owner.
     pub fn frame_and_send_queue(&mut self) -> Option<(&[u8], SendQueue<'_, Origin>)> {
-        Some((
-            self.rx.as_ref()?.reader.frame()?,
-            SendQueue {
-                tx: &mut self.tx,
-                limits: &self.limits,
-            },
-        ))
+        Some((self.rx.as_ref()?.reader.frame()?, self.tx.send_queue()))
     }
     /// Process one complete input in place while admitting disjoint replies.
     /// The input is wiped and released on return or unwind, even if the
@@ -555,18 +311,16 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
         consume: impl FnOnce(&mut [u8], SendQueue<'_, Origin>) -> R,
     ) -> Option<R> {
         let reader = &mut self.rx.as_mut()?.reader;
-        let queue = SendQueue {
-            tx: &mut self.tx,
-            limits: &self.limits,
-        };
+        let queue = self.tx.send_queue();
         reader.consume_frame_mut(|frame| consume(frame, queue))
     }
     /// Preflight queue metadata for an enqueue in this owner step. Preallocate
-    /// the final immutable body too before irreversible domain work.
+    /// a compact final body before irreversible domain work to avoid a copy.
     pub fn reserve(&mut self, bytes: usize, class: Class) -> Result<(), Error> {
         self.send_queue().reserve(bytes, class)
     }
-    /// Admit one immutable original frame and identity, with no body allocation.
+    /// Admit an immutable frame and identity. Move the original allocation if
+    /// it fits the backing budget; otherwise copy only the visible frame.
     pub fn enqueue_owned(
         &mut self,
         frame: OwnedFrame,
@@ -575,8 +329,8 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     ) -> Result<(), AdmissionFailure<Origin>> {
         self.send_queue().enqueue_owned(frame, origin, class)
     }
-    /// Admit unique or shared storage without copying. Each recipient spends its
-    /// own queue budget and gets its own write cursor.
+    /// Admit unique or shared storage. Each recipient spends its own queue
+    /// budget and gets its own write cursor. Copy only if the backing cannot fit.
     pub fn enqueue_frame(
         &mut self,
         frame: FrameStorage,
@@ -597,41 +351,7 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
         prefix: &[u8],
         suffix: &[u8],
     ) -> Result<Option<SharedFrame>, Error> {
-        let Some(front) = self.tx.output.front_mut() else {
-            return Ok(None);
-        };
-        if front
-            .frame
-            .contiguous(&self.tx.short)
-            .and_then(|bytes| bytes.strip_prefix(prefix))
-            != Some(suffix)
-        {
-            return Ok(None);
-        }
-        if let OutboundFrame::Whole(frame) = &mut front.frame {
-            return frame.try_share().map(Some);
-        }
-        let OutboundFrame::Short(frame) = &front.frame else {
-            return Ok(None);
-        };
-        // A shared recipient can outlive this queue; give the short body an
-        // independent allocation without altering either the cursor or origin.
-        let body = OwnedFrame::copy_from(self.tx.short.bytes(frame))?;
-        let capacity = self
-            .tx
-            .body_capacity
-            .checked_add(body.retained_bytes())
-            .ok_or(Error::Overflow)?;
-        let shared = SharedFrame::try_new(body).map_err(|rejected| rejected.reason)?;
-        let original = std::mem::replace(
-            &mut front.frame,
-            FrameStorage::Shared(shared.clone()).into(),
-        );
-        if let OutboundFrame::Short(frame) = original {
-            self.tx.short.release(frame);
-        }
-        self.tx.body_capacity = capacity;
-        Ok(Some(shared))
+        self.tx.try_share_front(prefix, suffix)
     }
     /// Preflight and copy one borrowed frame into securely owned storage.
     pub fn enqueue_copy(
@@ -675,16 +395,31 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     pub fn release_frame(&mut self) -> bool {
         self.rx.as_mut().is_some_and(|rx| rx.reader.release())
     }
+    /// Move a complete body out of this cursor without copying, including any
+    /// reusable backing. Partial and header-only input stays in place.
+    #[must_use]
+    pub fn take_body_frame(&mut self) -> Option<OwnedFrame> {
+        self.rx.as_mut()?.reader.take_body_frame()
+    }
+    /// Erase consumed body bytes and reuse the backing at an empty frame
+    /// boundary if its original slot is free and it fits the receive limit.
+    /// Otherwise drop it. This does not affect staged input or write progress.
+    pub fn recycle_body_frame(&mut self, frame: OwnedFrame) {
+        if let Some(rx) = &mut self.rx {
+            rx.reader.recycle_body_frame(frame);
+        }
+    }
     /// Move a complete, separately allocated large frame to a new owner. This
     /// resets the read cursor without copying or acknowledging the frame. A
-    /// partial or cached frame stays on this connection and returns `None`.
+    /// partial, small or cached frame stays on this connection and returns `None`.
     #[must_use]
     pub fn take_large_frame(&mut self) -> Option<OwnedFrame> {
-        self.with_frame_input(|input| {
-            input
-                .take_with_headroom(0)
-                .ok()
-                .map(OwnedFrame::from_zeroizing)
+        self.with_frame_input(|mut input| {
+            let len = input.bytes().len();
+            if len <= receive::CACHE_REUSE_BYTES {
+                return None;
+            }
+            input.take_buffer(0..=0, len).map(FrameBuffer::freeze)
         })?
     }
     /// Offer a complete frame and let an admitted consumer take its backing
@@ -696,6 +431,40 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     ) -> Option<R> {
         self.rx.as_mut()?.reader.with_frame_input(use_frame)
     }
+    /// Offer one complete frame for transfer and release the input on return
+    /// or unwind. Partial input is left in place. Use [`Self::with_frame_input`]
+    /// when a refusal must keep the original available for retry.
+    pub fn consume_frame_input<R>(
+        &mut self,
+        consume: impl FnOnce(FrameInput<'_>) -> R,
+    ) -> Option<R> {
+        self.rx.as_mut()?.reader.consume_frame_input(consume)
+    }
+    /// Offer a complete frame before deciding whether to retain it.
+    /// Cached backing is transferable only within the given limit and when no
+    /// larger than a fresh cache for this frame. If the backing is not moved,
+    /// the original frame stays on the receive cursor.
+    pub fn with_retainable_frame_input<R>(
+        &mut self,
+        capacity_limit: usize,
+        use_frame: impl FnOnce(FrameInput<'_>) -> R,
+    ) -> Option<R> {
+        self.rx
+            .as_mut()?
+            .reader
+            .with_retainable_frame_input(capacity_limit, use_frame)
+    }
+    /// Offer a complete input for transfer with access to the disjoint send queue.
+    /// If the callback leaves the backing in place, the caller still owns the
+    /// complete frame and must decide whether to release it.
+    pub fn with_frame_input_and_send_queue<R>(
+        &mut self,
+        use_frame: impl FnOnce(FrameInput<'_>, SendQueue<'_, Origin>) -> R,
+    ) -> Option<R> {
+        let reader = &mut self.rx.as_mut()?.reader;
+        let queue = self.tx.send_queue();
+        reader.with_frame_input(|input| use_frame(input, queue))
+    }
     /// Take the complete input as an owned frame and advance the receive cursor.
     /// Suitable backing moves without copying; partial input returns `None`.
     /// The capacity limit includes hidden headroom and spare capacity.
@@ -703,14 +472,17 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     /// # Errors
     /// Capacity refusal leaves the complete input on this connection.
     pub fn try_take_frame(&mut self, capacity_limit: usize) -> Result<Option<OwnedFrame>, Error> {
-        Ok(self
-            .try_retain_frame(capacity_limit, |_| Ok(()))?
-            .map(|(frame, ())| frame))
+        match &mut self.rx {
+            Some(rx) => rx.reader.try_take_frame(capacity_limit),
+            None => Ok(None),
+        }
     }
     /// Admit one complete input into bounded owned storage and advance its cursor.
     ///
-    /// Transferable frames reuse the original allocation; cached frames are
-    /// copied before calling `admit`. Partial input returns `None`.
+    /// Reuse the original allocation when it fits the receiving budget. An
+    /// oversized cache is copied before calling `admit`. The callback receives
+    /// the visible frame and the actual retained capacity, including headroom
+    /// and unused bytes. Partial input returns `None`.
     ///
     /// # Errors
     ///
@@ -718,15 +490,12 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     pub fn try_retain_frame<T>(
         &mut self,
         capacity_limit: usize,
-        admit: impl FnOnce(&[u8]) -> Result<T, Error>,
+        admit: impl FnOnce(&[u8], usize) -> Result<T, Error>,
     ) -> Result<Option<(OwnedFrame, T)>, Error> {
-        let retained = self
-            .with_frame_input(|mut input| input.try_retain(capacity_limit, admit))
-            .transpose()?;
-        if retained.is_some() {
-            self.release_frame();
+        match &mut self.rx {
+            Some(rx) => rx.reader.try_retain_frame(capacity_limit, admit),
+            None => Ok(None),
         }
-        Ok(retained)
     }
     /// Poll one original frame write; return exact native progress before the
     /// domain processes further service input. No credit or delivery is inferred.
@@ -753,43 +522,7 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
         let Some(connection) = self.rx.as_ref().map(|rx| rx.reader.connection()) else {
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
-        let Some(front) = self.tx.output.front() else {
-            self.tx.trim_idle();
-            return Poll::Pending;
-        };
-        match connection.poll_write_ready(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
-        }
-        let (first, second) = front.frame.window(
-            &self.tx.short,
-            self.tx.head_written,
-            self.limits.io_slice_bytes,
-        );
-        let result = if second.is_empty() {
-            connection.try_write(first)
-        } else {
-            connection.try_write_vectored(&[io::IoSlice::new(first), io::IoSlice::new(second)])
-        };
-        match result {
-            Ok(0) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-            Ok(bytes) => Poll::Ready(Ok(WriteProgress {
-                origin: front.origin,
-                bytes,
-                complete: self.tx.commit_written(bytes, spare) != 0,
-            })),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Err(e) => Poll::Ready(Err(e)),
-        }
+        self.tx.poll_tagged(connection, cx, spare)
     }
     /// Finish this original stream's write half after every admitted frame has
     /// drained. A nonempty queue returns WouldBlock without starting shutdown.
@@ -802,34 +535,12 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
         let Some(connection) = self.rx.as_mut().map(|rx| rx.reader.connection_mut()) else {
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
-        if !self.tx.output.is_empty() {
-            return Poll::Ready(Err(io::ErrorKind::WouldBlock.into()));
-        }
-        if self.tx.phase == WritePhase::Closed {
-            return Poll::Ready(Ok(()));
-        }
-        if self.tx.phase == WritePhase::Open {
-            self.tx.output = VecDeque::new();
-            self.tx.short = ShortFrames::default();
-            self.tx.phase = WritePhase::Closing;
-        }
-        match Pin::new(connection).poll_shutdown(cx) {
-            Poll::Ready(Ok(())) => {
-                self.tx.phase = WritePhase::Closed;
-                Poll::Ready(Ok(()))
-            }
-            other => other,
-        }
+        self.tx.poll_shutdown(connection, cx)
     }
     /// Close this physical MQ before discarding partial originals and secrets.
     /// No reconnect, operation completion, replay or application callback occurs.
     pub fn retire(&mut self) {
-        self.tx.phase = WritePhase::Closed;
-        drop(self.rx.take());
-        self.tx = FrameTx {
-            phase: WritePhase::Closed,
-            ..FrameTx::default()
-        };
+        self.tx.retire(|| drop(self.rx.take()));
     }
 
     /// Close the original connection, erase its pending frames, and open an
@@ -837,12 +548,12 @@ impl<Origin: Copy, Ahead> Framed<Origin, Ahead> {
     #[must_use]
     pub fn retire_for_replacement(&mut self) -> StagedFrames<Origin> {
         self.retire();
-        StagedFrames::new(self.limits)
+        self.tx.stage_empty(self.receive_bounds)
     }
 }
 
 impl<Ahead> Framed<(), Ahead> {
-    /// Write up to 64 slices from original frames with one native operation,
+    /// Write a bounded batch of original frame slices with one native operation,
     /// bounded by the same byte quantum as tagged writes. This path is only for
     /// owners without per-operation origins; tagged `poll_write` remains one
     /// frame/one exact opaque identity. Every successful poll reports exactly
@@ -873,66 +584,7 @@ impl<Ahead> Framed<(), Ahead> {
         let Some(connection) = self.rx.as_ref().map(|rx| rx.reader.connection()) else {
             return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
         };
-        let Some(head) = self.tx.output.front() else {
-            self.tx.trim_idle();
-            return Poll::Pending;
-        };
-        match connection.poll_write_ready(cx) {
-            Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
-        }
-        let limit = self.limits.io_slice_bytes;
-        let (first, second) = head
-            .frame
-            .window(&self.tx.short, self.tx.head_written, limit);
-        let written = if second.is_empty() && (first.len() == limit || self.tx.output.len() == 1) {
-            connection.try_write(first)
-        } else {
-            let mut slices = [io::IoSlice::new(&[]); 64];
-            let mut count = 1;
-            slices[0] = io::IoSlice::new(first);
-            if !second.is_empty() {
-                slices[1] = io::IoSlice::new(second);
-                count = 2;
-            }
-            let mut remaining = limit - first.len() - second.len();
-            for out in self.tx.output.iter().skip(1) {
-                if remaining == 0 || count == slices.len() {
-                    break;
-                }
-                let (first, second) = out.frame.window(&self.tx.short, 0, remaining);
-                slices[count] = io::IoSlice::new(first);
-                remaining -= first.len();
-                count += 1;
-                if count == slices.len() {
-                    break;
-                }
-                if !second.is_empty() {
-                    slices[count] = io::IoSlice::new(second);
-                    remaining -= second.len();
-                    count += 1;
-                }
-            }
-            connection.try_write_vectored(&slices[..count])
-        };
-        match written {
-            Ok(0) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-            Ok(bytes) => Poll::Ready(Ok(StreamWriteProgress {
-                bytes,
-                completed_frames: self.tx.commit_written(bytes, spare),
-            })),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Err(e) => Poll::Ready(Err(e)),
-        }
+        self.tx.poll_untracked(connection, cx, spare)
     }
 }
 

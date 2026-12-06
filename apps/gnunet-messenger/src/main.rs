@@ -49,7 +49,7 @@ fn run(startup: gnunet_service_startup::ClientStartup) -> Result<(), Failure> {
         cfg!(debug_assertions),
     )?;
     let selected = options::Selection::new();
-    let preparation=program::prepare_installed(config,Invocation {binary_name:b"gnunet-messenger",help:Some(b"Open or enter a Messenger room and exchange bounded stdin text or binary TALK data."),select_default_filename:true,defaults:Defaults::Native},selected.descriptors(),std::env::args_os(),&program::Environment::capture(),&mut logger,&clock,&mut io::stdout().lock(),&mut io::stderr().lock());
+    let preparation=program::prepare_installed(config,Invocation {binary_name:b"gnunet-messenger",help:Some(b"Open or enter a Messenger room and exchange bounded stdin text or binary TALK data."),select_default_filename:true,defaults:Defaults::Native},selected.descriptors(),std::env::args_os(),&program::Environment::capture(),program::PreparationIo::stdio(&mut logger, &clock));
     let reporter = Reporter::new(logger, clock.clone());
     #[cfg(unix)]
     if let Some(notice) = startup.notice {

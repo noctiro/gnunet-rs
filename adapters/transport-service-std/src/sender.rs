@@ -6,7 +6,7 @@ use crate::{
 };
 use gnunet_pils::client::Identity;
 use gnunet_transport::{Times, monotime::Demand};
-use gnunet_transport_host::Server;
+use gnunet_transport_ipc_host::Server;
 use gnunet_types::Error;
 use std::{future::Future, pin::Pin, task::Context, time::Duration};
 use tokio::time::{Instant, Sleep};

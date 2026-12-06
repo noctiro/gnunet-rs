@@ -4,10 +4,11 @@ use crate::{Error, Event, Limits, Progress, Report, Sources};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Framed, Limits as Framing},
+    framing::{Accounting, Budget, Framed, Limits as Framing, ReceiveLayout, ReceiveStorage},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::message_type::SECRETSHARING_CLIENT_DECRYPT;
 use std::{
     future::{Future, poll_fn},
     mem::size_of,
@@ -18,6 +19,9 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 
+const RECEIVE_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::large(SECRETSHARING_CLIENT_DECRYPT, 0)]);
+
 struct Running {
     id: u64,
     control: Rc<Control>,
@@ -27,7 +31,7 @@ struct Running {
 /// Actual caller-polled SERVICE. Each original IPC MQ owns one original780 or781;
 /// every native operation future is polled inside that owner and never spawned.
 pub struct Server {
-    sources: Sources,
+    sources: Rc<Sources>,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
@@ -44,7 +48,7 @@ pub struct Server {
 }
 impl Server {
     /// Validate and reserve actual bounded owner metadata. Sources are explicit
-    /// fixed endpoint selections; no PILS/CONSENSUS MQ, threshold work or entropy starts here.
+    /// fixed inputs; no CONSENSUS MQ, threshold work or entropy starts here.
     pub fn new(
         sources: Sources,
         limits: Limits,
@@ -62,16 +66,17 @@ impl Server {
             .checked_mul(size_of::<Option<Running>>())
             .ok_or(Fault::Overflow)?;
         let fixed = sources
-            .fixed_bytes
+            .retained_bytes()?
             .checked_add(table)
             .and_then(|n| n.checked_add(size_of::<Self>()))
+            .and_then(|n| n.checked_add(size_of::<Sources>() + 2 * size_of::<usize>()))
             .and_then(|n| {
                 n.checked_add(size_of::<Registry>() + 2 * size_of::<usize>() + size_of::<Sleep>())
             })
             .ok_or(Fault::Overflow)?;
         let registry = Rc::new(Registry::new(limits, fixed)?);
         Ok(Self {
-            sources,
+            sources: Rc::new(sources),
             limits,
             options,
             unix,
@@ -90,10 +95,10 @@ impl Server {
     /// Same explicit original shared process clock, without a new subscription.
     #[must_use]
     pub fn clock(&self) -> Arc<dyn gnunet_service_runtime::clock::RuntimeClock> {
-        self.sources.clock()
+        self.sources.clock().clone()
     }
     /// IPC admission is active. Normal caller must bind actual listeners before
-    /// READY. This proves no current PILS identity, quorum or cryptographic completion.
+    /// READY. This does not imply quorum or cryptographic completion.
     #[must_use]
     pub fn ready(&self) -> bool {
         self.shutdown.is_none() && self.registry.healthy()
@@ -111,7 +116,7 @@ impl Server {
     ) -> Result<Option<u64>, Error> {
         // Preserve admission entry before diagnostics, credential providers or
         // allocations; none of those may renew the first-input lifetime.
-        let first = Admission::new(self.sources.clock.as_ref(), self.limits)?;
+        let first = Admission::new(self.sources.clock().as_ref(), self.limits)?;
         let (connection, address, diagnostics) = accepted.into_parts();
         for diagnostic in diagnostics {
             observe(Event::Socket(SocketEvent::Diagnostic(diagnostic)));
@@ -135,7 +140,7 @@ impl Server {
             .ok_or(Fault::Capacity)?;
         let id = self.next.ok_or(Fault::Overflow)?;
         let control = Rc::new(Control::new());
-        let io = Framed::new(
+        let io = Framed::with_receive_storage(
             connection,
             Framing {
                 frame_bytes: self.limits.frame_bytes,
@@ -147,10 +152,11 @@ impl Server {
                 accounting: Accounting::Retained,
                 io_slice_bytes: self.limits.io_slice_bytes,
             },
+            RECEIVE_STORAGE,
         )?;
         let future = crate::run::session(
             io,
-            self.sources.duplicate()?,
+            self.sources.clone(),
             self.limits,
             self.registry.clone(),
             control.clone(),

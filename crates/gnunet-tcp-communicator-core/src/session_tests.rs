@@ -1,8 +1,4 @@
 //! Private finite owner witnesses, not native syscall or daemon evidence.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite owner cases assert exact authority-preserving branches"
-)]
 use super::*;
 struct Random(u64);
 impl Entropy for Random {

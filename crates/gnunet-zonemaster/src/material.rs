@@ -16,9 +16,9 @@ fn origin() -> Result<Origin, Error> {
             .ok_or(Error::Overflow)?,
     ))
 }
-use crate::projection::{self, EMPTY_RECORD, Lane, Source, Values};
-pub use crate::projection::{Input, Limits};
-use gnunet_gnscrypto::ZoneSecret;
+use crate::projection::{self, EMPTY_RECORD, Lane, Observation, Source, Values};
+pub use crate::projection::{Input, Limits, StreamObservation};
+use gnunet_gnscrypto::{LabelBuf, ZoneSecret};
 use gnunet_gnsrecord::{RecordData, RecordType, ZoneKey};
 use gnunet_identity::SecretKey;
 use gnunet_types::Error;
@@ -53,7 +53,7 @@ fn shared_rdata(public: &Option<Rdata>, local: &Option<Rdata>) -> bool {
 pub struct Prepared {
     origin: Origin,
     key: SecretKey,
-    label: Zeroizing<Vec<u8>>,
+    label: LabelBuf,
     public: Option<Rdata>,
     local: Option<Rdata>,
     public_count: usize,
@@ -72,11 +72,6 @@ fn reserve<T>(n: usize) -> Result<Vec<T>, Error> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
     Ok(v)
-}
-fn bytes(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut v = reserve(input.len())?;
-    v.extend_from_slice(input);
-    Ok(Zeroizing::new(v))
 }
 fn serialize(records: &[RecordData<'_>], max: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
     let n = gnunet_gnsrecord::serialized_len(records)?;
@@ -100,16 +95,42 @@ pub fn prepare(
     critical: fn(RecordType) -> bool,
     destinations: Destinations,
 ) -> Result<Option<Prepared>, Error> {
-    projection::validate_input(&input, limits, now)?;
-    let mut scalars = Zeroizing::new(reserve(4096)?);
-    scalars.resize(4096, '\0');
-    let mut canonical = Zeroizing::new(reserve(limits.label_bytes)?);
-    canonical.resize(limits.label_bytes, 0);
-    projection::canonical_label(input.label, &mut scalars, &mut canonical)?;
+    prepare_observed(input, Observation::At(now), limits, critical, destinations)
+}
+
+/// Prepare one original stream reply. A delayed maintenance-only withdrawal
+/// may still replace older local ciphertext within the original reply budget.
+/// Ordinary data keeps its original receipt time and expiry requirements.
+pub fn prepare_from_stream(
+    input: Input<'_>,
+    observation: StreamObservation,
+    limits: Limits,
+    critical: fn(RecordType) -> bool,
+    destinations: Destinations,
+) -> Result<Option<Prepared>, Error> {
+    prepare_observed(
+        input,
+        Observation::Stream(observation),
+        limits,
+        critical,
+        destinations,
+    )
+}
+
+fn prepare_observed(
+    input: Input<'_>,
+    observation: Observation,
+    limits: Limits,
+    critical: fn(RecordType) -> bool,
+    destinations: Destinations,
+) -> Result<Option<Prepared>, Error> {
+    projection::validate_input(&input, limits, observation.received_at())?;
+    let label = core::str::from_utf8(input.label).map_err(|_| Error::Malformed)?;
+    let label = LabelBuf::from_canonical(label, limits.label_bytes)?;
     let count = input.records.len();
     let mut source = reserve(count)?;
     source.resize(count, EMPTY_RECORD);
-    let Some(source) = Source::read(&input, now, destinations.into(), &mut source)? else {
+    let Some(source) = Source::read(&input, observation, destinations.into(), &mut source)? else {
         return Ok(None);
     };
     let mut indices = reserve(count)?;
@@ -128,36 +149,46 @@ pub fn prepare(
             ),
             None => (None, 0, None),
         };
-    let (local, private_records) = if destinations == Destinations::PublicAndLocal {
-        let selected = source
-            .project(Lane::Local, &mut projected, &mut indices, critical)?
-            .ok_or(Error::Conflict)?;
-        min_relative = selected.minimum_relative;
-        let serialized = serialize(selected.records, limits.plaintext_bytes)?;
-        let data = if let Some(p) = &public
-            && p.bytes.as_ref().as_slice() == serialized.as_slice()
-        {
-            p.bytes.clone()
+    let (local, private_records) =
+        if let (Some(public), Some(lifetime)) = (&public, source.shared_local_lifetime()) {
+            min_relative = lifetime.minimum_relative;
+            (
+                Some(Rdata {
+                    bytes: Arc::clone(&public.bytes),
+                    expiration: lifetime.expiration,
+                }),
+                false,
+            )
+        } else if destinations == Destinations::PublicAndLocal {
+            let selected = source
+                .project(Lane::Local, &mut projected, &mut indices, critical)?
+                .ok_or(Error::Conflict)?;
+            min_relative = selected.minimum_relative;
+            let serialized = serialize(selected.records, limits.plaintext_bytes)?;
+            let data = if let Some(p) = &public
+                && p.bytes.as_ref().as_slice() == serialized.as_slice()
+            {
+                p.bytes.clone()
+            } else {
+                Arc::new(serialized)
+            };
+            (
+                Some(Rdata {
+                    bytes: data,
+                    expiration: selected.expiration,
+                }),
+                selected.private,
+            )
         } else {
-            Arc::new(serialized)
+            (None, false)
         };
-        (
-            Some(Rdata {
-                bytes: data,
-                expiration: selected.expiration,
-            }),
-            selected.private,
-        )
-    } else {
-        (None, false)
-    };
     if public.is_none() && local.is_none() {
         return Ok(None);
     }
     Ok(Some(Prepared {
         origin: origin()?,
         key: SecretKey::from_serialized(input.zone.expose_serialized())?,
-        label: bytes(input.label)?,
+        label,
         public,
         local,
         public_count,
@@ -304,7 +335,7 @@ impl Prepared {
     }
     /// Check exact original local authority/label binding without a secret hash.
     pub fn matches_identity(&self, key: &SecretKey, label: &[u8]) -> bool {
-        self.key.constant_time_eq(key) && self.label.as_slice() == label
+        self.key.constant_time_eq(key) && self.label.as_str().as_bytes() == label
     }
 
     /// Actual selected destinations, retained with this original material.
@@ -358,12 +389,7 @@ impl Prepared {
     pub fn into_sealing(self) -> Result<SealPlan, Error> {
         let secret = projection::secret(self.key.view()?)?;
         let zone = secret.public_key();
-        let mut scalars = Zeroizing::new(reserve(4096)?);
-        scalars.resize(4096, '\0');
-        let mut label_bytes = Zeroizing::new(reserve(self.label.len())?);
-        label_bytes.resize(self.label.len(), 0);
-        let label = projection::canonical_label(&self.label, &mut scalars, &mut label_bytes)?;
-        let query = gnunet_gnscrypto::query(zone, label)?;
+        let query = gnunet_gnscrypto::query(zone, self.label.as_label())?;
         Ok(SealPlan {
             input: self,
             secret,
@@ -464,11 +490,7 @@ impl SealPlan {
         {
             return Err(Error::Stale);
         }
-        let mut scalars = Zeroizing::new(reserve(4096)?);
-        scalars.resize(4096, '\0');
-        let mut label_bytes = Zeroizing::new(reserve(self.input.label.len())?);
-        label_bytes.resize(self.input.label.len(), 0);
-        let label = projection::canonical_label(&self.input.label, &mut scalars, &mut label_bytes)?;
+        let label = self.input.label.as_label();
         let capacity = |n: usize| {
             n.checked_add(gnunet_gnscrypto::BLOCK_HEADER_LEN + 16)
                 .ok_or(Error::Overflow)

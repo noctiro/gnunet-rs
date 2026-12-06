@@ -1,11 +1,16 @@
 # CADET protocol owners
 
-These `no_std` owners implement the official application IPC, local service and
-reliable peer channels. Callers supply tables, clocks and physical I/O. Payload
-slots borrow caller buffers by default; the `alloc` feature adds bounded slots
-that allocate on demand. With `shared-frame`, an I/O owner can retain the same
-immutable heap frame as the routing book. The [native adapter](../../adapters/cadet-std/)
-composes the owners with sockets, authenticated tunnels, discovery and routing.
+This `no_std` crate implements the CADET protocol. Callers supply tables,
+clocks and physical I/O. The [native adapter](../../adapters/cadet-std/)
+connects these owners to sockets, CORE and PILS.
+
+| Feature | What it adds |
+| --- | --- |
+| Default | Application client IPC, port registration and channel flow control. |
+| `service` | Local application service, management counters and reliable plaintext channels. A remote channel takes authenticated plaintext from a caller-owned tunnel. |
+| `peer-engine` | `service` plus the connection routing book, key exchange and authenticated [tunnels](TUNNEL.md). |
+| `alloc` | On-demand bounded payload slots for service and peer state. Without it, slots borrow caller storage. |
+| `shared-frame` | `peer-engine` and `alloc`, with immutable frames shared between the routing book and its I/O owner. |
 
 ## Application client
 
@@ -46,6 +51,11 @@ retransmission. Its tunnel port supplies authenticated input and retains
 immutable output through physical settlement. Peer acceptance is separate from
 remote application delivery.
 
+The channel owner selects due output and exposes its exact encoded length.
+The tunnel controller checks the route, then encodes and encrypts directly in
+the Book frame slot. A refused slot leaves the same packet due. Successful
+admission installs the attempt; reliable DATA stays in its send slot for retry.
+
 `Service::next_send_where` considers each ready channel's oldest unadmitted
 payload, applies caller eligibility and preserves global order among candidates.
 `admit_send` checks the queued head and transfers it to the bound peer owner.
@@ -54,8 +64,9 @@ peer window does not block sends on unrelated ready channels.
 
 ## Peer routing
 
-`connection::Book` takes a `RouteStorage` with two `u32` index words per route
-slot. The CID index uses the full 256-bit connection label. The endpoint index
+`connection::Book` borrows its neighbor, route, replay and frame storage through
+`BookStorage`. Its `RouteStorage` includes two `u32` index words per route slot.
+The CID index uses the full 256-bit connection label. The endpoint index
 groups origin and destination routes by full peer identity, so selection,
 keepalives and peer closure visit only that peer's paths. Both indexes leave
 route records in their original slots until all frames and notices drain and

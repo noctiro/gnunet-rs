@@ -38,6 +38,26 @@ impl CommittedGraphPageBytes for Committed<'_> {
     }
 }
 
+fn local_send<'frame>(
+    key: &Hash,
+    original: &[u8],
+    storage: &'frame mut [u8],
+) -> Result<LocalSend<'frame>, Error> {
+    let len = wire::Request::Send {
+        key,
+        message: SensitiveBytes::new(original),
+    }
+    .encode(storage)?;
+    let LocalRequest::Room(request) = LocalRequest::decode(&storage[..len])? else {
+        return Err(Fault::Conflict.into());
+    };
+    let (_, LocalRoomCommand::Send(send)) = request.scope(|_| Ok::<_, Error>(()))?.into_parts()
+    else {
+        return Err(Fault::Conflict.into());
+    };
+    Ok(send)
+}
+
 #[test]
 fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Result<(), Error> {
     let local = EddsaPrivateKey::from_seed([15; 32]).public_key();
@@ -54,6 +74,8 @@ fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Re
     let room = core.room(room_key, None)?;
     let role = SourceRole::Peer([11; 32]);
     let source = core.attach_source(room, role, padding::Decode::Absent, None)?;
+    let app = core.attach_source(room, SourceRole::Client, padding::Decode::Absent, None)?;
+    core.bind_service_client(app, public, [7; 32])?;
     let auth = member_auth_fixture(&mut core, room.slot, public)?;
 
     let mut originals: [SensitiveBuffer<FRAME_BYTES>; 2] =
@@ -76,7 +98,7 @@ fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Re
             PROFILE,
             padding::Encode::Absent,
         )?;
-        let hash = OriginalFrame::decode(frame.expose(), padding::Decode::Absent, LAYOUT)?.hash;
+        let hash = *OriginalFrame::decode(frame.expose(), padding::Decode::Absent, LAYOUT)?.hash();
         let mut original = node(core.instance, 0, 0, 1, 1, sequence)?;
         original.hash = hash;
         original.timestamp = sequence;
@@ -131,6 +153,15 @@ fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Re
     while core.pop_event().is_some() {}
 
     let charged = core.charged_bytes();
+    let mut ipc = [0; wire::SEND_PREFIX + FRAME_BYTES];
+    let peer = SignedPeer::new(11, 10)?;
+    let request = local_send(&room_key, peer.bytes(), &mut ipc)?;
+    let resolve_live = |_: &PublicKey, _, _: &Hash| Err(Fault::Conflict.into());
+    let resolve_peer = |_, _: &HashedContent<'_>| Err(Fault::Conflict.into());
+    assert!(matches!(
+        core.prepare_client_send(app, request, PROFILE, Some(&history), resolve_live),
+        Err(Error::Protocol(Fault::PermissionDenied))
+    ));
     for (frame, hash) in originals.iter().zip(hashes) {
         assert_eq!(
             core.receive_borrowed_with_history(source, META, LAYOUT, frame.expose(), history)?,
@@ -141,9 +172,57 @@ fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Re
         bad.copy_from_slice(frame.expose());
         bad[SIGNATURE_LEN - 1] ^= 1;
         assert_eq!(
-            OriginalFrame::decode(bad, padding::Decode::Absent, LAYOUT)?.hash,
+            *OriginalFrame::decode(bad, padding::Decode::Absent, LAYOUT)?.hash(),
             hash
         );
+        let incoming = core.prepare_peer_receive(
+            source,
+            frame.expose(),
+            PROFILE,
+            Some(&history),
+            resolve_peer,
+        )?;
+        assert_eq!(incoming.hash(), &hash);
+        assert!(incoming.is_archived());
+        core.receive_peer(incoming, false)?;
+        let incoming =
+            core.prepare_peer_receive(source, bad, PROFILE, Some(&history), resolve_peer)?;
+        assert_eq!(incoming.hash(), &hash);
+        assert!(core.receive_peer(incoming, false).is_err());
+
+        let request = local_send(&room_key, frame.expose(), &mut ipc)?;
+        assert!(matches!(
+            core.prepare_client_send(source, request, PROFILE, Some(&history), resolve_live),
+            Err(Error::Permission)
+        ));
+        let send = core.prepare_client_send(app, request, PROFILE, Some(&history), resolve_live)?;
+        assert!(send.is_archived());
+        assert_eq!(send.hash(), &hash);
+        core.receive_client_send(send)?;
+
+        let send = core.prepare_client_send(app, request, PROFILE, Some(&history), resolve_live)?;
+        // Applying an authenticated ID transition changes the assignment in
+        // place, without changing this source's generation.
+        let row = core.rooms.get_mut(room.slot)?.sources.get_mut(app.slot)?;
+        let old_id = row.member_id.replace([8; 32]);
+        assert_eq!(
+            core.receive_client_send(send),
+            Err(Fault::StaleGeneration.into())
+        );
+        assert!(matches!(
+            core.prepare_client_send(app, request, PROFILE, Some(&history), resolve_live),
+            Err(Error::Permission)
+        ));
+        core.rooms
+            .get_mut(room.slot)?
+            .sources
+            .get_mut(app.slot)?
+            .member_id = old_id;
+
+        let request = local_send(&room_key, bad, &mut ipc)?;
+        let send = core.prepare_client_send(app, request, PROFILE, Some(&history), resolve_live)?;
+        assert_eq!(send.hash(), &hash);
+        assert!(core.receive_client_send(send).is_err());
         assert!(
             core.receive_borrowed_with_history(source, META, LAYOUT, bad, history)
                 .is_err()
@@ -324,7 +403,7 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
         ));
         raw[SIGNATURE_LEN - 1] ^= 1;
         assert_eq!(
-            OriginalFrame::decode(raw, padding::Decode::Absent, LAYOUT)?.hash,
+            *OriginalFrame::decode(raw, padding::Decode::Absent, LAYOUT)?.hash(),
             hashes[index]
         );
         assert!(

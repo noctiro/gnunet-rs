@@ -1,10 +1,6 @@
 //! DNS egress retains the original job under shared output pressure.
 
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the retained output and decoded DNS response at each admission boundary"
-)]
 
 use gnunet_exit::{
     PeerProfiles,

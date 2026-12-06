@@ -1,10 +1,7 @@
 # GNUnet for OpenHarmony apps
 
-`libgnunet_node.so` exposes the [Rust node SDK](../sdk/README.md) through
-Node-API to Stage-model applications on the OpenHarmony standard system.
-`GnNode` owns a single ArkTS `ThreadWorker`.
-The worker serializes calls to the original Rust node and joins it during
-`close()`.
+`GnNode` runs the [node SDK](../sdk/README.md) in an ArkTS `ThreadWorker`
+for Stage-model apps on the OpenHarmony standard system.
 
 For a foreground executable managed by the system image, use the
 [standard-system recipe](system/README.md) or the
@@ -30,18 +27,12 @@ rustup target add $(sh platform/openharmony/build-sdk.sh --rust-targets)
 sh platform/openharmony/build-sdk.sh
 ```
 
-Pass ABI names such as `arm64-v8a` to build a subset. The script builds the
-Rust archive and links the C++ Node-API module with the same SDK. It stages the
-native binaries, ArkTS sources and package metadata as a source HAR module under
-`target/openharmony/` and writes its absolute directory to standard output.
-Build messages go to standard error. The binary contains a static C++ runtime.
-Use the same runtime linking mode across the application's native libraries.
-Set `GNUNET_OHOS_BUILD_JOBS` to select build concurrency. [OpenHarmony C++ linking modes](https://gitcode.com/openharmony/docs/blob/master/zh-cn/application-dev/napi/build-with-ndk-overview.md)
-
-The [SDK workflow](../../.github/workflows/openharmony-sdk.yml) verifies the
-[pinned SDK and application tools](sdk-release.json) before extraction. The
-Linux quality gate uploads the linked source module, then builds an independent
-application from that artifact. It also supports manual runs.
+Pass ABI names such as `arm64-v8a` to build a subset. The builder prints
+the absolute source HAR directory under `target/openharmony/`. The native
+libraries link the C++ runtime statically; use the same mode for the app's
+other native libraries. Set `GNUNET_OHOS_BUILD_JOBS` to set concurrency.
+The [SDK workflow](../../.github/workflows/openharmony-sdk.yml) uses the
+[pinned SDK and tools](sdk-release.json) and checks the system-image binaries.
 
 ## App integration
 
@@ -82,22 +73,27 @@ in its own project for device installation. [HAR libraries](https://github.com/o
 
 With OHPM, Hvigor, JDK 17 and Python 3.11 or later, verify a source module
 downloaded from the workflow. The OpenHarmony SDK home must contain the
-`23` API directory with its application build components and `ark_disasm`.
+[pinned API](sdk-release.json) directory with its application build components
+and `ark_disasm`. The verifier uses this API level for the consumer project.
 
 ```sh
-python3 platform/openharmony/verify_consumer.py /path/to/source-har \
+python3 tools/ci/sdk-consumers/openharmony/verify_consumer.py /path/to/source-har \
     --sdk-home /path/to/openharmony-sdk
 ```
 
-The verifier requires the full [ABI profile](abis.tsv). It builds an unsigned
-release HAP and checks the unchanged native library for each ABI, the entry ability,
-the SDK facade and the SDK worker. CI publishes that HAP as
-`gnunet-openharmony-consumer-unsigned-hap`.
+Use `--check-source` instead of `--sdk-home` for a source-only check without
+application tools. The consumer expects the full [ABI profile](abis.tsv).
+Use `--source-sha256` with the digest from the packaging job when verifying
+a CI download. The `gnunet-openharmony-consumer-unsigned-hap` artifact contains
+the HAP and `consumer.json`; record its receipt digest from the original CI
+summary.
 
 ## Signed consumer lifecycle
 
-Sign the verified HAP with a release provisioning profile accepted by the
-selected test device. The consumer uses the application context's bundle-wide
+Download the HAP and its receipt from the same CI artifact. Sign the HAP with
+a release provisioning profile accepted by the selected test device. Use the
+clean checkout from that CI run and the receipt SHA-256 recorded in its summary.
+The consumer uses the application context's bundle-wide
 `filesDir` and `cacheDir`, which must pass the node's private-directory check.
 Keep both HAPs. Run the lifecycle probe from the repository root with the
 device's explicit `hdc` connect key and a new results directory:
@@ -105,107 +101,94 @@ device's explicit `hdc` connect key and a new results directory:
 ```sh
 mkdir -p target/openharmony/device
 results=$(mktemp -d target/openharmony/device/lifecycle.XXXXXXXX)
-python3 tools/ci/openharmony-sdk-consumer/run-device.py \
-    hdc "$connect_key" "$unsigned_hap" "$signed_hap" "$results"
+python3 tools/ci/sdk-consumers/openharmony/run_device.py \
+    hdc "$connect_key" "$unsigned_hap" "$signed_hap" "$results" \
+    --consumer-receipt "$consumer_receipt" --receipt-sha256 "$ci_receipt_sha256"
 ```
 
-The runner checks that signing preserved the verified HAP contents. Use an
-exclusive test device without an existing `org.gnunet.consumer` installation
-or concurrent installer. The runner installs the signed app and launches it
-twice. Each launch checks that the node has a peer identity and bound TCP and
-UDP listeners, accepts DNS updates, and shuts down along with its worker. Both
-launches must report the same peer identity. The runner retains its logs and
-receipts and removes the test installation. VPN protection and
-descriptor retirement require separate [device qualification](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
+Use an exclusive test device without an existing `org.gnunet.consumer`
+installation or concurrent installer. The probe checks for identical signed
+content, exercises listening and outbound modes, and checks DNS updates,
+shutdown and preserved identity. Keep the result directory and record the
+printed `device.json` digest separately.
+
+On a clean checkout of the same candidate, replay the retained evidence with
+Python 3.11 or later and Git:
+
+```sh
+python3 tools/ci/sdk-consumers/openharmony/replay_device.py \
+    --revision "$candidate_commit" --consumer-receipt "$consumer_receipt" \
+    --receipt-sha256 "$ci_receipt_sha256" --device-receipt-sha256 "$device_receipt_sha256" \
+    --unsigned-hap "$unsigned_hap" --signed-hap "$signed_hap" --evidence "$results"
+```
+
+Replay checks the original candidate, signed content, and recorded lifecycle
+without contacting the device. VPN protection and descriptor retirement require
+separate [device qualification](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
 
 ## Optional trusted bootstrap HELLOs
 
-Supply application-selected official HELLO URL files when packaging.
-
-```sh
-GNUNET_BOOTSTRAP_HELLO_DIR=/absolute/trusted-hellos \
-  sh platform/openharmony/build-sdk.sh
-```
-
-The shared producer stages `src/main/resources/rawfile/gnunet/hellos.list`
-and numbered files under `gnunet/hellos` in the source HAR. There are no default
-peers or network downloads. The canonical ASCII index lists at most 1024 consecutive
-filenames starting at `0000.hello`; each file is at most 65535 bytes and their
-total is at most 4 MiB.
-
-Install the trusted module resources before launching the node.
+Install [packaged HELLOs](../sdk/README.md#bootstrap-hellos) from the source
+HAR's raw resources before starting the node:
 
 ```typescript
-import { GnNode, IncludedHellos } from 'gnunet_node';
+import { GnNode, IncludedHellos, ListeningPeers } from 'gnunet_node';
 
 const bootstrapDataDir = await IncludedHellos.install(context.resourceManager, context.filesDir);
 const node = await GnNode.launch({
   stateDir,
   ipcDir,
   bootstrapDataDir,
-  tcpBind: '127.0.0.1:0',
-  udp4Bind: '127.0.0.1:0',
+  peers: new ListeningPeers('127.0.0.1:0', '127.0.0.1:0'),
   startupTimeoutMs: 15000,
   drainTimeoutMs: 5000
 });
 ```
 
-The installer uses the public resource manager and asynchronous FileIO APIs.
-It writes a fresh app-private generation and returns its absolute data root
-only after all listed bodies complete. An incomplete write or sync/close error
-fails installation; cleanup failures remain in the diagnostic. Keep a returned
-generation unchanged until every node using it has closed, then remove it when
-the app no longer needs it. Later installations leave earlier generations
-intact. [Raw module resources](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-localization-kit/js-apis-resource-manager.md#getrawfilecontent9-1) · [FileIO operations](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-core-file-kit/js-apis-file-fs.md)
-
-`bootstrapDataDir` is optional and preserves `configFile`. The shared Rust
-startup selects the official PEERSTORE import and performs canonical signature,
-expiry and public-record checks; see the [SDK contract](../sdk/README.md).
-
 ## Lifecycle
 
-Pass existing app-owned directories without group or other access. The IPC
-directory must be short enough for native Unix socket names. The application
-context's bundle-wide directories on a release install can supply these roots.
-Module context getters and debug provisioning may create group-accessible
-directories; provide distinct private paths when those roots fail validation.
-Set `configFile` to an optional
-absolute GNUnet configuration path, including optional
-[QUIC and HTTP/3 listeners](../sdk/README.md#inputs-and-capabilities). `dnsServers` accepts space-separated numeric
-IP addresses or IP:port endpoints. A zero listener port asks the OS for a port.
+Use existing private state and IPC directories with short Unix socket paths.
+Release installs can use the application context's bundle-wide directories.
+If module context or debug provisioning creates group-accessible directories,
+provide private paths instead. `configFile` accepts an absolute path;
+`dnsServers` accepts space-separated numeric endpoints.
+
+Use `ListeningPeers(tcpBind, udp4Bind, udp6Bind)` for listeners and omit unused
+binds. `ListeningPeers()` reads binds from the configuration file.
+Use `OutboundTcpPeers` for [dial-only mode](../sdk/README.md#inputs-and-capabilities).
+`snapshot.listeners` exposes the initial inventory with network-order IP octets
+and numeric IPv6 scope and flow information.
 
 ```typescript
-import { GnNode, NodePhase } from 'gnunet_node';
+import { GnNode, ListeningPeers, NodePhase } from 'gnunet_node';
 
 const node = await GnNode.launch({
   stateDir,
   ipcDir,
-  tcpBind: '127.0.0.1:0',
-  udp4Bind: '127.0.0.1:0',
+  peers: new ListeningPeers('127.0.0.1:0', '127.0.0.1:0'),
   startupTimeoutMs: 15000,
   drainTimeoutMs: 5000
 });
 
 const snapshot = await node.snapshot();
 if (snapshot.phase === NodePhase.Ready) {
-  console.info(`GNUnet TCP ${snapshot.tcpPort} and UDP ${snapshot.udp4Port}`);
+  for (const listener of snapshot.listeners) {
+    console.info(`Transport ${listener.transport} IPv${listener.family} port ${listener.port}`);
+  }
 }
 ```
 
-`launch()` returns after native startup is scheduled. Use `snapshot()` to
-observe readiness, the peer identity, port assignments and a terminal failure.
-Use `notifyNetworkChange()` from an application network callback to request
-an address rescan.
-Use `requestStop()` to keep observing retirement, then `await node.close()` to
-release the original node and worker. An ability or application owner retains
-this handle and requests close at the end of its chosen lifetime. The native
-lifecycle binding is synchronous and belongs on the worker.
+`launch()` schedules native startup. Use `snapshot()` to observe readiness or
+failure and `notifyNetworkChange()` for a rescan. Use `requestStop()` to observe
+retirement, then await `close()` to join the worker. Keep the handle for the
+lifetime of its owning app or ability.
 
 ## VPN extension resource ownership
 
 `GnNode.launchVpn()` runs the descriptor provider in a dedicated
-`VpnExtensionAbility` process on API 22 and later. Retain the node at extension
-scope and close it before returning the extension's resources.
+`VpnExtensionAbility` process on API 22 and later. Use the same `NodeOptions.peers`
+selection as for `launch()`. Retain the node at extension scope and close it
+before returning the extension's resources.
 
 ```typescript
 import { GnNode } from 'gnunet_node';
@@ -223,25 +206,15 @@ starts are exclusive. The process stays dedicated to this profile after
 retirement because the framework supplies no process-unbind receipt.
 [Official process protection](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-network-kit/js-apis-net-vpnExtension.md#protectprocessnet22)
 
-VPN startup also owns one system-default network observer. By default it sends
-native address-rescan hints and keeps application-selected DNS endpoints. To use
-OS DNS, pass `upstreamNetwork: { allowUnencryptedDns: true, onError }` in
-`VpnNodeOptions`. This explicit permission must cover the application's encrypted
-or private DNS policy; the public connection properties provide no such status.
-Automatic DNS starts with an empty Resolver list, then replaces it only from a
-qualified physical-network snapshot. `dnsAddresses` still configures the VPN
-interface's DNS settings. The observer never changes the protected process's
-network binding. Automatic DNS is the sole DNS authority for that node;
-`setDnsServers()` rejects while it is attached. The default path-only mode keeps
-manual DNS updates available.
+VPN startup observes the default network for rescans. Pass
+`upstreamNetwork: { allowUnencryptedDns: true, onError }` to also use qualified
+physical-network DNS. Otherwise the observer preserves application-selected
+upstreams. `dnsAddresses` configures the VPN interface separately. See
+[live DNS](#live-dns-and-default-network-ownership).
 
-Use the VPN interface name for your deployment and an explicit
-`maximumPacket` in the platform's 576–1500 byte range. The Worker forwards
-the configured GNUnet address, route and MTU for each enabled family, with
-any explicit `dnsAddresses`. Rust duplicates the public nonblocking vNIC
-descriptor from the original successful `VpnConnection.create()`. The
-framework retains the original descriptor. The Worker carries only
-configuration and completion messages. [Official VPN settings and descriptor](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-network-kit/js-apis-net-vpnExtension.md#vpnconnection)
+Supply the deployed interface name and a `maximumPacket` from 576 to 1500
+bytes. Rust duplicates the nonblocking vNIC descriptor returned by
+`VpnConnection.create()`. The framework keeps the original.
 
 `close()` requests native retirement, services its original removal command,
 waits for `VpnConnection.destroy()` to confirm absence, and joins the Worker.
@@ -252,14 +225,9 @@ cleanup. [Extension lifecycle](https://github.com/openharmony/docs/blob/master/e
 ## Live DNS and default-network ownership
 
 `await node.setDnsServers(['192.0.2.53:53', '[fe80::53%4]:53'])` replaces the
-upstreams of a starting or ready node without replacing its owner.
-`await node.setDnsServers([])` clears them. The list contains at most 32 numeric
-IP addresses or IP:port endpoints, with numeric IPv6 scopes. The Worker keeps
-one DNS command in flight and one latest snapshot, including an empty
-revocation. DNS and stop commands have their own bounded admission slots so an
-ordinary request queue at capacity cannot discard them. A completed call means
-the Rust owner accepted the update; pending updates can coalesce. Each accepted
-update also requests an address rescan.
+upstreams of a starting or ready node. An empty list clears them. Use up to
+32 numeric endpoints, with numeric IPv6 scopes. Accepted updates request a
+rescan and may coalesce.
 
 An application can opt into the system default-network observer:
 
@@ -270,33 +238,18 @@ await node.followDefaultNetwork({
 });
 ```
 
-This observer requires `ohos.permission.GET_NETWORK_INFO`. Passing
-`allowUnencryptedDns: false` observes path changes while preserving explicit DNS.
-It owns one `NetConnection` registration shared with VPN startup, unregisters on
-stop, close or Worker failure, and records failures for `snapshot()` and `close()`.
-An update failure requests stop and reaches `onError`. Close waits for the
-original OS read and unregister results as well as the Rust worker join.
-The consuming application declares the permission; the SDK does not grant it.
-OS permission or registration refusals are surfaced and stop the original node.
+Declare `ohos.permission.GET_NETWORK_INFO` for the observer. Pass
+`allowUnencryptedDns: false` for path-only observation with manual DNS.
+With automatic DNS enabled, manual updates are rejected. The public
+`ConnectionProperties` API does not report encrypted DNS policy, so only opt in
+when ordinary DNS is permitted. An observer failure requests stop and reaches
+`onError`; `close()` waits for network unregistration and worker retirement.
 [OpenHarmony network connection API](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-network-kit/js-apis-net-connection.md#netconnection)
 
-Callbacks act as coalesced wake hints. One serialized reader obtains
-`getDefaultNet()`, reads that exact handle's properties and confirms the current
-default and observer generation before publishing DNS. The documented system
-default excludes VPN and is independent of application network binding. A
-handoff or loss first revokes the old automatic DNS list. A late query, replaced
-network or callback after close cannot publish a snapshot. The observer does not
-read DNS from callback payloads or activate a selected bearer network.
-[System default network contract](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-network-kit/js-apis-net-connection.md#connectiongetdefaultnet)
-
-Only explicit permission enables ordinary DNS queries to OS endpoints. The
-public `ConnectionProperties` API has no encrypted-DNS policy field. Without
-that permission, supply policy-qualified endpoints with `setDnsServers()`.
-Automatic snapshots are bounded to 32 servers and 4096 ASCII bytes. Explicit
-numeric IPv6 scopes are preserved. For unscoped link-local DNS, the qualified
-snapshot's `interfaceName` is resolved with native `if_nametoindex()`, once per
-snapshot when needed. Missing interfaces omit that endpoint; native lookup
-failure is reported. Names must fit `IF_NAMESIZE` without truncation or NUL.
-Automatic DNS rejects manual updates; path-only observation permits them.
-[Address properties](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-network-kit/js-apis-net-connection.md#connectionproperties) ·
-[Native interface lookup restrictions](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/native-lib/guidance-on-ndk-libc-interfaces-affected-by-permissions.md#common-selinux-affected-interfaces)
+A handoff or loss clears the old automatic list. The observer reads the system
+default, which excludes VPN and is independent of application network binding.
+It does not bind the node to that network. Automatic lists accept up to 32
+endpoints and 4096 ASCII bytes. For unscoped link-local endpoints, the SDK uses
+the default network's interface index or omits the endpoint if no interface
+exists.
+[System default network](https://github.com/openharmony/docs/blob/master/en/application-dev/reference/apis-network-kit/js-apis-net-connection.md#connectiongetdefaultnet)

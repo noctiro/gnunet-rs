@@ -231,12 +231,7 @@ impl<'node, 'book, 'app, E: Entropy> State<'node, 'book, '_, 'app, '_, '_, '_, '
         if book.current_neighbor(path[1]).is_none() {
             return Err(ProtocolError::NotReady);
         }
-        let previous = self.tunnels[tunnel].route;
-        self.ensure_path(tunnel, book, path, now, Some(deadline))?;
-        let Some(route) = self.tunnels[tunnel]
-            .route
-            .filter(|route| Some(*route) != previous)
-        else {
+        let Some(route) = self.open_path(tunnel, book, path, now, Some(deadline))? else {
             return Ok(false);
         };
         if let DiscoveryOwner::Repair { .. } = wanted.owner {

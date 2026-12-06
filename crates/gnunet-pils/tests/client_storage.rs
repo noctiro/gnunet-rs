@@ -1,20 +1,21 @@
 //! Optional native storage and phased MQ retirement without changing wire/owner rules.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible storage/lifecycle regressions assert independent protocol and capacity facts"
-)]
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_hello::{BLOCK_HEADER_LEN, HelloBuilder, Scratch, Workspace};
 use gnunet_pils::{
-    HelloLimits, MasterKey, Profile, Service,
-    client::{
-        ByteStorage, Client, HeapBytes, HeapClient, Inbound, Instance, KeyTarget, LocalKeyStatus,
-    },
+    HelloLimits, Profile,
+    client::{HeapClient, Inbound, Instance, LocalKeyStatus},
+};
+#[cfg(feature = "service")]
+use gnunet_pils::{
+    MasterKey, Service,
+    client::{ByteStorage, Client, HeapBytes, KeyTarget},
 };
 use gnunet_types::Error;
+#[cfg(feature = "service")]
+use gnunet_wire::official::SignaturePurpose;
 use gnunet_wire::official::{
-    AbsoluteTime, SignaturePurpose,
+    AbsoluteTime,
     pils::{PEER_UPDATE_PREFIX, PeerUpdate},
 };
 fn limits() -> HelloLimits {
@@ -55,7 +56,11 @@ fn canonical_announcements_need_no_scratch_and_unordered_ones_keep_the_original_
             block: wire_block,
         }
         .encode(&mut frame)?;
-        let Inbound::Identity { identity, .. } = client.receive_with_scratch(
+        let Inbound::Identity {
+            identity,
+            local_key,
+            ..
+        } = client.receive_with_scratch(
             epoch,
             &mut frame,
             Scratch::Growable(&mut workspace),
@@ -65,6 +70,8 @@ fn canonical_announcements_need_no_scratch_and_unordered_ones_keep_the_original_
             return Err(Error::NotReady);
         };
         let announcement = client.announcement().ok_or(Error::NotReady)?;
+        assert_eq!(local_key, LocalKeyStatus::Disabled);
+        assert_eq!(identity.peer(), key.public_key());
         assert_eq!(identity.address_hash(), hash);
         assert_eq!(announcement.block(), wire_block);
         if normalize {
@@ -79,6 +86,7 @@ fn canonical_announcements_need_no_scratch_and_unordered_ones_keep_the_original_
     }
     Ok(())
 }
+#[cfg(feature = "service")]
 #[test]
 fn exact_native_backing_handles_full_wire_request_without_embedding_payload_arrays()
 -> Result<(), Error> {
@@ -122,6 +130,7 @@ fn exact_native_backing_handles_full_wire_request_without_embedding_payload_arra
     assert_eq!(client.pending(), 0);
     Ok(())
 }
+#[cfg(all(feature = "service", feature = "local-key"))]
 #[test]
 fn phased_loss_revokes_old_authority_before_retry_clock_registration() -> Result<(), Error> {
     let mut instance = Instance::new();

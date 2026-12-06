@@ -205,10 +205,6 @@ pub(crate) fn iso(input: &[u16]) -> io::Result<Option<Civil>> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Gregorian boundary fixtures compare native-independent field and epoch contracts"
-    )]
     use super::*;
     #[test]
     fn signed_epochs_and_expanded_iso_years_preserve_complete_fields() -> io::Result<()> {

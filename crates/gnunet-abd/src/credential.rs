@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::mem::size_of;
 use gnunet_crypto::{
     EddsaPrivateKey,
     gns::{PkeySecret, verify_edkey, verify_pkey},
@@ -7,6 +8,8 @@ use gnunet_identity::SecretKey;
 use gnunet_types::Error;
 use gnunet_wire::official::abd::{self, Delegate, Key, SignedDelegate};
 use zeroize::Zeroizing;
+
+const KEY_TAG_BYTES: usize = size_of::<u32>();
 
 /// Owned public blindable key including its original BE32 curve type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,29 +90,7 @@ impl Credential {
         let value = signed.delegate();
         check_attributes(value, maximum)?;
         time.valid_until(value.expiration_us)?;
-        let public: &[u8; 32] = value
-            .issuer
-            .material()
-            .try_into()
-            .map_err(|_| Error::Malformed)?;
-        let signature: &[u8; 64] = value.signature[4..]
-            .try_into()
-            .map_err(|_| Error::Malformed)?;
-        match value.issuer.kind() {
-            abd::PKEY => verify_pkey(
-                public,
-                abd::DELEGATE_PURPOSE,
-                &[signed.signed_bytes()],
-                signature,
-            )?,
-            abd::EDKEY => verify_edkey(
-                public,
-                abd::DELEGATE_PURPOSE,
-                &[signed.signed_bytes()],
-                signature,
-            )?,
-            _ => return Err(Error::Unsupported),
-        }
+        authenticate(value, &[signed.signed_bytes()])?;
         Ok(Self {
             bytes: crate::resource::copy(input, available)?,
         })
@@ -127,34 +108,14 @@ impl Credential {
         }
         check_attributes(value, maximum)?;
         time.valid_until(value.expiration_us)?;
-        let n = value.record_len()?;
-        let mut bytes = crate::resource::filled(n, 0u8, available)?;
-        value.encode_record(&mut bytes)?;
-        // Authenticate in place instead of keeping a second retained allocation.
-        let result = Self { bytes };
-        result.authenticate(time, maximum)?;
-        Ok(result)
-    }
-    fn authenticate(&self, time: Time, maximum: usize) -> Result<(), Error> {
-        let signed = self.view()?;
-        let value = signed.delegate();
-        check_attributes(value, maximum)?;
-        time.valid_until(value.expiration_us)?;
-        let public: &[u8; 32] = value
-            .issuer
-            .material()
-            .try_into()
-            .map_err(|_| Error::Malformed)?;
-        let sig: &[u8; 64] = value.signature[4..]
-            .try_into()
-            .map_err(|_| Error::Malformed)?;
-        match value.issuer.kind() {
-            abd::PKEY => verify_pkey(public, abd::DELEGATE_PURPOSE, &[signed.signed_bytes()], sig),
-            abd::EDKEY => {
-                verify_edkey(public, abd::DELEGATE_PURPOSE, &[signed.signed_bytes()], sig)
-            }
-            _ => Err(Error::Unsupported),
+        let canonical = value.canonical()?;
+        if canonical.encoded_len() > available {
+            return Err(Error::Capacity);
         }
+        canonical.with_signed_parts(|parts| authenticate(value, parts))?;
+        let mut bytes = crate::resource::filled(canonical.encoded_len(), 0u8, available)?;
+        canonical.encode(&mut bytes)?;
+        Ok(Self { bytes })
     }
     /// Borrow the immutable canonical signed record.
     pub fn view(&self) -> Result<SignedDelegate<'_>, Error> {
@@ -171,6 +132,21 @@ impl Credential {
         self.bytes.capacity()
     }
 }
+fn authenticate(delegate: Delegate<'_>, parts: &[&[u8]]) -> Result<(), Error> {
+    let public = delegate
+        .issuer
+        .material()
+        .try_into()
+        .map_err(|_| Error::Malformed)?;
+    let signature = delegate.signature[KEY_TAG_BYTES..]
+        .try_into()
+        .map_err(|_| Error::Malformed)?;
+    match delegate.issuer.kind() {
+        abd::PKEY => verify_pkey(public, abd::DELEGATE_PURPOSE, parts, signature),
+        abd::EDKEY => verify_edkey(public, abd::DELEGATE_PURPOSE, parts, signature),
+        _ => Err(Error::Unsupported),
+    }
+}
 fn check_attributes(value: Delegate<'_>, maximum: usize) -> Result<(), Error> {
     let valid = |s: &[u8]| {
         !s.is_empty() && s.len() <= maximum && !s.contains(&0) && core::str::from_utf8(s).is_ok()
@@ -181,50 +157,56 @@ fn check_attributes(value: Delegate<'_>, maximum: usize) -> Result<(), Error> {
     Ok(())
 }
 
+/// Fields granted together under one issuer signature and expiration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Grant<'a> {
+    /// Principal to which the issuer grants the role.
+    pub subject: Principal,
+    /// Issuer role to grant, excluding the canonical NUL.
+    pub issuer_attribute: &'a [u8],
+    /// Optional role restriction on the subject, excluding the canonical NUL.
+    pub subject_attribute: Option<&'a [u8]>,
+    /// Absolute UTC expiration in GNUnet microseconds.
+    pub expiration_us: u64,
+}
+
 /// Issue a real original-key PKEY/EDKEY purpose28 credential. The secret owner
 /// is borrowed, temporary seeds/scalars are erased, and no entropy/FFI or native
 /// service is hidden here. Public attributes are signed exactly as supplied.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "explicit original signed fields, trusted time and finite resource profile are independent inputs"
-)]
 pub fn issue(
     secret: &SecretKey,
-    subject: Principal,
-    issuer_attribute: &[u8],
-    subject_attribute: Option<&[u8]>,
-    expiration_us: u64,
+    grant: Grant<'_>,
     time: Time,
     maximum: usize,
     available: usize,
 ) -> Result<Credential, Error> {
-    time.valid_until(expiration_us)?;
+    time.valid_until(grant.expiration_us)?;
     let issuer = secret.public_key()?;
+    let issuer = Key::new(&issuer)?;
     let mut signature = [0u8; abd::SIGNATURE_BYTES];
-    signature[..4].copy_from_slice(&issuer[..4]);
+    signature[..KEY_TAG_BYTES].copy_from_slice(&issuer.kind().to_be_bytes());
     let fields = Delegate {
         signature: &signature,
-        issuer: Key::new(&issuer)?,
-        subject: subject.view()?,
-        expiration_us,
-        issuer_attribute,
-        subject_attribute,
+        issuer,
+        subject: grant.subject.view()?,
+        expiration_us: grant.expiration_us,
+        issuer_attribute: grant.issuer_attribute,
+        subject_attribute: grant.subject_attribute,
     };
     check_attributes(fields, maximum)?;
-    let n = fields.record_len()?;
-    let mut bytes = crate::resource::filled(n, 0u8, available)?;
-    fields.encode_record(&mut bytes)?;
+    let canonical = fields.canonical()?;
+    let mut bytes = crate::resource::filled(canonical.encoded_len(), 0u8, available)?;
+    canonical.encode(&mut bytes)?;
+    let (signature, region) = bytes.split_at_mut(abd::SIGNATURE_BYTES);
     let mut material = Zeroizing::new([0u8; 32]);
-    material.copy_from_slice(&secret.expose_serialized()[4..]);
-    let sig = match u32::from_be_bytes([issuer[0], issuer[1], issuer[2], issuer[3]]) {
-        abd::PKEY => {
-            PkeySecret::from_bytes(*material)?.sign(abd::DELEGATE_PURPOSE, &[&bytes[68..]])?
-        }
+    material.copy_from_slice(&secret.expose_serialized()[KEY_TAG_BYTES..]);
+    let sig = match issuer.kind() {
+        abd::PKEY => PkeySecret::from_bytes(*material)?.sign(abd::DELEGATE_PURPOSE, &[region])?,
         abd::EDKEY => *EddsaPrivateKey::from_seed(*material)
-            .sign(abd::DELEGATE_PURPOSE, &bytes[68..])?
+            .sign(abd::DELEGATE_PURPOSE, region)?
             .as_bytes(),
         _ => return Err(Error::Unsupported),
     };
-    bytes[4..68].copy_from_slice(&sig);
+    signature[KEY_TAG_BYTES..].copy_from_slice(&sig);
     Ok(Credential { bytes })
 }

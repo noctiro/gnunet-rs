@@ -73,7 +73,7 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
     #[must_use]
     pub fn helper_initial_deadline(&self) -> Option<Instant> {
         match &self.tun {
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Some(PacketSource::Helper(io)) => Some(io.initial_deadline()),
             _ => None,
         }
@@ -135,11 +135,13 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
     }
     /// Wait the exact retired helper after physical shutdown. No clock sample or
     /// replacement PID is involved and pipe close alone is never called reap.
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     pub async fn reap_helper(&mut self) -> Option<tun::helper::Report> {
-        match &mut self.retiring_tun {
-            Some(owner) => owner.reap_helper().await,
-            None => None,
+        let report = self.retiring_helper.as_mut()?.reap().await?;
+        // Only an actual OS wait status releases the replacement fence.
+        if report.status.is_some() {
+            self.retiring_helper = None;
         }
+        Some(report)
     }
 }

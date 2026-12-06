@@ -54,7 +54,7 @@ impl Directory {
     /// serializes administrative namespace changes. FreeBSD additionally locks
     /// an independent original parent descriptor from the source identity
     /// check through the published identity check. Cooperating publishers
-    /// and removers use the same lock. Linux, Android, macOS, iOS and FreeBSD
+    /// and removers use the same lock. Linux, Android, Darwin and FreeBSD
     /// with `renameat2` request kernel no-replacement. Windows renames a captured
     /// handle and requires all handles to descendants to be closed.
     /// No file or directory synchronization is performed here.
@@ -129,7 +129,7 @@ mod unix {
         super::super::linux_rename::exclusive(parent, from, to)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_vendor = "apple")]
     pub(super) fn publish(parent: &Directory, from: &OsStr, to: &OsStr) -> io::Result<()> {
         use std::os::fd::AsFd;
         crate::directory::publish_noreplace(
@@ -162,9 +162,8 @@ mod unix {
 
     #[cfg(not(any(
         target_os = "android",
-        target_os = "ios",
         target_os = "linux",
-        target_os = "macos",
+        target_vendor = "apple",
         target_os = "freebsd"
     )))]
     pub(super) fn publish(_: &Directory, _: &OsStr, _: &OsStr) -> io::Result<()> {
@@ -174,7 +173,7 @@ mod unix {
         ))
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_vendor = "apple")]
     fn component(name: &OsStr) -> io::Result<std::ffi::CString> {
         use std::os::unix::ffi::OsStrExt;
         super::super::unix::leaf(name)?;

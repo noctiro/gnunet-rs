@@ -151,7 +151,7 @@ pub(super) fn retry(error: &messenger::Error) -> bool {
 }
 pub(super) fn room_key(settings: &Settings) -> Result<Hash, Failure> {
     let mut key = match &settings.room {
-        Some(name) => gnunet_crypto::hash512(name),
+        Some(name) => gnunet_hash::hash512(name),
         None => {
             let mut key = [0; 64];
             let mut entropy = OsEntropy::new();

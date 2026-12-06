@@ -57,6 +57,10 @@ impl Targets {
         Ok(targets)
     }
 
+    pub fn elapsed(self, clock: &dyn RuntimeClock) -> Result<bool, Error> {
+        Ok(Instant::now() >= self.hard || clock.sample()?.now.as_micros() >= self.until)
+    }
+
     pub fn check(self, clock: &dyn RuntimeClock) -> Result<Anchor, Error> {
         if Instant::now() >= self.hard {
             return Err(Fault::Deadline.into());
@@ -103,6 +107,43 @@ impl Bound {
         .check(clock)
     }
 }
+/// One native wake for any owner that tracks its own deadlines.
+#[derive(Default)]
+pub(crate) struct Alarm(Option<Pin<Box<Sleep>>>);
+
+impl Alarm {
+    #[cfg(test)]
+    pub(crate) fn armed_deadline(&self) -> Option<Instant> {
+        self.0.as_ref().map(|alarm| alarm.deadline())
+    }
+
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>, at: Option<Instant>) -> Option<Instant> {
+        let Some(at) = at else {
+            self.0 = None;
+            return None;
+        };
+        let now = Instant::now();
+        if now >= at {
+            return Some(now);
+        }
+        let alarm = self
+            .0
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        if alarm.deadline() != at {
+            alarm.as_mut().reset(at);
+        }
+        if alarm.as_mut().poll(cx).is_pending() {
+            return None;
+        }
+        let now = Instant::now();
+        if now < at {
+            cx.waker().wake_by_ref();
+            return None;
+        }
+        Some(now)
+    }
+}
+
 pub(crate) fn duration(value: Duration) -> Result<u64, Error> {
     let micros = u64::try_from(value.as_micros()).map_err(|_| Fault::Overflow)?;
     if micros == 0 || micros == u64::MAX || Instant::now().checked_add(value).is_none() {

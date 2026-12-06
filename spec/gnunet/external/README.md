@@ -1,8 +1,7 @@
 # External capability inventory
 
-The inventory describes externally observable GNUnet behavior rather than C
-function parity. [Release criteria](RELEASE.md) define the conformance gate;
-[implementation status](../../../IMPLEMENTATION_STATUS.md) lists open work.
+Use this inventory to locate external GNUnet behavior and its evidence. See
+the [release criteria](RELEASE.md) for the conformance gate.
 
 | Data | Role |
 | --- | --- |
@@ -14,10 +13,5 @@ function parity. [Release criteria](RELEASE.md) define the conformance gate;
 | [release-source-index.json](release-source-index.json) | Source bindings |
 | [release-review-catalog.json](release-review-catalog.json) | Reviewed cases, profiles, adapters and dispositions |
 | [release-evidence.json](release-evidence.json) | Evidence assignments |
-| [proposals/](proposals/) | Unadopted or partial capability proposals |
-
-Lock and schema files bind the inventories. A mapped entry point or registry ID
-does not establish full semantics. Required error, cancellation, reconnect,
-restart and recovery behavior needs its own cases and profile-specific evidence.
-Do not promote a partial proposal, source review or native-only fixture into
-complete external coverage.
+| [STATISTICS proposal](proposals/statistics-contracts.json) | Draft messages, callbacks and storage behavior |
+| [Contrib map](proposals/active-contrib-capabilities.json) | Active contrib implementation entry points |

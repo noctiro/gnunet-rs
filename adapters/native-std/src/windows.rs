@@ -183,10 +183,6 @@ pub fn local_fqdn() -> Result<OsString, NativeError> {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert the actual Unicode hostname and native validation error"
-    )]
     fn hostname_is_native_and_nul_names_are_rejected() -> io::Result<()> {
         let name = hostname()?;
         let bytes: Vec<_> = name.encode_wide().collect();

@@ -5,7 +5,7 @@ mod observation;
 mod reporting;
 use crate::statistics::{NoStatistics, StatisticsFactory};
 mod settings;
-use crate::tls::Profile;
+use crate::Profile;
 use gnunet_program_host::{
     logging::Logger,
     policy::Level,
@@ -15,7 +15,7 @@ use gnunet_program_host::{
 use gnunet_service_startup::ClientStartup;
 use reporting::Reports;
 use settings::Settings;
-use std::{cell::RefCell, error::Error, io, rc::Rc, sync::Arc};
+use std::{cell::RefCell, error::Error, rc::Rc, sync::Arc};
 mod drive;
 mod failure;
 mod scheduling;
@@ -70,10 +70,7 @@ pub fn run_with_statistics<F: StatisticsFactory + 'static>(
         Default::default(),
         std::env::args_os(),
         &program::Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     );
     let reports = Rc::new(RefCell::new(Reports::new(logger, clock.clone(), profile)));
     #[cfg(unix)]
@@ -105,10 +102,12 @@ pub fn run_with_statistics<F: StatisticsFactory + 'static>(
         let settings = Settings::read(prepared.main().config, profile)?;
         #[cfg(unix)]
         {
-            let user =
-                gnunet_service_startup::configured_user(prepared.main().config, profile.section())?
-                    .map(|n| gnunet_service_startup::resolve_user(&n))
-                    .transpose()?;
+            let user = gnunet_service_startup::configured_user(
+                prepared.main().config,
+                crate::profile::section(profile),
+            )?
+            .map(|n| gnunet_service_startup::resolve_user(&n))
+            .transpose()?;
             let privilege = gnunet_service_startup::apply_privileges(
                 user.as_ref(),
                 gnunet_service_startup::GroupsProfile::WithInitgroups,
@@ -124,7 +123,7 @@ pub fn run_with_statistics<F: StatisticsFactory + 'static>(
         #[cfg(windows)]
         gnunet_service_startup::verify_configured_identity(
             prepared.main().config,
-            profile.section(),
+            crate::profile::section(profile),
         )?;
         if reports.borrow().failed() {
             return Ok(());

@@ -1,14 +1,16 @@
 # PT protocol core
 
 This crate implements GNUnet DNS translation and DNS-over-CADET state machines.
-Packet and advertisement codecs work without allocation; the `alloc` feature
-adds the bounded business owner. The [native host](../../adapters/pt-std/)
-connects it to DNS, VPN, DHT and CADET clients.
+The default packet and CADET frame codecs require neither allocation nor
+cryptography. Enable `discovery` for signed DNS exits, or `alloc` for the
+bounded service core including discovery. The [native host](../../adapters/pt-std/)
+connects the core to DNS, VPN, DHT and CADET clients.
 
 ## Public interfaces
 
 - `packet` validates DNS packets and transforms selected A/AAAA records.
-- `exit` verifies signed advertisements and encodes CADET DNS messages 193/194.
+- `exit` encodes CADET DNS messages 193/194. Its discovery helpers reuse the
+  [BLOCK DNS advertisement](../gnunet-block/README.md#memory-and-dependencies) and hash the CADET port.
 - `core::Core` retains original DNS callbacks, allocation jobs, discovery tokens,
   channels, attempts, deadlines and reply-write obligations.
 
@@ -60,6 +62,10 @@ Signed advertisements use official purpose 11 and bind expiration to the peer.
 Discovery uses SHA512("dns"), DHT block type 10, replication 1, options 1 and an
 empty extended query. CADET uses SHA512("exit-dns"). Each channel has unique DNS
 IDs, bounded attempts, response correlation and explicit send/receive credit.
+
+`Discovery::result` checks the DHT key, block type and signed extent and
+binds the candidate to its lookup. `Core::advertisement` verifies the
+signature and requires a future expiration before granting exit authority.
 
 PRE admission reserves one buffer large enough for the encoded query and the
 attached source's maximum permitted DNS reply and saves the original transaction

@@ -685,7 +685,7 @@ impl<'n, 'g> Server<'n, 'g> {
                 .job
                 .retired(&active.binding.effect, &active.binding.source)?;
         } else {
-            let records = answer.result()?.records();
+            let records = answer.records().parse_record_set()?;
             // One valid original callback (also zero records), before fallible
             // allocation/business completion. Cancel/refusal/loss never counts.
             if !active.binding.cancelling

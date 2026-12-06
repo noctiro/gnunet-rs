@@ -5,7 +5,7 @@ use crate::{
     APEX, MAX_RECORDS, RecordData, RecordType, SecretKeyView,
     policy::{ReadPolicy, expiration_indexed},
 };
-use core::ops::Range;
+use core::{num::NonZeroU64, ops::Range};
 use gnunet_gnsrecord::RecordEncoding;
 use gnunet_types::Error;
 
@@ -72,12 +72,15 @@ impl OwnedRecords {
         &'data self,
         label: &[u8],
         policy: ReadPolicy,
+        withdrawal: Option<NonZeroU64>,
         nickname: Option<RecordData<'data>>,
         critical: fn(RecordType) -> bool,
         maximum: usize,
     ) -> Result<(Self, u64), Error> {
         let original = self.view()?.records();
-        let required = original.len() + usize::from(nickname.is_some());
+        let withdrawal = policy.private_withdrawal(withdrawal);
+        let can_extend = nickname.is_some() || withdrawal.is_some();
+        let required = original.len() + usize::from(can_extend);
         if required > MAX_RECORDS {
             return Err(Error::Capacity);
         }
@@ -97,6 +100,7 @@ impl OwnedRecords {
         let floor = policy.visit(
             label,
             original,
+            withdrawal,
             nickname,
             critical,
             |record, expiry, changed| {

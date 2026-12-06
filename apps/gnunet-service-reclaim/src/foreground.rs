@@ -1,10 +1,9 @@
 //! Actual caller-polled SERVICE, original providers and diagnostic publisher.
-use crate::{Failure, settings::Settings};
+use crate::{Failure, settings::Settings, statistics};
 use gnunet_program_host::{policy::Level, reporting::Reporter, service::native::Context};
 use gnunet_reclaim_host::{
     EndpointSource, SystemProviders, gns, namestore,
     server::{self, Event, Progress, Server},
-    statistics,
 };
 use gnunet_resolver_broker::{Driver as ResolverDriver, LiveConfiguration};
 use gnunet_service_runtime::{
@@ -210,7 +209,8 @@ async fn turn(
                 _ => {
                     if let Some(stats) = statistics {
                         if errors.statistics.is_none()
-                            && let Err(error) = stats.refresh(server.metrics())
+                            && let Err(error) =
+                                stats.refresh(statistics::snapshot(server.metrics()))
                         {
                             statistics_error(errors, error, &reporter);
                         }
@@ -285,15 +285,14 @@ pub(super) async fn run(context: Context<'_, Settings>) -> Result<(), Failure> {
         },
         providers,
     )?;
-    let mut statistics_instance = gnunet_client::statistics_handle::Instance::new();
+    let mut statistics_instance = statistics::Instance::new();
     let mut errors = Failures::default();
     let statistics = match statistics::Owner::new(
         &mut statistics_instance,
         live,
         resolution,
         clock,
-        server.metrics(),
-        settings.statistics,
+        statistics::configuration(server.metrics(), settings.statistics),
     ) {
         Ok(owner) => Some(owner),
         Err(error) => {
@@ -403,7 +402,10 @@ pub(super) async fn run(context: Context<'_, Settings>) -> Result<(), Failure> {
             errors.statistics_cleanup = Some(Box::new(error));
         }
     } else if let Some(stats) = &mut owners.statistics
-        && let Err(error) = stats.begin_close(owners.server.metrics(), settings.statistics_grace)
+        && let Err(error) = stats.begin_close(
+            statistics::snapshot(owners.server.metrics()),
+            settings.statistics_grace,
+        )
     {
         statistics_error(&mut errors, error, &reporter);
     }

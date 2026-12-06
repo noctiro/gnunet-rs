@@ -1,14 +1,13 @@
 //! Native private filesystem transactions; bodies contain only public test bytes.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Regressions assert original-object observations and independently reopened bytes"
-)]
 use super::*;
 use std::{ffi::OsStr, fs, io, path::PathBuf};
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
 #[path = "tests/selection.rs"]
 mod selection;
+
+#[cfg(unix)]
+mod continuity;
 
 #[test]
 #[cfg(unix)]
@@ -58,6 +57,7 @@ fn every_namespace_roundtrips_its_existing_envelope_and_actual_barrier_profile()
         Namespace::TransportDv,
         Namespace::TransportTcp,
         Namespace::GnsPublication,
+        Namespace::GnsResolutionExpiry,
     ]
     .into_iter()
     .enumerate()
@@ -90,6 +90,90 @@ fn every_namespace_roundtrips_its_existing_envelope_and_actual_barrier_profile()
         assert_eq!(loaded.into_body().as_slice(), b"public replacement");
         assert_eq!(reopened.generation(), 2);
     }
+    Ok(())
+}
+
+#[test]
+fn durable_open_prepares_managed_parents_and_refuses_a_missing_direct_parent() -> Result {
+    let scratch = Private::create()?;
+    let namespace = Namespace::GnsResolutionExpiry;
+    let path = scratch.0.join("data/gns/expiry");
+    let limits = Limits::default();
+    assert!(matches!(
+        Store::open_durable(namespace, &path, limits),
+        Err(error) if error.stage == "open-parent"
+    ));
+    assert!(!scratch.0.join("data").exists());
+    let (mut store, initial) = Store::open_durable_under(namespace, &scratch.0, &path, limits)?;
+    assert!(initial.created_directory());
+    assert_eq!(initial.directory_sync(), DirectorySync::Synchronized);
+    let receipt = store.commit(0, Zeroizing::new(b"retained".to_vec()))?;
+    assert_eq!(receipt.directory_sync(), DirectorySync::Synchronized);
+    drop(store);
+    let (_, reopened) = Store::open_durable_under(namespace, &scratch.0, &path, limits)?;
+    assert!(!reopened.created_directory());
+    assert_eq!(reopened.directory_sync(), DirectorySync::Synchronized);
+    assert_eq!(reopened.into_body().as_slice(), b"retained");
+    Ok(())
+}
+
+#[test]
+fn managed_open_checks_the_entire_relative_path_before_creating_anything() -> Result {
+    let scratch = Private::create()?;
+    let path = scratch.0.join("new/../elsewhere/expiry");
+    assert!(matches!(
+        Store::open_durable_under(Namespace::GnsResolutionExpiry, &scratch.0, &path, Limits::default()),
+        Err(error) if error.reason == Error::InvalidInput
+    ));
+    assert_eq!(Directory::open(&scratch.0)?.entries()?.count(), 0);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn managed_open_refuses_an_intermediate_symlink() -> Result {
+    let scratch = Private::create()?;
+    let outside = Private::create()?;
+    std::os::unix::fs::symlink(&outside.0, scratch.0.join("redirected"))?;
+    let path = scratch.0.join("redirected/gns/expiry");
+    assert!(matches!(
+        Store::open_durable_under(Namespace::GnsResolutionExpiry, &scratch.0, &path, Limits::default()),
+        Err(error) if error.stage == "managed-parent-open"
+    ));
+    assert_eq!(Directory::open(&outside.0)?.entries()?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn loss_of_a_required_barrier_does_not_acknowledge_the_replacement() -> Result {
+    let scratch = Private::create()?;
+    let path = scratch.0.join("expiry");
+    let namespace = Namespace::GnsResolutionExpiry;
+    let limits = Limits::default();
+    let (mut store, _) = Store::open_durable(namespace, &path, limits)?;
+    let receipt = store.commit_image_with_sync(
+        0,
+        Body::from(Zeroizing::new(b"replacement".to_vec())),
+        DirectoryBarrier::Observe,
+        |directory, target, file| {
+            gnunet_native::filesystem::publication::synchronize_published(directory, target, file)
+                .map(|_| DirectorySync::Unavailable)
+        },
+    );
+    let Err(lost) = receipt else {
+        return Err("an unavailable barrier acknowledged the replacement".into());
+    };
+    assert_eq!(lost.exposure, Exposure::Unknown);
+    assert_eq!(lost.reason, Error::OutcomeUnknown);
+    assert_eq!(store.generation(), 0);
+    assert!(matches!(
+        store.commit(0, Zeroizing::new(b"retry".to_vec())),
+        Err(error) if Arc::ptr_eq(&error, &lost)
+    ));
+    drop(store);
+    let (_, loaded) = Store::open_durable(namespace, &path, limits)?;
+    assert_eq!(loaded.generation(), 1);
+    assert_eq!(loaded.into_body().as_slice(), b"replacement");
     Ok(())
 }
 
@@ -184,6 +268,8 @@ fn streamed_recovery_checks_unread_bytes_before_returning_decoder_error() -> Res
     let mut bytes = fs::read(&image)?;
     *bytes.last_mut().ok_or("missing body")? ^= 1;
     fs::write(&image, &bytes)?;
+    assert!(matches!(Store::open(namespace, &path, limits),
+        Err(error) if error.stage == "image-checksum"));
     assert!(
         matches!(Store::open_decoded(namespace, &path, limits, refuse),
         Err(error) if error.stage == "image-checksum")
@@ -395,6 +481,28 @@ fn existing_unmarked_and_foreign_directories_are_not_initialized() -> Result {
             .join(Namespace::Identity.lock())
             .exists()
     );
+    Ok(())
+}
+
+#[test]
+fn gns_resolution_and_publication_refuse_each_others_store() -> Result {
+    let scratch = Private::create()?;
+    for (owner, foreign) in [
+        (Namespace::GnsPublication, Namespace::GnsResolutionExpiry),
+        (Namespace::GnsResolutionExpiry, Namespace::GnsPublication),
+    ] {
+        let path = scratch.0.join(owner.image());
+        let (mut store, _) = Store::open(owner, &path, Limits::default())?;
+        store.commit(0, Zeroizing::new(b"owner data".to_vec()))?;
+        drop(store);
+        assert!(matches!(
+            Store::open(foreign, &path, Limits::default()),
+            Err(error) if error.stage == "foreign-namespace" && error.reason == Error::Authentication
+        ));
+        assert!(!path.join(foreign.lock()).exists());
+        let (_, loaded) = Store::open(owner, &path, Limits::default())?;
+        assert_eq!(loaded.into_body().as_slice(), b"owner data");
+    }
     Ok(())
 }
 

@@ -21,10 +21,6 @@ fn epoch() -> Epoch {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The fixture checks the actual helper envelope and original allocation"
-)]
 fn stdin_reuses_copy_storage_without_changing_owned_transfer_or_stream_framing()
 -> Result<(), Box<dyn Error>> {
     tokio::runtime::Builder::new_current_thread()
@@ -98,10 +94,6 @@ fn stdin_reuses_copy_storage_without_changing_owned_transfer_or_stream_framing()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Checks partial stream framing and exact storage reuse on a controlled duplex pipe"
-)]
 fn stdout_reuses_the_frame_buffer_after_the_loan_is_released() -> Result<(), Box<dyn Error>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

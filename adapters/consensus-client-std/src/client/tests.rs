@@ -460,16 +460,78 @@ fn actual523_owner_survives_later525_after_whole_conclude() -> Result<(), Failur
             Ok::<(), Failure>(())
         })
         .await??;
-        if !matches!(
-            observation.response()?,
-            ClientResponse::Element {
-                element_type: 3,
-                data: b"remote-owned"
-            }
-        ) {
+        if observation.element() != (3, b"remote-owned".as_slice()) || observation.bytes() != data {
             return Err("owned original523 changed when native source retired".into());
         }
         Ok(())
+    })
+}
+
+#[test]
+fn large_element_moves_receive_storage_only_after_validation() -> Result<(), Failure> {
+    runtime()?.block_on(async {
+        let directory = Directory::new()?;
+        let (mut client, listener) = client(&directory, Limits::default())?;
+        let mut peer = joined(&mut client, &listener).await?;
+        let data = [0x5a; 8192];
+        let value = ClientResponse::Element {
+            element_type: 3,
+            data: &data,
+        };
+        let mut bytes = vec![0; value.encoded_len()?];
+        value.encode(&mut bytes)?;
+        let writer = tokio::spawn(async move {
+            peer.write_all(&bytes).await?;
+            Ok::<_, std::io::Error>((peer, bytes))
+        });
+
+        // Stop at the native receive boundary to compare allocation identity.
+        let framing = client.channel.framing_mut().ok_or(Fault::NotReady)?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match poll_fn(|cx| framing.poll_read(cx)).await? {
+                    ReadStep::Progress { complete: true, .. } => return Ok::<(), Failure>(()),
+                    ReadStep::Progress { .. } => {}
+                    ReadStep::Eof => return Err("native stream ended before the element".into()),
+                }
+            }
+        })
+        .await??;
+        let (mut peer, mut bytes) =
+            tokio::time::timeout(Duration::from_secs(2), writer).await???;
+        let original = framing.frame().ok_or(Fault::NotReady)?.as_ptr();
+        let Some(Progress::Element(observation)) = client.frame()? else {
+            return Err("validated remote frame was not delivered".into());
+        };
+        if !std::ptr::eq(observation.bytes().as_ptr(), original)
+            || observation.bytes() != bytes
+            || observation.element() != (3, data.as_slice())
+            || observation.retained_bytes() != bytes.len()
+        {
+            return Err("remote observation did not take its original bounded allocation".into());
+        }
+
+        ClientResponse::Element {
+            element_type: USER_TYPE_MAX + 1,
+            data: &data,
+        }
+        .encode(&mut bytes)?;
+        let rejected_len = bytes.len();
+        let writer = tokio::spawn(async move { peer.write_all(&bytes).await });
+        let lost = loss(&mut client).await?;
+        tokio::time::timeout(Duration::from_secs(2), writer).await???;
+        if !matches!(
+            lost.cause,
+            Cause::Failure(Error::Protocol(Fault::Malformed))
+        ) || lost.partial_input != rejected_len
+            || lost.elements != 1
+            || observation.element() != (3, data.as_slice())
+        {
+            return Err(
+                "rejected element altered the source prefix or delivered observation".into(),
+            );
+        }
+        check_closed(&mut client, &lost)
     })
 }
 
@@ -523,7 +585,15 @@ fn early_remote_element_and_held_owner_do_not_block_actual_transmit_or_consume_n
         if client.concluded || !client.joined {
             return Err("early element became conclude or lost JOIN context".into());
         }
-        let insertion = client.insert(0, b"actual-local-during-validation")?;
+        let local = b"actual-local-during-validation";
+        let insertion = client.insert(0, local)?;
+        let echo = ClientResponse::Element {
+            element_type: 0,
+            data: local,
+        };
+        let mut echo_bytes = vec![0; echo.encoded_len()?];
+        echo.encode(&mut echo_bytes)?;
+        peer.write_all(&echo_bytes).await?;
         let value = ClientResponse::Element {
             element_type: 4,
             data: b"second-stays-native",
@@ -561,19 +631,9 @@ fn early_remote_element_and_held_owner_do_not_block_actual_transmit_or_consume_n
             }
         })
         .await??;
-        if !matches!(
-            first.response()?,
-            ClientResponse::Element {
-                element_type: 3,
-                data: b"before-local-conclude"
-            }
-        ) || !matches!(
-            second.response()?,
-            ClientResponse::Element {
-                element_type: 4,
-                data: b"second-stays-native"
-            }
-        ) || first.epoch() != second.epoch()
+        if first.element() != (3, b"before-local-conclude".as_slice())
+            || second.element() != (4, b"second-stays-native".as_slice())
+            || first.epoch() != second.epoch()
             || first.ordinal() != 1
             || second.ordinal() != 2
         {

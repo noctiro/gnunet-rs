@@ -5,7 +5,7 @@ use crate::{
     oidc::{Signer, equal},
     output::copy,
 };
-use gnunet_oidc_crypto_host::{Hs512, Limits, Rsa};
+use gnunet_oidc_signing_host::{Hs512, Limits, Rsa};
 use gnunet_types::Error as Fault;
 use std::fmt;
 use zeroize::Zeroizing;

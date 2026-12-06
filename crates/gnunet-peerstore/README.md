@@ -15,14 +15,18 @@ a different allocation, even when its bytes match.
 `start_scan_query` reserves one record credit and returns an independent
 query. Growing operation slots share their immutable selector with the
 worker. `complete_scan_frame` takes a canonical stored row and writes the
-issuing operation's request ID into the RECORD header. Live notifications
-cannot spend a reserved scan credit. STOP, slot reuse or physical source
-loss makes old scan receipts stale.
+issuing operation's request ID into the RECORD header. An admitted scan
+reserves both record credit and its client's active response slot. STOP,
+slot reuse or physical source loss makes old scan receipts stale.
 
 ## Client and operation lifetimes
 
-Each client slot retains one pending response or one original STORE. Control
-replies are inline. For growing slots, `output_frame` lends the RECORD prefix
+Each client slot retains one active response, STORE, or scan reservation.
+Control replies are inline. Credited monitor updates can wait in a FIFO
+bounded by record count and retained bytes. Growing slots allocate that
+queue on demand. Allocation-free callers supply its slots through
+`ClientSlot::with_monitor_queue`. A monitor that skips enumeration sends SYNC
+before its first queued update. For growing slots, `output_frame` lends the RECORD prefix
 and shared record tail to the send queue. A canonical STORE can supply that
 tail to every eligible monitor, with one common prefix and independent credit
 and write cursors. Padded input is re-encoded with canonical strings. Each

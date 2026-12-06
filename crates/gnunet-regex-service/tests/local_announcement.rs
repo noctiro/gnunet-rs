@@ -1,19 +1,83 @@
 //! A local publisher reuses one compiled expression and waits for real receipts.
 #![cfg(feature = "alloc")]
 
-use gnunet_crypto::EddsaPrivateKey;
-use gnunet_regex::accept::ACCEPT_PURPOSE;
-use gnunet_regex_service::{Core, Error, Times, Work};
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_regex::{
+    Automaton,
+    accept::{ACCEPT_BLOCK_BYTES, ACCEPT_PURPOSE},
+};
+use gnunet_regex_service::{Core, Error, Limits, Times, Work};
 use gnunet_wire::official::regex::{Request, StringBytes};
 
+const EXPRESSION: &[u8] = b"GNVPN0123456789";
+const COMPRESSION: u16 = 8;
+
+fn one_announcement_limits() -> Result<Limits, Error> {
+    let limits = Limits::default();
+    let compiled = Automaton::compile(EXPRESSION, COMPRESSION, limits.compiler)?;
+    let announcement_bytes = compiled.retained_bytes()?;
+    let block_bytes = compiled.largest_state_block_bytes().max(ACCEPT_BLOCK_BYTES);
+    Ok(Limits {
+        retained_bytes: announcement_bytes + block_bytes,
+        announcement_bytes,
+        block_bytes,
+        ..limits
+    })
+}
+
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check explicit compiler and lifecycle results"
-)]
+fn compiled_capacity_is_charged_until_the_publisher_retires() -> Result<(), Error> {
+    let expression = StringBytes::new(EXPRESSION)?;
+    let limits = one_announcement_limits()?;
+    for too_small in [
+        Limits {
+            announcement_bytes: limits.announcement_bytes - 1,
+            ..limits
+        },
+        Limits {
+            retained_bytes: limits.retained_bytes - 1,
+            ..limits
+        },
+    ] {
+        let mut core = Core::new(too_small)?;
+        assert!(matches!(
+            core.prepare_local_announcement(expression, COMPRESSION),
+            Err(Error::Capacity)
+        ));
+        assert!(core.quiescent());
+    }
+
+    let mut core = Core::new(limits)?;
+    let first = core.prepare_local_announcement(expression, COMPRESSION)?;
+    assert!(matches!(
+        core.prepare_local_announcement(expression, COMPRESSION),
+        Err(Error::Capacity)
+    ));
+    assert!(core.retire_local(&first)?);
+    let second = core.prepare_local_announcement(expression, COMPRESSION)?;
+    assert!(core.retire_local(&second)?);
+    assert!(core.quiescent());
+    Ok(())
+}
+
+#[test]
+fn state_block_over_local_limit_is_refused_before_publication() -> Result<(), Error> {
+    let mut core = Core::new(Limits {
+        block_bytes: ACCEPT_BLOCK_BYTES,
+        ..Limits::default()
+    })?;
+    assert!(matches!(
+        core.prepare_local_announcement(StringBytes::new(b"aX|bY|cZ")?, 1),
+        Err(Error::Capacity)
+    ));
+    assert!(core.quiescent());
+    Ok(())
+}
+
+#[test]
 fn each_local_round_requires_the_original_put_and_sign_completions() -> Result<(), Error> {
-    let mut core = Core::new(Default::default())?;
-    let publisher = core.prepare_local_announcement(StringBytes::new(b"GNVPN0123456789")?, 8)?;
+    let mut core = Core::new(one_announcement_limits()?)?;
+    let publisher = core.prepare_local_announcement(StringBytes::new(EXPRESSION)?, COMPRESSION)?;
     let identity = EddsaPrivateKey::from_seed([42; 32]);
     let peer = *identity.public_key().as_bytes();
     let now = Times {
@@ -60,10 +124,6 @@ fn each_local_round_requires_the_original_put_and_sign_completions() -> Result<(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check exact retire priority and old signature handling across epochs"
-)]
 fn signing_epoch_change_retires_before_dispatching_new_work() -> Result<(), Error> {
     let mut core = Core::new(Default::default())?;
     let publisher = core.prepare_local_announcement(StringBytes::new(b"GNVPN0123456789")?, 8)?;

@@ -1,9 +1,9 @@
 //! One bounded bidirectional packet pump; stream cursors never split a TUN packet.
 use crate::{
-    failure::{Failure, Report, protocol},
+    failure::{Cause, Report, protocol},
     native::{self, Streams, Tun},
 };
-use gnunet_native::nat_helper::Signals;
+use gnunet_native::helper_process::Signals;
 use gnunet_wire::{MessageHeader, message_type, vpn::Helper};
 use std::{
     io,
@@ -16,18 +16,18 @@ const FRAME: usize = u16::MAX as usize;
 const TUN_READ: usize = 65540;
 const LIFETIME: Duration = Duration::from_secs(30);
 const CADENCE: i32 = 500;
-fn buffer(length: usize) -> Result<Vec<u8>, Failure> {
+fn buffer(length: usize) -> Result<Vec<u8>, Cause> {
     let mut value = Vec::new();
     value
         .try_reserve_exact(length)
-        .map_err(|_| Failure::invalid("pump allocation", "bounded packet allocation failed"))?;
+        .map_err(|_| Cause::invalid("pump allocation", "bounded packet allocation failed"))?;
     value.resize(length, 0);
     Ok(value)
 }
-fn pending(started: Instant) -> Result<Instant, Failure> {
+fn pending(started: Instant) -> Result<Instant, Cause> {
     started
         .checked_add(LIFETIME)
-        .ok_or_else(|| Failure::invalid("packet deadline", "native target overflow"))
+        .ok_or_else(|| Cause::invalid("packet deadline", "native target overflow"))
 }
 fn blocked(error: &io::Error) -> bool {
     matches!(
@@ -35,11 +35,11 @@ fn blocked(error: &io::Error) -> bool {
         io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
     )
 }
-fn timed(input: Option<Instant>, output: Option<Instant>) -> Result<(), Failure> {
+fn timed(input: Option<Instant>, output: Option<Instant>) -> Result<(), Cause> {
     if input.is_some_and(|hard| Instant::now() >= hard)
         || output.is_some_and(|hard| Instant::now() >= hard)
     {
-        Err(Failure::new(
+        Err(Cause::new(
             "original packet deadline",
             io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -68,9 +68,9 @@ fn entry(fd: i32, events: i16) -> libc::pollfd {
         revents: 0,
     }
 }
-fn invalid(events: libc::pollfd) -> Result<(), Failure> {
+fn invalid(events: libc::pollfd) -> Result<(), Cause> {
     if events.revents & libc::POLLNVAL != 0 {
-        Err(Failure::new(
+        Err(Cause::new(
             "original descriptor",
             io::Error::from_raw_os_error(libc::EBADF),
         ))
@@ -84,9 +84,9 @@ pub(super) fn run(
     signals: &Signals,
     parent: i32,
     report: &mut Report,
-) -> Result<(), Failure> {
+) -> Result<(), Cause> {
     let original_mtu =
-        usize::try_from(tun.mtu).map_err(|_| Failure::invalid("MTU", "native MTU overflow"))?;
+        usize::try_from(tun.mtu).map_err(|_| Cause::invalid("MTU", "native MTU overflow"))?;
     let mut input = buffer(FRAME)?;
     let mut output = buffer(TUN_READ + 4)?;
     let mut input_used = 0;
@@ -128,7 +128,7 @@ pub(super) fn run(
         ];
         match native::poll(&mut events, timeout(input_hard, output_hard)) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(Failure::new("packet poll", error)),
+            Err(error) => return Err(Cause::new("packet poll", error)),
             Ok(_) => {}
         }
         for offset in 0..4 {
@@ -160,7 +160,7 @@ pub(super) fn run(
                             return Ok(());
                         }
                         Ok(0) => {
-                            return Err(Failure::new(
+                            return Err(Cause::new(
                                 "stdin frame",
                                 io::Error::new(
                                     io::ErrorKind::UnexpectedEof,
@@ -180,7 +180,7 @@ pub(super) fn run(
                                 if header.message_type() != message_type::VPN_HELPER
                                     || header.size() < 8
                                 {
-                                    return Err(Failure::invalid(
+                                    return Err(Cause::invalid(
                                         "stdin header",
                                         "expected official VPN_HELPER185 with original PI",
                                     ));
@@ -195,7 +195,7 @@ pub(super) fn run(
                             }
                         }
                         Err(error) if blocked(&error) => {}
-                        Err(error) => return Err(Failure::new("stdin read", error)),
+                        Err(error) => return Err(Cause::new("stdin read", error)),
                     }
                 }
                 1 if complete
@@ -207,7 +207,7 @@ pub(super) fn run(
                         Ok(count) => {
                             report.injection_bytes = count;
                             if count != packet.len() {
-                                return Err(Failure::new(
+                                return Err(Cause::new(
                                     "atomic TUN packet write",
                                     io::Error::new(
                                         io::ErrorKind::WriteZero,
@@ -224,7 +224,7 @@ pub(super) fn run(
                             input_hard = None;
                         }
                         Err(error) if blocked(&error) => {}
-                        Err(error) => return Err(Failure::new("TUN packet write", error)),
+                        Err(error) => return Err(Cause::new("TUN packet write", error)),
                     }
                 }
                 2 if output_total == 0
@@ -233,14 +233,14 @@ pub(super) fn run(
                     let started = Instant::now();
                     match native::read(&tun.fd, &mut output[4..]) {
                         Ok(0) => {
-                            return Err(Failure::new(
+                            return Err(Cause::new(
                                 "TUN packet read",
                                 io::Error::new(io::ErrorKind::UnexpectedEof, "original TUN EOF"),
                             ));
                         }
                         Ok(count) => {
                             if !(4..=FRAME - 4).contains(&count) || count - 4 > original_mtu {
-                                return Err(Failure::invalid(
+                                return Err(Cause::invalid(
                                     "TUN packet read",
                                     "packet is not representable by one original helper frame",
                                 ));
@@ -249,7 +249,7 @@ pub(super) fn run(
                             // and every PI byte are forwarded unchanged.
                             let flags = u16::from_ne_bytes([output[4], output[5]]);
                             if flags & libc::TUN_PKT_STRIP as u16 != 0 {
-                                return Err(Failure::invalid(
+                                return Err(Cause::invalid(
                                     "TUN packet read",
                                     "kernel reported a truncated packet",
                                 ));
@@ -264,7 +264,7 @@ pub(super) fn run(
                             output_hard = Some(pending(started)?);
                         }
                         Err(error) if blocked(&error) => {}
-                        Err(error) => return Err(Failure::new("TUN packet read", error)),
+                        Err(error) => return Err(Cause::new("TUN packet read", error)),
                     }
                 }
                 3 if output_total > 0
@@ -275,7 +275,7 @@ pub(super) fn run(
                     let end = output_total.min(output_used + 4096);
                     match native::write(&streams.output, &output[output_used..end]) {
                         Ok(0) => {
-                            return Err(Failure::new(
+                            return Err(Cause::new(
                                 "stdout frame",
                                 io::Error::new(
                                     io::ErrorKind::WriteZero,
@@ -294,7 +294,7 @@ pub(super) fn run(
                             }
                         }
                         Err(error) if blocked(&error) => {}
-                        Err(error) => return Err(Failure::new("stdout frame", error)),
+                        Err(error) => return Err(Cause::new("stdout frame", error)),
                     }
                 }
                 _ => {}

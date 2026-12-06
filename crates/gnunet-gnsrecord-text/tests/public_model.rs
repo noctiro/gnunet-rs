@@ -7,10 +7,6 @@ use gnunet_gnsrecord_text::{
     typename_to_number,
 };
 use gnunet_idna::{Backend, Limits as IdnaLimits, NativeProfile, Workspace as IdnaWorkspace};
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Public model helper compares independently specified wire bytes and text"
-)]
 fn check(
     codec: &mut Codec<'_, impl gnunet_gnsrecord_text::Idna>,
     kind: T,
@@ -25,10 +21,6 @@ fn check(
     assert_eq!(&output[..m], text.as_bytes());
     Ok(())
 }
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Public fixed ciphertext model checks lossless text conversion"
-)]
 fn round_binary(
     codec: &mut Codec<'_, impl gnunet_gnsrecord_text::Idna>,
     kind: T,
@@ -45,10 +37,6 @@ fn round_binary(
     Ok(text)
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "One public nonsecret aggregate compares actual record schemas, boundaries and erasure"
-)]
 fn all_active_families_known_wire_layout_nested_limits_and_erasure() -> Result<(), Error> {
     let mut idna_work = IdnaWorkspace::new();
     let idna = Backend::new(
@@ -245,6 +233,12 @@ fn all_active_families_known_wire_layout_nested_limits_and_erasure() -> Result<(
         codec.value_to_string(T::TXT, &[255], &mut unchanged),
         Err(Error::Malformed)
     );
+    let mut visited = false;
+    assert_eq!(
+        codec.with_value_text(T::TXT, &[255], |_| visited = true),
+        Err(Error::Malformed)
+    );
+    assert!(!visited);
     assert_eq!(
         codec.string_to_value(T::FAESTKEY, "x", &mut unchanged),
         Err(Error::Unsupported)
@@ -280,6 +274,7 @@ fn all_active_families_known_wire_layout_nested_limits_and_erasure() -> Result<(
     // Maximum16-bit record data can expand past128KiB in hex. Defaults cover
     // that real format boundary without allocating in production codecs.
     let mut large_stage = vec![0; 262140];
+    let staged_at = large_stage.as_ptr();
     let mut small_names = [0; 2];
     let mut small_work = [0; 2];
     let mut codec = Codec::new(
@@ -293,6 +288,10 @@ fn all_active_families_known_wire_layout_nested_limits_and_erasure() -> Result<(
     let mut text = vec![0; 262140];
     let n = codec.value_to_string(T::TLSA, &binary, &mut text)?;
     assert_eq!(n, 131076);
+    codec.with_value_text(T::TLSA, &binary, |borrowed| {
+        assert_eq!(borrowed.as_ptr(), staged_at);
+        assert_eq!(borrowed.as_bytes(), &text[..n]);
+    })?;
     let mut restored = vec![0; 65535];
     let text = core::str::from_utf8(&text[..n]).map_err(|_| Error::Malformed)?;
     let n = codec.string_to_value(T::TLSA, text, &mut restored)?;

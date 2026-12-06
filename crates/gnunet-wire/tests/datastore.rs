@@ -1,8 +1,4 @@
 //! Exact official datastore layouts and complete operation coverage.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check fixed layouts and atomic refusal"
-)]
 use gnunet_wire::official::{AbsoluteTime, MessageHeader, datastore::*, message_type as mt};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

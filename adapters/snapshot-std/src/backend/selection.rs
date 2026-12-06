@@ -119,6 +119,7 @@ impl SnapshotCut {
         &self.checkpoint
     }
 
+    #[cfg(feature = "worker")]
     pub(crate) fn into_checkpoint(self) -> Body {
         self.checkpoint
     }

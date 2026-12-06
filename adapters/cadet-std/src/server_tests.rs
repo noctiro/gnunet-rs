@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible actual socket models assert original accepted MQ, cursor, exposure and protocol observations"
-)]
 use super::*;
 use gnunet_service_runtime::clock::SystemClock;
 use gnunet_wire::official::{

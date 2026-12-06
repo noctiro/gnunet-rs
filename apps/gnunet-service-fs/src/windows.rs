@@ -2,34 +2,13 @@
 use super::{Cause, finish, foreground, lifecycle, settings};
 use gnunet_program_host::{
     logging::Logger,
-    program::Environment,
+    program::{Environment, PreparationIo},
     reporting::Reporter,
     service::{self, Preparation},
     shared_clock::SharedClock,
 };
 use gnunet_service_runtime::{Activation, BoundListeners};
-use gnunet_service_startup::{ParentRole, ReadyFailure, ReadyStatus};
-use std::{fmt, io};
-
-#[derive(Debug)]
-struct ReadinessFailure {
-    original: Cause,
-    readiness: ReadyFailure,
-}
-impl fmt::Display for ReadinessFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "FS startup: {}; independent failure notification: {}",
-            self.original, self.readiness
-        )
-    }
-}
-impl std::error::Error for ReadinessFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.original.as_ref())
-    }
-}
+use gnunet_service_startup::{ParentRole, ReadyStatus};
 
 pub(super) fn run() -> Result<(), Cause> {
     #[expect(
@@ -45,10 +24,7 @@ pub(super) fn run() -> Result<(), Cause> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -147,21 +123,6 @@ pub(super) fn run() -> Result<(), Cause> {
         ))
     })();
     let result = service::retain_diagnostic(cleanup.finish(result), reports.take_error());
-    let result = match result {
-        Err(original) => {
-            if let Some(writer) = ready.as_mut().filter(|writer| writer.intent().is_none()) {
-                match runtime.block_on(writer.signal(ReadyStatus::InitializationFailed)) {
-                    Ok(_) => Err(original),
-                    Err(readiness) => Err(Box::new(ReadinessFailure {
-                        original,
-                        readiness,
-                    }) as Cause),
-                }
-            } else {
-                Err(original)
-            }
-        }
-        Ok(()) => Ok(()),
-    };
+    let result = runtime.block_on(service::finish_startup(result, ready));
     finish(result, &reports)
 }

@@ -1,7 +1,7 @@
 //! Verify replacement startup owners under the original generation bound.
 use super::{ApplicationSettings, ProtocolError, config::PILS_OPERATIONS, lifecycle};
 use crate::startup::{
-    foreground::{Failures, Stage},
+    drive::{Failures, Stage},
     identity::{self, Dependencies, IdentityUpdate},
 };
 use crate::{identity_dh as dh, signing, time::Timebase};
@@ -97,18 +97,14 @@ pub(super) async fn run<'p>(
         let mut sign_result = None;
         {
             let mut identity_work = std::pin::pin!(dependencies.pils.drive(None));
-            let mut resolving = std::pin::pin!(
-                dependencies
-                    .resolver
-                    .drive_waiting(None, |event| identity::resolver_event(&reporter, event))
-            );
+            let mut resolving = std::pin::pin!(dependencies.resolver.drive_waiting(&reporter));
             poll_fn(|cx| {
                 reporter.register(cx);
                 if reporter.failed() {
                     stop = Some(Ok(()));
                     return Poll::Ready(());
                 }
-                if let Poll::Ready(result) = dependencies.signals.poll(cx) {
+                if let Poll::Ready(result) = dependencies.control.poll(cx) {
                     stop = Some(result);
                     return Poll::Ready(());
                 }
@@ -220,7 +216,7 @@ pub(super) async fn run<'p>(
             }
         }
         if let Some(Err(error)) = resolver {
-            failures.record(Stage::Resolver, Box::new(error));
+            failures.record(Stage::Resolver, error);
         }
         if !failures.is_empty() || reporter.failed() {
             return Err(ProtocolError::Closed.into());

@@ -1,6 +1,6 @@
 //! Public source-bound generic SET identities and explicit resource profiles.
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::set::{Abi, Element};
+use gnunet_wire::official::set::Abi;
 use std::{
     fmt, io,
     sync::{
@@ -307,25 +307,6 @@ impl Limits {
             }
         }
         Ok(())
-    }
-}
-/// Caller-owned exact application bytes from one original response.
-pub struct ElementOwned {
-    /// Application type, without reinterpretation.
-    pub element_type: u16,
-    /// Exact original element bytes.
-    pub data: Vec<u8>,
-}
-impl ElementOwned {
-    pub(crate) fn copy(value: Element<'_>) -> Result<Self, Error> {
-        let mut data = Vec::new();
-        data.try_reserve_exact(value.data.len())
-            .map_err(|_| Fault::Capacity)?;
-        data.extend_from_slice(value.data);
-        Ok(Self {
-            element_type: value.element_type,
-            data,
-        })
     }
 }
 /// Actual reason that original physical ownership ended.

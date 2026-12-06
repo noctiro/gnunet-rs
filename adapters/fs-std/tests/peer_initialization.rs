@@ -1,9 +1,5 @@
 //! Failed deferred peer construction retains and explicitly joins the real worker.
 #![cfg(all(unix, feature = "server"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The model asserts original error identity, real worker join and index lock release before Server drop."
-)]
 use gnunet_fs::service as pure;
 use gnunet_fs_host::{
     index::{Index, Limits as IndexLimits},

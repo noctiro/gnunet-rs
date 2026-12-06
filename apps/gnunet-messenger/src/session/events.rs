@@ -133,7 +133,7 @@ pub(super) fn progress<'id>(
             }
             let expected = state.destroy
                 && loss.control().is_some_and(|control| {
-                    control.kind() == messenger::native::Kind::Destroy
+                    control.kind() == messenger::ipc::Kind::Destroy
                         && matches!(control.exposure(), messenger::Exposure::Written { .. })
                 });
             report.capture(loss, errors);

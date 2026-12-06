@@ -1,7 +1,10 @@
 //! Linux route-table operations for directly attached default routes.
 
-use crate::linux_netlink::{Header, Socket, aligned};
-use std::{io, num::NonZeroU32, time::Instant};
+use crate::{
+    linux_namespace::NetworkNamespace,
+    linux_netlink::{Header, Protocol, Socket, aligned},
+};
+use std::{io, num::NonZeroU32, os::fd::AsFd, time::Instant};
 
 const REQUEST_SEQUENCE: u32 = 1;
 const ROUTE_HEADER: usize = 12;
@@ -76,17 +79,18 @@ pub enum Acknowledgment {
     Rejected(io::Error),
 }
 
-/// Submit one exact route mutation and wait for its original kernel acknowledgment.
+/// Submit one exact route mutation in the supplied namespace and wait for its acknowledgment.
 ///
 /// # Errors
 /// Reports submission or observation failures. After submission an observation
 /// failure leaves native exposure unknown and requires separate reconciliation.
 pub fn change(
+    namespace: NetworkNamespace,
     target: DirectDefault,
     action: RouteChange,
     deadline: Instant,
 ) -> io::Result<Acknowledgment> {
-    let socket = Socket::open(libc::NETLINK_ROUTE)?;
+    let socket = route_socket(namespace)?;
     let (request, frame) = change_request(target, action, socket.port())?;
     socket.send(&frame, deadline)?;
     let mut buffer = [0; 512];
@@ -201,12 +205,16 @@ impl RouteInventory {
     }
 }
 
-/// Read a bounded, complete Linux route inventory in the calling thread's namespace.
+/// Read a bounded, complete Linux route inventory in the supplied namespace.
 ///
 /// # Errors
 /// Reports native errors, lost or malformed evidence and the original deadline.
-pub fn inventory(target: DirectDefault, deadline: Instant) -> io::Result<RouteInventory> {
-    let socket = Socket::open(libc::NETLINK_ROUTE)?;
+pub fn inventory(
+    namespace: NetworkNamespace,
+    target: DirectDefault,
+    deadline: Instant,
+) -> io::Result<RouteInventory> {
+    let socket = route_socket(namespace)?;
     let strict = socket.strict_dump()?;
     let (request, length) = request(target, socket.port(), strict)?;
     socket.send(&request[..length], deadline)?;
@@ -222,6 +230,12 @@ pub fn inventory(target: DirectDefault, deadline: Instant) -> io::Result<RouteIn
     Err(io::Error::other(
         "Linux route inventory exceeded its datagram bound",
     ))
+}
+
+fn route_socket(namespace: NetworkNamespace) -> io::Result<Socket> {
+    let socket = Socket::open(Protocol::Route)?;
+    namespace.require(NetworkNamespace::observe(socket.as_fd())?)?;
+    Ok(socket)
 }
 
 fn request(target: DirectDefault, port: u32, strict: bool) -> io::Result<([u8; 36], usize)> {

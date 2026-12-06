@@ -3,10 +3,6 @@
 use gnunet_native::interfaces::{self, Identity};
 use std::io;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Read-only native identity qualification asserts original interface matching and rejects zero-index selection"
-)]
 fn original_loopback_identity_revalidates_without_name_selection() -> io::Result<()> {
     let rows = interfaces::snapshot(interfaces::Limits::default())?;
     let loopback = rows

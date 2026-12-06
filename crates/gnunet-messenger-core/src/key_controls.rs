@@ -1,18 +1,19 @@
 //! Typed key-control drafts preserve the actual epoch branch. Historical key
 //! recovery never re-labels an old key with the latest frontier's epoch.
-use crate::{engine::Core, *};
+use crate::{
+    engine::Core,
+    outgoing::{ClientAuthor, SigningPosition},
+    *,
+};
 use gnunet_types::Error as Fault;
 use wire::body::Body;
 mod announcement;
+pub use announcement::AnnouncementTiming;
+mod current;
 mod recovery;
 
-pub(crate) struct SigningPosition {
-    pub previous: Hash,
-    pub epoch: Hash,
-}
-struct Scope {
-    public: PublicKey,
-    sender: ShortHash,
+struct Scope<'id> {
+    author: ClientAuthor<'id>,
     epoch: Slot,
     position: SigningPosition,
 }
@@ -57,8 +58,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         source: Source<'id>,
         member: MemberSession<'id>,
         event: Hash,
-    ) -> Result<Scope, Error> {
-        let (public, sender) = self.local_sender(source, member)?;
+    ) -> Result<Scope<'id>, Error> {
+        let author = self.local_author(source, member)?;
         let row = self.rooms.get(source.room)?;
         let slot = row.find_node(&event).ok_or(Fault::NotFound)?;
         let node = row.history.get(slot)?;
@@ -105,8 +106,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             epoch: node.epoch,
         };
         Ok(Scope {
-            public,
-            sender,
+            author,
             epoch,
             position,
         })
@@ -135,11 +135,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let ephemeral = epoch.ephemeral_at(now).ok_or(Fault::Timeout)?;
         let public_key = *ephemeral.public.as_bytes();
         self.queue_sign_at(
-            source,
-            Some(member),
+            scope.author,
             None,
-            scope.public,
-            scope.sender,
             Body::Appeal {
                 event: &event,
                 public_key: &public_key,
@@ -275,11 +272,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             entropy,
         )?;
         self.queue_sign_at(
-            source,
-            Some(member),
+            scope.author,
             None,
-            scope.public,
-            scope.sender,
             access.body(),
             scope.position,
             now,

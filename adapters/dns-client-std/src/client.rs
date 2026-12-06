@@ -6,8 +6,8 @@ use gnunet_client_host::channel::{Channel, ConnectionStep};
 use gnunet_service_runtime::{
     clock::RuntimeClock,
     framing::{
-        Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout,
-        ReceiveStorage,
+        Accounting, Budget, Class, Limits as FrameLimits, MAX_MESSAGE_SIZE, OwnedFrame, ReadStep,
+        ReceiveLayout, ReceiveStorage,
     },
 };
 use gnunet_types::{Error as Fault, Rejected};
@@ -26,10 +26,10 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 
-const CALLBACK_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
-    message_type: DNS_CLIENT_REQUEST,
-    headroom: 0,
-}]);
+const CALLBACK_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::exact(DNS_CLIENT_REQUEST)]);
+const SUBSCRIPTION_FLAGS: u32 =
+    ipc::REQUEST_MONITOR | ipc::PRE_RESOLUTION | ipc::POST_RESOLUTION | ipc::RESPONSE_MONITOR;
 
 /// Caller-owned identity domain. No socket, task or global counter is created.
 #[derive(Default)]
@@ -92,7 +92,7 @@ impl<'a> Request<'a> {
 pub struct Limits {
     /// Live original callbacks, including replied frames not fully written.
     pub requests: usize,
-    /// Maximum complete IPC frame, at most65535.
+    /// Maximum complete IPC frame, at most the official wire limit.
     pub frame_bytes: usize,
     /// Aggregate retained outbound source frames.
     pub source_bytes: usize,
@@ -109,9 +109,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             requests: 256,
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             source_bytes: 1024 * 1024,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             request_timeout: Duration::from_secs(60),
             input_timeout: Duration::from_secs(10),
             drain_grace: Duration::from_secs(2),
@@ -126,8 +126,8 @@ struct Tag<'a> {
 /// Owned original intercepted request. Dropping it does not forward or answer.
 pub struct Notification<'a> {
     request: Request<'a>,
-    id: [u8; 8],
     frame: OwnedFrame,
+    dns_bytes: usize,
     until: u64,
     hard: Instant,
 }
@@ -138,11 +138,11 @@ impl<'a> Notification<'a> {
     }
     /// Original opaque eight-byte service identifier.
     pub const fn id(&self) -> [u8; 8] {
-        self.id
+        self.request.key.id
     }
     /// Borrow exact DNS payload without another allocation.
     pub fn dns(&self) -> &[u8] {
-        &self.frame.bytes()[16..]
+        &self.frame.bytes()[self.frame.len() - self.dns_bytes..]
     }
     /// Original logical deadline, never recomputed on retry.
     pub const fn expires(&self) -> u64 {
@@ -244,12 +244,15 @@ fn micros(d: Duration) -> Result<u64, Fault> {
     Ok(n)
 }
 fn next_serial(last: &mut u64) -> Result<NonZeroU64, Fault> {
-    let serial = last
-        .checked_add(1)
-        .and_then(NonZeroU64::new)
-        .ok_or(Fault::Overflow)?;
+    let serial = serial_after(*last)?;
     *last = serial.get();
     Ok(serial)
+}
+
+fn serial_after(last: u64) -> Result<NonZeroU64, Fault> {
+    last.checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or(Fault::Overflow)
 }
 impl<'a> Client<'a> {
     /// Reserve finite metadata and shared clock subscription; no native IO.
@@ -260,10 +263,10 @@ impl<'a> Client<'a> {
         limits: Limits,
     ) -> Result<Self, Error> {
         if flags == 0
-            || flags & !15 != 0
+            || flags & !SUBSCRIPTION_FLAGS != 0
             || limits.requests == 0
             || limits.requests > MAX_REQUESTS
-            || limits.frame_bytes > usize::from(u16::MAX)
+            || limits.frame_bytes > MAX_MESSAGE_SIZE
             || limits.io_slice_bytes == 0
         {
             return Err(Fault::InvalidInput.into());
@@ -547,9 +550,10 @@ impl<'a> Client<'a> {
             .framing()
             .and_then(|f| f.frame())
             .ok_or(Fault::NotReady)?;
-        let id = ipc::Response::decode(input)?.id;
+        let response = ipc::Response::decode(input)?;
+        let dns_bytes = response.dns.len();
         let wire_len = input.len();
-        let admission = self.callbacks.reserve(id)?;
+        let admission = self.callbacks.reserve(response.id)?;
         let now = self.clock.sample()?.now.as_micros();
         let until = now
             .checked_add(micros(self.limits.request_timeout)?)
@@ -559,18 +563,20 @@ impl<'a> Client<'a> {
         let hard = Instant::now()
             .checked_add(self.limits.request_timeout)
             .ok_or(Fault::Overflow)?;
+        let serial = serial_after(self.next)?;
         let frame = self
             .channel
             .framing_mut()
             .ok_or(Fault::NotReady)?
             .try_take_frame(wire_len)?
             .ok_or(Fault::NotReady)?;
-        let key = admission.insert(next_serial(&mut self.next)?, until, hard);
+        let key = admission.insert(serial, until, hard);
+        self.next = serial.get();
         self.input_hard = None;
         Ok(Progress::Request(Notification {
             request: Request { epoch, key },
-            id,
             frame,
+            dns_bytes,
             until: until.get(),
             hard,
         }))

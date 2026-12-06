@@ -1,25 +1,21 @@
 //! Real native byte/peer-generation and transactional input models. Fixture CORE
 //! IPC server is not an official C or production CORE implementation.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible socket models assert exact original physical and Book effects"
-)]
 #[path = "core_bridge/deadlines.rs"]
 mod deadlines;
 #[path = "core_bridge/readiness.rs"]
 mod readiness;
 
 use gnunet_cadet::connection::{
-    self, Authentication, Book, FrameSlot, Neighbor, NeighborSlot, OriginSlot, RouteSlot,
-    RouteStorage,
+    self, Authentication, Book, BookStorage, FrameSlot, Neighbor, NeighborSlot, OriginSlot,
+    RouteSlot, RouteStorage,
 };
 use gnunet_cadet_host::connection::{
     self as bridge, Binding, Bridge, Observer, PeerSlot, SendSlot, Source, Step,
 };
 use gnunet_cadet_host::time::Timebase;
 use gnunet_core_client_host::{self as native, PayloadState, Peer, SendOutcome};
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::{
     cadet_peer::{
@@ -209,7 +205,6 @@ impl<'core, 'book, const P: usize> Observer<'core, 'book, P> for Observe<'book> 
         &mut self,
         source: Source<'core, 'book>,
         event: connection::Event<'book, 'message>,
-        _wire: &'message [u8],
         _book: &mut Book<'book, '_, '_, P>,
         _now: MonoInstant,
     ) {
@@ -334,15 +329,17 @@ fn bounded_multihop_replacement_uses_another_actual_first_hop() -> Result<(), Fa
         let mut book = Book::new(
             &mut instance,
             LOCAL.0,
-            &mut neighbors,
-            RouteStorage::new(
-                &mut routes,
-                &mut cid_order,
-                &mut endpoint_order,
-                &mut route_work,
-            )?,
-            &mut origins,
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut cid_order,
+                    &mut endpoint_order,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             time.elapsed()?,
             connection::Limits::default(),
         )?;
@@ -481,10 +478,17 @@ fn actual_create_exposure_precedes_ack_and_partial_old_peer_retires_before_same_
         let mut book = Book::new(
             &mut book_instance,
             LOCAL.0,
-            &mut neighbors,
-            RouteStorage::new(&mut routes, &mut cid_order, &mut endpoint_order, &mut route_work)?,
-            &mut origins,
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut cid_order,
+                    &mut endpoint_order,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             now,
             connection::Limits::default(),
         )?;
@@ -612,15 +616,17 @@ fn transactional_capacity_drop_keeps_original_bytes_and_fresh_reset_effect_commi
         let mut book = Book::new(
             &mut book_instance,
             LOCAL.0,
-            &mut neighbors,
-            RouteStorage::new(
-                &mut routes,
-                &mut cid_order,
-                &mut endpoint_order,
-                &mut route_work,
-            )?,
-            &mut origins,
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut cid_order,
+                    &mut endpoint_order,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             now,
             connection::Limits::default(),
         )?;
@@ -877,10 +883,17 @@ fn a_failed_clock_cannot_block_original_partial_send_retirement() -> Result<(), 
         let mut book = Book::new(
             &mut instance,
             LOCAL.0,
-            &mut neighbors,
-            RouteStorage::new(&mut routes, &mut cid_order, &mut endpoint_order, &mut route_work)?,
-            &mut origins,
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut cid_order,
+                    &mut endpoint_order,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             timebase.sample()?.monotonic,
             connection::Limits::default(),
         )?;
@@ -1025,10 +1038,17 @@ fn native_send_budgets_survive_logical_adjustments_and_retire_original_partial_m
         let mut book = Book::new(
             &mut instance,
             LOCAL.0,
-            &mut neighbors,
-            RouteStorage::new(&mut routes, &mut cid_order, &mut endpoint_order, &mut route_work)?,
-            &mut origins,
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut cid_order,
+                    &mut endpoint_order,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             timebase.sample()?.monotonic,
             connection::Limits::default(),
         )?;

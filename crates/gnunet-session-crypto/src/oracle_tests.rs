@@ -1,8 +1,4 @@
 //! Independent standard vectors and normal-library fixtures are added here.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Cryptographic standard/vector tests compare exact bytes and rejection erasure."
-)]
 use crate::test_support::hex;
 use crate::{
     Prk,

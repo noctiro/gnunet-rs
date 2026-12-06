@@ -1,8 +1,4 @@
 //! Exact official FS CADET application framing; no network/authentication claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Wire tests assert exact official C field positions and rejection atomicity"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,

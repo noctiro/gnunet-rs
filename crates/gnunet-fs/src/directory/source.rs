@@ -1,6 +1,7 @@
 //! Bind streaming directory syntax to actual CHK-authenticated source ranges.
-use super::{Entry, Error, Event, Failure, Limits, Parser, Policy, Progress, Segment, Status};
-use crate::{Content, content::VerifiedChunk, metadata};
+use super::parse::ParserStorage;
+use super::{Entry, Error, Event, Failure, Limits, Policy, Progress, Segment, Status};
+use crate::{Content, Uri, content::VerifiedChunk, metadata};
 
 /// A real directory entry reached through a strict, contiguous parse of
 /// authenticated bytes from its parent CHK. Prefix membership does not certify
@@ -20,6 +21,35 @@ impl<'a> VerifiedEntry<'a> {
     #[must_use]
     pub const fn entry(self) -> Entry<'a> {
         self.entry
+    }
+
+    /// Decode the URI once for callers that inspect it before scheduling.
+    pub fn parse_uri(self) -> Result<ParsedEntry<'a>, Error> {
+        Ok(ParsedEntry {
+            verified: self,
+            uri: self.entry.uri()?,
+        })
+    }
+}
+
+/// A decoded URI paired with the authenticated entry it came from.
+#[derive(Debug)]
+pub struct ParsedEntry<'a> {
+    verified: VerifiedEntry<'a>,
+    uri: Uri<'a>,
+}
+
+impl<'a> ParsedEntry<'a> {
+    /// Original authenticated entry and parent binding.
+    #[must_use]
+    pub const fn verified(&self) -> VerifiedEntry<'a> {
+        self.verified
+    }
+
+    /// Decoded URI, borrowing the original record where possible.
+    #[must_use]
+    pub const fn uri(&self) -> &Uri<'a> {
+        &self.uri
     }
 }
 
@@ -89,20 +119,57 @@ impl<'a> SourceProgress<'a> {
 /// Strict whole-source directory parser over sealed FileReader chunks. It
 /// reuses one record arena and one decompression buffer, even across many data
 /// blocks; it never buffers or re-encodes the complete source directory.
-pub struct SourceParser<'a> {
+pub type SourceParser<'a> = SourceStorage<&'a mut [u8]>;
+
+/// Strict source parser that can grow its original reusable record buffer.
+#[cfg(feature = "alloc")]
+pub type GrowingSourceParser<'a> = SourceStorage<&'a mut alloc::vec::Vec<u8>>;
+
+/// Source-bound strict parser coupled to its original record storage.
+pub struct SourceStorage<B> {
     source: Content,
-    parser: Parser<'a>,
+    parser: ParserStorage<B>,
     complete: bool,
 }
-impl<'a> SourceParser<'a> {
+impl<'a> SourceStorage<&'a mut [u8]> {
     /// Anchor a strict parse at byte zero of the expected directory CHK.
     pub fn new(source: Content, carry: &'a mut [u8], limits: Limits) -> Result<Self, Error> {
+        Self::with_storage(source, carry, limits)
+    }
+    /// Grow the reusable record arena after a real NeedRecord result.
+    pub fn replace_buffer(&mut self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
+        self.parser.replace_buffer(buffer)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> SourceStorage<&'a mut alloc::vec::Vec<u8>> {
+    /// Start a strict parse with an existing vector, which may be empty.
+    pub fn growing(
+        source: Content,
+        carry: &'a mut alloc::vec::Vec<u8>,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        let mut owner = Self::with_storage(source, carry, limits)?;
+        owner.parser.release_oversized_record(source.size);
+        Ok(owner)
+    }
+
+    /// Grow the original buffer up to the source and record limits. Use the
+    /// required length from `NeedRecord` before retrying the remaining input.
+    pub fn grow_record(&mut self, required: usize) -> Result<(), Error> {
+        self.parser.grow_record(required, self.source.size)
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> SourceStorage<B> {
+    fn with_storage(source: Content, carry: B, limits: Limits) -> Result<Self, Error> {
         if source.size > limits.max_extent {
             return Err(Error::Limit);
         }
         Ok(Self {
             source,
-            parser: Parser::new(carry, limits, Policy::default()),
+            parser: ParserStorage::with_storage(carry, limits, Policy::default()),
             complete: false,
         })
     }
@@ -118,10 +185,6 @@ impl<'a> SourceParser<'a> {
             source: self.source,
             entries: self.parser.summary().entries,
         })
-    }
-    /// Grow the reusable record arena after a real NeedRecord result.
-    pub fn replace_buffer(&mut self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
-        self.parser.replace_buffer(buffer)
     }
     /// Feed the unconsumed suffix of an authenticated chunk. Repeat with the
     /// updated local offset after an event or capacity request. Chunk identity

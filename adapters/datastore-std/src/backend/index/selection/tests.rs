@@ -6,10 +6,6 @@ use gnunet_wire::official::AbsoluteTime;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible index setup precedes assertions about the selected UIDs"
-)]
 fn sparse_and_dense_keys_keep_live_uid_order_and_random_rank() -> TestResult {
     let dense = [1; 64];
     let sparse = [2; 64];
@@ -37,8 +33,8 @@ fn sparse_and_dense_keys_keep_live_uid_order_and_random_rank() -> TestResult {
     let snapshot = codec::read_snapshot(checkpoint.as_slice(), Limits::default())?;
     let mut index = Index::from_snapshot(snapshot)?;
     let limits = Limits::default();
-    let change = index.validate(Mutation::delete(&[6, 20]), 24, limits)?;
-    index.transact(change, 5, limits, |_| {}, || Ok(()))?;
+    let change = index.validate(Mutation::delete(&[6, 20]), 24, limits.max_transaction_ops)?;
+    index.transact(change, 5, limits.max_records, |_| {}, || Ok(()))?;
 
     let get = |key: Option<&[u8; 64]>, kind, next_uid, random, bits| {
         index
@@ -73,10 +69,6 @@ fn sparse_and_dense_keys_keep_live_uid_order_and_random_rank() -> TestResult {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible transactions precede assertions about exact key identity and cancellation"
-)]
 fn colliding_keys_preserve_exact_ranks_and_failed_insertions_leave_no_member() -> TestResult {
     let mut index = Index {
         keys: super::super::Keys::with_collisions(),
@@ -101,8 +93,12 @@ fn colliding_keys_preserve_exact_ranks_and_failed_insertions_leave_no_member() -
     };
     let insert = |index: &mut Index, uid, key| -> Result<(), Error> {
         let candidate = row(uid, key);
-        let change = index.validate(Mutation::upsert(&candidate), uid, limits)?;
-        index.transact(change, uid, limits, |_| {}, || Ok(()))
+        let change = index.validate(
+            Mutation::upsert(&candidate),
+            uid,
+            limits.max_transaction_ops,
+        )?;
+        index.transact(change, uid, limits.max_records, |_| {}, || Ok(()))
     };
     let pick = |index: &Index, key, bits| {
         index
@@ -120,13 +116,13 @@ fn colliding_keys_preserve_exact_ranks_and_failed_insertions_leave_no_member() -
 
     insert(&mut index, 1, alpha)?;
     let candidate = row(2, beta);
-    let change = index.validate(Mutation::upsert(&candidate), 2, limits)?;
+    let change = index.validate(Mutation::upsert(&candidate), 2, limits.max_transaction_ops)?;
     assert!(
         index
             .transact(
                 change,
                 2,
-                limits,
+                limits.max_records,
                 |_| {},
                 || { Err(Error::protocol("fixture-aborted", ProtocolError::Capacity)) }
             )
@@ -147,10 +143,10 @@ fn colliding_keys_preserve_exact_ranks_and_failed_insertions_leave_no_member() -
     assert_eq!(pick(&index, &beta, u64::MAX)?, Some(4));
     assert_eq!(pick(&index, &missing, u64::MAX)?, None);
 
-    let change = index.validate(Mutation::delete(&[1, 3, 5]), 5, limits)?;
-    index.transact(change, 6, limits, |_| {}, || Ok(()))?;
-    let change = index.validate(Mutation::delete(&[4]), 5, limits)?;
-    index.transact(change, 7, limits, |_| {}, || Ok(()))?;
+    let change = index.validate(Mutation::delete(&[1, 3, 5]), 5, limits.max_transaction_ops)?;
+    index.transact(change, 6, limits.max_records, |_| {}, || Ok(()))?;
+    let change = index.validate(Mutation::delete(&[4]), 5, limits.max_transaction_ops)?;
+    index.transact(change, 7, limits.max_records, |_| {}, || Ok(()))?;
     assert_eq!(
         index
             .key_rows(&alpha)

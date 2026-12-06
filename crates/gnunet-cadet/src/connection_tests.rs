@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible bounded route models assert actual original wire effects, CORE-source direction and signature provenance"
-)]
 use super::*;
 use gnunet_wire::official::cadet_peer::CONNECTION_CONTROL_LEN;
 
@@ -19,7 +15,7 @@ fn signed_create<'path>(
     path: &'path [[u8; 32]],
     cid: [u8; 32],
     monotime: u64,
-    key: &gnunet_crypto::EddsaPrivateKey,
+    key: &gnunet_eddsa::EddsaPrivateKey,
 ) -> Result<PeerMessage<'path>, Error> {
     let mut purpose = [0; 16];
     ConnectionInitiatorPurpose { monotime }.encode(&mut purpose)?;
@@ -85,15 +81,17 @@ fn shared_terminal_bytes_survive_original_slot_reuse() -> Result<(), Error> {
     let mut book = Book::new(
         &mut instance,
         path[0],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -192,10 +190,12 @@ fn relay_retains_original_bytes_within_its_storage_budget() -> Result<(), Error>
         let mut book = Book::new(
             &mut instance,
             path[1],
-            &mut neighbors,
-            RouteStorage::new(&mut routes, &mut by_cid, &mut by_endpoint, &mut work)?,
-            &mut [],
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(&mut routes, &mut by_cid, &mut by_endpoint, &mut work)?,
+                origins: &mut [],
+                frames: &mut frames,
+            },
             now,
             Limits {
                 frame_bytes: WIRE_BYTES,
@@ -223,7 +223,7 @@ fn relay_retains_original_bytes_within_its_storage_budget() -> Result<(), Error>
         let mut input = backed()?;
         let pointer = input.bytes().as_ptr();
         let observed_refusal = core::cell::Cell::new(false);
-        let unexpected = |_: &mut Book<'_, '_, '_, 3>, _: Event<'_, '_>, _: &[u8]| {
+        let unexpected = |_: &mut Book<'_, '_, '_, 3>, _: Event<'_, '_>| {
             observed_refusal.set(true);
         };
         assert_eq!(
@@ -233,13 +233,12 @@ fn relay_retains_original_bytes_within_its_storage_budget() -> Result<(), Error>
         );
         assert!(matches!(input, FrameStorage::Unique(_)));
         assert_eq!(input.bytes().as_ptr(), pointer, "{name}");
+        assert_eq!(book.statistics().values()[Metric::FullBuffer as usize], 0);
 
-        book.receive_frame(previous, input.view(), now, |book, event, original| {
+        book.receive_frame(previous, input.view(), now, |book, event| {
             let Event::Forwarded { frame, .. } = event else {
                 return Err(Error::NotReady);
             };
-            assert_eq!(original, expected, "{name}");
-            assert_eq!(original.as_ptr(), pointer, "{name}");
             assert_eq!(book.frame_bytes(frame)?, expected, "{name}");
             assert_eq!(
                 book.frame_bytes(frame)?.as_ptr() == pointer,
@@ -249,6 +248,8 @@ fn relay_retains_original_bytes_within_its_storage_budget() -> Result<(), Error>
             Ok(())
         })??;
         assert_eq!(matches!(input, FrameStorage::Shared(_)), reuse, "{name}");
+        assert_eq!(input.bytes(), expected, "{name}");
+        assert_eq!(input.bytes().as_ptr(), pointer, "{name}");
 
         let mut refused = backed()?;
         let before = refused.bytes().as_ptr();
@@ -264,9 +265,11 @@ fn relay_retains_original_bytes_within_its_storage_budget() -> Result<(), Error>
             !observed_refusal.get(),
             "refused input reached the observer: {name}"
         );
-        let dropped = PeerMessage::decode(refused.bytes())?;
-        book.discarded_full_buffer(previous, dropped);
-        book.discarded_full_buffer(previous, dropped);
+        let retry = PeerMessage::decode(refused.bytes())?;
+        assert!(matches!(
+            book.receive(previous, retry, now),
+            Err(Error::Capacity)
+        ));
         assert_eq!(book.statistics().values()[Metric::FullBuffer as usize], 1);
 
         assert_eq!(emit(&mut book, now.0, &mut wire)?, (next, WIRE_BYTES));
@@ -291,15 +294,17 @@ fn drained_routes_reclaim_independently_of_earlier_teardown() -> Result<(), Erro
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -395,15 +400,17 @@ fn cid_lookup_preserves_original_routes_across_slot_reuse() -> Result<(), Error>
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -470,15 +477,17 @@ fn local_create_retries_and_reverse_ack_share_the_original_deadline() -> Result<
     let mut book = Book::new(
         &mut instance,
         [1; 32],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         MonoInstant(0),
         Limits {
             retry_micros: 2,
@@ -533,15 +542,17 @@ fn a_settled_create_leaves_only_the_other_original_cancellation_pending() -> Res
     let mut book = Book::new(
         &mut instance,
         [1; 32],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -589,15 +600,17 @@ fn frame_pressure_cannot_hide_route_expiry_or_a_shorter_control_frame() -> Resul
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits {
             retry_micros: 2,
@@ -686,15 +699,17 @@ fn lost_notice_recipient_releases_retired_route_even_with_full_pool() -> Result<
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -739,15 +754,17 @@ fn whole_path_forwarding_requires_actual_adjacent_sources_and_checks_broken_dire
     let mut book = Book::new(
         &mut instance,
         [2; 32],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         MonoInstant(0),
         Limits {
             keepalive_micros: 10,
@@ -930,8 +947,8 @@ fn whole_path_forwarding_requires_actual_adjacent_sources_and_checks_broken_dire
 
 #[test]
 fn first_incoming_create_preview_preserves_the_original_book() -> Result<(), Error> {
-    let signer = gnunet_crypto::EddsaPrivateKey::from_seed([11; 32]);
-    let other_signer = gnunet_crypto::EddsaPrivateKey::from_seed([12; 32]);
+    let signer = gnunet_eddsa::EddsaPrivateKey::from_seed([11; 32]);
+    let other_signer = gnunet_eddsa::EddsaPrivateKey::from_seed([12; 32]);
     let origin = *signer.public_key().as_bytes();
     let other_origin = *other_signer.public_key().as_bytes();
     let local = [4; 32];
@@ -953,15 +970,17 @@ fn first_incoming_create_preview_preserves_the_original_book() -> Result<(), Err
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         MonoInstant(0),
         Limits::default(),
     )?;
@@ -1036,7 +1055,7 @@ fn first_incoming_create_preview_preserves_the_original_book() -> Result<(), Err
 #[test]
 fn monotime_signature_verification_precedes_origin_observation_and_replay_cannot_reset()
 -> Result<(), Error> {
-    let key = gnunet_crypto::EddsaPrivateKey::from_seed([11; 32]);
+    let key = gnunet_eddsa::EddsaPrivateKey::from_seed([11; 32]);
     let origin = *key.public_key().as_bytes();
     let mut instance = Instance::new();
     let mut neighbors = [NeighborSlot::new(); 3];
@@ -1050,15 +1069,17 @@ fn monotime_signature_verification_precedes_origin_observation_and_replay_cannot
     let mut book = Book::new(
         &mut instance,
         [4; 32],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         MonoInstant(0),
         Limits::default(),
     )?;
@@ -1165,7 +1186,7 @@ fn monotime_signature_verification_precedes_origin_observation_and_replay_cannot
 #[test]
 fn async_pils_signature_completion_is_bound_to_original_identity_route_and_purpose()
 -> Result<(), Error> {
-    let key = gnunet_crypto::EddsaPrivateKey::from_seed([7; 32]);
+    let key = gnunet_eddsa::EddsaPrivateKey::from_seed([7; 32]);
     let local = *key.public_key().as_bytes();
     let mut instance = Instance::new();
     let mut neighbors = [NeighborSlot::new(); 2];
@@ -1179,15 +1200,17 @@ fn async_pils_signature_completion_is_bound_to_original_identity_route_and_purpo
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         MonoInstant(0),
         Limits::default(),
     )?;
@@ -1244,15 +1267,17 @@ fn actual_neighbor_loss_retires_original_attempt_and_late_sources_cannot_ready_r
     let mut book = Book::new(
         &mut instance,
         [1; 32],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         MonoInstant(0),
         Limits::default(),
     )?;
@@ -1375,15 +1400,17 @@ fn observed_credit_waits_for_the_original_send_to_settle() -> Result<(), Error> 
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -1442,15 +1469,17 @@ fn dispatch_orders_eligible_neighbors_and_retains_out_of_order_completions() -> 
     let mut book = Book::new(
         &mut instance,
         path[1],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -1534,15 +1563,17 @@ fn losing_and_reusing_a_neighbor_slot_keeps_other_ready_send_heads() -> Result<(
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -1596,15 +1627,17 @@ fn completed_frames_leave_send_credit_free_but_pin_the_original_route() -> Resul
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -1722,15 +1755,17 @@ fn mixed_frame_capacities_preserve_large_slots_and_restore_failed_reservations()
     let mut book = Book::new(
         &mut instance,
         path[0],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -1788,6 +1823,7 @@ fn mixed_frame_capacities_preserve_large_slots_and_restore_failed_reservations()
     assert_eq!(
         book.queue_encrypted(
             route,
+            &path[1],
             now,
             MEDIUM_FRAME - ENCRYPTED_PREFIX - MAC_LEN,
             |bytes| {
@@ -1823,15 +1859,17 @@ fn route_vacancy_reuses_the_lowest_slot_without_hiding_later_routes() -> Result<
     let mut book = Book::new(
         &mut instance,
         local,
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut [],
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut [],
+            frames: &mut frames,
+        },
         now,
         Limits::default(),
     )?;
@@ -1906,15 +1944,17 @@ fn multipath_selection_requires_current_core_eligibility_and_preserves_other_rou
     let mut book = Book::new(
         &mut instance,
         [1; 32],
-        &mut neighbors,
-        RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        BookStorage {
+            neighbors: &mut neighbors,
+            routes: RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         MonoInstant(0),
         Limits {
             keepalive_micros: 10,

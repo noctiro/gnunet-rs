@@ -3,6 +3,8 @@
 //! One original DATASTORE GET or PILS LOC signature belongs to its port until
 //! an actual terminal result or physical retirement. Dropped poll waits do not
 //! replace streams, recreate requests, replay signatures or manufacture END.
+pub mod maintenance_store;
+
 use gnunet_client_host::ConnectError;
 use gnunet_datastore_host::{
     Client as DatastoreClient, Interruption, Loss as DatastoreLoss, Operation, Outcome, Step,

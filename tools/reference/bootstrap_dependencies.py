@@ -2,9 +2,8 @@
 """Build fixed reference-only C libraries in a private POSIX prefix.
 
 Does not invoke brew install, sudo or a global Python installer. Existing
-compiler/system development dependencies remain externally supplied; this
-isolates sodium/JSON/HTTP libraries and Meson/Ninja tooling. The development
-host is macOS; the same Autoconf recipe is used by the Linux reference CI job.
+compiler/system development dependencies remain externally supplied. Meson and
+Ninja come from a private wheel environment or an explicit native tool pair.
 """
 import argparse
 import hashlib
@@ -12,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -73,18 +73,28 @@ def download(package, expected, urls, archive, run):
     raise ValueError(f"all download sources failed for {package}; see {archive.parent.parent}")
 
 
-def bootstrap(args):
-    output = args.output.resolve()
+def executable(path):
+    path = path.absolute()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"build tool is not an executable file: {path}")
+    return path
+
+
+def bootstrap(output, jobs, *, meson=None, ninja=None):
+    output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     prefix, venv = output / "prefix", output / "venv"
+    system = platform.system()
     report = {"schema": 1, "kind": "isolated-reference-c-dependencies", "status": "failed", "packages": [], "commands": [],
-              "prefix": str(prefix), "meson": str(venv / "bin/meson"), "ninja": str(venv / "bin/ninja"),
-              "host": {"system": platform.system(), "machine": platform.machine()}, "global_installation": False}
-    def run(name, command, cwd=None, *, check=True):
+              "prefix": str(prefix),
+              "host": {"system": system, "machine": platform.machine()}, "global_installation": False}
+
+    def run(name, command, cwd=None, *, check=True, timeout=900):
         log = output / (name + ".log")
         started = time.monotonic()
         with log.open("wb") as stream:
-            result = subprocess.run(command, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=900)
+            result = subprocess.run(command, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, timeout=timeout)
         row = {"name": name, "argv": [str(arg) for arg in command], "cwd": str(cwd) if cwd else None,
                "exit_code": result.returncode, "elapsed_seconds": round(time.monotonic() - started, 6), "log": log.name, "log_sha256": digest(log)}
         report["commands"].append(row)
@@ -92,26 +102,49 @@ def bootstrap(args):
             raise ValueError("dependency command failed: " + name + "; see " + str(log))
         return result.returncode
     try:
-        if platform.system() not in ("Darwin", "Linux"):
-            raise ValueError("the reference bootstrap currently supports macOS and Linux")
-        requirements = Path(__file__).resolve().with_name("requirements-build.txt")
-        report["build_tools_requirements"] = {"path": str(requirements), "sha256": digest(requirements)}
+        if system not in ("Darwin", "Linux", "FreeBSD"):
+            raise ValueError("the reference bootstrap supports macOS, Linux and FreeBSD")
+        if (meson is None) != (ninja is None) or (system == "FreeBSD" and meson is None):
+            raise ValueError("specify both --meson and --ninja; a native pair is required on FreeBSD")
+
+        make = "make"
+        if system == "FreeBSD":
+            gmake = shutil.which("gmake")
+            if gmake is None:
+                raise ValueError("FreeBSD reference dependencies require GNU make (gmake)")
+            make = str(executable(Path(gmake)))
+
+        if meson is None:
+            requirements = Path(__file__).resolve().with_name("requirements-build.txt")
+            report["build_tools_requirements"] = {"path": str(requirements), "sha256": digest(requirements)}
+            report.update(meson=str(venv / "bin/meson"), ninja=str(venv / "bin/ninja"))
+            run("python-venv", [sys.executable, "-m", "venv", str(venv)])
+            run("build-tools", [str(venv / "bin/python"), "-m", "pip", "install", "--disable-pip-version-check",
+                                "--require-hashes", "--only-binary=:all:", "--no-deps", "--requirement", str(requirements)])
+        else:
+            native = {name: executable(path) for name, path in (("meson", meson), ("ninja", ninja))}
+            report["native_build_tools"] = {name: {"path": str(path), "sha256": digest(path)}
+                                            for name, path in native.items()}
+            for name, path in native.items():
+                report[name] = str(path)
+                run(f"{name}-version", [str(path), "--version"], timeout=30)
+
         downloads = output / "downloads"
         downloads.mkdir()
-        run("python-venv", [sys.executable, "-m", "venv", str(venv)])
-        run("build-tools", [str(venv / "bin/python"), "-m", "pip", "install", "--disable-pip-version-check",
-                            "--require-hashes", "--only-binary=:all:", "--no-deps", "--requirement", str(requirements)])
         for package, expected, urls in PACKAGES:
             archive = downloads / (package + ".tar.gz")
             report["packages"].append(download(package, expected, urls, archive, run))
             unpack(archive, output)
             source = output / package
             configure = ["./configure", "--prefix=" + str(prefix), "--enable-shared", "--disable-static"]
-            if package.startswith("libmicrohttpd"):
+            if system == "Darwin" and package.startswith("libsodium-"):
+                # 1.0.22 leaks the executable's -pie flag into dylib links.
+                configure.append("--disable-pie")
+            if package.startswith("libmicrohttpd-"):
                 configure += ["--disable-doc", "--disable-examples"]
             run(package + "-configure", configure, source)
-            run(package + "-compile", ["make", "-j", str(args.jobs)], source)
-            run(package + "-install", ["make", "install"], source)
+            run(package + "-compile", [make, "-j", str(jobs)], source)
+            run(package + "-install", [make, "install"], source)
         report["pkg_config_files"] = [{"path": str(path), "sha256": digest(path)} for path in sorted((prefix / "lib/pkgconfig").glob("*.pc"))]
         for name in ("libsodium.pc", "jansson.pc", "libmicrohttpd.pc"):
             if not (prefix / "lib/pkgconfig" / name).is_file():
@@ -129,10 +162,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="new private build directory")
     parser.add_argument("--jobs", default=4, type=int)
+    parser.add_argument("--meson", type=Path, help="existing native Meson executable; requires --ninja")
+    parser.add_argument("--ninja", type=Path, help="existing native Ninja executable; requires --meson")
     args = parser.parse_args()
     if not 1 <= args.jobs <= 64:
         parser.error("--jobs must be 1..64")
-    return bootstrap(args)
+    return bootstrap(args.output, args.jobs, meson=args.meson, ninja=args.ninja)
 
 
 if __name__ == "__main__":

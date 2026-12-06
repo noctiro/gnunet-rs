@@ -5,12 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+worker = ["dep:tokio"]
+
 [dependencies]
-gnunet-crypto.workspace = true
 gnunet-types.workspace = true
 gnunet-native.workspace = true
+sha2.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt"] }

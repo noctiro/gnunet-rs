@@ -3,8 +3,8 @@ use crate::core::{
     self, Core, Hash, OriginalLayout, PublicKey, ReceiveMeta, Room, ShortHash, Source, SourceRole,
     wire::{self, body::Body, padding},
 };
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
-use gnunet_types::Error as Fault;
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_types::{Entropy, Error as Fault};
 use gnunet_wire::official::AbsoluteTime;
 
 pub(super) type Failure = Box<dyn std::error::Error>;
@@ -72,7 +72,7 @@ impl<'c> Member<'c> {
         profile: wire::profile::Profile,
         frame: &mut [u8],
     ) -> Result<usize, Failure> {
-        let mut bytes = [0; 256];
+        let mut bytes = vec![0; body.encoded_len(profile)?];
         let len = body.encode(profile, &mut bytes)?;
         Ok(core::crypto::signature::encode_signed_peer(
             &self.key,

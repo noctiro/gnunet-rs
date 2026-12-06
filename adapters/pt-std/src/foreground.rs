@@ -152,7 +152,7 @@ async fn run(
     let mut cadet_id = gnunet_cadet_host::Instance::new();
     let mut dht_id = gnunet_dht_client_host::Instance::new();
     let mut discovery = setup_result(
-        dht.map(|source| discovery::Native::new(&mut dht_id, source))
+        dht.map(|source| discovery::Dht::new(&mut dht_id, source))
             .transpose(),
         &mut resolver,
     )?;
@@ -209,7 +209,7 @@ async fn run(
             }));
         }
     };
-    let mut stats_instance = gnunet_ipc_unix::handle::Instance::new();
+    let mut stats_instance = gnunet_statistics_host::handle::Instance::new();
     let mut stats =
         match crate::statistics::Publisher::new(&mut stats_instance, live, stats_resolution) {
             Ok(v) => v,

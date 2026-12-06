@@ -1,10 +1,69 @@
 use crate::{BlockSink, BlockSource, Buffers, Control, Error, Limits, Progress, Published, Result};
 use gnunet_fs::{
     Content,
-    content::FileReader,
-    directory::{self as dir, SourceParser, Status, VerifiedDirectory, VerifiedEntry},
+    content::{FileReader, VerifiedChunk},
+    directory::{self as dir, GrowingSourceParser, Status, VerifiedDirectory, VerifiedEntry},
 };
 use gnunet_fs_codec::Inflate;
+
+/// Shared local and native consumer of authenticated directory chunks.
+pub(crate) struct DirectoryContents<'buffers, Visit> {
+    parser: GrowingSourceParser<'buffers>,
+    metadata: &'buffers mut Vec<u8>,
+    inflater: Inflate,
+    visit: Visit,
+}
+impl<'buffers, Visit> DirectoryContents<'buffers, Visit>
+where
+    Visit: FnMut(VerifiedEntry<'_>) -> Result<()>,
+{
+    pub(crate) fn new(
+        content: Content,
+        limits: dir::Limits,
+        record: &'buffers mut Vec<u8>,
+        metadata: &'buffers mut Vec<u8>,
+        visit: Visit,
+    ) -> Result<Self> {
+        Ok(Self {
+            parser: GrowingSourceParser::growing(content, record, limits)?,
+            metadata,
+            inflater: Inflate::new(),
+            visit,
+        })
+    }
+
+    pub(crate) fn parse(&mut self, chunk: &VerifiedChunk<'_>) -> Result<()> {
+        let mut local = 0;
+        loop {
+            let progress = self
+                .parser
+                .feed(chunk, local, self.metadata, &mut self.inflater)?;
+            local += progress.consumed;
+            if let Some(entry) = progress.entry() {
+                (self.visit)(entry)?;
+            }
+            match progress.status() {
+                Status::Event(_) => {}
+                Status::NeedMore { .. } | Status::Complete(_) => return Ok(()),
+                Status::NeedRecord { required } => {
+                    let required = *required;
+                    self.parser
+                        .grow_record(required)
+                        .map_err(|_| Error::Limit)?;
+                }
+                Status::NeedPlain { required } => {
+                    let required = *required;
+                    crate::resize(self.metadata, required, 0)?;
+                }
+                Status::Partial(_) => return Err(Error::Corrupt),
+            }
+        }
+    }
+
+    pub(crate) fn completion(&self) -> Result<VerifiedDirectory> {
+        self.parser.completion().ok_or(Error::Corrupt)
+    }
+}
 
 struct DirectoryInput<'p, 's> {
     plan: &'p dir::BuildPlan<'s>,
@@ -75,78 +134,38 @@ impl Buffers {
         limits: Limits,
         directory_limits: dir::Limits,
         mut control: impl FnMut(Progress) -> Control,
-        mut visit: impl FnMut(VerifiedEntry<'_>) -> Result<()>,
+        visit: impl FnMut(VerifiedEntry<'_>) -> Result<()>,
     ) -> Result<VerifiedDirectory> {
         if content.size > directory_limits.max_extent {
             return Err(dir::Error::Limit.into());
         }
         self.prepare(content.size, limits)?;
-        self.prepare_record()?;
+        let mut contents = DirectoryContents::new(
+            content,
+            directory_limits,
+            &mut self.record,
+            &mut self.metadata_plain,
+            visit,
+        )?;
         let mut reader = FileReader::new(content, &mut self.keys)?;
-        let mut larger = Vec::new();
-        let mut replacement = Some(&mut larger);
-        let mut grown = false;
-        let result = {
-            let mut parser = SourceParser::new(content, &mut self.record, directory_limits)?;
-            let mut inflater = Inflate::new();
-            let mut complete = false;
-            let mut work = Progress::default();
-            while let Some(request) = reader.next() {
-                if control(work) == Control::Cancel {
-                    return Err(Error::Cancelled);
-                }
-                let length = source.read_block(request, &mut self.block)?;
-                let ciphertext = self.block.get_mut(..length).ok_or(Error::Corrupt)?;
-                let opened = reader.open_next_in_place(ciphertext)?;
-                work.blocks += 1;
-                work.encoded_bytes += length as u128;
-                let Some(chunk) = opened else {
-                    continue;
-                };
+        let mut work = Progress::default();
+        while let Some(request) = reader.next() {
+            if control(work) == Control::Cancel {
+                return Err(Error::Cancelled);
+            }
+            let length = source.read_block(request, &mut self.block)?;
+            let ciphertext = self.block.get_mut(..length).ok_or(Error::Corrupt)?;
+            let opened = reader.open_next_in_place(ciphertext)?;
+            work.blocks += 1;
+            work.encoded_bytes += length as u128;
+            if let Some(chunk) = opened {
                 work.plaintext_bytes += chunk.bytes().len() as u64;
-                let mut local = 0;
-                loop {
-                    let progress =
-                        parser.feed(&chunk, local, &mut self.metadata_plain, &mut inflater)?;
-                    local += progress.consumed;
-                    if let Some(entry) = progress.entry() {
-                        visit(entry)?;
-                    }
-                    match progress.status() {
-                        Status::Event(_) => {}
-                        Status::NeedMore { .. } => break,
-                        Status::NeedRecord { required } => {
-                            let cap = directory_limits
-                                .max_record_bytes
-                                .min(usize::try_from(content.size).unwrap_or(usize::MAX));
-                            if *required > cap {
-                                return Err(Error::Limit);
-                            }
-                            let buffer = replacement.take().ok_or(Error::Limit)?;
-                            crate::resize(buffer, cap, 0)?;
-                            parser.replace_buffer(buffer.as_mut_slice())?;
-                            grown = true;
-                        }
-                        Status::NeedPlain { required } => {
-                            let required = *required;
-                            crate::resize(&mut self.metadata_plain, required, 0)?;
-                        }
-                        Status::Complete(_) => {
-                            complete = true;
-                            break;
-                        }
-                        Status::Partial(_) => return Err(Error::Corrupt),
-                    }
-                }
+                contents.parse(&chunk)?;
             }
-            if !complete || reader.completion().is_none() {
-                return Err(Error::Corrupt);
-            }
-            parser.completion().ok_or(Error::Corrupt)?
-        };
-        if grown {
-            self.record = larger;
         }
-        Ok(result)
+        if reader.completion().is_none() {
+            return Err(Error::Corrupt);
+        }
+        contents.completion()
     }
 }

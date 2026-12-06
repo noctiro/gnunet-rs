@@ -14,12 +14,10 @@ pub use gnunet_service_runtime::clock::Bounds;
 use gnunet_service_runtime::framing::{
     Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep,
 };
-use gnunet_transport::{
-    PeerId,
-    application::{Preference, ValidateAddress},
-};
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::{MessageHeader, MessageType};
+use gnunet_wire::official::transport_application::{
+    PREFERENCE_BYTES, Preference, Request, ValidateAddress,
+};
 use std::{
     io,
     task::{Context, Poll},
@@ -197,21 +195,13 @@ impl Application {
             .checked_add(1)
             .and_then(|n| n.checked_add(address.body().len()))
             .ok_or(Fault::Overflow)?;
-        let total = n.checked_add(41).ok_or(Fault::Overflow)?;
-        if total > 65535 {
-            return Err(Fault::TooLarge.into());
-        }
-        let mut bytes = buffer(total)?;
-        MessageHeader::from_total_size(MessageType::new(1302), total)?.encode(&mut bytes)?;
-        bytes[4..8].copy_from_slice(&0u32.to_be_bytes());
-        bytes[8..40].copy_from_slice(&peer);
-        let split = 40 + address.scheme().len();
-        bytes[40..split].copy_from_slice(address.scheme());
-        bytes[split] = b'-';
-        bytes[split + 1..total - 1].copy_from_slice(address.body());
-        bytes[total - 1] = 0;
-        // Reuse the actual public codec to check the official producer shape.
-        ValidateAddress::decode(&bytes)?;
+        let mut bytes = buffer(ValidateAddress::encoded_len(n)?)?;
+        ValidateAddress::encode_parts(
+            0,
+            peer,
+            &[address.scheme(), b"-", address.body()],
+            &mut bytes,
+        )?;
         self.enqueue(OwnedFrame::new(bytes), bound)
     }
     /// Enqueue one exact NUL-free official communicator address with the
@@ -226,21 +216,12 @@ impl Application {
     ) -> Result<(), Error> {
         let bound = Alarm::new(bounds);
         bound.check(self.source.clock().as_ref())?;
-        let total = address
-            .len()
-            .checked_add(41)
-            .filter(|total| *total <= 65535)
-            .ok_or(Fault::TooLarge)?;
-        if address.is_empty() || address.contains(&0) {
+        let total = ValidateAddress::encoded_len(address.len())?;
+        if address.is_empty() {
             return Err(Fault::InvalidInput.into());
         }
         let mut bytes = buffer(total)?;
-        MessageHeader::from_total_size(MessageType::new(1302), total)?.encode(&mut bytes)?;
-        bytes[4..8].copy_from_slice(&network.to_be_bytes());
-        bytes[8..40].copy_from_slice(&peer);
-        bytes[40..total - 1].copy_from_slice(address);
-        bytes[total - 1] = 0;
-        ValidateAddress::decode(&bytes)?;
+        ValidateAddress::encode_parts(network, peer, &[address], &mut bytes)?;
         self.enqueue(OwnedFrame::new(bytes), bound)
     }
     /// Enqueue the original public preference1/cancel1300/1301 operation.
@@ -251,13 +232,14 @@ impl Application {
         bounds: Bounds,
     ) -> Result<(), Error> {
         let bound = Alarm::new(bounds);
-        let mut bytes = buffer(44)?;
-        Preference {
-            priority: 1,
-            peer: PeerId(peer),
-            bandwidth: 0,
+        let mut bytes = buffer(PREFERENCE_BYTES)?;
+        let preference = Preference::background(peer);
+        if cancel {
+            Request::Cancel(preference)
+        } else {
+            Request::Suggest(preference)
         }
-        .encode(cancel, &mut bytes)?;
+        .encode(&mut bytes)?;
         self.enqueue(OwnedFrame::new(bytes), bound)
     }
     fn enqueue(&mut self, frame: OwnedFrame, bound: Alarm) -> Result<(), Error> {

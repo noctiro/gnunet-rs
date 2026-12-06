@@ -10,13 +10,18 @@ workspace = true
 
 [features]
 default = []
-alloc = []
-shared-frame = ["gnunet-wire/shared-frame"]
+alloc = ["zeroize/alloc"]
+payload = ["dep:zeroize", "gnunet-crypto/symmetric"]
+shared-frame = ["dep:gnunet-wire", "gnunet-wire/shared-frame"]
 
 [dependencies]
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
+gnunet-wire = { workspace = true, optional = true }
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
 gnunet-gnsrecord.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, optional = true }
+
+[[test]]
+name = "conformance"
+required-features = ["payload"]
 

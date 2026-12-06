@@ -1,5 +1,6 @@
 //! Durable original-policy intent in the exclusively locked PF lease file.
 use super::rules;
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Seek, SeekFrom, Write},
@@ -41,7 +42,7 @@ fn encode(label: &str, canonical: &[u8]) -> io::Result<Vec<u8>> {
     bytes[8..12].copy_from_slice(&(canonical.len() as u32).to_be_bytes());
     bytes.extend_from_slice(label.as_bytes());
     bytes.extend_from_slice(canonical);
-    bytes.extend_from_slice(&gnunet_crypto::hash256(&bytes));
+    bytes.extend_from_slice(&Sha256::digest(&bytes));
     Ok(bytes)
 }
 fn decode(bytes: &[u8]) -> io::Result<Policy> {
@@ -55,7 +56,7 @@ fn decode(bytes: &[u8]) -> io::Result<Policy> {
     let length = u32::from_be_bytes(bytes[8..12].try_into().map_err(|_| invalid())?) as usize;
     let end = bytes.len() - HASH_BYTES;
     if HEADER_BYTES + LABEL_BYTES + length != end
-        || bytes[end..] != gnunet_crypto::hash256(&bytes[..end])
+        || bytes[end..] != Sha256::digest(&bytes[..end])[..]
     {
         return Err(invalid());
     }

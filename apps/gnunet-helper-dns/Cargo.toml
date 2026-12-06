@@ -6,8 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))'.dependencies]
-gnunet-dns-service-host.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "process", "signal", "io-util"] }
+gnunet-dns-service-host = { workspace = true, features = ["helper-backend"] }
+tokio = { workspace = true, features = ["rt"] }
 
 [lints]
 workspace = true

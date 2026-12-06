@@ -4,10 +4,10 @@ use super::{
 };
 use crate::{
     Attribute, Credential, Identifier, Presentation, Ticket,
-    fixed::{IDENTIFIER_LABEL_BYTES, StoredRecord, identifier_label},
+    fixed::{IDENTIFIER_LABEL_BYTES, Store, StoredRecord, identifier_label},
 };
 use alloc::rc::Rc;
-use gnunet_gnsrecord::{RecordData, RecordFlags, RecordType, ZoneKey};
+use gnunet_gnsrecord::{RecordData, RecordEncoding, RecordFlags, RecordType, ZoneKey};
 use gnunet_types::Error;
 use gnunet_wire::official::namestore::Records;
 
@@ -61,21 +61,54 @@ impl Row {
         if records.len() > quota.limits.records {
             return Err(Error::Capacity);
         }
-        let n = gnunet_gnsrecord::serialized_len(records)?;
+        let records = RecordEncoding::new(records)?;
+        Self::encode(
+            quota,
+            label,
+            records.count(),
+            records.encoded_len(),
+            |out| records.encode(out),
+        )
+    }
+
+    pub(super) fn store(
+        quota: &Rc<Quota>,
+        request: Store<'_>,
+        generated: Option<Identifier>,
+    ) -> Result<Self, Error> {
+        let assigned = request.assign_id(generated)?;
+        let mut label = [0; IDENTIFIER_LABEL_BYTES];
+        assigned.label(&mut label)?;
+        Self::encode(quota, &label, 1, assigned.padded_record_len()?, |out| {
+            assigned.encode_padded_record(out)
+        })
+    }
+
+    fn encode(
+        quota: &Rc<Quota>,
+        label: &[u8],
+        count: usize,
+        bytes: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<Self, Error> {
+        if count > quota.limits.records {
+            return Err(Error::Capacity);
+        }
+        let count = u16::try_from(count).map_err(|_| Error::TooLarge)?;
         let frame = gnunet_wire::official::namestore::STORE_PREFIX
             .checked_add(gnunet_wire::official::identity::KEY_LEN)
             .and_then(|n| n.checked_add(gnunet_wire::official::namestore::SET_PREFIX))
             .and_then(|n| n.checked_add(label.len() + 1))
-            .and_then(|x| x.checked_add(n))
+            .and_then(|n| n.checked_add(bytes))
             .ok_or(Error::Overflow)?;
         if frame > quota.limits.frame_bytes {
             return Err(Error::TooLarge);
         }
-        let data = Blob::encode(quota, n, |out| gnunet_gnsrecord::serialize(records, out))?;
+        let data = Blob::encode(quota, bytes, write)?;
         Ok(Self {
             label: Blob::copy(quota, label)?,
             data,
-            count: u16::try_from(records.len()).map_err(|_| Error::TooLarge)?,
+            count,
         })
     }
     pub fn view(&self) -> Result<Records<'_>, Error> {

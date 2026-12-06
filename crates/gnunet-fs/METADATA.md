@@ -75,11 +75,3 @@ rejects null in the reference; no global null-equals-empty conversion is applied
 The default coded/plain/item limits are caller policies, not universal wire
 limits. The C BIO1MiB budget and compressed40MiB allocation guard are distinct
 from directory and UBLOCK embedding budgets.
-
-## Checks
-
-Rust tests exercise both wire forms with the provider, wrong lengths,
-checksums, truncation, trailing bytes, partial/recovery reports, output limits
-and reset/retry. Fresh original-C metadata acceptance remains required. These
-local artifact APIs do not complete metadata extraction, directory/UBLOCK
-composition, search, publication, download, storage, IPC or full FS/Node ownership.

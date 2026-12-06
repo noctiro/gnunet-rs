@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible session setup precedes checks of original peer work ordering"
-)]
 
 use super::*;
 use crate::{CONTROL_FRAME_BYTES, CryptoEvent, Identity, Random, WordOrder};

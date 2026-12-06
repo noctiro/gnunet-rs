@@ -101,7 +101,7 @@ impl Binding {
     #[must_use]
     pub fn dns() -> Self {
         Self {
-            hash: gnunet_crypto::hash512(b"exit-dns"),
+            hash: gnunet_vpn::service_descriptor(gnunet_wire::official::vpn::DNS_PORT_LABEL),
             target: Target::Dns,
         }
     }

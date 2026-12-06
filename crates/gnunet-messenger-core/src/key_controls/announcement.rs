@@ -1,24 +1,71 @@
 //! Current and explicitly referenced historical announcements use one actual
 //! possessed key, original recipient DH key and authenticated signing scope.
 use super::*;
+use gnunet_types::{AbsoluteTime, RelativeTime};
+
+const REFRESH_LIFETIME: RelativeTime = RelativeTime::from_micros(60_000_000);
+
+/// The caller's operation deadline and requested wire lifetime, measured
+/// from the same logical clock observation. The retained DH key can shorten
+/// both; the caller's deadline only limits local signing and sending.
+pub struct AnnouncementTiming {
+    now: AbsoluteTime,
+    deadline: AbsoluteTime,
+    lifetime: RelativeTime,
+}
+
+impl AnnouncementTiming {
+    /// Build the timing for a new announcement. Returns `Timeout` if the
+    /// deadline has passed or the requested wire lifetime is zero.
+    pub fn new(
+        now: AbsoluteTime,
+        deadline: AbsoluteTime,
+        lifetime: RelativeTime,
+    ) -> Result<Self, Error> {
+        if now >= deadline || lifetime == RelativeTime::ZERO {
+            return Err(Fault::Timeout.into());
+        }
+        Ok(Self {
+            now,
+            deadline,
+            lifetime,
+        })
+    }
+
+    pub(crate) fn refresh(now: u64, deadline: u64) -> Result<Self, Error> {
+        Self::new(
+            AbsoluteTime::from_micros(now),
+            AbsoluteTime::from_micros(deadline),
+            REFRESH_LIFETIME,
+        )
+    }
+
+    fn bound_to_key(self, key_until: u64) -> Result<(RelativeTime, u64), Error> {
+        let now = self.now.as_micros();
+        if key_until <= now {
+            return Err(Fault::Timeout.into());
+        }
+        let lifetime = self.lifetime.as_micros().min(key_until - now);
+        let deadline = self.deadline.as_micros().min(now + lifetime);
+        if deadline == u64::MAX {
+            return Err(Fault::Timeout.into());
+        }
+        Ok((RelativeTime::from_micros(lifetime), deadline))
+    }
+}
+
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Prepare a real own ANNOUNCEMENT from a possessed current-epoch key and
     /// the original retained ephemeral recipient public key.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original authority, entropy and deadline are independent"
-    )]
     pub fn prepare_announcement(
         &mut self,
         source: Source<'id>,
         member: MemberSession<'id>,
         id: ShortHash,
-        timeout: u64,
+        timing: AnnouncementTiming,
         entropy: &mut impl crypto::Entropy,
-        now: u64,
-        deadline: u64,
     ) -> Result<Operation<'id>, Error> {
-        let (public, sender) = self.local_sender(source, member)?;
+        let author = self.local_author(source, member)?;
         let row = self.rooms.get(source.room)?;
         let epoch = row.find_epoch(&row.current_epoch).ok_or(Fault::NotReady)?;
         let previous = row.find_node(&row.last_message).ok_or(Fault::NotReady)?;
@@ -32,71 +79,55 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             return Err(Error::Permission);
         }
         let scope = Scope {
-            public,
-            sender,
+            author,
             epoch,
             position: SigningPosition {
                 previous: row.last_message,
                 epoch: row.current_epoch,
             },
         };
-        self.announcement_in_scope(source, member, id, scope, timeout, entropy, now, deadline)
+        self.announcement_in_scope(scope, id, timing, entropy)
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original event, authority, entropy and deadline are independent"
-    )]
-    pub(crate) fn prepare_announcement_for_event(
+    pub(super) fn prepare_announcement_for_event(
         &mut self,
         source: Source<'id>,
         member: MemberSession<'id>,
-        id: ShortHash,
         event: Hash,
-        timeout: u64,
+        timing: AnnouncementTiming,
         entropy: &mut impl crypto::Entropy,
-        now: u64,
-        deadline: u64,
     ) -> Result<Operation<'id>, Error> {
         let scope = self.key_control_scope(source, member, event)?;
         let row = self.rooms.get(source.room)?;
         let node = row
             .history
             .get(row.find_node(&event).ok_or(Fault::NotFound)?)?;
-        if !matches!(node.body(&self.frames)?, Body::Announcement { identifier, .. } if *identifier == id)
-        {
+        let Body::Announcement { identifier, .. } = node.body(&self.frames)? else {
             return Err(Error::Permission);
-        }
-        self.announcement_in_scope(source, member, id, scope, timeout, entropy, now, deadline)
+        };
+        self.announcement_in_scope(scope, *identifier, timing, entropy)
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original scope, entropy and deadline are independent"
-    )]
     fn announcement_in_scope(
         &mut self,
-        source: Source<'id>,
-        member: MemberSession<'id>,
+        scope: Scope<'id>,
         id: ShortHash,
-        scope: Scope,
-        timeout: u64,
+        timing: AnnouncementTiming,
         entropy: &mut impl crypto::Entropy,
-        now: u64,
-        deadline: u64,
     ) -> Result<Operation<'id>, Error> {
-        let epoch = self.rooms.get(source.room)?.epochs.get(scope.epoch)?;
+        let epoch = self
+            .rooms
+            .get(scope.author.source().room)?
+            .epochs
+            .get(scope.epoch)?;
         let (_, group) = epoch
             .groups
             .iter()
             .find(|(_, g)| g.identifier == id && g.valid)
             .ok_or(Fault::NotReady)?;
         let ephemeral = epoch.ephemeral.as_ref().ok_or(Fault::NotReady)?;
-        if ephemeral.valid_until <= now {
-            return Err(Fault::Timeout.into());
-        }
+        let now = timing.now.as_micros();
+        let (timeout, deadline) = timing.bound_to_key(ephemeral.valid_until)?;
+        let key = group.key.as_ref().ok_or(Fault::NotReady)?;
         let public_key = *ephemeral.public.as_bytes();
-        let valid_for = timeout.min(ephemeral.valid_until - now);
-        let deadline = deadline.min(now + valid_for);
-        let timeout = gnunet_wire::official::RelativeTime::from_micros(valid_for);
         let mut nonce = [0; 32];
         entropy.fill(&mut nonce).map_err(|_| Fault::Entropy)?;
         if epoch.nonces.iter().any(|n| n.value == nonce) {
@@ -110,13 +141,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             timeout,
             hmac: &zero,
         };
-        let mac = crypto::group::message_mac(draft, group.key.as_ref().ok_or(Fault::NotReady)?)?;
+        let mac = crypto::group::message_mac(draft, key)?;
         self.queue_sign_at(
-            source,
-            Some(member),
+            scope.author,
             None,
-            scope.public,
-            scope.sender,
             Body::Announcement {
                 identifier: &id,
                 public_key: &public_key,

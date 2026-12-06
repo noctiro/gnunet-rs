@@ -1,9 +1,5 @@
 //! Actual Unix CORE socket model of the native FS GAP composition.
 #![cfg(all(unix, feature = "server"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The model asserts actual official socket frames, source ownership and physical writes."
-)]
 use gnunet_core_client_host::{
     EndpointSource, Instance, Limits as NativeLimits, PeerClass, PeerId, SendOutcome,
 };
@@ -14,7 +10,7 @@ use gnunet_fs_host::server::{
         Availability, Block, BlockSource, Failure as SourceFailure, Progress as SourceProgress,
         Retired, Retirement, Selection,
     },
-    gap::{Accounting, Limits, Router},
+    gap::{Accounting, CoreSetup, Limits, PrivacySlots, ProtocolState, Router, RoutingSlots},
     peers::Pair,
 };
 use gnunet_service_runtime::{clock::RuntimeClock, framing::OwnedFrame};
@@ -446,39 +442,43 @@ fn composed_local_query(
         ];
         let mut paths = [pure::PathSlot::default(); 4];
         let mut output = [0; 512];
-        let pure_gap = pure::Router::new(
-            &mut gap_instance,
-            &mut neighbors,
-            &mut routes,
-            &mut paths,
-            &mut output,
-            pure::Limits {
-                fanout: 1,
-                ..pure::Limits::default()
-            },
-        )?;
         let mut privacy_instance = pure::privacy::Instance::new();
         let mut credits = [pure::privacy::CreditSlot::new(); 8];
         let mut intents = [pure::privacy::IntentSlot::new(); 8];
-        let privacy = pure::privacy::Policy::new(
-            &mut privacy_instance,
-            &mut credits,
-            &mut intents,
-            pure::privacy::Limits::default(),
+        let protocol = ProtocolState::new(
+            RoutingSlots {
+                instance: &mut gap_instance,
+                neighbors: &mut neighbors,
+                routes: &mut routes,
+                paths: &mut paths,
+                output: &mut output,
+                limits: pure::Limits {
+                    fanout: 1,
+                    ..pure::Limits::default()
+                },
+            },
+            PrivacySlots {
+                instance: &mut privacy_instance,
+                credits: &mut credits,
+                intents: &mut intents,
+                limits: pure::privacy::Limits::default(),
+            },
         )?;
         let gap_router = Router::<_, _, 4, 2>::new(
-            &mut core_instance,
-            socket.source(),
-            ClassOrder::Little,
-            NativeLimits {
-                sends: 2,
-                io_slice_bytes: 1,
-                frame_bytes: 1024,
-                ..NativeLimits::default()
+            CoreSetup {
+                instance: &mut core_instance,
+                endpoint: socket.source(),
+                order: ClassOrder::Little,
+                limits: NativeLimits {
+                    sends: 2,
+                    io_slice_bytes: 1,
+                    frame_bytes: 1024,
+                    ..NativeLimits::default()
+                },
             },
-            pure_gap,
-            privacy,
+            protocol,
             Accounting::Unmetered,
+            None,
             {
                 let facts = facts.clone();
                 let source_clock = source_clock.clone();
@@ -1524,25 +1524,27 @@ fn source_scope_profile(
         let mut routes = [pure::RouteSlot::new(&mut result)];
         let mut paths = [pure::PathSlot::default(); 4];
         let mut output = [0; 512];
-        let protocol = pure::Router::new(
-            &mut gap_instance,
-            &mut neighbors,
-            &mut routes,
-            &mut paths,
-            &mut output,
-            pure::Limits {
-                fanout: 1,
-                ..Default::default()
-            },
-        )?;
         let mut privacy_instance = pure::privacy::Instance::new();
         let mut credits = [pure::privacy::CreditSlot::new(); 8];
         let mut intents = [pure::privacy::IntentSlot::new(); 8];
-        let privacy = pure::privacy::Policy::new(
-            &mut privacy_instance,
-            &mut credits,
-            &mut intents,
-            Default::default(),
+        let protocol = ProtocolState::new(
+            RoutingSlots {
+                instance: &mut gap_instance,
+                neighbors: &mut neighbors,
+                routes: &mut routes,
+                paths: &mut paths,
+                output: &mut output,
+                limits: pure::Limits {
+                    fanout: 1,
+                    ..Default::default()
+                },
+            },
+            PrivacySlots {
+                instance: &mut privacy_instance,
+                credits: &mut credits,
+                intents: &mut intents,
+                limits: Default::default(),
+            },
         )?;
         let source = ScopedSource {
             selection: None,
@@ -1554,18 +1556,20 @@ fn source_scope_profile(
             cleanup: Some(refusal(&cleanup, cleanup_scope)),
         };
         let mut router = Router::<_, _, 4, 2>::new(
-            &mut core_instance,
-            socket.source(),
-            ClassOrder::Little,
-            NativeLimits {
-                sends: 2,
-                io_slice_bytes: 1,
-                frame_bytes: 1024,
-                ..Default::default()
+            CoreSetup {
+                instance: &mut core_instance,
+                endpoint: socket.source(),
+                order: ClassOrder::Little,
+                limits: NativeLimits {
+                    sends: 2,
+                    io_slice_bytes: 1,
+                    frame_bytes: 1024,
+                    ..Default::default()
+                },
             },
             protocol,
-            privacy,
             Accounting::Unmetered,
+            None,
             |_| Ok(source),
             Entropy,
             Limits {
@@ -1684,6 +1688,74 @@ fn source_scope_profile(
             (Err(error), _) | (_, Err(error)) => Err(error),
         }
     }))??;
+    Ok(())
+}
+
+#[test]
+fn different_respect_clock_is_rejected_before_building_the_source() -> Result<(), Failure> {
+    use gnunet_fs_host::server::gap::{Error as GapError, RespectInstance};
+    use gnunet_service_runtime::clock::SystemClock;
+    use std::cell::Cell;
+
+    let mut gap_instance = pure::Instance::new();
+    let mut neighbors = [pure::NeighborSlot::default(); 4];
+    let mut result = [0; 512];
+    let mut routes = [pure::RouteSlot::new(&mut result)];
+    let mut paths = [pure::PathSlot::default(); 4];
+    let mut output = [0; 512];
+    let mut privacy_instance = pure::privacy::Instance::new();
+    let mut credits = [pure::privacy::CreditSlot::new(); 8];
+    let mut intents = [pure::privacy::IntentSlot::new(); 8];
+    let protocol = ProtocolState::new(
+        RoutingSlots {
+            instance: &mut gap_instance,
+            neighbors: &mut neighbors,
+            routes: &mut routes,
+            paths: &mut paths,
+            output: &mut output,
+            limits: pure::Limits {
+                fanout: 1,
+                ..Default::default()
+            },
+        },
+        PrivacySlots {
+            instance: &mut privacy_instance,
+            credits: &mut credits,
+            intents: &mut intents,
+            limits: Default::default(),
+        },
+    )?;
+    let mut core_instance = Instance::new();
+    let mut respect_instance = RespectInstance::new();
+    let source_called = Cell::new(false);
+    let router = Router::<ScopedSource, _, 4, 2>::new(
+        CoreSetup {
+            instance: &mut core_instance,
+            endpoint: EndpointSource::unix_with_clock("core.sock".into(), Arc::new(SystemClock)),
+            order: ClassOrder::Little,
+            limits: NativeLimits {
+                sends: 2,
+                ..Default::default()
+            },
+        },
+        protocol,
+        Accounting::Peerstore {
+            instance: &mut respect_instance,
+            endpoint: EndpointSource::unix_with_clock(
+                "peerstore.sock".into(),
+                Arc::new(SystemClock),
+            ),
+        },
+        None,
+        |_| {
+            source_called.set(true);
+            Err(SourceFailure::service(Error::InvalidInput))
+        },
+        Entropy,
+        Limits::default(),
+    );
+    assert!(matches!(router, Err(GapError::Protocol(Error::Conflict))));
+    assert!(!source_called.get());
     Ok(())
 }
 

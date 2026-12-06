@@ -15,7 +15,7 @@ impl Application for Service {
         settings::Settings::read(config)
     }
     fn access(settings: &Self::Settings) -> gnunet_service_runtime::credentials::UnixAccess {
-        settings.access
+        settings.service.access()
     }
     async fn serve(context: Context<'_, Self::Settings>) -> Result<(), Cause> {
         let cleanup = lifecycle::Cleanup::default();

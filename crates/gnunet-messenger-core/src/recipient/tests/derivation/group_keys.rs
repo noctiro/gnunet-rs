@@ -101,32 +101,10 @@ fn observe_original_output<'id>(
     local: &SecretKey,
     scenario: Retirement,
 ) -> Result<(), Error> {
-    let Work::Sign {
-        binding,
-        kind,
-        body,
-        sender,
-        previous,
-        timestamp,
-        ..
-    } = core.take_work(room)?.ok_or(Fault::NotReady)?
-    else {
+    let Work::Sign { binding, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
         return Err(Fault::Conflict.into());
     };
-    let bytes = signed(
-        local,
-        &sender,
-        &previous,
-        Body::decode(kind, body.expose(), PROFILE)?,
-        timestamp,
-    )?;
-    core.complete_signature(
-        binding,
-        OwnedBytes::copy_from(bytes.expose())?,
-        padding::Decode::Absent,
-        100,
-    )
-    .map_err(|error| error.error)?;
+    complete_test_signature(core, binding, local, 100)?;
     let Work::Wire { binding, frame, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
         return Err(Fault::Conflict.into());
     };

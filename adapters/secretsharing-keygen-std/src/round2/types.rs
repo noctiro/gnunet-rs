@@ -1,8 +1,9 @@
 use crate::{Error, Transcript};
 use gnunet_consensus_client_host as consensus;
-use gnunet_pils::client as pc;
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_secretsharing as math;
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::secretsharing::DKG2_PURPOSE;
 /// Finite original producer/receiver/source policy. No field changes the wire.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -70,47 +71,42 @@ pub enum Rejection {
     /// Actual original local ciphertext/decryption refused its original modulus.
     Paillier(gnunet_paillier::Error),
 }
-/// Matched original local signing facts, derived only from the actual PILS
-/// operation, successful signature completion and corresponding whole write.
+/// The configured raw peer and its purpose-22 signature for this local reveal.
 #[derive(Clone, Copy)]
-pub struct OwnSignature<'id> {
-    pub(super) operation: pc::OperationId<'id>,
-    pub(super) identity: pc::Identity<'id>,
-    pub(super) written: pc::Written<'id>,
-    pub(super) signature: gnunet_crypto::EddsaSignature,
+pub struct OwnSignature {
+    identity: EddsaPublicKey,
+    signature: EddsaSignature,
 }
-impl<'id> OwnSignature<'id> {
-    /// Original branded operation, never an unscoped numeric surrogate.
-    pub const fn operation(&self) -> pc::OperationId<'id> {
-        self.operation
+impl OwnSignature {
+    pub(super) fn sign(signer: &EddsaPrivateKey, region: &[u8]) -> Result<Self, Error> {
+        Ok(Self {
+            identity: signer.public_key(),
+            signature: signer.sign(DKG2_PURPOSE, region)?,
+        })
     }
-    /// Exact source identity selected for this signature.
-    pub const fn identity(&self) -> pc::Identity<'id> {
+    /// The signing peer's configured raw public key.
+    pub const fn identity(&self) -> EddsaPublicKey {
         self.identity
     }
-    /// Actual whole SIGN request write.
-    pub const fn written(&self) -> pc::Written<'id> {
-        self.written
-    }
-    /// Actual independently verified returned signature.
-    pub const fn signature(&self) -> gnunet_crypto::EddsaSignature {
+    /// Signature over the entire original reveal purpose region.
+    pub const fn signature(&self) -> EddsaSignature {
         self.signature
     }
 }
 /// Exact local reveal and its matched original whole CONSENSUS INSERT.
 /// No remote523 or processing acknowledgement is manufactured for this path.
-pub struct OwnEvidence<'id> {
+pub struct OwnEvidence {
     pub(super) bytes: Vec<u8>,
-    pub(super) signing: OwnSignature<'id>,
+    pub(super) signing: OwnSignature,
     pub(super) insertion: consensus::Receipt,
 }
-impl<'id> OwnEvidence<'id> {
+impl OwnEvidence {
     /// Exact signed standard reveal bytes.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
     /// Original matched signing source facts.
-    pub const fn signature(&self) -> &OwnSignature<'id> {
+    pub const fn signature(&self) -> &OwnSignature {
         &self.signing
     }
     /// Actual original whole INSERT write, independent of CONCLUDE.
@@ -120,17 +116,13 @@ impl<'id> OwnEvidence<'id> {
 }
 /// Honest provenance of a checked contribution. The local path is represented
 /// by actual signing/insertion facts, never by a fabricated remote observation.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Public local facts remain inline without another fallible allocation"
-)]
-pub enum ContributionEvidence<'id> {
+pub enum ContributionEvidence {
     /// Actual original remote523 and retired/current source epoch.
     Remote(consensus::Observation),
     /// Actual local SIGN and whole INSERT of the exact checked bytes.
-    Own(OwnEvidence<'id>),
+    Own(OwnEvidence),
 }
-impl ContributionEvidence<'_> {
+impl ContributionEvidence {
     /// Original CONSENSUS source shared with the final closed-source receipts.
     pub fn epoch(&self) -> &consensus::Epoch {
         match self {
@@ -141,13 +133,14 @@ impl ContributionEvidence<'_> {
     /// Exact signed reveal, without assigning a fabricated523 to local bytes.
     pub fn reveal_bytes(&self) -> Result<&[u8], Fault> {
         match self {
-            Self::Remote(observation) => match observation.response()? {
-                consensus::ClientResponse::Element {
-                    element_type: 0,
-                    data,
-                } => Ok(data),
-                _ => Err(Fault::Malformed),
-            },
+            Self::Remote(observation) => {
+                let (element_type, data) = observation.element();
+                if element_type == 0 {
+                    Ok(data)
+                } else {
+                    Err(Fault::Malformed)
+                }
+            }
             Self::Own(own) => Ok(&own.bytes),
         }
     }
@@ -161,17 +154,17 @@ impl ContributionEvidence<'_> {
 }
 /// Actual checked local scalar and its uniquely owned original provenance.
 /// Closed-source selection/aggregation remains with the standard finalizer.
-pub struct LocalContribution<'id> {
+pub struct LocalContribution {
     pub(crate) dealer: usize,
     pub(crate) recipient: usize,
-    pub(crate) evidence: ContributionEvidence<'id>,
+    pub(crate) evidence: ContributionEvidence,
     pub(crate) scalar: math::Scalar,
     pub(crate) sigma: math::Subgroup,
     pub(crate) coefficients: math::Commitments,
     pub(crate) equation_checks: usize,
     pub(crate) missing: Vec<u16>,
 }
-impl<'id> LocalContribution<'id> {
+impl LocalContribution {
     pub(crate) fn complete_for(&self, recipients: usize) -> bool {
         self.missing.is_empty() && self.equation_checks == recipients
     }
@@ -184,7 +177,7 @@ impl<'id> LocalContribution<'id> {
         self.recipient
     }
     /// Real remote or own provenance of this exact checked reveal.
-    pub const fn evidence(&self) -> &ContributionEvidence<'id> {
+    pub const fn evidence(&self) -> &ContributionEvidence {
         &self.evidence
     }
     /// Original indices without complete recipient-key verification.
@@ -204,7 +197,7 @@ impl<'id> LocalContribution<'id> {
         &self.coefficients
     }
     /// Move original secret and public evidence owners once.
-    pub fn into_parts(self) -> ContributionParts<'id> {
+    pub fn into_parts(self) -> ContributionParts {
         ContributionParts {
             dealer: self.dealer,
             recipient: self.recipient,
@@ -218,13 +211,13 @@ impl<'id> LocalContribution<'id> {
     }
 }
 /// Unique scalar, coefficients and exact original contribution provenance.
-pub struct ContributionParts<'id> {
+pub struct ContributionParts {
     /// Original dealer index.
     pub dealer: usize,
     /// Actual local original recipient index.
     pub recipient: usize,
     /// Actual remote or own source/signing/insertion evidence.
-    pub evidence: ContributionEvidence<'id>,
+    pub evidence: ContributionEvidence,
     /// Actual zeroizing local scalar.
     pub scalar: math::Scalar,
     /// Its checked original public value.
@@ -238,9 +231,9 @@ pub struct ContributionParts<'id> {
 }
 /// Closed original round material, created only after actual525, all validation,
 /// matched whole own INSERT and physical closure of both persistent sources.
-pub struct LocalTranscript<'id> {
+pub struct LocalTranscript {
     pub(crate) round1: Transcript,
-    pub(crate) candidates: Vec<Option<LocalContribution<'id>>>,
+    pub(crate) candidates: Vec<Option<LocalContribution>>,
     pub(crate) source: ClosedSource,
 }
 /// Original Round2 source facts retained only after its actual525 and physical
@@ -264,13 +257,13 @@ impl ClosedSource {
         &self.conclude
     }
 }
-impl<'id> LocalTranscript<'id> {
+impl LocalTranscript {
     /// Borrow unchanged original roster/session/private-material ownership.
     pub const fn round1(&self) -> &Transcript {
         &self.round1
     }
     /// Candidate at its unchanged original dealer index.
-    pub fn candidate(&self, index: usize) -> Option<&LocalContribution<'id>> {
+    pub fn candidate(&self, index: usize) -> Option<&LocalContribution> {
         self.candidates.get(index).and_then(Option::as_ref)
     }
     /// Actual closed source and original whole-write receipts.
@@ -278,35 +271,17 @@ impl<'id> LocalTranscript<'id> {
         &self.source
     }
     /// Transfer the original unique Round1 owner and unqualified candidate rows.
-    pub fn into_parts(
-        self,
-    ) -> (
-        Transcript,
-        Vec<Option<LocalContribution<'id>>>,
-        ClosedSource,
-    ) {
+    pub fn into_parts(self) -> (Transcript, Vec<Option<LocalContribution>>, ClosedSource) {
         (self.round1, self.candidates, self.source)
     }
 }
 /// Actual source/stage facts, without copying secret contributions.
 #[derive(Default)]
-pub struct Report<'id> {
-    /// Original Round1 facts transferred only after the same PILS source closes.
-    pub round1: Option<crate::Report<'id>>,
-    /// Actual post-close idle state of the persistent PILS client.
-    pub pils_idle: bool,
-    /// Actual original purpose22 signing operation.
-    pub signature_operation: Option<pc::OperationId<'id>>,
-    /// Matched actual whole SIGN request write.
-    pub signature_written: Option<pc::Written<'id>>,
-    /// Actual original completion, retained once without cloning its enum.
-    pub signature_completion: Option<pc::Completion<'id>>,
-    /// The original admitted signature had no result at physical source close.
-    pub signature_result_unknown: bool,
-    /// Actual persistent PILS source loss, separate from CONSENSUS facts.
-    pub pils_loss: Option<crate::PilsLoss<'id>>,
-    /// First actual PILS socket retry observation.
-    pub pils_retry: Option<std::io::Error>,
+pub struct Report {
+    /// The original first round's signature and CONSENSUS receipts.
+    pub round1: Option<crate::Report>,
+    /// The configured signer produced the local purpose-22 signature.
+    pub signed: bool,
     /// Actual whole local contribution INSERT, not inferred from CONCLUDE.
     pub own_insert: Option<consensus::Receipt>,
     /// Exact entropy-provider error retained separately from its math refusal.
@@ -339,9 +314,8 @@ pub struct Report<'id> {
     /// Stage-only owned transfer after real525 and physical source close.
     pub completed: bool,
 }
-impl Report<'_> {
-    /// Actual owned protocol-history storage. PILS loss metadata is fixed inline;
-    /// opaque native error internals are not a whole-process/RSS measurement.
+impl Report {
+    /// Dynamically retained CONSENSUS failure receipts from both rounds.
     pub fn retained_storage_bytes(&self) -> Result<usize, Error> {
         let round1 = self
             .round1
@@ -365,7 +339,7 @@ impl Report<'_> {
     clippy::large_enum_variant,
     reason = "Transfer original owned private Round1 and local materials without a late fallible boxing allocation"
 )]
-pub enum Progress<'id> {
+pub enum Progress {
     /// Actual bounded scheduling/arithmetic/IO progress only.
     Activity,
     /// An actual original reveal failed its concrete admission/check.
@@ -383,14 +357,14 @@ pub enum Progress<'id> {
     /// Actual original525 received; local/source closure still precedes transfer.
     ConsensusDone,
     /// Closed receiver transcript for the standard protocol finalizer.
-    Complete(LocalTranscript<'id>),
+    Complete(LocalTranscript),
 }
 
-/// Constructor refusal with the actual physically retired persistent-source facts.
+/// A refused handoff retains the first round’s observations.
 #[must_use]
-pub struct BuildFailure<'id> {
+pub struct BuildFailure {
     /// Original refusal; no report replaces it.
     pub error: Error,
-    /// Actual source cleanup, including the original Round1 branded facts.
-    pub report: Report<'id>,
+    /// Source cleanup and first-round observations.
+    pub report: Report,
 }

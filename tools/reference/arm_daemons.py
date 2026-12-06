@@ -1,29 +1,42 @@
 #!/usr/bin/env python3
 """Exercise official C and Rust ARM executables in both directions on Linux."""
 
-import argparse
-import hashlib
-import json
 import os
 from pathlib import Path
 import select
 import signal
 import socket
-import subprocess
-import sys
 import tempfile
 import time
+from contextlib import contextmanager
 
-from build_reference import GIT_BUILD, check_reference_config, recorded_source_state
-from statistics_daemons import Harness, ROOT, artifact, digest, save, signal_owned
+from daemon_compare.build_logs import bind_build_logs
+from daemon_compare.cases import comparison_case, comparison_main
+from daemon_compare.profiles import DIRECTIONS
+from daemon_compare.inputs import ClientServiceComparison, ReferenceBuild, verify_digests
+from daemon_compare.processes import Harness, artifact, private_environment, signal_owned
+from linux_images import Images
 from statistics_storage_probe import (CONFIRM, COUNTER, DISCONNECT, END, GET,
                                       PEER_CREDENTIALS, PERSISTENT, exchange,
                                       frame, header_only, names, update, value)
+from statistics_storage_probe import TIMEOUT as STATISTICS_PROBE_TIMEOUT
+
+RUST_TARGETS = {
+    "rust_client": ("bin", "gnunet-arm", "apps/gnunet-arm/Cargo.toml"),
+    "rust_service": ("bin", "gnunet-service-arm", "apps/gnunet-service-arm/Cargo.toml"),
+    "rust_helper": ("bin", "gnunet-arm-spawn-helper", "adapters/arm-client-std/Cargo.toml"),
+}
+OBSERVATION_TIMEOUT = 10
+POLL_INTERVAL = .02
 
 
-def source_revision():
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT, check=True)
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+def bind_cargo(args, report, actors):
+    sources = {role: getattr(args, role + "_build_log") for role in RUST_TARGETS}
+    if not any(sources.values()):
+        return {}
+    if not all(sources.values()):
+        raise ValueError("ARM comparison requires Cargo logs for all three Rust ARM participants")
+    return bind_build_logs(args.output, report, actors, RUST_TARGETS, sources)
 
 
 def socket_peer(path):
@@ -37,10 +50,20 @@ def socket_peer(path):
             peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEER_CREDENTIALS.size))
     if pid <= 0 or uid != os.geteuid():
         raise ValueError(f"{path} is not served by an owned process")
-    return pid
+    return {"pid": pid, "uid": uid}
 
 
 class ArmHarness(Harness):
+    def observe_images(self, row, phase, executable, exited):
+        if self.images is None:
+            return
+        try:
+            row[phase] = self.images.capture_live(row["pid"], executable, exited=exited, with_argv=True)
+        except InterruptedError:
+            raise
+        except (OSError, ValueError) as error:
+            row[phase] = {"unavailable": str(error)}
+
     def cleanup_owned(self, owned):
         process = owned["process"]
         if process is not None and not owned["row"]["one_shot"] and process.returncode is None:
@@ -58,23 +81,23 @@ def manager_exit(process):
     return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
 
-def wait_for_manager_exit(process):
-    deadline = time.monotonic() + 10
+def wait_for_manager_exit(process, *, timeout=OBSERVATION_TIMEOUT, poll_interval=POLL_INTERVAL):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if (status := manager_exit(process)) is not None:
             return status
-        time.sleep(0.02)
+        time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
     raise TimeoutError("ARM did not exit after shutdown")
 
 
-def observed_peer(path, process):
-    deadline = time.monotonic() + 10
+def observed_peer(path, process, *, timeout=OBSERVATION_TIMEOUT, poll_interval=POLL_INTERVAL):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if manager_exit(process) is not None:
             raise ValueError(f"ARM exited before {path.name} was ready")
-        if (pid := socket_peer(path)) is not None:
-            return pid
-        time.sleep(0.02)
+        if (peer := socket_peer(path)) is not None:
+            return peer
+        time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
     raise TimeoutError(f"no listener at {path}")
 
 
@@ -84,10 +107,84 @@ def retired(pidfd, timeout=0):
     return any(events & select.POLLIN for _, events in poll.poll(timeout * 1000))
 
 
-def write_config(path, runtime, service, helper):
+@contextmanager
+def owned_children(harness):
+    """Close pidfds and retire only children whose parent was verified."""
+    children = []
+    try:
+        yield children
+    finally:
+        harness.cleanup()
+        for name, pidfd in children:
+            try:
+                if not retired(pidfd):
+                    harness.cleanup_errors.append({"name": name, "error": "managed child needed forced cleanup"})
+                    try:
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    if not retired(pidfd, 5):
+                        harness.cleanup_errors.append({"name": name, "error": "managed child remains live"})
+            finally:
+                os.close(pidfd)
+    if harness.cleanup_errors:
+        raise RuntimeError("ARM process cleanup failed")
+
+
+def statistics_status(service, status):
+    return b"statistics (binary='" + os.fsencode(service) + b"', status=" + status + b")\n"
+
+
+def observe_managed_child(harness, name, stats, process, service, children, *,
+                          timeout=OBSERVATION_TIMEOUT, poll_interval=POLL_INTERVAL):
+    """Bind the socket to the configured child and transfer its pidfd to cleanup."""
+    peer = observed_peer(stats, process, timeout=timeout, poll_interval=poll_interval)
+    pid = peer["pid"]
+    pidfd = os.pidfd_open(pid)
+    ownership = name, pidfd
+    try:
+        parent = next(int(line.split()[1]) for line in Path(f"/proc/{pid}/status").read_bytes().splitlines()
+                      if line.startswith(b"PPid:"))
+        harness.check(name + "-managed-child",
+                      socket_peer(stats) == peer and parent == process.pid and not retired(pidfd),
+                      {**peer, "ppid": parent})
+        # Only a proven child may be signalled through this descriptor.
+        children.append(ownership)
+    finally:
+        if ownership not in children:
+            os.close(pidfd)
+    actual, expected = os.stat(f"/proc/{pid}/exe"), service.stat()
+    harness.check(name + "-managed-executable",
+                  (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino) and not retired(pidfd),
+                  {"pid": pid, "device": [os.major(actual.st_dev), os.minor(actual.st_dev)],
+                   "inode": actual.st_ino})
+    record = {"start": name, **peer, "parent": process.pid, "executable": str(service)}
+    return pid, pidfd, record
+
+
+def statistics_readback(harness, name, stats, pid, transcripts, *, initialize=False,
+                        timeout=STATISTICS_PROBE_TIMEOUT):
+    transcript = {"exchanges": []}
+    transcripts[name] = transcript
+    steps = [(frame(GET, names(COUNTER)), [value(COUNTER, True), header_only(END)]),
+             (frame(DISCONNECT), [header_only(CONFIRM)])]
+    if initialize:
+        steps.insert(0, (update(COUNTER, PERSISTENT), []))
+    exchange(stats, pid, steps, transcript, timeout=timeout)
+    harness.check(name + "-statistics-readback", True)
+
+
+def observe_retirement(harness, name, stats, pidfd, record, *, timeout=OBSERVATION_TIMEOUT):
+    harness.check(name + "-child-retired", retired(pidfd, timeout))
+    harness.check(name + "-statistics-socket-removed", not os.path.lexists(stats))
+    record["retired_by"] = name
+
+
+def write_config(path, runtime, service, helper, *, on_demand=False):
     states = [runtime, path, service, helper]
     if any("\n" in str(value) or "\r" in str(value) for value in states if value is not None):
         raise ValueError("ARM configuration paths must fit on one line")
+    activation, explicit = ("YES", "NO") if on_demand else ("NO", "YES")
     path.write_text(f"""[PATHS]
 GNUNET_HOME = {runtime}
 GNUNET_RUNTIME_DIR = {runtime}
@@ -106,9 +203,9 @@ BINARY = {service}
 CONFIG = {path}
 RUN_PER_USER = YES
 IMMEDIATE_START = NO
-START_ON_DEMAND = NO
-NOARMBIND = YES
-DISABLE_SOCKET_FORWARDING = YES
+START_ON_DEMAND = {activation}
+NOARMBIND = {explicit}
+DISABLE_SOCKET_FORWARDING = {explicit}
 UNIXPATH = {runtime / 'statistics.sock'}
 DATABASE = {runtime / 'statistics.dat'}
 PORT = 0
@@ -118,27 +215,60 @@ UNIX_MATCH_GID = NO
 """ + (f"[arm-rust]\nSPAWN_HELPER = {helper}\n" if helper is not None else ""), encoding="utf-8")
 
 
-def case(output, report, client, manager, service, helper, reference_env, direction):
+def image_coverage(report, participants, config, *, c_client):
+    manager_role, child_role = ("rust_service", "rust_statistics") if c_client else ("c_service", "c_statistics")
+    matched, failures, one_shot = {}, [], []
+
+    def qualify(name, row, role, executable, argv=None):
+        ready, final = (row.get(phase, {}) for phase in ("ready_images", "pre_stop_images"))
+        participant = participants[role]
+        reason = ready.get("unavailable") or final.get("unavailable")
+        if not reason:
+            if "binary" not in ready or "binary" not in final:
+                reason = "missing live image snapshot"
+            elif ready != final:
+                reason = "mapped images or arguments changed between observations"
+            elif executable != participant["path"] or ready["binary"]["sha256"] != participant["sha256"]:
+                reason = "mapped executable differs from the bound participant"
+            elif argv is not None and ready.get("argv") != argv:
+                reason = "observed arguments differ from the launched command"
+            elif argv is None:
+                actual = ready.get("argv", [])
+                if (not actual or actual[0] != executable
+                        or ("-c", str(config)) not in zip(actual[1:], actual[2:])):
+                    reason = "managed child arguments do not select the configured service"
+        if reason:
+            failures.append({"name": name, "reason": reason})
+        else:
+            matched[name] = role
+
+    for row in report["commands"]:
+        if row["one_shot"]:
+            one_shot.append(row["name"])
+        else:
+            qualify(row["name"], row, manager_role, row["argv"][0], row["argv"])
+    for row in report["children"]:
+        qualify(row["start"], row, child_role, row["executable"])
+    return {"status": "incomplete" if failures else "matched", "matched": matched,
+            "unobserved_one_shot": one_shot, "failures": failures}
+
+
+def case(output, report, pair, service, helper, *, participants, images=None):
     output.mkdir()
-    with tempfile.TemporaryDirectory(prefix="gn-arm-") as owned:
+    client, manager = pair.client, pair.service
+    with tempfile.TemporaryDirectory(prefix="gn-arm-", dir="/tmp") as owned:
         runtime = Path(owned)
+        report.update(owned_runtime=str(runtime), owned_uid=os.geteuid(), linux_image_capture={
+            "status": "not-requested" if images is None else "incomplete",
+        })
         arm, stats = runtime / "arm.sock", runtime / "statistics.sock"
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("GNUNET_", "XDG_", "LD_", "DYLD_", "LISTEN_"))}
-        for variable in ("HOME", "GNUNET_BASE_CONFIG", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-                         "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
-            folder = runtime / variable.lower()
-            folder.mkdir(mode=0o700)
-            env[variable] = str(folder)
-        env["LC_ALL"] = "C"
-        c_env = {**env, **reference_env}
-        client_env, server_env = (c_env, env) if direction == "C-to-Rust" else (env, c_env)
-        harness = ArmHarness(output, client_env)
-        report.update(commands=harness.commands, checks=harness.checks, children=[], statistics={})
+        env = private_environment(runtime)
+        client_env, server_env = pair.environments(env)
+        harness = ArmHarness(output, client_env, images, report=report)
+        report.update(children=[], statistics={})
         config = output / "arm.conf"
         write_config(config, runtime, service, helper)
-        report["configuration"] = artifact(config, output)
-        children = []
+        report["configuration"] = harness.record_configuration(config)
 
         def command(name, *options):
             return harness.command(name, [client, "-c", config, "-L", "ERROR", "-q", "-T", "5s", *options],
@@ -146,165 +276,83 @@ def case(output, report, client, manager, service, helper, reference_env, direct
 
         def list_service(name, status):
             observed = command(name, "-a", "-I")
-            expected = b"statistics (binary='" + os.fsencode(service) + b"', status=" + status + b")\n"
+            expected = statistics_status(service, status)
             harness.check(name + "-status", observed == expected, os.fsdecode(observed))
 
         def start_child(name, process):
             harness.check(name + "-silent", command(name, "-i", "statistics") == b"")
-            pid = observed_peer(stats, process)
-            pidfd = os.pidfd_open(pid)
-            try:
-                actual = os.stat(f"/proc/{pid}/exe")
-                parent = next(int(line.split()[1]) for line in Path(f"/proc/{pid}/status").read_bytes().splitlines()
-                              if line.startswith(b"PPid:"))
-                harness.check(name + "-managed-child",
-                              socket_peer(stats) == pid and parent == process.pid and not retired(pidfd),
-                              {"pid": pid, "ppid": parent})
-            except BaseException:
-                os.close(pidfd)
-                raise
-            # Only a proven child may be signalled through this descriptor.
-            children.append((name, pidfd))
-            expected = service.stat()
-            harness.check(name + "-managed-executable", (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino),
-                          {"pid": pid, "device": actual.st_dev, "inode": actual.st_ino})
-            record = {"start": name, "pid": pid, "parent": process.pid}
+            pid, pidfd, record = observe_managed_child(harness, name, stats, process, service, children)
+            record["configuration"] = report["configuration"]
             report["children"].append(record)
+            harness.observe_images(record, "ready_images", service, lambda: retired(pidfd))
             list_service(name + "-list", b"started")
             return pid, pidfd, record
 
-        def query(name, pid, initialize=False):
-            transcript = {"exchanges": []}
-            report["statistics"][name] = transcript
-            steps = [(frame(GET, names(COUNTER)), [value(COUNTER, True), header_only(END)]),
-                     (frame(DISCONNECT), [header_only(CONFIRM)])]
-            if initialize:
-                steps.insert(0, (update(COUNTER, PERSISTENT), []))
-            exchange(stats, pid, steps, transcript)
-
-        def observe_retirement(name, pidfd, record):
-            harness.check(name + "-child-retired", retired(pidfd, 10))
-            harness.check(name + "-statistics-socket-removed", not os.path.lexists(stats))
-            record["retired_by"] = name
-
-        try:
+        with owned_children(harness) as children:
             for generation in ("initial", "restarted"):
                 owned_arm = harness.start(generation + "-arm", [manager, "-c", config, "-L", "ERROR"],
                                           env=server_env)
                 process = owned_arm["process"]
-                harness.check(generation + "-arm-listening", observed_peer(arm, process) == process.pid)
+                peer = observed_peer(arm, process)
+                harness.check(generation + "-arm-listening", peer["pid"] == process.pid, peer)
+                harness.observe_images(owned_arm["row"], "ready_images", manager,
+                                       lambda: manager_exit(process) is not None)
                 list_service(generation + "-list", b"stopped")
                 pid, pidfd, record = start_child(generation + "-start", process)
-                query(generation, pid, initialize=generation == "initial")
+                statistics_readback(harness, generation, stats, pid, report["statistics"],
+                                    initialize=generation == "initial")
                 if generation == "initial":
+                    harness.observe_images(record, "pre_stop_images", service, lambda: retired(pidfd))
                     harness.check("stop-silent", command("stop", "-k", "statistics") == b"")
-                    observe_retirement("stop", pidfd, record)
+                    observe_retirement(harness, "stop", stats, pidfd, record)
                     list_service("after-stop-list", b"finished")
                     pid, pidfd, record = start_child("restart-child", process)
-                    query("after-child-restart", pid)
+                    statistics_readback(harness, "after-child-restart", stats, pid, report["statistics"])
                 name = generation + "-shutdown"
+                harness.observe_images(record, "pre_stop_images", service, lambda: retired(pidfd))
+                harness.observe_images(owned_arm["row"], "pre_stop_images", manager,
+                                       lambda: manager_exit(process) is not None)
                 harness.check(name + "-silent", command(name, "-e") == b"")
                 status = wait_for_manager_exit(process)
                 harness.check(name + "-arm-exit", status.si_code == os.CLD_EXITED and status.si_status == 0,
                               {"code": status.si_code, "status": status.si_status})
-                observe_retirement(name, pidfd, record)
+                observe_retirement(harness, name, stats, pidfd, record)
                 harness.check(name + "-arm-socket-removed", not os.path.lexists(arm))
                 process.wait()
             harness.check("configuration-unchanged", artifact(config, output) == report["configuration"])
-        finally:
-            harness.cleanup()
-            report["cleanup_errors"] = harness.cleanup_errors
-            for name, pidfd in children:
-                try:
-                    if not retired(pidfd):
-                        report["cleanup_errors"].append({"name": name, "error": "managed child needed forced cleanup"})
-                        try:
-                            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        if not retired(pidfd, 5):
-                            report["cleanup_errors"].append({"name": name, "error": "managed child remains live"})
-                finally:
-                    os.close(pidfd)
-        if report["cleanup_errors"]:
-            raise RuntimeError("ARM process cleanup failed")
+    report["owned_runtime_removed"] = not os.path.lexists(runtime)
+    harness.check("owned-runtime-removed", report["owned_runtime_removed"])
+    if images is not None:
+        report["linux_image_capture"] = image_coverage(report, participants, config, c_client=pair.c_client)
 
 
 def run(args, report):
-    raw = args.reference.read_bytes()
-    receipt = json.loads(raw)
-    if (receipt.get("kind") != GIT_BUILD or receipt.get("status") != "passed"
-            or receipt.get("source_unchanged") is not True or "arm" not in receipt):
-        raise ValueError("expected the unmodified pinned Git C build with --with-arm")
-    reference = receipt["arm"]
-    upstream = recorded_source_state(receipt)
-    if upstream != receipt["upstream"]:
-        raise ValueError("reference source changed since build")
-    reference_inputs = [*reference["artifacts"].values(), *reference["libraries"],
-                        *receipt["libraries"], receipt["artifacts"]["service"],
-                        receipt["generated_config"], reference["generated_default_configuration"]]
-    check_reference_config(Path(receipt["generated_config"]["path"]), upstream["tag"].removeprefix("v"))
-    prefix = Path(receipt["prefix"])
-    c_env = {"GNUNET_PREFIX": str(prefix), "LD_LIBRARY_PATH": str(prefix / "lib")}
-    if receipt["runtime_environment"] != {**c_env, "DYLD_LIBRARY_PATH": str(prefix / "lib")}:
-        raise ValueError("reference loader environment does not match the staged prefix")
-    for row in reference_inputs:
-        if digest(row["path"]) != row["sha256"]:
-            raise ValueError(f"reference artifact changed: {row['path']}")
-
-    rust_arm, rust_service, helper, rust_stats = (path.resolve(strict=True) for path in
-                                                (args.rust_arm, args.rust_service, args.rust_helper, args.rust_statistics))
-    c_arm, c_service = (Path(reference["artifacts"][key]["path"]) for key in ("client", "service"))
-    c_stats = Path(receipt["artifacts"]["service"]["path"])
-    binaries = {"c_arm": c_arm, "c_service": c_service, "c_statistics": c_stats,
-                "rust_arm": rust_arm, "rust_service": rust_service, "rust_helper": helper, "rust_statistics": rust_stats}
-    actors = {name: {"path": str(path), "sha256": digest(path)} for name, path in binaries.items()}
-    if any(not os.access(path, os.X_OK) for path in binaries.values()):
-        raise ValueError("ARM participants must be executable")
-    revision = source_revision()
-    report.update(source_revision=revision, upstream=upstream, participants=actors,
-                  reference_receipt_sha256=hashlib.sha256(raw).hexdigest())
-    (args.output / "reference-build.json").write_bytes(raw)
-    for direction, roles in (("C-to-Rust", (c_arm, rust_service, rust_stats, helper)),
-                             ("Rust-to-C", (rust_arm, c_service, c_stats, None))):
-        observation = report["directions"][direction] = {"status": "failed"}
-        try:
-            case(args.output / direction, observation, *roles, c_env, direction)
-            observation["status"] = "passed"
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            observation["failure"] = f"{type(error).__name__}: {error}"
-    if (source_revision() != revision or recorded_source_state(receipt) != upstream
-            or args.reference.read_bytes() != raw
-            or any(digest(row["path"]) != row["sha256"] for row in (*reference_inputs, *actors.values()))):
-        raise ValueError("an ARM comparison input changed during the run")
-    return all(row["status"] == "passed" for row in report["directions"].values())
+    reference = ReferenceBuild.load(args.reference, "arm", expected_origin=args.expect_origin)
+    rust = {role: getattr(args, role).resolve(strict=True) for role in RUST_TARGETS}
+    rust_stats = args.rust_statistics.resolve(strict=True)
+    cargo = bind_cargo(args, report, rust)
+    c_stats = reference.statistics["service"]
+    actors = ClientServiceComparison(reference, rust["rust_client"], rust["rust_service"])
+    inputs = actors.bind(args.output, report, c_statistics=c_stats, rust_helper=rust["rust_helper"], rust_statistics=rust_stats)
+    images = Images(args.output) if args.capture_linux_images else None
+    for direction in DIRECTIONS:
+        arm = actors.pair(direction)
+        with comparison_case(report["directions"], direction) as observation:
+            case(args.output / direction, observation, arm, rust_stats if arm.c_client else c_stats,
+                 rust["rust_helper"] if arm.c_client else None, participants=report["participants"], images=images)
+    inputs.verify()
+    verify_digests(cargo)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("reference", "rust-arm", "rust-service", "rust-helper", "rust-statistics", "output"):
-        parser.add_argument(f"--{flag}", type=Path, required=True)
-    args = parser.parse_args()
-    if sys.platform != "linux" or not hasattr(os, "pidfd_open"):
-        parser.error("requires Linux with Unix peer credentials, procfs and pidfds")
-
-    def interrupted(_signum, _frame):
-        raise InterruptedError("ARM comparison interrupted")
-
-    signal.signal(signal.SIGTERM, interrupted)
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True, mode=0o700)
-    report = {"kind": "official-c-arm-daemon-ipc", "schema": 1, "status": "failed", "directions": {}}
-    try:
-        if run(args, report):
-            report["status"] = "passed"
-    except (Exception, KeyboardInterrupt) as error:
-        report["failure"] = f"{type(error).__name__}: {error}"
-    finally:
-        save(args.output / "result.json", report)
-    print(json.dumps({"status": report["status"], "result": str(args.output / "result.json")}))
-    return 0 if report["status"] == "passed" else 1
+def add_options(parser):
+    for role in RUST_TARGETS:
+        parser.add_argument("--" + role.replace("_", "-") + "-build-log", type=Path,
+                            help="Cargo JSON messages for the isolated participant build")
+    parser.add_argument("--capture-linux-images", action="store_true",
+                        help="Retain live executable mappings for ARM and its managed STATISTICS children")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(comparison_main(__doc__, "arm", run,
+                                     actors=("rust-client", "rust-service", "rust-helper", "rust-statistics"),
+                                     pidfds=True, add_options=add_options))

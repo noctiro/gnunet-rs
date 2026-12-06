@@ -141,6 +141,7 @@ pub(crate) fn run() -> Result<()> {
         b"gnunet-namestore",
         b"GNUnet zone manipulation tool. Select a local IDENTITY ego with -z EGO. URI import can also use [namestore] URI_IMPORT_EGO.",
         arguments.options(),
+        Default::default(),
     )? else { return Ok(()); };
     let config = prepared.main().config;
     if !prepared.main().arguments.is_empty() {

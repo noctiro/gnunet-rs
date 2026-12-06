@@ -68,7 +68,7 @@
     "rfc9180_chacha_aead_primitive_sequences_and_each_authentication_domain",
     "rfc9180_dhkem_0020_context_and_clamped_derive",
     "independent_key_generations_preserve_original_public_identity",
-    "session::tcp_ratchet_tests::ratchet_replaces_the_single_key_and_truncates_each_full_mac",
+    "session::tcp::tcp_ratchet_tests::ratchet_replaces_the_single_key_and_truncates_each_full_mac",
     "session::tests::exhausted_mint_finishes_original_query_and_does_not_admit_phantom_operation",
     "session::tests::serial_max_keeps_original_write_ack_and_close_cleanup_without_new_mint",
     "source_nat_wait_uses_ip_and_peer_and_original_admission_deadline",

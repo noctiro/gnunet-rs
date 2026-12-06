@@ -16,7 +16,6 @@ pub use capture::ReleaseReport;
 pub use capture::capture_from_environment;
 pub use control::ControlReceiver;
 pub use privilege::GroupsProfile;
-pub use privilege::Identity;
 pub use privilege::PrivilegeError;
 pub use privilege::PrivilegePlan;
 pub use privilege::PrivilegeReport;

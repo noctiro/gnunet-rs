@@ -121,7 +121,7 @@ impl<'a> Data<'a> {
     }
 }
 
-/// Fixed DATA fields for writing a reply whose payload has its own producer.
+/// Fixed DataMessage fields for a value produced separately from its header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DataHeader<'a> {
     /// Reservation number (zero in a reply).
@@ -142,7 +142,32 @@ pub struct DataHeader<'a> {
     pub key: &'a [u8; 64],
 }
 
-impl DataHeader<'_> {
+impl<'a> DataHeader<'a> {
+    /// Attach a value without copying to form a complete logical DataMessage.
+    #[must_use]
+    pub const fn with_value(self, value: &'a [u8]) -> Data<'a> {
+        Data {
+            reservation: self.reservation,
+            kind: self.kind,
+            priority: self.priority,
+            anonymity: self.anonymity,
+            replication: self.replication,
+            uid: self.uid,
+            expiration: self.expiration,
+            key: self.key,
+            value,
+        }
+    }
+
+    /// Write only the canonical PUT header, leaving the value bytes in place.
+    /// The supplied frame length determines the value length; the UID is zero.
+    ///
+    /// # Errors
+    /// An illegal frame size is rejected before changing any bytes.
+    pub fn encode_put(self, frame: &mut [u8]) -> Result<(), Error> {
+        self.encode(mt::DATASTORE_PUT, frame.len(), frame)
+    }
+
     /// Write only the DATA header, declaring all of `frame` as the complete
     /// frame. The payload after [`DATA_LEN`] is left untouched.
     ///
@@ -162,7 +187,12 @@ impl DataHeader<'_> {
         output[20..24].copy_from_slice(&self.anonymity.to_be_bytes());
         output[24..28].copy_from_slice(&self.replication.to_be_bytes());
         output[28..32].fill(0);
-        output[32..40].copy_from_slice(&self.uid.to_be_bytes());
+        let uid = if kind == mt::DATASTORE_PUT {
+            0
+        } else {
+            self.uid
+        };
+        output[32..40].copy_from_slice(&uid.to_be_bytes());
         output[40..48].copy_from_slice(&self.expiration.as_micros().to_be_bytes());
         output[48..112].copy_from_slice(self.key);
         Ok(())
@@ -260,10 +290,7 @@ impl<'a> Request<'a> {
                 header(mt::DATASTORE_RELEASE_RESERVE, length, output)?;
                 output[4..8].copy_from_slice(&reservation.to_be_bytes());
             }
-            Self::Put(mut data) => {
-                data.uid = 0;
-                return data.encode(mt::DATASTORE_PUT, output);
-            }
+            Self::Put(data) => return data.encode(mt::DATASTORE_PUT, output),
             Self::Remove { key, value } => {
                 return Data {
                     reservation: 0,
@@ -430,8 +457,14 @@ pub enum Response<'a> {
 impl<'a> Response<'a> {
     /// Decode one known exact response. It does not correlate a pending request.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
+        Self::decode_if_known(input)?.ok_or(Error::InvalidInput)
+    }
+
+    /// Decode one exact message, ignoring types without a DATASTORE reply handler.
+    /// A malformed extent or malformed known response is still an error.
+    pub fn decode_if_known(input: &'a [u8]) -> Result<Option<Self>, Error> {
         let frame = Frame::decode(input)?;
-        Ok(match frame.header().message_type() {
+        Ok(Some(match frame.header().message_type() {
             mt::DATASTORE_STATUS => {
                 if input.len() < STATUS_LEN {
                     return Err(Error::Truncated);
@@ -454,9 +487,14 @@ impl<'a> Response<'a> {
                 })
             }
             mt::DATASTORE_DATA => Self::Data(Data::decode(input)?),
-            mt::DATASTORE_DATA_END if input.len() == 4 => Self::End,
-            _ => return Err(Error::InvalidInput),
-        })
+            mt::DATASTORE_DATA_END => {
+                if !frame.payload().is_empty() {
+                    return Err(Error::InvalidInput);
+                }
+                Self::End
+            }
+            _ => return Ok(None),
+        }))
     }
     /// Encode actual server fields for offline tests/service adapters.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {

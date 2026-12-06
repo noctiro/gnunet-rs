@@ -1,8 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check the route table after each admission and retirement"
-)]
-
 use super::*;
 use crate::dv::routes::{MAX_ROUTE_PEERS, RouteSlot};
 

@@ -141,7 +141,7 @@ pub(super) async fn recover_source<'c, 'slots, 'p>(
             .core
             .service_attribution(room, operations[1].1.message(), server.room_history(room)?)?
             .sender
-            != gnunet_crypto::hash512(previous.peer().as_bytes())
+            != gnunet_hash::hash512(previous.peer().as_bytes())
     {
         return Err(
             "source loss discarded a verified signature or replayed its old unverified sibling"

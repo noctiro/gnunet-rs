@@ -9,7 +9,7 @@
 //! despite the shorter array comment in its header. Paillier Bob replies carry
 //! two base ciphertexts followed by two ciphertext columns per contained entry;
 //! multipart replies omit those base values. Original column order is retained.
-use super::{Frame, MessageHeader, MessageType, message_type as mt};
+use super::{Frame, HEADER_LEN, MessageHeader, MessageType, cadet, message_type as mt};
 use gnunet_types::Error;
 
 /// Hash/session/key size in the official public API.
@@ -20,6 +20,12 @@ pub const PEER_BYTES: usize = 32;
 pub const ELEMENT_BYTES: usize = HASH_BYTES + 8;
 /// One compact GNUnet Curve25519/Ed25519 point. Bytes alone prove no valid point.
 pub const POINT_BYTES: usize = 32;
+const ECC_ALICE_PREFIX: usize = HEADER_LEN + size_of::<u32>();
+const ECC_ALICE_POINTS_PER_PAIR: usize = 2;
+/// Maximum ECC Alice vector entries in one complete CADET application frame.
+pub const MAX_ECC_ALICE_CADET_PAIRS: usize = (cadet::MAX_APPLICATION_MESSAGE_SIZE
+    - ECC_ALICE_PREFIX)
+    / (ECC_ALICE_POINTS_PER_PAIR * POINT_BYTES);
 /// Fixed 2048-bit Paillier public modulus size.
 pub const PAILLIER_KEY_BYTES: usize = 256;
 /// NBO remaining-operations i32 followed by 4096 ciphertext bits.
@@ -410,8 +416,13 @@ impl<'a> PeerMessage<'a> {
                 })
             }
             mt::SCALARPRODUCT_ECC_ALICE_CRYPTODATA => {
-                let points = list(input, 8)?;
-                count(points.len(), number(input, 4)?, 2, 0)?;
+                let points = list(input, ECC_ALICE_PREFIX)?;
+                count(
+                    points.len(),
+                    number(input, HEADER_LEN)?,
+                    ECC_ALICE_POINTS_PER_PAIR,
+                    0,
+                )?;
                 let result = Self::EccAlice { points };
                 result.encoded_len()?;
                 Ok(result)
@@ -476,16 +487,16 @@ impl<'a> PeerMessage<'a> {
             Self::EccBob { .. } => Ok((72, 0, 2)),
             Self::PaillierSession { .. } => Ok((328, 0, 0)),
             Self::EccAlice { points } => {
-                if points.is_empty() || !points.len().is_multiple_of(2) {
+                if points.is_empty() || !points.len().is_multiple_of(ECC_ALICE_POINTS_PER_PAIR) {
                     return Err(Error::InvalidInput);
                 }
                 Ok((
-                    8,
+                    ECC_ALICE_PREFIX,
                     points
                         .len()
                         .checked_mul(POINT_BYTES)
                         .ok_or(Error::Overflow)?,
-                    points.len() / 2,
+                    points.len() / ECC_ALICE_POINTS_PER_PAIR,
                 ))
             }
             Self::PaillierAlice { values } => {
@@ -563,8 +574,8 @@ impl<'a> PeerMessage<'a> {
                 output[40..72].copy_from_slice(product_h);
             }
             Self::EccAlice { points } => {
-                output[4..8].copy_from_slice(&(count as u32).to_be_bytes());
-                write_list(&mut output[8..len], points);
+                output[HEADER_LEN..ECC_ALICE_PREFIX].copy_from_slice(&(count as u32).to_be_bytes());
+                write_list(&mut output[ECC_ALICE_PREFIX..len], points);
             }
             Self::PaillierAlice { values }
             | Self::PaillierBob { values }

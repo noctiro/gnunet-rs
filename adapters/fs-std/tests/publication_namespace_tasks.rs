@@ -1,10 +1,6 @@
 //! Actual namespace PUT replies across independent task/graph WAL failures.
 //! Dedicated Rust socket peers establish no unchanged-C or P2P acceptance.
 #![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible native task cases assert original replies, graph effects and exact local recovery"
-)]
 use gnunet_client_host::EndpointSource;
 use gnunet_datastore_host::Outcome as NativeOutcome;
 use gnunet_fs::{
@@ -15,6 +11,7 @@ use gnunet_fs_host::{
     Buffers,
     durable::store,
     namespace::{
+        Publication,
         graph::{self, Graph},
         key::KeyFile,
     },
@@ -89,10 +86,12 @@ fn prepare(path: &Path, key: &KeyFile, graph: &mut Graph) -> TestResult<Task> {
         path,
         key,
         graph,
-        LABEL,
-        Some(b""),
-        content().uri(),
-        None,
+        Publication {
+            identifier: LABEL,
+            update: Some(b""),
+            uri: content().uri(),
+            metadata: None,
+        },
         blocks(),
         Limits::default(),
     )?)

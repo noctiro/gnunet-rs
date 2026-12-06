@@ -8,10 +8,13 @@ mod anchors;
 #[cfg(feature = "dnssec-crypto")]
 pub mod crypto;
 pub mod denial;
+mod rdata;
 mod retained;
 use crate::{Error, Name};
 pub use anchors::{Anchor, trust_dnskeys, trust_dnskeys_with_anchors};
 use core::cmp::Ordering;
+use rdata::name_end;
+pub use rdata::{canonical_rdata, canonicalize_rdata, is_canonical_rdata};
 pub use retained::RetainedKeys;
 /// One canonical, fully expanded RRset. Individual records contain only RDATA.
 #[derive(Clone, Copy)]
@@ -32,8 +35,6 @@ pub struct Rrset<'a> {
 pub struct Scratch<'a> {
     /// Complete canonical signed message storage.
     pub message: &'a mut [u8],
-    /// One complete canonical RDATA, used to check canonical input.
-    pub record: &'a mut [u8],
     /// Record indices, at least the RRset record count.
     pub order: &'a mut [usize],
 }
@@ -285,95 +286,6 @@ pub fn name_cmp(a: Name<'_>, b: Name<'_>) -> Ordering {
     an.cmp(&bn)
 }
 
-fn name_end(input: &[u8], start: usize) -> Result<usize, Error> {
-    let (name, _) = Name::uncompressed_prefix(input.get(start..).ok_or(Error::Truncated)?)?;
-    Ok(start + name.wire_len())
-}
-fn lower_name(input: &mut [u8], at: usize) -> Result<usize, Error> {
-    let end = name_end(input, at)?;
-    input[at..end].make_ascii_lowercase();
-    Ok(end)
-}
-/// Canonicalize fully expanded RDATA into bounded caller storage. DNS packet
-/// decompression must precede this call; compressed names are refused.
-/// Unknown types retain RFC3597 opaque bytes. Scratch may change on failure.
-pub fn canonical_rdata(kind: u16, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-    if input.len() > u16::MAX as usize || output.len() < input.len() {
-        return Err(Error::Capacity);
-    }
-    output[..input.len()].copy_from_slice(input);
-    canonicalize_rdata(kind, &mut output[..input.len()])?;
-    Ok(input.len())
-}
-
-/// Canonicalize fully expanded RDATA in place. Wire types whose specifications
-/// prohibit name compression must carry complete names. Newly specified names
-/// such as SVCB/HTTPS TargetName retain their original case (RFC 3597).
-pub fn canonicalize_rdata(kind: u16, data: &mut [u8]) -> Result<(), Error> {
-    if data.len() > u16::MAX as usize {
-        return Err(Error::Capacity);
-    }
-    let names = match kind {
-        2 | 3 | 4 | 5 | 7 | 8 | 9 | 12 | 30 | 39 => Some((0, 1)),
-        6 | 14 | 17 => Some((0, 2)),
-        15 | 18 | 21 | 36 => Some((2, 1)),
-        26 => Some((2, 2)),
-        33 => Some((6, 1)),
-        24 | 46 => Some((18, 1)),
-        35 => {
-            let mut at = 4;
-            for _ in 0..3 {
-                let n = usize::from(*data.get(at).ok_or(Error::Truncated)?);
-                at = at.checked_add(1 + n).ok_or(Error::Overflow)?;
-                if at > data.len() {
-                    return Err(Error::Truncated);
-                }
-            }
-            Some((at, 1))
-        }
-        38 => {
-            let prefix = usize::from(*data.first().ok_or(Error::Truncated)?);
-            if prefix > 128 {
-                return Err(Error::Malformed);
-            }
-            let at = 1 + (128 - prefix).div_ceil(8);
-            if prefix == 0 {
-                if data.len() != 17 {
-                    return Err(Error::Malformed);
-                }
-                None
-            } else {
-                Some((at, 1))
-            }
-        }
-        // RFC6840 corrects RFC4034: NSEC Next Domain Name retains its case.
-        47 => {
-            name_end(data, 0)?;
-            None
-        }
-        64 | 65 => {
-            crate::svcb::validate_structure(data)?;
-            None
-        }
-        _ => None,
-    };
-    if let Some((mut at, count)) = names {
-        for _ in 0..count {
-            at = lower_name(data, at)?;
-        }
-        match kind {
-            6 if at.checked_add(20) != Some(data.len()) => return Err(Error::Malformed),
-            2 | 3 | 4 | 5 | 7 | 8 | 9 | 12 | 14 | 15 | 17 | 18 | 21 | 26 | 33 | 35 | 36 | 39
-                if at != data.len() =>
-            {
-                return Err(Error::Malformed);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 fn owner_for<'a>(
     owner: Name<'_>,
     labels: u8,
@@ -414,8 +326,7 @@ fn message(
         return Err(Error::Capacity);
     }
     for (i, data) in set.records.iter().enumerate() {
-        let n = canonical_rdata(set.kind, data, scratch.record)?;
-        if &scratch.record[..n] != *data {
+        if !is_canonical_rdata(set.kind, data)? {
             return Err(Error::InvalidInput);
         }
         scratch.order[i] = i;

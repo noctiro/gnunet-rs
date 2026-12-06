@@ -1,15 +1,10 @@
-//! Actual original PUT uncertainty survives cooperative worker drain/restart.
-//! The local native peer reads one official request and deliberately sends no
-//! reply; it is a fault fixture, not original-C or P2P interoperability evidence.
-#![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native worker test asserts original complete wire requests, unknown receipts and no replay"
-)]
+//! Native worker scheduling and drain with private DATASTORE socket fixtures.
+#![cfg(all(unix, feature = "network", feature = "extraction"))]
 
 use gnunet_client_host::EndpointSource;
 use gnunet_crypto::hash512;
 use gnunet_datastore_host::Outcome as NativeOutcome;
+use gnunet_fs::Content;
 use gnunet_fs_host::{
     Buffers, Control,
     durable::store,
@@ -17,51 +12,43 @@ use gnunet_fs_host::{
         self, Blocked, Event, Execution, Sources, State, Worker,
         catalog::{Catalog, Directory, Kind, Policy, Registration},
     },
+    namespace::{
+        Publication,
+        graph::{self, Graph},
+        key::KeyFile,
+    },
     network::BlockOptions,
     publication::{Disposition, Limits, Phase, StopReason, Task},
 };
-use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
+use gnunet_service_runtime::{
+    clock::{RuntimeClock, SystemClock},
+    local::Stream,
+};
 use gnunet_types::AbsoluteTime;
-use gnunet_wire::official::datastore::Request;
+use gnunet_wire::official::datastore::{Request, Status};
 use std::{
     fs::{self, File},
     io,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
-    net::{UnixListener, UnixStream},
+    io::{AsyncReadExt, AsyncWriteExt},
     time::timeout,
 };
+
+#[path = "support/local_peer.rs"]
+mod local_peer;
+use local_peer::{Listener, Temporary};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const WAIT: Duration = Duration::from_secs(5);
 
-struct Temporary(PathBuf);
-impl Temporary {
-    fn new() -> io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "gnunet-jobs-native-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        let _cleanup = fs::remove_dir_all(&self.0);
-    }
-}
-
-async fn frame(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
+async fn frame(stream: &mut Stream) -> io::Result<Vec<u8>> {
     let mut prefix = [0; 4];
     stream.read_exact(&mut prefix).await?;
     let length = usize::from(u16::from_be_bytes([prefix[0], prefix[1]]));
@@ -132,7 +119,7 @@ fn original_quiet_put_is_drained_as_unknown_and_never_replayed_by_a_fresh_worker
             })?;
             drop(task);
             fs::remove_file(&input_path)?;
-            let listener = UnixListener::bind(&ds_socket)?;
+            let listener = Listener::bind(&ds_socket).await?;
             let connections = AtomicUsize::new(0);
             let puts = AtomicUsize::new(0);
             let mut worker = Worker::new(
@@ -275,6 +262,129 @@ fn original_quiet_put_is_drained_as_unknown_and_never_replayed_by_a_fresh_worker
                     .outcome(),
                 Some(NativeOutcome::Unknown)
             );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+}
+
+#[test]
+fn shared_graph_waiter_runs_after_suspending_the_promoted_job() -> TestResult {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let temporary = Temporary::new()?;
+            let catalog_path = temporary.0.join("catalog");
+            let graph_path = temporary.0.join("graph");
+            let key = KeyFile::create(temporary.0.join("namespace-key"))?;
+            let mut graph = Graph::create(
+                &graph_path,
+                key.public_key(),
+                graph::Limits::default(),
+                store::Limits::default(),
+            )?;
+            let graph_directory = Directory::capture(&graph_path)?;
+            let mut catalog = Catalog::create(&catalog_path, Default::default())?;
+            let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+            let options = BlockOptions {
+                expiration: AbsoluteTime::from_micros(clock.sample()?.now.as_micros() + 60_000_000),
+                priority: 0,
+                anonymity: 0,
+                replication: 0,
+            };
+            let content = Content {
+                key: [41; 64],
+                query: [42; 64],
+                size: 17,
+            };
+            let mut register = |label: &str| -> TestResult<_> {
+                let path = temporary.0.join(label);
+                let task = Task::create_managed_namespace(
+                    &path,
+                    &key,
+                    &mut graph,
+                    Publication {
+                        identifier: label.as_bytes(),
+                        update: Some(b""),
+                        uri: content.uri(),
+                        metadata: None,
+                    },
+                    options,
+                    Limits::default(),
+                )?;
+                let put = task.manifest().plan.puts.first().ok_or("missing PUT")?;
+                let entry = catalog.register(Registration {
+                    task_id: *task.task_id(),
+                    kind: Kind::Publication,
+                    task: Directory::capture(&path)?,
+                    output_parent: None,
+                    cache: None,
+                    graph: Some(graph_directory.clone()),
+                    policy: Policy::default(),
+                })?;
+                Ok((entry, put.key))
+            };
+            let first = register("first")?;
+            let second = register("second")?;
+            let third = register("third")?;
+            drop(graph);
+
+            let socket = temporary.0.join("ds.sock");
+            let listener = Listener::bind(&socket).await?;
+            let mut worker = Worker::new(
+                catalog,
+                sources(temporary.0.join("unused-fs.sock"), socket, &clock)?,
+                jobs::Options {
+                    max_jobs: 3,
+                    max_running: 2,
+                    until: AbsoluteTime::from_micros(clock.sample()?.now.as_micros() + 10_000_000),
+                    storage: store::Limits::default(),
+                },
+            )?;
+            let peer = async {
+                let mut reply = [0; 32];
+                let reply_len = Status {
+                    code: 1,
+                    min_expiration: AbsoluteTime::from_micros(0),
+                    message: None,
+                }
+                .encode(&mut reply)?;
+                for expected in [first.1, third.1] {
+                    let (mut stream, _) = listener.accept().await?;
+                    let bytes = frame(&mut stream).await?;
+                    let Request::Put(put) = Request::decode(&bytes)? else {
+                        return Err("expected a managed publication PUT".into());
+                    };
+                    assert_eq!(put.key, &expected);
+                    stream.write_all(&reply[..reply_len]).await?;
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let drive = async {
+                for expected in [first.0, third.0] {
+                    let Some(Event::Settled(done)) = worker.next().await? else {
+                        return Err("enabled publication never settled".into());
+                    };
+                    assert_eq!(done.entry, expected);
+                    let Execution::Publication(Ok(result)) = done.execution else {
+                        return Err("managed publication did not succeed".into());
+                    };
+                    assert_eq!(result.reason, StopReason::Complete);
+                    if expected == first.0 {
+                        // The first completion has released the graph. Withdraw the
+                        // next job before polling again; the third must still run.
+                        worker.suspend(second.0)?;
+                    }
+                }
+                assert!(worker.next().await?.is_none());
+                assert_eq!(worker.stats().dispatched, 2);
+                assert_eq!(worker.stats().max_active, 1);
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            timeout(WAIT, async { tokio::try_join!(drive, peer) }).await??;
+            drop(worker);
+            let catalog = Catalog::open(catalog_path, Default::default())?;
+            let suspended = catalog.entry(second.0).ok_or("missing suspended job")?;
+            assert!(!suspended.enabled);
             Ok::<_, Box<dyn std::error::Error>>(())
         })
 }

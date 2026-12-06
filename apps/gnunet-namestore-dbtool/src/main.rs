@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use gnunet_config::{Configuration, ProjectData};
-use gnunet_namestore_host::database::{Maintenance, Options};
+use gnunet_namestore_storage::database::{Maintenance, Selection};
 use gnunet_program_host::{
     getopt,
     helpers::{self, Target},
@@ -32,13 +32,14 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Failure> {
     let plugin = Target::new(None);
+    let init = Target::new(0);
     let reset = Target::new(0);
     let mut switches = getopt::Options::new();
     switches.add(helpers::flag(
         b'i',
         b"init",
         b"initialize or validate the database",
-        Target::new(0),
+        init.clone(),
     ));
     switches.add(helpers::flag(
         b'r',
@@ -50,7 +51,7 @@ fn run() -> Result<(), Failure> {
         b'p',
         b"plugin",
         b"PLUGIN",
-        b"select the installed NAMESTORE backend (rust)",
+        b"select the installed NAMESTORE backend",
         plugin.clone(),
     ));
     let clock = SharedClock::native(64)?;
@@ -67,10 +68,7 @@ fn run() -> Result<(), Failure> {
         switches,
         std::env::args_os(),
         &program::Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     )?;
     let prepared = match prepared {
         Preparation::Ready(prepared) => prepared,
@@ -94,18 +92,17 @@ fn run() -> Result<(), Failure> {
             return Err(error.into());
         }
     }
-    match plugin.get()?.as_deref() {
-        Some(b"rust") => {}
-        None => return Err("No plugin given. Select --plugin rust".into()),
-        Some(_) => return Err("Unsupported NAMESTORE plugin. Select --plugin rust".into()),
-    }
-    // Loading the selected backend initializes new storage by default. The
-    // official explicit initialization switch has the same non-reset effect.
-    let action = if reset.get()? == 0 {
+    let plugin = plugin.get()?;
+    let plugin = plugin
+        .as_deref()
+        .ok_or("select a NAMESTORE database with --plugin")?;
+    let action = if reset.get()? != 0 {
+        Maintenance::Reset
+    } else if init.get()? != 0 {
         Maintenance::Initialize
     } else {
-        Maintenance::Reset
+        Maintenance::Open
     };
-    Options::read(main.config)?.maintain(action)?;
+    Selection::read(main.config, Some(plugin))?.maintain(action)?;
     Ok(())
 }

@@ -13,7 +13,7 @@ gnunet-client-host.workspace = true
 gnunet-config.workspace = true
 gnunet-dns = { workspace = true, features = ["alloc"] }
 gnunet-dnsstub-host.workspace = true
-gnunet-gns-host.workspace = true
+gnunet-gns-api-host.workspace = true
 gnunet-gns-client-host.workspace = true
 gnunet-identity-client-host.workspace = true
 gnunet-vpn-client-host.workspace = true
@@ -26,9 +26,13 @@ gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true
 socket2.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util"] }
+triomphe.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 gnunet-native = { workspace = true, features = ["socket-io"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

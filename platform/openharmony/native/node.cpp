@@ -13,6 +13,7 @@
 #include <mutex>
 #include <net/if.h>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -32,6 +33,8 @@ using Vpn = std::unique_ptr<GnVpn, decltype(&gnunet_vpn_destroy)>;
 enum class ProcessVpn { Unreserved, Reserved, Running, Retired };
 std::mutex process_mutex;
 ProcessVpn process_vpn = ProcessVpn::Unreserved;
+// The Worker owns the controller. The ability may only borrow it under process_mutex.
+const GnVpn* process_controller = nullptr;
 std::size_t ordinary_nodes = 0;
 
 struct Owner {
@@ -57,6 +60,10 @@ struct Owner {
 
     void close()
     {
+        if (vpn) {
+            std::lock_guard lock(process_mutex);
+            if (process_controller == vpn.get()) process_controller = nullptr;
+        }
         // When a Worker fails, dropping the controller first fences packets
         // and lets the native owner see uncertainty during its bounded drain.
         vpn.reset();
@@ -150,28 +157,48 @@ GnBytes bytes(const std::string& text)
     return {text.empty() ? nullptr : reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
 }
 
-bool read_options(napi_env env, napi_value value, GnNodeOptions& options, std::string (&text)[8])
+struct OptionText {
+    std::string state_dir;
+    std::string ipc_dir;
+    std::string config_file;
+    std::string bootstrap_data_dir;
+    std::string tcp_bind;
+    std::string udp4_bind;
+    std::string udp6_bind;
+    std::string dns_servers;
+};
+
+bool read_options(napi_env env, napi_value value, GnNodeOptions& options, OptionText& text)
 {
-    if (!read_text(env, value, "stateDir", false, text[0]) ||
-        !read_text(env, value, "ipcDir", false, text[1]) ||
-        !read_text(env, value, "configFile", true, text[2]) ||
-        !read_text(env, value, "tcpBind", false, text[3]) ||
-        !read_text(env, value, "udp4Bind", false, text[4]) ||
-        !read_text(env, value, "udp6Bind", true, text[5]) ||
-        !read_text(env, value, "dnsServers", true, text[6]) ||
-        !read_text(env, value, "bootstrapDataDir", true, text[7]) ||
+    std::string peer_mode;
+    if (!read_text(env, value, "peerMode", false, peer_mode)) return false;
+    if (peer_mode == "listening") {
+        options.peer_mode = GNUNET_NODE_PEERS_LISTENING;
+    } else if (peer_mode == "outbound-tcp") {
+        options.peer_mode = GNUNET_NODE_PEERS_OUTBOUND_TCP;
+    } else {
+        return false;
+    }
+    if (!read_text(env, value, "stateDir", false, text.state_dir) ||
+        !read_text(env, value, "ipcDir", false, text.ipc_dir) ||
+        !read_text(env, value, "configFile", true, text.config_file) ||
+        !read_text(env, value, "bootstrapDataDir", true, text.bootstrap_data_dir) ||
+        !read_text(env, value, "tcpBind", true, text.tcp_bind) ||
+        !read_text(env, value, "udp4Bind", true, text.udp4_bind) ||
+        !read_text(env, value, "udp6Bind", true, text.udp6_bind) ||
+        !read_text(env, value, "dnsServers", true, text.dns_servers) ||
         !read_timeout(env, value, "startupTimeoutMs", options.startup_timeout_ms) ||
         !read_timeout(env, value, "drainTimeoutMs", options.drain_timeout_ms)) {
         return false;
     }
-    options.state_dir = bytes(text[0]);
-    options.ipc_dir = bytes(text[1]);
-    options.config_file = bytes(text[2]);
-    options.tcp_bind = bytes(text[3]);
-    options.udp4_bind = bytes(text[4]);
-    options.udp6_bind = bytes(text[5]);
-    options.dns_servers = bytes(text[6]);
-    options.bootstrap_data_dir = bytes(text[7]);
+    options.state_dir = bytes(text.state_dir);
+    options.ipc_dir = bytes(text.ipc_dir);
+    options.config_file = bytes(text.config_file);
+    options.bootstrap_data_dir = bytes(text.bootstrap_data_dir);
+    options.tcp_bind = bytes(text.tcp_bind);
+    options.udp4_bind = bytes(text.udp4_bind);
+    options.udp6_bind = bytes(text.udp6_bind);
+    options.dns_servers = bytes(text.dns_servers);
     return true;
 }
 
@@ -193,6 +220,17 @@ bool set_number(napi_env env, napi_value object, const char* name, std::uint32_t
 {
     napi_value value;
     return napi_create_uint32(env, number, &value) == napi_ok &&
+           napi_set_named_property(env, object, name, value) == napi_ok;
+}
+
+bool set_bytes(napi_env env, napi_value object, const char* name, const std::uint8_t* data, std::size_t size)
+{
+    napi_value buffer;
+    napi_value value;
+    void* bytes;
+    if (napi_create_arraybuffer(env, size, &bytes, &buffer) != napi_ok) return false;
+    std::memcpy(bytes, data, size);
+    return napi_create_typedarray(env, napi_uint8_array, size, buffer, 0, &value) == napi_ok &&
            napi_set_named_property(env, object, name, value) == napi_ok;
 }
 
@@ -240,6 +278,29 @@ bool read_token(napi_env env, napi_value object, GnVpnToken& token)
            read_token_word(env, object, "revision", token.revision);
 }
 
+napi_value check_vpn_submission(napi_env env, napi_callback_info info)
+{
+    std::size_t argc = 1;
+    napi_value value;
+    GnVpnToken token{};
+    if (napi_get_cb_info(env, info, &argc, &value, nullptr, nullptr) != napi_ok ||
+        argc != 1 || !read_token(env, value, token)) {
+        return fail(env, "Expected the original GNUnet route token");
+    }
+    std::int32_t status;
+    {
+        std::lock_guard lock(process_mutex);
+        status = process_controller == nullptr ? GNUNET_VPN_RETIRED :
+                 gnunet_vpn_check_submission(process_controller, token);
+    }
+    if (status != GNUNET_NODE_OK && status != GNUNET_VPN_RETIRED) {
+        return fail(env, status == GNUNET_VPN_EXPIRED ? "The GNUnet route command expired" :
+                                                       "The GNUnet route command cannot be submitted");
+    }
+    napi_value result;
+    return napi_get_boolean(env, status == GNUNET_NODE_OK, &result) == napi_ok ? result : nullptr;
+}
+
 napi_value vpn_next(napi_env env, napi_callback_info info)
 {
     const auto* owner = receiver(env, info);
@@ -276,11 +337,15 @@ napi_value vpn_installed(napi_env env, napi_callback_info info)
     GnVpnToken token{};
     if (!owner->vpn || napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
         argc != 2 || !read_token(env, argv[0], token) ||
-        !read_uint(env, argv[1], 0, std::numeric_limits<std::int32_t>::max(), fd) ||
-        gnunet_vpn_install_descriptor(owner->vpn.get(), token, static_cast<std::int32_t>(fd)) != GNUNET_NODE_OK) {
+        !read_uint(env, argv[1], 0, std::numeric_limits<std::int32_t>::max(), fd)) {
+        return fail(env, "Expected the original GNUnet route token and descriptor");
+    }
+    const auto status = gnunet_vpn_install_descriptor(owner->vpn.get(), token, static_cast<std::int32_t>(fd));
+    if (status != GNUNET_NODE_OK && status != GNUNET_VPN_RETIRED) {
         return fail(env, "GNUnet VPN did not accept the original descriptor");
     }
-    return undefined(env);
+    napi_value accepted;
+    return napi_get_boolean(env, status == GNUNET_NODE_OK, &accepted) == napi_ok ? accepted : nullptr;
 }
 
 napi_value vpn_complete(napi_env env, napi_callback_info info)
@@ -293,8 +358,11 @@ napi_value vpn_complete(napi_env env, napi_callback_info info)
     GnVpnToken token{};
     if (!owner->vpn || napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
         argc != 2 || !read_token(env, argv[0], token) ||
-        !read_uint(env, argv[1], GNUNET_VPN_ROUTES_REMOVED, GNUNET_VPN_ROUTES_FAILED_ABSENT, outcome) ||
-        gnunet_vpn_route_complete(owner->vpn.get(), token, outcome, {}) != GNUNET_NODE_OK) {
+        !read_uint(env, argv[1], GNUNET_VPN_ROUTES_REMOVED, GNUNET_VPN_ROUTES_FAILED_ABSENT, outcome)) {
+        return fail(env, "Expected the original GNUnet route result");
+    }
+    const auto status = gnunet_vpn_route_complete(owner->vpn.get(), token, outcome, {});
+    if (status != GNUNET_NODE_OK && status != GNUNET_VPN_RETIRED) {
         return fail(env, "GNUnet VPN did not accept the original route result");
     }
     return undefined(env);
@@ -315,6 +383,32 @@ napi_value vpn_revoke(napi_env env, napi_callback_info info)
     return undefined(env);
 }
 
+bool set_listeners(napi_env env, napi_value object, const GnNode* node, std::size_t count)
+{
+    napi_value listeners;
+    if (count > std::numeric_limits<std::uint32_t>::max() ||
+        napi_create_array_with_length(env, count, &listeners) != napi_ok) return false;
+    // Initial readiness publishes an immutable inventory, so its count cannot
+    // grow between observing the snapshot and obtaining the original records.
+    std::vector<GnNodeListener> records(count);
+    if (!records.empty() && gnunet_node_listeners(node, records.data(), records.size()) != GNUNET_NODE_OK) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto& record = records[i];
+        if (record.family != 4 && record.family != 6) return false;
+        const auto size = record.family == 4 ? 4 : sizeof(record.address);
+        napi_value listener;
+        if (napi_create_object(env, &listener) != napi_ok ||
+            !set_number(env, listener, "transport", record.transport) ||
+            !set_number(env, listener, "family", record.family) ||
+            !set_number(env, listener, "port", record.port) ||
+            !set_number(env, listener, "scopeId", record.scope_id) ||
+            !set_number(env, listener, "flowInfo", record.flow_info) ||
+            !set_bytes(env, listener, "address", record.address, size) ||
+            napi_set_element(env, listeners, i, listener) != napi_ok) return false;
+    }
+    return napi_set_named_property(env, object, "listeners", listeners) == napi_ok;
+}
+
 napi_value snapshot(napi_env env, napi_callback_info info)
 {
     const auto* owner = receiver(env, info);
@@ -327,25 +421,15 @@ napi_value snapshot(napi_env env, napi_callback_info info)
     }
     napi_value object;
     napi_value has_ready;
-    napi_value peer_buffer;
-    napi_value peer;
-    void* peer_bytes;
     if (napi_create_object(env, &object) != napi_ok ||
         napi_get_boolean(env, state.has_ready != 0, &has_ready) != napi_ok ||
         napi_set_named_property(env, object, "hasReady", has_ready) != napi_ok ||
         !set_number(env, object, "phase", state.phase) ||
-        !set_number(env, object, "tcpPort", state.tcp_port) ||
-        !set_number(env, object, "udp4Port", state.udp4_port) ||
-        !set_number(env, object, "udp6Port", state.udp6_port) ||
-        !set_number(env, object, "quicPort", state.quic_port) ||
-        !set_number(env, object, "http3Port", state.http3_port) ||
         !set_number(env, object, "unixMtu", state.unix_mtu) ||
-        napi_create_arraybuffer(env, sizeof(state.peer), &peer_bytes, &peer_buffer) != napi_ok ||
-        napi_create_typedarray(env, napi_uint8_array, sizeof(state.peer), peer_buffer, 0, &peer) != napi_ok ||
-        napi_set_named_property(env, object, "peer", peer) != napi_ok) {
+        !set_bytes(env, object, "peer", state.peer, sizeof(state.peer)) ||
+        !set_listeners(env, object, owner->node.get(), state.listener_count)) {
         return fail(env, "Could not return the GNUnet node snapshot");
     }
-    std::memcpy(peer_bytes, state.peer, sizeof(state.peer));
     if (state.phase == GNUNET_NODE_FAILED) {
         const auto size = gnunet_node_error(owner->node.get(), nullptr, 0);
         std::string message(size, '\0');
@@ -375,6 +459,9 @@ napi_value stop(napi_env env, napi_callback_info info)
     const auto* owner = receiver(env, info);
     if (owner == nullptr) {
         return nullptr;
+    }
+    if (owner->vpn && gnunet_vpn_fence(owner->vpn.get()) != GNUNET_NODE_OK) {
+        return fail(env, "GNUnet VPN could not fence packet I/O");
     }
     if (!owner->node || gnunet_node_stop(owner->node.get()) != GNUNET_NODE_OK) {
         return fail(env, "GNUnet node stop could not be requested");
@@ -467,7 +554,7 @@ napi_value start(napi_env env, napi_callback_info info)
     std::size_t argc = WithVpn ? 2 : 1;
     napi_value argv[2];
     GnNodeOptions options{};
-    std::string text[8];
+    OptionText text;
     std::uint32_t maximum = 0;
     if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) != napi_ok ||
         argc != (WithVpn ? 2 : 1) ||
@@ -482,7 +569,7 @@ napi_value start(napi_env env, napi_callback_info info)
     if constexpr (WithVpn) {
         GnVpn* vpn = nullptr;
         const GnVpnOptions options_vpn{
-            GNUNET_VPN_PEERS_LISTENING, GNUNET_VPN_UNIX_DESCRIPTOR, static_cast<std::uint16_t>(maximum), 0
+            GNUNET_VPN_UNIX_DESCRIPTOR, static_cast<std::uint16_t>(maximum), 0
         };
         result = gnunet_node_start_with_vpn(&options, &options_vpn, &node, &vpn);
         owner->vpn.reset(vpn);
@@ -493,6 +580,10 @@ napi_value start(napi_env env, napi_callback_info info)
     if (result != GNUNET_NODE_OK || node == nullptr || (WithVpn && !owner->vpn)) {
         return fail(env, result == GNUNET_NODE_INVALID ? "Invalid GNUnet node configuration" :
                                                        "GNUnet node startup could not be scheduled");
+    }
+    if constexpr (WithVpn) {
+        std::lock_guard lock(process_mutex);
+        process_controller = owner->vpn.get();
     }
 
     napi_value object;
@@ -544,6 +635,7 @@ napi_value initialize(napi_env env, napi_value exports)
     const napi_property_descriptor entries[] = {
         {"start", nullptr, guarded<start<false>>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startVpn", nullptr, guarded<start<true>>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"checkVpnSubmission", nullptr, guarded<check_vpn_submission>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"reserveVpnProcess", nullptr, guarded<vpn_process<true>>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"releaseVpnProcess", nullptr, guarded<vpn_process<false>>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"interfaceIndex", nullptr, guarded<interface_index>, nullptr, nullptr, nullptr, napi_default, nullptr},

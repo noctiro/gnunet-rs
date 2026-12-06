@@ -6,6 +6,7 @@ use gnunet_hello::{AddressSet, Limits};
 use gnunet_types::Error;
 
 mod aggregate;
+pub(crate) use aggregate::AddressBudget;
 use aggregate::{Aggregate, Location, NativeUri};
 /// One admitted physical ADD, including a duplicate of the same wire id/bytes.
 /// This private engine brand is never serialized or recovered from a cache.
@@ -32,6 +33,27 @@ impl PartialEq for PublicationId {
     }
 }
 impl Eq for PublicationId {}
+
+/// Version of both the physical ADDs and the deduplicated publication.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AddressVersion {
+    publication: PublicationId,
+    last_lease: u64,
+    records: usize,
+}
+
+impl AddressVersion {
+    /// Current aggregate publication, which can outlive any one duplicate ADD.
+    pub const fn publication(&self) -> &PublicationId {
+        &self.publication
+    }
+
+    /// Current physical ADD count, including duplicates.
+    pub const fn record_count(&self) -> usize {
+        self.records
+    }
+}
+
 struct Entry {
     lease: AddressLease,
     owner: ClientId,
@@ -76,14 +98,18 @@ impl LocalAddress<'_> {
 }
 /// Borrowed current aggregate. Admission must copy its original bytes before claim.
 pub struct Publication<'a> {
-    id: PublicationId,
+    version: AddressVersion,
     entries: &'a [Entry],
     aggregate: &'a Aggregate,
 }
 impl Publication<'_> {
     /// Original revision, distinct from a future replacement.
     pub fn id(&self) -> &PublicationId {
-        &self.id
+        self.version.publication()
+    }
+    /// Current ownership and publication version for observing later changes.
+    pub const fn version(&self) -> &AddressVersion {
+        &self.version
     }
     /// All currently owned original records. Duplicate wire IDs are legal on their
     /// original MQ; the normal reference library currently transmits aid0 on add.
@@ -92,11 +118,11 @@ impl Publication<'_> {
     }
     /// Number of admitted ADDs, including duplicates of the same URI.
     pub const fn record_count(&self) -> usize {
-        self.entries.len()
+        self.version.record_count()
     }
     /// Whether the exact original ADD is part of this snapshot.
     pub fn owns(&self, lease: &AddressLease) -> bool {
-        contains(self.entries, &self.id.scope, lease)
+        contains(self.entries, &self.id().scope, lease)
     }
     /// Unique current URIs in canonical order. Each URI remains until its last ADD ends.
     pub fn uris(&self) -> impl Iterator<Item = &[u8]> {
@@ -123,24 +149,6 @@ pub struct AddressRejection {
     pub reason: Error,
 }
 
-/// Safe serialized URI-byte bound, including each NUL, for the owned book.
-/// A native address has n>=2 bytes (`a-` is the shortest valid form), its URI
-/// has n+2, so the book charges2n+2 and serialization usesn+3. For k records,
-/// k<=min(maximum_records,maximum_owned_bytes/6) and bytes<=floor(budget/2)+2k.
-/// Deduplication can only reduce this bound; no live address is truncated.
-pub fn maximum_serialized_bytes(
-    maximum_records: usize,
-    maximum_owned_bytes: usize,
-) -> Result<usize, Error> {
-    let records = maximum_records.min(maximum_owned_bytes / 6);
-    if records == 0 {
-        return Ok(0);
-    }
-    (maximum_owned_bytes / 2)
-        .checked_add(records.checked_mul(2).ok_or(Error::Capacity)?)
-        .ok_or(Error::Capacity)
-}
-
 pub(crate) struct Book {
     scope: Arc<()>,
     // In admission order, which also sorts by lease serial. Removals keep that order.
@@ -161,7 +169,10 @@ impl Book {
         Ok(Self {
             scope,
             entries: Vec::new(),
-            aggregate: Aggregate::new(maximum, maximum_serialized_bytes(maximum, maximum_bytes)?)?,
+            aggregate: Aggregate::new(
+                maximum,
+                AddressBudget::new(maximum, maximum_bytes).maximum_serialized_bytes()?,
+            )?,
             maximum,
             bytes: 0,
             maximum_bytes,
@@ -221,17 +232,45 @@ impl Book {
         self.revision
     }
     pub(crate) fn snapshot(&self) -> Result<Publication<'_>, Error> {
-        if self.poisoned {
-            return Err(Error::Capacity);
-        }
-        Ok(Publication {
-            id: PublicationId {
-                scope: self.scope.clone(),
-                revision: self.revision,
+        self.check_live()?;
+        Ok(self.current())
+    }
+    pub(crate) fn snapshot_after(
+        &self,
+        previous: Option<&AddressVersion>,
+    ) -> Result<Option<Publication<'_>>, Error> {
+        self.check_live()?;
+        // ADD always advances the serial; only removal can lower the count
+        // without changing that serial. Replacing a duplicate at the same
+        // count still changes the serial, even when the URI set is unchanged.
+        Ok((!previous.is_some_and(|version| {
+            Arc::ptr_eq(&self.scope, &version.publication.scope)
+                && version.publication.revision == self.revision
+                && version.last_lease == self.last_lease
+                && version.records == self.entries.len()
+        }))
+        .then(|| self.current()))
+    }
+    fn current(&self) -> Publication<'_> {
+        Publication {
+            version: AddressVersion {
+                publication: PublicationId {
+                    scope: self.scope.clone(),
+                    revision: self.revision,
+                },
+                last_lease: self.last_lease,
+                records: self.entries.len(),
             },
             entries: &self.entries,
             aggregate: &self.aggregate,
-        })
+        }
+    }
+    fn check_live(&self) -> Result<(), Error> {
+        if self.poisoned {
+            Err(Error::Capacity)
+        } else {
+            Ok(())
+        }
     }
     pub(crate) fn contains(&self, lease: &AddressLease) -> bool {
         contains(&self.entries, &self.scope, lease)
@@ -285,19 +324,8 @@ impl Book {
         Ok(())
     }
     pub(crate) fn publication(&self) -> Result<Option<Publication<'_>>, Error> {
-        if self.poisoned {
-            return Err(Error::Capacity);
-        }
-        Ok(
-            (self.inflight.is_none() && self.revision != self.settled).then(|| Publication {
-                id: PublicationId {
-                    scope: self.scope.clone(),
-                    revision: self.revision,
-                },
-                entries: &self.entries,
-                aggregate: &self.aggregate,
-            }),
-        )
+        self.check_live()?;
+        Ok((self.inflight.is_none() && self.revision != self.settled).then(|| self.current()))
     }
     pub(crate) fn claim(&mut self, id: &PublicationId) -> Result<(), Error> {
         if self.poisoned {

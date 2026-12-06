@@ -1,4 +1,4 @@
-//! Live WAL records in UID order, retaining one canonical frame per record.
+//! Live records in UID order, retaining one canonical frame per record.
 
 mod lookup;
 mod rows;
@@ -7,10 +7,13 @@ mod tests;
 
 use gnunet_peerstore::{Envelope, Filter, Record, Request, Row, ScanRow, StoreFrame};
 use gnunet_types::Error;
-use gnunet_wire::official::{HEADER_LEN, OwnedFrame, SharedFrame, peerstore::RECORD_PREFIX};
+use gnunet_wire::official::{
+    FrameStorage, HEADER_LEN, OwnedFrame, SharedFrame,
+    peerstore::{RECORD_PREFIX, RecordEncoding},
+};
 use lookup::{Lookup, Member, Namespace};
 use rows::{Admission, Removal, Rows};
-use std::{mem, ops::Range, slice};
+use std::{ops::Range, slice};
 
 const PEER: Range<usize> = HEADER_LEN..HEADER_LEN + 32;
 const EXPIRY: Range<usize> = PEER.end..PEER.end + size_of::<u64>();
@@ -68,32 +71,26 @@ impl Strings {
 }
 
 enum RecordBytes {
-    Unique(Vec<u8>),
-    Canonical(SharedFrame),
+    Canonical(FrameStorage),
     Ingress(SharedFrame),
 }
 
 impl RecordBytes {
+    fn encode(record: &RecordEncoding<'_>) -> Result<Self, Error> {
+        Ok(Self::Canonical(record.encode_owned()?.into()))
+    }
+
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Unique(frame) => frame,
-            Self::Canonical(frame) | Self::Ingress(frame) => frame.bytes(),
+            Self::Canonical(frame) => frame.bytes(),
+            Self::Ingress(frame) => frame.bytes(),
         }
     }
 
     fn try_share(&mut self) -> Result<SharedFrame, Error> {
         match self {
-            Self::Canonical(frame) | Self::Ingress(frame) => Ok(frame.clone()),
-            Self::Unique(frame) => match SharedFrame::try_new(OwnedFrame::new(mem::take(frame))) {
-                Ok(shared) => {
-                    *self = Self::Canonical(shared.clone());
-                    Ok(shared)
-                }
-                Err(rejected) => {
-                    *frame = rejected.value.into_bytes();
-                    Err(rejected.reason)
-                }
-            },
+            Self::Canonical(frame) => frame.try_share(),
+            Self::Ingress(frame) => Ok(frame.clone()),
         }
     }
 }
@@ -124,7 +121,7 @@ pub(super) struct Stored {
 }
 
 impl Stored {
-    pub(super) fn load(sequence: u64, frame: Vec<u8>) -> Result<(Self, Mode), Error> {
+    pub(super) fn load(sequence: u64, frame: Vec<u8>) -> Result<Self, Error> {
         let Request::Store(envelope) = Request::decode(&frame)? else {
             return Err(Error::Storage);
         };
@@ -137,15 +134,12 @@ impl Stored {
             return Err(Error::Storage);
         }
         let strings = Strings::canonical(envelope.record, frame.len()).ok_or(Error::Storage)?;
-        Ok((
-            Self {
-                sequence,
-                frame: RecordBytes::Unique(frame),
-                strings,
-                mode,
-            },
+        Ok(Self {
+            sequence,
+            frame: RecordBytes::Canonical(OwnedFrame::new(frame).into()),
+            strings,
             mode,
-        ))
+        })
     }
 
     pub(super) fn sequence(&self) -> u64 {
@@ -182,7 +176,7 @@ impl Stored {
         &self.frame.bytes()[PEER]
     }
 
-    fn expiry(&self) -> u64 {
+    pub(super) fn expiry(&self) -> u64 {
         let bytes = &self.frame.bytes()[EXPIRY];
         u64::from_be_bytes(std::array::from_fn(|i| bytes[i]))
     }
@@ -200,7 +194,7 @@ impl Stored {
         &self.frame.bytes()[usize::from(self.strings.value_start)..]
     }
 
-    fn record(&self) -> Record<'_> {
+    pub(super) fn record(&self) -> Record<'_> {
         let peer = self.peer();
         Record {
             peer: std::array::from_fn(|i| peer[i]),
@@ -209,6 +203,10 @@ impl Stored {
             key: Some(self.key()),
             value: self.value(),
         }
+    }
+
+    pub(super) const fn mode(&self) -> Mode {
+        self.mode
     }
 
     fn matches(&self, filter: &Filter<'_>) -> bool {
@@ -253,7 +251,7 @@ pub(super) struct Catalog {
     lookup: Lookup,
 }
 
-/// WAL replay owns the UID table before building the peer index.
+/// Recovery owns the UID table before building the peer index.
 pub(super) struct Recovery(Rows);
 
 impl Recovery {
@@ -261,13 +259,40 @@ impl Recovery {
         Self(Rows::new(records, bytes))
     }
 
-    pub(super) fn restore(&mut self, row: Stored, mode: Mode) -> Result<(), Error> {
-        let removal = match mode {
-            Mode::Multiple => Removal::default(),
-            Mode::Replace => self.0.matching(row.identity(), 0..self.0.ordered.len()),
-        };
-        let admission = self.0.admit(row.len(), removal)?;
+    pub(super) fn append(&mut self, row: Stored) -> Result<(), Error> {
+        let admission = self.0.admit(row.len(), Removal::default())?;
         self.0.install(row, admission, |_| {});
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(super) fn restore_record(
+        &mut self,
+        sequence: u64,
+        record: Record<'_>,
+    ) -> Result<(), Error> {
+        let mode = Mode::Multiple;
+        let encoding = Envelope {
+            rid: 0,
+            options: mode.options(),
+            reserved: 0,
+            record,
+        }
+        .prepare_store()?;
+        let length = encoding.encoded_len();
+        let strings = Strings::canonical(record, length).ok_or(Error::InvalidInput)?;
+        let admission = self.0.admit(length, Removal::default())?;
+        let frame = RecordBytes::encode(&encoding)?;
+        self.0.install(
+            Stored {
+                sequence,
+                frame,
+                strings,
+                mode,
+            },
+            admission,
+            |_| {},
+        );
         Ok(())
     }
 
@@ -308,7 +333,7 @@ impl Iterator for CandidatePositions<'_> {
 }
 
 /// A write validated against the current catalog, including any row allocation.
-/// The exclusive borrow prevents another edit before the journal commits it.
+/// The exclusive borrow prevents another edit before durable publication.
 pub(super) struct Store<'a> {
     catalog: &'a mut Catalog,
     row: Stored,
@@ -318,30 +343,20 @@ pub(super) struct Store<'a> {
 impl Store<'_> {
     pub(super) fn commit(
         self,
-        append: impl FnOnce(&[Stored], &Stored) -> Result<(), Error>,
+        append: impl FnOnce(&[Stored], &Stored, usize) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        append(self.catalog.rows(), &self.row)?;
+        let rows = self.catalog.rows();
+        let replaced = rows.len() + 1 - self.admission.records;
+        append(rows, &self.row, replaced)?;
         self.install();
         Ok(())
     }
 
     fn install(self) {
-        let Self {
-            catalog,
-            row,
-            admission,
-        } = self;
-        let membership = catalog.lookup.membership(row.identity(), row.sequence);
-        let previous_len = catalog.rows.ordered.len();
-        {
-            let mut retirement = catalog.lookup.retire();
-            catalog
-                .rows
-                .install(row, admission, |prior| retirement.mark(prior));
-        }
-        catalog.lookup.insert(membership);
-        if catalog.rows.ordered.len() < previous_len {
-            catalog.reclaim_capacity();
+        let previous_len = self.catalog.rows.ordered.len();
+        self.catalog.install(self.row, self.admission);
+        if self.catalog.rows.ordered.len() < previous_len {
+            self.catalog.reclaim_capacity();
         }
     }
 }
@@ -385,6 +400,22 @@ impl Catalog {
         Ok(admission)
     }
 
+    fn install(&mut self, row: Stored, admission: Admission) {
+        let membership = self.lookup.membership(row.identity(), row.sequence);
+        {
+            let mut retirement = self.lookup.retire();
+            self.rows
+                .install(row, admission, |prior| retirement.mark(prior));
+        }
+        self.lookup.insert(membership);
+    }
+
+    pub(super) fn restore(&mut self, row: Stored) -> Result<(), Error> {
+        let admission = self.admit(row.len(), row.mode(), row.identity())?;
+        self.install(row, admission);
+        Ok(())
+    }
+
     pub(super) fn prepare(&mut self, sequence: u64, input: Input<'_>) -> Result<Store<'_>, Error> {
         let (record, mode, backing) = match input {
             Input::Record(record, mode) => (record, mode, None),
@@ -400,13 +431,14 @@ impl Catalog {
         let (Some(subsystem), Some(key)) = (record.subsystem, record.key) else {
             return Err(Error::InvalidInput);
         };
-        let request = Request::Store(Envelope {
+        let encoding = Envelope {
             rid: 0,
             options: mode.options(),
             reserved: 0,
             record,
-        });
-        let length = request.encoded_len()?;
+        }
+        .prepare_store()?;
+        let length = encoding.encoded_len();
         let strings = Strings::canonical(record, length).ok_or(Error::InvalidInput)?;
         let key = RecordKey {
             peer: &record.peer,
@@ -419,13 +451,7 @@ impl Catalog {
         }) {
             RecordBytes::Ingress(source.clone())
         } else {
-            let mut frame = Vec::new();
-            frame
-                .try_reserve_exact(length)
-                .map_err(|_| Error::Capacity)?;
-            frame.resize(length, 0);
-            request.encode(&mut frame)?;
-            RecordBytes::Unique(frame)
+            RecordBytes::encode(&encoding)?
         };
         Ok(Store {
             catalog: self,
@@ -439,6 +465,7 @@ impl Catalog {
         })
     }
 
+    #[cfg(any(feature = "bootstrap", test))]
     pub(super) fn contains(&self, record: Record<'_>) -> bool {
         let namespace = record
             .subsystem
@@ -540,17 +567,19 @@ impl Catalog {
     }
 
     pub(super) fn expire(&mut self, now: u64) -> usize {
-        let removed = {
-            let mut retirement = self.lookup.retire();
-            self.rows.expire(now, |row| retirement.mark(row))
-        };
+        let removed = self.remove_expired(now);
         if removed != 0 {
             self.reclaim_capacity();
         }
         removed
     }
 
-    fn reclaim_capacity(&mut self) {
+    pub(super) fn remove_expired(&mut self, now: u64) -> usize {
+        let mut retirement = self.lookup.retire();
+        self.rows.expire(now, |row| retirement.mark(row))
+    }
+
+    pub(super) fn reclaim_capacity(&mut self) {
         self.rows.reclaim_capacity();
         self.lookup.reclaim_capacity();
     }

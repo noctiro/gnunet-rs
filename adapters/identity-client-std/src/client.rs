@@ -334,7 +334,7 @@ impl<'id> Client<'id> {
         &mut self,
         name: &[u8],
         kind: KeyType,
-        entropy: &mut impl gnunet_crypto::Entropy,
+        entropy: &mut impl gnunet_types::Entropy,
         until: u64,
     ) -> Result<Operation<'id>, Error> {
         self.name(name)?;

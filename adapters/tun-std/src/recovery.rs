@@ -143,4 +143,6 @@ impl Record {
 }
 
 #[cfg(test)]
+pub(crate) mod test_fixture;
+#[cfg(test)]
 mod tests;

@@ -3,7 +3,7 @@
 `gnunet-communicator-tcp` runs the Rust GNUnet TCP communicator over native TCP
 sockets and official PILS, TRANSPORT, PEERSTORE, NAT and STATISTICS IPC. The wire
 source basis is GNUnet v0.29.1. Protocol and runtime interfaces are described in
-the [runtime guide](../../adapters/tcp-runtime-std/README.md).
+the [runtime guide](../../adapters/tcp-communicator-runtime-std/README.md).
 
 ## Run and configure
 
@@ -16,6 +16,8 @@ Shared PROGRAM handles `-h`, `-v`, `-L LEVEL` and `-l FILE`.
 `DISABLE_V6`, queue/rekey settings and `USERNAME`. Hostname lookup uses the shared
 Resolver and clock, with a fixed 60-second budget and at most 16 callbacks.
 Each callback binds its listener before acknowledging its original lease.
+For [IPv6 link-local TCP](../../adapters/tcp-communicator-runtime-std/README.md#protocol-and-ownership-layers),
+use a numeric `BINDTO` with a local interface index, such as `[fe80::1%7]:2086`.
 
 Rust settings belong to `[communicator-tcp-rust]`:
 
@@ -45,7 +47,7 @@ catalog. Missing, foreign, older or V1 state is refused without reset or import.
 The native storage layer retains original directory/file handles across
 publication and reconciliation. Observed file synchronization and directory
 barrier availability are recorded separately.
-[Replay recovery](../../adapters/tcp-runtime-std/README.md#persistent-replay-recovery)
+[Replay recovery](../../adapters/tcp-communicator-runtime-std/README.md#persistent-replay-recovery)
 
 ## Operation and shutdown
 
@@ -71,5 +73,3 @@ operations. Physical PILS loss or uncertain replay history stops the owner.
 
 The six official nonpersistent `communicator-tcp` statistics share the same
 Resolver and clock. Publisher failure remains separate from healthy TCP work.
-Native runtime and official peer qualification are tracked in the
-[implementation status](../../IMPLEMENTATION_STATUS.md).

@@ -94,8 +94,13 @@ impl Ciphertext {
     pub const fn remaining_ops(&self) -> i32 {
         self.remaining
     }
+    /// Big-endian integer payload, excluding the operation counter.
+    #[must_use]
+    pub const fn integer_bytes(&self) -> &[u8; crate::CIPHER_BITS_BYTES] {
+        &self.bits
+    }
     pub(crate) fn integer(&self) -> U4096 {
-        U4096::from_be_slice(&self.bits)
+        U4096::from_be_slice(self.integer_bytes())
     }
     pub(crate) fn from_integer(value: &U4096, remaining: i32) -> Self {
         let mut bits = [0; 512];

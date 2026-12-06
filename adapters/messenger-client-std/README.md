@@ -16,7 +16,14 @@ generic response, SEND ACK or invented cancellation. Local `Operation` and
 absolute source-clock and native targets. Both are checked after immutable
 encoding/allocation and clock sampling, before admission or I/O, and retained
 unchanged with the operation. Expired input leaves the live source untouched;
-clock failure physically retires it and preserves its original loss. The duration convenience method shares the same preflight/admission path.
+clock failure physically retires it and preserves its original loss. The
+duration convenience method shares the same admission path.
+
+`submit_frame_bounded(frame, expires, hard)` takes an already encoded request.
+The client checks the outer framing and adopts the allocation when it fits the
+queue budget. If only the payload fits, the client can compact the frame. A
+refusal returns the original frame, so the caller can retain it through
+backpressure without rebuilding the request.
 
 1. Create one `Instance` and a `Client` with an explicit `EndpointSource` and
    finite `Limits`. The initial connection+CREATE deadline starts at construction.
@@ -45,22 +52,9 @@ clock failure physically retires it and preserves its original loss. The duratio
 8. DESTROY drains behind prior admitted requests; its whole write closes
    this client permanently. Explicit `close()` is immediate physical retirement.
 
-The queue is bounded by original frame count and allocated payload
-capacity, with separately fixed RX storage and fallibly reserved metadata. It
-holds at most one original framed TX and one RX; it does not keep a second parsed
-message cache. Returned notifications/loss reports are caller-owned and no longer
-part of this client's retained budget. No physical RSS/performance claim follows
-from these logical bounds.
+The queue counts original frames and retained allocation capacity. Returned
+notifications and loss reports transfer ownership to the caller.
 
-The reference is GNUnet v0.29.1 commit
-`346358e26d4dcc2dc4f51bef5d52dca29c7d8165`, particularly `messenger_api.c`,
-`messenger_api.h`, `gnunet-service-messenger.c` and the public service header. The one controlled Unix model uses fixed public mock room/hash/member arrays and
-an explicitly opaque message tail. It exercises this native IPC port only;
-it does not execute cryptography, keys, persistence, C actors or an actual
-Messenger room service. Full Messenger domain/native service/API composition and
-official interoperability remain unfinished.
-
-The pinned MEMBER_ID reset producer/reader uses native u32 without
-htonl/ntohl. Response encoding/decoding therefore requires the explicit original
-producer Profile; the native client retains Limits.profile in each Notification. Other network u32 fields, including RECV flags, remain BE. This is one documented
-reference wire property, with no private extension or old compatibility fallback.
+Select the original producer's
+[layout profile](../../crates/gnunet-messenger/README.md#native-layout-profiles)
+to decode `MEMBER_ID` resets. Each `Notification` retains `Limits.profile`.

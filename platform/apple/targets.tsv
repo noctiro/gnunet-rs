@@ -1,0 +1,11 @@
+aarch64-apple-ios	iphoneos	arm64	default	IPHONEOS_DEPLOYMENT_TARGET	15.0	18.0
+aarch64-apple-ios-sim	iphonesimulator	arm64	default	IPHONEOS_DEPLOYMENT_TARGET	15.0	18.0
+x86_64-apple-ios	iphonesimulator	x86_64	intel	IPHONEOS_DEPLOYMENT_TARGET	15.0	18.0
+aarch64-apple-visionos	xros	arm64	visionos	XROS_DEPLOYMENT_TARGET	2.0	2.0
+aarch64-apple-visionos-sim	xrsimulator	arm64	visionos	XROS_DEPLOYMENT_TARGET	2.0	2.0
+aarch64-apple-tvos	appletvos	arm64	tvos	TVOS_DEPLOYMENT_TARGET	17.0	-
+aarch64-apple-tvos-sim	appletvsimulator	arm64	tvos	TVOS_DEPLOYMENT_TARGET	17.0	-
+aarch64-apple-ios-macabi	maccatalyst	arm64	mac-catalyst	IPHONEOS_DEPLOYMENT_TARGET	15.0	-
+x86_64-apple-ios-macabi	maccatalyst	x86_64	mac-catalyst	IPHONEOS_DEPLOYMENT_TARGET	15.0	-
+aarch64-apple-darwin	macosx	arm64	macos	MACOSX_DEPLOYMENT_TARGET	12.0	-
+x86_64-apple-darwin	macosx	x86_64	macos	MACOSX_DEPLOYMENT_TARGET	12.0	-

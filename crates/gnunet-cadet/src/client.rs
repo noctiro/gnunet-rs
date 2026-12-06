@@ -3,17 +3,17 @@
 //! logical ports remain available for explicit announcement on the next MQ.
 
 mod channels;
+mod receive;
 
 pub use channels::ChannelSlot;
 use channels::{Channels, Phase, Record as ChannelRecord};
 use core::{fmt, num::NonZeroU64, ptr};
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    HEADER_LEN,
-    cadet::{
-        self, CLIENT_CHANNEL_BOUNDARY, DATA_PREFIX, MAX_APPLICATION_MESSAGE_SIZE, Request, Response,
-    },
+    HEADER_LEN, MAX_MESSAGE_SIZE,
+    cadet::{self, CLIENT_CHANNEL_BOUNDARY, DATA_PREFIX, MAX_APPLICATION_MESSAGE_SIZE, Request},
 };
+pub use receive::{DeliveryAdmission, PreparedDelivery};
 
 /// Distinct nonzero-sized identity exclusively borrowed by one client lifetime.
 /// Moving the client is safe; copied channel/operation tokens retain this owner.
@@ -238,7 +238,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_payload_bytes: 65535 - 12,
+            max_payload_bytes: MAX_MESSAGE_SIZE - DATA_PREFIX,
             max_send_credit: u32::MAX,
         }
     }
@@ -359,7 +359,7 @@ impl<'id, 'slots> Client<'id, 'slots> {
         limits: Limits,
     ) -> Result<Self, Error> {
         if channels.is_empty()
-            || limits.max_payload_bytes > 65535 - 12
+            || limits.max_payload_bytes > MAX_MESSAGE_SIZE - DATA_PREFIX
             || limits.max_send_credit == 0
         {
             return Err(Error::InvalidInput);
@@ -977,132 +977,6 @@ impl<'id, 'slots> Client<'id, 'slots> {
             return Err(Error::Overflow);
         }
         Ok(())
-    }
-    /// Apply one actual decoded response from exactly the supplied original MQ.
-    /// A stale or foreign physical source refuses before examining wire IDs. Unknown
-    /// late channel packets are ignored; duplicate live creation or receive-flow
-    /// violations refuse atomically. Host must retain unaccepted bytes on refusal.
-    pub fn on_response<'bytes>(
-        &mut self,
-        source: Epoch<'id>,
-        response: Response<'bytes>,
-    ) -> Result<Inbound<'id, 'bytes>, Error> {
-        if Some(source) != self.epoch {
-            return Err(Error::StaleGeneration);
-        }
-        let epoch = source;
-        match response {
-            Response::ChannelCreate {
-                channel: wire,
-                peer,
-                port,
-                options,
-            } => {
-                if wire >= CLIENT_CHANNEL_BOUNDARY {
-                    return Ok(Inbound::Ignored(Ignored::InvalidIncomingNumber));
-                }
-                let vacant = self.channels.vacant(wire)?;
-                let Some((port_slot, p)) = self.ports.iter().enumerate().find_map(|(slot, p)| {
-                    p.record
-                        .filter(|p| {
-                            p.hash == port && !p.closing && p.announced == Some(epoch.serial)
-                        })
-                        .map(|p| (slot, p))
-                }) else {
-                    return Ok(Inbound::RejectedIncoming { channel: wire });
-                };
-                vacant.require_capacity()?;
-                let serial = self.next_object.checked_add(1).ok_or(Error::Overflow)?;
-                let slot = vacant.install(serial, peer, port, options, Phase::Open)?;
-                let channel = Channel {
-                    epoch,
-                    slot,
-                    serial,
-                    wire,
-                };
-                self.next_object = serial;
-                Ok(Inbound::Incoming {
-                    channel,
-                    port: Port {
-                        brand: self.brand,
-                        slot: port_slot,
-                        serial: p.serial,
-                    },
-                })
-            }
-            Response::ChannelDestroy { channel: wire } => {
-                let Some((slot, serial)) = self.channels.remove(wire)? else {
-                    return Ok(Inbound::Ignored(Ignored::UnknownChannel));
-                };
-                Ok(Inbound::Destroyed(Channel {
-                    epoch,
-                    slot,
-                    serial,
-                    wire,
-                }))
-            }
-            Response::Ack { channel: wire } => {
-                let Some((slot, r)) = self.channels.find_mut(wire)? else {
-                    return Ok(Inbound::Ignored(Ignored::UnknownChannel));
-                };
-                match r.phase {
-                    Phase::Closing => return Ok(Inbound::Ignored(Ignored::ClosingChannel)),
-                    Phase::Creating => return Err(Error::NotReady),
-                    Phase::Open => {}
-                }
-                if r.credit >= self.limits.max_send_credit {
-                    return Err(Error::Capacity);
-                }
-                r.credit = r.credit.checked_add(1).ok_or(Error::Overflow)?;
-                Ok(Inbound::Credit {
-                    channel: Channel {
-                        epoch,
-                        slot,
-                        serial: r.serial,
-                        wire,
-                    },
-                    available: r.credit,
-                })
-            }
-            Response::Data {
-                channel: wire,
-                priority,
-                messages,
-            } => {
-                let Some((slot, r)) = self.channels.find_mut(wire)? else {
-                    return Ok(Inbound::Ignored(Ignored::UnknownChannel));
-                };
-                match r.phase {
-                    Phase::Closing => return Ok(Inbound::Ignored(Ignored::ClosingChannel)),
-                    Phase::Creating => return Err(Error::NotReady),
-                    Phase::Open => {}
-                }
-                if r.receive.is_some() {
-                    return Err(Error::WouldBlock);
-                }
-                if messages.len() > self.limits.max_payload_bytes {
-                    return Err(Error::Capacity);
-                }
-                let serial = self
-                    .next_delivery
-                    .map_or(Some(NonZeroU64::MIN), |previous| previous.checked_add(1))
-                    .ok_or(Error::Overflow)?;
-                let channel = Channel {
-                    epoch,
-                    slot,
-                    serial: r.serial,
-                    wire,
-                };
-                r.receive = Some(serial);
-                self.next_delivery = Some(serial);
-                Ok(Inbound::Data {
-                    delivery: Delivery { channel, serial },
-                    priority,
-                    messages,
-                })
-            }
-            _ => Err(Error::Unsupported),
-        }
     }
     /// Commit actual physical retirement of this MQ. Call only after the host
     /// has closed/retired its original transport and immutable pending cursor.

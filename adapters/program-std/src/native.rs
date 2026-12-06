@@ -19,7 +19,7 @@ pub(crate) fn widen_time_component(value: impl Into<i64>) -> i64 {
 }
 
 mod calendar;
-pub(crate) use calendar::{Calendar, wall_time};
+pub(crate) use calendar::{Calendar, date as calendar_date, wall_time};
 
 #[cfg(target_os = "android")]
 use libc::__errno as native_errno;

@@ -1,8 +1,4 @@
 //! Actual selected content authentication; no service/network availability claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible source tests assert actual selected proofs and unchanged pending state"
-)]
 use gnunet_fs::{
     Content,
     content::{

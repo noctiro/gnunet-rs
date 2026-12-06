@@ -1,8 +1,4 @@
 //! Vectors emitted by normal unmodified GNUnet v0.29.1 shared libraries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent reference and rejection assertions."
-)]
 use gnunet_crypto::gns::{EdkeySecret, PkeySecret};
 use gnunet_gnscrypto::{Authority, Block, Label, LabelArray, ZoneSecret, query};
 use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};

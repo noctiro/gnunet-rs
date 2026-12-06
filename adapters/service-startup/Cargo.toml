@@ -7,22 +7,24 @@ license.workspace = true
 
 [features]
 default = []
+supervisor = ["gnunet-service-runtime/process", "dep:zeroize"]
 
 [dependencies]
-gnunet-service-runtime.workspace = true
-gnunet-config.workspace = true
+gnunet-service-runtime = { workspace = true, features = ["signals"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["user"] }
+nix = { workspace = true, features = ["fs", "user"] }
 gnunet-native.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-gnunet-crypto.workspace = true
+gnunet-eddsa.workspace = true
 gnunet-native.workspace = true
-zeroize = { workspace = true, features = ["alloc"] }
+gnunet-service-runtime = { workspace = true, features = ["named-pipe"] }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+gnunet-config.workspace = true
 socket2.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 
@@ -31,15 +33,18 @@ workspace = true
 
 [[test]]
 name = "windows_bootstrap"
+required-features = ["supervisor"]
 path = "tests/windows_bootstrap.rs"
 harness = false
 
 [[test]]
 name = "windows_daemon"
+required-features = ["supervisor"]
 path = "tests/windows_daemon.rs"
 harness = false
 
 [[test]]
 name = "windows_activation"
+required-features = ["supervisor"]
 path = "tests/windows_activation.rs"
 harness = false

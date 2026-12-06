@@ -4,11 +4,17 @@ use core::fmt;
 use gnunet_gnsrecord::{RecordData, RecordFlags, RecordIter, RecordSet, RecordType};
 use gnunet_types::Error;
 
+#[cfg(feature = "alloc")]
+mod scratch;
+#[cfg(feature = "alloc")]
+pub use scratch::SelectionScratch;
+
 /// Fully framed decrypted records. Resolution filters expired and relative
 /// records and suppresses shadows while a primary of the same type is active.
 pub struct OpenedRecords<'a> {
     records: RecordSet<'a>,
     now: u64,
+    expired_through: Option<u64>,
 }
 
 impl fmt::Debug for OpenedRecords<'_> {
@@ -20,8 +26,16 @@ impl fmt::Debug for OpenedRecords<'_> {
 }
 
 impl<'a> OpenedRecords<'a> {
-    pub(super) const fn new(records: RecordSet<'a>, now: u64) -> Self {
-        Self { records, now }
+    pub(super) const fn new(
+        records: RecordSet<'a>,
+        now: u64,
+        expired_through: Option<u64>,
+    ) -> Self {
+        Self {
+            records,
+            now,
+            expired_through,
+        }
     }
 
     /// Iterate in wire order without allocating. Unknown types and flags are
@@ -29,19 +43,53 @@ impl<'a> OpenedRecords<'a> {
     #[must_use]
     pub fn iter(&self) -> ApplicableRecords<'a> {
         ApplicableRecords {
-            original: self.records,
             remaining: self.records.iter(),
-            now: self.now,
+            lookup: PrimaryLookup {
+                records: self.records,
+                now: self.now,
+                #[cfg(feature = "alloc")]
+                exact: None,
+            },
             shadows: ShadowChecks::Unseen,
         }
+    }
+
+    /// Visit the selection in wire order, reusing scratch for an exact index
+    /// when the compact primary-type lookup cannot decide whether to suppress a shadow.
+    /// The iterator reports a capacity error if that index cannot be reserved.
+    #[cfg(feature = "alloc")]
+    pub fn with_selection<T>(
+        &self,
+        scratch: &mut SelectionScratch,
+        visit: impl FnOnce(ApplicableRecords<'_>) -> T,
+    ) -> T {
+        scratch.with(|scratch| {
+            let mut selection = self.iter();
+            selection.lookup.exact = Some(scratch);
+            visit(selection)
+        })
+    }
+
+    /// Latest absolute expiration already passed when this block was opened.
+    /// Relative records are inapplicable but do not establish an expiry.
+    #[must_use]
+    pub const fn expired_through(&self) -> Option<u64> {
+        self.expired_through
+    }
+
+    /// Raise the time used for record and shadow selection without changing
+    /// the expiration evidence gathered at the original opening time.
+    #[must_use]
+    pub fn with_minimum_time(mut self, now: u64) -> Self {
+        self.now = self.now.max(now);
+        self
     }
 }
 
 /// Bounded filtering iterator over an authenticated decrypted record set.
 pub struct ApplicableRecords<'a> {
-    original: RecordSet<'a>,
     remaining: RecordIter<'a>,
-    now: u64,
+    lookup: PrimaryLookup<'a>,
     shadows: ShadowChecks,
 }
 
@@ -62,13 +110,13 @@ impl<'a> Iterator for ApplicableRecords<'a> {
                 Ok(record) => record,
                 Err(error) => return Some(Err(error)),
             };
-            if !current(record, self.now) {
+            if !current(record, self.lookup.now) {
                 continue;
             }
             if record.flags.contains(RecordFlags::SHADOW) {
                 match self
                     .shadows
-                    .suppresses(self.original, self.now, record.record_type)
+                    .suppresses(&mut self.lookup, record.record_type)
                 {
                     Ok(true) => continue,
                     Ok(false) => record.flags = record.flags.without(RecordFlags::SHADOW),
@@ -110,13 +158,12 @@ enum ShadowChecks {
 impl ShadowChecks {
     fn suppresses(
         &mut self,
-        records: RecordSet<'_>,
-        now: u64,
+        lookup: &mut PrimaryLookup<'_>,
         kind: RecordType,
     ) -> Result<bool, Error> {
         match self {
             Self::Unseen => {
-                let suppressed = has_primary(records, now, kind)?;
+                let suppressed = lookup.scan_one(kind)?;
                 *self = Self::Single(ShadowDecision { kind, suppressed });
                 Ok(suppressed)
             }
@@ -125,8 +172,8 @@ impl ShadowChecks {
             }
             Self::Single(_) => {
                 // One shadow type needs only one search, even across many records.
-                let types = PrimaryTypes::scan(records, now)?;
-                let suppressed = types.resolve(records, now, kind)?;
+                let types = PrimaryTypes::scan(lookup.records, lookup.now)?;
+                let suppressed = lookup.resolve(&types, kind)?;
                 *self = Self::Indexed {
                     recent: ShadowDecision { kind, suppressed },
                     types,
@@ -134,7 +181,7 @@ impl ShadowChecks {
                 Ok(suppressed)
             }
             Self::Indexed { recent, types } => {
-                let suppressed = types.resolve(records, now, kind)?;
+                let suppressed = lookup.resolve(types, kind)?;
                 *recent = ShadowDecision { kind, suppressed };
                 Ok(suppressed)
             }
@@ -142,18 +189,38 @@ impl ShadowChecks {
     }
 }
 
-fn has_primary(records: RecordSet<'_>, now: u64, kind: RecordType) -> Result<bool, Error> {
-    for record in records.iter() {
-        let record = record?;
-        if record.record_type == kind && primary(record, now) {
-            return Ok(true);
+struct PrimaryLookup<'a> {
+    records: RecordSet<'a>,
+    now: u64,
+    #[cfg(feature = "alloc")]
+    exact: Option<&'a mut SelectionScratch>,
+}
+
+impl PrimaryLookup<'_> {
+    fn scan_one(&self, kind: RecordType) -> Result<bool, Error> {
+        for record in self.records.iter() {
+            let record = record?;
+            if record.record_type == kind && primary(record, self.now) {
+                return Ok(true);
+            }
         }
+        Ok(false)
     }
-    Ok(false)
+
+    fn resolve(&mut self, types: &PrimaryTypes, kind: RecordType) -> Result<bool, Error> {
+        if let Some(present) = types.contains(kind) {
+            return Ok(present);
+        }
+        #[cfg(feature = "alloc")]
+        if let Some(exact) = &mut self.exact {
+            return exact.contains(self.records, self.now, kind);
+        }
+        self.scan_one(kind)
+    }
 }
 
 /// Keep one exact type per bucket. Only a collision between distinct primary
-/// types can yield an uncertain result, which the iterator checks by scanning.
+/// types can yield an uncertain result, which the lookup resolves exactly.
 struct PrimaryTypes {
     keys: [RecordType; Self::BUCKETS],
     present: u16,
@@ -197,13 +264,6 @@ impl PrimaryTypes {
         }
     }
 
-    fn resolve(&self, records: RecordSet<'_>, now: u64, kind: RecordType) -> Result<bool, Error> {
-        match self.contains(kind) {
-            Some(present) => Ok(present),
-            None => has_primary(records, now, kind),
-        }
-    }
-
     fn slot(kind: RecordType) -> usize {
         // Use the high bits of a multiplicative hash so sequential types spread.
         let shift = u32::BITS - Self::BUCKETS.ilog2();
@@ -219,10 +279,6 @@ mod tests {
     use gnunet_types::Error;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Checks record order, expiration, flags and exact type identity."
-    )]
     fn colliding_types_keep_their_own_shadow_and_expiration_decisions() -> Result<(), Error> {
         let anchor = RecordType::TXT;
         let mut colliding = (65_536..=66_048)
@@ -252,22 +308,52 @@ mod tests {
         let mut wire = [0; 256];
         let size = serialize(&records, &mut wire)?;
         let framed = RecordSet::parse_padded(&wire[..size], MAX_RECORDS)?;
-        let mut selection = OpenedRecords::new(framed, 10).iter();
-        for expected in [
+        let expected = [
             rec(absent, 20, supplemental, b"used-a"),
             records[3],
             records[5],
             rec(absent, 30, normal, b"used-b"),
-        ] {
+        ];
+        let mut selection = OpenedRecords::new(framed, 10, None).iter();
+        for expected in expected {
             assert_eq!(selection.next(), Some(Ok(expected)));
         }
         assert!(selection.next().is_none());
-        let mut later = OpenedRecords::new(framed, 11).iter();
+        let mut later = OpenedRecords::new(framed, 11, None).iter();
         assert_eq!(later.next(), Some(Ok(rec(anchor, 20, normal, b"unused"))));
         assert_eq!(
             later.next(),
             Some(Ok(rec(absent, 20, supplemental, b"used-a")))
         );
+        #[cfg(feature = "alloc")]
+        {
+            let mut scratch = super::SelectionScratch::default();
+            // Several results for one shadow type need neither an index nor an allocation.
+            let fallback = [records[2], records[7]];
+            let mut single_wire = [0; 64];
+            let size = serialize(&fallback, &mut single_wire)?;
+            let single = RecordSet::parse_padded(&single_wire[..size], MAX_RECORDS)?;
+            assert_eq!(
+                OpenedRecords::new(single, 10, None)
+                    .with_selection(&mut scratch, |records| records.count()),
+                fallback.len()
+            );
+            assert_eq!(scratch.capacity(), 0);
+
+            let opened = OpenedRecords::new(framed, 10, None);
+            opened.with_selection(&mut scratch, |mut indexed| {
+                for expected in expected {
+                    assert_eq!(indexed.next(), Some(Ok(expected)));
+                }
+                assert!(indexed.next().is_none());
+            });
+            let capacity = scratch.capacity();
+            assert!(capacity > 0);
+
+            let later = opened.with_minimum_time(11);
+            later.with_selection(&mut scratch, |indexed| assert!(indexed.eq(later.iter())));
+            assert_eq!(scratch.capacity(), capacity);
+        }
         Ok(())
     }
 }

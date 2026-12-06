@@ -241,34 +241,6 @@ pub enum Progress {
     /// No accepted source/original backend work remains active.
     Stopped,
 }
-/// Official keys in the bounded cumulative metric snapshot. Coordinates0/1
-/// are positive/negative contributions to the SAME connected-peer gauge;
-/// coordinates2..6 are the four original nonpersistent union counters.
-pub const METRIC_NAMES: [&[u8]; 6] = [
-    b"# peers connected",
-    b"# peers connected",
-    b"# unsupported revocations received via set union",
-    b"# revocation messages received via set union",
-    b"# revocation set unions failed",
-    b"# revocation set unions completed",
-];
-/// Real native callback counters. Separate monotonically accumulated connect
-/// and disconnect contributions avoid unsigned negative deltas or guessed ACKs.
-/// At u64 saturation these are lower bounds, never wrapped/recycled counts.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Metrics {
-    values: [u64; 6],
-}
-impl Metrics {
-    /// Original cumulative contributions in METRIC_NAMES order. Coordinate1
-    /// must be published as a negative UPDATE; all other coordinates positive.
-    pub const fn values(&self) -> &[u64; 6] {
-        &self.values
-    }
-    pub(super) fn add(&mut self, index: usize) {
-        self.values[index] = self.values[index].saturating_add(1);
-    }
-}
 /// Actual original source/worker counters, with no public certificate contents.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Report {

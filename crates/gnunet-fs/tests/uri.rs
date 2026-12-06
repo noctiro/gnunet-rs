@@ -1,8 +1,4 @@
 //! Pure FS artifact checks over public typed APIs and caller-owned storage.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare artifact bytes and retained rejection boundaries"
-)]
 use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_fs::{Content, Keyword, Keywords, Limits, Location, Namespace, PLACEMENT_PURPOSE, Uri};
 use gnunet_types::Error;
@@ -152,6 +148,37 @@ fn quoted_keyword_and_c_string_nul_normalization_remain_bounded() -> Result<(), 
 }
 
 #[test]
+fn literal_query_terms_keep_bytes_that_ksk_cannot_represent() -> Result<(), Error> {
+    for (text, mandatory) in [
+        (b"".as_slice(), false),
+        (b"+Label", false),
+        (b"Say \"Hi\"", false),
+        (b"Say \"Hi\"", true),
+    ] {
+        let words = [
+            Keyword::new(b"first", false)?,
+            Keyword::new(text, mandatory)?,
+        ];
+        let view = Keywords::new(&words)?;
+        let term = view.iter().nth(1).ok_or(Error::Malformed)?;
+        assert_eq!(term.mandatory(), mandatory);
+        assert_eq!(term.bytes().collect::<Vec<_>>(), text);
+        let mut output = [0xa7; 128];
+        let uri = Uri::Keywords(view);
+        assert_eq!(uri.encoded_len(), Err(Error::InvalidInput));
+        assert_eq!(uri.encode(&mut output), Err(Error::InvalidInput));
+        assert_eq!(output, [0xa7; 128]);
+    }
+    for mandatory in [false, true] {
+        assert!(matches!(
+            Keyword::new(b"prefix\0suffix", mandatory),
+            Err(Error::InvalidInput)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn marker_only_mandatory_term_round_trips_and_obeys_public_api_limits() -> Result<(), Error> {
     let marker = Keyword::new(b"", true)?;
     assert!(marker.mandatory());
@@ -244,19 +271,6 @@ fn marker_only_mandatory_term_round_trips_and_obeys_public_api_limits() -> Resul
             (false, b"literal%2B".to_vec())
         ]
     );
-    for (text, mandatory) in [
-        (b"".as_slice(), false),
-        (b"+", false),
-        (b"\0", false),
-        (b"\0", true),
-        (b"\"", false),
-        (b"\"", true),
-    ] {
-        assert!(matches!(
-            Keyword::new(text, mandatory),
-            Err(Error::InvalidInput)
-        ));
-    }
     Ok(())
 }
 
@@ -306,9 +320,6 @@ fn explicit_limits_reject_each_variable_input_boundary() -> Result<(), Error> {
         ),
         Err(Error::Capacity)
     ));
-    assert!(Keyword::new(b"+optional", false).is_err());
-    assert!(Keyword::new(b"literal\"quote", true).is_err());
-    assert!(Keyword::new(b"", false).is_err());
     assert!(Keywords::new(&[]).is_err());
     Ok(())
 }

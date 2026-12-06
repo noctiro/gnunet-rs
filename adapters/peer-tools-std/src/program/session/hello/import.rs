@@ -1,61 +1,21 @@
 //! HELLO input validation and original PEERSTORE hello_add completion.
 use super::super::{
-    ADDRESS_BYTES, Duration, Failure, Instant, Io, Owners, Resolver, RuntimeClock, Settings,
-    Signals, Wake, buffer, choose, diagnostic, hello_limits, input, output, print_ps, ps,
+    ADDRESS_BYTES, Bounds, Failure, Output, Owners, RuntimeClock, STOP_GRACE, Settings, Signals,
+    Wake, buffer, choose, diagnostic, hello_limits, input, output, print_ps, ps,
 };
-use gnunet_hello::{AbsoluteTime, Hello};
+use gnunet_hello::Hello;
 use gnunet_peerstore_client_host::hello::{AddOutcome, AddProgress, HelloAdd};
-use gnunet_program_host::reporting::Reporter;
 use std::sync::Arc;
-fn import_result(
-    done: ps::hello::Completion<'_>,
-    cancelled: bool,
-    reports: &Reporter,
-) -> Result<(), Failure> {
-    diagnostic(
-        reports,
-        format_args!(
-            "actual HELLO add completion scan={:?} store={:?} epoch={:?} coverage={:?} outcome={:?}",
-            done.scan, done.store, done.epoch, done.coverage, done.outcome
-        ),
-    );
-    match done.outcome {
-        AddOutcome::StoreResult(1) => Ok(()),
-        AddOutcome::ExistingNewer { .. } => Ok(()),
-        AddOutcome::Interrupted { .. } if cancelled => Ok(()),
-        other => Err(format!("HELLO not saved: original{other:?}").into()),
-    }
-}
-async fn import_complete(
-    done: ps::hello::Completion<'_>,
-    user_cancelled: bool,
-    stdout: &mut Io,
-    resolver: &mut Resolver,
-    signals: &mut Signals,
-    until: Instant,
-) -> Result<(), Failure> {
-    let message = match done.outcome {
-        AddOutcome::StoreResult(1) => Some(b"HELLO stored.\n".as_slice()),
-        AddOutcome::ExistingNewer { .. } => {
-            Some(b"Newer HELLO already present; no STORE submitted.\n".as_slice())
-        }
-        _ => None,
-    };
-    import_result(done, user_cancelled, &resolver.reports)?;
-    if let Some(message) = message {
-        output(stdout, message, resolver, signals, until).await?;
-    }
-    Ok(())
-}
 pub(crate) async fn import<'id>(
-    owners: &mut Owners<'id>,
+    owners: &mut Owners<ps::Client<'id>>,
     signals: &mut Signals,
-    stdout: &mut Io,
+    stdout: &mut Output,
     clock: &Arc<dyn RuntimeClock>,
     settings: &Settings,
-    until: Instant,
+    bounds: Option<Bounds>,
 ) -> Result<(), Failure> {
     let reports = owners.resolver.reports.clone();
+    let until = bounds.map(Bounds::hard);
     let raw = input(&mut owners.resolver, signals, until).await?;
     let mut scratch = buffer(ADDRESS_BYTES)?;
     let is_url = raw
@@ -74,13 +34,7 @@ pub(crate) async fn import<'id>(
     } else {
         &raw
     };
-    let now = clock.sample()?.now.as_micros();
-    let duration = u64::try_from(until.saturating_duration_since(Instant::now()).as_micros())?;
-    let expires = now
-        .checked_add(duration)
-        .filter(|n| *n != u64::MAX)
-        .ok_or("original HELLO import deadline overflow")?;
-    let client = owners.peerstore.as_mut().ok_or("PEERSTORE owner absent")?;
+    let client = &mut owners.client;
     let mut add = HelloAdd::start(
         client,
         frame,
@@ -88,10 +42,9 @@ pub(crate) async fn import<'id>(
         ps::hello::Options {
             profile: settings.profile.hello(),
             hello: hello_limits(),
-            now: AbsoluteTime::from_micros(now),
-            until: expires,
-            hard: until,
-            grace: Duration::from_secs(5),
+            now: clock.sample()?.now,
+            bounds,
+            grace: STOP_GRACE,
         },
     )?;
     // The concrete helper retained an immutable exact-length original copy.
@@ -99,86 +52,71 @@ pub(crate) async fn import<'id>(
     drop(raw);
     drop(canonical);
     let mut first = false;
-    let mut cancelling = false;
-    let mut cancelled_by_user = false;
-    let mut wait = until;
-    loop {
+    let mut interrupted = None;
+    let done = loop {
         if let Some(done) = add.take_completion() {
-            return import_complete(
-                done,
-                cancelled_by_user,
-                stdout,
-                &mut owners.resolver,
-                signals,
-                wait,
-            )
-            .await;
+            break done;
         }
-        let signal = if cancelling {
-            None
+        let wait = if interrupted.is_some() {
+            add.retirement_deadline()
         } else {
-            Some(&mut *signals)
+            until
         };
-        match choose(
-            add.drive(Some(wait)),
-            &mut owners.resolver,
-            signal,
-            wait,
-            first,
-        )
-        .await?
-        {
+        let signal = interrupted.is_none().then_some(&mut *signals);
+        let wake = choose(add.drive(wait), &mut owners.resolver, signal, wait, first).await?;
+        match wake {
             Wake::Provider(event) => match event? {
                 AddProgress::Native(event) => print_ps(&reports, &event),
-                AddProgress::Admitted => {}
-                AddProgress::Finished(done) => {
-                    return import_complete(
-                        done,
-                        cancelled_by_user,
-                        stdout,
-                        &mut owners.resolver,
-                        signals,
-                        wait,
-                    )
-                    .await;
-                }
-                AddProgress::WaitDeadline => {}
-                AddProgress::Closed => {
-                    return Err("HELLO add closed without original result".into());
-                }
+                AddProgress::Finished(done) => break done,
+                AddProgress::Admitted | AddProgress::WaitDeadline => {}
+                AddProgress::Closed => return Err("HELLO import closed without a result".into()),
             },
             Wake::Resolver => {}
-            Wake::Signal if !cancelling => {
-                cancelled_by_user = true;
+            Wake::Signal | Wake::Deadline if interrupted.is_none() => {
+                interrupted = Some(if matches!(wake, Wake::Signal) {
+                    "canceled"
+                } else {
+                    "timed out"
+                });
                 let cancel = add.cancel()?;
                 diagnostic(
                     &reports,
-                    format_args!(
-                        "HELLO import original user cancellation={cancel:?}; no STORE rollback/ACK inferred"
-                    ),
+                    format_args!("HELLO import cancellation: {cancel:?}"),
                 );
-                cancelling = true;
-                wait = Instant::now().min(until) + Duration::from_secs(5);
-            }
-            Wake::Deadline if !cancelling => {
-                let cancel = add.cancel()?;
-                diagnostic(
-                    &reports,
-                    format_args!(
-                        "HELLO import original cancellation={cancel:?}; no STORE rollback/ACK inferred"
-                    ),
-                );
-                cancelling = true;
-                wait = Instant::now().min(until) + Duration::from_secs(5);
             }
             Wake::Deadline => {
                 if let Some(event) = add.close()? {
                     print_ps(&reports, &event);
                 }
-                return Err("HELLO original scan/STORE suffix retirement unconfirmed by fixed grace; MQ physically closed".into());
+                return Err(
+                    "HELLO import did not retire within the cancellation grace period".into(),
+                );
             }
             Wake::Signal => {}
         }
         first = !first;
+    };
+    diagnostic(
+        &reports,
+        format_args!(
+            "HELLO import: scan={:?} store={:?} coverage={:?} outcome={:?}",
+            done.scan, done.store, done.coverage, done.outcome
+        ),
+    );
+    if let Some(reason) = interrupted {
+        return Err(format!("HELLO import {reason}; final outcome: {:?}", done.outcome).into());
+    }
+    match done.outcome {
+        AddOutcome::StoreResult(1) | AddOutcome::ExistingNewer { .. } => {
+            output(
+                stdout,
+                b"HELLO imported.",
+                &mut owners.resolver,
+                signals,
+                until,
+            )
+            .await
+        }
+        other => Err(format!("HELLO import failed: {other:?}").into()),
     }
 }

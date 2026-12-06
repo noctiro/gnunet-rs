@@ -1,9 +1,5 @@
 //! Independent official-utility byte fixture and adversarial body authentication.
 //! Header signatures below are structural placeholders; no signer is certified.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fixed reference vectors and adversarial authentication outcomes are asserted"
-)]
 use gnunet_messenger::{
     SensitiveBuffer,
     crypto::{

@@ -51,9 +51,9 @@ and readable by this identity. The image recipe does not fetch assets.
 
 ## Optional ICMP traversal
 
-Stage with `--include-nat-helpers` and keep both helper ELFs alongside the
-node. The image target installs them under `/system/bin` and init passes
-`--nat-helpers-directory /system/bin` to the node.
+Stage with `--include-nat-helpers` to enable helper supervision in the node.
+Keep both helpers beside the node executable. The image target installs them
+under `/system/bin`, and init passes `--nat-helpers-directory /system/bin` to the node.
 
 Use the selected image's filesystem policy to assign `CAP_NET_RAW` to the
 two immutable helper executables. Verify that the filesystem and execution
@@ -85,7 +85,8 @@ native services start. Init's process-start status is not this readiness
 receipt. The product must arrange stdout/stderr collection and observe the
 actual node result; this recipe does not configure a console or invent a
 system-ability readiness notification. Choose outbound TCP for a listener-free
-peer profile, or the explicit listening endpoints in the image policy. Set
+peer profile. For listening, set `tcp_bind` or `tcp_dual_stack`, and one or both
+of `udp4_bind` and `udp6_bind` in the image policy. Set
 `dns_servers` to provide numeric upstream endpoints. Omitting the list or
 leaving it empty disables upstream DNS.
 

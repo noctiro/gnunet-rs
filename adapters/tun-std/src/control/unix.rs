@@ -11,7 +11,7 @@ impl OwnedTun {
             error,
             attempted,
         };
-        if effect.id.epoch != self.epoch || !effect.current() {
+        if &effect.id.epoch != self.epoch_ref() || !effect.current() {
             return Err(fail(
                 effect,
                 io::Error::new(io::ErrorKind::TimedOut, "stale original TUN effect"),
@@ -29,7 +29,7 @@ impl OwnedTun {
             ));
         }
         let checked = (|| {
-            let fd = self.native_fd()?;
+            let fd = self.native_fd();
             let current = platform::verify(fd)?;
             if current.name != self.info.name || current.index != self.info.index {
                 return Err(invalid("original interface name/index changed"));
@@ -59,7 +59,7 @@ impl OwnedTun {
     /// Begin one original bounded native interface-route request. Socket creation
     /// and registration do not submit the change; poll/drive performs the write.
     pub fn route(&mut self, effect: Effect) -> Result<crate::NativeRoute, ApplyFailure> {
-        if effect.id.epoch != self.epoch || !effect.current() {
+        if &effect.id.epoch != self.epoch_ref() || !effect.current() {
             return Err(ApplyFailure {
                 effect,
                 error: io::Error::new(io::ErrorKind::TimedOut, "stale original TUN route effect"),
@@ -67,7 +67,7 @@ impl OwnedTun {
             });
         }
         let checked = (|| {
-            let fd = self.native_fd()?;
+            let fd = self.native_fd();
             let current = platform::verify(fd)?;
             if current.name != self.info.name || current.index != self.info.index {
                 return Err(invalid("original interface name/index changed"));

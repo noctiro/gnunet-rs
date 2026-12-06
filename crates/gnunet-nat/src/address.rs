@@ -1,6 +1,7 @@
 //! Portable Internet socket addresses and NAT advertisement policy.
 mod policy;
 
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV6};
 use gnunet_types::Error;
 use gnunet_wire::official::nat::{Address, AddressClass};
 pub use policy::{AddressPolicy, Advertised};
@@ -26,6 +27,37 @@ pub enum SocketAddress {
         flow: u32,
     },
 }
+impl From<SocketAddr> for SocketAddress {
+    fn from(address: SocketAddr) -> Self {
+        match address {
+            SocketAddr::V4(a) => Self::V4 {
+                ip: a.ip().octets(),
+                port: a.port(),
+            },
+            SocketAddr::V6(a) => Self::V6 {
+                ip: a.ip().octets(),
+                port: a.port(),
+                scope: a.scope_id(),
+                flow: a.flowinfo(),
+            },
+        }
+    }
+}
+
+impl From<SocketAddress> for SocketAddr {
+    fn from(address: SocketAddress) -> Self {
+        match address {
+            SocketAddress::V4 { ip, port } => (ip, port).into(),
+            SocketAddress::V6 {
+                ip,
+                port,
+                scope,
+                flow,
+            } => SocketAddrV6::new(ip.into(), port, flow, scope).into(),
+        }
+    }
+}
+
 impl SocketAddress {
     /// Convert a validated native view, rejecting Unix for Internet operations.
     pub fn from_wire(a: Address<'_>) -> Result<Self, Error> {
@@ -126,6 +158,25 @@ impl SocketAddress {
             _ => false,
         }
     }
+
+    /// Whether both endpoints use the same native Internet address family.
+    pub const fn same_family(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::V4 { .. }, Self::V4 { .. }) | (Self::V6 { .. }, Self::V6 { .. })
+        )
+    }
+
+    /// Match a concrete socket endpoint against one original native binding.
+    pub(crate) fn binds(self, endpoint: Self) -> bool {
+        endpoint.port() != 0
+            && !endpoint.is_unspecified()
+            && self.port() == endpoint.port()
+            && self.same_family(endpoint)
+            && (self.is_unspecified() || self.same_ip(endpoint))
+            && !matches!((self, endpoint), (Self::V6 { scope: a, .. }, Self::V6 { scope: b, .. })
+                if a != 0 && a != b)
+    }
     /// Interface address class, with the caller's actual link class modifier.
     pub fn classify(self, link: AddressClass) -> AddressClass {
         let class = if self.is_loopback() {
@@ -144,24 +195,35 @@ impl SocketAddress {
 }
 /// Parse a literal dotted IPv4 address without DNS, allocation or libc.
 pub fn parse_ipv4(input: &[u8]) -> Result<[u8; 4], Error> {
-    let mut out = [0; 4];
-    let mut parts = 0usize;
-    for part in input.split(|&c| c == b'.') {
-        if parts >= 4 || part.is_empty() || part.len() > 3 {
-            return Err(Error::Malformed);
-        }
-        let mut n = 0u16;
-        for &c in part {
-            if !c.is_ascii_digit() {
-                return Err(Error::Malformed);
-            }
-            n = n * 10 + u16::from(c - b'0');
-        }
-        out[parts] = u8::try_from(n).map_err(|_| Error::Malformed)?;
-        parts += 1;
-    }
-    if parts != 4 {
+    if input.len() > "255.255.255.255".len() {
         return Err(Error::Malformed);
     }
-    Ok(out)
+    let ip: Ipv4Addr = core::str::from_utf8(input)
+        .map_err(|_| Error::Malformed)?
+        .parse()
+        .map_err(|_| Error::Malformed)?;
+    Ok(ip.octets())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::net::Ipv6Addr;
+
+    #[test]
+    fn internet_socket_conversion_preserves_scope_and_flow() {
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 12);
+        let socket = SocketAddr::V6(SocketAddrV6::new(ip, 123, 0x1234, 7));
+        let address = SocketAddress::from(socket);
+        assert_eq!(
+            address,
+            SocketAddress::V6 {
+                ip: ip.octets(),
+                port: 123,
+                scope: 7,
+                flow: 0x1234,
+            }
+        );
+        assert_eq!(SocketAddr::from(address), socket);
+    }
 }

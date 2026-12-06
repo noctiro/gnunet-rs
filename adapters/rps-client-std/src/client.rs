@@ -1,15 +1,18 @@
-use crate::ports::{HmacRank, NativeRandom};
+use crate::types::CheckedReply;
 use crate::{Bounds, Cause, Epoch, Error, Limits, Loss, Observation, Progress, Query};
 use gnunet_client_host::{
     EndpointSource,
     channel::{Channel, ConnectionStep},
 };
+use gnunet_native::entropy::NativeEntropy;
 use gnunet_rps::ClientSampler;
+use gnunet_rps::HmacRank;
 use gnunet_service_runtime::clock::Alarm;
-use gnunet_service_runtime::framing::{Class, OwnedFrame, ReadStep};
+use gnunet_service_runtime::framing::{Class, OwnedFrame, ReadStep, ReceiveLayout, ReceiveStorage};
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{
     RelativeTime,
+    message_type::{RPS_CS_DEBUG_STREAM_REPLY, RPS_CS_DEBUG_VIEW_REPLY},
     rps::{ClientRequest, ClientResponse},
 };
 use std::{
@@ -19,12 +22,35 @@ use std::{
 };
 use tokio::time::Instant;
 
+#[cfg(all(test, unix))]
+mod tests;
+
 #[derive(Clone, Copy)]
 enum Mode {
     Sample,
     View(u32),
     Stream,
     Seed,
+}
+impl Mode {
+    const fn receive_storage(self) -> ReceiveStorage {
+        // Observations own the frame within its exact wire length. Sampling
+        // borrows batches from the reader and can reuse their storage.
+        const VIEW: ReceiveStorage =
+            ReceiveStorage::TransferSelected(&[ReceiveLayout::exact(RPS_CS_DEBUG_VIEW_REPLY)]);
+        const STREAM: ReceiveStorage =
+            ReceiveStorage::TransferSelected(&[ReceiveLayout::exact(RPS_CS_DEBUG_STREAM_REPLY)]);
+        match self {
+            Self::Sample | Self::Seed => ReceiveStorage::Reuse,
+            Self::View(_) => VIEW,
+            Self::Stream => STREAM,
+        }
+    }
+}
+
+struct SampleBatch {
+    reply: CheckedReply,
+    next: usize,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum WriteKind {
@@ -67,9 +93,8 @@ pub struct Client {
     records: u64,
     samples: usize,
     sampler: Option<ClientSampler>,
-    random: NativeRandom,
-    batch: bool,
-    peer_cursor: usize,
+    random: NativeEntropy,
+    batch: Option<SampleBatch>,
     cancelling: bool,
     cancel_queued: bool,
     cancellation_written: bool,
@@ -144,7 +169,7 @@ impl Client {
         let size = request.encoded_len()?;
         let framing = limits.framing(if group.is_some() { size.max(80) } else { size })?;
         let local_empty = count == Some(0);
-        let mut random = NativeRandom::default();
+        let mut random = NativeEntropy::default();
         let sampler = if let Some(n) = count.filter(|n| *n > 0) {
             let now = source.clock().sample()?.now.as_micros();
             let result = ClientSampler::new(n, now, &mut random);
@@ -198,8 +223,7 @@ impl Client {
             samples: 0,
             sampler,
             random,
-            batch: false,
-            peer_cursor: 0,
+            batch: None,
             cancelling: false,
             cancel_queued: false,
             cancellation_written: false,
@@ -223,7 +247,7 @@ impl Client {
         self.sampler = None;
         self.initial = None;
         self.input = None;
-        self.batch = false;
+        self.batch = None;
         self.closed = true;
     }
     fn retire(&mut self, cause: Cause) -> Loss {
@@ -345,11 +369,13 @@ impl Client {
             .and_then(Channel::framing_mut)
             .ok_or(Fault::NotReady)?
             .release_frame();
+        self.clear_input();
+        Ok(())
+    }
+    fn clear_input(&mut self) {
         self.input = None;
         self.input_bytes = 0;
-        self.batch = false;
-        self.peer_cursor = 0;
-        Ok(())
+        self.batch = None;
     }
     fn complete(&mut self) {
         let progress = Progress::Complete {
@@ -360,7 +386,7 @@ impl Client {
         self.pending = Some(progress);
     }
     fn sample_next(&mut self, cx: &mut Context<'_>) -> Result<Option<Progress>, Error> {
-        if self.batch || self.sampler.is_none() {
+        if self.batch.is_some() || self.sampler.is_none() {
             return Ok(None);
         }
         self.guard(cx)?;
@@ -396,47 +422,63 @@ impl Client {
         else {
             return Ok(None);
         };
-        let response = ClientResponse::decode(bytes, self.limits.reply_profile)?;
-        match (self.mode, response) {
-            (Mode::View(_), ClientResponse::View { .. })
-            | (Mode::Stream | Mode::Sample, ClientResponse::Stream { .. }) => {}
-            _ => return Err(Fault::Malformed.into()),
+        if self.batch.is_none() {
+            let response = ClientResponse::decode(bytes, self.limits.reply_profile)?;
+            match (self.mode, response) {
+                (Mode::View(_), ClientResponse::View { .. })
+                | (Mode::Stream | Mode::Sample, ClientResponse::Stream { .. }) => {}
+                _ => return Err(Fault::Malformed.into()),
+            }
+            let wire_len = bytes.len();
+            let reply = CheckedReply::from_decoded(response, wire_len);
+            if !matches!(self.mode, Mode::Sample) {
+                return self.deliver_record(cx, wire_len, reply).map(Some);
+            }
+            self.records = self.records.checked_add(1).ok_or(Fault::Overflow)?;
+            self.batch = Some(SampleBatch { reply, next: 0 });
+            self.input = None;
         }
-        if matches!(self.mode, Mode::Sample) {
-            if !self.batch {
-                self.records = self.records.checked_add(1).ok_or(Fault::Overflow)?;
-                self.batch = true;
-                self.peer_cursor = 0;
-                self.input = None;
-            }
-            let peers = response.peers();
-            if let Some(peer) = peers.get(self.peer_cursor).copied() {
-                self.sampler
-                    .as_mut()
-                    .ok_or(Fault::NotReady)?
-                    .observe(&[peer], &mut HmacRank)?;
-                self.peer_cursor = self.peer_cursor.checked_add(1).ok_or(Fault::Overflow)?;
-            }
-            let finished = self.peer_cursor == peers.len();
-            self.guard(cx)?;
-            self.check()?;
-            if finished {
-                self.release_input()?;
-            }
-            return Ok(Some(Progress::Activity));
+        let batch = self.batch.as_mut().ok_or(Fault::NotReady)?;
+        let peers = batch.reply.peers(bytes);
+        if let Some(peer) = peers.get(batch.next) {
+            self.sampler
+                .as_mut()
+                .ok_or(Fault::NotReady)?
+                .observe(std::slice::from_ref(peer), &mut HmacRank)?;
+            batch.next += 1;
         }
-        let epoch = self.epoch.clone().ok_or(Fault::StaleGeneration)?;
-        let next = self.records.checked_add(1).ok_or(Fault::Overflow)?;
-        let frame = OwnedFrame::copy_from(bytes)?;
+        let finished = batch.next == peers.len();
         self.guard(cx)?;
         self.check()?;
-        self.release_input()?;
+        if finished {
+            self.release_input()?;
+        }
+        Ok(Some(Progress::Activity))
+    }
+    fn deliver_record(
+        &mut self,
+        cx: &mut Context<'_>,
+        wire_len: usize,
+        reply: CheckedReply,
+    ) -> Result<Progress, Error> {
+        let epoch = self.epoch.clone().ok_or(Fault::StaleGeneration)?;
+        let next = self.records.checked_add(1).ok_or(Fault::Overflow)?;
+        let frame = self
+            .channel
+            .as_mut()
+            .and_then(Channel::framing_mut)
+            .ok_or(Fault::NotReady)?
+            .try_take_frame(wire_len)?
+            .ok_or(Fault::NotReady)?;
+        self.guard(cx)?;
+        self.check()?;
+        self.clear_input();
         self.records = next;
         let record = Observation {
             epoch,
             ordinal: next,
             frame,
-            profile: self.limits.reply_profile,
+            reply,
         };
         if let Mode::View(limit) = self.mode
             && limit != 0
@@ -444,7 +486,7 @@ impl Client {
         {
             self.complete();
         }
-        Ok(Some(Progress::Record(record)))
+        Ok(Progress::Record(record))
     }
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
         self.guard(cx)?;
@@ -454,7 +496,12 @@ impl Client {
         }
         self.check()?;
         if self.epoch.is_none() {
-            return match self.channel.as_mut().ok_or(Fault::Closed)?.poll_connect(cx) {
+            return match self
+                .channel
+                .as_mut()
+                .ok_or(Fault::Closed)?
+                .poll_connect_with_receive_storage(cx, self.mode.receive_storage())
+            {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
                 Poll::Ready(Ok(ConnectionStep::Unavailable(e))) => Poll::Ready(Err(e.into())),

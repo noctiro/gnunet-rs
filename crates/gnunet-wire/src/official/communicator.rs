@@ -4,6 +4,9 @@ use super::{Frame, HEADER_LEN, MessageHeader, MessageType, message_type as mt};
 use core::time::Duration;
 use gnunet_types::Error;
 
+mod backchannel;
+pub use backchannel::{BackchannelIncoming, BackchannelRequest};
+
 /// Official default for peer inactivity on communicator connections.
 ///
 /// This is a local timeout, never encoded in communicator IPC. TRANSPORT
@@ -18,6 +21,38 @@ pub const INCOMING_PREFIX: usize = 88;
 pub const MAX_INCOMING: usize = u16::MAX as usize - INCOMING_PREFIX;
 /// Largest complete inner message fitting actual SEND IPC.
 pub const MAX_SEND: usize = u16::MAX as usize - SEND_PREFIX;
+/// Complete frame size for a queue update.
+pub const QUEUE_UPDATE_BYTES: usize = 64;
+/// Complete frame size for a queue teardown.
+pub const QUEUE_DOWN_BYTES: usize = 40;
+/// Queue setup size excluding the address bytes, but including its terminating NUL.
+pub const QUEUE_SETUP_OVERHEAD: usize = QUEUE_UPDATE_BYTES + 1;
+/// Complete frame size for a communicator's local send result.
+pub const SEND_RESULT_BYTES: usize = 52;
+
+const ADD_ADDRESS_PREFIX: usize = 20;
+
+/// Network categories reported by GNUnet's IP interface classifier.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u32)]
+pub enum IpNetwork {
+    /// No current classification is available.
+    #[default]
+    Unspecified = 0,
+    /// An address on the loopback network.
+    Loopback = 1,
+    /// An address matching a local interface prefix.
+    Lan = 2,
+    /// An address outside the local prefixes.
+    Wan = 3,
+}
+
+impl IpNetwork {
+    /// Value for a communicator's network-type field.
+    pub const fn value(self) -> u32 {
+        self as u32
+    }
+}
 
 /// Fields before the original message in an INCOMING_MSG from a communicator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +95,42 @@ impl IncomingHeader {
         out[16..24].copy_from_slice(&self.validity.to_be_bytes());
         out[24..56].copy_from_slice(&self.peer);
         out[56..INCOMING_PREFIX].copy_from_slice(&self.neighbour);
+    }
+}
+
+/// Local flow-control acknowledgement for a communicator's original input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IncomingAck {
+    /// Original opaque callback id.
+    pub flow_id: [u8; 8],
+    /// Original immediate sender on the communicator connection.
+    pub peer: [u8; 32],
+}
+
+impl IncomingAck {
+    const FLOW_ID_OFFSET: usize = HEADER_LEN + size_of::<u32>();
+    const PEER_OFFSET: usize = Self::FLOW_ID_OFFSET + size_of::<[u8; 8]>();
+    /// Complete official acknowledgement frame size.
+    pub const WIRE_LEN: usize = Self::PEER_OFFSET + size_of::<[u8; 32]>();
+
+    /// Encode the acknowledgement into the first [`Self::WIRE_LEN`] bytes.
+    ///
+    /// # Errors
+    /// Returns [`Error::Capacity`] if the output is too short.
+    pub fn encode(self, output: &mut [u8]) -> Result<(), Error> {
+        let frame = put(output, Self::WIRE_LEN, mt::TRANSPORT_INCOMING_MSG_ACK)?;
+        frame[HEADER_LEN..Self::FLOW_ID_OFFSET].fill(0);
+        frame[Self::FLOW_ID_OFFSET..Self::PEER_OFFSET].copy_from_slice(&self.flow_id);
+        frame[Self::PEER_OFFSET..].copy_from_slice(&self.peer);
+        Ok(())
+    }
+
+    fn from_payload(payload: &[u8]) -> Result<Self, Error> {
+        fixed(payload, Self::WIRE_LEN - HEADER_LEN)?;
+        Ok(Self {
+            flow_id: arr(payload, Self::FLOW_ID_OFFSET - HEADER_LEN)?,
+            peer: arr(payload, Self::PEER_OFFSET - HEADER_LEN)?,
+        })
     }
 }
 
@@ -110,11 +181,15 @@ fn total(base: usize, more: usize) -> Result<usize, Error> {
         .ok_or(Error::Overflow)
 }
 fn put(out: &mut [u8], n: usize, kind: MessageType) -> Result<&mut [u8], Error> {
+    let header = MessageHeader::from_total_size(kind, n)?;
     let b = out.get_mut(..n).ok_or(Error::Capacity)?;
-    b.fill(0);
-    b[..2].copy_from_slice(&(n as u16).to_be_bytes());
-    b[2..4].copy_from_slice(&kind.value().to_be_bytes());
+    header.encode(b)?;
     Ok(b)
+}
+
+fn put_string(out: &mut [u8], bytes: &[u8]) {
+    out[..bytes.len()].copy_from_slice(bytes);
+    out[bytes.len()] = 0;
 }
 /// Official communicator reliability metadata, not a remote-delivery proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,7 +232,7 @@ pub struct Queue {
 }
 impl Queue {
     fn validate(self) -> Result<(), Error> {
-        if self.mtu < 4 || self.status > 1 {
+        if self.mtu < HEADER_LEN as u32 || self.status > 1 {
             Err(Error::InvalidInput)
         } else {
             Ok(())
@@ -183,7 +258,7 @@ impl Queue {
         b[44..48].copy_from_slice(&self.mtu.to_be_bytes());
         b[48..56].copy_from_slice(&self.length.to_be_bytes());
         b[56..60].copy_from_slice(&self.priority.to_be_bytes());
-        b[60..64].copy_from_slice(&self.status.to_be_bytes());
+        b[60..QUEUE_UPDATE_BYTES].copy_from_slice(&self.status.to_be_bytes());
     }
 }
 /// Actual communicator-to-TRANSPORT messages. Opaque callback ids stay literal.
@@ -260,6 +335,14 @@ pub enum Request<'a> {
     BurstFinished,
 }
 impl<'a> Request<'a> {
+    /// Check the address announcement's encoded extent before assigning its ID.
+    ///
+    /// # Errors
+    /// Rejects embedded NUL bytes or a complete frame exceeding the wire limit.
+    pub fn add_address_len(address: &[u8]) -> Result<usize, Error> {
+        total(ADD_ADDRESS_PREFIX, size(address)?)
+    }
+
     /// Validate every variable field before exposing output bytes.
     pub fn encoded_len(self) -> Result<usize, Error> {
         match self {
@@ -270,31 +353,31 @@ impl<'a> Request<'a> {
                     total(12, size(prefix)?)
                 }
             }
-            Self::AddAddress { address, .. } => total(20, size(address)?),
+            Self::AddAddress { address, .. } => Self::add_address_len(address),
             Self::DeleteAddress(_) => Ok(8),
             Self::QueueSetup(q, a) => {
                 q.validate()?;
-                total(64, size(a)?)
+                total(QUEUE_UPDATE_BYTES, size(a)?)
             }
             Self::QueueUpdate(q) => {
                 q.validate()?;
-                Ok(64)
+                Ok(QUEUE_UPDATE_BYTES)
             }
-            Self::QueueDown(..) => Ok(40),
+            Self::QueueDown(..) => Ok(QUEUE_DOWN_BYTES),
             Self::Incoming { message, .. } => {
                 Frame::decode(message)?;
                 total(INCOMING_PREFIX, message.len())
             }
-            Self::Sent { .. } => Ok(52),
+            Self::Sent { .. } => Ok(SEND_RESULT_BYTES),
             Self::Created(..) => Ok(8),
-            Self::BurstFinished => Ok(4),
+            Self::BurstFinished => Ok(HEADER_LEN),
             Self::Backchannel {
                 message,
                 communicator,
-                ..
+                peer,
             } => {
                 Frame::decode(message)?;
-                total(total(40, message.len())?, size(communicator)?)
+                Ok(BackchannelRequest::new(peer, message.len(), communicator)?.encoded_len())
             }
         }
     }
@@ -325,7 +408,7 @@ impl<'a> Request<'a> {
                 b[4..8].copy_from_slice(&(characteristics as u32).to_be_bytes());
                 b[8..12].copy_from_slice(&u32::from(can_burst).to_be_bytes());
                 if !prefix.is_empty() {
-                    b[12..n - 1].copy_from_slice(prefix)
+                    put_string(&mut b[12..], prefix);
                 }
             }
             Self::AddAddress {
@@ -336,18 +419,18 @@ impl<'a> Request<'a> {
             } => {
                 b[4..8].copy_from_slice(&id.to_be_bytes());
                 b[8..16].copy_from_slice(&validity.to_be_bytes());
-                b[16..20].copy_from_slice(&network.to_be_bytes());
-                b[20..n - 1].copy_from_slice(address)
+                b[16..ADD_ADDRESS_PREFIX].copy_from_slice(&network.to_be_bytes());
+                put_string(&mut b[ADD_ADDRESS_PREFIX..], address);
             }
             Self::DeleteAddress(id) => b[4..8].copy_from_slice(&id.to_be_bytes()),
             Self::QueueSetup(q, a) => {
                 q.encode(b);
-                b[64..n - 1].copy_from_slice(a)
+                put_string(&mut b[QUEUE_UPDATE_BYTES..], a);
             }
             Self::QueueUpdate(q) => q.encode(b),
             Self::QueueDown(id, p) => {
                 b[4..8].copy_from_slice(&id.to_be_bytes());
-                b[8..40].copy_from_slice(&p)
+                b[8..QUEUE_DOWN_BYTES].copy_from_slice(&p);
             }
             Self::Incoming {
                 flow_control,
@@ -376,7 +459,7 @@ impl<'a> Request<'a> {
                 b[4..8].copy_from_slice(&status.to_be_bytes());
                 b[8..16].copy_from_slice(&message_id);
                 b[16..20].copy_from_slice(&queue.to_be_bytes());
-                b[20..52].copy_from_slice(&peer)
+                b[20..SEND_RESULT_BYTES].copy_from_slice(&peer);
             }
             Self::Created(id, _) => b[4..8].copy_from_slice(&id),
             Self::Backchannel {
@@ -384,9 +467,8 @@ impl<'a> Request<'a> {
                 message,
                 communicator,
             } => {
-                b[8..40].copy_from_slice(&peer);
-                b[40..40 + message.len()].copy_from_slice(message);
-                b[40 + message.len()..n - 1].copy_from_slice(communicator)
+                backchannel::write_fields(b, peer, message.len(), communicator)
+                    .copy_from_slice(message);
             }
             Self::BurstFinished => {}
         }
@@ -394,7 +476,8 @@ impl<'a> Request<'a> {
     }
     /// Decode actual standard requests, preserving opaque ids and raw result bits.
     pub fn decode(b: &'a [u8]) -> Result<Self, Error> {
-        let kind = Frame::decode(b)?.header().message_type();
+        let frame = Frame::decode(b)?;
+        let kind = frame.header().message_type();
         if kind == mt::TRANSPORT_NEW_COMMUNICATOR {
             let burst = u32at(b, 8)?;
             let field = b.get(12..).ok_or(Error::Truncated)?;
@@ -417,7 +500,7 @@ impl<'a> Request<'a> {
                 id: u32at(b, 4)?,
                 validity: u64at(b, 8)?,
                 network: u32at(b, 16)?,
-                address: terminated(b.get(20..).ok_or(Error::Truncated)?)?,
+                address: terminated(b.get(ADD_ADDRESS_PREFIX..).ok_or(Error::Truncated)?)?,
             });
         }
         if kind == mt::TRANSPORT_DEL_ADDRESS {
@@ -427,15 +510,15 @@ impl<'a> Request<'a> {
         if kind == mt::TRANSPORT_QUEUE_SETUP {
             return Ok(Self::QueueSetup(
                 Queue::parse(b)?,
-                terminated(b.get(64..).ok_or(Error::Truncated)?)?,
+                terminated(b.get(QUEUE_UPDATE_BYTES..).ok_or(Error::Truncated)?)?,
             ));
         }
         if kind == mt::TRANSPORT_QUEUE_UPDATE {
-            fixed(b, 64)?;
+            fixed(b, QUEUE_UPDATE_BYTES)?;
             return Ok(Self::QueueUpdate(Queue::parse(b)?));
         }
         if kind == mt::TRANSPORT_QUEUE_TEARDOWN {
-            fixed(b, 40)?;
+            fixed(b, QUEUE_DOWN_BYTES)?;
             return Ok(Self::QueueDown(u32at(b, 4)?, arr(b, 8)?));
         }
         if kind == mt::TRANSPORT_INCOMING_MSG {
@@ -443,7 +526,7 @@ impl<'a> Request<'a> {
             if flag > 1 {
                 return Err(Error::Malformed);
             }
-            let message = b.get(88..).ok_or(Error::Truncated)?;
+            let message = b.get(INCOMING_PREFIX..).ok_or(Error::Truncated)?;
             Frame::decode(message)?;
             return Ok(Self::Incoming {
                 flow_control: flag != 0,
@@ -455,7 +538,7 @@ impl<'a> Request<'a> {
             });
         }
         if kind == mt::TRANSPORT_SEND_MSG_ACK {
-            fixed(b, 52)?;
+            fixed(b, SEND_RESULT_BYTES)?;
             return Ok(Self::Sent {
                 status: u32at(b, 4)? as i32,
                 message_id: arr(b, 8)?,
@@ -471,27 +554,104 @@ impl<'a> Request<'a> {
             ));
         }
         if kind == mt::TRANSPORT_BURST_FINISHED {
-            fixed(b, 4)?;
+            fixed(b, HEADER_LEN)?;
             return Ok(Self::BurstFinished);
         }
         if kind == mt::TRANSPORT_COMMUNICATOR_BACKCHANNEL {
-            if u32at(b, 4)? != 0 {
-                return Err(Error::Malformed);
-            }
-            let rest = b.get(40..).ok_or(Error::Truncated)?;
-            let h = super::MessageHeader::decode(rest)?;
-            let n = h.size();
-            let message = rest.get(..n).ok_or(Error::Truncated)?;
-            Frame::decode(message)?;
-            return Ok(Self::Backchannel {
-                peer: arr(b, 8)?,
-                message,
-                communicator: string(rest.get(n..).ok_or(Error::Truncated)?)?,
-            });
+            return backchannel::decode_request(frame.payload());
         }
         Err(Error::Unsupported)
     }
 }
+/// Official command to create a queue towards a peer at a communicator address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueueCreate<'a> {
+    header: MessageHeader,
+    request_id: [u8; 4],
+    peer: [u8; 32],
+    address: &'a [u8],
+}
+
+impl<'a> QueueCreate<'a> {
+    const PEER_OFFSET: usize = HEADER_LEN + size_of::<[u8; 4]>();
+    const ADDRESS_OFFSET: usize = Self::PEER_OFFSET + size_of::<[u8; 32]>();
+
+    /// Prepare a queue-create request to the supplied peer and address.
+    /// Reject a NUL within the address or a frame larger than the wire size limit.
+    pub fn new(request_id: [u8; 4], peer: [u8; 32], address: &'a [u8]) -> Result<Self, Error> {
+        let n = total(Self::ADDRESS_OFFSET, size(address)?)?;
+        Ok(Self {
+            header: MessageHeader::from_total_size(mt::TRANSPORT_QUEUE_CREATE, n)?,
+            request_id,
+            peer,
+            address,
+        })
+    }
+
+    /// Decode an exact queue-create frame with a single terminating NUL.
+    pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
+        Self::from_frame(Frame::decode(input)?)
+    }
+
+    /// Decode queue-create fields from an already checked, complete frame.
+    pub fn from_frame(frame: Frame<'a>) -> Result<Self, Error> {
+        let header = frame.header();
+        if header.message_type() != mt::TRANSPORT_QUEUE_CREATE {
+            return Err(Error::Unsupported);
+        }
+        let (request_id, rest) = frame
+            .payload()
+            .split_first_chunk()
+            .ok_or(Error::Truncated)?;
+        let (peer, address) = rest.split_first_chunk().ok_or(Error::Truncated)?;
+        if address.is_empty() {
+            return Err(Error::Truncated);
+        }
+        Ok(Self {
+            header,
+            request_id: *request_id,
+            peer: *peer,
+            address: terminated(address)?,
+        })
+    }
+
+    /// Opaque request bytes echoed by the communicator in its result.
+    #[must_use]
+    pub const fn request_id(self) -> [u8; 4] {
+        self.request_id
+    }
+
+    /// Destination peer value; this does not authenticate the connection.
+    #[must_use]
+    pub const fn peer(self) -> [u8; 32] {
+        self.peer
+    }
+
+    /// Communicator address, excluding the terminating wire NUL.
+    #[must_use]
+    pub const fn address(self) -> &'a [u8] {
+        self.address
+    }
+
+    /// Complete frame size, including the terminating wire NUL.
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        self.header.size()
+    }
+
+    /// Encode the frame. Insufficient capacity leaves `output` unchanged.
+    pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
+        let n = self.encoded_len();
+        let out = output.get_mut(..n).ok_or(Error::Capacity)?;
+        self.header.encode(out)?;
+        out[HEADER_LEN..Self::PEER_OFFSET].copy_from_slice(&self.request_id);
+        out[Self::PEER_OFFSET..Self::ADDRESS_OFFSET].copy_from_slice(&self.peer);
+        out[Self::ADDRESS_OFFSET..n - 1].copy_from_slice(self.address);
+        out[n - 1] = 0;
+        Ok(n)
+    }
+}
+
 /// Official START_BURST1253 command. The destination and address are claims,
 /// not authenticated reachability or ownership of a communicator socket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -504,31 +664,47 @@ pub struct StartBurst<'a> {
     pub address: &'a [u8],
 }
 impl<'a> StartBurst<'a> {
+    const ADDRESS_OFFSET: usize = HEADER_LEN + size_of::<[u8; 32]>() + size_of::<u64>();
+
+    /// Minimum command size, including the terminating wire NUL.
+    pub const MIN_SIZE: usize = Self::ADDRESS_OFFSET + 1;
+
     /// Validate the exact command and its single terminal-NUL address field.
     /// Byte parsing grants neither burst capability nor source association.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
-        if Frame::decode(input)?.header().message_type() != mt::TRANSPORT_START_BURST {
+        Self::from_frame(Frame::decode(input)?)
+    }
+
+    /// Decode the command fields after validating the outer frame.
+    pub fn from_frame(frame: Frame<'a>) -> Result<Self, Error> {
+        if frame.header().message_type() != mt::TRANSPORT_START_BURST {
             return Err(Error::Unsupported);
         }
+        let payload = frame.payload();
         Ok(Self {
-            peer: arr(input, 4)?,
-            rtt_micros: u64at(input, 36)?,
-            address: terminated(input.get(44..).ok_or(Error::Truncated)?)?,
+            peer: arr(payload, 0)?,
+            rtt_micros: u64at(payload, size_of::<[u8; 32]>())?,
+            address: terminated(
+                payload
+                    .get(Self::ADDRESS_OFFSET - HEADER_LEN..)
+                    .ok_or(Error::Truncated)?,
+            )?,
         })
     }
     /// Complete bounded command length, including its final NUL. No caller
     /// output is changed when the address or complete frame cannot be encoded.
     pub fn encoded_len(self) -> Result<usize, Error> {
-        total(44, size(self.address)?)
+        total(Self::ADDRESS_OFFSET, size(self.address)?)
     }
     /// Encode the exact packed public command without a private request ID,
     /// acknowledgement, host-endian scalar or extra address prefix.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
         let n = self.encoded_len()?;
         let out = put(output, n, mt::TRANSPORT_START_BURST)?;
-        out[4..36].copy_from_slice(&self.peer);
-        out[36..44].copy_from_slice(&self.rtt_micros.to_be_bytes());
-        out[44..n - 1].copy_from_slice(self.address);
+        let rtt_offset = HEADER_LEN + size_of::<[u8; 32]>();
+        out[HEADER_LEN..rtt_offset].copy_from_slice(&self.peer);
+        out[rtt_offset..Self::ADDRESS_OFFSET].copy_from_slice(&self.rtt_micros.to_be_bytes());
+        put_string(&mut out[Self::ADDRESS_OFFSET..], self.address);
         Ok(n)
     }
 }
@@ -551,30 +727,44 @@ pub enum Response<'a> {
 impl<'a> Response<'a> {
     /// Validate exact complete input and preserve all callback correlation bytes.
     pub fn decode(b: &'a [u8]) -> Result<Self, Error> {
-        let k = Frame::decode(b)?.header().message_type();
+        Self::from_frame(Frame::decode(b)?)
+    }
+
+    /// Decode a service response from an already checked outer frame.
+    pub fn from_frame(frame: Frame<'a>) -> Result<Self, Error> {
+        let k = frame.header().message_type();
         if k == mt::TRANSPORT_QUEUE_CREATE {
+            let request = QueueCreate::from_frame(frame)?;
             return Ok(Self::Create(
-                arr(b, 4)?,
-                arr(b, 8)?,
-                terminated(b.get(40..).ok_or(Error::Truncated)?)?,
+                request.request_id(),
+                request.peer(),
+                request.address(),
             ));
         }
+        let payload = frame.payload();
         if k == mt::TRANSPORT_SEND_MSG {
-            let message = b.get(48..).ok_or(Error::Truncated)?;
+            let message = payload
+                .get(SEND_PREFIX - HEADER_LEN..)
+                .ok_or(Error::Truncated)?;
             Frame::decode(message)?;
-            return Ok(Self::Send(u32at(b, 4)?, arr(b, 8)?, arr(b, 16)?, message));
+            return Ok(Self::Send(
+                u32at(payload, 0)?,
+                arr(payload, 4)?,
+                arr(payload, 12)?,
+                message,
+            ));
         }
         if k == mt::TRANSPORT_INCOMING_MSG_ACK {
-            fixed(b, 48)?;
-            return Ok(Self::Received(arr(b, 8)?, arr(b, 16)?));
+            let IncomingAck { flow_id, peer } = IncomingAck::from_payload(payload)?;
+            return Ok(Self::Received(flow_id, peer));
         }
         if k == mt::TRANSPORT_COMMUNICATOR_BACKCHANNEL_INCOMING {
-            let message = b.get(40..).ok_or(Error::Truncated)?;
-            Frame::decode(message)?;
-            return Ok(Self::Backchannel(arr(b, 8)?, message));
+            let backchannel = BackchannelIncoming::from_frame(frame)?;
+            Frame::decode(backchannel.message())?;
+            return Ok(Self::Backchannel(backchannel.peer(), backchannel.message()));
         }
         if k == mt::TRANSPORT_START_BURST {
-            let command = StartBurst::decode(b)?;
+            let command = StartBurst::from_frame(frame)?;
             return Ok(Self::Burst(
                 command.peer,
                 command.rtt_micros,

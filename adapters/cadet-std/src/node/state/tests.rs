@@ -1,9 +1,5 @@
 //! Pure coordinator regression with actual Book provenance and durable monotime.
 //! No CORE/PILS daemon, peer transport or official C execution is represented.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert actual signed-route intent and complete endpoint path through the native coordinator"
-)]
 use super::*;
 use gnunet_cadet::{
     service as app,
@@ -36,8 +32,8 @@ impl Drop for Directory {
 fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_route()
 -> Result<(), Box<dyn std::error::Error>> {
     for route_count in [1, 4] {
-        let one = gnunet_crypto::EddsaPrivateKey::from_seed([1; 32]);
-        let two = gnunet_crypto::EddsaPrivateKey::from_seed([2; 32]);
+        let one = gnunet_eddsa::EddsaPrivateKey::from_seed([1; 32]);
+        let two = gnunet_eddsa::EddsaPrivateKey::from_seed([2; 32]);
         let (local_key, remote) = if one.public_key().as_bytes() > two.public_key().as_bytes() {
             (one, *two.public_key().as_bytes())
         } else {
@@ -100,7 +96,6 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
         let mut skipped2 = [const { SkippedSlot::new() }; 1];
         let mut chains2 = [const { SkippedChainSlot::new() }; 1];
         let mut plaintext = [0; 256];
-        let mut outgoing_plaintext = [0; 256];
         let storage = super::super::Storage {
             contexts,
             channel_domain: &channel_domain,
@@ -110,7 +105,6 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
             }],
             channels: vec![],
             plaintext: &mut plaintext,
-            outgoing_plaintext: &mut outgoing_plaintext,
         };
         let mut state = State::new(
             &mut server,
@@ -143,15 +137,17 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
         let mut book = Book::new(
             &mut book_instance,
             local,
-            &mut neighbors,
-            connection::RouteStorage::new(
-                &mut routes[..route_count],
-                &mut cid_order[..route_count],
-                &mut endpoint_order[..route_count],
-                &mut route_work[..route_count],
-            )?,
-            &mut origins,
-            &mut frames,
+            connection::BookStorage {
+                neighbors: &mut neighbors,
+                routes: connection::RouteStorage::new(
+                    &mut routes[..route_count],
+                    &mut cid_order[..route_count],
+                    &mut endpoint_order[..route_count],
+                    &mut route_work[..route_count],
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             MonoInstant(0),
             connection::Limits::default(),
         )?;
@@ -185,11 +181,15 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
         let index = state.ensure_tunnel(remote, &book, MonoInstant(0))?;
         state.drive_initial(index, MonoInstant(0))?;
         assert!(state.tunnels[index].reset.pending());
-        assert!(!state.ensure_route(index, &mut book, MonoInstant(0))?);
+        assert!(
+            state
+                .open_route(index, &mut book, MonoInstant(0))?
+                .is_none()
+        );
         assert_eq!(state.monotime_needed, route_count > 1);
         assert!(state.signs.iter().all(Option::is_none));
         state.monotime = Some(store.reserve(77, 2)?);
-        assert!(!state.ensure_route(index, &mut book, MonoInstant(1))?);
+        assert_eq!(state.maintain(&mut book, MonoInstant(1))?, route_count > 1);
         if route_count == 1 {
             assert!(state.signs.iter().all(Option::is_none));
             assert_eq!(
@@ -209,6 +209,7 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
             .flatten()
             .next()
             .ok_or(ProtocolError::NotReady)?;
+        assert!(!state.maintain(&mut book, MonoInstant(1))?);
         assert_ne!(task.request.route(), original);
         assert_eq!(
             book.route_peers(task.request.route())?,
@@ -220,7 +221,11 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
         book.signed(task.request, local, *signature.as_bytes(), MonoInstant(1))?;
         for now in 2..5 {
             state.drive_initial(index, MonoInstant(now))?;
-            assert!(!state.ensure_route(index, &mut book, MonoInstant(now))?);
+            assert!(
+                state
+                    .open_route(index, &mut book, MonoInstant(now))?
+                    .is_none()
+            );
         }
         assert_eq!(state.signs.iter().flatten().count(), 1);
         assert_eq!(

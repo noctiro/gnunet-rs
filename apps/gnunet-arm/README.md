@@ -1,13 +1,13 @@
 # GNUnet ARM CLI
 
 `gnunet-arm` controls service startup, shutdown, listing and monitoring through the
-Rust [ARM client host](../../adapters/arm-std/README.md). Protocol state and command
+Rust [ARM client host](../../adapters/arm-client-std/README.md). Protocol state and command
 phases are shared on Linux, macOS, Windows and FreeBSD.
 
 ## Build and use
 
 ```sh
-cargo build --locked -p gnunet-arm-cli -p gnunet-arm-host --bins
+cargo build --locked -p gnunet-arm-cli -p gnunet-arm-client-host --bins
 target/debug/gnunet-arm --help
 target/debug/gnunet-arm -c /path/to/owned.conf -I
 ```
@@ -19,7 +19,9 @@ libexec layout.
 
 ## Configuration and output
 
-The CLI loads normal GNUnet configuration and preserves the `arm.CONFIG` fallback.
+Without `-c`, the CLI looks for `gnunet.conf` under `XDG_CONFIG_HOME`, or
+under `~/.config` if that variable is unset, before checking system defaults.
+It supplies the selected entry point as `[arm] CONFIG` when that value is unset.
 `--help` lists ARM and PROGRAM options. ARM parses `PREFIX` and `OPTIONS` as
 GNUnet command fragments. Executable and configuration filenames each retain
 their native argument boundaries on every platform.
@@ -69,14 +71,5 @@ the caller's thread; protocol state and native process ownership remain separate
 ports and diagnostics, and borrows a caller-owned `ChildRegistry`. `Ports` carries
 the C ABI profile and, on Unix, the helper deployment. Cancellation and disconnect
 retire callback authority without implicitly terminating locally launched ARM.
-See the [design](DESIGN.md) and [host ownership contract](../../adapters/arm-std/API.md)
+See the [design](DESIGN.md) and [host ownership contract](../../adapters/arm-client-std/API.md)
 for bootstrap and completion-resource lifetimes.
-
-## Verification
-
-Portable parser/reducer tests cover literal output and phase behavior. Native
-Windows cases preserve UTF-16 path/argument units and exercise readonly deletion.
-The host's Windows process fixture covers real launch, readiness and cancellation.
-Those native cases must execute on Windows; a cross-compiled target is a build
-check. Global interoperability and platform qualification are tracked in
-[implementation status](../../IMPLEMENTATION_STATUS.md).

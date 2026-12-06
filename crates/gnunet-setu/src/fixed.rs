@@ -1,10 +1,5 @@
 //! Allocation-free SETU on one original ordered, authenticated channel.
 
-#![expect(
-    clippy::result_large_err,
-    reason = "refusal returns caller-owned spans without allocating transient storage"
-)]
-
 use crate::{
     Codec, element_hash,
     ibf::{Cell, Key, Order},
@@ -113,7 +108,7 @@ pub struct Buffers<'a> {
     pub estimator: &'a mut [Cell],
     /// One stratum's difference work.
     pub peel: &'a mut [Cell],
-    /// Shared estimator, filter encoding and peel index scratch. With
+    /// Shared estimator and peel index scratch. With
     /// differential enabled, also fit [`Differential::peel_index_bytes`]
     /// for the configured maximum bucket count.
     pub raw: &'a mut [u8],
@@ -191,7 +186,7 @@ impl<'a> Incoming<'a> {
         }
         Ok(Self {
             count: (!omitted || count != 0).then_some(count),
-            context,
+            context: context.map(wire::ApplicationContext::as_bytes),
         })
     }
 
@@ -271,7 +266,7 @@ enum FullDecision {
 enum Start<'a> {
     Initiate {
         app: [u8; 64],
-        context: Option<&'a [u8]>,
+        context: Option<wire::ApplicationContext<'a>>,
     },
     Accept {
         announced: Option<u32>,
@@ -331,6 +326,13 @@ pub struct Session<'scope, 'memory, S: ElementSource> {
 
 impl<'scope, 'memory, S: ElementSource> Session<'scope, 'memory, S> {
     /// Bind a local original to an outgoing CADET channel for this app.
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "rejection returns the caller's original buffer arena without allocating"
+        )
+    )]
     pub fn initiate(
         scope: &'scope Instance,
         source: S,
@@ -339,6 +341,10 @@ impl<'scope, 'memory, S: ElementSource> Session<'scope, 'memory, S> {
         app: [u8; 64],
         context: Option<&[u8]>,
     ) -> Result<Self, Rejected<'memory>> {
+        let context = match context.map(wire::ApplicationContext::new).transpose() {
+            Ok(context) => context,
+            Err(error) => return Err(Rejected { error, buffers }),
+        };
         let width = match (Peer::Operation {
             count: 0,
             app,
@@ -365,6 +371,13 @@ impl<'scope, 'memory, S: ElementSource> Session<'scope, 'memory, S> {
     }
 
     /// Bind an accepted original, after the app has authorized its context.
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "rejection returns the caller's original buffer arena without allocating"
+        )
+    )]
     pub fn accept(
         scope: &'scope Instance,
         source: S,
@@ -383,6 +396,13 @@ impl<'scope, 'memory, S: ElementSource> Session<'scope, 'memory, S> {
         )
     }
 
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "construction owns the caller's arenas and returns them on refusal"
+        )
+    )]
     fn new(
         scope: &'scope Instance,
         source: S,
@@ -596,7 +616,7 @@ impl<'scope, 'memory, S: ElementSource> Session<'scope, 'memory, S> {
                     .buffers
                     .compressed
                     .len()
-                    .min(self.buffers.frame.len() - 13);
+                    .min(self.buffers.frame.len() - wire::STRATA_PREFIX);
                 let length = codec.compress(
                     &self.buffers.raw[..length],
                     &mut self.buffers.compressed[..packed],

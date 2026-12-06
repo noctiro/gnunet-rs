@@ -1,15 +1,10 @@
 //! Typed state observations of the single native output finalizer.
-#[cfg(any(test, feature = "service"))]
-use super::TemporaryNames;
-use super::{
-    FileIdentity, FilePlacement, OutputDir, Temporary, components, ensure_absent, invalid_name,
-};
+use super::{FileIdentity, FileTarget, OutputDir};
 use crate::{
     BlockSource, Buffers, Control, Error, Limits, Progress, ReadFile, Result as HostResult,
 };
 use gnunet_fs::Content;
-use gnunet_native::filesystem::Directory;
-use std::{convert::Infallible, ffi::OsStr, fmt, io, path::Path};
+use std::{convert::Infallible, ffi::OsStr, fmt, io};
 
 /// Actual output disposition independently of observation/cleanup failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,7 +68,7 @@ pub(crate) enum OutputObservation<'a, R = ReadFile> {
         final_name: &'a OsStr,
         final_parent: FileIdentity,
         identity: FileIdentity,
-        receipt: R,
+        receipt: &'a R,
         directory_sync: crate::DirectorySync,
     },
     Cleanup {
@@ -169,376 +164,109 @@ pub(super) fn unobserved_failure(failure: Box<ObservedFailure<Infallible>>) -> E
     }
 }
 
-impl Temporary<'_> {
-    pub(super) fn record(&self, parent: FileIdentity, content: Content) -> TempRecord<'_> {
-        TempRecord {
-            parent,
-            name: &self.name,
-            identity: self.identity,
-            content,
-        }
-    }
+pub(crate) struct LocalFile<'a, S> {
+    pub(crate) source: &'a mut S,
+    pub(crate) content: Content,
+    pub(crate) limits: Limits,
 }
+
 impl OutputDir {
-    #[cfg(any(feature = "service", test))]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Durable observation retains the original explicit local transfer ownership"
-    )]
     pub(crate) fn write_file_observed<E>(
         &mut self,
-        relative: impl AsRef<Path>,
-        source: &mut impl BlockSource,
-        content: Content,
+        target: FileTarget<'_>,
+        input: LocalFile<'_, impl BlockSource>,
         buffers: &mut Buffers,
-        limits: Limits,
-        control: impl FnMut(Progress) -> Control,
-        temporary: Option<TemporaryNames<'_>>,
-        observer: impl for<'a> FnMut(OutputObservation<'a>) -> Result<(), E>,
-    ) -> Result<ReadFile, Box<ObservedFailure<E>>> {
-        self.write_file_inner(
-            relative,
-            source,
-            content,
-            buffers,
-            limits,
-            control,
-            FilePlacement {
-                temporary,
-                ..FilePlacement::EXISTING_PARENT
-            },
-            observer,
-        )
-    }
-    #[cfg(feature = "service")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Durable observation retains original native lookup, bounded cache and output ownership"
-    )]
-    pub(crate) async fn download_file_observed<E>(
-        &mut self,
-        relative: impl AsRef<Path>,
-        source: gnunet_client_host::EndpointSource,
-        content: Content,
-        buffers: &mut Buffers,
-        cache: Option<&mut crate::Repository>,
-        options: crate::network::DownloadOptions,
-        control: impl FnMut(Progress) -> Control,
-        temporary: Option<TemporaryNames<'_>>,
-        observer: impl for<'a> FnMut(OutputObservation<'a>) -> Result<(), E>,
-    ) -> Result<ReadFile, Box<ObservedFailure<E>>> {
-        self.download_file_inner(
-            relative,
-            source,
-            content,
-            buffers,
-            cache,
-            options,
-            control,
-            FilePlacement {
-                temporary,
-                ..FilePlacement::EXISTING_PARENT
-            },
-            observer,
-        )
-        .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The observer orders durable state around the original explicit local transfer ownership"
-    )]
-    pub(super) fn write_file_inner<E>(
-        &mut self,
-        relative: impl AsRef<Path>,
-        source: &mut impl BlockSource,
-        content: Content,
-        buffers: &mut Buffers,
-        limits: Limits,
         mut control: impl FnMut(Progress) -> Control,
-        placement: FilePlacement<'_>,
         mut observer: impl for<'a> FnMut(OutputObservation<'a>) -> Result<(), E>,
     ) -> Result<ReadFile, Box<ObservedFailure<E>>> {
-        let parts = components(relative.as_ref()).map_err(ObservedFailure::operation)?;
+        let target = target.parse().map_err(ObservedFailure::operation)?;
+        let LocalFile {
+            source,
+            content,
+            limits,
+        } = input;
         buffers
             .prepare(content.size, limits)
             .map_err(ObservedFailure::operation)?;
-        let (name, directories) = parts
-            .split_last()
-            .ok_or_else(invalid_name)
-            .map_err(ObservedFailure::operation)?;
-        let parent = if placement.create_parents {
-            self.parent(directories)
-        } else {
-            self.parent_existing(directories)
-        }
-        .map_err(ObservedFailure::operation)?;
-        ensure_absent(&parent, name).map_err(ObservedFailure::operation)?;
-        let parent_id = FileIdentity::of(parent.as_file())
-            .map_err(Error::from)
-            .map_err(ObservedFailure::operation)?;
-        let (temporary_parent, temporary_parent_id) = placement
-            .temporary_parent(&parent, parent_id)
-            .map_err(Error::from)
-            .map_err(ObservedFailure::operation)?;
-        let mut temporary = self
-            .temporary_with_reservations(temporary_parent, name, placement.temporary)
-            .map_err(ObservedFailure::operation)?;
-        let observer_error = observer(OutputObservation::TempOwned(
-            temporary.record(temporary_parent_id, content),
-        ))
-        .err();
-        let result = if observer_error.is_none() {
-            Some(buffers.copy_to(source, content, &mut temporary.file, limits, &mut control))
-        } else {
-            None
-        };
-        finish(
-            &mut temporary,
-            FinalName {
-                parent: &parent,
-                identity: parent_id,
-                name,
-            },
-            temporary_parent_id,
-            content,
-            result,
-            observer_error,
-            &mut control,
+        let mut target = target.bind(self).map_err(ObservedFailure::operation)?;
+        let mut pending = target.begin(content, &mut observer)?;
+        let transfer = buffers
+            .copy_to(source, content, pending.file_mut(), limits, &mut control)
+            .map(|read| (read, ()));
+        pending.finish(
+            transfer,
+            |_, progress| check_control(&mut control, progress),
             &mut observer,
         )
     }
+
     #[cfg(feature = "service")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The observer adds durable state ordering to the original explicit native download ownership"
-    )]
-    pub(super) async fn download_file_inner<E>(
+    pub(crate) async fn download_file_observed<'hint, E>(
         &mut self,
-        relative: impl AsRef<Path>,
-        source: gnunet_client_host::EndpointSource,
-        content: Content,
+        target: FileTarget<'_>,
+        request: crate::network::DownloadRequest<impl Into<crate::network::DownloadContent<'hint>>>,
         buffers: &mut Buffers,
         cache: Option<&mut crate::Repository>,
-        options: crate::network::DownloadOptions,
         mut control: impl FnMut(Progress) -> Control,
-        placement: FilePlacement<'_>,
         mut observer: impl for<'a> FnMut(OutputObservation<'a>) -> Result<(), E>,
     ) -> Result<ReadFile, Box<ObservedFailure<E>>> {
-        let parts = components(relative.as_ref()).map_err(ObservedFailure::operation)?;
+        let crate::network::DownloadRequest {
+            source,
+            input,
+            options,
+        } = request;
+        let input = input.into();
+        let content = input.content();
+        let mut admission = options
+            .admit(source)
+            .map_err(Error::from)
+            .map_err(ObservedFailure::operation)?;
+        let target = target.parse().map_err(ObservedFailure::operation)?;
         buffers
             .prepare(content.size, options.limits)
             .map_err(ObservedFailure::operation)?;
-        let (name, directories) = parts
-            .split_last()
-            .ok_or_else(invalid_name)
+        admission
+            .check()
+            .map_err(Error::from)
             .map_err(ObservedFailure::operation)?;
-        let parent = if placement.create_parents {
-            self.parent(directories)
-        } else {
-            self.parent_existing(directories)
+        let mut target = target.bind(self).map_err(ObservedFailure::operation)?;
+        admission
+            .check()
+            .map_err(Error::from)
+            .map_err(ObservedFailure::operation)?;
+        let pending = target.begin(content, &mut observer)?;
+        let transfer = async {
+            let mut writer = pending.async_writer()?;
+            let transfer = buffers
+                .download_prepared(input, &mut writer, cache, admission, &mut control)
+                .await;
+            // Drain original file work even when native transfer failed.
+            drop(writer.into_std().await);
+            transfer.map_err(Error::from)
         }
-        .map_err(ObservedFailure::operation)?;
-        ensure_absent(&parent, name).map_err(ObservedFailure::operation)?;
-        let parent_id = FileIdentity::of(parent.as_file())
-            .map_err(Error::from)
-            .map_err(ObservedFailure::operation)?;
-        let (temporary_parent, temporary_parent_id) = placement
-            .temporary_parent(&parent, parent_id)
-            .map_err(Error::from)
-            .map_err(ObservedFailure::operation)?;
-        let mut temporary = self
-            .temporary_with_reservations(temporary_parent, name, placement.temporary)
-            .map_err(ObservedFailure::operation)?;
-        let observer_error = observer(OutputObservation::TempOwned(
-            temporary.record(temporary_parent_id, content),
-        ))
-        .err();
-        let result = if observer_error.is_none() {
-            Some(
-                async {
-                    let mut writer = tokio::fs::File::from_std(temporary.file.try_clone()?);
-                    let transfer = buffers
-                        .download(source, content, &mut writer, cache, options, &mut control)
-                        .await;
-                    // Drain original file work even when native transfer failed.
-                    drop(writer.into_std().await);
-                    transfer.map_err(Error::from)
-                }
-                .await,
-            )
-        } else {
-            None
-        };
-        finish(
-            &mut temporary,
-            FinalName {
-                parent: &parent,
-                identity: parent_id,
-                name,
-            },
-            temporary_parent_id,
-            content,
-            result,
-            observer_error,
-            &mut control,
+        .await;
+        pending.finish(
+            transfer,
+            |time, progress| check_download_commit(time, progress, &mut control),
             &mut observer,
         )
     }
 }
-// One physical finalizer serves whole-file and selected-range output.
-// Authentication receipts remain distinct from naming and durability facts.
-pub(super) struct FinalName<'a> {
-    pub parent: &'a Directory,
-    pub identity: FileIdentity,
-    pub name: &'a OsStr,
-}
-pub(super) trait Receipt: Clone {
-    fn progress(&self) -> Progress;
-    fn set_directory_sync(&mut self, sync: crate::DirectorySync);
-}
-impl Receipt for ReadFile {
-    fn set_directory_sync(&mut self, sync: crate::DirectorySync) {
-        self.directory_sync = Some(sync);
-    }
-    fn progress(&self) -> Progress {
-        self.progress
+fn check_control(
+    control: &mut impl FnMut(Progress) -> Control,
+    progress: Progress,
+) -> HostResult<()> {
+    match control(progress) {
+        Control::Continue => Ok(()),
+        Control::Cancel => Err(Error::Cancelled),
     }
 }
 #[cfg(feature = "service")]
-impl Receipt for crate::network::range::ReadRange {
-    fn set_directory_sync(&mut self, sync: crate::DirectorySync) {
-        self.directory_sync = Some(sync);
-    }
-    fn progress(&self) -> Progress {
-        self.authenticated
-    }
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Original temporary, selected final parent, transfer result, observer and control have independent ownership"
-)]
-pub(super) fn finish<E, R: Receipt>(
-    temporary: &mut Temporary<'_>,
-    destination: FinalName<'_>,
-    parent_id: FileIdentity,
-    content: Content,
-    result: Option<HostResult<R>>,
-    mut observer_error: Option<E>,
+pub(super) fn check_download_commit(
+    time: &mut crate::network::TimeLimit,
+    progress: Progress,
     control: &mut impl FnMut(Progress) -> Control,
-    observer: &mut impl for<'a> FnMut(OutputObservation<'a, R>) -> Result<(), E>,
-) -> Result<R, Box<ObservedFailure<E, R>>> {
-    let mut stage = CommitStage::NotLinked;
-    let (mut receipt, mut operation) = match result {
-        Some(Ok(read)) => (Some(read), None),
-        Some(Err(error)) => (None, Some(error)),
-        None => (None, None),
-    };
-    if observer_error.is_none()
-        && operation.is_none()
-        && let Some(completed) = receipt.as_mut()
-    {
-        let attempt = (|| -> HostResult<()> {
-            if control(completed.progress()) == Control::Cancel {
-                return Err(Error::Cancelled);
-            }
-            temporary.file.sync_all()?;
-            temporary.check_name()?;
-            if control(completed.progress()) == Control::Cancel {
-                return Err(Error::Cancelled);
-            }
-            if let Err(error) = observer(OutputObservation::CommitIntent {
-                temporary: temporary.record(parent_id, content),
-                final_name: destination.name,
-                final_parent: destination.identity,
-            }) {
-                observer_error = Some(error);
-                return Ok(());
-            }
-            if control(completed.progress()) == Control::Cancel {
-                return Err(Error::Cancelled);
-            }
-            stage = CommitStage::LinkedUnknown;
-            if let Err(source) = destination.parent.link_file_from(
-                temporary.parent,
-                &temporary.name,
-                &temporary.file,
-                destination.name,
-            ) {
-                return Err(Error::CommitUnknown {
-                    query: content.query,
-                    source,
-                });
-            }
-            temporary
-                .check_link_at(destination.parent, destination.name)
-                .map_err(|source| Error::CommitUnknown {
-                    query: content.query,
-                    source,
-                })?;
-            let directory_sync =
-                destination
-                    .parent
-                    .sync()
-                    .map_err(|source| Error::CommitUnknown {
-                        query: content.query,
-                        source,
-                    })?;
-            temporary
-                .check_link_at(destination.parent, destination.name)
-                .map_err(|source| Error::CommitUnknown {
-                    query: content.query,
-                    source,
-                })?;
-            stage = CommitStage::FileSynchronized(directory_sync);
-            completed.set_directory_sync(directory_sync);
-            if let Err(error) = observer(OutputObservation::FileCommitted {
-                temporary: temporary.record(parent_id, content),
-                final_name: destination.name,
-                final_parent: destination.identity,
-                identity: temporary.record(parent_id, content).identity,
-                receipt: completed.clone(),
-                directory_sync,
-            }) {
-                observer_error = Some(error);
-            }
-            Ok(())
-        })();
-        if let Err(error) = attempt {
-            operation = Some(error);
-        }
-    }
-    let cleanup = temporary
-        .remove()
-        .and_then(|()| temporary.parent.sync().map(|_| ()));
-    // An uncertain observer write fences subsequent state appends. Physical
-    // cleanup still occurs and its independent result remains in the failure.
-    if observer_error.is_none()
-        && let Err(error) = observer(OutputObservation::Cleanup {
-            temporary: temporary.record(parent_id, content),
-            stage,
-            outcome: cleanup.as_ref().map(|_| ()),
-        })
-    {
-        observer_error = Some(error);
-    }
-    let cleanup = cleanup.err();
-    if operation.is_none()
-        && observer_error.is_none()
-        && cleanup.is_none()
-        && stage.is_committed()
-        && let Some(read) = receipt.take()
-    {
-        return Ok(read);
-    }
-    if operation.is_none() && observer_error.is_none() && cleanup.is_none() {
-        operation = Some(Error::Corrupt);
-    }
-    Err(Box::new(ObservedFailure {
-        operation,
-        observer: observer_error,
-        cleanup,
-        stage,
-        receipt,
-    }))
+) -> HostResult<()> {
+    check_control(control, progress)?;
+    time.check().map_err(Error::from)
 }

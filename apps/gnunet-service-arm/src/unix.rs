@@ -1,10 +1,10 @@
 //! Fresh Unix descriptor capture and pre-runtime daemon fork.
-use super::{Failure, complete};
-use std::{io, process::ExitCode};
+use super::{Failure, SERVICE_FAILURE, complete};
+use std::{process::ExitCode, sync::Arc};
 pub(super) fn run() -> Result<ExitCode, Failure> {
     use gnunet_program_host::{
         logging::Logger,
-        program::Environment,
+        program::{Environment, PreparationIo},
         service::{self, Preparation},
         shared_clock::SharedClock,
     };
@@ -31,36 +31,39 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
     let notice = captured.control_notice;
     let clock = SharedClock::native(128)?;
     let mut logger = Logger::new(b"arm", std::process::id(), true)?;
+    let project = Arc::new(gnunet_config::ProjectData::default());
     let selected = match service::prepare(
         b"arm",
-        &gnunet_config::ProjectData::default(),
+        &project,
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
             return Ok(if successful {
                 ExitCode::SUCCESS
             } else {
-                ExitCode::FAILURE
+                ExitCode::from(SERVICE_FAILURE)
             });
         }
     };
+    let config = match service::load_configuration(project, selected.configuration()) {
+        Ok(config) => config,
+        Err(error) => return complete(Err(error.into()), &mut logger, &clock),
+    };
     #[expect(
         unsafe_code,
-        reason = "Fresh single thread after flushed SERVICE selection, before NSS/runtime/listeners/children/active signal owners"
+        reason = "Fresh single thread after configuration load, before NSS/runtime/listeners/children/active signal owners"
     )]
-    // SAFETY: stdio guards ended; only original captured FDs, unlocked clock and
-    // selected logger/options remain. No native runtime or worker was started.
+    // SAFETY: configuration loading and its file operations are complete. No
+    // stdio guard, runtime, worker or native application owner is active.
     let branch = unsafe { daemon::split(selected.daemonize_requested()) };
     let mut child = match branch {
         Ok(Branch::Parent(waiting)) => {
             drop(inherited);
             drop(parent);
+            drop(config);
             return complete(
                 waiting
                     .wait()
@@ -80,7 +83,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         logger.refresh_process_after_fork()
     }
     let result = gnunet_arm_service_host::service::run(gnunet_arm_service_host::service::Startup {
-        selected: &selected,
+        config: &config,
         inherited,
         parent,
         notice,

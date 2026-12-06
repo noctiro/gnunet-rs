@@ -3,9 +3,9 @@
 //! the existing one-shot sender uses only its explicit ephemeral entropy input.
 use gnunet::{
     clients::identity::{KeyType, SecretKey},
-    crypto::Entropy,
     gnsrecord::{ZoneKey, base32_encoded_len, decode_base32, encode_base32},
     session_crypto::{exchange, hpke},
+    types::Entropy,
     types::Error as Fault,
 };
 use std::{collections::TryReserveError, error::Error, fmt};

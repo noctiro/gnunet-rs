@@ -22,9 +22,8 @@ fn line(s: &str) -> io::Result<()> {
     writeln!(out, "{s}")?;
     out.flush()
 }
-#[path = "../../ipc-unix/tests/support/clock_source.rs"]
-pub mod clock_source;
-use clock_source::Adjustable as Clock;
+use clock::AdjustableClock as Clock;
+use gnunet_test_fixtures::clock;
 #[derive(Debug)]
 enum Value {
     Address(std::net::IpAddr),
@@ -171,10 +170,10 @@ fn main() -> Result {
                         return Err("missing first v6".into());
                     }
                     let mut other = ctx.ip_get(b"due", Family::Any, Duration(0))?;
-                    clock.offset(-3_000_000)?;
+                    clock.set_offset(-3_000_000)?;
                     let _observed = next(&mut driver, &mut q, 1).await?;
                     let _observed = next(&mut driver, &mut q, 1).await?;
-                    clock.offset(0)?;
+                    clock.set_offset(0)?;
                     let _observed = next(&mut driver, &mut other, 2).await?;
                 }
                 "instant" => {

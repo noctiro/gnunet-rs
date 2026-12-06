@@ -1,12 +1,10 @@
 //! Bounded storage for original GAP PUT frames and their ownership records.
 
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
 use gnunet_types::Error;
 use gnunet_wire::official::fs_gap::Put;
-use zeroize::Zeroize;
 #[cfg(feature = "alloc")]
-use zeroize::Zeroizing;
+use gnunet_wire::official::{FrameBuffer, OwnedFrame};
+use zeroize::Zeroize;
 
 pub(super) enum Frame<'bytes> {
     Encoded(&'bytes [u8]),
@@ -37,7 +35,7 @@ enum Backing<'bytes> {
     #[cfg(feature = "alloc")]
     Owned {
         limit: usize,
-        buffer: Zeroizing<Vec<u8>>,
+        buffer: FrameBuffer,
     },
 }
 
@@ -65,7 +63,7 @@ impl<'bytes, Record> Slot<'bytes, Record> {
         Self {
             backing: Backing::Owned {
                 limit,
-                buffer: Zeroizing::new(Vec::new()),
+                buffer: FrameBuffer::default(),
             },
             state: State::Empty,
         }
@@ -86,7 +84,7 @@ impl<'bytes, Record> Slot<'bytes, Record> {
         match &self.backing {
             Backing::Borrowed(buffer) => &buffer[..length],
             #[cfg(feature = "alloc")]
-            Backing::Owned { buffer, .. } => buffer,
+            Backing::Owned { buffer, .. } => buffer.bytes(),
         }
     }
 
@@ -105,12 +103,12 @@ impl<'bytes, Record> Slot<'bytes, Record> {
     }
 
     pub(super) fn retain(&mut self, frame: Frame<'_>, record: Record) -> Result<(), Error> {
-        let length = self.write_frame(frame)?;
+        let length = self.write_frame(frame, 0)?;
         self.state = State::Retained { length, record };
         Ok(())
     }
 
-    fn write_frame(&mut self, frame: Frame<'_>) -> Result<usize, Error> {
+    fn write_frame(&mut self, frame: Frame<'_>, _headroom: usize) -> Result<usize, Error> {
         if !matches!(self.state, State::Empty) {
             return Err(Error::WouldBlock);
         }
@@ -118,25 +116,33 @@ impl<'bytes, Record> Slot<'bytes, Record> {
         if length > self.limit() {
             return Err(Error::Capacity);
         }
-        let write = match &mut self.backing {
-            Backing::Borrowed(buffer) => frame.write(&mut buffer[..length]),
-            #[cfg(feature = "alloc")]
-            Backing::Owned { buffer, .. } => {
-                buffer
-                    .try_reserve_exact(length)
-                    .map_err(|_| Error::Capacity)?;
-                if let Frame::Encoded(input) = frame {
-                    buffer.extend_from_slice(input);
-                    Ok(())
-                } else {
-                    buffer.resize(length, 0);
-                    frame.write(buffer)
+        match &mut self.backing {
+            Backing::Borrowed(buffer) => {
+                if let Err(error) = frame.write(&mut buffer[..length]) {
+                    buffer[..length].zeroize();
+                    return Err(error);
                 }
             }
-        };
-        if let Err(error) = write {
-            self.erase(length);
-            return Err(error);
+            #[cfg(feature = "alloc")]
+            Backing::Owned { limit, buffer } => {
+                let headroom = if _headroom <= *limit - length {
+                    _headroom
+                } else {
+                    0
+                };
+                let owned = match frame {
+                    Frame::Encoded(input) => FrameBuffer::copy_from(input, headroom)?,
+                    Frame::Datastore(put) => {
+                        let mut owned = FrameBuffer::zeroed(length, headroom)?;
+                        put.encode(owned.bytes_mut())?;
+                        owned
+                    }
+                };
+                if owned.retained_bytes() > *limit {
+                    return Err(Error::Capacity);
+                }
+                *buffer = owned;
+            }
         }
         Ok(length)
     }
@@ -153,7 +159,7 @@ impl<'bytes, Record> Slot<'bytes, Record> {
         match &mut self.backing {
             Backing::Borrowed(buffer) => buffer[..length].zeroize(),
             #[cfg(feature = "alloc")]
-            Backing::Owned { buffer, .. } => *buffer = Zeroizing::new(Vec::new()),
+            Backing::Owned { buffer, .. } => *buffer = FrameBuffer::default(),
         }
     }
 }
@@ -167,8 +173,8 @@ impl Slot<'_> {
         matches!(self.state, State::Staged(_))
     }
 
-    pub(super) fn stage(&mut self, frame: Frame<'_>) -> Result<(), Error> {
-        self.state = State::Staged(self.write_frame(frame)?);
+    pub(super) fn stage(&mut self, frame: Frame<'_>, headroom: usize) -> Result<(), Error> {
+        self.state = State::Staged(self.write_frame(frame, headroom)?);
         Ok(())
     }
 
@@ -178,5 +184,17 @@ impl Slot<'_> {
         };
         self.state = State::Retained { length, record: () };
         Ok(())
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(super) fn take_owned(&mut self) -> Option<OwnedFrame> {
+        if !self.has_result() {
+            return None;
+        }
+        let Backing::Owned { buffer, .. } = &mut self.backing else {
+            return None;
+        };
+        self.state = State::Empty;
+        Some(core::mem::take(buffer).freeze())
     }
 }

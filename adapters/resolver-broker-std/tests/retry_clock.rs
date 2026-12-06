@@ -1,17 +1,12 @@
 //! Actual pre-connect failures preserve original MQ authority in one clock domain.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite owned native-socket tests assert source registration and callback ownership"
-)]
-#[path = "../../ipc-unix/tests/support/clock_source.rs"]
-pub mod clock_source;
 use gnunet_client::{statistics::Selector, statistics_handle::GetFlow};
 use gnunet_config::Configuration;
-use gnunet_ipc_unix::handle::{Event, Progress, StatisticsHandle};
 use gnunet_resolver_broker::{
     DriverEvent, Family, FamilyProfile, Limits, LiveConfiguration, broker,
 };
 use gnunet_service_runtime::clock::{ClockSample, ClockSubscription, RuntimeClock, SystemClock};
+use gnunet_statistics_host::handle::{Event, Progress, StatisticsHandle};
+use gnunet_test_fixtures::clock;
 use gnunet_types::{AbsoluteTime, Duration as CoreDuration, Error};
 use std::{
     error::Error as StdError,
@@ -93,7 +88,7 @@ async fn statistics(rollback: bool) -> Test {
     let dir = Dir::new()?;
     let path = dir.0.join("statistics");
     let native_failure = local_failure(&path).await?;
-    let clock = Arc::new(clock_source::Adjustable::advancing(1_000_000, 4)?);
+    let clock = Arc::new(clock::AdjustableClock::advancing(1_000_000, 4)?);
     let (context, _driver) = broker::<4, 64>(
         LiveConfiguration::new(config(b"resolver", &dir.0.join("unused-resolver"))?),
         Limits::default(),
@@ -234,7 +229,7 @@ async fn statistics_registration_refusal(capacity: bool) -> Test {
     use gnunet_client_host::resolution::PortError;
     use gnunet_resolver_broker::BrokerError;
     struct Source {
-        clock: clock_source::Adjustable,
+        clock: clock::AdjustableClock,
         failed: AtomicBool,
         arm_time_refusal: AtomicBool,
     }
@@ -260,7 +255,7 @@ async fn statistics_registration_refusal(capacity: bool) -> Test {
     let path = dir.0.join("registration");
     let native_failure = local_failure(&path).await?;
     let source = Arc::new(Source {
-        clock: clock_source::Adjustable::frozen(1_000_000, 3)?,
+        clock: clock::AdjustableClock::frozen(1_000_000, 3)?,
         failed: AtomicBool::new(false),
         arm_time_refusal: AtomicBool::new(false),
     });
@@ -301,7 +296,7 @@ async fn statistics_registration_refusal(capacity: bool) -> Test {
         })
         .await
     {
-        Err(gnunet_ipc_unix::IpcError::Io(e)) => e,
+        Err(gnunet_statistics_host::IpcError::Io(e)) => e,
         other => {
             return Err(
                 format!("registration refusal was not original boundary: {other:?}").into(),
@@ -541,7 +536,7 @@ fn canceled_statistics_drive_retains_original_retry_and_destroy_returns_only_its
             let dir = Dir::new()?;
             let path = dir.0.join("missing");
             let native_failure = local_failure(&path).await?;
-            let clock = Arc::new(clock_source::Adjustable::frozen(1_000_000, 3)?);
+            let clock = Arc::new(clock::AdjustableClock::frozen(1_000_000, 3)?);
             let (context, driver) = broker::<4, 64>(
                 LiveConfiguration::new(config(b"resolver", &dir.0.join("unused"))?),
                 Limits::default(),
@@ -611,7 +606,7 @@ fn canceled_statistics_drive_retains_original_retry_and_destroy_returns_only_its
 fn broker_initial_ready_at_max_runs_once_but_saturated_delayed_retry_remains_never() -> Test {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let dir=Dir::new()?;
-let path=dir.0.join("missing-at-max");let native_failure=local_failure(&path).await?;let clock=Arc::new(clock_source::Adjustable::frozen(1_000_000,2)?);
+let path=dir.0.join("missing-at-max");let native_failure=local_failure(&path).await?;let clock=Arc::new(clock::AdjustableClock::frozen(1_000_000,2)?);
         let(context,mut driver)=broker::<4,64>(LiveConfiguration::new(config(b"resolver",&path)?),Limits::default(),profile()?,clock.clone())?;
         let query=context.ip_get(b"remote-fixture",Family::Any,CoreDuration(u64::MAX))?;
         clock.set(u64::MAX)?;let mut retries=Vec::new();

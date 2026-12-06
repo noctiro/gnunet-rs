@@ -18,7 +18,7 @@ impl<'id, 'port> Owner<'id, 'port> {
                         self.failures.push(error)
                     }
                     self.jobs[i].public = false;
-                    self.core.native_done(job, true, false)?;
+                    self.core.public_done(job, false)?;
                 }
                 if let Some(operation) = self.jobs[i].cache {
                     match self
@@ -30,7 +30,7 @@ impl<'id, 'port> Owner<'id, 'port> {
                         Ok(namecache::Cancellation::Draining) => {}
                         Ok(_) => {
                             self.jobs[i].cache = None;
-                            self.core.native_done(job, false, false)?;
+                            self.core.cache_failed(job)?;
                         }
                         Err(error) => {
                             // Unknown cancellation cannot drop an original suffix.
@@ -95,7 +95,8 @@ impl<'id, 'port> Owner<'id, 'port> {
             }
         }
         let public_ready = self.jobs.iter().filter(|r| r.public).count() < self.limits.publications;
-        let cache_ready = !self.cache_blocked && self.cache.is_some();
+        let cache_ready =
+            self.cache_connection != cache::Connection::Unavailable && self.cache.is_some();
         let Some(work) = self.core.next_work_ready(now, public_ready, cache_ready)? else {
             return Ok(None);
         };

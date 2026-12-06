@@ -5,8 +5,12 @@ use std::{
     mem::{align_of, size_of},
     net::IpAddr,
     panic::{AssertUnwindSafe, catch_unwind},
-    ptr,
+    ptr::{self, NonNull},
 };
+
+#[cfg(test)]
+mod tests;
+
 const TRYAGAIN: c_int = -2;
 const UNAVAIL: c_int = -1;
 const NOTFOUND: c_int = 0;
@@ -36,19 +40,38 @@ fn family(profile: Profile, af: c_int) -> Option<Family> {
         _ => None,
     }
 }
-unsafe fn status(
-    status: c_int,
+struct Reply {
+    code: c_int,
     errno: c_int,
     herr: c_int,
+}
+impl Reply {
+    const INVALID: Self = Self::new(UNAVAIL, libc::EINVAL, NO_RECOVERY);
+    const TOO_SMALL: Self = Self::new(TRYAGAIN, libc::ERANGE, NO_RECOVERY);
+
+    const fn new(code: c_int, errno: c_int, herr: c_int) -> Self {
+        Self { code, errno, herr }
+    }
+}
+unsafe fn respond(
     errnop: *mut c_int,
     h_errnop: *mut c_int,
+    operation: impl FnOnce() -> Reply,
 ) -> c_int {
-    // SAFETY: exported ABI validates these writable, aligned scalar pointers.
-    unsafe {
-        ptr::write(errnop, errno);
-        ptr::write(h_errnop, herr);
+    if errnop.is_null() || h_errnop.is_null() {
+        return UNAVAIL;
     }
-    status
+    let reply = catch_unwind(AssertUnwindSafe(operation)).unwrap_or(Reply::new(
+        UNAVAIL,
+        libc::EIO,
+        NO_RECOVERY,
+    ));
+    // SAFETY: nonnull scalar outputs are writable and disjoint by the ABI contract.
+    unsafe {
+        ptr::write(errnop, reply.errno);
+        ptr::write(h_errnop, reply.herr);
+    }
+    reply.code
 }
 fn errno(completion: &Completion) -> c_int {
     match completion.report.error.as_ref() {
@@ -56,8 +79,8 @@ fn errno(completion: &Completion) -> c_int {
         Some(
             Error::Deadline
             | Error::Lookup(
-                gnunet_gns_host::tld::Cause::NativeDeadline
-                | gnunet_gns_host::tld::Cause::LogicalDeadline,
+                gnunet_gns_api_host::lookup::Cause::NativeDeadline
+                | gnunet_gns_api_host::lookup::Cause::LogicalDeadline,
             ),
         ) => libc::ETIMEDOUT,
         Some(Error::Privileged) => libc::ENOENT,
@@ -129,174 +152,150 @@ fn layout(
         })
     }
 }
-unsafe fn pack(
-    result: *mut hostent,
-    buffer: *mut c_char,
-    name: &[u8],
-    addresses: &[IpAddr],
-    family: Family,
-    positions: Layout,
-) {
-    let width = match family {
-        Family::V4 => 4,
-        Family::V6 => 16,
-    };
-    // SAFETY: layout preflight proves each offset/size fits the caller's
-    // disjoint writable buffer; absolute-address alignment covers pointer slots.
-    unsafe {
-        let aliases = buffer.add(positions.alias).cast::<*mut c_char>();
-        ptr::write(aliases, ptr::null_mut());
-        let original_name = buffer.add(positions.name);
-        ptr::copy_nonoverlapping(name.as_ptr(), original_name.cast::<u8>(), name.len());
-        ptr::write(original_name.add(name.len()), 0);
-        let pointers = buffer.add(positions.pointers).cast::<*mut c_char>();
-        for (index, address) in addresses.iter().enumerate() {
-            let address_at = buffer.add(positions.addresses + index * width);
-            match address {
-                IpAddr::V4(v) => {
-                    ptr::copy_nonoverlapping(v.octets().as_ptr(), address_at.cast::<u8>(), 4)
-                }
-                IpAddr::V6(v) => {
-                    ptr::copy_nonoverlapping(v.octets().as_ptr(), address_at.cast::<u8>(), 16)
-                }
-            }
-            ptr::write(pointers.add(index), address_at);
-        }
-        ptr::write(pointers.add(addresses.len()), ptr::null_mut());
-        ptr::write(
-            result,
-            hostent {
-                h_name: original_name,
-                h_aliases: aliases,
-                h_addrtype: match family {
-                    Family::V4 => libc::AF_INET,
-                    Family::V6 => libc::AF_INET6,
-                },
-                h_length: width as c_int,
-                h_addr_list: pointers,
-            },
-        );
-    }
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the caller's GNU NSS name2 ABI pointers and lengths explicit alongside the selected module profile"
-)]
-unsafe fn forward(
-    profile: Profile,
+struct RawLookup {
     name: *const c_char,
     af: c_int,
     result: *mut hostent,
     buffer: *mut c_char,
     buflen: size_t,
-    errnop: *mut c_int,
-    h_errnop: *mut c_int,
-) -> c_int {
-    if errnop.is_null() || h_errnop.is_null() {
-        return UNAVAIL;
-    }
-    // SAFETY: all remaining scalar writes use caller-supplied writable pointers.
-    unsafe {
-        if name.is_null() || result.is_null() {
-            return status(UNAVAIL, libc::EINVAL, NO_RECOVERY, errnop, h_errnop);
+}
+impl RawLookup {
+    // The export's safety contract governs all nonnull pointers and buffer length.
+    unsafe fn prepare(&mut self, profile: Profile) -> Result<Request<'_>, Reply> {
+        if self.name.is_null() {
+            return Err(Reply::INVALID);
         }
-        let Some(family) = family(profile, af) else {
-            return status(UNAVAIL, libc::EINVAL, NO_RECOVERY, errnop, h_errnop);
-        };
+        let result = NonNull::new(self.result).ok_or(Reply::INVALID)?;
+        let family = family(profile, self.af).ok_or(Reply::INVALID)?;
+        let limits = Limits::default();
         let mut length = 0;
-        while length <= 1024 {
-            // The C ABI requires an actual NUL-terminated name allocation.
-            if ptr::read(name.add(length)) == 0 {
-                break;
+        // SAFETY: the name is NUL terminated. Stop at the first NUL or the
+        // configured bound without reading past the allocation.
+        let name = unsafe {
+            while length <= limits.name_bytes && self.name.add(length).read() != 0 {
+                length += 1;
             }
-            length += 1;
-        }
-        if length == 0 || length > 1024 {
-            return status(UNAVAIL, libc::EINVAL, NO_RECOVERY, errnop, h_errnop);
-        }
-        let name = std::slice::from_raw_parts(name.cast::<u8>(), length);
-        if buffer.is_null() || layout(buffer as usize, buflen, length, 0, 0).is_none() {
-            return status(TRYAGAIN, libc::ERANGE, NO_RECOVERY, errnop, h_errnop);
-        }
-        let completion = crate::lookup(name, family, Limits::default());
+            if length == 0 || length > limits.name_bytes {
+                return Err(Reply::INVALID);
+            }
+            std::slice::from_raw_parts(self.name.cast::<u8>(), length)
+        };
+        let buffer = NonNull::new(self.buffer).ok_or(Reply::TOO_SMALL)?;
+        layout(buffer.addr().get(), self.buflen, length, 0, 0).ok_or(Reply::TOO_SMALL)?;
+        Ok(Request {
+            name,
+            family,
+            limits,
+            result,
+            buffer,
+            buflen: self.buflen,
+        })
+    }
+}
+struct Request<'call> {
+    name: &'call [u8],
+    family: Family,
+    limits: Limits,
+    result: NonNull<hostent>,
+    buffer: NonNull<c_char>,
+    buflen: size_t,
+}
+impl Request<'_> {
+    fn resolve(self) -> Reply {
+        let completion = crate::lookup(self.name, self.family, self.limits);
         if completion.report.failed() {
             let e = errno(&completion);
-            return status(
-                if matches!(completion.report.error, Some(Error::Busy)) {
-                    TRYAGAIN
-                } else {
-                    UNAVAIL
-                },
-                e,
-                if e == libc::EAGAIN {
-                    TRY_AGAIN
-                } else {
-                    NO_RECOVERY
-                },
-                errnop,
-                h_errnop,
-            );
+            let code = if matches!(completion.report.error, Some(Error::Busy)) {
+                TRYAGAIN
+            } else {
+                UNAVAIL
+            };
+            let herr = if e == libc::EAGAIN {
+                TRY_AGAIN
+            } else {
+                NO_RECOVERY
+            };
+            return Reply::new(code, e, herr);
         }
         match &completion.outcome {
-            Outcome::Addresses(addresses) => {
-                if addresses.is_empty()
-                    || addresses.iter().any(|address| {
-                        !matches!(
-                            (family, address),
-                            (Family::V4, IpAddr::V4(_)) | (Family::V6, IpAddr::V6(_))
-                        )
-                    })
-                {
-                    return status(UNAVAIL, libc::EPROTO, NO_RECOVERY, errnop, h_errnop);
-                }
-                let width = match family {
-                    Family::V4 => 4,
-                    Family::V6 => 16,
-                };
-                let Some(positions) =
-                    layout(buffer as usize, buflen, length, addresses.len(), width)
-                else {
-                    return status(TRYAGAIN, libc::ERANGE, NO_RECOVERY, errnop, h_errnop);
-                };
-                pack(result, buffer, name, addresses, family, positions);
-                status(SUCCESS, 0, 0, errnop, h_errnop)
-            }
-            Outcome::NoData => status(NOTFOUND, 0, NO_DATA, errnop, h_errnop),
-            Outcome::NotGns => status(UNAVAIL, libc::ENOENT, NO_RECOVERY, errnop, h_errnop),
-            Outcome::Unavailable => {
-                status(UNAVAIL, errno(&completion), NO_RECOVERY, errnop, h_errnop)
-            }
+            Outcome::Addresses(addresses) => self.publish(addresses),
+            Outcome::NoData => Reply::new(NOTFOUND, 0, NO_DATA),
+            Outcome::NotGns => Reply::new(UNAVAIL, libc::ENOENT, NO_RECOVERY),
+            Outcome::Unavailable => Reply::new(UNAVAIL, errno(&completion), NO_RECOVERY),
         }
     }
+
+    fn publish(self, addresses: &[IpAddr]) -> Reply {
+        if addresses.is_empty()
+            || addresses.iter().any(|address| {
+                !matches!(
+                    (self.family, address),
+                    (Family::V4, IpAddr::V4(_)) | (Family::V6, IpAddr::V6(_))
+                )
+            })
+        {
+            return Reply::new(UNAVAIL, libc::EPROTO, NO_RECOVERY);
+        }
+        let (af, width) = match self.family {
+            Family::V4 => (libc::AF_INET, size_of::<libc::in_addr>()),
+            Family::V6 => (libc::AF_INET6, size_of::<libc::in6_addr>()),
+        };
+        let Some(positions) = layout(
+            self.buffer.addr().get(),
+            self.buflen,
+            self.name.len(),
+            addresses.len(),
+            width,
+        ) else {
+            return Reply::TOO_SMALL;
+        };
+        let buffer = self.buffer.as_ptr();
+        // SAFETY: preflight proves every range fits and aligns. The caller's
+        // buffer is disjoint from name/result and each address has the selected width.
+        unsafe {
+            let aliases = buffer.add(positions.alias).cast::<*mut c_char>();
+            aliases.write(ptr::null_mut());
+            let name = buffer.add(positions.name);
+            ptr::copy_nonoverlapping(self.name.as_ptr(), name.cast::<u8>(), self.name.len());
+            name.add(self.name.len()).write(0);
+            let pointers = buffer.add(positions.pointers).cast::<*mut c_char>();
+            for (index, address) in addresses.iter().enumerate() {
+                let address_at = buffer.add(positions.addresses + index * width);
+                match address {
+                    IpAddr::V4(v) => address_at
+                        .cast::<[u8; size_of::<libc::in_addr>()]>()
+                        .write(v.octets()),
+                    IpAddr::V6(v) => address_at
+                        .cast::<[u8; size_of::<libc::in6_addr>()]>()
+                        .write(v.octets()),
+                }
+                pointers.add(index).write(address_at);
+            }
+            pointers.add(addresses.len()).write(ptr::null_mut());
+            self.result.as_ptr().write(hostent {
+                h_name: name,
+                h_aliases: aliases,
+                h_addrtype: af,
+                h_length: width as c_int,
+                h_addr_list: pointers,
+            });
+        }
+        Reply::new(SUCCESS, 0, 0)
+    }
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The unwind boundary forwards the exact caller-owned GNU NSS arguments without rebuilding an output owner"
-)]
 unsafe fn boundary(
     profile: Profile,
-    name: *const c_char,
-    af: c_int,
-    result: *mut hostent,
-    buffer: *mut c_char,
-    buflen: size_t,
+    mut call: RawLookup,
     errnop: *mut c_int,
     h_errnop: *mut c_int,
 ) -> c_int {
-    // SAFETY: every exported hook has the same documented GNU NSS contract.
-    let result = catch_unwind(AssertUnwindSafe(|| unsafe {
-        forward(profile, name, af, result, buffer, buflen, errnop, h_errnop)
-    }));
-    match result {
-        Ok(v) => v,
-        Err(_payload) => {
-            if errnop.is_null() || h_errnop.is_null() {
-                UNAVAIL
-            } else {
-                // SAFETY: nonnull original scalar output pointers satisfy ABI contract.
-                unsafe { status(UNAVAIL, libc::EIO, NO_RECOVERY, errnop, h_errnop) }
-            }
-        }
+    // SAFETY: the exported hook supplies writable outputs, a C string and a
+    // buffer adhering to the documented ABI contract.
+    unsafe {
+        respond(errnop, h_errnop, || match call.prepare(profile) {
+            Ok(request) => request.resolve(),
+            Err(reply) => reply,
+        })
     }
 }
 macro_rules! exports {
@@ -304,9 +303,10 @@ macro_rules! exports {
         /// GNU NSS forward host-address lookup with the profile's default family.
         ///
         /// # Safety
-        /// The name is a valid NUL-terminated C string. Output pointers are
-        /// aligned, writable and mutually disjoint. Buffer denotes buflen bytes
-        /// disjoint from name/result/scalars. No pointer may be concurrently used.
+        /// If nonnull, name is a valid NUL-terminated C string; output pointers
+        /// are aligned, writable and mutually disjoint. A nonnull buffer denotes
+        /// buflen writable bytes disjoint from name and the other outputs. No
+        /// pointer may be concurrently used.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(
             name: *const c_char,
@@ -320,11 +320,13 @@ macro_rules! exports {
             unsafe {
                 boundary(
                     $profile,
-                    name,
-                    libc::AF_UNSPEC,
-                    result,
-                    buffer,
-                    buflen,
+                    RawLookup {
+                        name,
+                        af: libc::AF_UNSPEC,
+                        result,
+                        buffer,
+                        buflen,
+                    },
                     errnop,
                     h_errnop,
                 )
@@ -333,9 +335,10 @@ macro_rules! exports {
         /// GNU NSS forward host-address lookup for an explicit native family.
         ///
         /// # Safety
-        /// The name is a valid NUL-terminated C string. Output pointers are
-        /// aligned, writable and mutually disjoint. Buffer denotes buflen bytes
-        /// disjoint from name/result/scalars. No pointer may be concurrently used.
+        /// If nonnull, name is a valid NUL-terminated C string; output pointers
+        /// are aligned, writable and mutually disjoint. A nonnull buffer denotes
+        /// buflen writable bytes disjoint from name and the other outputs. No
+        /// pointer may be concurrently used.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name2(
             name: *const c_char,
@@ -347,7 +350,20 @@ macro_rules! exports {
             h_errnop: *mut c_int,
         ) -> c_int {
             // SAFETY: this hook forwards its complete unchanged GNU ABI contract.
-            unsafe { boundary($profile, name, af, result, buffer, buflen, errnop, h_errnop) }
+            unsafe {
+                boundary(
+                    $profile,
+                    RawLookup {
+                        name,
+                        af,
+                        result,
+                        buffer,
+                        buflen,
+                    },
+                    errnop,
+                    h_errnop,
+                )
+            }
         }
         /// GNU NSS reverse lookup, explicitly unavailable like the official module.
         ///
@@ -365,11 +381,8 @@ macro_rules! exports {
             errnop: *mut c_int,
             h_errnop: *mut c_int,
         ) -> c_int {
-            if errnop.is_null() || h_errnop.is_null() {
-                return UNAVAIL;
-            }
-            // SAFETY: only the two actual scalar output pointers are written.
-            unsafe { status(UNAVAIL, libc::EINVAL, NO_RECOVERY, errnop, h_errnop) }
+            // SAFETY: the two scalar pointers are the only outputs touched.
+            unsafe { respond(errnop, h_errnop, || Reply::INVALID) }
         }
     };
 }

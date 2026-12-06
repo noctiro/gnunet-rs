@@ -26,12 +26,12 @@ impl Drop for SocketPath {
         let _removed = std::fs::remove_file(&self.0);
     }
 }
-fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
+fn serve(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     // Bind never removes or reuses an existing path. The harness owns this path.
     let listener = UnixListener::bind(path)?;
     let _path = SocketPath(path.to_owned());
-    println!("READY");
-    io::stdout().flush()?;
+    writeln!(output, "READY")?;
+    output.flush()?;
     let (mut stream, _) = listener.accept()?;
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
     stream.set_write_timeout(Some(Duration::from_secs(8)))?;
@@ -75,9 +75,10 @@ fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
     }
     let len = Response::Disconnected(PEER).encode(&mut buffer)?;
     stream.write_all(&buffer[..len])?;
-    println!(
+    writeln!(
+        output,
         "{{\"start\":1,\"send\":1,\"recv_ok\":1,\"connect\":1,\"send_ok\":1,\"recv\":1,\"disconnect\":1}}"
-    );
+    )?;
     Ok(())
 }
 fn write_send<const P: usize, const S: usize, const R: usize>(
@@ -100,7 +101,7 @@ fn write_send<const P: usize, const S: usize, const R: usize>(
     }
     Ok(())
 }
-fn probe(path: &Path) -> Result<(), Box<dyn Error>> {
+fn probe(path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let until = Instant::now() + Duration::from_secs(15);
@@ -147,15 +148,16 @@ fn probe(path: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     owner.connection_lost(epoch)?;
-    println!(
+    writeln!(
+        output,
         "{{\"connected\":{connected},\"sent\":{sent},\"received\":{received},\"send_credits\":{credits}}}"
-    );
+    )?;
     Ok(())
 }
-pub(super) fn run(mode: &str, path: &Path) -> Result<(), Box<dyn Error>> {
+pub(super) fn run(mode: &str, path: &Path, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     match mode {
-        "serve" => serve(path),
-        "probe" => probe(path),
+        "serve" => serve(path, output),
+        "probe" => probe(path, output),
         _ => Err("unknown TRANSPORT observer command".into()),
     }
 }

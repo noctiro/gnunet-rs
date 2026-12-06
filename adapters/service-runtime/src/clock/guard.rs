@@ -81,9 +81,10 @@ impl DeadlineGuard {
             return;
         }
         self.bounds = bounds;
-        if let Some(alarm) = &mut self.alarm {
-            let at = alarm.deadline().min(bounds.hard());
-            alarm.as_mut().reset(at);
+        if let Some(alarm) = &mut self.alarm
+            && bounds.hard() < alarm.deadline()
+        {
+            alarm.as_mut().reset(bounds.hard());
         }
         if let Some(waker) = &self.waker {
             waker.wake_by_ref();
@@ -97,14 +98,13 @@ impl DeadlineGuard {
         self.bounds.check(self.clock.as_ref())
     }
     fn poll_alarm(&mut self, cx: &mut Context<'_>, at: Instant) -> bool {
-        if let Some(alarm) = &mut self.alarm {
+        let alarm = self
+            .alarm
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        if alarm.deadline() != at {
             alarm.as_mut().reset(at);
-        } else {
-            self.alarm = Some(Box::pin(tokio::time::sleep_until(at)));
         }
-        self.alarm
-            .as_mut()
-            .is_some_and(|alarm| alarm.as_mut().poll(cx).is_ready())
+        alarm.as_mut().poll(cx).is_ready()
     }
     /// Stabilize canonical time while retaining the independent native deadline.
     /// A successful sample cannot authorize effects after later waits or callbacks.
@@ -120,9 +120,18 @@ impl DeadlineGuard {
             self.waker = Some(cx.waker().clone());
         }
         self.bounds.check_native()?;
-        if self.poll_alarm(cx, self.bounds.hard()) {
+        let hard = self.bounds.hard();
+        // A live earlier alarm already bounds the wait. If it has fired, the
+        // native deadline must be registered before a source can defer progress.
+        let armed = self
+            .alarm
+            .as_ref()
+            .filter(|alarm| !alarm.is_elapsed())
+            .map_or(hard, |alarm| alarm.deadline().min(hard));
+        if self.poll_alarm(cx, armed) && (armed == hard || self.poll_alarm(cx, hard)) {
             return Poll::Ready(Err(BoundsError::Deadline));
         }
+        self.bounds.check_native()?;
         match self.subscription.poll_changed(cx, self.revision) {
             Poll::Ready(Err(error)) => return Poll::Ready(Err(BoundsError::Clock(error))),
             Poll::Ready(Ok(sample)) => self.revision = sample.revision,

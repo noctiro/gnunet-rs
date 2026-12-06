@@ -99,6 +99,9 @@ impl OwnedTun {
     pub fn epoch(&self) -> Epoch {
         self.epoch.clone()
     }
+    pub(crate) fn epoch_ref(&self) -> &Epoch {
+        &self.epoch
+    }
     pub(crate) fn session(&self) -> &Session {
         &self.session
     }

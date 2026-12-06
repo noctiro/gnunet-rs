@@ -1,29 +1,9 @@
 //! Actual private checkpoint files; native TUN qualification is not exercised.
 use super::frame::{BYTES, FILE_BYTES};
 use super::*;
-use gnunet_native::filesystem::{Directory, FileIdentity};
-use std::{fs, path::PathBuf};
-struct Private(PathBuf);
-impl Private {
-    fn new() -> io::Result<Self> {
-        let mut random = [0; 16];
-        gnunet_native::entropy::fill(&mut random)?;
-        let nonce = u128::from_le_bytes(random);
-        let path =
-            std::env::temp_dir().join(format!("gn-tun-journal-{}-{nonce:x}", std::process::id()));
-        let parent = Directory::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        parent.create_private_directory(path.file_name().ok_or(io::ErrorKind::InvalidInput)?)?;
-        Ok(Self(path))
-    }
-    fn path(&self) -> PathBuf {
-        self.0.join("checkpoint")
-    }
-}
-impl Drop for Private {
-    fn drop(&mut self) {
-        let _cleanup = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::recovery::test_fixture::PrivateCheckpoint as Private;
+use gnunet_native::filesystem::FileIdentity;
+use std::fs;
 fn check(value: bool) -> io::Result<()> {
     if value {
         Ok(())
@@ -77,7 +57,10 @@ fn copied_identical_image_cannot_replace_the_live_original() -> io::Result<()> {
     let private = Private::new()?;
     let mut journal = Journal::open(&private.path())?;
     let original = fs::read(private.path())?;
-    fs::rename(private.path(), private.0.join("retained-original"))?;
+    fs::rename(
+        private.path(),
+        private.directory().join("retained-original"),
+    )?;
     fs::write(private.path(), &original)?;
     check(journal.begin(None).is_err())?;
     check(fs::read(private.path())? == original)

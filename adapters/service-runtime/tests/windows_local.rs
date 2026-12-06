@@ -1,9 +1,5 @@
 //! Real Windows AF_UNIX readiness, original connection ownership and admission limits.
 #![cfg(windows)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native fixtures assert independent byte/lifetime properties while setup and cleanup errors remain fallible"
-)]
 use gnunet_service_runtime::{
     Activation, BoundListeners, LocalListenerAccess,
     accepted::{AcceptError, SocketEvent},

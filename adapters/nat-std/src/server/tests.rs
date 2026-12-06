@@ -1,9 +1,13 @@
 use super::*;
+use gnunet_config::Configuration;
 use std::net::Ipv4Addr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+
+#[cfg(feature = "providers")]
+mod discovery;
 
 fn run(test: impl Future<Output = Result<(), Failure>>) -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread()
@@ -31,11 +35,71 @@ async fn read_proposal(client: &mut TcpStream) -> Result<Configuration, Failure>
     Ok(config)
 }
 
+fn append_request(frames: &mut Vec<u8>, configuration: &[u8]) -> Result<(), Failure> {
+    let request = nat_auto::Request { configuration };
+    let start = frames.len();
+    frames.resize(start + request.encoded_len()?, 0);
+    request.encode(&mut frames[start..])?;
+    Ok(())
+}
+
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert loopback service behavior"
-)]
+fn auto_serves_a_new_client_while_an_existing_pipeline_is_busy() -> Result<(), Failure> {
+    run(async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listeners = [Listener::Tcp(&listener)];
+        let mut server = Server::new_auto(
+            Arc::new(ProjectData::default()),
+            Limits {
+                io_slice_bytes: 7,
+                ..Limits::default()
+            },
+            Ports {
+                options: ServiceOptions::default(),
+                unix: UnixAccess::default(),
+            },
+        )?;
+        let mut busy = TcpStream::connect(listener.local_addr()?).await?;
+        let mut pipeline = Vec::new();
+        let backlog = 16;
+        for _ in 0..backlog {
+            append_request(&mut pipeline, b"[nat]\nENABLE_UPNP = YES\n")?;
+        }
+        busy.write_all(&pipeline).await?;
+        while server.report().written == 0 {
+            server.drive(&listeners, None, |_| {}).await?;
+        }
+
+        let mut newcomer = TcpStream::connect(listener.local_addr()?).await?;
+        let mut request = Vec::new();
+        append_request(&mut request, b"[nat]\nENABLE_UPNP = NO\n")?;
+        newcomer.write_all(&request).await?;
+        let mut new_source = None;
+        let mut new_reply = false;
+        while !new_reply {
+            server
+                .drive(&listeners, None, |event| match event {
+                    Event::Accepted(source) => new_source = Some(source),
+                    Event::Written { source, .. } => new_reply = Some(source) == new_source,
+                    _ => {}
+                })
+                .await?;
+        }
+        assert!(
+            server.report().written <= backlog,
+            "busy client drained before new client received its reply"
+        );
+        assert_eq!(
+            read_proposal(&mut newcomer)
+                .await?
+                .get(b"nat", b"ENABLE_UPNP"),
+            Some(b"YES".as_slice())
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn auto_writes_each_pipeline_reply_before_dispatching_the_next_request() -> Result<(), Failure> {
     run(async {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -58,10 +122,7 @@ fn auto_writes_each_pipeline_reply_before_dispatching_the_next_request() -> Resu
             b"[nat]\nENABLE_UPNP = NO\n".as_slice(),
             b"[nat]\nENABLE_UPNP = YES\n",
         ] {
-            let request = nat_auto::Request { configuration };
-            let start = pipeline.len();
-            pipeline.resize(start + request.encoded_len()?, 0);
-            request.encode(&mut pipeline[start..])?;
+            append_request(&mut pipeline, configuration)?;
         }
         client.write_all(&pipeline).await?;
 
@@ -150,68 +211,81 @@ fn auto_writes_each_pipeline_reply_before_dispatching_the_next_request() -> Resu
     })
 }
 
-#[cfg(feature = "service")]
+#[cfg(feature = "challenge")]
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert loopback service behavior"
-)]
-fn test_challenge_survives_its_one_shot_request_connection() -> Result<(), Failure> {
-    use gnunet_resolver_broker::LiveConfiguration;
-    use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
+fn admitted_challenges_survive_request_close_and_drain_on_stop() -> Result<(), Failure> {
+    use gnunet_service_runtime::clock::SystemClock;
     use tokio::net::UdpSocket;
 
     run(async {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let listeners = [Listener::Tcp(&listener)];
-        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let config = Configuration::default();
-        let discovery = Settings::read_embedded(&config, None)?;
-        let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
-        let (context, _driver) = gnunet_resolver_broker::broker::<8, 256>(
-            LiveConfiguration::new(config.duplicate()?),
-            gnunet_resolver_broker::Limits {
-                max_frame_bytes: 65535,
-                io_chunk_bytes: 4096,
-                max_queued_frames: 8,
-            },
-            gnunet_resolver_broker::native_profile()?,
-            clock,
-        )?;
-        let mut server = Server::new_managed(
-            config,
-            discovery,
-            state::Limits::default(),
-            Limits::default(),
-            Ports {
-                options: ServiceOptions::default(),
-                unix: UnixAccess::default(),
-            },
-            ProviderPorts {
-                resolver: context.resolution_context(),
-                changes: NetworkChanges::default(),
-                socket_policy: SocketPolicy::default(),
-            },
-            ProviderMode::Test,
-        )?;
-        let mut client = TcpStream::connect(listener.local_addr()?).await?;
-        let request = nat::TestRequest {
-            destination: Ipv4Addr::LOCALHOST.octets(),
-            port: receiver.local_addr()?.port(),
-            data: [0x81, 0x24],
-            is_tcp: 0,
-        };
-        let mut bytes = [0; nat::TestRequest::LEN];
-        request.encode(&mut bytes)?;
-        client.write_all(&bytes).await?;
-        while server.report().closed == 0 || server.report().pending != 0 {
-            server.drive(&listeners, None, |_| {}).await?;
+        for is_tcp in [false, true] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let listeners = [Listener::Tcp(&listener)];
+            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let mut server = Server::new_test(
+                challenge::Settings::new(4, Duration::from_secs(5), None)?,
+                Arc::new(SystemClock),
+                SocketPolicy::default(),
+                Limits::default(),
+                Ports {
+                    options: ServiceOptions::default(),
+                    unix: UnixAccess::default(),
+                },
+            )?;
+            let mut client = TcpStream::connect(listener.local_addr()?).await?;
+            let request = nat::TestRequest {
+                destination: Ipv4Addr::LOCALHOST.octets(),
+                port: if is_tcp {
+                    tcp.local_addr()?
+                } else {
+                    udp.local_addr()?
+                }
+                .port(),
+                data: [0x81, 0x24],
+                is_tcp: i32::from(is_tcp),
+            };
+            let mut bytes = [0; nat::TestRequest::LEN];
+            request.encode(&mut bytes)?;
+            client.write_all(&bytes).await?;
+            let source = loop {
+                server.drive(&listeners, None, |_| {}).await?;
+                if let Some(source) = server.peers.iter().find_map(|(_, peer)| {
+                    matches!(peer.session, Session::TestAdmitted).then_some(peer.source)
+                }) {
+                    break source;
+                }
+            };
+            server.close(source, &mut |_| {})?;
+            assert_eq!(client.read(&mut [0]).await?, 0);
+            assert_eq!(server.report().pending, 1);
+
+            server.request_shutdown(ShutdownMode::Soft);
+            let mut sent = None;
+            while server
+                .drive(&listeners, None, |event| {
+                    if let Event::Challenge(challenge::Event::Written { source }) = event {
+                        sent = Some(source);
+                    }
+                })
+                .await?
+                != Progress::Stopped
+            {}
+            assert_eq!(sent, Some(source));
+            assert_eq!(server.report().pending, 0);
+            assert_eq!(server.report().written, 0);
+
+            let mut response = [0; 3];
+            let size = if is_tcp {
+                let (mut connection, _) = tcp.accept().await?;
+                connection.read_exact(&mut response[..2]).await?;
+                assert_eq!(connection.read(&mut response[2..]).await?, 0);
+                2
+            } else {
+                udp.recv_from(&mut response).await?.0
+            };
+            assert_eq!(&response[..size], &request.data);
         }
-        assert_eq!(client.read(&mut [0]).await?, 0);
-        let mut response = [0; 3];
-        let (size, _) = receiver.recv_from(&mut response).await?;
-        assert_eq!(&response[..size], &request.data);
-        assert_eq!(server.report().written, 0);
         Ok(())
     })
 }

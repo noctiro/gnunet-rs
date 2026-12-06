@@ -142,10 +142,6 @@ mod tests {
     use windows_sys::Win32::Globalization::CAL_JAPAN;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check native Japanese names against historical era IDs independently of NLS enumeration order"
-    )]
     fn historical_japanese_names_select_the_original_era() -> io::Result<()> {
         let name = nls::resolve_name(&"ja-JP".encode_utf16().collect::<Vec<_>>())?;
         let japanese = Conversion::load(CAL_JAPAN)?;

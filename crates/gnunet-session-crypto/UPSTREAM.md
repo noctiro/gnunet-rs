@@ -12,10 +12,10 @@ reference build. Its local fixtures use no DNS or network.
 | `src/lib/util/crypto_hpke.c`: labeled KEM0x0020, conversions, DeriveKeyPair, public codecs | `exchange.rs` |
 | `src/lib/util/crypto_hkdf.c` | `kdf.rs` standard SHA256 PRK/expand |
 | `src/lib/util/crypto_hash.c` | `transcript.rs` / erased SHA2 HMAC orchestration |
-| `src/lib/util/crypto_symmetric.c`: detached XChaCha AEAD | `aead.rs` |
-| `src/service/core/gnunet-service-core_kx.c`: derive_* and record protection | `session.rs` CAKE |
-| `src/service/transport/gnunet-communicator-tcp.c`: setup_cipher | persistent TCP material/stream |
-| `src/service/transport/gnunet-communicator-udp.c`: derive_key/IV/KID/CMAC | UDP KDF only |
+| `src/lib/util/crypto_symmetric.c`: detached XChaCha AEAD | [ChaCha implementations](src/aead/chacha.rs) |
+| `src/service/core/gnunet-service-core_kx.c`: derive_* and record protection | [CAKE secrets](src/session/cake.rs) and [records](src/session/record.rs) |
+| `src/service/transport/gnunet-communicator-tcp.c`: setup_cipher | [TCP material and stream](src/session/tcp.rs) |
+| `src/service/transport/gnunet-communicator-udp.c`: derive_key/IV/KID/CMAC | [UDP KDF](src/session/udp.rs) |
 
 ## Exchange and conversion
 

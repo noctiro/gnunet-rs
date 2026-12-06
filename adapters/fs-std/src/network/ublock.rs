@@ -8,7 +8,7 @@ use super::{
     BlockOptions, Error as TransferError, TimeLimit,
     publish::{accepted_put, execute, refused},
 };
-use crate::{Buffers, Control};
+use crate::{Buffers, Control, namespace::Publication};
 use gnunet_crypto::gns::EdkeySecret;
 use gnunet_datastore_host::Client;
 use gnunet_fs::{
@@ -341,18 +341,11 @@ impl Buffers {
     /// Publish one caller-owned namespace identifier and exact optional update
     /// label through one actual type9 PUT. This does not create or persist an
     /// update graph, rotate the namespace key, or recursively publish children.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep namespace key, label, update, URI, metadata and actual store policy explicit"
-    )]
     pub async fn store_namespace<'id>(
         &mut self,
         store: Client<'id, '_>,
         secret: &EdkeySecret,
-        label: &[u8],
-        update: &[u8],
-        uri: Uri<'_>,
-        metadata: Option<&metadata::Plan<'_>>,
+        publication: Publication<'_>,
         options: UblockOptions,
         control: impl FnMut(UblockProgress) -> Control,
     ) -> Result<PublishedUblocks, Box<UblockFailure>> {
@@ -360,11 +353,11 @@ impl Buffers {
             store,
             Labels::Namespace {
                 secret,
-                label,
-                update,
+                label: publication.identifier,
+                update: publication.update,
             },
-            uri,
-            metadata,
+            publication.uri,
+            publication.metadata,
             options,
             control,
         )

@@ -1,7 +1,7 @@
 //! A communicator owned by the caller's reactor and shutdown future.
 use crate::{
-    Event, Fault, Limits, Progress, Runtime, Sources, credentials::Tls, frame_pool::FramePool,
-    tls::Profile,
+    Bindings, Event, Fault, Limits, Profile, Progress, Runtime, Sources, bindings::BindPlan,
+    credentials::Tls, frame_pool::FramePool,
 };
 use gnunet_service_runtime::network_change::NetworkChanges;
 use std::{
@@ -19,8 +19,8 @@ pub use crate::configured::Configured;
 pub struct Settings {
     /// TRANSPORT, PILS and optional NAT selectors, all on the same caller clock.
     pub sources: Sources,
-    /// Actual numeric UDP bind. A zero port uses an ephemeral port.
-    pub bind: SocketAddr,
+    /// Required numeric UDP binds. A zero port uses an ephemeral port.
+    pub bind: Bindings,
     /// Configured TLS authority, which selects the raw QUIC or HTTP/3 profile.
     pub tls: Tls,
     /// Bounded runtime and per-connection resources.
@@ -29,7 +29,7 @@ pub struct Settings {
     pub frame_pool_bytes: usize,
     /// Paced hints for the original native interface classification scanner.
     pub network_changes: NetworkChanges,
-    /// Preparation of the original QUIC/HTTP3 UDP socket before bind/send.
+    /// Preparation of each original QUIC/HTTP3 UDP socket before bind/send.
     pub socket_policy: gnunet_service_runtime::network::SocketPolicy,
 }
 
@@ -39,8 +39,8 @@ pub struct Ready {
     pub profile: Profile,
     /// Verified local peer from the original PILS source.
     pub peer: [u8; 32],
-    /// Actual bound UDP endpoint.
-    pub address: SocketAddr,
+    /// All actual bound UDP endpoints.
+    pub addresses: Vec<SocketAddr>,
 }
 
 /// An original communicator or host cause.
@@ -135,7 +135,7 @@ pub async fn serve(
             network_changes: settings.network_changes,
             socket_policy: settings.socket_policy,
         },
-        || Ok((settings.sources, settings.bind, settings.tls)),
+        || Ok((settings.sources, settings.bind.into(), settings.tls)),
         on_ready,
         stop,
         observe,
@@ -143,14 +143,13 @@ pub async fn serve(
     .await
 }
 
-/// Drive the official configured profile. The caller supplies the same native
-/// service selectors and clock through Sources. If using NAT, pass the
-/// configured advertisement bound and the profile's section to its selector.
+/// Drive the configured profile with caller-owned service selectors and clock.
+/// The runtime applies the configured NAT address limit and native IPC profile.
 /// Credential and listener I/O begins only after the stop check.
 #[cfg(feature = "embedded-config")]
 pub async fn serve_configured(
     configured: Configured,
-    sources: Sources,
+    sources: Sources<gnunet_client_host::EndpointSource>,
     network_changes: NetworkChanges,
     socket_policy: gnunet_service_runtime::network::SocketPolicy,
     on_ready: impl FnOnce(Ready) -> io::Result<()>,
@@ -159,16 +158,16 @@ pub async fn serve_configured(
 ) -> Result<(), Box<dyn std::error::Error>> {
     serve_owned(
         Launch {
-            profile: configured.profile,
+            profile: configured.profile(),
             limits: configured.limits,
             frame_pool_bytes: configured.frame_pool_bytes,
             network_changes,
             socket_policy,
         },
         || {
-            let bind = configured.bind.socket()?;
+            let sources = configured.native_sources(sources)?;
             let (tls, _) = configured.prepare_tls()?;
-            Ok((sources, bind, tls))
+            Ok((sources, configured.bind, tls))
         },
         on_ready,
         stop,
@@ -187,7 +186,7 @@ struct Launch {
 
 async fn serve_owned<E: From<Failure> + From<Fault>>(
     launch: Launch,
-    prepare: impl FnOnce() -> Result<(Sources, SocketAddr, Tls), E>,
+    prepare: impl FnOnce() -> Result<(Sources, BindPlan, Tls), E>,
     on_ready: impl FnOnce(Ready) -> io::Result<()>,
     stop: impl Future<Output = io::Result<()>>,
     mut observe: impl FnMut(Event<'_>),
@@ -257,11 +256,11 @@ async fn drive<'id>(
             && let Some(ready) = on_ready.take()
         {
             let peer = runtime.peer().ok_or(Cause::Runtime(Fault::IdentityLost))?;
-            let address = runtime.local_addr().map_err(Cause::Runtime)?;
+            let addresses = runtime.local_addresses().map_err(Cause::Runtime)?.to_vec();
             ready(Ready {
                 profile,
                 peer,
-                address,
+                addresses,
             })
             .map_err(Cause::Readiness)?;
         }

@@ -2,10 +2,6 @@ use super::*;
 use gnunet_types::Error as Fault;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert that queued source loss retains its retired generation"
-)]
 fn source_loss_keeps_the_original_generation_after_slot_reuse() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut core = structural_core(&mut instance)?;
@@ -36,10 +32,6 @@ fn source_loss_keeps_the_original_generation_after_slot_reuse() -> Result<(), Er
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert that queued failure reconstructs the exact provider binding and owner"
-)]
 fn provider_failure_preserves_the_complete_binding_and_refuses_foreign_brands() -> Result<(), Error>
 {
     let mut instance = Instance::new();

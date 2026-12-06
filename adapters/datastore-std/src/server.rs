@@ -6,6 +6,9 @@
 //! Call shutdown to join the original worker; Drop closes sockets and requests
 //! termination but makes no claim that an outstanding filesystem call finished.
 mod credentials;
+mod request;
+#[cfg(all(test, feature = "backend"))]
+mod tests;
 mod worker;
 pub use credentials::UnixAccess;
 use gnunet_datastore::{
@@ -16,12 +19,12 @@ use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, SocketEvent},
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep, ReceiveStorage},
+    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep},
     readiness::ReadySlots,
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::datastore::Request;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -32,7 +35,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-use worker::{Action, Command, Pending, Worker};
+use worker::{Action, Command, Pending, Reply, Worker};
 
 /// Original native/service/backend failure. Backend uncertainty never becomes
 /// a fabricated failure STATUS; the original physical MQ is closed instead.
@@ -110,7 +113,7 @@ impl Default for Limits {
             clients: 128,
             reservations: 4096,
             worker_queue: 32,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             maintenance_interval: Duration::from_secs(1),
         }
     }
@@ -132,10 +135,10 @@ impl Limits {
     }
     fn framing(self) -> FrameLimits {
         FrameLimits {
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             ordinary: Budget {
                 frames: 1,
-                bytes: 65535,
+                bytes: MAX_MESSAGE_SIZE,
             },
             reserved: Budget::default(),
             accounting: Accounting::Retained,
@@ -178,7 +181,7 @@ pub enum Progress {
 pub struct Report {
     /// Actual accepted socket owners.
     pub accepted: u64,
-    /// Complete valid frames submitted to the original backend worker.
+    /// Complete input frames submitted for ordered handling by the worker.
     pub requests: u64,
     /// Actual complete reply frames admitted for original-socket output.
     pub replies: u64,
@@ -232,8 +235,10 @@ pub struct Server {
     report: Report,
 }
 impl Server {
-    /// Move a recovered/fenced backend into one dedicated worker. Construction
-    /// creates no listener or Resolver and returns only after pure state is ready.
+    /// Move an opened backend to its dedicated worker and wait for service readiness.
+    ///
+    /// # Errors
+    /// Returns the original service configuration or thread startup failure.
     pub async fn new<B>(
         backend: B,
         config: Config,
@@ -246,6 +251,29 @@ impl Server {
         B: Backend + Send + 'static,
         B::Error: std::error::Error + Send + Sync + 'static,
     {
+        Self::new_with(config, limits, options, unix, clock, move || Ok(backend)).await
+    }
+
+    /// Open a backend on the same dedicated thread that will run its operations.
+    /// The initializer runs after local service bounds are validated. Readiness
+    /// requires both the pure service and the original backend to be ready.
+    /// An initializer already running keeps ownership of its native work if the
+    /// caller stops waiting. Bound blocking operations inside the initializer.
+    ///
+    /// # Errors
+    /// Returns the original service configuration, thread or backend startup failure.
+    pub async fn new_with<B>(
+        config: Config,
+        limits: Limits,
+        options: ServiceOptions,
+        unix: UnixAccess,
+        clock: Arc<dyn RuntimeClock>,
+        initialize: impl FnOnce() -> Result<B, B::Error> + Send + 'static,
+    ) -> Result<Self, Arc<Error>>
+    where
+        B: Backend,
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
         limits
             .validate()
             .map_err(|error| Arc::new(Error::Protocol(error)))?;
@@ -253,7 +281,7 @@ impl Server {
             PackedSlots::new(limits.clients).map_err(|error| Arc::new(Error::Protocol(error)))?;
         let ready =
             ReadySlots::new(limits.clients).map_err(|error| Arc::new(Error::Protocol(error)))?;
-        let worker = Worker::start(backend, config, limits, clock).await?;
+        let worker = Worker::start(config, limits, clock, initialize).await?;
         let shutdown_mode = options.shutdown;
         let next_tick = Instant::now()
             .checked_add(limits.maintenance_interval)
@@ -369,18 +397,29 @@ impl Server {
                         Ok(Action::Detached) => {
                             self.remove_peer(slot);
                         }
-                        Ok(Action::Reply(frame)) => {
+                        Ok(Action::Reply(reply)) => {
                             if let Some(peer) = self.peers.get_mut(slot)
                                 && let Some(framed) = &mut peer.framed
                             {
-                                match framed.enqueue_owned(frame, serial, Class::Ordinary) {
+                                let result = match reply {
+                                    Reply::Status(bytes) => {
+                                        framed.enqueue_copy(&bytes, serial, Class::Ordinary)
+                                    }
+                                    Reply::End(bytes) => {
+                                        framed.enqueue_copy(&bytes, serial, Class::Ordinary)
+                                    }
+                                    Reply::Owned(frame) => framed
+                                        .enqueue_owned(frame, serial, Class::Ordinary)
+                                        .map_err(|error| error.reason),
+                                };
+                                match result {
                                     Ok(()) => {
                                         self.report.replies = self.report.replies.saturating_add(1)
                                     }
-                                    Err(rejected) => {
+                                    Err(error) => {
                                         self.fault(
                                             Some(serial),
-                                            Arc::new(Error::Protocol(rejected.reason)),
+                                            Arc::new(Error::Protocol(error)),
                                             observe,
                                         );
                                         self.close_wire(slot, observe);
@@ -449,24 +488,10 @@ impl Server {
             && peer.attached
             && !self.shutting_down
             && framed.queued_frames() == 0
-            && let Some(frame) = framed.frame()
+            && framed.frame().is_some()
         {
-            let length = frame.len();
-            let required = Request::decode(frame)
-                .ok()
-                .map(gnunet_datastore::required_output)
-                .unwrap_or(0);
-            if required > 0
-                && let Err(error) = framed.reserve(required, Class::Ordinary)
-            {
-                let serial = peer.serial;
-                self.fault(Some(serial), Arc::new(Error::Protocol(error)), observe);
-                self.close_wire(slot, observe);
-                return Poll::Ready(());
-            }
-            let request = match framed.try_retain_frame(length, |_| Ok(())) {
-                Ok(Some((frame, ()))) => frame,
-                Ok(None) => return Poll::Pending,
+            let request = match request::receive(framed) {
+                Ok(request) => request,
                 Err(error) => {
                     let serial = peer.serial;
                     self.fault(Some(serial), Arc::new(Error::Protocol(error)), observe);
@@ -476,8 +501,7 @@ impl Server {
             };
             match self.worker.submit(Command::Request {
                 client: peer.serial,
-                frame: request,
-                tolerant: self.options.tolerant,
+                request,
             }) {
                 Ok(job) => {
                     peer.pending = Some((PendingKind::Request, job));
@@ -533,25 +557,26 @@ impl Server {
         Poll::Pending
     }
     fn attach(&mut self, serial: u64, framed: Framed<u64>) -> Result<(), Arc<Error>> {
-        let slot = self
+        let entry = self
             .peers
-            .reserve_slot()
+            .reserve_entry()
             .map_err(|error| Arc::new(Error::Protocol(error)))?;
+        let offset = entry.slot().offset();
         self.ready
-            .reserve(slot.offset())
+            .reserve(offset)
             .map_err(|error| Arc::new(Error::Protocol(error)))?;
         let pending = self.worker.submit(Command::Attach(serial))?;
-        self.peers
-            .insert_reserved_with(|slot| {
-                Ok(Peer {
-                    serial,
-                    framed: Some(framed),
-                    pending: Some((PendingKind::Attach, pending)),
-                    attached: false,
-                    wake: self.ready.install(slot.offset())?,
-                })
-            })
+        let wake = self
+            .ready
+            .install(offset)
             .map_err(|error| Arc::new(Error::Protocol(error)))?;
+        entry.insert(Peer {
+            serial,
+            framed: Some(framed),
+            pending: Some((PendingKind::Attach, pending)),
+            attached: false,
+            wake,
+        });
         Ok(())
     }
     fn poll_accept(
@@ -606,7 +631,7 @@ impl Server {
                     let framed = match Framed::with_receive_storage(
                         connection,
                         self.limits.framing(),
-                        ReceiveStorage::TransferLarge,
+                        request::STORAGE,
                     ) {
                         Ok(framed) => framed,
                         Err(error) => {

@@ -1,14 +1,10 @@
 //! Local Unix test peers exercise native lifetime; no official C interop credit.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native tests assert original bytes, partial cursors and actual result certainty"
-)]
 use gnunet_client::datastore::{self as pure, Data, Outcome, Request, Response, Status};
 use gnunet_client_host::{ConnectError, EndpointSource};
 use gnunet_datastore_host::{Client, Limits, Step, Taken};
 use gnunet_types::{Duration as Timeout, Error as ProtocolError};
-use gnunet_wire::official::AbsoluteTime;
+use gnunet_wire::official::{AbsoluteTime, HEADER_LEN, MessageHeader, MessageType};
 use std::{
     io,
     path::PathBuf,
@@ -247,6 +243,16 @@ fn partial_io_dropped_wait_and_owned_reply_capacity_preserve_originals() -> Test
         written(&mut client,get).await?;
         let get_bytes=read_frame(&mut peer).await?;
         assert!(matches!(Request::decode(&get_bytes)?,Request::Get { key:None,.. }));
+        let mut unknown=[0; HEADER_LEN];
+        MessageHeader::new(MessageType::new(0xfffe), 0)?.encode(&mut unknown)?;
+        peer.write_all(&unknown).await?;
+        loop {
+            match progress(&mut client, until).await? {
+                Step::Ignored => break,
+                Step::Read { .. } => {},
+                _ => return Err("unknown message consumed reply capacity".into()),
+            }
+        }
         let mut end=[0;4]; Response::End.encode(&mut end)?; peer.write_all(&end).await?;
         loop { if matches!(progress(&mut client, until).await?,Step::Capacity) { break; } }
         // Capacity stopped before pure acceptance, leaving the second completion pending.

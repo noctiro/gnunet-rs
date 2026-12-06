@@ -5,9 +5,9 @@ use super::{
     files::Files,
     native, protocol,
 };
+use gnunet_hash::{hash512, hash512_parts};
 use gnunet_types::Error;
 use gnunet_wire::official::peerstore::RECORD_PREFIX;
-use sha2::{Digest, Sha512};
 use std::{
     io::{self, IoSlice, Seek, SeekFrom, Write},
     path::Path,
@@ -69,7 +69,7 @@ fn header(last: u64) -> [u8; HEADER] {
     let mut b = [0; HEADER];
     b[..8].copy_from_slice(MAGIC);
     b[8..16].copy_from_slice(&last.to_be_bytes());
-    let sum = Sha512::digest(&b[..16]);
+    let sum = hash512(&b[..16]);
     b[16..].copy_from_slice(&sum);
     b
 }
@@ -84,14 +84,6 @@ fn entry(kind: Kind, sequence: u64, len: usize) -> Result<[u8; ENTRY], Error> {
     b[4..12].copy_from_slice(&sequence.to_be_bytes());
     b[12] = kind as u8;
     Ok(b)
-}
-
-fn checksum<const N: usize>(pieces: [&[u8]; N]) -> [u8; DIGEST] {
-    let mut h = Sha512::new();
-    for piece in pieces {
-        h.update(piece);
-    }
-    h.finalize().into()
 }
 
 /// The on-disk transaction, with no staging buffer for a segmented record.
@@ -119,7 +111,7 @@ impl<'a> Transaction<'a> {
 
     fn write(&self, writer: &mut impl Write) -> io::Result<()> {
         let [first, second] = self.body;
-        let sum = checksum([&self.prefix, first, second]);
+        let sum = hash512_parts(&[&self.prefix, first, second]);
         let mut slices = [
             IoSlice::new(&self.prefix),
             IoSlice::new(first),
@@ -240,6 +232,7 @@ impl Journal {
         Error::OutcomeUnknown
     }
 
+    #[cfg(feature = "bootstrap")]
     pub(super) fn verify_bootstrap(&mut self) -> Result<(), Error> {
         self.files
             .verify()
@@ -257,11 +250,8 @@ impl Journal {
             .metadata()
             .map_err(|e| native("replay-size", e))?
             .len();
-        let mut recovery = Recovery::new(limits.records, limits.live_bytes);
-        let replay = replay::read(&mut self.files.file, &mut recovery, size)?;
-        let catalog = recovery
-            .finish()
-            .map_err(|e| protocol("replay-selector-index", e))?;
+        let recovery = Recovery::new(limits.records, limits.live_bytes);
+        let (replay, catalog) = replay::read(&mut self.files.file, recovery, size)?;
         let offset = replay.end;
         if offset < size {
             self.files
@@ -286,7 +276,7 @@ impl Journal {
     fn checkpoint(&mut self, rows: &[Stored]) -> Result<(), Error> {
         self.ready()?;
         let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|_| Error::Entropy)?;
+        gnunet_native::entropy::fill(&mut nonce).map_err(|_| Error::Entropy)?;
         let (name, mut tmp) = self
             .files
             .staging(nonce)

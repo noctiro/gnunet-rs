@@ -6,9 +6,9 @@ use super::{
     finite::{self, Action, Destination, Node},
     output::Output,
 };
-use crate::foreground::Signals;
 use gnunet_client::statistics::{Selector, Statistic};
 use gnunet_config::{Configuration, ProjectData};
+use gnunet_service_startup::StopSignals;
 use std::{
     collections::BTreeMap,
     fs,
@@ -172,7 +172,7 @@ pub(super) async fn command(
         mut resolver,
     } = inputs;
     let mut bound = Bound::new(DEADLINE)?;
-    let mut signals = Signals::new(parent)?;
+    let mut signals = StopSignals::for_client(parent)?;
     poll_fn(|cx| Poll::Ready(guard(cx, &mut bound, &connection, &mut signals))).await?;
     let nodes = discover(path, bound.hard)?;
     let mut table = Table::default();
@@ -242,7 +242,7 @@ fn guard(
     cx: &mut Context<'_>,
     bound: &mut Bound,
     connection: &Connection,
-    signals: &mut Signals,
+    signals: &mut StopSignals,
 ) -> Result<(), Failure> {
     if bound.guard(cx) {
         return Err("TESTBED statistics deadline expired".into());
@@ -259,7 +259,7 @@ async fn emit(
     output: &mut Output,
     bound: &mut Bound,
     connection: &Connection,
-    signals: &mut Signals,
+    signals: &mut StopSignals,
     report: &mut Report,
 ) -> Result<(), Failure> {
     for (key, row) in table.rows {

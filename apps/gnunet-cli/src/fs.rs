@@ -25,12 +25,15 @@ mod service;
 pub(crate) mod standalone;
 mod stop;
 mod task;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 mod tree;
 mod unindex;
 mod unindex_task;
 use gnunet::{
     fs::{Content, Uri, directory},
-    fs_host::{Buffers, Control, Limits, Repository},
+    fs_host::{Buffers, Control, Limits, OutputDir, Repository},
 };
 use std::{
     error::Error,
@@ -39,12 +42,27 @@ use std::{
     path::Path,
 };
 
-fn create_private_directory(path: &Path) -> io::Result<()> {
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+fn output_destination(path: &Path) -> io::Result<(&Path, &OsStr)> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output path requires a filename",
+        )
+    })?;
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    Ok((parent, name))
+}
+
+fn open_output_destination(path: &Path) -> Result<(OutputDir, &OsStr), Box<dyn Error>> {
+    let (parent, name) = output_destination(path)?;
+    Ok((OutputDir::open_or_create(parent)?, name))
+}
+
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    let (parent, name) = output_destination(path)?;
     gnunet_native::filesystem::Directory::open(parent)?.create_private_directory(name)?;
     Ok(())
 }
@@ -59,6 +77,20 @@ fn file_identity(identity: gnunet::fs_host::FileIdentity) -> serde_json::Value {
             serde_json::json!({"platform":"windows", "volume":volume, "file_id":publication::hex(&id)})
         }
     }
+}
+
+fn keyword_rows<'a>(
+    labels: impl Iterator<Item = gnunet::fs_host::KeywordLabel<'a>>,
+) -> Vec<serde_json::Value> {
+    labels
+        .map(|term| {
+            serde_json::json!({
+                "label": std::str::from_utf8(term.label).ok(),
+                "label_bytes": term.label,
+                "mandatory": term.mandatory,
+            })
+        })
+        .collect()
 }
 
 fn content(raw: &impl AsRef<OsStr>) -> Result<Content, Box<dyn Error>> {
@@ -249,6 +281,10 @@ fn execute(
             writeln!(
                 out,
                 "fs search-task-create <new-task-directory> <KSK-or-SKS-URI> [-a|--anonymity LEVEL]"
+            )?;
+            writeln!(
+                out,
+                "fs search-task-create <new-task-directory> --keywords [-a|--anonymity LEVEL] [--] <keyword>..."
             )?;
             writeln!(
                 out,
@@ -482,10 +518,10 @@ fn execute(
             publication_task::create_indexed_file(&args[1..], out)?
         }
         Some("publish-task-tree") if args.len() >= 3 => {
-            publication_task::create_tree(&args[1..], out)?
+            publication_task::create_tree(&args[1..], out, publication_task::TreeMode::Full)?
         }
         Some("publish-task-tree-indexed") if args.len() >= 3 => {
-            publication_task::create_indexed_tree(&args[1..], out)?
+            publication_task::create_tree(&args[1..], out, publication_task::TreeMode::Indexed)?
         }
         Some("publish-task-keywords") if args.len() >= 4 => {
             publication_task::create_keywords(&args[1..], out)?

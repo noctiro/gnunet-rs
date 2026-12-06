@@ -3,7 +3,7 @@
     clippy::print_stdout,
     reason = "Standalone observer emits exact public JSON fields"
 )]
-use gnunet_crypto::hash512;
+use gnunet_hash::hash512;
 use gnunet_tcp_communicator_core::{
     nat, services,
     session::{KeyRing, ReplayKind},

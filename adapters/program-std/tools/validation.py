@@ -1,5 +1,5 @@
-"""Source-derived inventory and actual artifact checks; no status grants proof."""
-import json,re
+"""Validate PROGRAM's source inventory and locale comparisons."""
+import re
 from pathlib import Path
 from inventory import inventory
 from _common import sha
@@ -32,16 +32,6 @@ def validate_inventory(document,source,package):
    path=Path(package)/mapping['path'];symbol=mapping['symbol'].rsplit('::',1)[-1]
    if not path.is_file()or not re.search(r'\bfn\s+'+re.escape(symbol)+r'\b',path.read_text())or not mapping.get('ownership_and_errors'):raise ValueError('mapped Rust source symbol absent '+row['name'])
  return {'definition_count':len(rows),'public_name_count':sum(v['public_name']for v in rows),'required_scope_ids':REQUIRED_IDS,'status_does_not_grant_owner_completion':True}
-def cargo_artifacts(data,package,kind):
- result={}
- for raw in data.splitlines():
-  try:row=json.loads(raw)
-  except ValueError:continue
-  if row.get('reason')!='compiler-artifact'or row.get('package_id')!=package or row.get('target',{}).get('kind')!=[kind]:continue
-  name=row['target']['name'];paths=[Path(row['executable'])]if kind in ['bin','example']and row.get('executable')else[Path(v)for v in row.get('filenames',[])if v.endswith('.rlib')]
-  if len(paths)!=1 or name in result and result[name]!=paths[0]:raise ValueError('actual Cargo artifact missing/ambiguous '+name)
-  result[name]=paths[0]
- return result
 
 
 LOCALE_PROFILES = ['C', 'en_US.UTF-8', 'en_US.ISO8859-1', 'tr_TR.ISO8859-9',

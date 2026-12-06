@@ -9,7 +9,6 @@ use gnunet_service_runtime::{
 use gnunet_types::Error as Fault;
 use std::{
     future::{Future, poll_fn},
-    net::SocketAddr,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -39,7 +38,11 @@ impl Gate {
         &self.socket_policy
     }
     /// Bind one original UDP socket under both the deadline and the egress policy.
-    pub async fn bind_udp(&mut self, address: SocketAddr) -> Result<tokio::net::UdpSocket, Error> {
+    #[cfg(any(feature = "providers", feature = "challenge"))]
+    pub async fn bind_udp(
+        &mut self,
+        address: std::net::SocketAddr,
+    ) -> Result<tokio::net::UdpSocket, Error> {
         let policy = self.socket_policy.clone();
         self.run(async move { policy.udp_bind(address) }).await
     }

@@ -292,10 +292,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Public hash-bucket metadata assertions with fallible allocation"
-    )]
     fn first_epoch_hint_full_key_collision_and_missing_placeholder() -> Result<(), Error> {
         let limits = Limits {
             messages_per_room: 1,

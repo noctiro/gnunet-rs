@@ -6,7 +6,7 @@ mod types;
 pub use client::Client;
 pub use gnunet_client_host::EndpointSource;
 pub use gnunet_service_runtime::clock::Bounds;
-pub use gnunet_wire::official::consensus::{ClientResponse, Join};
+pub use gnunet_wire::official::consensus::{ClientResponse, Join, JoinHeader};
 pub use types::{
     Cause, Epoch, Error, InsertId, Kind, Limits, Loss, Observation, Pending, Progress, Receipt,
 };

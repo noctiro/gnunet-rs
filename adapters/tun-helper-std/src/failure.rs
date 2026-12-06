@@ -29,48 +29,78 @@ impl fmt::Display for Report {
         )
     }
 }
-/// Owned original failure plus bounded independent cleanup causes. Diagnostic
-/// metadata never grants readiness, delivery or native-quiescence authority.
-pub struct Failure {
-    pub(crate) stage: &'static str,
-    pub(crate) cause: io::Error,
-    pub(crate) cleanup: [Option<(&'static str, io::Error)>; 6],
-    pub(crate) report: Report,
-    pub(crate) code: u8,
+pub(crate) struct Cause {
+    stage: &'static str,
+    error: io::Error,
 }
-impl Failure {
-    /// Exit2 denotes credential-reduction failure; other actual refusals use1.
-    pub const fn exit_code(&self) -> u8 {
-        self.code
+
+impl Cause {
+    pub(crate) fn new(stage: &'static str, error: io::Error) -> Self {
+        Self { stage, error }
     }
 
-    pub(crate) fn new(stage: &'static str, cause: io::Error) -> Self {
-        Self {
-            stage,
-            cause,
-            cleanup: std::array::from_fn(|_| None),
-            report: Report::default(),
-            code: 1,
-        }
-    }
     pub(crate) fn invalid(stage: &'static str, reason: &'static str) -> Self {
         Self::new(stage, io::Error::new(io::ErrorKind::InvalidInput, reason))
     }
-    #[cfg(target_os = "linux")]
-    pub(crate) fn add(&mut self, stage: &'static str, cause: io::Error) {
-        // There are at most two control closes, original TUN, two standard
-        // streams and signal restoration in this one process; no retry loop.
-        if let Some(slot) = self.cleanup.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some((stage, cause));
+}
+
+// A failed setup can record a control descriptor and the TUN. The remaining
+// slots cover credential reduction, both inherited streams and signal restore.
+#[derive(Default)]
+pub(crate) struct Cleanup([Option<(&'static str, io::Error)>; 6]);
+
+impl Cleanup {
+    /// Retain the original cause when a later cleanup also fails.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn after<T>(
+        &mut self,
+        result: Result<T, Cause>,
+        stage: &'static str,
+        cleanup: io::Result<()>,
+    ) -> Result<T, Cause> {
+        let Err(error) = cleanup else {
+            return result;
+        };
+        if result.is_ok() {
+            return Err(Cause::new(stage, error));
         }
+        if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((stage, error));
+        }
+        result
     }
 }
+
+/// Owned original failure plus bounded independent cleanup causes.
+pub struct Failure {
+    primary: Cause,
+    cleanup: Cleanup,
+    report: Report,
+    code: u8,
+}
+
+impl Failure {
+    pub(crate) fn new(primary: Cause, cleanup: Cleanup, report: Report, code: u8) -> Self {
+        Self {
+            primary,
+            cleanup,
+            report,
+            code,
+        }
+    }
+
+    /// Exit 2 denotes credential reduction failure; other refusals use 1.
+    pub const fn exit_code(&self) -> u8 {
+        self.code
+    }
+}
+
 impl fmt::Debug for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TunHelperFailure")
-            .field("stage", &self.stage)
-            .field("cause", &self.cause)
-            .field("cleanup", &self.cleanup)
+            .field("stage", &self.primary.stage)
+            .field("cause", &self.primary.error)
+            .field("cleanup", &self.cleanup.0)
             .field("report", &self.report)
             .field("code", &self.code)
             .finish()
@@ -81,9 +111,9 @@ impl fmt::Display for Failure {
         write!(
             f,
             "{}: {}; actual cursors: {}",
-            self.stage, self.cause, self.report
+            self.primary.stage, self.primary.error, self.report
         )?;
-        for (stage, cause) in self.cleanup.iter().flatten() {
+        for (stage, cause) in self.cleanup.0.iter().flatten() {
             write!(f, "; independent {stage}: {cause}")?;
         }
         Ok(())
@@ -91,7 +121,7 @@ impl fmt::Display for Failure {
 }
 impl std::error::Error for Failure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.cause)
+        Some(&self.primary.error)
     }
 }
 #[cfg(target_os = "linux")]
@@ -106,9 +136,57 @@ impl fmt::Display for Protocol {
 #[cfg(target_os = "linux")]
 impl std::error::Error for Protocol {}
 #[cfg(target_os = "linux")]
-pub(crate) fn protocol(stage: &'static str, error: gnunet_types::Error) -> Failure {
-    Failure::new(
+pub(crate) fn protocol(stage: &'static str, error: gnunet_types::Error) -> Cause {
+    Cause::new(
         stage,
         io::Error::new(io::ErrorKind::InvalidData, Protocol(error)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cleanup, Failure, Report};
+    use std::{error::Error, io};
+
+    #[test]
+    fn terminal_report_keeps_the_first_cause_and_cleanup_order() {
+        let mut cleanup = Cleanup::default();
+        let result = cleanup.after(
+            Ok(()),
+            "control socket close",
+            Err(io::Error::new(io::ErrorKind::Interrupted, "control close")),
+        );
+        let result = cleanup.after(
+            result,
+            "credential drop",
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "credential reduction",
+            )),
+        );
+        let result = cleanup.after(
+            result,
+            "original stdout close",
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout close")),
+        );
+        #[expect(
+            clippy::expect_used,
+            reason = "A failed native close is the primary cause"
+        )]
+        let cause = result.expect_err("control socket close failed first");
+        let failure = Failure::new(cause, cleanup, Report::default(), 2);
+        assert_eq!(failure.exit_code(), 2);
+        assert_eq!(
+            failure
+                .source()
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .map(io::Error::kind),
+            Some(io::ErrorKind::Interrupted)
+        );
+        let message = failure.to_string();
+        assert!(message.starts_with("control socket close: control close; actual cursors:"));
+        assert!(message.ends_with(
+            "; independent credential drop: credential reduction; independent original stdout close: stdout close"
+        ));
+    }
 }

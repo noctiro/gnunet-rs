@@ -1,103 +1,49 @@
 //! One bounded receive cursor and its securely owned frame storage.
 mod ahead;
+mod backing;
+mod complete;
+mod layout;
+#[cfg(test)]
+mod tests;
 
 pub use ahead::{BufferedReadStep, ReceiveAhead};
+pub(super) use layout::CACHE_REUSE_BYTES;
+pub use layout::{ReceiveLayout, ReceiveStorage};
 
-use super::{IDLE_REUSE_BYTES, MAX_MESSAGE_SIZE, ReadStep};
+use super::{MAX_MESSAGE_SIZE, ReadStep};
 use crate::connection::Connection;
+use backing::{Backing, Body};
+use complete::Complete;
 use gnunet_types::Error;
-use gnunet_wire::official::{FrameInput, HEADER_LEN, MessageHeader, MessageType, OwnedFrame};
+use gnunet_wire::official::{HEADER_LEN, MessageHeader};
 use std::{
-    fmt, io, mem,
+    fmt, io,
+    ops::RangeInclusive,
     pin::Pin,
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zeroize::{Zeroize, Zeroizing};
 
 const HEADER_BYTES: u16 = HEADER_LEN as u16;
-
-/// Wire header selection and layout for transferring a large receive buffer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReceiveLayout {
-    /// Complete frame type selected from the validated header.
-    pub message_type: MessageType,
-    /// Bytes reserved before the wire frame, within the total RX bound.
-    pub headroom: usize,
-}
-
-/// How the receive cursor stores completed input.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum ReceiveStorage {
-    /// Reuse one bounded buffer between bodies.
-    #[default]
-    Reuse,
-    /// Cache small bodies and allocate large bodies separately so they can be
-    /// moved to an admitted consumer. Combined RX capacity stays bounded.
-    TransferLarge,
-    /// Transfer selected large frame types when their layouts fit the RX bound.
-    TransferSelected(&'static [ReceiveLayout]),
-}
-
-impl ReceiveStorage {
-    fn headroom(self, header: MessageHeader, limit: usize) -> Option<u16> {
-        if header.size() <= IDLE_REUSE_BYTES {
-            return None;
-        }
-        match self {
-            Self::TransferLarge => Some(0),
-            Self::TransferSelected(layouts) => {
-                let layout = layouts
-                    .iter()
-                    .find(|layout| layout.message_type == header.message_type())?;
-                if layout.headroom > limit.checked_sub(header.size())? {
-                    return None;
-                }
-                u16::try_from(layout.headroom).ok()
-            }
-            Self::Reuse => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Body {
-    Cached,
-    Transferable { headroom: u16 },
-}
 
 #[derive(Clone, Copy)]
 enum Phase {
     Header(u16),
     Body { size: u16, used: u16, body: Body },
-    Ready { size: u16, body: Body },
-    Eof(u16),
-    Ended(u16),
+    Ready(Complete),
+    Eof { used: u16, size: u16 },
+    Ended { used: u16, size: u16 },
 }
 
 impl Phase {
-    fn used(self) -> u16 {
+    fn extent(self) -> (u16, u16) {
         match self {
-            Self::Header(used)
-            | Self::Body { used, .. }
-            | Self::Ready { size: used, .. }
-            | Self::Eof(used)
-            | Self::Ended(used) => used,
-        }
-    }
-}
-
-struct Transfer<'a> {
-    phase: &'a mut Phase,
-    buffer: &'a mut Zeroizing<Vec<u8>>,
-}
-
-impl Drop for Transfer<'_> {
-    fn drop(&mut self) {
-        // A detached ready buffer advances even if its consumer unwinds.
-        if self.buffer.is_empty() {
-            *self.phase = Phase::Header(0);
+            Self::Header(used) => (used, HEADER_BYTES),
+            Self::Body { used, size, .. }
+            | Self::Eof { used, size }
+            | Self::Ended { used, size } => (used, size),
+            Self::Ready(frame) => (frame.size(), frame.size()),
         }
     }
 }
@@ -105,7 +51,7 @@ impl Drop for Transfer<'_> {
 /// A failure while receiving an original frame.
 #[derive(Debug)]
 pub enum FrameReadError {
-    /// Declared length is smaller than the wire header.
+    /// Declared length is smaller than the minimum for this reader.
     MalformedLength,
     /// Declared length exceeds the configured frame bound.
     FrameLimit,
@@ -151,32 +97,62 @@ impl From<FrameReadError> for io::Error {
     }
 }
 
-pub(super) fn validate_read_limits(frame_bytes: usize, io_slice_bytes: usize) -> Result<(), Error> {
-    if !(HEADER_LEN..=MAX_MESSAGE_SIZE).contains(&frame_bytes) || io_slice_bytes == 0 {
-        return Err(Error::Capacity);
-    }
-    Ok(())
+/// Checked frame and read extents for an original byte stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadBounds {
+    minimum: u16,
+    maximum: u16,
+    slice: u16,
 }
 
-/// Own an original stream and its receive cursor while the caller manages writes.
+impl ReadBounds {
+    /// Reject lengths outside the wire range, an empty range or a zero read slice.
+    pub fn new(lengths: RangeInclusive<usize>, io_slice_bytes: usize) -> Result<Self, Error> {
+        let (minimum, maximum) = lengths.into_inner();
+        if !(HEADER_LEN..=MAX_MESSAGE_SIZE).contains(&maximum)
+            || !(HEADER_LEN..=maximum).contains(&minimum)
+            || io_slice_bytes == 0
+        {
+            return Err(Error::Capacity);
+        }
+        Ok(Self {
+            minimum: minimum as u16,
+            maximum: maximum as u16,
+            slice: io_slice_bytes.min(maximum) as u16,
+        })
+    }
+
+    /// Start reading the original stream without allocating body storage.
+    pub fn bind<R: AsyncRead + Unpin>(self, source: R) -> FrameReader<R> {
+        self.bind_with_storage(source, ReceiveStorage::Reuse)
+    }
+
+    pub(super) fn bind_with_storage<R: AsyncRead + Unpin>(
+        self,
+        source: R,
+        storage: ReceiveStorage,
+    ) -> FrameReader<R> {
+        FrameReader::with_bounds(source, self, storage)
+    }
+}
+
+/// Own an original byte stream and its receive cursor while the caller manages writes.
 ///
 /// Header validation precedes body allocation; an idle read releases large buffers.
-pub struct FrameReader {
-    connection: Connection,
+pub struct FrameReader<R = Connection> {
+    source: R,
     header: Zeroizing<[u8; HEADER_LEN]>,
-    body: Zeroizing<Vec<u8>>,
-    large: Zeroizing<Vec<u8>>,
+    backing: Backing,
     storage: ReceiveStorage,
     phase: Phase,
-    frame_bytes: u16,
-    io_slice_bytes: u16,
+    bounds: ReadBounds,
 }
 
-impl fmt::Debug for FrameReader {
+impl<R: AsyncRead + Unpin> fmt::Debug for FrameReader<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrameReader")
             .field("used", &self.used())
-            .field("frame_bytes", &self.frame_bytes)
+            .field("bounds", &self.bounds)
             .finish_non_exhaustive()
     }
 }
@@ -188,60 +164,78 @@ impl FrameReader {
         frame_bytes: usize,
         io_slice_bytes: usize,
     ) -> Result<Self, Error> {
-        validate_read_limits(frame_bytes, io_slice_bytes)?;
-        Ok(Self::with_valid_limits(
-            connection,
-            frame_bytes,
-            io_slice_bytes,
-            ReceiveStorage::Reuse,
-        ))
-    }
-
-    pub(super) fn with_valid_limits(
-        connection: Connection,
-        frame_bytes: usize,
-        io_slice_bytes: usize,
-        storage: ReceiveStorage,
-    ) -> Self {
-        Self {
-            connection,
-            header: Zeroizing::new([0; HEADER_LEN]),
-            body: Zeroizing::new(Vec::new()),
-            large: Zeroizing::new(Vec::new()),
-            storage,
-            phase: Phase::Header(0),
-            // The validated frame limit fits the wire length. Neither direct
-            // reads nor read-ahead can offer a larger buffer than this limit.
-            frame_bytes: frame_bytes as u16,
-            io_slice_bytes: io_slice_bytes.min(frame_bytes) as u16,
-        }
-    }
-
-    pub(super) fn capacity(&self) -> usize {
-        self.body.capacity() + self.large.capacity()
+        Ok(ReadBounds::new(HEADER_LEN..=frame_bytes, io_slice_bytes)?.bind(connection))
     }
 
     /// Borrow the original connection for native readiness and output.
     #[must_use]
     pub fn connection(&self) -> &Connection {
-        &self.connection
+        &self.source
+    }
+
+    /// Poll one native write on this connection without touching receive state.
+    /// The caller owns any outgoing byte cursor and interprets write progress.
+    pub fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.source).poll_write(cx, bytes)
+    }
+
+    /// Poll a native write over the original slices without touching receive state.
+    /// The caller advances its outgoing cursor by the returned byte count.
+    pub fn poll_write_vectored(
+        &mut self,
+        cx: &mut Context<'_>,
+        bytes: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.source).poll_write_vectored(cx, bytes)
     }
 
     pub(super) fn connection_mut(&mut self) -> &mut Connection {
-        &mut self.connection
+        &mut self.source
     }
 
     /// Discard the receive cursor and transfer the original native connection.
     /// A partial frame does not become a new frame boundary.
     #[must_use]
     pub fn into_connection(self) -> Connection {
-        self.connection
+        self.source
+    }
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    fn with_bounds(source: R, bounds: ReadBounds, storage: ReceiveStorage) -> Self {
+        Self {
+            source,
+            header: Zeroizing::new([0; HEADER_LEN]),
+            backing: Backing::default(),
+            storage,
+            phase: Phase::Header(0),
+            bounds,
+        }
     }
 
-    /// Original bytes retained for the current complete or partial frame.
+    /// Heap bytes retained by the current frame and its reusable storage.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.backing.retained_bytes()
+    }
+
+    pub(super) fn frame_limit(&self) -> usize {
+        usize::from(self.bounds.maximum)
+    }
+
+    /// Original bytes read for the current complete or partial frame. Terminal
+    /// input preserves this count after discarding its storage.
     #[must_use]
     pub fn used(&self) -> usize {
-        usize::from(self.phase.used())
+        usize::from(self.phase.extent().0)
+    }
+
+    /// Observed bytes and expected extent of the current frame, if one started.
+    /// Until the header has been accepted, the expected extent is the header width.
+    #[must_use]
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        let (used, target) = self.phase.extent();
+        (used != 0).then_some((usize::from(used), usize::from(target)))
     }
 
     /// Whether the cursor can read native input on its original connection.
@@ -250,126 +244,12 @@ impl FrameReader {
         matches!(self.phase, Phase::Header(_) | Phase::Body { .. })
     }
 
-    /// Borrow the retained frame until the owner releases it.
-    #[must_use]
-    pub fn frame(&self) -> Option<&[u8]> {
-        match self.phase {
-            Phase::Ready {
-                size: HEADER_BYTES, ..
-            } => Some(&*self.header),
-            Phase::Ready {
-                size,
-                body: Body::Transferable { headroom },
-            } => {
-                let start = usize::from(headroom);
-                Some(&self.large[start..start + usize::from(size)])
-            }
-            Phase::Ready { size, .. } => Some(&self.body[..usize::from(size)]),
-            _ => None,
-        }
-    }
-
-    pub(super) fn frame_mut(&mut self) -> Option<&mut [u8]> {
-        match self.phase {
-            Phase::Ready {
-                size: HEADER_BYTES, ..
-            } => Some(&mut *self.header),
-            Phase::Ready {
-                size,
-                body: Body::Transferable { headroom },
-            } => {
-                let start = usize::from(headroom);
-                Some(&mut self.large[start..start + usize::from(size)])
-            }
-            Phase::Ready { size, .. } => Some(&mut self.body[..usize::from(size)]),
-            _ => None,
-        }
-    }
-
-    /// Wipe the complete frame and begin the next header. Partial input stays live.
-    pub fn release(&mut self) -> bool {
-        let Some(frame) = self.frame_mut() else {
-            return false;
-        };
-        frame.zeroize();
-        self.phase = Phase::Header(0);
-        true
-    }
-
-    /// Visit and release the current complete frame, even if the visitor unwinds.
-    /// Partial input remains in place and does not call the visitor.
-    pub fn consume_frame<R>(&mut self, consume: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        self.consume_frame_mut(|frame| consume(frame))
-    }
-
-    pub(super) fn consume_frame_mut<R>(
-        &mut self,
-        consume: impl FnOnce(&mut [u8]) -> R,
-    ) -> Option<R> {
-        struct Release<'a>(&'a mut FrameReader);
-        impl Drop for Release<'_> {
-            fn drop(&mut self) {
-                self.0.release();
-            }
-        }
-
-        let ready = Release(self);
-        ready.0.frame_mut().map(consume)
-    }
-
     /// Release large cached allocations at an empty frame boundary.
     /// A partial or complete frame retains its original storage.
     pub fn trim_idle(&mut self) {
         if matches!(self.phase, Phase::Header(0)) {
-            if self.body.capacity() > IDLE_REUSE_BYTES {
-                self.drop_body();
-            }
-            if self.large.capacity() != 0 {
-                self.drop_large();
-            }
+            self.backing.trim_idle();
         }
-    }
-
-    /// Move out a completed frame backed by the cached body buffer. The
-    /// returned owner keeps its original allocation and erase-on-drop policy.
-    /// A partial, header-only, or separately allocated frame stays in place.
-    #[must_use]
-    pub fn take_cached_frame(&mut self) -> Option<OwnedFrame> {
-        let Phase::Ready {
-            size,
-            body: Body::Cached,
-        } = self.phase
-        else {
-            return None;
-        };
-        if size == HEADER_BYTES {
-            return None;
-        }
-        let mut bytes = mem::take(&mut self.body);
-        bytes.truncate(usize::from(size));
-        self.phase = Phase::Header(0);
-        Some(OwnedFrame::from_zeroizing(bytes))
-    }
-
-    pub(super) fn with_frame_input<R>(
-        &mut self,
-        use_frame: impl FnOnce(FrameInput<'_>) -> R,
-    ) -> Option<R> {
-        if let Phase::Ready {
-            body: Body::Transferable { headroom },
-            ..
-        } = self.phase
-        {
-            let transfer = Transfer {
-                phase: &mut self.phase,
-                buffer: &mut self.large,
-            };
-            return Some(use_frame(FrameInput::transferable(
-                transfer.buffer,
-                usize::from(headroom),
-            )?));
-        }
-        Some(use_frame(self.frame()?.into()))
     }
 
     /// Poll at most one read without advancing beyond the current frame.
@@ -377,37 +257,49 @@ impl FrameReader {
     /// A complete frame or terminal failure stops further reads. EOF remains
     /// observable. After Interrupted, the caller may retry the original cursor.
     pub fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<ReadStep, FrameReadError>> {
+        self.poll_read_bounded(cx, || Ok(usize::MAX))
+    }
+
+    /// Poll one read, consulting the enclosing owner's total receive allocation
+    /// allowance only when a validated header requires new storage. The limit
+    /// includes the current receive allocations and is capped by the frame
+    /// limit. An existing allocation is reused without consulting the owner.
+    ///
+    /// # Errors
+    /// Native and framing errors are converted to the owner's error type.
+    /// Refusal ends the cursor and releases its storage. The owner can
+    /// reconcile actual capacity with [`Self::retained_bytes`] after each poll.
+    pub fn poll_read_bounded<E: From<FrameReadError>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        storage_limit: impl FnOnce() -> Result<usize, E>,
+    ) -> Poll<Result<ReadStep, E>> {
         let (used, size, input, body) = match self.phase {
             Phase::Header(used) => (used, HEADER_BYTES, &mut self.header[..], None),
-            Phase::Body {
-                size,
-                used,
-                body: body @ Body::Transferable { headroom },
-            } => (
+            Phase::Body { size, used, body } => (
                 used,
                 size,
-                &mut self.large[usize::from(headroom)..],
+                self.backing.get_mut(body).bytes_mut(),
                 Some(body),
             ),
-            Phase::Body { size, used, body } => (used, size, &mut self.body[..], Some(body)),
-            Phase::Eof(0) => return Poll::Ready(Ok(ReadStep::Eof)),
-            Phase::Eof(_) => return Poll::Ready(Err(FrameReadError::Truncated)),
-            Phase::Ready { .. } | Phase::Ended(_) => return Poll::Pending,
+            Phase::Eof { used: 0, .. } => return Poll::Ready(Ok(ReadStep::Eof)),
+            Phase::Eof { .. } => return Poll::Ready(Err(FrameReadError::Truncated.into())),
+            Phase::Ready(_) | Phase::Ended { .. } => return Poll::Pending,
         };
-        let end = size.min(used.saturating_add(self.io_slice_bytes));
+        let end = size.min(used.saturating_add(self.bounds.slice));
         let mut buf = ReadBuf::new(&mut input[usize::from(used)..usize::from(end)]);
-        let bytes = match Pin::new(&mut self.connection).poll_read(cx, &mut buf) {
+        let bytes = match Pin::new(&mut self.source).poll_read(cx, &mut buf) {
             Poll::Pending => {
                 self.trim_idle();
                 return Poll::Pending;
             }
             Poll::Ready(Err(error)) => {
-                return Poll::Ready(Err(self.read_error(error)));
+                return Poll::Ready(Err(self.read_error(error).into()));
             }
             Poll::Ready(Ok(())) => buf.filled().len(),
         };
         if bytes == 0 {
-            return Poll::Ready(self.end_input());
+            return Poll::Ready(self.end_input().map_err(E::from));
         }
 
         // The read can only fill the offered suffix, through `end`.
@@ -415,40 +307,49 @@ impl FrameReader {
         if let Some(body) = body {
             self.advance_body(size, used, body);
         } else {
-            self.advance_header(used)?;
+            self.advance_header(used, storage_limit)?;
         }
         Poll::Ready(Ok(ReadStep::Progress {
             bytes,
-            complete: matches!(self.phase, Phase::Ready { .. }),
+            complete: matches!(self.phase, Phase::Ready(_)),
         }))
     }
 
     fn read_error(&mut self, error: io::Error) -> FrameReadError {
         if error.kind() != io::ErrorKind::Interrupted {
-            self.phase = Phase::Ended(self.phase.used());
+            let (used, size) = self.phase.extent();
+            self.phase = Phase::Ended { used, size };
+            self.discard_buffers();
         }
         FrameReadError::Io(error)
     }
 
     fn end_input(&mut self) -> Result<ReadStep, FrameReadError> {
-        let used = self.phase.used();
-        self.phase = Phase::Eof(used);
+        let (used, size) = self.phase.extent();
+        self.phase = Phase::Eof { used, size };
+        self.discard_buffers();
         if used != 0 {
             return Err(FrameReadError::Truncated);
         }
-        self.drop_body();
-        self.drop_large();
         Ok(ReadStep::Eof)
     }
 
-    fn advance_header(&mut self, used: u16) -> Result<(), FrameReadError> {
+    fn advance_header<E: From<FrameReadError>>(
+        &mut self,
+        used: u16,
+        storage_limit: impl FnOnce() -> Result<usize, E>,
+    ) -> Result<(), E> {
         self.phase = if used < HEADER_BYTES {
             Phase::Header(used)
         } else {
-            match self.accept_header() {
+            match self.accept_header(storage_limit) {
                 Ok(phase) => phase,
                 Err(error) => {
-                    self.phase = Phase::Ended(used);
+                    self.phase = Phase::Ended {
+                        used,
+                        size: HEADER_BYTES,
+                    };
+                    self.discard_buffers();
                     return Err(error);
                 }
             }
@@ -458,7 +359,7 @@ impl FrameReader {
 
     fn advance_body(&mut self, size: u16, used: u16, body: Body) {
         self.phase = if used == size {
-            Phase::Ready { size, body }
+            Phase::Ready(Complete::Body { size, body })
         } else {
             Phase::Body { size, used, body }
         };
@@ -470,21 +371,14 @@ impl FrameReader {
             let n = bytes.len().min(usize::from(HEADER_BYTES - used));
             let end = used + n as u16;
             self.header[usize::from(used)..usize::from(end)].copy_from_slice(&bytes[..n]);
-            self.advance_header(end)?;
+            self.advance_header(end, || Ok(usize::MAX))?;
             bytes = &bytes[n..];
         }
         if let Phase::Body { size, used, body } = self.phase {
             let n = bytes.len().min(usize::from(size - used));
             if n != 0 {
-                let offset = match body {
-                    Body::Cached => 0,
-                    Body::Transferable { headroom } => usize::from(headroom),
-                };
-                let body_bytes = match body {
-                    Body::Cached => &mut self.body,
-                    Body::Transferable { .. } => &mut self.large,
-                };
-                let start = offset + usize::from(used);
+                let body_bytes = self.backing.get_mut(body).bytes_mut();
+                let start = usize::from(used);
                 body_bytes[start..start + n].copy_from_slice(&bytes[..n]);
                 self.advance_body(size, used + n as u16, body);
                 bytes = &bytes[n..];
@@ -493,35 +387,32 @@ impl FrameReader {
         Ok(len - bytes.len())
     }
 
-    fn accept_header(&mut self) -> Result<Phase, FrameReadError> {
+    fn accept_header<E: From<FrameReadError>>(
+        &mut self,
+        storage_limit: impl FnOnce() -> Result<usize, E>,
+    ) -> Result<Phase, E> {
         let header =
             MessageHeader::decode(&self.header[..]).map_err(|_| FrameReadError::MalformedLength)?;
         let size = header.size();
-        let limit = usize::from(self.frame_bytes);
+        let limit = self.frame_limit();
+        if size < usize::from(self.bounds.minimum) {
+            return Err(FrameReadError::MalformedLength.into());
+        }
         if size > limit {
-            return Err(FrameReadError::FrameLimit);
+            return Err(FrameReadError::FrameLimit.into());
         }
         if size == HEADER_LEN {
-            return Ok(Phase::Ready {
-                size: HEADER_BYTES,
-                body: Body::Cached,
-            });
+            return Ok(Phase::Ready(Complete::Header));
         }
-        let body = if let Some(headroom) = self.storage.headroom(header, limit) {
-            let start = usize::from(headroom);
-            let total = start + size;
-            self.allocate_large(total)?;
-            self.large.resize(total, 0);
-            self.large[start..start + HEADER_LEN].copy_from_slice(&self.header[..]);
-            Body::Transferable { headroom }
+        let (body, headroom) = if let Some(headroom) = self.storage.headroom(header, limit) {
+            (Body::Transferable, headroom)
         } else {
-            self.reserve_cached_body(size)?;
-            if self.body.len() < size {
-                self.body.resize(size, 0);
-            }
-            self.body[..HEADER_LEN].copy_from_slice(&self.header[..]);
-            Body::Cached
+            (Body::Cached, 0)
         };
+        let buffer = self
+            .backing
+            .prepare(body, size, headroom, limit, storage_limit)?;
+        buffer[..HEADER_LEN].copy_from_slice(&self.header[..]);
         self.header.zeroize();
         Ok(Phase::Body {
             size: size as u16,
@@ -530,61 +421,13 @@ impl FrameReader {
         })
     }
 
-    fn reserve_cached_body(&mut self, size: usize) -> Result<(), FrameReadError> {
-        if self.body.capacity() >= size {
-            return Ok(());
-        }
-        let frame_limit = usize::from(self.frame_bytes);
-        let capacity = size.next_power_of_two().min(frame_limit);
-        // Only empty or erased storage exists at a frame boundary.
-        self.drop_body();
-        if self.large.capacity() > frame_limit - capacity {
-            self.drop_large();
-        }
-        self.body
-            .try_reserve_exact(capacity)
-            .map_err(|_| FrameReadError::Allocation)?;
-        if self.body.capacity() > frame_limit - self.large.capacity() {
-            self.drop_body();
-            return Err(FrameReadError::Allocation);
-        }
-        Ok(())
-    }
-
-    fn allocate_large(&mut self, size: usize) -> Result<(), FrameReadError> {
-        if self.large.capacity() == size {
-            return Ok(());
-        }
-        let frame_limit = usize::from(self.frame_bytes);
-        self.drop_large();
-        if self.body.capacity() > frame_limit - size {
-            self.drop_body();
-        }
-        let mut large = Zeroizing::new(Vec::new());
-        large
-            .try_reserve_exact(size)
-            .map_err(|_| FrameReadError::Allocation)?;
-        if large.capacity() > frame_limit - self.body.capacity() {
-            return Err(FrameReadError::Allocation);
-        }
-        self.large = large;
-        Ok(())
-    }
-
-    fn drop_body(&mut self) {
-        self.body = Zeroizing::new(Vec::new());
-    }
-
-    fn drop_large(&mut self) {
-        self.large = Zeroizing::new(Vec::new());
+    fn discard_buffers(&mut self) {
+        self.header.zeroize();
+        self.backing = Backing::default();
     }
 
     #[cfg(test)]
     pub(super) fn is_erased(&self) -> bool {
-        self.header
-            .iter()
-            .chain(self.body.iter())
-            .chain(self.large.iter())
-            .all(|&b| b == 0)
+        self.header.iter().all(|&b| b == 0) && self.backing.is_erased()
     }
 }

@@ -48,7 +48,7 @@ impl NativeIndexResult {
         self.response
             .as_ref()
             .or_else(|| self.failure.as_ref().and_then(|e| e.response.as_ref()))
-            .map(ipc::Received::bytes)
+            .and_then(ipc::Received::index_start_response_bytes)
     }
     /// Parse the original response, retaining raw non-UTF8 failure diagnostics.
     pub fn response(&self) -> Result<Option<IndexResponse<'_>>, ProtocolError> {

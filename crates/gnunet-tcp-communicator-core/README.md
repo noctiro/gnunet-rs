@@ -79,7 +79,7 @@ flow handling behind the queue.
 
 ## Native composition and reference
 
-The [runtime host](../../adapters/tcp-runtime-std/README.md) multiplexes sessions
+The [runtime host](../../adapters/tcp-communicator-runtime-std/README.md) multiplexes sessions
 and shared services. The [communicator application](../../apps/gnunet-communicator-tcp/README.md)
 owns executable configuration and startup. Tokio is a host/test dependency;
 the pure crate has no runtime dependency.

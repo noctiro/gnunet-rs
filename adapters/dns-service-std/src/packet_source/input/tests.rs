@@ -2,7 +2,7 @@
 use super::*;
 use crate::packet;
 use gnunet_types::Error as Fault;
-use gnunet_vpn::packet::{self as raw_packet, Address};
+use gnunet_wire::ip::{self as raw_packet, Address};
 
 const DNS: [u8; 12] = [0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -11,6 +11,10 @@ fn query_packet() -> Result<OriginalInput, Fault> {
 }
 
 fn packet_with_dns(dns: &[u8], port: u16) -> Result<OriginalInput, InputRefusal> {
+    raw::device(&raw_query_packet(dns, port)?)
+}
+
+fn raw_query_packet(dns: &[u8], port: u16) -> Result<Vec<u8>, Fault> {
     let source = Address::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let destination = Address::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 53]);
     let mut udp = vec![0; dns.len() + 8];
@@ -19,7 +23,7 @@ fn packet_with_dns(dns: &[u8], port: u16) -> Result<OriginalInput, InputRefusal>
     udp[8..].copy_from_slice(dns);
     let mut raw = vec![0; 40 + udp.len()];
     raw_packet::build(source, destination, raw_packet::UDP, &udp, &mut raw)?;
-    raw::native(OwnedFrame::new(raw), 0)
+    Ok(raw)
 }
 
 fn prepare<'id>(
@@ -34,7 +38,7 @@ fn prepare<'id>(
             packet::Framing::Helper => reply.helper(dns, capacity),
             packet::Framing::Raw => reply.packet(dns, capacity),
         },
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(apple_dns_proxy)]
         ReplyOwner::Flow(_) => Err(Fault::Conflict),
         #[cfg(windows)]
         ReplyOwner::Wfp(_) => Err(Fault::Conflict),
@@ -60,10 +64,6 @@ fn answer<'id>(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure packet fixtures assert exact refusal and original byte preservation"
-)]
 fn unscoped_sources_refuse_either_scoped_ipv6_endpoint_without_changing_bytes()
 -> Result<(), gnunet_types::Error> {
     let global = Address::V6(std::net::Ipv6Addr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]).octets());
@@ -91,7 +91,7 @@ fn unscoped_sources_refuse_either_scoped_ipv6_endpoint_without_changing_bytes()
         packet::encode_helper(&raw, &mut helper)?;
         for input in [
             OriginalInput::from_helper(OwnedFrame::copy_from(&helper)?),
-            raw::native(OwnedFrame::copy_from(&raw)?, 0),
+            raw::device(&raw),
         ] {
             assert_eq!(
                 input.as_ref().map(|_| ()).map_err(|r| r.reason),
@@ -105,10 +105,8 @@ fn unscoped_sources_refuse_either_scoped_ipv6_endpoint_without_changing_bytes()
             let mut engine = core::Engine::new(&instance, core::Limits::default())?;
             let source = engine.attach_source()?;
             if let Ok(input) = input {
-                assert_eq!(input.storage.bytes()[input.dns.clone()], [0; 12]);
-                input
-                    .admit(&mut engine, source, 1, 100, |_| Ok(()))
-                    .map_err(|refused| refused.reason)?;
+                let permit = input.admit(&mut engine, source, 1, 100, |_| Ok(()))?;
+                assert_eq!(engine.payload(permit.request())?, [0; 12]);
             }
         }
     }
@@ -116,10 +114,6 @@ fn unscoped_sources_refuse_either_scoped_ipv6_endpoint_without_changing_bytes()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure packet fixtures assert raw endpoint refusal before request admission"
-)]
 fn raw_sources_require_unicast_endpoints_in_the_original_wire_family() -> Result<(), Fault> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     let global4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
@@ -180,7 +174,7 @@ fn raw_sources_require_unicast_endpoints_in_the_original_wire_family() -> Result
             packet::encode_helper(bytes, &mut helper)?;
             for input in [
                 OriginalInput::from_helper(OwnedFrame::copy_from(&helper)?),
-                raw::native(OwnedFrame::copy_from(bytes)?, 0),
+                raw::device(bytes),
             ] {
                 assert_eq!(
                     input.as_ref().map(|_| ()).map_err(|r| r.reason),
@@ -198,10 +192,6 @@ fn raw_sources_require_unicast_endpoints_in_the_original_wire_family() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure capability fixtures assert independent namespaces and failure atomicity"
-)]
 fn reply_permits_reject_foreign_requests_and_sources_without_reserving_output() -> Result<(), Fault>
 {
     let a = core::Instance::new();
@@ -210,13 +200,9 @@ fn reply_permits_reject_foreign_requests_and_sources_without_reserving_output() 
     let mut second = core::Engine::new(&b, core::Limits::default())?;
     let source = first.attach_source()?;
     let other_source = second.attach_source()?;
-    let permit = query_packet()?
-        .admit(&mut first, source, 1, 100, |_| Ok(()))
-        .map_err(|refused| refused.reason)?;
+    let permit = query_packet()?.admit(&mut first, source, 1, 100, |_| Ok(()))?;
     let request = permit.request();
-    let other_permit = query_packet()?
-        .admit(&mut second, other_source, 1, 100, |_| Ok(()))
-        .map_err(|refused| refused.reason)?;
+    let other_permit = query_packet()?.admit(&mut second, other_source, 1, 100, |_| Ok(()))?;
     let other_request = other_permit.request();
     let mut response = DNS;
     response[2] |= 0x80;
@@ -277,10 +263,6 @@ fn reply_permits_reject_foreign_requests_and_sources_without_reserving_output() 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Owned admission fixtures assert no request leakage and original diagnostic classification"
-)]
 fn refused_input_preserves_source_capacity_and_non_dns_diagnostics() -> Result<(), Fault> {
     let instance = core::Instance::new();
     let mut engine = core::Engine::new(&instance, core::Limits::default())?;
@@ -293,10 +275,7 @@ fn refused_input_preserves_source_capacity_and_non_dns_diagnostics() -> Result<(
         (&response[..], 53, Fault::Malformed, false),
     ] {
         let refused = match packet_with_dns(dns, port) {
-            Ok(input) => match input.admit(&mut engine, source, 1, 100, |_| Ok(())) {
-                Ok(_) => return Err(Fault::Conflict),
-                Err(refused) => refused,
-            },
+            Ok(_) => return Err(Fault::Conflict),
             Err(refused) => refused,
         };
         assert_eq!(refused.reason, reason);
@@ -304,25 +283,17 @@ fn refused_input_preserves_source_capacity_and_non_dns_diagnostics() -> Result<(
         assert_eq!(engine.requests().count(), 0);
         assert_eq!(engine.payload_bytes(), 0);
     }
-    let permit = query_packet()?
-        .admit(&mut engine, source, 1, 100, |_| Ok(()))
-        .map_err(|refused| refused.reason)?;
+    let permit = query_packet()?.admit(&mut engine, source, 1, 100, |_| Ok(()))?;
     assert_eq!(engine.payload(permit.request())?, DNS);
     Ok(())
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure capacity fixtures assert transport refusal before effect reservation"
-)]
 fn transport_capacity_refusal_preserves_dns_and_unprepared_source_output() -> Result<(), Fault> {
     let instance = core::Instance::new();
     let mut engine = core::Engine::new(&instance, core::Limits::default())?;
     let source = engine.attach_source()?;
-    let permit = query_packet()?
-        .admit(&mut engine, source, 1, 100, |_| Ok(()))
-        .map_err(|refused| refused.reason)?;
+    let permit = query_packet()?.admit(&mut engine, source, 1, 100, |_| Ok(()))?;
     let request = permit.request();
     let mut response = vec![0; core::MAX_DNS_BYTES];
     response[..DNS.len()].copy_from_slice(&DNS);
@@ -353,33 +324,25 @@ fn transport_capacity_refusal_preserves_dns_and_unprepared_source_output() -> Re
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Real raw input verifies zero-copy DNS view and original effect framing"
-)]
-fn prefixed_padded_storage_admits_only_dns_and_preserves_reply_authority() -> Result<(), Fault> {
-    let input = query_packet()?;
-    let mut raw = input.storage.into_bytes();
+fn reused_padded_input_owns_only_dns_and_preserves_reply_authority() -> Result<(), Fault> {
+    let mut raw = raw_query_packet(&DNS, 53)?;
     raw.extend_from_slice(&[0xa7; 7]);
     let payload_len = u16::try_from(raw.len() - 40).map_err(|_| Fault::Overflow)?;
     raw[4..6].copy_from_slice(&payload_len.to_be_bytes());
     // UDP length and checksum still cover the original segment; the additional
-    // bytes belong to IP and must not enter the DNS view or reconstructed reply.
+    // bytes belong to IP and must not enter the DNS body or reconstructed reply.
     raw_packet::Packet::parse(&raw)?.validate_checksums()?;
-    let mut bytes = vec![0xa5; 4];
-    bytes.extend_from_slice(&raw);
-    let original = bytes.as_ptr();
-    let input = raw::native(OwnedFrame::new(bytes), 4).map_err(|refused| refused.reason)?;
-    assert_eq!(input.storage.bytes().as_ptr(), original);
-    assert_eq!(input.storage.bytes()[input.dns.clone()], DNS);
+    let input = raw::device(&raw).map_err(|refused| refused.reason)?;
+    raw.fill(0xa5);
+    assert_eq!(input.query.bytes(), DNS);
+    let compact = input.query.bytes().as_ptr();
     let instance = core::Instance::new();
     let mut engine = core::Engine::new(&instance, core::Limits::default())?;
     let source = engine.attach_source()?;
-    let permit = input
-        .admit(&mut engine, source, 1, 100, |_| Ok(()))
-        .map_err(|refused| refused.reason)?;
+    let permit = input.admit(&mut engine, source, 1, 100, |_| Ok(()))?;
     let request = permit.request();
     assert_eq!(engine.payload(request)?, DNS);
+    assert_eq!(engine.payload(request)?.as_ptr(), compact);
     let mut response = DNS;
     response[2] |= 0x80;
     answer(&mut engine, request, &response)?;

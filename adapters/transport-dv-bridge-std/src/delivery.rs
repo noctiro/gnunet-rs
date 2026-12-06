@@ -135,21 +135,4 @@ mod tests {
             TaskFailureScope::Task
         );
     }
-    #[test]
-    fn grant_clock_deadline_keeps_its_source_and_cause() {
-        let source = task_failure::actor(runtime::Error::Box(box_admission::Reason::Clock(
-            Protocol::Deadline,
-        )));
-        assert_eq!(source.scope, TaskFailureScope::Source);
-        assert!(matches!(
-            source.error.cause,
-            Cause::Actor(runtime::Error::Box(box_admission::Reason::Clock(
-                Protocol::Deadline
-            )))
-        ));
-        assert_eq!(
-            task_failure::actor(runtime::Error::TaskBudgetExpired).scope,
-            TaskFailureScope::Task
-        );
-    }
 }

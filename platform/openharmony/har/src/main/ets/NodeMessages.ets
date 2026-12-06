@@ -1,4 +1,4 @@
-import type { NodeOptions, NodeSnapshot, VpnCommand, VpnRouteToken } from 'libgnunet_node.so';
+import type { NativeNodeOptions, NodeSnapshot, VpnCommand, VpnRouteToken } from 'libgnunet_node.so';
 
 export enum Command {
   Probe,
@@ -40,7 +40,7 @@ export interface VpnRequest {
 export interface Request {
   id: number;
   command: Command;
-  options?: NodeOptions;
+  options?: NativeNodeOptions;
   dnsServers?: string;
   vpn?: VpnRequest;
 }
@@ -49,5 +49,6 @@ export interface Reply {
   id: number;
   snapshot?: NodeSnapshot;
   vpnCommand?: VpnCommand;
+  vpnInstalled?: boolean;
   error?: string;
 }

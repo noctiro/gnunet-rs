@@ -164,10 +164,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert descriptor-based admission against Linux procfs"
-    )]
     fn opens_only_literal_descendants_of_an_actual_mount() -> io::Result<()> {
         let root = Path::new("/proc");
         let process = root.join(std::process::id().to_string());

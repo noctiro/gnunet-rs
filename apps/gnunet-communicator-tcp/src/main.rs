@@ -30,7 +30,7 @@ use std::{
     task::Poll,
 };
 type Failure = Box<dyn Error>;
-type ProductReport = startup::StatisticsReport<gnunet_ipc_unix::producer::Report<6>>;
+type ProductReport = startup::StatisticsReport<gnunet_statistics_host::producer::Report<6>>;
 
 fn main() -> ExitCode {
     match run() {
@@ -74,8 +74,7 @@ fn prepare(
             select_default_filename: true, defaults: Defaults::Native,
         },
         Options::new(), std::env::args_os(), &program::Environment::capture(),
-        logger, clock,
-        &mut io::stdout().lock(), &mut io::stderr().lock(),
+        program::PreparationIo::stdio(logger, clock),
     )
 }
 fn run() -> Result<ExitCode, Failure> {
@@ -226,6 +225,7 @@ async fn serve(
         .prepare_listeners(
             &network,
             activation,
+            Default::default(),
             shutdown.as_mut(),
             gnunet_tcp_communicator_runtime::bind_resolution::Observers {
                 event: &mut binding,
@@ -335,7 +335,7 @@ async fn product<S: Future<Output = io::Result<()>> + 'static>(
         )
     };
     let failed = || reporter.failed() || stop.get();
-    let mut statistics_instance = gnunet_ipc_unix::handle::Instance::new();
+    let mut statistics_instance = gnunet_statistics_host::handle::Instance::new();
     let report = startup::foreground_prepared_with_services_and_statistics(
         PreparedStartup {
             config: &config,
@@ -499,6 +499,10 @@ fn observe_addresses(
         Event::ScanFailed(error) => reporter.warning(
             "tcp.address.scan.failed",
             format_args!("TCP interface scan: {error}"),
+        ),
+        Event::NatAddressDeferred { address } => reporter.warning(
+            "tcp.address.nat.capacity",
+            format_args!("TCP address table full; publication of NAT candidate {address} deferred"),
         ),
         Event::Nat(Progress::Ended(end))
             if !matches!(&end.source.cause, Cause::Closed | Cause::Cancelled) =>

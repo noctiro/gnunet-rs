@@ -42,24 +42,17 @@ impl Arguments {
         }
         let section = b"bcd-rust";
         let number = |key: &[u8], default: u64| -> Result<u64, Failure> {
-            Ok(c.get(section, key)
-                .map(|_| c.get_number(section, key))
-                .transpose()?
-                .unwrap_or(default))
+            Ok(c.get_optional_number(section, key)?.unwrap_or(default))
         };
         let size = |key: &[u8], default: usize| -> Result<usize, Failure> {
             Ok(usize::try_from(
-                c.get(section, key)
-                    .map(|_| c.get_size(section, key))
-                    .transpose()?
+                c.get_optional_size(section, key)?
                     .unwrap_or(u64::try_from(default)?),
             )?)
         };
         let time = |key: &[u8], default: Duration| -> Result<Duration, Failure> {
             Ok(Duration::from_micros(
-                c.get(section, key)
-                    .map(|_| c.get_time(section, key))
-                    .transpose()?
+                c.get_optional_time(section, key)?
                     .unwrap_or(u64::try_from(default.as_micros())?),
             ))
         };

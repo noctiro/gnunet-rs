@@ -82,7 +82,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::panic_in_result_fn, reason = "assert exact configuration text")]
     fn keeps_the_original_spelling_and_emits_only_the_changed_value()
     -> Result<(), Box<dyn std::error::Error>> {
         let proposer = proposer()?;
@@ -110,10 +109,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert rejection before producing a reply"
-    )]
     fn rejects_malformed_and_file_backed_input() -> Result<(), Box<dyn std::error::Error>> {
         let proposer = proposer()?;
         for input in [

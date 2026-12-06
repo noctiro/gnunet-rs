@@ -5,6 +5,8 @@ use gnunet_types::{
     Error,
     slot_vacancies::{Cell, Vacancies},
 };
+#[cfg(feature = "alloc")]
+use gnunet_wire::official::OwnedFrame;
 
 /// One shared payload slot. The first slots reserve ingress for individual MQs;
 /// the rest supply backing for local application send credits.
@@ -78,6 +80,10 @@ impl<'slots, 'bytes> Pool<'slots, 'bytes> {
         {
             return Err(Error::Conflict);
         }
+        #[cfg(feature = "alloc")]
+        for slot in ingress.iter_mut() {
+            slot.bytes.use_ingress_storage();
+        }
         // Source slots have no external address. Order them once for best fit.
         if !sources.is_sorted_by_key(|slot| slot.bytes.limit()) {
             sources.sort_unstable_by_key(|slot| slot.bytes.limit());
@@ -94,9 +100,6 @@ impl<'slots, 'bytes> Pool<'slots, 'bytes> {
     }
 
     pub(super) fn select(&self, required: usize, keep_full: usize) -> Option<SourceSlot> {
-        if self.free_full < keep_full {
-            return None;
-        }
         let start = if self.sources.first()?.bytes.limit() >= required {
             0
         } else {
@@ -106,10 +109,19 @@ impl<'slots, 'bytes> Pool<'slots, 'bytes> {
         let index = self
             .vacancies
             .first_at_or_after(self.sources, start, |slot| &slot.vacancy)?;
-        if index >= self.full_start && self.free_full == keep_full {
+        let slot = SourceSlot(index as u32);
+        if self.is_full_size(slot) && self.free_full <= keep_full {
             return None;
         }
-        Some(SourceSlot(index as u32))
+        Some(slot)
+    }
+
+    pub(super) fn is_full_size(&self, slot: SourceSlot) -> bool {
+        slot.index() >= self.full_start
+    }
+
+    pub(super) fn has_full_size(&self, mut slots: impl Iterator<Item = SourceSlot>) -> bool {
+        slots.any(|slot| self.is_full_size(slot))
     }
 
     pub(super) fn reserve(&mut self, slot: SourceSlot, required: usize) -> Result<(), Error> {
@@ -122,7 +134,7 @@ impl<'slots, 'bytes> Pool<'slots, 'bytes> {
         row.occupied = true;
         self.vacancies
             .occupy(self.sources, index, |slot| &mut slot.vacancy);
-        if index >= self.full_start {
+        if self.is_full_size(slot) {
             self.free_full -= 1;
         }
         Ok(())
@@ -136,7 +148,7 @@ impl<'slots, 'bytes> Pool<'slots, 'bytes> {
         row.occupied = false;
         self.vacancies
             .release(self.sources, index, |slot| &mut slot.vacancy);
-        if index >= self.full_start {
+        if self.is_full_size(slot) {
             self.free_full += 1;
         }
     }
@@ -167,6 +179,19 @@ impl<'slots, 'bytes> Pool<'slots, 'bytes> {
         self.ingress[client].bytes.as_slice()
     }
 
+    #[cfg(feature = "alloc")]
+    pub(super) fn take_ingress_frame(
+        &mut self,
+        client: usize,
+        encode: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<Option<OwnedFrame>, Error> {
+        let row = &mut self.ingress[client];
+        if !row.occupied {
+            return Err(Error::StaleGeneration);
+        }
+        row.bytes.take_ingress_frame(encode)
+    }
+
     pub(super) fn release_ingress(&mut self, client: usize) {
         let row = &mut self.ingress[client];
         debug_assert!(row.occupied, "unowned CADET ingress slot {client}");
@@ -181,10 +206,6 @@ mod tests {
     use gnunet_types::Error;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The fixed pool model checks refusal and reuse with real borrowed buffers"
-    )]
     fn best_fit_preserves_the_last_full_buffers_for_unfunded_channels() -> Result<(), Error> {
         let mut ingress = [0; 32];
         let mut full_a = [0; 32];

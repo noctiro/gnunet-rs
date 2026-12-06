@@ -14,10 +14,10 @@ acceptance. Rust follows that boundary.
 ## Layer and source dependencies
 
 Default=[] provides noalloc policy and caller-entropy NAT routines. Explicit
-alloc enables the bounded Engine and immutable whole-packet/message ownership. All IP parsing, header building, checksums, same-family rewriting, supported
-ICMP type translation and truncated ICMP quote parsing are consumed from the
-shared gnunet-vpn::packet module. The VPN/EXIT peer codec is the shared
-gnunet-wire::official::vpn::PeerMessage. No EXIT-private replacement is invented.
+alloc enables the bounded Engine and immutable whole-packet/message ownership.
+The shared [IP codec](../gnunet-wire/src/ip.rs) borrows input and writes into
+caller storage. The [VPN/EXIT codec](../gnunet-wire/src/official/vpn.rs) owns peer
+messages and their ICMP translation rules.
 
 ## forwarding behavior
 

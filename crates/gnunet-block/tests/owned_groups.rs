@@ -1,9 +1,4 @@
 //! Native serialization and merge contracts for retained Bloom groups.
-#![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check serialized bytes and callback behavior"
-)]
 
 use gnunet_block::{
     BlockType, ReturnValue,

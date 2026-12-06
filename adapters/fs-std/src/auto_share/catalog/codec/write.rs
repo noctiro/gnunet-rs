@@ -44,9 +44,9 @@ impl<'a> Snapshot<'a> {
             number(out, version.tasks.len() as u64)?;
             for task in &version.tasks {
                 blob(out, &task.name)?;
-                out.write_all(&task.id)?;
-                blob(out, &task.uri)?;
-                blob(out, &task.target)?;
+                out.write_all(&task.manifest.task_id)?;
+                out.write_all(&task.manifest.digest)?;
+                number(out, task.wal_capacity.get())?;
             }
             number(out, version.metadata.len() as u64)?;
             for metadata in &version.metadata {

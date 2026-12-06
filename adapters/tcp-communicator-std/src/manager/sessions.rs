@@ -1,16 +1,22 @@
 //! Stable peer slots with indexes for readiness, deadlines and retirement.
+mod indexes;
+#[cfg(test)]
+mod tests;
+
 use super::{
-    HandshakeBounds, HostError, Key, Peer, check_limit, drive::PeerTask, history::replay_closing,
-    reserve_row,
+    HandshakeBounds, HostError, Key, Peer,
+    drive::PeerTask,
+    history::{ReplayClaimId, replay_closing},
 };
 use crate::peer::input::Scratch;
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_resources::{
+    PackedSlot, PackedSlots, reclaim_sparse_above, reclaim_sparse_deque, try_reserve_bounded,
+    try_reserve_bounded_deque,
+};
 use gnunet_service_runtime::readiness::ReadySlots;
 use gnunet_tcp_communicator_core::{metrics::Metrics, session::Phase};
-use gnunet_types::{
-    Error,
-    slot_heap::{Cell, Heap},
-};
+use gnunet_types::{Error, Rejected};
+use indexes::Indexes;
 use std::{
     collections::VecDeque,
     num::NonZeroU32,
@@ -23,60 +29,56 @@ use tokio::time::{Instant, Sleep, sleep_until};
 pub(super) struct Row<'a> {
     pub(super) key: Key,
     pub(super) peer: Peer<'a>,
-    pub(super) wake: Waker,
     pub(super) task: PeerTask,
-}
-
-#[derive(Default)]
-struct Slot<'a> {
-    row: Option<Row<'a>>,
-    next_free: Option<NonZeroU32>,
-    native: Cell,
-    proto: Cell,
-    logical: Cell,
     logical_at: Option<u64>,
-    retirement: Cell,
     callbacks: usize,
-    replay_callbacks: u32,
-    replay_close: Cell,
+    // A retained claim names the original authenticated peer. Drained claims
+    // keep their callback holds but need no further close request.
+    replay_witness: Option<ReplayClaimId>,
     deferred: Option<NonZeroU32>,
 }
 
-impl Slot<'_> {
+pub(super) struct ReadyPeer {
+    pub(super) slot: PackedSlot,
+    pub(super) wake: Waker,
+}
+
+impl Row<'_> {
+    fn retain_callback(&mut self) {
+        // Each hold has a distinct row in one of two layout-bounded collections.
+        self.callbacks += 1;
+    }
+
+    fn release_callback(&mut self) -> Result<(), Error> {
+        self.callbacks = self.callbacks.checked_sub(1).ok_or(Error::Conflict)?;
+        Ok(())
+    }
+
     fn native_target(&self) -> Option<(Instant, Key)> {
-        let row = self.row.as_ref()?;
-        Some((row.peer.initial?.hard(), row.key))
+        Some((self.peer.initial?.hard(), self.key))
     }
 
     fn proto_target(&self) -> Option<(u64, Key)> {
-        let row = self.row.as_ref()?;
-        Some((row.peer.initial?.until(), row.key))
+        Some((self.peer.initial?.until(), self.key))
     }
 
     fn logical_target(&self) -> Option<(u64, Key)> {
-        Some((self.logical_at?, self.row.as_ref()?.key))
+        Some((self.logical_at?, self.key))
     }
 
     fn retirement_key(&self) -> Option<Key> {
-        let row = self.row.as_ref()?;
-        (self.callbacks == 0 && row.peer.core.phase() == Phase::Closed).then_some(row.key)
+        (self.callbacks == 0 && self.peer.core.phase() == Phase::Closed).then_some(self.key)
     }
 }
 
 pub(super) struct Sessions<'a> {
-    limit: usize,
-    slots: Vec<Slot<'a>>,
+    rows: PackedSlots<Row<'a>>,
     // Admission order supports binary lookup by session key or TRANSPORT queue.
     // Readiness and deadline indexes name stable slots directly.
-    order: VecDeque<u32>,
-    first_free: Option<NonZeroU32>,
+    order: VecDeque<PackedSlot>,
     ready: ReadySlots,
-    deferred: Vec<u32>,
-    native: Heap,
-    proto: Heap,
-    logical: Heap,
-    retirement: Heap,
-    replay_close: Heap,
+    deferred: Vec<PackedSlot>,
+    indexes: Indexes,
     native_alarm: Option<Pin<Box<Sleep>>>,
     metrics: Metrics,
     reannouncing: usize,
@@ -84,40 +86,55 @@ pub(super) struct Sessions<'a> {
 
 impl<'a> Sessions<'a> {
     pub(super) fn new(limit: usize) -> Result<Self, Error> {
-        check_limit::<Slot<'a>>(limit)?;
-        check_limit::<u32>(limit)?;
-        Ok(Self::empty(limit, ReadySlots::new(limit)?))
+        let indexes = Indexes::new(limit)?;
+        Ok(Self::empty(
+            PackedSlots::new(limit)?,
+            ReadySlots::new(limit)?,
+            indexes,
+        ))
     }
 
-    fn empty(limit: usize, ready: ReadySlots) -> Self {
+    fn empty(rows: PackedSlots<Row<'a>>, ready: ReadySlots, indexes: Indexes) -> Self {
         Self {
-            limit,
-            slots: Vec::new(),
+            rows,
             order: VecDeque::new(),
-            first_free: None,
             ready,
             deferred: Vec::new(),
-            native: Heap::default(),
-            proto: Heap::default(),
-            logical: Heap::default(),
-            retirement: Heap::default(),
-            replay_close: Heap::default(),
+            indexes,
             native_alarm: None,
             metrics: Metrics::default(),
             reannouncing: 0,
         }
     }
 
-    pub(super) fn into_empty<'next>(self) -> Sessions<'next> {
-        debug_assert!(self.is_empty());
-        Sessions {
-            metrics: self.metrics,
-            ..Sessions::empty(self.limit, self.ready)
+    #[expect(
+        clippy::result_large_err,
+        reason = "A refused generation change returns the original session table and indexes"
+    )]
+    pub(super) fn into_empty<'next>(self) -> Result<Sessions<'next>, Rejected<Self>> {
+        if !self.rows.is_empty() {
+            return Err(Rejected {
+                reason: Error::WouldBlock,
+                value: self,
+            });
         }
+        let rows = match PackedSlots::new(self.limit()) {
+            Ok(rows) => rows,
+            Err(reason) => {
+                return Err(Rejected {
+                    reason,
+                    value: self,
+                });
+            }
+        };
+        Ok(Sessions {
+            metrics: self.metrics,
+            ..Sessions::empty(rows, self.ready, self.indexes)
+        })
     }
 
     pub(super) fn limit(&self) -> usize {
-        self.limit
+        self.rows.limit()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -128,6 +145,15 @@ impl<'a> Sessions<'a> {
         self.order.is_empty()
     }
 
+    pub(super) fn is_quiescent(&self) -> bool {
+        self.iter().all(|row| {
+            let peer = &row.peer;
+            peer.core.phase() == Phase::Closed
+                && peer.sends.is_empty()
+                && peer.pending_send.is_none()
+        })
+    }
+
     pub(super) fn metrics(&self) -> Metrics {
         self.metrics
     }
@@ -136,69 +162,59 @@ impl<'a> Sessions<'a> {
         self.reannouncing == 0
     }
 
-    pub(super) fn reserve(&mut self) -> Result<(), Error> {
-        reserve_row(&mut self.order, self.limit)?;
-        let live = self.order.len() + 1;
-        if self.deferred.capacity() < live {
-            let capacity = self
-                .deferred
-                .capacity()
-                .saturating_mul(2)
-                .max(live)
-                .min(self.limit);
-            self.deferred
-                .try_reserve_exact(capacity - self.deferred.len())
-                .map_err(|_| Error::Capacity)?;
-        }
-        let len = self.slots.len();
-        if self.first_free.is_none() && len == self.slots.capacity() {
-            self.slots
-                .try_reserve_exact(len.max(1).min(self.limit - len))
-                .map_err(|_| Error::Capacity)?;
-        }
-        let slot = self.first_free.map_or(len, |free| free.get() as usize - 1);
-        self.ready.reserve(slot)
+    fn reserve_order(&mut self) -> Result<(), Error> {
+        let limit = self.limit();
+        try_reserve_bounded_deque(&mut self.order, limit, 1)?;
+        let slots = self.order.len() + 1 - self.deferred.len();
+        try_reserve_bounded(&mut self.deferred, limit, slots)
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "the original vacant slot was reserved before admission"
-    )]
-    pub(super) fn insert(&mut self, key: Key, peer: Peer<'a>) {
-        debug_assert!(self.order.len() < self.order.capacity());
-        debug_assert!(self.order.back().is_none_or(|&slot| {
-            let row = self.live(slot as usize);
-            row.key < key && row.peer.qid < peer.qid
-        }));
-        let slot = if let Some(free) = self.first_free {
-            let slot = free.get() as usize - 1;
-            self.first_free = self.slots[slot].next_free.take();
-            slot
-        } else {
-            let slot = self.slots.len();
-            debug_assert!(slot < self.slots.capacity());
-            self.slots.push(Slot::default());
-            slot
+    pub(super) fn insert<T>(
+        &mut self,
+        key: Key,
+        value: T,
+        build: impl FnOnce(T) -> Peer<'a>,
+    ) -> Result<(), Rejected<T>> {
+        if let Err(reason) = self.reserve_order() {
+            return Err(Rejected { reason, value });
+        }
+        let limit = self.limit();
+        let entry = match self.rows.reserve_entry() {
+            Ok(entry) => entry,
+            Err(reason) => return Err(Rejected { reason, value }),
         };
+        let slot = entry.slot();
+        if let Err(reason) = self.indexes.reserve(slot, limit) {
+            return Err(Rejected { reason, value });
+        }
+        if let Err(reason) = self.ready.register(slot.offset()).map(drop) {
+            return Err(Rejected { reason, value });
+        }
+        let peer = build(value);
         self.metrics.add_active(peer.core.metrics());
         self.reannouncing += usize::from(peer.reannounce);
-        let wake = self
-            .ready
-            .install(slot)
-            .expect("reserved peer readiness slot");
-        self.slots[slot].row = Some(Row {
+        entry.insert(Row {
             key,
             peer,
-            wake,
             task: PeerTask::Connect,
+            logical_at: None,
+            callbacks: 0,
+            replay_witness: None,
+            deferred: None,
         });
+        self.indexes.attach(slot);
+        debug_assert!(self.order.back().is_none_or(|&previous| {
+            let row = self.live(previous);
+            row.key < key && row.peer.qid < self.live(slot).peer.qid
+        }));
         self.refresh(slot, None);
-        self.order.push_back(slot as u32);
+        self.order.push_back(slot);
+        Ok(())
     }
 
     pub(super) fn position(&self, key: Key) -> Result<usize, Error> {
         self.order
-            .binary_search_by_key(&key, |&slot| self.live(slot as usize).key)
+            .binary_search_by_key(&key, |&slot| self.live(slot).key)
             .map_err(|_| Error::Stale)
     }
 
@@ -213,179 +229,170 @@ impl<'a> Sessions<'a> {
 
     pub(super) fn position_of_queue(&self, qid: u32) -> Option<usize> {
         self.order
-            .binary_search_by_key(&qid, |&slot| self.live(slot as usize).peer.qid)
+            .binary_search_by_key(&qid, |&slot| self.live(slot).peer.qid)
             .ok()
     }
 
     pub(super) fn row(&self, position: usize) -> &Row<'a> {
-        self.live(self.order[position] as usize)
+        self.live(self.order[position])
     }
 
     pub(super) fn edit(&mut self, position: usize) -> Edit<'_, 'a> {
-        self.edit_slot(self.order[position] as usize, Mutation::External)
+        self.edit_slot(self.order[position], Mutation::External)
     }
 
-    pub(super) fn ready_row(&self, slot: usize) -> &Row<'a> {
+    pub(super) fn ready_row(&self, slot: PackedSlot) -> &Row<'a> {
         self.live(slot)
     }
 
-    pub(super) fn drive_slot(&mut self, slot: usize) -> Edit<'_, 'a> {
+    pub(super) fn drive_slot(&mut self, slot: PackedSlot) -> Edit<'_, 'a> {
         self.edit_slot(slot, Mutation::Polling)
     }
 
     pub(super) fn begin_turn(&mut self, now: u64, owner: &Waker) {
         // A deferred effect waits on shared capacity or replay progress. The
         // next owner poll retries it, but it does not wake the owner on its own.
-        for index in self.deferred.drain(..) {
-            let slot = index as usize;
-            self.slots[slot].deferred = None;
-            self.ready.schedule(slot);
+        for slot in self.deferred.drain(..) {
+            let row = Self::occupied_mut(&mut self.rows, slot);
+            row.deferred = None;
+            self.ready.schedule(slot.offset());
         }
-        if let Some(slot) = self.logical.first(&self.slots, |s| &s.logical)
-            && self.slots[slot].logical_at.is_some_and(|at| now >= at)
+        if let Some((slot, at)) = self.indexes.logical(&self.rows)
+            && now >= at
         {
-            self.ready.schedule(slot);
+            self.ready.schedule(slot.offset());
         }
         self.ready.begin(owner);
     }
 
-    pub(super) fn pop_ready(&self) -> Option<usize> {
-        self.ready.pop()
+    pub(super) fn pop_ready(&self) -> Option<ReadyPeer> {
+        let (slot, wake) = self.ready.pop_with_waker()?;
+        Some(ReadyPeer {
+            slot: PackedSlot::from_offset(slot)?,
+            wake,
+        })
     }
 
     pub(super) fn ready_again(&self) -> bool {
         self.ready.is_pending()
     }
 
-    pub(super) fn continue_with(&mut self, slot: usize, task: PeerTask) {
+    pub(super) fn continue_with(&mut self, slot: PackedSlot, task: PeerTask) {
         self.live_mut(slot).task = task;
         self.schedule(slot);
     }
 
-    pub(super) fn trim_idle_storage(&mut self, slot: usize, scratch: &mut Scratch) {
+    pub(super) fn trim_idle_storage(&mut self, slot: PackedSlot, scratch: &mut Scratch) {
         self.live_mut(slot).peer.trim_idle_storage(scratch);
     }
 
-    pub(super) fn schedule(&self, slot: usize) {
+    pub(super) fn schedule(&self, slot: PackedSlot) {
         if !matches!(
             self.live(slot).peer.core.phase(),
             Phase::Detached | Phase::Closed
         ) {
-            self.ready.schedule(slot);
+            self.ready.schedule(slot.offset());
         }
     }
 
-    pub(super) fn defer(&mut self, slot: usize) {
-        debug_assert!(self.slots[slot].deferred.is_none());
+    pub(super) fn defer(&mut self, slot: PackedSlot) {
+        debug_assert!(self.live(slot).deferred.is_none());
         debug_assert!(self.deferred.len() < self.deferred.capacity());
-        self.deferred.push(slot as u32);
-        self.slots[slot].deferred = NonZeroU32::new(self.deferred.len() as u32);
+        self.deferred.push(slot);
+        self.live_mut(slot).deferred = NonZeroU32::new(self.deferred.len() as u32);
     }
 
-    fn remove_deferred(&mut self, slot: usize) {
-        if let Some(position) = self.slots[slot].deferred.take() {
+    fn remove_deferred(&mut self, slot: PackedSlot) {
+        if let Some(position) = self.live_mut(slot).deferred.take() {
             let index = position.get() as usize - 1;
             self.deferred.swap_remove(index);
             if let Some(&moved) = self.deferred.get(index) {
-                self.slots[moved as usize].deferred = Some(position);
+                self.live_mut(moved).deferred = Some(position);
             }
         }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &Row<'a>> {
-        self.order.iter().map(|&slot| self.live(slot as usize))
+        self.order.iter().map(|&slot| self.live(slot))
     }
 
     pub(super) fn after(&self, mark: Key) -> impl Iterator<Item = &Row<'a>> {
         let first = self
             .order
-            .partition_point(|&slot| self.live(slot as usize).key <= mark);
-        self.order
-            .range(first..)
-            .map(|&slot| self.live(slot as usize))
+            .partition_point(|&slot| self.live(slot).key <= mark);
+        self.order.range(first..).map(|&slot| self.live(slot))
     }
 
     pub(super) fn next_retirement(&self) -> Option<Key> {
-        let slot = self.retirement.first(&self.slots, |s| &s.retirement)?;
+        let slot = self.indexes.retirement()?;
         Some(self.live(slot).key)
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "an admitted replay claim has a verified peer"
-    )]
-    pub(super) fn take_replay_close(&mut self) -> Option<(Key, EddsaPublicKey)> {
-        let slot = self.replay_close.first(&self.slots, |s| &s.replay_close)?;
+    pub(super) fn take_replay_close(&mut self) -> Result<Option<ReplayClaimId>, Error> {
+        let Some(slot) = self.indexes.replay_close() else {
+            return Ok(None);
+        };
+        let original = self.live(slot).replay_witness.ok_or(Error::Conflict)?;
+        self.indexes.update_replay_close(&self.rows, slot, false);
+        Ok(Some(original))
+    }
+
+    fn queue_replay_close(&mut self, slot: PackedSlot) {
+        self.indexes.update_replay_close(&self.rows, slot, true);
+    }
+
+    pub(super) fn retire(&mut self, position: usize) -> Result<Peer<'a>, Error> {
+        let &slot = self.order.get(position).ok_or(Error::Stale)?;
         let row = self.live(slot);
-        let peer = row.peer.core.target().expect("original replay peer");
-        let original = (row.key, peer);
-        self.update_replay_close(slot, None);
-        Some(original)
-    }
-
-    fn mark_replay_close(&mut self, slot: usize) {
-        if !self.slots[slot].replay_close.is_indexed() {
-            self.update_replay_close(slot, Some(self.live(slot).key));
+        if row.retirement_key().is_none() {
+            return Err(Error::WouldBlock);
         }
-    }
-
-    fn update_replay_close(&mut self, slot: usize, pending: Option<Key>) {
-        self.replay_close.update(
-            &mut self.slots,
-            slot,
-            |s| &mut s.replay_close,
-            |s, actual| {
-                if actual == slot {
-                    pending
-                } else {
-                    s.row.as_ref().map(|row| row.key)
-                }
-            },
-        );
-    }
-
-    pub(super) fn ready_to_retire(&self, position: usize) -> bool {
-        self.slots[self.order[position] as usize]
-            .retirement
-            .is_indexed()
-    }
-
-    pub(super) fn remove(&mut self, position: usize) -> Option<Peer<'a>> {
-        let slot = self.order.remove(position)? as usize;
-        debug_assert!(self.slots[slot].retirement.is_indexed());
-        self.ready.remove(slot);
+        debug_assert!(row.replay_witness.is_none());
+        self.ready.remove(slot.offset());
         self.remove_deferred(slot);
-        debug_assert_eq!(self.slots[slot].replay_callbacks, 0);
-        debug_assert!(!self.slots[slot].replay_close.is_indexed());
-        let removed = self.slots[slot].row.take()?;
+        let removed = self.rows.remove(slot).ok_or(Error::Conflict)?;
+        let removed_slot = self.order.remove(position);
+        debug_assert_eq!(removed_slot, Some(slot));
+        self.indexes.update_retirement(&self.rows, slot, false);
+        self.indexes.forget(slot, self.rows.extent());
         self.reannouncing -= usize::from(removed.peer.reannounce);
         // Closed sessions already withdrew their queues. Their lifetime counts stay.
-        self.refresh(slot, removed.peer.initial);
-        self.slots[slot].next_free = self.first_free;
-        self.first_free = NonZeroU32::new(slot as u32 + 1);
         if self.order.is_empty() {
             self.order = VecDeque::new();
-            self.slots = Vec::new();
-            self.first_free = None;
             self.deferred = Vec::new();
+            self.native_alarm = None;
+        } else {
+            self.rows.reclaim_sparse_capacity();
+            reclaim_sparse_deque(&mut self.order);
+            // Any live peer can defer once, without allocating during polling.
+            if self.order.len() <= self.deferred.capacity() / 4 {
+                reclaim_sparse_above(&mut self.deferred, self.order.len() * 2);
+            }
         }
-        Some(removed.peer)
+        Ok(removed.peer)
     }
 
     #[expect(
         clippy::expect_used,
         reason = "only live order and heaps name occupied slots"
     )]
-    fn live(&self, slot: usize) -> &Row<'a> {
-        self.slots[slot].row.as_ref().expect("occupied TCP slot")
+    fn live(&self, slot: PackedSlot) -> &Row<'a> {
+        self.rows.get(slot).expect("occupied TCP slot")
     }
 
-    #[expect(clippy::expect_used, reason = "edit only borrows an occupied slot")]
-    fn live_mut(&mut self, slot: usize) -> &mut Row<'a> {
-        self.slots[slot].row.as_mut().expect("occupied TCP slot")
+    fn live_mut(&mut self, slot: PackedSlot) -> &mut Row<'a> {
+        Self::occupied_mut(&mut self.rows, slot)
     }
 
-    fn edit_slot(&mut self, slot: usize, mutation: Mutation) -> Edit<'_, 'a> {
+    #[expect(
+        clippy::expect_used,
+        reason = "edit and deferred queue only name occupied slots"
+    )]
+    fn occupied_mut<'s>(rows: &'s mut PackedSlots<Row<'a>>, slot: PackedSlot) -> &'s mut Row<'a> {
+        rows.get_mut(slot).expect("occupied TCP slot")
+    }
+
+    fn edit_slot(&mut self, slot: PackedSlot, mutation: Mutation) -> Edit<'_, 'a> {
         let peer = &self.live(slot).peer;
         let initial = peer.initial;
         let metrics = peer.core.metrics();
@@ -402,75 +409,38 @@ impl<'a> Sessions<'a> {
         }
     }
 
-    fn refresh(&mut self, slot: usize, was_initial: Option<HandshakeBounds>) {
-        let (initial, logical, closed) =
-            self.slots[slot]
-                .row
-                .as_mut()
-                .map_or((None, None, false), |row| {
-                    let peer = &mut row.peer;
-                    if peer.core.phase() == Phase::Closed {
-                        peer.initial = None;
-                        (None, None, true)
-                    } else {
-                        (
-                            peer.initial,
-                            peer.core.deadline().filter(|&at| at != u64::MAX),
-                            false,
-                        )
-                    }
-                });
-        if was_initial != initial {
-            self.native.update(
-                &mut self.slots,
-                slot,
-                |s| &mut s.native,
-                |s, _| s.native_target(),
-            );
-            self.proto.update(
-                &mut self.slots,
-                slot,
-                |s| &mut s.proto,
-                |s, _| s.proto_target(),
-            );
+    fn refresh(&mut self, slot: PackedSlot, was_initial: Option<HandshakeBounds>) {
+        let row = self.live_mut(slot);
+        let logical = if row.peer.core.phase() == Phase::Closed {
+            row.peer.initial = None;
+            None
+        } else {
+            row.peer.core.deadline().filter(|&at| at != u64::MAX)
+        };
+        let initial_changed = row.peer.initial != was_initial;
+        let logical_changed = row.logical_at != logical;
+        row.logical_at = logical;
+        let eligible = row.retirement_key().is_some();
+        if initial_changed {
+            self.indexes.update_initial(&self.rows, slot);
         }
-        if self.slots[slot].logical_at != logical {
-            self.slots[slot].logical_at = logical;
-            self.logical.update(
-                &mut self.slots,
-                slot,
-                |s| &mut s.logical,
-                |s, _| s.logical_target(),
-            );
+        if logical_changed {
+            self.indexes.update_logical(&self.rows, slot);
         }
-        let original = &self.slots[slot];
-        if original.retirement.is_indexed() != (closed && original.callbacks == 0) {
-            self.retirement.update(
-                &mut self.slots,
-                slot,
-                |s| &mut s.retirement,
-                |s, _| s.retirement_key(),
-            );
-        }
+        self.indexes.update_retirement(&self.rows, slot, eligible);
     }
 
     pub(super) fn logical_target(&self) -> Option<u64> {
-        let slot = self.logical.first(&self.slots, |s| &s.logical)?;
-        self.slots[slot].logical_at
+        self.indexes.logical(&self.rows).map(|(_, at)| at)
     }
 
-    fn next_native(&self) -> Option<(usize, Instant)> {
-        let slot = self.native.first(&self.slots, |s| &s.native)?;
-        Some((slot, self.slots[slot].native_target()?.0))
-    }
-
-    fn expire(&mut self, slot: usize) -> (Key, HostError) {
+    fn expire(&mut self, slot: PackedSlot) -> (Key, HostError) {
         let key = self.live(slot).key;
         (key, self.edit_slot(slot, Mutation::External).expire_proto())
     }
 
     pub(super) fn poll_native_guard(&mut self, cx: &mut Context<'_>) -> Option<(Key, HostError)> {
-        let Some((slot, at)) = self.next_native() else {
+        let Some((slot, at)) = self.indexes.native(&self.rows) else {
             self.native_alarm = None;
             return None;
         };
@@ -492,13 +462,12 @@ impl<'a> Sessions<'a> {
 
     pub(super) fn expire_before_io(&mut self, now: u64) -> Option<(Key, HostError)> {
         // Sampling canonical time may have crossed the original native bound.
-        if let Some((slot, at)) = self.next_native()
+        if let Some((slot, at)) = self.indexes.native(&self.rows)
             && Instant::now() >= at
         {
             return Some(self.expire(slot));
         }
-        let slot = self.proto.first(&self.slots, |s| &s.proto)?;
-        let (at, _) = self.slots[slot].proto_target()?;
+        let (slot, at) = self.indexes.proto(&self.rows)?;
         (now >= at).then(|| self.expire(slot))
     }
 }
@@ -511,7 +480,7 @@ enum Mutation {
 // Reindex deadlines and account for observations even when a mutation returns early.
 pub(super) struct Edit<'s, 'a> {
     sessions: &'s mut Sessions<'a>,
-    slot: usize,
+    slot: PackedSlot,
     initial: Option<HandshakeBounds>,
     metrics: Metrics,
     reannounce: bool,
@@ -525,34 +494,36 @@ impl Edit<'_, '_> {
     }
 
     pub(super) fn retain_callback(&mut self) {
-        // Each hold has a distinct row in one of two layout-bounded collections.
-        self.sessions.slots[self.slot].callbacks += 1;
+        self.sessions.live_mut(self.slot).retain_callback();
     }
 
     pub(super) fn release_callback(&mut self) -> Result<(), Error> {
-        let pending = &mut self.sessions.slots[self.slot].callbacks;
-        *pending = pending.checked_sub(1).ok_or(Error::Conflict)?;
-        Ok(())
+        self.sessions.live_mut(self.slot).release_callback()
     }
 
-    pub(super) fn retain_replay(&mut self) {
-        self.retain_callback();
-        // Every claim has a distinct nonzero PEERSTORE request ID.
-        self.sessions.slots[self.slot].replay_callbacks += 1;
+    pub(super) fn retain_replay(&mut self, claim: ReplayClaimId) {
+        let row = self.sessions.live_mut(self.slot);
+        row.retain_callback();
+        row.replay_witness = Some(claim);
         if self.was_replay_closing {
-            self.sessions.mark_replay_close(self.slot);
+            self.sessions.queue_replay_close(self.slot);
         }
     }
 
-    pub(super) fn release_replay(&mut self) -> Result<(), Error> {
-        let remaining = self.sessions.slots[self.slot]
-            .replay_callbacks
-            .checked_sub(1)
-            .ok_or(Error::Conflict)?;
-        self.release_callback()?;
-        self.sessions.slots[self.slot].replay_callbacks = remaining;
-        if remaining == 0 && self.sessions.slots[self.slot].replay_close.is_indexed() {
-            self.sessions.update_replay_close(self.slot, None);
+    pub(super) fn release_replay(
+        &mut self,
+        claim: ReplayClaimId,
+        replacement: impl FnOnce() -> Option<ReplayClaimId>,
+    ) -> Result<(), Error> {
+        let row = self.sessions.live_mut(self.slot);
+        row.release_callback()?;
+        if row.replay_witness == Some(claim) {
+            row.replay_witness = replacement();
+            if row.replay_witness.is_none() {
+                self.sessions
+                    .indexes
+                    .update_replay_close(&self.sessions.rows, self.slot, false);
+            }
         }
         Ok(())
     }
@@ -574,11 +545,12 @@ impl DerefMut for Edit<'_, '_> {
 
 impl Drop for Edit<'_, '_> {
     fn drop(&mut self) {
-        let peer = &self.sessions.live(self.slot).peer;
+        let row = self.sessions.live(self.slot);
+        let peer = &row.peer;
         let after = peer.core.metrics();
         let reannounce = peer.reannounce;
-        let close_replay = !self.was_replay_closing
-            && self.sessions.slots[self.slot].replay_callbacks != 0
+        let close_replay = row.replay_witness.is_some()
+            && !self.was_replay_closing
             && replay_closing(peer.core.phase());
         if self.metrics != after {
             self.sessions.metrics.update_active(&self.metrics, &after);
@@ -590,7 +562,7 @@ impl Drop for Edit<'_, '_> {
         }
         self.sessions.refresh(self.slot, self.initial);
         if close_replay {
-            self.sessions.mark_replay_close(self.slot);
+            self.sessions.queue_replay_close(self.slot);
         }
         if matches!(self.mutation, Mutation::External) {
             self.sessions.schedule(self.slot);

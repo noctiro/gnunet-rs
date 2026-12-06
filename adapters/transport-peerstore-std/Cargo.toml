@@ -1,0 +1,40 @@
+[package]
+name = "gnunet-transport-peerstore-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+local-key = ["gnunet-pils-host/local-key"]
+
+[dependencies]
+gnunet-transport.workspace = true
+gnunet-transport-dv-bridge-host.workspace = true
+gnunet-transport-dv-crypto.workspace = true
+gnunet-transport-dv-runtime-host.workspace = true
+gnunet-transport-dv-store-host.workspace = true
+gnunet-transport-ipc-host.workspace = true
+gnunet-eddsa.workspace = true
+gnunet-native.workspace = true
+gnunet-peerstore.workspace = true
+gnunet-peerstore-host = { workspace = true, features = ["bootstrap"] }
+gnunet-pils.workspace = true
+gnunet-pils-host = { workspace = true, features = ["client"] }
+gnunet-client-host.workspace = true
+gnunet-config.workspace = true
+gnunet-resolver-broker.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
+gnunet-service-runtime.workspace = true
+gnunet-types.workspace = true
+gnunet-hello = { workspace = true, features = ["alloc"] }
+gnunet-wire.workspace = true
+getrandom.workspace = true
+tokio = { workspace = true, features = ["net", "time", "rt", "io-util"] }
+
+[lints]
+workspace = true
+[dev-dependencies]
+gnunet-pils = { workspace = true, features = ["service"] }
+gnunet-pils-host = { workspace = true, features = ["service"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }

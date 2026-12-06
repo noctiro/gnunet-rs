@@ -304,7 +304,7 @@ fn encryption_label(record: Record<'_>) -> Result<[u8; 31], Fault> {
     prefix_base32(room_key, &mut out[15..23])?;
     // Only the official ciphertext516 is hashed. No private key identifier.
     prefix_base32(
-        &gnunet_crypto::hash512(encrypted_private_data),
+        &gnunet_hash::hash512(encrypted_private_data),
         &mut out[23..],
     )?;
     Ok(out)

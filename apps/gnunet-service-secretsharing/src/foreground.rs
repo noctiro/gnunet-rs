@@ -1,4 +1,4 @@
-//! Standard SERVICE lifecycle over original IPC, PILS and CONSENSUS owners.
+//! Standard SERVICE lifecycle for the configured peer and its CONSENSUS endpoint.
 use crate::{
     Cause, Mode,
     lifecycle::{Cleanup, Resolver},
@@ -197,19 +197,40 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
     if stopped {
         return Ok(());
     }
-    let live = LiveConfiguration::new(config.duplicate()?);
     let source_clock: Arc<dyn RuntimeClock> = Arc::new(clock);
-    let (context, resolver) = broker::<128, 256>(
-        live.clone(),
-        settings.resolver,
-        native_profile()?,
-        source_clock.clone(),
-    )?;
-    let mut resolver = Resolver::new(resolver, cleanup.clone());
-    let sources = Sources::new(
-        EndpointSource::live(live.clone(), b"pils", context.resolution_context()),
-        EndpointSource::live(live, b"consensus", context.resolution_context()),
-    )?;
+    let cooperation = if let Some(limits) = settings.cooperative_resolver {
+        let (context, driver) = broker::<128, 256>(
+            LiveConfiguration::new(config.duplicate()?),
+            limits,
+            native_profile()?,
+            source_clock.clone(),
+        )?;
+        Some((
+            context.resolution_context(),
+            Resolver::new(driver, cleanup.clone()),
+        ))
+    } else {
+        None
+    };
+    let key_file =
+        config.get_filename(b"PEER", b"PRIVATE_KEY", &gnunet_config::ProcessEnvironment)?;
+    let (sources, mut resolver) = {
+        let key = gnunet_pils_host::identity::load_or_initialize(&key_file)?;
+        match cooperation {
+            Some((resolution, resolver)) => (
+                Sources::cooperative(
+                    key.into_initial_signing_key(),
+                    EndpointSource::fixed_configuration(config, b"consensus", resolution)?,
+                    Default::default(),
+                )?,
+                Some(resolver),
+            ),
+            None => (
+                Sources::local(key.initial_public_key(), source_clock.clone()),
+                None,
+            ),
+        }
+    };
     let mut server = Server::new(
         sources,
         settings.native,
@@ -252,6 +273,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
         }
         notification.signal(&mut signals, &reports).await?;
         let mut grace: Option<Grace> = None;
+        let drivers = 1 + usize::from(resolver.is_some());
         let mut cursor = false;
         loop {
             enum Turn {
@@ -283,7 +305,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
                         return Poll::Ready(Ok(Turn::Stop));
                     }
                     let mut activity = false;
-                    for offset in 0..2 {
+                    for offset in 0..drivers {
                         if grace.as_ref().is_some_and(Grace::expired) {
                             return Poll::Ready(Ok(Turn::Expired));
                         }
@@ -292,7 +314,10 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
                         if reports.failed() {
                             return Poll::Ready(Ok(Turn::Stop));
                         }
-                        if (usize::from(cursor) + offset) % 2 == 0 {
+                        if let Some(resolver) = resolver
+                            .as_mut()
+                            .filter(|_| (usize::from(cursor) + offset) % 2 == 0)
+                        {
                             match resolver.poll(cx, &reports) {
                                 Poll::Ready(Ok(_)) => activity = true,
                                 Poll::Ready(Err(error)) => {
@@ -375,8 +400,10 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
     if failures.report.undrained != 0 && failures.cleanup.is_none() {
         failures.cleanup = Some(gnunet_types::Error::NotReady.into());
     }
-    resolver.close();
-    failures.resolver_close = cleanup.take_error();
+    if let Some(resolver) = &mut resolver {
+        resolver.close();
+        failures.resolver_close = cleanup.take_error();
+    }
     failures.output = {
         let mut output = io::stdout().lock();
         writeln!(

@@ -3,7 +3,7 @@
 import tempfile,unittest
 from pathlib import Path
 from _common import source_files,sha,validated_build,require_disjoint_output
-from validation import validate_inventory,cargo_artifacts,configuration_locale_cases,validate_configuration_locale
+from validation import validate_inventory,configuration_locale_cases,validate_configuration_locale
 import copy,json
 from inventory import FILES,HEADERS,inventory
 class Controls(unittest.TestCase):
@@ -44,13 +44,6 @@ class ProofControls(unittest.TestCase):
     else:value['inputs_unchanged']=False
     receipt.write_text(json.dumps(value))
     with self.assertRaises(ValueError):validated_build(receipt)
- def test_cargo_selection_uses_actual_package_kind_and_unique_artifact(self):
-  base={'reason':'compiler-artifact','package_id':'wanted','target':{'name':'owned','kind':['bin']},'executable':'/owned/actor'}
-  self.assertEqual(cargo_artifacts(json.dumps(base).encode(),'wanted','bin'),{'owned':Path('/owned/actor')})
-  for key,value in [('package_id','other'),('reason','build-script-executed'),('target',{'name':'owned','kind':['example']})]:
-   other=copy.deepcopy(base);other[key]=value;self.assertEqual(cargo_artifacts(json.dumps(other).encode(),'wanted','bin'),{})
-  wrong=copy.deepcopy(base);wrong['executable']='/owned/other'
-  with self.assertRaisesRegex(ValueError,'ambiguous'):cargo_artifacts((json.dumps(base)+'\n'+json.dumps(wrong)).encode(),'wanted','bin')
  def test_required_inventory_cannot_be_reduced_or_only_status_approved(self):
   package=Path(__file__).resolve().parents[1]
   sample=json.loads((package/'inventory.json').read_text())['definitions'][0]

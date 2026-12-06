@@ -202,10 +202,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check name replacement and slot retirement with bounded storage"
-    )]
     fn fixed_name_replacement_and_retirement_preserve_pool_capacity() -> Result<(), Error> {
         use crate::{
             Instance, OriginalPool, OriginalPoolInstance, OriginalSlot,

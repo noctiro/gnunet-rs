@@ -42,7 +42,22 @@ async fn route(control: &Controller, action: RouteAction) -> io::Result<RouteReq
     loop {
         match control.next(Duration::ZERO) {
             Some(Command::Route(request)) if request.action == action => return Ok(request),
-            Some(_) => return Err(io::Error::other("unexpected VPN command")),
+            Some(Command::Route(request)) => {
+                return Err(io::Error::other(format!(
+                    "expected VPN route {action:?}, got {:?}",
+                    request.action
+                )));
+            }
+            Some(Command::Write(_)) => {
+                return Err(io::Error::other(format!(
+                    "expected VPN route {action:?}, got a packet write"
+                )));
+            }
+            Some(Command::Closed) => {
+                return Err(io::Error::other(format!(
+                    "VPN provider closed before route {action:?}"
+                )));
+            }
             None => tokio::time::sleep(Duration::from_millis(1)).await,
         }
     }
@@ -95,7 +110,7 @@ fn embedded_readiness_requires_native_settings_and_live_cadet() -> Result<(), Bo
             )?;
             let stop = Rc::new(Notify::new());
             let ready = Rc::new(Cell::new(false));
-            let task = tokio::task::spawn_local({
+            let mut task = tokio::task::spawn_local({
                 let stop = stop.clone();
                 let ready = ready.clone();
                 let vpn = vpn.clone();
@@ -125,7 +140,18 @@ fn embedded_readiness_requires_native_settings_and_live_cadet() -> Result<(), Bo
                 }
             });
 
-            let install = route(&control, RouteAction::Install).await?;
+            let mut installing = pin!(route(&control, RouteAction::Install));
+            let install = poll_fn(|cx| {
+                if let Poll::Ready(stopped) = Pin::new(&mut task).poll(cx) {
+                    return Poll::Ready(Err(match stopped {
+                        Ok(Ok(_)) => "VPN exited before installing routes".into(),
+                        Ok(Err(error)) => Box::<dyn StdError>::from(error),
+                        Err(error) => error.into(),
+                    }));
+                }
+                installing.as_mut().poll(cx).map_err(Into::into)
+            })
+            .await?;
             if ready.get() {
                 return Err("VPN announced readiness before settings receipt".into());
             }

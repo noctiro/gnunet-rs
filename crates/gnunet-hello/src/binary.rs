@@ -11,7 +11,7 @@ use crate::{
 };
 #[cfg(feature = "alloc")]
 use alloc::{borrow::Cow, vec::Vec};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 use gnunet_wire::official::{AbsoluteTime, Frame, HEADER_LEN, message_type};
 
@@ -77,7 +77,26 @@ impl<'a> NormalizedMessage<'a> {
         claimed_peer: Option<EddsaPublicKey>,
         limits: Limits,
     ) -> Result<Self, WorkspaceError> {
-        let binary = Binary::message(input, claimed_peer, limits)?;
+        Self::from_binary(Binary::message(input, claimed_peer, limits)?, limits)
+    }
+
+    /// Normalize the addresses in an already checked HELLO_URI or DHT_P2P_HELLO frame.
+    /// A DHT message requires the claimed peer from its envelope.
+    ///
+    /// # Errors
+    /// Refuses invalid message fields, invalid or oversized addresses, or allocation failure.
+    pub fn from_frame(
+        frame: Frame<'a>,
+        claimed_peer: Option<EddsaPublicKey>,
+        limits: Limits,
+    ) -> Result<Self, WorkspaceError> {
+        if frame.encoded_len() > limits.maximum_input_bytes {
+            return Err(Error::Capacity.into());
+        }
+        Self::from_binary(Binary::message_frame(frame, claimed_peer, limits)?, limits)
+    }
+
+    fn from_binary(binary: Binary<'a>, limits: Limits) -> Result<Self, WorkspaceError> {
         let (addresses, count) = if let Some(hello) = binary.canonical(limits)? {
             (Cow::Borrowed(hello.address_bytes()), hello.address_count())
         } else {
@@ -197,23 +216,31 @@ impl<'a> Binary<'a> {
         limits: Limits,
     ) -> Result<Self, Error> {
         limits.check_input(input)?;
-        match Frame::decode(input)?.header().message_type() {
+        Self::message_frame(Frame::decode(input)?, claimed_peer, limits)
+    }
+
+    fn message_frame(
+        frame: Frame<'a>,
+        claimed_peer: Option<EddsaPublicKey>,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        const BODY_START: usize = MESSAGE_PREFIX_LEN - HEADER_LEN;
+        const DHT_ADDRESSES: usize = DHT_MESSAGE_FIXED_LEN - HEADER_LEN;
+        let payload = frame.payload();
+        match frame.header().message_type() {
             message_type::HELLO_URI => {
-                if input.len() < MESSAGE_FIXED_LEN {
-                    return Err(Error::Truncated);
-                }
-                Self::block(&input[MESSAGE_PREFIX_LEN..], limits)
+                Self::block(payload.get(BODY_START..).ok_or(Error::Truncated)?, limits)
             }
             message_type::DHT_P2P_HELLO => {
-                if input.len() < DHT_MESSAGE_FIXED_LEN {
+                if payload.len() < DHT_ADDRESSES {
                     return Err(Error::Truncated);
                 }
                 Ok(Self {
                     header: BlockHeader::from_body(
                         claimed_peer.ok_or(Error::InvalidInput)?,
-                        &input[MESSAGE_PREFIX_LEN..DHT_MESSAGE_FIXED_LEN],
+                        &payload[BODY_START..DHT_ADDRESSES],
                     )?,
-                    addresses: &input[DHT_MESSAGE_FIXED_LEN..],
+                    addresses: &payload[DHT_ADDRESSES..],
                 })
             }
             _ => Err(Error::Unsupported),
@@ -245,6 +272,14 @@ impl<'a> Binary<'a> {
         if let Some(canonical) = self.canonical(limits)? {
             return canonical.to_builder(storage, limits);
         }
+        self.normalize_into(storage, limits)
+    }
+
+    pub(super) fn normalize_into<'out>(
+        self,
+        storage: &'out mut [u8],
+        limits: Limits,
+    ) -> Result<HelloBuilder<'out>, Error> {
         let mut builder = HelloBuilder::new(storage, limits);
         builder.parse_raw(self.addresses)?;
         Ok(builder)
@@ -260,4 +295,72 @@ impl<'a> Binary<'a> {
         }
         Ordered::collect(checked_records(self.addresses), limits)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_block_borrows_and_unordered_block_uses_scratch() -> Result<(), Error> {
+    const CANONICAL: &[u8] = b"z://last\0a://first\0";
+    const UNORDERED: &[u8] = b"a://first\0z://last\0";
+    let mut block = [0; BLOCK_HEADER_LEN + CANONICAL.len()];
+    let limits = Limits {
+        maximum_input_bytes: block.len(),
+        maximum_address_bytes: CANONICAL.len(),
+        maximum_addresses: 2,
+    };
+    block[BLOCK_HEADER_LEN..].copy_from_slice(CANONICAL);
+    let parsed = Hello::parse_block_borrowing(&block, &mut [], limits)?;
+    assert!(core::ptr::eq(
+        parsed.address_bytes(),
+        &block[BLOCK_HEADER_LEN..]
+    ));
+
+    block[BLOCK_HEADER_LEN..].copy_from_slice(UNORDERED);
+    let mut scratch = [0; CANONICAL.len()];
+    let storage = scratch.as_ptr();
+    let parsed = Hello::parse_block_borrowing(&block, &mut scratch, limits)?;
+    assert_eq!(parsed.address_bytes(), CANONICAL);
+    assert_eq!(parsed.address_bytes().as_ptr(), storage);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "alloc"))]
+#[test]
+fn checked_frame_borrows_the_declared_hello_prefix() -> Result<(), WorkspaceError> {
+    let message = include_bytes!("../tests/fixtures/bound.message");
+    let mut input = message.to_vec();
+    input.extend_from_slice(b"trailing");
+    let limits = Limits {
+        maximum_input_bytes: input.len(),
+        maximum_address_bytes: 256,
+        maximum_addresses: 16,
+    };
+    let (frame, tail) = Frame::decode_prefix(&input)?;
+    assert_eq!(tail, b"trailing");
+    let parsed = NormalizedMessage::from_frame(frame, None, limits)?;
+    let expected = &input[MESSAGE_FIXED_LEN..message.len()];
+    assert!(matches!(
+        parsed.into_address_bytes(),
+        Cow::Borrowed(bytes) if core::ptr::eq(bytes, expected)
+    ));
+    assert!(matches!(
+        NormalizedMessage::parse(&input, None, limits),
+        Err(WorkspaceError::Input(Error::InvalidInput))
+    ));
+    assert_eq!(
+        Frame::decode_prefix(&input[..message.len() - 1]),
+        Err(Error::Truncated)
+    );
+    assert!(matches!(
+        NormalizedMessage::from_frame(
+            frame,
+            None,
+            Limits {
+                maximum_input_bytes: frame.encoded_len() - 1,
+                ..limits
+            },
+        ),
+        Err(WorkspaceError::Input(Error::Capacity))
+    ));
+    Ok(())
 }

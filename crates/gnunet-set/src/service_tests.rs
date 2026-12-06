@@ -548,7 +548,7 @@ fn large_shared_sets_iteration_and_concurrent_unions_charge_payload_once() -> Re
     let mut service = Service::new(&mut instance, limits, Abi::native(), 0)?;
     let client = service.attach_client()?;
     request(&mut service, client, ClientRequest::Create { operation: 2 })?;
-    let mut payload = alloc::vec![0; 65527];
+    let mut payload = alloc::vec![0; wire::MAX_MUTATION_ELEMENT_BYTES];
     for id in 0..128u32 {
         payload[..4].copy_from_slice(&id.to_be_bytes());
         request(

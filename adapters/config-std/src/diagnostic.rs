@@ -51,6 +51,74 @@ pub struct Site {
     /// Original macro invocation line.
     pub line: u32,
 }
+impl Site {
+    pub(crate) const fn configuration(
+        id: &'static str,
+        function: &'static [u8],
+        line: u32,
+    ) -> Self {
+        Self {
+            id,
+            file: b"configuration.c",
+            function,
+            line,
+        }
+    }
+}
+
+/// Static source metadata for a native failure. The actual path and error are
+/// borrowed from the failing operation.
+pub(crate) struct Syscall {
+    pub(crate) site: Site,
+    pub(crate) level: Level,
+    pub(crate) component: Option<&'static [u8]>,
+    pub(crate) operation: &'static [u8],
+}
+
+impl Syscall {
+    pub(crate) const OPEN_DIRECTORY: Self = Self::disk(
+        Site {
+            id: "config.disk.opendir",
+            file: b"disk.c",
+            function: b"GNUNET_DISK_directory_scan",
+            line: 906,
+        },
+        Level::WARNING,
+        b"opendir",
+    );
+    pub(crate) const OPEN_FILE: Self = Self::disk(
+        Site {
+            id: "config.disk.open",
+            file: b"disk.c",
+            function: b"GNUNET_DISK_file_open",
+            line: 1367,
+        },
+        Level::WARNING,
+        b"open",
+    );
+
+    pub(crate) const fn disk(site: Site, level: Level, operation: &'static [u8]) -> Self {
+        Self {
+            site,
+            level,
+            component: Some(b"util-disk"),
+            operation,
+        }
+    }
+
+    pub(crate) const fn atomic_write(
+        id: &'static str,
+        line: u32,
+        operation: &'static [u8],
+    ) -> Self {
+        Self {
+            site: Site::configuration(id, b"write_buffer_atomic", line),
+            level: Level::WARNING,
+            component: None,
+            operation,
+        }
+    }
+}
 /// One original call-site observation, emitted before parser progress continues.
 #[derive(Clone, Copy, Debug)]
 pub struct Diagnostic<'a> {

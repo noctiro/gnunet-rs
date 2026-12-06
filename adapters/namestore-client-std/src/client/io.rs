@@ -1,15 +1,16 @@
 //! Actual original NAMESTORE source cursors and opaque checked responses.
-use super::{Client, Mode, Origin};
-use crate::{
-    ControlKind, Epoch, Error, Kind, LocalReason, LossCause, Progress, Reply, SecretKey, ipc,
+use super::{
+    Client, Mode, Origin,
+    reply::{Expected, check_zone},
 };
+use crate::{ControlKind, Epoch, Error, Kind, LocalReason, LossCause, Progress, Reply, ipc};
 use gnunet_client_host::channel::ConnectionStep;
 use gnunet_service_runtime::{
     clock::Deadline,
-    framing::{Class, ReadStep, ReceiveStorage},
+    framing::{Class, ReadStep, ReceiveLayout, ReceiveStorage},
 };
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::identity::SecretKeyView;
+use gnunet_wire::official::message_type::NAMESTORE_RECORD_RESULT;
 use std::{
     future::{Future, poll_fn},
     task::{Context, Poll},
@@ -17,17 +18,24 @@ use std::{
 };
 use tokio::time::Instant;
 
+#[cfg(test)]
+mod tests;
+
 const FOLLOW_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
-impl<'id> Client<'id> {
-    fn zone(expected: Option<&SecretKey>, actual: SecretKeyView<'_>) -> Result<(), Fault> {
-        if let Some(expected) = expected {
-            let returned = SecretKey::from_serialized(actual.expose_serialized())?;
-            if !expected.constant_time_eq(&returned) {
-                return Err(Fault::Authentication);
-            }
+// Delivered stream records keep their allocation after the next read.
+const STREAM_RECEIVE_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::exact(NAMESTORE_RECORD_RESULT)]);
+
+impl Mode {
+    const fn receive_storage(self) -> ReceiveStorage {
+        match self {
+            Self::General => ReceiveStorage::TransferLarge,
+            Self::Iterator | Self::Monitor => STREAM_RECEIVE_STORAGE,
         }
-        Ok(())
     }
+}
+
+impl<'id> Client<'id> {
     fn records(&self, label: ipc::CString<'_>, records: ipc::Records<'_>) -> Result<(), Fault> {
         if label.wire_bytes().len() > self.limits.label_bytes
             || usize::from(records.count()) > self.limits.records
@@ -73,8 +81,7 @@ impl<'id> Client<'id> {
         };
         let state = self.operations.reply_target(slot, epoch)?;
         let operation = state.operation;
-        let expected = state.zone;
-        if self.mode != Mode::General {
+        if let Expected::Iterator(expected) | Expected::Monitor(expected) = state.expected {
             match response {
                 ipc::Response::Records {
                     rid,
@@ -86,7 +93,7 @@ impl<'id> Client<'id> {
                     if rid != state.rid {
                         return Err(Fault::Malformed.into());
                     }
-                    Self::zone(expected, zone)?;
+                    check_zone(expected.as_ref(), zone)?;
                     self.records(label, records)?;
                     let stream = self.stream.as_ref().ok_or(Fault::Conflict)?;
                     if stream.stopping {
@@ -123,41 +130,23 @@ impl<'id> Client<'id> {
                 _ => return Err(Fault::Malformed.into()),
             }
         } else {
-            match response {
-                ipc::Response::Generic { .. }
-                    if matches!(state.kind, Kind::Store | Kind::EditCancel) => {}
-                ipc::Response::Lookup {
-                    zone,
-                    label,
-                    records,
-                    found,
-                    reserved,
-                    ..
-                } if state.kind == Kind::Lookup => {
-                    if reserved != 0 || (found == 0 && records.count() != 0) {
-                        return Err(Fault::Malformed.into());
-                    }
-                    Self::zone(expected, zone)?;
-                    self.records(label, records)?;
+            match (state.expected, response) {
+                (Expected::Store | Expected::EditCancel, ipc::Response::Generic { .. }) => {}
+                (Expected::Lookup(lookup), response) => {
+                    lookup.check(response, self.limits.records)?;
                 }
-                ipc::Response::Records {
-                    zone,
-                    label,
-                    records,
-                    ..
-                } if state.kind == Kind::Lookup => {
-                    Self::zone(expected, zone)?;
-                    self.records(label, records)?;
-                }
-                ipc::Response::ZoneToName {
-                    zone,
-                    label,
-                    records,
-                    code,
-                    ..
-                } if state.kind == Kind::ZoneToName => {
+                (
+                    Expected::ZoneToName(expected),
+                    ipc::Response::ZoneToName {
+                        zone,
+                        label,
+                        records,
+                        code,
+                        ..
+                    },
+                ) => {
                     if let Some(zone) = zone {
-                        Self::zone(expected, zone)?;
+                        check_zone(Some(expected), zone)?;
                     } else if code == 0 {
                         return Err(Fault::Malformed.into());
                     }
@@ -167,7 +156,7 @@ impl<'id> Client<'id> {
                         return Err(Fault::Malformed.into());
                     }
                 }
-                ipc::Response::Edit { hint, records, .. } if state.kind == Kind::EditBegin => {
+                (Expected::EditBegin, ipc::Response::Edit { hint, records, .. }) => {
                     if hint.is_some_and(|h| h.wire_bytes().len() > self.limits.hint_bytes)
                         || usize::from(records.count()) > self.limits.records
                     {
@@ -566,7 +555,7 @@ impl<'id> Client<'id> {
         if self.channel.framing().is_none() {
             return match self
                 .channel
-                .poll_connect_with_receive_storage(cx, ReceiveStorage::TransferLarge)
+                .poll_connect_with_receive_storage(cx, self.mode.receive_storage())
             {
                 Poll::Pending => self
                     .channel

@@ -1,8 +1,7 @@
-//! Build one original local reveal without creating a PILS or CONSENSUS source.
-//! Signing proves only the supplied signature; actual SIGN/INSERT receipts remain
-//! the enclosing native owner's responsibility.
+//! Build an original local reveal independently of CONSENSUS.
+//! The caller owns its configured signer and the subsequent INSERT.
 use crate::{Error, PeerCommitment, Transcript, round2::Limits};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_secretsharing::{self as math, Commitments, Evaluation, FairProver, Group, Polynomial};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
@@ -530,7 +529,7 @@ impl Drop for OwnRevealBuilder {
 }
 
 /// Actual completed local proofs and the unchanged unique Round1 material.
-/// This does not establish a PILS operation, native INSERT or completed DKG.
+/// Preparing bytes alone does not establish an INSERT or a completed DKG.
 pub struct PreparedReveal {
     transcript: Transcript,
     bytes: Vec<u8>,
@@ -553,7 +552,7 @@ impl PreparedReveal {
         &self.transcript.roster[self.transcript.local]
     }
     /// Verify the actual signature under that original peer before attaching it.
-    /// A supplied signature is not evidence of a PILS request/whole write.
+    /// Attaching a valid signature does not establish a CONSENSUS write.
     pub fn accept_signature(mut self, signature: EddsaSignature) -> Result<SignedOwnReveal, Error> {
         check_target(
             self.transcript.bounds,

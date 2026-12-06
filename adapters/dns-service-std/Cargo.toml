@@ -5,35 +5,75 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Parent transport and privileged packet provisioning are separate process roles.
+helper-process = ["unix-helper-process", "dep:gnunet-service-runtime"]
+unix-helper-process = ["dep:nix", "nix?/signal", "dep:tokio"]
+helper-backend = ["dep:gnunet-tun-host", "dep:libc", "dep:nix", "nix?/fs", "dep:sha2", "dep:tokio"]
+tun-device = ["dep:gnunet-tun-host"]
+configured = ["configured-runtime", "unix-helper-process", "dep:gnunet-service-startup"]
+configured-runtime = [
+    "gnunet-dns-config/configuration",
+    "dep:gnunet-client-host",
+    "dep:gnunet-config",
+    "dep:gnunet-statistics-host",
+    "dep:gnunet-program-host",
+    "dep:gnunet-resolver-broker",
+]
+apple-dns-proxy = [
+    "configured-runtime",
+    "dep:gnunet-apple-dns-proxy",
+    "dep:gnunet-dnsstub",
+    "gnunet-dns-config/apple-provider",
+]
+
 [dependencies]
+gnunet-dns-config.workspace = true
+gnunet-client-host = { workspace = true, optional = true }
+gnunet-config = { workspace = true, optional = true }
 gnunet-dns-interception = { workspace = true, features = ["alloc"] }
 gnunet-dnsstub-host.workspace = true
+gnunet-statistics-host = { workspace = true, optional = true }
+gnunet-program-host = { workspace = true, features = ["runtime-clock"], optional = true }
+gnunet-resolver-broker = { workspace = true, optional = true }
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-vpn.workspace = true
-gnunet-tun-host.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "process", "io-util", "signal", "sync"] }
+gnunet-tun-host = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 zeroize = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 gnunet-native.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+gnunet-service-runtime = { workspace = true, features = ["process"], optional = true }
 gnunet-wfp-dns.workspace = true
 gnunet-wfp-dns-host = { path = "../wfp-dns-std" }
+tokio = { workspace = true, features = ["io-util", "sync"] }
 
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-gnunet-native = { workspace = true, features = ["dns-proxy"] }
-gnunet-dnsstub = { workspace = true, features = ["alloc"] }
+[target.'cfg(any(target_os = "macos", all(target_os = "ios", not(target_abi = "macabi")), target_os = "visionos"))'.dependencies]
+gnunet-apple-dns-proxy = { workspace = true, features = ["provider"], optional = true }
+gnunet-dnsstub = { workspace = true, features = ["alloc"], optional = true }
+tokio = { workspace = true, features = ["io-util"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
-gnunet-crypto.workspace = true
+libc = { workspace = true, features = ["std"], optional = true }
 gnunet-native = { workspace = true, features = ["socket-io"] }
+sha2 = { workspace = true, optional = true }
 
-[target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["fs", "user", "signal", "process"] }
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))'.dependencies]
+tokio = { workspace = true, features = ["signal"], optional = true }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "visionos")))'.dependencies]
+gnunet-service-startup = { workspace = true, optional = true }
+
+[target.'cfg(all(unix, not(any(target_os = "ios", target_os = "visionos"))))'.dependencies]
+nix = { workspace = true, features = ["user", "process"], optional = true }
+tokio = { workspace = true, features = ["process", "io-util"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

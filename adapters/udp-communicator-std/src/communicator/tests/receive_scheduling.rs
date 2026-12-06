@@ -30,7 +30,8 @@ async fn promoted_socket_resumes_its_held_receipt_when_effect_room_returns() -> 
         let mut packets = Sender::new(
             remote.peer(),
             local.peer(),
-            scan.profile().sender_policy(),
+            scan.layout(),
+            TxPolicy::default(),
             100,
         )?;
         owner.sockets.enable_scans(sockets::Scans::new(2)?);
@@ -60,10 +61,12 @@ async fn promoted_socket_resumes_its_held_receipt_when_effect_room_returns() -> 
                     format!("received before effect room: {activity:?}").into()
                 ));
             }
-            if owner.sockets.get(index).ok_or(Error::Stale)?.is_quiescent() {
-                Poll::Pending
-            } else {
+            let socket = owner.sockets.get(index).ok_or(Error::Stale)?;
+            if let Some(backing) = socket.received_backing_bytes() {
+                assert!(backing < packet.bytes().len() * 2);
                 Poll::Ready(Ok::<(), Box<dyn std::error::Error>>(()))
+            } else {
+                Poll::Pending
             }
         })
         .await?;

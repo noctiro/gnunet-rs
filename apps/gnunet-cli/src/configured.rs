@@ -8,25 +8,42 @@ use gnunet_program_host::{
     shared_clock::SharedClock,
 };
 use std::{
+    env::ArgsOs,
     error::Error,
+    ffi::OsString,
     fmt,
     future::{Future, poll_fn},
-    io,
     sync::Arc,
     task::Poll,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub(crate) fn prepare(
+pub(crate) struct Startup<A> {
+    pub(crate) clock_subscriptions: usize,
+    pub(crate) arguments: A,
+}
+
+impl Default for Startup<fn() -> (ArgsOs, program::Environment)> {
+    fn default() -> Self {
+        Self {
+            clock_subscriptions: 128,
+            arguments: || (std::env::args_os(), program::Environment::capture()),
+        }
+    }
+}
+
+pub(crate) fn prepare<I: IntoIterator<Item = OsString>>(
     binary: &'static [u8],
     help: &'static [u8],
     options: Options<'_>,
+    startup: Startup<impl FnOnce() -> (I, program::Environment)>,
 ) -> Result<Option<(Box<program::Prepared>, SharedClock)>> {
-    let clock = SharedClock::native(128)?;
+    let clock = SharedClock::native(startup.clock_subscriptions)?;
     let configuration =
         Configuration::create(Arc::new(ProjectData::default()), Default::default())?;
     let mut logger = Logger::new(binary, std::process::id(), false)?;
+    let (arguments, environment) = (startup.arguments)();
     let preparation = program::prepare_installed(
         configuration,
         Invocation {
@@ -36,12 +53,9 @@ pub(crate) fn prepare(
             defaults: Defaults::Native,
         },
         options,
-        std::env::args_os(),
-        &program::Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        arguments,
+        &environment,
+        program::PreparationIo::stdio(&mut logger, &clock),
     )?;
     match preparation {
         Preparation::Ready(prepared) => Ok(Some((prepared, clock))),

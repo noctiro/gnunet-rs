@@ -5,7 +5,8 @@ use crate::{
     time::DeadlineSweep,
 };
 use core::{cell::Cell, fmt, num::NonZeroU64, ptr, slice};
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey};
+use gnunet_types::Entropy;
 use gnunet_types::{Duration, Error, MonoInstant};
 
 mod forward;

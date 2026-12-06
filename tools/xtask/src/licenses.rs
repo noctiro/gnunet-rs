@@ -1,4 +1,8 @@
 //! Preserve source notices and the licenses of a selected release graph.
+#[cfg(test)]
+mod tests;
+
+use crate::cargo_selection::{Features, PackageSelection};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,17 +26,16 @@ pub(crate) enum Product {
 }
 
 impl Product {
-    const fn selection(self) -> &'static [&'static str] {
+    const fn selections(self) -> &'static [PackageSelection<'static>] {
+        const SDK: &[PackageSelection<'static>] =
+            &[PackageSelection::new("gnunet-node-sdk", Features::Default)];
+        const DNS_APP: &[PackageSelection<'static>] = &[
+            PackageSelection::new("gnunet-service-dns", Features::Only("macos-dns-proxy")),
+            PackageSelection::new("gnunet-service-dns", Features::Only("macos-dns-control")),
+        ];
         match self {
-            Self::NodeSdk => &["--package", "gnunet-node-sdk"],
-            // The control feature includes the provider's dependency graph.
-            Self::DnsApp => &[
-                "--package",
-                "gnunet-service-dns",
-                "--no-default-features",
-                "--features",
-                "macos-dns-control",
-            ],
+            Self::NodeSdk => SDK,
+            Self::DnsApp => DNS_APP,
         }
     }
 }
@@ -92,7 +95,7 @@ pub(crate) fn run(
         root,
         &cargo,
         targets.iter().map(String::as_str),
-        product.selection(),
+        product.selections(),
         &output,
     )
 }
@@ -101,12 +104,12 @@ pub(crate) fn stage<'a>(
     root: &Path,
     cargo: &OsStr,
     targets: impl IntoIterator<Item = &'a str>,
-    selection: &[impl AsRef<OsStr>],
+    selections: &[PackageSelection<'_>],
     output: &Path,
 ) -> Result<()> {
     let mut packages = BTreeMap::new();
     for target in targets {
-        collect(root, cargo, target, selection, &mut packages)?;
+        collect(root, cargo, target, selections, &mut packages)?;
     }
     let sources = source_notices(root)?;
     fs::create_dir_all(output)?;
@@ -181,47 +184,61 @@ fn collect(
     root: &Path,
     cargo: &OsStr,
     target: &str,
-    selection: &[impl AsRef<OsStr>],
+    selections: &[PackageSelection<'_>],
     packages: &mut BTreeMap<PackageKey, Package>,
 ) -> Result<()> {
     // Cargo tree applies package, feature, edge and target selection. Metadata
     // supplies the selected packages' original source paths and license fields.
-    let tree = cargo_output(
-        Command::new(cargo)
-            .current_dir(root)
-            .args([
-                "tree",
-                "--locked",
-                "--color",
-                "never",
-                "--target",
-                target,
-                "--edges",
-                "normal,no-proc-macro",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}",
-            ])
-            .args(selection),
-    )?;
-    let keys = String::from_utf8(tree)?
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let name = fields.next()?;
-            let version = fields.next()?.strip_prefix('v')?;
-            Some((name.to_owned(), version.to_owned()))
-        })
-        .collect::<BTreeSet<_>>();
+    let mut keys = BTreeSet::new();
+    for selection in selections {
+        let tree = cargo_output(
+            Command::new(cargo)
+                .current_dir(root)
+                .args([
+                    "tree",
+                    "--locked",
+                    "--color",
+                    "never",
+                    "--target",
+                    target,
+                    "--edges",
+                    "normal,no-proc-macro",
+                    "--prefix",
+                    "none",
+                    "--format",
+                    "{p}",
+                ])
+                .args(selection.args()),
+        )?;
+        let tree = String::from_utf8(tree)?;
+        let mut rows = tree
+            .lines()
+            .map(|line| -> Result<PackageKey> {
+                let mut fields = line.split_whitespace();
+                let name = fields.next().ok_or("missing Cargo package name")?;
+                let version = fields
+                    .next()
+                    .and_then(|value| value.strip_prefix('v'))
+                    .ok_or_else(|| format!("missing Cargo package version: {line}"))?;
+                Ok((name.to_owned(), version.to_owned()))
+            })
+            .peekable();
+        if rows.peek().is_none() {
+            return Err(format!("no runtime graph for {selection:?} on {target}").into());
+        }
+        for row in rows {
+            keys.insert(row?);
+        }
+    }
     if keys.is_empty() {
-        return Err(format!("Cargo reported no runtime dependencies for {target}").into());
+        return Err(format!("no Cargo package selection for {target}").into());
     }
     let metadata = cargo_output(Command::new(cargo).current_dir(root).args([
         "metadata",
         "--locked",
         "--format-version",
         "1",
+        "--all-features",
         "--filter-platform",
         target,
     ]))?;

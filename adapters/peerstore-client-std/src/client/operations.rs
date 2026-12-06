@@ -34,8 +34,7 @@ impl Indexes {
         if row.work().is_some() {
             self.work.insert_reserved(slot);
         }
-        self.deadlines.attach(slot);
-        self.deadlines.update(rows, slot, expiry);
+        self.deadlines.update(rows, slot, State::deadline);
     }
 
     fn remove(&mut self, rows: &PackedSlots<State<'_>>, slot: PackedSlot, row: &State<'_>) {
@@ -43,7 +42,7 @@ impl Indexes {
         debug_assert_eq!(previous, Some(slot));
         self.work.remove(slot);
         self.work.reclaim(rows.extent());
-        self.deadlines.remove(rows, slot, expiry);
+        self.deadlines.remove(rows, slot, State::deadline);
         let capacity = self.rids.capacity();
         if capacity > 7 && rows.len() <= capacity / 4 {
             let mut compact = HashMap::new();
@@ -53,10 +52,6 @@ impl Indexes {
             }
         }
     }
-}
-
-fn expiry(state: &State<'_>) -> Option<u64> {
-    Some(state.deadline())
 }
 
 #[derive(Clone, Copy)]
@@ -134,9 +129,10 @@ impl<'id> Operations<'id> {
 
     pub(super) fn next_deadline(&self) -> Option<(u64, PackedSlot)> {
         if let Some(indexes) = &self.indexes {
-            indexes.deadlines.first(&self.rows, expiry)
+            indexes.deadlines.first(&self.rows, State::deadline)
         } else {
-            self.only().map(|(slot, row)| (row.deadline(), slot))
+            self.only()
+                .and_then(|(slot, row)| Some((row.deadline()?, slot)))
         }
     }
 
@@ -156,7 +152,7 @@ impl<'id> Operations<'id> {
             indexes.reserve(slot, limit)?;
             new_indexes = Some(indexes);
         }
-        let slot = self.rows.insert_reserved_with(build)?;
+        let slot = self.rows.reserved_entry()?.try_insert_with(build)?;
         let row = self.rows.get(slot).ok_or(Fault::Stale)?;
         if let Some(indexes) = new_indexes {
             self.indexes = Some(Box::new(indexes));
@@ -189,7 +185,7 @@ impl<'id> Operations<'id> {
                 }
             }
             if deadline_changed {
-                indexes.deadlines.update(&self.rows, slot, expiry);
+                indexes.deadlines.update(&self.rows, slot, State::deadline);
             }
         }
         result

@@ -8,6 +8,9 @@ use brotli_decompressor::{
 const MAX_CONTEXT_BYTES: usize = 256 * 64;
 // The decoder reserves write-ahead space beyond its power-of-two history.
 const HISTORY_SLACK: usize = 1024;
+// Preserve the decoder's default initial size while opting out of speculative
+// growth to the advertised window, which can exceed the caller's output bound.
+const INITIAL_HISTORY_BYTES: u32 = 1024;
 
 pub(super) enum Window {
     Standard,
@@ -35,6 +38,9 @@ pub(super) fn decode(input: &[u8], output: &mut [u8], window: Window) -> Option<
             max_bytes: usize::MAX,
         },
     );
+    if !state.set_initial_ring_buffer_size(INITIAL_HISTORY_BYTES) {
+        return None;
+    }
     let mut available_in = input.len();
     let mut input_offset = 0;
     let mut available_out = output.len();
@@ -124,5 +130,28 @@ mod tests {
         assert_eq!(decode(LARGE_WINDOW, &mut output, Window::Large), Some(8));
         assert_eq!(&output, b"metadata");
         assert_eq!(decode(LARGE_WINDOW, &mut output[..7], Window::Large), None);
+    }
+
+    #[test]
+    fn history_does_not_need_the_full_advertised_window() {
+        // A 64 KiB window, two uncompressed metablocks, and an empty final
+        // metablock. The second data block grows history beyond 16 KiB, but the
+        // complete output fits in 32 KiB of history.
+        const FIRST_BYTES: usize = 16 * 1024;
+        let mut member = [0xf0, 0xff, 0x13].to_vec();
+        member.resize(member.len() + FIRST_BYTES, b'a');
+        member.extend_from_slice(&[0x00, 0x00, 0x08, b'b', 0x03]);
+
+        let mut output = vec![0; FIRST_BYTES + 1];
+        assert_eq!(
+            decode(&member, &mut output, Window::Standard),
+            Some(FIRST_BYTES + 1)
+        );
+        assert!(output[..FIRST_BYTES].iter().all(|&byte| byte == b'a'));
+        assert_eq!(output[FIRST_BYTES], b'b');
+        assert_eq!(
+            decode(&member, &mut output[..FIRST_BYTES], Window::Standard),
+            None
+        );
     }
 }

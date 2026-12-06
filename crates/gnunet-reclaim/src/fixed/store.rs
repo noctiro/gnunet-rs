@@ -133,13 +133,33 @@ impl<'a> AssignedStore<'a> {
         Ok(self.record(&out[..written]))
     }
 
-    // The allocating engine already owns the exact bytes from encode_record.
-    pub(crate) fn record<'wire>(&self, data: &'wire [u8]) -> RecordData<'wire> {
+    #[cfg(feature = "alloc")]
+    pub(crate) fn padded_record_len(&self) -> Result<usize, Error> {
+        gnunet_gnsrecord::serialized_record_len(self.record_type(), self.encoded_len()?)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn encode_padded_record(&self, out: &mut [u8]) -> Result<usize, Error> {
+        let len = self.padded_record_len()?;
+        let out = out.get_mut(..len).ok_or(Error::Capacity)?;
+        let (header, value) = out.split_at_mut(gnunet_gnsrecord::RECORD_HEADER_LEN);
+        let record = self.encode_record(value)?;
+        let written = record.data.len();
+        record.encode_header(header)?;
+        value[written..].fill(0);
+        Ok(len)
+    }
+
+    const fn record_type(&self) -> RecordType {
+        match self.0.object {
+            Object::Attribute(_) => RecordType::RECLAIM_ATTRIBUTE,
+            Object::Credential(_) => RecordType::RECLAIM_CREDENTIAL,
+        }
+    }
+
+    fn record<'wire>(&self, data: &'wire [u8]) -> RecordData<'wire> {
         RecordData {
-            record_type: match self.0.object {
-                Object::Attribute(_) => RecordType::RECLAIM_ATTRIBUTE,
-                Object::Credential(_) => RecordType::RECLAIM_CREDENTIAL,
-            },
+            record_type: self.record_type(),
             expiration_time: self.0.expiration.as_micros(),
             flags: RecordFlags::RELATIVE_EXPIRATION,
             data,

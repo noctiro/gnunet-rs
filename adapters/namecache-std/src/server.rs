@@ -1,25 +1,26 @@
 //! Actual original MQ ownership. A peer's frame/result stays on that physical
 //! source; output capacity is preflighted before any actual cache mutation.
 use crate::dispatch;
-use crate::files::Files;
-use gnunet_namecache::{Cache, Stats};
+use gnunet_namecache::{Cache, Change, Stats};
 use gnunet_resources::{PackedSlot, PackedSlotSet};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection},
     clock::ClockSubscription,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep},
+    framing::{
+        Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep, ReceiveLayout,
+        ReceiveStorage,
+    },
     readiness::FramedSources,
     service::{Listener, PeerAddress, ShutdownMode},
 };
 use gnunet_types::{Duration as LogicalDuration, Error as Fault};
 use gnunet_wire::official::{
     AbsoluteTime,
-    namecache::{RESULT_LEN, Request},
+    message_type::NAMECACHE_BLOCK_CACHE,
+    namecache::{BLOCK_PREFIX, MAX_WIRE_BLOCK_BYTES, QUERY_MESSAGE_LEN, RESULT_LEN, Request},
 };
 use std::{
     future::{Future, poll_fn},
-    io,
-    path::PathBuf,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -32,7 +33,9 @@ mod storage;
 mod tests;
 mod types;
 pub use metrics::Metrics;
-use storage::{CompletedWork, Storage, Work};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+use storage::CompletedWork;
+use storage::Storage;
 pub use types::*;
 #[derive(Clone, Copy)]
 struct Origin {
@@ -48,6 +51,15 @@ enum Input {
     Committing,
 }
 
+const RECEIVE_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::large(NAMECACHE_BLOCK_CACHE, 0)]);
+
+enum Dispatch {
+    Ignored,
+    WaitOutput,
+    Accepted(Origin, Option<(dispatch::Receipt, Option<Change>)>),
+}
+
 struct Peer {
     client: Client,
     io: Framed<Origin>,
@@ -58,9 +70,9 @@ struct Peer {
 struct PendingMutation {
     slot: PackedSlot,
     origin: Origin,
-    reply: dispatch::MutationReply,
+    reply: dispatch::Receipt,
 }
-/// Caller-driven NAMECACHE service with a volatile or private file backend.
+/// Caller-driven NAMECACHE service with volatile or durable storage.
 pub struct Server {
     storage: Storage,
     limits: Limits,
@@ -106,17 +118,18 @@ impl Limits {
         if self.clients == 0
             || self.clients > 1024
             || self.output_frames > 4096
-            || self.frame_bytes < 72
+            || self.frame_bytes < QUERY_MESSAGE_LEN
             || self.output_bytes < self.frame_bytes
         {
             return Err(Fault::Capacity);
         }
+        // One frame's worth of receive storage and one of shared output backing.
+        let per_client = self
+            .output_bytes
+            .checked_add(2 * self.frame_bytes)
+            .ok_or(Fault::Overflow)?;
         self.clients
-            .checked_mul(
-                self.output_bytes
-                    .checked_add(self.frame_bytes)
-                    .ok_or(Fault::Overflow)?,
-            )
+            .checked_mul(per_client)
             .ok_or(Fault::Overflow)?;
         for d in [
             self.first_input,
@@ -138,11 +151,11 @@ impl Server {
     /// Consume an actual cache and supplied shared clock/service policy. This
     /// allocates bounded owner metadata but opens no socket or filesystem.
     pub fn new(cache: Cache, limits: Limits, ports: Ports) -> Result<Self, Error> {
-        Self::with_storage(Storage::new(cache, None), limits, ports)
+        limits.validate()?;
+        Self::with_storage(Storage::memory(cache), limits, ports)
     }
 
     fn with_storage(storage: Storage, limits: Limits, ports: Ports) -> Result<Self, Error> {
-        limits.validate()?;
         let subscription = ports.clock.subscribe().map_err(Error::Clock)?;
         let sample = ports.clock.sample().map_err(Error::Clock)?;
         let next_sweep = sweep_deadline(sample.now, limits.maintenance_interval)?;
@@ -168,21 +181,42 @@ impl Server {
             yield_due: false,
         })
     }
-    /// Open and recover a private cache before serving any request. The one
-    /// writer lease is retained until this server is dropped.
-    pub async fn new_persistent(
-        path: PathBuf,
+    /// Recover the selected backend before serving any request. Persistent
+    /// backends hold their original writer lease until storage retirement.
+    /// Drive local file recovery to completion before retiring the service:
+    /// the blocking operation may already have started when its waiter drops.
+    ///
+    /// # Errors
+    /// Fails on invalid limits, clock or storage errors, including a busy
+    /// writer or invalid persisted state.
+    pub async fn open(
+        backend: &Backend,
         cache_limits: gnunet_namecache::Limits,
         limits: Limits,
         ports: Ports,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        let now = ports.clock.sample().map_err(Error::Clock)?.now;
-        let (files, cache) =
-            tokio::task::spawn_blocking(move || Files::open(&path, cache_limits, now))
-                .await
-                .map_err(io::Error::other)??;
-        Self::with_storage(Storage::new(cache, Some(files)), limits, ports)
+        if cache_limits.block_bytes > MAX_WIRE_BLOCK_BYTES.min(limits.frame_bytes - BLOCK_PREFIX) {
+            return Err(Fault::Capacity.into());
+        }
+        let now = || {
+            ports
+                .clock
+                .sample()
+                .map(|sample| sample.now)
+                .map_err(Error::Clock)
+        };
+        let storage = match backend {
+            Backend::Memory => Storage::memory(Cache::new(cache_limits)?),
+            Backend::Local(local) => {
+                Storage::open_local(local.clone(), cache_limits, now()?).await?
+            }
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(settings) => {
+                Storage::open_postgres(settings, cache_limits, now()?).await?
+            }
+        };
+        Self::with_storage(storage, limits, ports)
     }
     /// Actual source counters, without packet or ciphertext dumps.
     pub const fn report(&self) -> Report {
@@ -243,7 +277,11 @@ impl Server {
                         serial,
                         slot,
                     },
-                    io: Framed::new(connection, self.limits.framing())?,
+                    io: Framed::with_receive_storage(
+                        connection,
+                        self.limits.framing(),
+                        RECEIVE_STORAGE,
+                    )?,
                     next_write: 0,
                     input: Input::Available,
                     read_first: false,
@@ -320,15 +358,17 @@ impl Server {
             }
         }
     }
-    fn release(&mut self, slot: PackedSlot) -> Result<(), Fault> {
+    fn settle_input(&mut self, slot: PackedSlot) -> Result<(), Fault> {
         let peer = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
-        if !peer.io.release_frame() {
-            return Err(Fault::Stale);
-        }
         peer.input = Input::Available;
         self.peers.settled_input(slot)
     }
-    fn process(&mut self, i: PackedSlot, observe: &mut impl FnMut(Event)) -> Result<bool, Fault> {
+    fn process(
+        &mut self,
+        i: PackedSlot,
+        now: AbsoluteTime,
+        observe: &mut impl FnMut(Event),
+    ) -> Result<bool, Fault> {
         // Existing output may still drain while the single storage owner commits.
         let peer = self.peers.get_mut(i).ok_or(Fault::Stale)?;
         let Some(store) = self.storage.ready_mut()? else {
@@ -336,41 +376,86 @@ impl Server {
             self.storage_waiters.insert_reserved(i);
             return Ok(false);
         };
-        let (input, mut queue) = peer.io.frame_and_send_queue().ok_or(Fault::NotReady)?;
-        let request = match Request::decode(input) {
-            Ok(request) => request,
-            Err(Fault::Unsupported) if self.ports.options.tolerant => {
-                self.release(i)?;
-                return Ok(true);
-            }
-            Err(error) => return Err(error),
-        };
-        let origin = Origin {
-            client: peer.client.serial,
-            write: peer.next_write.checked_add(1).ok_or(Fault::Overflow)?,
-            rid: request.request_id(),
-        };
         let metrics = &mut self.metrics;
         let frame_limit = self.limits.frame_bytes;
-        let mutation = match request {
-            Request::Lookup { rid, query } => {
-                let lookup = dispatch::Lookup::new(&mut store.cache, rid, query);
-                if !lookup.enqueue(&mut queue, origin, frame_limit, |event| {
-                    metrics.observe(event)
-                })? {
-                    peer.input = Input::WaitOutput;
-                    return Ok(false);
+        let tolerant = self.ports.options.tolerant;
+        let client = peer.client.serial;
+        let write = peer.next_write;
+        let disposition = peer
+            .io
+            .with_frame_input_and_send_queue(|mut input, mut queue| {
+                let request = match Request::decode(input.bytes()) {
+                    Ok(request) => request,
+                    Err(Fault::Unsupported) if tolerant => return Ok(Dispatch::Ignored),
+                    Err(error) => return Err(error),
+                };
+                let origin = Origin {
+                    client,
+                    write: write.checked_add(1).ok_or(Fault::Overflow)?,
+                    rid: request.request_id(),
+                };
+                if !matches!(request, Request::Lookup { .. })
+                    && !dispatch::reserve(&mut queue, RESULT_LEN, frame_limit)?
+                {
+                    return Ok(Dispatch::WaitOutput);
                 }
-                None
+                let mutation = match request {
+                    Request::Lookup { rid, query } => {
+                        let receipt =
+                            match dispatch::Lookup::from_cache(&mut store.cache, rid, query, now) {
+                                dispatch::Lookup::Answer(lookup) => {
+                                    if !lookup.enqueue(
+                                        &mut queue,
+                                        origin,
+                                        frame_limit,
+                                        |event| metrics.observe(event),
+                                    )? {
+                                        return Ok(Dispatch::WaitOutput);
+                                    }
+                                    None
+                                }
+                                dispatch::Lookup::Expired(lookup) => {
+                                    if !dispatch::reserve(&mut queue, BLOCK_PREFIX, frame_limit)? {
+                                        return Ok(Dispatch::WaitOutput);
+                                    }
+                                    let (reply, change) = lookup.retire(&mut store.cache)?;
+                                    metrics.observe(dispatch::Observation::Lookup);
+                                    Some((reply, Some(change)))
+                                }
+                            };
+                        return Ok(Dispatch::Accepted(origin, receipt));
+                    }
+                    Request::Cache { block: [], .. } => {
+                        dispatch::Mutation::Cache([].as_slice().into())
+                    }
+                    Request::Cache { .. } => {
+                        input.skip_prefix(BLOCK_PREFIX)?;
+                        dispatch::Mutation::Cache(input)
+                    }
+                    Request::Delete { query, .. } => dispatch::Mutation::Delete(query),
+                };
+                let receipt = dispatch::mutate(&mut store.cache, origin.rid, mutation, |event| {
+                    metrics.observe(event)
+                })?;
+                Ok(Dispatch::Accepted(origin, Some(receipt)))
+            })
+            .ok_or(Fault::NotReady)??;
+
+        // A moved backing already advanced RX. Keep the command's original
+        // deadline active until its reply has been admitted, including SQL waits.
+        let (origin, mutation) = match disposition {
+            Dispatch::Ignored => {
+                peer.io.release_frame();
+                self.settle_input(i)?;
+                return Ok(true);
             }
-            request => {
-                if !dispatch::reserve(&mut queue, RESULT_LEN, frame_limit)? {
-                    peer.input = Input::WaitOutput;
-                    return Ok(false);
-                }
-                Some(dispatch::mutate(&mut store.cache, request, |event| {
-                    metrics.observe(event)
-                })?)
+            Dispatch::WaitOutput => {
+                peer.input = Input::WaitOutput;
+                return Ok(false);
+            }
+            Dispatch::Accepted(origin, mutation) => {
+                peer.io.release_frame();
+                (origin, mutation)
             }
         };
         self.report.handled = self.report.handled.saturating_add(1);
@@ -382,18 +467,22 @@ impl Server {
                     origin,
                     reply,
                 };
-                if let Some(change) = change.filter(|_| store.persistent()) {
-                    peer.input = Input::Committing;
-                    self.storage.submit(Work::Request { change, pending })?;
+                let pending = if let Some(change) = change {
+                    let Some(pending) = self.storage.record(change, pending)? else {
+                        peer.input = Input::Committing;
+                        return Ok(true);
+                    };
+                    pending
                 } else {
-                    self.queue_mutation_reply(pending, observe)?;
-                }
+                    pending
+                };
+                self.finish_request(pending, observe)?;
             }
         }
         Ok(true)
     }
 
-    fn queue_mutation_reply(
+    fn finish_request(
         &mut self,
         pending: PendingMutation,
         observe: &mut impl FnMut(Event),
@@ -403,6 +492,9 @@ impl Server {
             origin,
             reply,
         } = pending;
+        if matches!(reply.kind, dispatch::ReceiptKind::ExpiredLookup) {
+            self.record_expiry(1, observe);
+        }
         let Some(peer) = self
             .peers
             .get_mut(slot)
@@ -410,12 +502,14 @@ impl Server {
         else {
             return Ok(());
         };
-        observe(Event::Result {
-            client: peer.client.clone(),
-            rid: origin.rid,
-            delete: reply.delete,
-            result: reply.result,
-        });
+        if let dispatch::ReceiptKind::Mutation { delete, result } = reply.kind {
+            observe(Event::Result {
+                client: peer.client.clone(),
+                rid: origin.rid,
+                delete,
+                result,
+            });
+        }
         peer.io
             .enqueue_owned(reply.frame, origin, Class::Ordinary)
             .map_err(|e| e.reason)?;
@@ -433,7 +527,7 @@ impl Server {
         peer.next_write = origin.write;
         let client = peer.client.clone();
         self.peers.arm_output(slot, self.limits.output_lifetime)?;
-        self.release(slot)?;
+        self.settle_input(slot)?;
         observe(Event::Queued {
             client,
             rid: origin.rid,
@@ -455,6 +549,7 @@ impl Server {
         }
     }
 
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
     fn poll_commit(
         &mut self,
         cx: &mut Context<'_>,
@@ -479,7 +574,8 @@ impl Server {
                     && self.peers.expired(slot)
                 {
                     self.close_index(slot, CloseCause::Deadline, observe);
-                } else if let Err(error) = self.queue_mutation_reply(pending, observe) {
+                }
+                if let Err(error) = self.finish_request(pending, observe) {
                     self.close_index(slot, CloseCause::Protocol(error), observe);
                 }
             }
@@ -489,9 +585,10 @@ impl Server {
     fn dispatch_input(
         &mut self,
         slot: PackedSlot,
+        now: AbsoluteTime,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
-        match self.process(slot, observe) {
+        match self.process(slot, now, observe) {
             Ok(true) => Poll::Ready(Ok(Progress::Activity)),
             Ok(false) => Poll::Pending,
             Err(e) => {
@@ -505,6 +602,7 @@ impl Server {
         &mut self,
         cx: &mut Context<'_>,
         i: PackedSlot,
+        now: AbsoluteTime,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
         let peer = self.peers.get(i).ok_or(Fault::Stale)?;
@@ -512,7 +610,7 @@ impl Server {
             return Poll::Pending;
         }
         if peer.io.frame().is_some() {
-            return self.dispatch_input(i, observe);
+            return self.dispatch_input(i, now, observe);
         }
         if self.shutdown.is_some() {
             return Poll::Pending;
@@ -574,6 +672,7 @@ impl Server {
         &mut self,
         cx: &mut Context<'_>,
         i: PackedSlot,
+        now: AbsoluteTime,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
         if self.peers.expired(i) {
@@ -581,7 +680,11 @@ impl Server {
             return Poll::Ready(Ok(Progress::Activity));
         }
         let peer = self.peers.get(i).ok_or(Fault::Stale)?;
-        if self.shutdown.is_some() && peer.io.frame().is_none() && peer.io.queued_frames() == 0 {
+        if self.shutdown.is_some()
+            && peer.input != Input::Committing
+            && peer.io.frame().is_none()
+            && peer.io.queued_frames() == 0
+        {
             self.close_index(i, CloseCause::Shutdown, observe);
             return Poll::Ready(Ok(Progress::Activity));
         }
@@ -589,7 +692,7 @@ impl Server {
         for direction in 0..2 {
             let reading = (direction == 0) == read_first;
             let step = if reading {
-                self.read_peer(cx, i, observe)
+                self.read_peer(cx, i, now, observe)
             } else {
                 self.write_peer(cx, i, observe)
             };
@@ -615,6 +718,7 @@ impl Server {
     fn poll_peers(
         &mut self,
         cx: &mut Context<'_>,
+        now: AbsoluteTime,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
         if let Some((deadline, slot)) = self.peers.first_deadline()
@@ -632,7 +736,7 @@ impl Server {
         let began = self.peers.begin(cx.waker());
         if began {
             while let Some((slot, wake)) = self.peers.next_ready() {
-                let result = self.peer(&mut Context::from_waker(&wake), slot, observe);
+                let result = self.peer(&mut Context::from_waker(&wake), slot, now, observe);
                 if result.is_ready() {
                     self.peers.schedule(slot);
                     return result;
@@ -690,10 +794,13 @@ impl Server {
         if until.is_some_and(|u| Instant::now() >= u) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
         let committed = match self.poll_commit(cx, observe) {
             Poll::Ready(result) => result?,
             Poll::Pending => false,
         };
+        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+        let committed = false;
         match self.subscription.poll_changed(cx, self.revision) {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(Error::Clock(e))),
             Poll::Ready(Ok(s)) => self.revision = s.revision,
@@ -709,14 +816,8 @@ impl Server {
             }
             Poll::Pending => {}
         }
-        if !committed
-            && sample.now >= self.next_sweep
-            && let Some(store) = self.storage.ready_mut()?
-        {
-            if store.persistent() {
-                self.storage.submit(Work::Expiry { cutoff: sample.now })?;
-            } else {
-                let count = store.cache.expire_before(sample.now);
+        if !committed && sample.now >= self.next_sweep && self.storage.is_ready() {
+            if let Some(count) = self.storage.expire(sample.now)? {
                 self.record_expiry(count, observe);
                 self.next_sweep = sweep_deadline(sample.now, self.limits.maintenance_interval)?;
             }
@@ -727,7 +828,7 @@ impl Server {
             let result = if accepting {
                 self.accept(cx, listeners, observe)
             } else {
-                self.poll_peers(cx, observe)
+                self.poll_peers(cx, sample.now, observe)
             };
             if result.is_ready() {
                 self.accept_first = !accepting;
@@ -801,12 +902,25 @@ impl Server {
     ) -> Result<Progress, Error> {
         poll_fn(|cx| self.poll(cx, listeners, until, &mut observe)).await
     }
-    /// Wait for the last submitted file change after the caller closes sources.
+    /// Wait for the last submitted storage change without closing storage.
+    pub async fn finish_storage(&mut self, observe: impl FnMut(Event)) -> Result<(), Error> {
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        {
+            let mut observe = observe;
+            poll_fn(|cx| self.poll_commit(cx, &mut observe)).await?;
+        }
+        #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+        drop(observe);
+        Ok(())
+    }
+
+    /// Close client sources, settle the last change and retire storage.
     /// On success the normal shutdown report includes any completed expiry.
-    pub async fn finish_storage(&mut self, mut observe: impl FnMut(Event)) -> Result<(), Error> {
-        poll_fn(|cx| self.poll_commit(cx, &mut observe))
-            .await
-            .map(|_| ())
+    pub async fn retire_storage(&mut self, mut observe: impl FnMut(Event)) -> Result<(), Error> {
+        self.close_all(&mut observe);
+        self.finish_storage(observe).await?;
+        self.storage.close().await?;
+        Ok(())
     }
 
     /// Immediately close all physical sources. The caller can then await any

@@ -1,7 +1,7 @@
 //! PROGRAM-specific settings layered over the shared communicator setup.
 use super::Failure;
-use crate::{configured::Configured, tls::Profile};
-use gnunet_config::Configuration;
+use crate::{Profile, configured::Configured};
+use gnunet_config::{Configuration, ProcessEnvironment};
 
 pub(super) struct Settings {
     pub configured: Configured,
@@ -10,11 +10,10 @@ pub(super) struct Settings {
 
 impl Settings {
     pub fn read(config: &Configuration, profile: Profile) -> Result<Self, Failure> {
-        let configured = Configured::read(config, profile)?;
+        let configured = Configured::read_standalone(config, profile, &ProcessEnvironment)?;
         let resolver = gnunet_resolver_broker::Limits {
-            max_frame_bytes: 65535,
             io_chunk_bytes: configured.limits.io_slice,
-            max_queued_frames: 8,
+            ..gnunet_resolver_broker::Limits::default()
         };
         Ok(Self {
             configured,

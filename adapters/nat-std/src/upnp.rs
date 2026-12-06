@@ -713,29 +713,7 @@ async fn action_observed(
         post_guard: response.post_guard,
     })
 }
-/// Actual TCP/UDP port-mapping protocol.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Protocol {
-    /// IPPROTO_TCP6.
-    Tcp,
-    /// IPPROTO_UDP17.
-    Udp,
-}
-impl Protocol {
-    /// Actual IP protocol number.
-    pub const fn number(self) -> u8 {
-        match self {
-            Self::Tcp => 6,
-            Self::Udp => 17,
-        }
-    }
-    fn name(self) -> &'static str {
-        match self {
-            Self::Tcp => "TCP",
-            Self::Udp => "UDP",
-        }
-    }
-}
+pub use gnunet_nat::PortProtocol as Protocol;
 /// Original local mapping identity carried in the standard IGD description.
 /// A matching internal endpoint alone does not establish which attempt owns it.
 #[derive(Clone, Debug)]
@@ -770,7 +748,7 @@ impl AddAttempt {
     /// Obtain a fresh, unguessable identity before any mapping mutation.
     pub fn new() -> Result<Self, Error> {
         let mut random = [0; 16];
-        getrandom::fill(&mut random).map_err(HostError::Entropy)?;
+        gnunet_native::entropy::fill_native(&mut random).map_err(HostError::Entropy)?;
         let mut description = *b"GNUnet 00000000000000000000000000000000";
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for (i, value) in random.into_iter().enumerate() {

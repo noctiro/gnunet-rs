@@ -114,6 +114,14 @@ impl ImageRows {
         &self.rows
     }
 
+    pub(super) fn zones(&self) -> usize {
+        if self.rows.is_empty() {
+            0
+        } else {
+            self.directory.starts.len().max(1)
+        }
+    }
+
     pub(super) fn resolve(&self, key: SecretKeyView<'_>) -> Option<&Zone> {
         if self.directory.starts.is_empty() {
             return self
@@ -188,6 +196,10 @@ pub(super) struct ZoneScope<'a> {
 }
 
 impl ZoneScope<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.labels.len()
+    }
+
     pub(super) fn label(&self, label: &[u8]) -> Option<RowIndex> {
         let row = self
             .image
@@ -204,11 +216,7 @@ impl ZoneScope<'_> {
         let old = self.labels.len();
         let untouched = self.image.rows.len() - old;
         let new = total.checked_sub(untouched).ok_or(Error::Conflict)?;
-        let zones = if self.image.rows.is_empty() {
-            0
-        } else {
-            self.image.directory.starts.len().max(1)
-        };
+        let zones = self.image.zones();
         Ok(zones - usize::from(old != 0) + usize::from(new != 0))
     }
 
@@ -300,16 +308,12 @@ pub(super) fn slots<T>(count: usize) -> Result<Vec<T>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inventory::{Budget, image_cost, snapshot};
+    use crate::inventory::{Budget, image_metadata, snapshot};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The snapshot refuses an otherwise valid directory with unbudgeted spare slots."
-    )]
     fn retained_image_budget_includes_directory_capacity() -> Result<(), Error> {
         let mut image = ImageRows::recover(Vec::new(), 0)?;
-        let empty_cost = image_cost(&image)?;
+        let (empty_cost, _) = image_metadata(&image)?;
         let directory = Directory {
             order: Order::new(16, true)?,
             starts: slots(4)?,

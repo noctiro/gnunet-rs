@@ -3,7 +3,7 @@
 mod keys;
 mod selection;
 
-use super::{Error, Limits, Mutation, Stored, codec, rows::Rows};
+use super::{Error, Mutation, Stored, codec, rows::Rows};
 use gnunet_datastore::backend::Usage;
 use gnunet_types::Error as ProtocolError;
 use keys::{Keys, Member};
@@ -75,6 +75,15 @@ impl Index {
 
     pub(super) fn from_snapshot(snapshot: codec::Snapshot) -> Result<Self, Error> {
         let (sequence, highwater, rows, usage) = snapshot.into_parts();
+        Self::from_rows(sequence, highwater, rows, usage)
+    }
+
+    pub(super) fn from_rows(
+        sequence: u64,
+        highwater: u64,
+        rows: Rows,
+        usage: Usage,
+    ) -> Result<Self, Error> {
         let mut keys = Keys::default();
         for row in rows.iter() {
             keys.prepare_insert(&rows, row)?.publish();
@@ -101,11 +110,36 @@ impl Index {
             .filter(move |row| row.meta.key == *key)
     }
 
+    pub(super) fn duplicate<E>(
+        &self,
+        key: &[u8; 64],
+        value: &[u8],
+        matches: impl FnMut(&Stored) -> Result<bool, E>,
+    ) -> Result<Option<Stored>, E> {
+        use sha2::{Digest, Sha256};
+        self.duplicate_with_digest(key, value.len(), &Sha256::digest(value).into(), matches)
+    }
+
+    pub(super) fn duplicate_with_digest<E>(
+        &self,
+        key: &[u8; 64],
+        size: usize,
+        digest: &[u8; 32],
+        mut matches: impl FnMut(&Stored) -> Result<bool, E>,
+    ) -> Result<Option<Stored>, E> {
+        for row in self.key_rows(key) {
+            if row.len == size as u64 && row.digest == *digest && matches(row)? {
+                return Ok(Some(*row));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn validate<'ops>(
         &self,
         mutation: Mutation<'ops>,
         highwater: u64,
-        limits: Limits,
+        max_transaction_ops: usize,
     ) -> Result<Change<'ops>, Error> {
         if highwater < self.highwater {
             return Err(malformed("uid-regression"));
@@ -116,7 +150,7 @@ impl Index {
                 kind: Kind::Clear,
             });
         };
-        if mutation.operation_count() > limits.max_transaction_ops {
+        if mutation.operation_count() > max_transaction_ops {
             return Err(Error::protocol(
                 "transaction-capacity",
                 ProtocolError::Capacity,
@@ -158,17 +192,27 @@ impl Index {
         })
     }
 
-    /// Reserve the exact index insertion before persistence. While persistence
-    /// runs, the insertion owns its slot. Success installs the changes without
-    /// allocating; failure drops the reservation without changing live rows.
     pub(super) fn transact(
         &mut self,
         change: Change<'_>,
         sequence: u64,
-        limits: Limits,
-        mut publish: impl FnMut(Published<'_>),
+        max_records: usize,
+        publish: impl FnMut(Published<'_>),
         persist: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.transact_with(change, sequence, max_records, publish, persist)
+    }
+
+    /// Reserve the index insertion before persistence. Success installs the
+    /// changes without allocating; failure leaves the live rows unchanged.
+    pub(super) fn transact_with<E: From<Error>>(
+        &mut self,
+        change: Change<'_>,
+        sequence: u64,
+        max_records: usize,
+        mut publish: impl FnMut(Published<'_>),
+        persist: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         match change.kind {
             Kind::Clear => {
                 persist()?;
@@ -188,8 +232,10 @@ impl Index {
                     Some(Upsert::Insert(row)) => {
                         // A put may temporarily append one row before applying
                         // the deletions in the same transaction.
-                        if self.rows.len() > limits.max_records {
-                            return Err(Error::protocol("index-capacity", ProtocolError::Capacity));
+                        if self.rows.len() > max_records {
+                            return Err(
+                                Error::protocol("index-capacity", ProtocolError::Capacity).into()
+                            );
                         }
                         let entries = self
                             .usage

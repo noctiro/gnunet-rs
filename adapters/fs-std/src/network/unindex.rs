@@ -1,5 +1,6 @@
 //! File-bound local unindex: exact DATASTORE removals, then original FS acknowledgement.
 use super::{Error, TimeLimit, publish};
+use crate::time_limit::control::OBSERVATION_INTERVAL;
 use crate::{Buffers, Control, Limits, Progress, extraction, ipc};
 use gnunet_client_host::{ConnectError, EndpointSource};
 use gnunet_crypto::Hash512State;
@@ -21,7 +22,6 @@ use std::{
     path::Path,
     sync::Arc,
     task::Poll,
-    time::Duration,
 };
 use tokio::time::Instant;
 
@@ -62,16 +62,24 @@ pub(crate) trait Recorder {
 }
 pub(crate) struct Immediate;
 impl Recorder for Immediate {}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RemovalKind {
+    Content,
+    Keyword,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Removal<'a> {
+    pub(crate) key: &'a [u8; 64],
+    pub(crate) value: &'a [u8],
+    pub(crate) kind: RemovalKind,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Operation<'a> {
-    Remove {
-        key: &'a [u8; 64],
-        value: &'a [u8],
-        keyword: bool,
-    },
-    Unindex {
-        file_id: &'a [u8; 64],
-    },
+    Remove(Removal<'a>),
+    Unindex { file_id: &'a [u8; 64] },
 }
 
 /// Explicit original operation and bounded cleanup policy.
@@ -263,17 +271,68 @@ impl std::error::Error for Failure {
             .or_else(|| self.preceding.as_ref().map(|e| e as _))
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Stamp(gnunet_native::filesystem::FileInfo);
-impl Stamp {
-    fn of(file: &File) -> Result<Self, Error> {
-        Ok(Self(crate::input::file_info(file)?))
+/// An original descriptor and the name the unindex operation must keep checking.
+pub(crate) struct FileInput<'a> {
+    file: &'a mut File,
+    path: &'a Path,
+}
+
+impl<'a> FileInput<'a> {
+    pub(crate) const fn new(file: &'a mut File, path: &'a Path) -> Self {
+        Self { file, path }
     }
-    fn stable(self, file: &File, path: &Path) -> Result<(), Error> {
-        if Self::of(file)? != self || crate::input::named_info(path)? != self.0 {
+
+    fn bind(self) -> Result<StableInput<'a>, Error> {
+        let stamp = crate::input::file_info(self.file)?;
+        let original = StableInput { input: self, stamp };
+        original.recheck()?;
+        Ok(original)
+    }
+}
+
+struct StableInput<'a> {
+    input: FileInput<'a>,
+    stamp: gnunet_native::filesystem::FileInfo,
+}
+
+impl StableInput<'_> {
+    fn recheck(&self) -> Result<(), Error> {
+        if crate::input::file_info(self.input.file)? != self.stamp
+            || crate::input::named_info(self.input.path)? != self.stamp
+        {
             return Err(crate::Error::SourceChanged.into());
         }
         Ok(())
+    }
+
+    fn bytes(&self) -> u64 {
+        self.stamp.bytes
+    }
+
+    fn rewind(&mut self) -> io::Result<()> {
+        self.input.file.rewind()
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.input.file.read(buffer)
+    }
+
+    fn keywords(
+        &self,
+        metadata: extraction::MetadataSettings,
+        digest: [u8; 64],
+        control: impl FnMut(Progress) -> Control,
+    ) -> Result<Vec<Vec<u8>>, extraction::Error> {
+        extraction::file_keywords_for_verified_source(
+            self.input.file,
+            self.input.path,
+            metadata,
+            extraction::VerifiedSource {
+                observed: self.stamp,
+                digest,
+            },
+            control,
+        )
     }
 }
 async fn gate(
@@ -307,62 +366,57 @@ fn add_keyword(out: &mut Vec<Vec<u8>>, value: &[u8], options: &Options<'_>) -> R
     out.push(owned);
     Ok(())
 }
-struct RunError {
-    cause: Option<Error>,
-    block: Option<ublock::Error>,
+struct OperationFailure {
+    cause: Error,
     settlement: Option<ConnectError>,
+}
+impl From<Error> for OperationFailure {
+    fn from(cause: Error) -> Self {
+        Self {
+            cause,
+            settlement: None,
+        }
+    }
+}
+
+enum RunError {
+    Operation(OperationFailure),
+    KeywordContext(ublock::Error),
+}
+impl From<OperationFailure> for RunError {
+    fn from(failure: OperationFailure) -> Self {
+        Self::Operation(failure)
+    }
 }
 impl From<Error> for RunError {
     fn from(cause: Error) -> Self {
-        Self {
-            cause: Some(cause),
-            block: None,
-            settlement: None,
-        }
+        Self::Operation(cause.into())
     }
 }
-impl RunError {
-    fn block(error: ublock::Error) -> Self {
-        Self {
-            cause: None,
-            block: Some(error),
-            settlement: None,
-        }
-    }
-}
-fn observe_remove_status(observation: &mut Observation, keyword: bool, code: i32) {
+fn observe_remove_status(observation: &mut Observation, kind: RemovalKind, code: i32) {
     observation.last_status = Some(code);
-    match (keyword, code) {
-        (false, 1..) => observation.content_positive += 1,
-        (false, 0) => observation.content_zero += 1,
-        (true, 1..) => observation.keyword_positive += 1,
-        (true, 0) => observation.keyword_zero += 1,
+    match (kind, code) {
+        (RemovalKind::Content, 1..) => observation.content_positive += 1,
+        (RemovalKind::Content, 0) => observation.content_zero += 1,
+        (RemovalKind::Keyword, 1..) => observation.keyword_positive += 1,
+        (RemovalKind::Keyword, 0) => observation.keyword_zero += 1,
         _ => {}
     }
 }
 #[expect(
     clippy::result_large_err,
-    reason = "The bounded async frame preserves the original typed operation and settlement causes without an extra allocation on failure."
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "One exact removal retains its original request, native/canonical bound, control, cumulative observations and durable barrier together"
+    reason = "The caller owns one removal at a time and needs both the operation cause and any independent settlement failure without allocating during retirement."
 )]
 async fn remove(
     store: &mut Client<'_, '_>,
     time: &mut TimeLimit,
-    key: &[u8; 64],
-    value: &[u8],
-    keyword: bool,
+    removal: Removal<'_>,
     observation: &mut Observation,
     control: &mut impl FnMut(Observation) -> Control,
     recorder: &mut impl Recorder,
-) -> Result<(), RunError> {
-    let operation = Operation::Remove {
-        key,
-        value,
-        keyword,
-    };
+) -> Result<(), OperationFailure> {
+    let Removal { key, value, kind } = removal;
+    let operation = Operation::Remove(removal);
     if recorder.before(operation).map_err(Error::from)? {
         observation.retained_removals = observation
             .retained_removals
@@ -399,12 +453,11 @@ async fn remove(
                 // Physical retirement can take an already-received terminal
                 // STATUS for this exact original operation. Keep that receipt
                 // independently from the original timeout/cancel/cleanup error.
-                observe_remove_status(observation, keyword, code);
+                observe_remove_status(observation, kind, code);
                 let _recorded_original_status = recorder.received(operation, code, code >= 0);
             }
-            return Err(RunError {
-                cause: Some(failure.cause),
-                block: None,
+            return Err(OperationFailure {
+                cause: failure.cause,
                 settlement: failure.settlement_error,
             });
         }
@@ -414,7 +467,7 @@ async fn remove(
         // The serialized original operation owns this actual STATUS even if
         // cancellation/deadline was recorded while draining it. Persist its
         // raw nonnegative terminal progress without claiming the run succeeded.
-        observe_remove_status(observation, keyword, code);
+        observe_remove_status(observation, kind, code);
         recorder
             .received(operation, code, code >= 0)
             .map_err(Error::from)?;
@@ -490,14 +543,13 @@ async fn notify(
         loop {
             let step = {
                 let mut pending = std::pin::pin!(time.during(client.drive(None)));
-                let mut tick = std::pin::pin!(tokio::time::sleep(Duration::from_millis(50)));
+                let mut tick = std::pin::pin!(tokio::time::sleep(OBSERVATION_INTERVAL));
                 std::future::poll_fn(|cx| {
                     if control(report.observation) == Control::Cancel {
                         return Poll::Ready(Err(Error::Cancelled(report.observation.encoded)));
                     }
                     if tick.as_mut().poll(cx).is_ready() {
-                        tick.as_mut()
-                            .reset(Instant::now() + Duration::from_millis(50));
+                        tick.as_mut().reset(Instant::now() + OBSERVATION_INTERVAL);
                         cx.waker().wake_by_ref();
                     }
                     pending.as_mut().poll(cx)
@@ -514,19 +566,25 @@ async fn notify(
                     recorder.received(operation, 1, true)?;
                     return Ok(());
                 }
-                ipc::Step::Written { bytes, .. } => report.observation.fs_written_bytes += bytes,
-                ipc::Step::Connected => preceding = None,
-                ipc::Step::Retry { cause, .. } => {
-                    if client.failure().is_some() {
-                        return Err(cause.into());
+                ipc::Step::Progress(progress) => match progress {
+                    ipc::Progress::Written { bytes, .. } => {
+                        report.observation.fs_written_bytes += bytes;
                     }
-                    if preceding.is_none() {
-                        preceding = Some(cause);
+                    ipc::Progress::Connected => preceding = None,
+                    ipc::Progress::Retry { cause, .. } => {
+                        if client.failure().is_some() {
+                            return Err(cause.into());
+                        }
+                        if preceding.is_none() {
+                            preceding = Some(cause);
+                        }
                     }
-                }
-                ipc::Step::Unavailable(error) => return Err(error.into()),
-                ipc::Step::Finished => return Err(Fault::NotReady.into()),
-                _ => {}
+                    ipc::Progress::Unavailable(error) => return Err(error.into()),
+                    ipc::Progress::Finished => return Err(Fault::NotReady.into()),
+                    ipc::Progress::Read { .. }
+                    | ipc::Progress::Ignored
+                    | ipc::Progress::WaitDeadline => {}
+                },
             }
         }
     }
@@ -576,8 +634,7 @@ impl Buffers {
         control: impl FnMut(Observation) -> Control,
     ) -> Result<Report, Box<Failure>> {
         self.unindex_file_recorded(
-            input,
-            filename,
+            FileInput::new(input, filename),
             fs_source,
             store,
             options,
@@ -586,14 +643,10 @@ impl Buffers {
         )
         .await
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The sole existing file/native owner accepts one explicit private persistence boundary without replacing original request ownership"
-    )]
+
     pub(crate) async fn unindex_file_recorded(
         &mut self,
-        input: &mut File,
-        filename: &Path,
+        input: FileInput<'_>,
         fs_source: EndpointSource,
         mut store: Client<'_, '_>,
         options: Options<'_>,
@@ -615,7 +668,6 @@ impl Buffers {
         let mut store_cleanup = None;
         let mut fs_cleanup = None;
         let mut fs_failure = None;
-        let mut settlement = None;
         let mut preceding = None;
         let mut store_closed = false;
         let outcome = async {
@@ -650,64 +702,54 @@ impl Buffers {
                 Some(options.native_deadline),
             )?;
             gate(&mut time, report.observation, &mut control).await?;
-            let original = Stamp::of(input)?;
-            original.stable(input, filename)?;
-            self.prepare(original.0.bytes, options.limits)
+            let mut original = input.bind()?;
+            self.prepare(original.bytes(), options.limits)
                 .map_err(Error::from)?;
-            input.rewind().map_err(Error::from)?;
+            original.rewind().map_err(Error::from)?;
             let mut hash = Hash512State::new();
-            while report.observation.hashed_bytes < original.0.bytes {
+            while report.observation.hashed_bytes < original.bytes() {
                 gate(&mut time, report.observation, &mut control).await?;
-                original.stable(input, filename)?;
-                let count = (original.0.bytes - report.observation.hashed_bytes)
+                original.recheck()?;
+                let count = (original.bytes() - report.observation.hashed_bytes)
                     .min(self.block.len() as u64) as usize;
-                let read = match input.read(&mut self.block[..count]) {
+                let read = match original.read(&mut self.block[..count]) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     value => value.map_err(Error::from)?,
                 };
                 if read == 0 {
                     return Err(Error::from(crate::Error::SourceChanged).into());
                 }
-                original.stable(input, filename)?;
+                original.recheck()?;
                 hash.update(&self.block[..read]);
                 report.observation.hashed_bytes += read as u64;
             }
             let mut extra = [0u8; 1];
             loop {
                 gate(&mut time, report.observation, &mut control).await?;
-                match input.read(&mut extra) {
+                match original.read(&mut extra) {
                     Ok(0) => break,
                     Ok(_) => return Err(Error::from(crate::Error::SourceChanged).into()),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(Error::from(e).into()),
                 }
             }
-            original.stable(input, filename)?;
+            original.recheck()?;
             let file_id = hash.finish();
             report.file_id = Some(file_id);
             recorder
-                .source(file_id, original.0.bytes)
+                .source(file_id, original.bytes())
                 .map_err(Error::from)?;
             let retained_keywords = recorder.retained_keywords().map_err(Error::from)?;
             let mut keywords = if let Some(words) = retained_keywords {
                 words
             } else {
-                match extraction::file_keywords_for_verified_source(
-                    input,
-                    filename,
-                    options.metadata.clone(),
-                    extraction::VerifiedSource {
-                        observed: original.0,
-                        digest: file_id,
-                    },
-                    |_| {
-                        if Instant::now() >= options.native_deadline {
-                            Control::Cancel
-                        } else {
-                            control(report.observation)
-                        }
-                    },
-                ) {
+                match original.keywords(options.metadata.clone(), file_id, |_| {
+                    if Instant::now() >= options.native_deadline {
+                        Control::Cancel
+                    } else {
+                        control(report.observation)
+                    }
+                }) {
                     Ok(terms) => {
                         report.reconstructed_keywords = terms.len();
                         terms
@@ -719,7 +761,7 @@ impl Buffers {
                 }
             };
             gate(&mut time, report.observation, &mut control).await?;
-            original.stable(input, filename)?;
+            original.recheck()?;
             if keywords.len() > options.max_keywords {
                 return Err(Error::from(Fault::Capacity).into());
             }
@@ -730,26 +772,26 @@ impl Buffers {
                 .keywords(&mut keywords, true)
                 .map_err(Error::from)?;
             report.selected_keywords = keywords.len();
-            input.rewind().map_err(Error::from)?;
+            original.rewind().map_err(Error::from)?;
             let mut second = Hash512State::new();
             let mut encoder =
-                FileEncoder::new(original.0.bytes, &mut self.keys).map_err(Error::from)?;
+                FileEncoder::new(original.bytes(), &mut self.keys).map_err(Error::from)?;
             while let Some(node) = encoder.next() {
                 gate(&mut time, report.observation, &mut control).await?;
-                original.stable(input, filename)?;
+                original.recheck()?;
                 let encoded = if node.level() == 0 {
                     let count = node.plaintext_bytes();
                     let mut got = 0;
                     while got < count {
                         gate(&mut time, report.observation, &mut control).await?;
-                        match input.read(&mut self.block[got..count]) {
+                        match original.read(&mut self.block[got..count]) {
                             Ok(0) => return Err(Error::from(crate::Error::SourceChanged).into()),
                             Ok(n) => got += n,
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(e) => return Err(Error::from(e).into()),
                         }
                     }
-                    original.stable(input, filename)?;
+                    original.recheck()?;
                     second.update(&self.block[..count]);
                     encoder
                         .push_data_in_place(&mut self.block)
@@ -760,14 +802,14 @@ impl Buffers {
                 if encoder.next().is_none() {
                     loop {
                         gate(&mut time, report.observation, &mut control).await?;
-                        match input.read(&mut extra) {
+                        match original.read(&mut extra) {
                             Ok(0) => break,
                             Ok(_) => return Err(Error::from(crate::Error::SourceChanged).into()),
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(e) => return Err(Error::from(e).into()),
                         }
                     }
-                    original.stable(input, filename)?;
+                    original.recheck()?;
                     if second.clone().finish() != file_id {
                         return Err(Error::from(crate::Error::SourceChanged).into());
                     }
@@ -790,9 +832,11 @@ impl Buffers {
                 remove(
                     &mut store,
                     &mut time,
-                    &key,
-                    value,
-                    false,
+                    Removal {
+                        key: &key,
+                        value,
+                        kind: RemovalKind::Content,
+                    },
                     &mut report.observation,
                     &mut control,
                     recorder,
@@ -803,7 +847,7 @@ impl Buffers {
                 .content()
                 .ok_or_else(|| Error::from(Fault::NotReady))?;
             report.content = Some(content);
-            original.stable(input, filename)?;
+            original.recheck()?;
             let mut inflater = Inflate::new();
             if !keywords.is_empty() {
                 crate::resize(&mut self.record, options.block.max_wire_bytes, 0)
@@ -811,9 +855,9 @@ impl Buffers {
             }
             for keyword in &keywords {
                 gate(&mut time, report.observation, &mut control).await?;
-                original.stable(input, filename)?;
-                let opener =
-                    ublock::Context::keyword(keyword, options.block).map_err(RunError::block)?;
+                original.recheck()?;
+                let opener = ublock::Context::keyword(keyword, options.block)
+                    .map_err(RunError::KeywordContext)?;
                 let query = *opener.query();
                 if recorder.keyword(&query).map_err(Error::from)? {
                     report.observation.retained_keyword_selections += 1;
@@ -852,11 +896,10 @@ impl Buffers {
                                 report.observation.keyword_queries += 1;
                             }
                             report.observation.requested_cancel |= failure.requested_cancel;
-                            return Err(RunError {
-                                cause: Some(failure.cause),
-                                block: None,
+                            return Err(RunError::Operation(OperationFailure {
+                                cause: failure.cause,
                                 settlement: failure.settlement_error,
-                            });
+                            }));
                         }
                     };
                     report.observation.requested_cancel |= answer.requested_cancel;
@@ -922,13 +965,15 @@ impl Buffers {
                     };
                     if matches {
                         report.observation.keyword_matches += 1;
-                        original.stable(input, filename)?;
+                        original.recheck()?;
                         remove(
                             &mut store,
                             &mut time,
-                            &query,
-                            data.value,
-                            true,
+                            Removal {
+                                key: &query,
+                                value: data.value,
+                                kind: RemovalKind::Keyword,
+                            },
                             &mut report.observation,
                             &mut control,
                             recorder,
@@ -947,7 +992,7 @@ impl Buffers {
                 }
             }
             gate(&mut time, report.observation, &mut control).await?;
-            original.stable(input, filename)?;
+            original.recheck()?;
             store_cleanup = store.close().err();
             store_closed = true;
             match notify(
@@ -978,12 +1023,10 @@ impl Buffers {
             store_cleanup = store.close().err();
         }
         drop(store);
-        let (operation, keyword_context) = match outcome {
-            Ok(()) => (None, None),
-            Err(error) => {
-                settlement = error.settlement;
-                (error.cause, error.block)
-            }
+        let (operation, keyword_context, settlement) = match outcome {
+            Ok(()) => (None, None, None),
+            Err(RunError::Operation(failure)) => (Some(failure.cause), None, failure.settlement),
+            Err(RunError::KeywordContext(cause)) => (None, Some(cause), None),
         };
         if operation.is_some()
             || keyword_context.is_some()

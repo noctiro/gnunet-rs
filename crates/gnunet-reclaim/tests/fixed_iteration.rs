@@ -28,10 +28,6 @@ fn record(kind: RecordType, flags: RecordFlags, data: &[u8]) -> RecordData<'_> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "asserts issuer, cursor and frames"
-)]
 fn row_errors_and_other_objects_do_not_consume_credit() -> Result<(), Error> {
     let mut label = [0; IDENTIFIER_LABEL_BYTES];
     identifier_label(ID, &mut label)?;
@@ -103,7 +99,6 @@ fn row_errors_and_other_objects_do_not_consume_credit() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(clippy::panic_in_result_fn, reason = "asserts the credential frame")]
 fn credential_reply_carries_original_typed_issuer() -> Result<(), Error> {
     let issuer = ZoneKey::new(ZoneKeyType::Pkey, [5; 32]);
     let mut label = [0; IDENTIFIER_LABEL_BYTES];
@@ -145,10 +140,6 @@ fn credential_reply_carries_original_typed_issuer() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "asserts ticket ownership and result"
-)]
 fn ticket_iteration_binds_private_ticket_and_txt() -> Result<(), Error> {
     let label = b"some-ticket";
     let mut capability = [0; 128];

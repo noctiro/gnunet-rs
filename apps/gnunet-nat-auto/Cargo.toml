@@ -10,11 +10,8 @@ name = "gnunet-nat-auto"
 path = "src/main.rs"
 
 [dependencies]
-gnunet-nat-test-host = { workspace = true, features = ["program"] }
-gnunet-config.workspace = true
+gnunet-nat-test-host = { workspace = true, features = ["auto-command"] }
 gnunet-service-startup.workspace = true
-gnunet-program-host = { workspace = true, features = ["resolver-broker", "service-runtime"] }
-tokio = { workspace = true, features = ["rt", "net", "time", "signal"] }
 
 [lints]
 workspace = true

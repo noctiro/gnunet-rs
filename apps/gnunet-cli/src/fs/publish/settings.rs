@@ -128,6 +128,12 @@ pub(crate) struct RecordMetadata {
     coded: Vec<u8>,
     compression: md::Compression,
 }
+
+enum Layout {
+    Original,
+    KeywordCopy,
+}
+
 impl RecordMetadata {
     pub fn new(
         manual: ManualMetadata,
@@ -140,12 +146,16 @@ impl RecordMetadata {
         if !manual.is_empty() {
             order.try_reserve_exact(manual.len())?;
             order.resize(manual.len(), 0);
-            plain.try_reserve_exact(Policy::default().max_metadata_bytes)?;
-            plain.resize(Policy::default().max_metadata_bytes, 0);
-            if compression != md::Compression::Never {
-                coded.try_reserve_exact(Policy::default().max_metadata_bytes)?;
-                coded.resize(Policy::default().max_metadata_bytes, 0);
-            }
+            let bytes = manual.plain_bytes();
+            plain.try_reserve_exact(bytes)?;
+            plain.resize(bytes, 0);
+            let coded_bytes = match compression {
+                md::Compression::Never => 0,
+                md::Compression::Adaptive => bytes,
+                md::Compression::Always => Policy::default().max_metadata_bytes - md::HEADER_BYTES,
+            };
+            coded.try_reserve_exact(coded_bytes)?;
+            coded.resize(coded_bytes, 0);
         }
         Ok(Self {
             manual,
@@ -156,26 +166,45 @@ impl RecordMetadata {
         })
     }
     pub fn plan(&mut self) -> Result<Option<gnunet::fs::metadata::Plan<'_>>, Box<dyn Error>> {
+        self.plan_in(Layout::Original)
+    }
+
+    pub(super) fn plan_keyword_copy(&mut self) -> Result<Option<md::Plan<'_>>, Box<dyn Error>> {
+        self.plan_in(Layout::KeywordCopy)
+    }
+
+    fn plan_in(&mut self, layout: Layout) -> Result<Option<md::Plan<'_>>, Box<dyn Error>> {
         if self.manual.is_empty() {
             return Ok(None);
         }
-        let plan = match self.compression {
-            md::Compression::Never => {
-                self.manual
-                    .plan(&mut self.order, &mut self.plain, Policy::default())?
-            }
-            compression => self.manual.plan_with_codec(
-                &mut self.order,
-                &mut self.plain,
-                &mut self.coded,
-                // Planning is synchronous and the plan borrows only the
-                // workspaces. Drop codec allocations before native publication.
-                &mut gnunet::fs_codec::Compressor::new(),
-                Policy::default(),
-                compression,
-            )?,
+        // Planning borrows only the workspaces. Drop the compressor before the
+        // async transfer; uncompressed plans allocate no codec at all.
+        match self.compression {
+            md::Compression::Never => self.plan_using(layout, &mut md::NoCodec),
+            _ => self.plan_using(layout, &mut gnunet::fs_codec::Compressor::new()),
+        }
+        .map(Some)
+        .map_err(Into::into)
+    }
+
+    fn plan_using(
+        &mut self,
+        layout: Layout,
+        deflater: &mut impl md::Deflater,
+    ) -> Result<md::Plan<'_>, gnunet::fs_host::extraction::Error> {
+        let plan = match layout {
+            Layout::Original => ManualMetadata::plan_with_codec,
+            Layout::KeywordCopy => ManualMetadata::plan_keyword_copy,
         };
-        Ok(Some(plan))
+        plan(
+            &self.manual,
+            &mut self.order,
+            &mut self.plain,
+            &mut self.coded,
+            deflater,
+            Policy::default(),
+            self.compression,
+        )
     }
 }
 
@@ -183,6 +212,7 @@ impl RecordMetadata {
 mod tests {
     use super::*;
     use gnunet::fs::{Content, ublock};
+    use gnunet_crypto::gns::EdkeySecret;
 
     type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -293,6 +323,67 @@ mod tests {
                     .items()
                     .any(|item| item.kind == 4 && item.data == b"\0"),
                 "metadata discarded an explicit empty value",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_uri_keyword_and_namespace_records_use_their_own_metadata_order() -> Result {
+        let mut manual = ManualMetadata::default();
+        for annotation in [
+            br"embedded filename:a\b".as_slice(),
+            b"title:one",
+            br"embedded filename:a\b",
+            b"title:two",
+        ] {
+            manual.push(annotation)?;
+        }
+        let mut metadata = RecordMetadata::new(manual, Some(md::Compression::Adaptive))?;
+        let limits = ublock::Limits::default();
+        let secret = EdkeySecret::from_seed([41; 32]);
+        let content = Content {
+            key: [0; 64],
+            query: [0; 64],
+            size: 0,
+        };
+        let mut wire = [0; 1024];
+        let mut plain = [0; 1024];
+        let mut scratch = [0; 1024];
+        let mut codec = gnunet::fs_codec::Inflate::new();
+        for keyword in [true, false] {
+            let (publisher, context, plan, expected) = if keyword {
+                (
+                    ublock::Publisher::keyword(b"alpha", limits)?,
+                    ublock::Context::keyword(b"alpha", limits)?,
+                    metadata.plan_keyword_copy()?,
+                    [(4, b"two\0"), (2, b"a/b\0"), (4, b"one\0")].as_slice(),
+                )
+            } else {
+                (
+                    ublock::Publisher::namespace(&secret, b"chapter", limits)?,
+                    ublock::Context::namespace(&secret.public_key(), b"chapter", limits)?,
+                    metadata.plan()?,
+                    [(2, b"a/b\0"), (4, b"one\0"), (2, b"a/b\0"), (4, b"two\0")].as_slice(),
+                )
+            };
+            let sealed = publisher.seal(b"", content.uri(), plan.as_ref(), &mut wire)?;
+            let opened = context.open(sealed.bytes(), &mut plain)?;
+            let record = opened.decode(&mut scratch, &mut codec, md::Mode::Strict)?;
+            let actual = record
+                .metadata()
+                .ok_or("missing URI publication metadata")?;
+            check(
+                actual.is_complete()
+                    && actual
+                        .items()
+                        .map(|item| (item.kind, item.data))
+                        .eq(expected.iter().map(|(kind, data)| (*kind, data.as_slice()))),
+                if keyword {
+                    "KSK publication did not deduplicate and reverse the equal-sized annotations"
+                } else {
+                    "SKS publication did not retain the original equal-sized annotations"
+                },
             )?;
         }
         Ok(())

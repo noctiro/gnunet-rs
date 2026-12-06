@@ -1,6 +1,6 @@
 //! Actual task-origin namespace bookkeeping after the original native ACK.
 use super::*;
-use crate::namespace::graph::{self, Graph, Record, TaskPrepared, TaskReceipt};
+use crate::namespace::graph::{self, Graph, Record, RecordMetadata, TaskPrepared, TaskReceipt};
 
 /// Actual graph acceptance retained independently of the task WAL barrier.
 /// Only the original graph owner constructs its private receipt.
@@ -132,7 +132,7 @@ pub(super) fn prepare(
             identifier,
             update,
             uri,
-            metadata: metadata.as_deref(),
+            metadata: metadata.as_deref().map(RecordMetadata::Encoded),
         },
     )?;
     if let Some(fact) = state.graph.recorded {
@@ -279,9 +279,7 @@ pub(super) fn record(
             Err(plan::Error::Host(crate::Error::Cancelled)) if wanted.is_some() => return Ok(()),
             Err(error) => return Err(error.into()),
         }
-        let mut body = Vec::new();
-        let mut wire = Vec::new();
-        runner::verify_history(run.store, run.state, &mut repo, &mut body, &mut wire)?;
+        runner::verify_history(run.store, run.state, &mut repo)?;
         if wanted.is_some() {
             return Ok(());
         }

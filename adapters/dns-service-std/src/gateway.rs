@@ -1,7 +1,7 @@
 //! Actual SERVICE/helper/DNSSTUB composition; every original result is matched
 //! before core application. Pure phase/effect declarations never become success.
 use crate::{
-    UPSTREAM_SOCKETS, Upstream,
+    Upstream,
     core::{Request, Source},
     packet_source::{OriginalInput, PacketSource, Retirement},
     server::{Error, Event, Report, Server},
@@ -15,7 +15,6 @@ use std::{
     future::{Future, poll_fn},
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::time::{Instant, Sleep};
 mod construction;
@@ -23,29 +22,11 @@ mod input;
 mod lifecycle;
 mod requests;
 mod resolver;
-#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+#[cfg(all(test, apple_dns_proxy))]
 mod tests;
 mod work;
 
-/// Original request policy, independent from per-MQ IO and caller waits.
-#[derive(Clone, Copy, Debug)]
-pub struct GatewayLimits {
-    /// Canonical request lifetime from engine admission.
-    pub request_lifetime: Duration,
-    /// Native hard-stop from the first host receive observation, including output.
-    pub request_hard_lifetime: Duration,
-    /// Actual DNSSTUB cache count1..16.
-    pub resolver_sockets: usize,
-}
-impl Default for GatewayLimits {
-    fn default() -> Self {
-        Self {
-            request_lifetime: Duration::from_secs(30),
-            request_hard_lifetime: Duration::from_secs(45),
-            resolver_sockets: UPSTREAM_SOCKETS,
-        }
-    }
-}
+pub use gnunet_dns_config::GatewayLimits;
 /// Actual useful gateway progress, not DNS/publication acknowledgements.
 #[derive(Debug)]
 pub enum GatewayProgress<'id> {
@@ -83,10 +64,10 @@ pub enum GatewayProgress<'id> {
         reason: Error,
     },
     /// One original application flow stopped without closing other flows.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     FlowStopped {
         /// Original SDK flow allocation identity.
-        flow: gnunet_native::dns_proxy::FlowId,
+        flow: gnunet_apple_dns_proxy::FlowId,
         /// Actual local stop cause, without a fabricated DNS response.
         reason: Error,
     },

@@ -3,25 +3,41 @@
 use core::fmt;
 use gnunet_types::Error;
 #[cfg(feature = "alloc")]
+use gnunet_types::Rejected;
+use gnunet_wire::official::peerstore::RecordEncoding;
+#[cfg(feature = "alloc")]
 use gnunet_wire::official::{FrameBuffer, FrameInput, FrameStorage, FrameView, SharedFrame};
 
-use super::{Record, Response, record_envelope};
+use super::Response;
 
-struct BorrowedBytes<'a> {
+pub(super) struct BorrowedBytes<'a> {
     buffer: &'a mut [u8],
     used: usize,
 }
 
+impl fmt::Debug for BorrowedBytes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BorrowedBytes")
+            .field("capacity", &self.buffer.len())
+            .field("len", &self.used)
+            .finish()
+    }
+}
+
 impl<'a> BorrowedBytes<'a> {
-    const fn new(buffer: &'a mut [u8]) -> Self {
+    pub(super) const fn new(buffer: &'a mut [u8]) -> Self {
         Self { buffer, used: 0 }
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         &self.buffer[..self.used]
     }
 
-    fn retain<T>(
+    pub(super) fn clear(&mut self) {
+        self.used = 0;
+    }
+
+    pub(super) fn retain<T>(
         &mut self,
         length: usize,
         write: impl FnOnce(&mut [u8]) -> Result<T, Error>,
@@ -108,24 +124,56 @@ impl<'a> RecordBytes<'a> {
         }
     }
 
-    #[cfg(feature = "alloc")]
-    pub(super) fn retain_shared(&mut self, original: &SharedFrame) -> Result<(), Error> {
+    pub(super) fn retain_record(&mut self, record: &RecordEncoding<'_>) -> Result<(), Error> {
         match &mut self.storage {
-            RecordStorage::Fixed(bytes) => bytes.retain(original.bytes().len(), |out| {
-                out.copy_from_slice(original.bytes());
-                Ok(())
-            }),
+            RecordStorage::Fixed(bytes) => {
+                bytes.retain(record.encoded_len(), |out| record.encode(out).map(|_| ()))
+            }
+            #[cfg(feature = "alloc")]
             RecordStorage::Growing { limit, frame } => {
                 if frame.is_some() {
                     return Err(Error::Conflict);
                 }
-                if original.retained_bytes() > *limit {
+                if record.encoded_len() > *limit {
                     return Err(Error::Capacity);
                 }
-                *frame = Some(original.clone().into());
+                let encoded = record.encode_owned()?;
+                if encoded.retained_bytes() > *limit {
+                    return Err(Error::Capacity);
+                }
+                *frame = Some(encoded.into());
                 Ok(())
             }
         }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(super) fn retain_shared(
+        &mut self,
+        original: SharedFrame,
+    ) -> Result<(), Rejected<SharedFrame>> {
+        let reason = match &mut self.storage {
+            RecordStorage::Fixed(bytes) => bytes
+                .retain(original.bytes().len(), |out| {
+                    out.copy_from_slice(original.bytes());
+                    Ok(())
+                })
+                .err(),
+            RecordStorage::Growing { frame: Some(_), .. } => Some(Error::Conflict),
+            RecordStorage::Growing { limit, .. } if original.retained_bytes() > *limit => {
+                Some(Error::Capacity)
+            }
+            RecordStorage::Growing { frame, .. } => {
+                *frame = Some(original.into());
+                return Ok(());
+            }
+        };
+        reason.map_or(Ok(()), |reason| {
+            Err(Rejected {
+                reason,
+                value: original,
+            })
+        })
     }
 
     #[cfg(feature = "alloc")]
@@ -177,7 +225,7 @@ impl<'a> RecordBytes<'a> {
 
     pub(super) fn clear(&mut self) {
         match &mut self.storage {
-            RecordStorage::Fixed(bytes) => bytes.used = 0,
+            RecordStorage::Fixed(bytes) => bytes.clear(),
             #[cfg(feature = "alloc")]
             RecordStorage::Growing { frame, .. } => *frame = None,
         }
@@ -191,45 +239,6 @@ impl fmt::Debug for RecordBytes<'_> {
             .field("len", &self.as_slice().len())
             .finish()
     }
-}
-
-/// One live notification, encoded lazily for the eligible monitor rows.
-pub(super) struct RecordNotice<'a> {
-    response: Response<'a>,
-    pub(super) length: usize,
-    #[cfg(feature = "alloc")]
-    shared: Option<SharedFrame>,
-}
-
-impl<'a> RecordNotice<'a> {
-    pub(super) fn new(record: Record<'a>) -> Result<Self, Error> {
-        let response = Response::Record(record_envelope(0, record));
-        Ok(Self {
-            response,
-            length: response.encoded_len()?,
-            #[cfg(feature = "alloc")]
-            shared: None,
-        })
-    }
-
-    pub(super) fn retain_in(&mut self, body: &mut RecordBytes<'_>) -> Result<(), Error> {
-        #[cfg(feature = "alloc")]
-        if body.is_growing() {
-            let frame = match &self.shared {
-                Some(frame) => frame,
-                None => self.shared.insert(encode_shared_record(self.response)?),
-            };
-            return body.retain_shared(frame);
-        }
-        body.retain(self.length, |out| self.response.encode(out).map(|_| ()))
-    }
-}
-
-#[cfg(feature = "alloc")]
-pub(super) fn encode_shared_record(response: Response<'_>) -> Result<SharedFrame, Error> {
-    let mut body = FrameBuffer::zeroed(response.encoded_len()?, 0)?;
-    response.encode(body.bytes_mut())?;
-    SharedFrame::try_new(body.freeze()).map_err(|rejected| rejected.reason)
 }
 
 // STORE_RESULT and ITERATE_END are the largest fixed PEERSTORE control frames.

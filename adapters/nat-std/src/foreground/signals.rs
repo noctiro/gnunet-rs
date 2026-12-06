@@ -1,5 +1,5 @@
 //! Original native stop and consuming parent readiness, without another task.
-use crate::manager::Failure;
+use crate::Failure;
 use gnunet_program_host::reporting::Reporter;
 use gnunet_service_startup::{ParentControl, StopSignals};
 use std::time::Duration;

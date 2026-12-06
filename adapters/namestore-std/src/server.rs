@@ -1,37 +1,34 @@
 //! Actual official NAMESTORE IPC, original durable effects and bounded streams.
-use crate::{backend, snapshot, worker};
+use crate::worker;
 use gnunet_namestore::{
-    Change, ChangeKind, Code, Core, Decision, Filter, Monitor, Query, Reply, StreamProgress,
-    Transaction, Write, ZoneIterator,
+    Change, ChangeKind, Code, Core, Decision, Filter, Monitor, Query, Reply, Transaction,
+    ZoneIterator,
 };
-use gnunet_resources::{PackedSlot, PackedSlots};
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection},
     clock::ClockSubscription,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{Accounting, Budget, Limits as FrameLimits, ReadStep},
     service::{Listener, PeerAddress, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::namestore::{CString, Records, Request, Response};
 use std::{
-    collections::VecDeque,
     future::{Future, poll_fn},
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroizing;
+mod peers;
+mod retirement;
 mod streams;
 mod types;
 pub use crate::Error;
-use streams::{DeliveryProgress, MonitorState, Streams, Target};
+use peers::{OutputProgress, Peers};
+use retirement::Retirement;
+use streams::{DeliveryProgress, MonitorState};
 pub use types::*;
-#[derive(Clone, Copy)]
-struct Origin {
-    client: u64,
-    write: u64,
-}
 enum Item {
     Business {
         request: u32,
@@ -97,48 +94,51 @@ impl Item {
         }
     }
 }
-struct Flight {
-    native: u64,
-    stream: Option<(Target, Write)>,
-}
-struct Peer {
-    client: Client,
-    io: Framed<Origin>,
-    output: VecDeque<Item>,
-    flights: VecDeque<Flight>,
-    streams: Streams,
-    next_write: u64,
-    first: bool,
-    first_until: Instant,
-    input_until: Option<Instant>,
-    output_until: Option<Instant>,
-    read_first: bool,
-}
 struct MutationRequest {
     slot: PackedSlot,
-    serial: u64,
+    client: Client,
     rid: u32,
 }
 impl MutationRequest {
     fn belongs_to(&self, client: &Client) -> bool {
-        self.serial == client.serial
+        self.client == *client
     }
 }
 struct Pending {
     transaction: Transaction,
     job: worker::Job,
-    request: MutationRequest,
+    request: Option<MutationRequest>,
     kind: ChangeKind,
     until: Instant,
 }
-struct Notify {
+struct MutationResponse {
     request: MutationRequest,
     reply: Reply,
+}
+struct Notify {
+    response: Option<MutationResponse>,
     change: Change,
     until: Instant,
     barrier: bool,
     remaining: usize,
 }
+
+#[derive(Clone, Copy)]
+enum Turn {
+    Worker,
+    Notification,
+    Retirement,
+    Peer,
+    Accept,
+}
+const TURNS: [Turn; 5] = [
+    Turn::Worker,
+    Turn::Notification,
+    Turn::Retirement,
+    Turn::Peer,
+    Turn::Accept,
+];
+
 /// One actual caller-driven SERVICE. One explicit separately started shared
 /// snapshot Worker is borrowed; construction starts no task/thread/Resolver.
 pub struct Server<'worker> {
@@ -147,11 +147,12 @@ pub struct Server<'worker> {
     generation: u64,
     limits: Limits,
     ports: Ports,
-    peers: PackedSlots<Peer>,
+    peers: Peers,
     domain: Rc<Domain>,
     next_client: u64,
     pending: Option<Pending>,
     notify: Option<Notify>,
+    retirement: Retirement,
     accept: AcceptState,
     subscription: Box<dyn ClockSubscription>,
     revision: u64,
@@ -188,8 +189,6 @@ impl Limits {
             || self.output_frames == 0
             || self.output_frames > 64
             || self.output_bytes < self.frame_bytes
-            || self.snapshot_body_bytes < snapshot::EMPTY_BYTES
-            || self.snapshot_body_bytes > 64 * 1024 * 1024
         {
             return Err(Fault::Capacity);
         }
@@ -217,9 +216,6 @@ impl<'worker> Server<'worker> {
         ports: Ports,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        if worker.namespace() != gnunet_snapshot_host::Namespace::Namestore {
-            return Err(Fault::PermissionDenied.into());
-        }
         let sample = ports.clock.sample().map_err(Error::Clock)?;
         let subscription = ports.clock.subscribe().map_err(Error::Clock)?;
         Ok(Self {
@@ -228,11 +224,12 @@ impl<'worker> Server<'worker> {
             generation,
             limits,
             ports,
-            peers: PackedSlots::new(limits.clients)?,
+            peers: Peers::new(limits.clients)?,
             domain: Rc::new(Domain { _private: 0 }),
             next_client: 0,
             pending: None,
             notify: None,
+            retirement: Retirement::default(),
             accept: AcceptState::default(),
             subscription,
             revision: sample.revision,
@@ -278,39 +275,13 @@ impl<'worker> Server<'worker> {
             drop(connection);
             return Err(Fault::Closed.into());
         }
-        self.peers.reserve_slot()?;
-        let mut output = VecDeque::new();
-        output
-            .try_reserve_exact(self.limits.output_items)
-            .map_err(|_| Fault::Capacity)?;
-        let mut flights = VecDeque::new();
-        flights
-            .try_reserve_exact(self.limits.output_frames)
-            .map_err(|_| Fault::Capacity)?;
         let serial = self.next_client.checked_add(1).ok_or(Fault::Overflow)?;
         let client = Client {
             domain: self.domain.clone(),
             serial,
         };
-        let first_until = Instant::now()
-            .checked_add(self.limits.first_input)
-            .ok_or(Fault::Overflow)?;
-        let io = Framed::new(connection, self.limits.framing())?;
         self.peers
-            .insert_reserved(Peer {
-                client: client.clone(),
-                io,
-                output,
-                flights,
-                streams: Streams::new(self.limits.iterators)?,
-                next_write: 0,
-                first: true,
-                first_until,
-                input_until: None,
-                output_until: None,
-                read_first: false,
-            })
-            .map_err(|rejected| rejected.reason)?;
+            .attach(client.clone(), connection, &self.limits)?;
         self.next_client = serial;
         self.report.accepted = self.report.accepted.saturating_add(1);
         observe(Event::Accepted(client.clone()));
@@ -335,8 +306,7 @@ impl<'worker> Server<'worker> {
                     debt,
                 });
             }
-            p.output.clear();
-            p.flights.clear();
+            p.clear_output();
             self.accept.client_closed();
             self.report.closed = self.report.closed.saturating_add(1);
             observe(Event::Closed {
@@ -345,7 +315,7 @@ impl<'worker> Server<'worker> {
             });
         }
     }
-    /// Independently stop this original physical MQ. An admitted disk mutation
+    /// Independently stop this original physical MQ. An admitted mutation
     /// remains bound to its original worker receipt after client loss.
     pub fn close(&mut self, client: &Client, observe: &mut impl FnMut(Event)) -> Result<(), Error> {
         let i = self
@@ -356,8 +326,8 @@ impl<'worker> Server<'worker> {
         self.close_index(i, CloseCause::Shutdown, observe);
         Ok(())
     }
-    /// Stop actual original MQs without reading a clock. Disk admission closes,
-    /// but already admitted original effects still require actual drain/join.
+    /// Stop original MQs and close storage admission without reading a clock.
+    /// Admitted mutations still settle before the writer can be joined.
     pub fn close_all(&mut self, observe: &mut impl FnMut(Event)) {
         self.shutdown = Some(ShutdownMode::Immediate);
         self.worker.request_stop();
@@ -381,20 +351,14 @@ impl<'worker> Server<'worker> {
         item: Item,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
-        let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
-        if p.output.len() >= self.limits.output_items {
+        let queued = self
+            .peers
+            .edit_output(i, |p, deadline| p.queue(deadline, item, &self.limits))
+            .ok_or(Fault::Stale)??;
+        if !queued {
             self.close_index(i, CloseCause::Capacity, observe);
-            return Ok(false);
         }
-        if p.output_until.is_none() {
-            p.output_until = Some(
-                Instant::now()
-                    .checked_add(self.limits.output_lifetime)
-                    .ok_or(Fault::Overflow)?,
-            );
-        }
-        p.output.push_back(item);
-        Ok(true)
+        Ok(queued)
     }
     fn business(
         &mut self,
@@ -417,12 +381,7 @@ impl<'worker> Server<'worker> {
         Ok(())
     }
     fn release(&mut self, i: PackedSlot) -> Result<(), Error> {
-        let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
-        if !p.io.release_frame() {
-            return Err(Fault::Stale.into());
-        }
-        p.input_until = None;
-        p.first = false;
+        self.peers.release_input(i)?;
         Ok(())
     }
     fn process(
@@ -431,9 +390,9 @@ impl<'worker> Server<'worker> {
         now: u64,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
-        let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
-        let input = p.io.frame().ok_or(Fault::NotReady)?;
-        let request = match Request::decode(input) {
+        let mutation_available = self.mutation_available();
+        let mut p = self.peers.input(i)?;
+        let request = match Request::decode(p.frame) {
             Ok(r) => r,
             Err(Fault::Unsupported) if self.ports.options.tolerant => {
                 self.release(i)?;
@@ -444,11 +403,13 @@ impl<'worker> Server<'worker> {
         let owner_blocked = self
             .pending
             .as_ref()
-            .is_some_and(|x| x.request.belongs_to(&p.client))
+            .and_then(|x| x.request.as_ref())
+            .is_some_and(|request| request.belongs_to(p.client))
             || self
                 .notify
                 .as_ref()
-                .is_some_and(|x| x.request.belongs_to(&p.client));
+                .and_then(|x| x.response.as_ref())
+                .is_some_and(|response| response.request.belongs_to(p.client));
         if owner_blocked
             && !matches!(
                 request,
@@ -467,7 +428,7 @@ impl<'worker> Server<'worker> {
                 single_tx,
                 ..
             } => {
-                if self.pending.is_some() || self.notify.is_some() || !self.worker.available() {
+                if !mutation_available {
                     return Ok(false);
                 }
                 let d = self.core.store(zone, sets, single_tx == 1, now)?;
@@ -514,7 +475,7 @@ impl<'worker> Server<'worker> {
                 hint,
                 ..
             } => {
-                if self.pending.is_some() || self.notify.is_some() || !self.worker.available() {
+                if !mutation_available {
                     return Ok(false);
                 }
                 let d = self
@@ -529,7 +490,7 @@ impl<'worker> Server<'worker> {
                 hint,
                 replacement,
             } => {
-                if self.pending.is_some() || self.notify.is_some() || !self.worker.available() {
+                if !mutation_available {
                     return Ok(false);
                 }
                 let d = self.core.edit_cancel(
@@ -541,7 +502,7 @@ impl<'worker> Server<'worker> {
                 self.mutation(i, rid, d, observe)?;
             }
             Request::IterateStart { rid, zone, filter } => {
-                p.streams.start_iterator(rid, || {
+                p.start_iterator(rid, || {
                     ZoneIterator::new(
                         &self.core,
                         rid,
@@ -552,20 +513,17 @@ impl<'worker> Server<'worker> {
                 })?;
             }
             Request::IterateNext { rid, limit } => {
-                p.streams
-                    .iterator_mut(rid)
-                    .ok_or(Fault::Stale)?
-                    .grant(limit)?;
+                p.iterator(rid)?.grant(limit)?;
             }
             Request::IterateStop { rid } => {
-                p.streams.iterator_mut(rid).ok_or(Fault::Stale)?.stop();
+                p.iterator(rid)?.stop();
             }
             Request::MonitorStart {
                 zone,
                 iterate_first,
                 filter,
             } => {
-                p.streams.start_monitor(|| {
+                p.start_monitor(|| {
                     Monitor::new(
                         &self.core,
                         zone,
@@ -576,7 +534,7 @@ impl<'worker> Server<'worker> {
                 })?;
             }
             Request::MonitorNext { limit, .. } => {
-                p.streams.monitor_mut().ok_or(Fault::Stale)?.grant(limit)?;
+                p.monitor()?.grant(limit)?;
             }
         }
         if self.peers.get(i).is_some() {
@@ -595,17 +553,29 @@ impl<'worker> Server<'worker> {
             Decision::Immediate(reply) => return self.business(i, request, reply, observe),
             Decision::Prepared(t) => t,
         };
+        let client = self.peers.get(i).ok_or(Fault::Stale)?.client.clone();
+        self.submit_mutation(
+            transaction,
+            Some(MutationRequest {
+                slot: i,
+                client,
+                rid: request,
+            }),
+            observe,
+        )
+    }
+    fn mutation_available(&self) -> bool {
+        self.pending.is_none() && self.notify.is_none() && self.worker.available()
+    }
+    fn submit_mutation(
+        &mut self,
+        transaction: Transaction,
+        request: Option<MutationRequest>,
+        observe: &mut impl FnMut(Event),
+    ) -> Result<(), Error> {
+        let client = request.as_ref().map(|request| request.client.clone());
         let stage = self.core.staged().ok_or(Fault::Stale)?;
         let kind = stage.kind;
-        let body = match snapshot::prepare(stage.after, self.limits.snapshot_body_bytes) {
-            Ok(b) => b,
-            Err(e) => {
-                if let Err(cleanup) = self.core.abort(&transaction, Code::UNKNOWN) {
-                    observe(Event::CleanupFailed(cleanup));
-                }
-                return Err(e.into());
-            }
-        };
         let until = match self.deadline(self.limits.storage_lifetime) {
             Ok(u) => u,
             Err(e) => {
@@ -613,24 +583,19 @@ impl<'worker> Server<'worker> {
                 return Err(e.into());
             }
         };
-        let job = match self.worker.submit(self.generation, body) {
+        let job = match self.worker.submit(self.generation, &stage) {
             Ok(j) => j,
-            Err((e, _body)) => {
+            Err(e) => {
                 if let Err(cleanup) = self.core.abort(&transaction, Code::UNKNOWN) {
                     observe(Event::CleanupFailed(cleanup));
                 }
                 return Err(e.into());
             }
         };
-        let client = self.peers.get(i).ok_or(Fault::Stale)?.client.clone();
         self.pending = Some(Pending {
             transaction,
             job: job.clone(),
-            request: MutationRequest {
-                slot: i,
-                serial: client.serial,
-                rid: request,
-            },
+            request,
             kind,
             until,
         });
@@ -647,16 +612,14 @@ impl<'worker> Server<'worker> {
     ) -> Result<(), Error> {
         let (job, result) = c.into_parts();
         let p = self.pending.take().ok_or(Fault::Stale)?;
-        if job != p.job || job.namespace() != gnunet_snapshot_host::Namespace::Namestore {
+        if job != p.job {
             self.pending = Some(p);
             return Err(Fault::Stale.into());
         }
         match result {
-            Ok(receipt) => {
+            Ok(generation) => {
                 let expected = self.generation.checked_add(1).ok_or(Fault::Overflow)?;
-                if receipt.generation() != expected
-                    || receipt.namespace() != gnunet_snapshot_host::Namespace::Namestore
-                {
+                if generation != expected {
                     if let Err(cleanup) = self.core.unknown(&p.transaction) {
                         observe(Event::CleanupFailed(cleanup));
                     }
@@ -672,6 +635,11 @@ impl<'worker> Server<'worker> {
                         return Err(e.into());
                     }
                 };
+                let response = match (p.request, committed.reply) {
+                    (Some(request), Some(reply)) => Some(MutationResponse { request, reply }),
+                    (None, None) => None,
+                    _ => return Err(Fault::Conflict.into()),
+                };
                 self.report.committed = self.report.committed.saturating_add(1);
                 observe(Event::Committed {
                     job,
@@ -679,30 +647,19 @@ impl<'worker> Server<'worker> {
                     kind: p.kind,
                 });
                 if self.shutdown == Some(ShutdownMode::Immediate) {
-                    drop(committed);
                     return Ok(());
                 }
                 let until = self.deadline(self.limits.output_lifetime)?;
                 let barrier =
                     committed.change.kind() == ChangeKind::Store && !committed.change.is_empty();
-                let mut remaining = 0;
                 // Offer while this exact set of monitors owns the pre-commit
                 // view. A monitor started later opens on the committed revision.
-                for monitor in self
-                    .peers
-                    .values_mut()
-                    .filter_map(|peer| peer.streams.monitor_mut())
-                {
-                    if monitor.begin_delivery(&committed.change, barrier)? {
-                        remaining += 1;
-                    }
-                }
+                let remaining = self.peers.offer_to_monitors(&committed.change, barrier)?;
                 if remaining == 0 {
-                    return self.finish_mutation(p.request, committed.reply, observe);
+                    return self.finish_mutation(response, observe);
                 }
                 self.notify = Some(Notify {
-                    request: p.request,
-                    reply: committed.reply,
+                    response,
                     change: committed.change,
                     until,
                     barrier,
@@ -711,7 +668,7 @@ impl<'worker> Server<'worker> {
                 Ok(())
             }
             Err(failure) => {
-                let settled = if failure.exposure == backend::Exposure::Unknown {
+                let settled = if failure.commit_unknown() {
                     self.core.unknown(&p.transaction)
                 } else {
                     self.core
@@ -728,14 +685,14 @@ impl<'worker> Server<'worker> {
     }
     fn finish_mutation(
         &mut self,
-        request: MutationRequest,
-        reply: Reply,
+        response: Option<MutationResponse>,
         observe: &mut impl FnMut(Event),
     ) -> Result<(), Error> {
-        if self
-            .peers
-            .get(request.slot)
-            .is_some_and(|p| request.belongs_to(&p.client))
+        if let Some(MutationResponse { request, reply }) = response
+            && self
+                .peers
+                .get(request.slot)
+                .is_some_and(|p| request.belongs_to(&p.client))
         {
             self.business(request.slot, request.rid, reply, observe)?;
         }
@@ -777,116 +734,8 @@ impl<'worker> Server<'worker> {
             }
         }
         let n = self.notify.take().ok_or(Fault::Stale)?;
-        self.finish_mutation(n.request, n.reply, observe)?;
+        self.finish_mutation(n.response, observe)?;
         Ok(true)
-    }
-    fn prepare(
-        &mut self,
-        i: PackedSlot,
-        now: u64,
-        observe: &mut impl FnMut(Event),
-    ) -> Result<bool, Error> {
-        let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
-        if let Some(item) = p.output.front() {
-            let response = item.response()?;
-            let size = response.encoded_len()?;
-            if size > self.limits.frame_bytes {
-                return Err(Fault::TooLarge.into());
-            }
-            if !p.io.capacity(size, Class::Ordinary) {
-                return Ok(false);
-            }
-            p.io.reserve(size, Class::Ordinary)?;
-            let mut bytes = Zeroizing::new(Vec::new());
-            bytes.try_reserve_exact(size).map_err(|_| Fault::Capacity)?;
-            bytes.resize(size, 0);
-            response.encode(&mut bytes)?;
-            let write = p.next_write.checked_add(1).ok_or(Fault::Overflow)?;
-            p.io.enqueue_owned(
-                OwnedFrame::new(core::mem::take(&mut *bytes)),
-                Origin {
-                    client: p.client.serial,
-                    write,
-                },
-                Class::Ordinary,
-            )
-            .map_err(|r| r.reason)?;
-            p.flights.push_back(Flight {
-                native: write,
-                stream: None,
-            });
-            p.next_write = write;
-            drop(p.output.pop_front());
-            observe(Event::Queued {
-                client: p.client.clone(),
-                write,
-            });
-            return Ok(true);
-        }
-        let mut offset = 0;
-        while let Some((at, d)) = p.streams.turn(offset) {
-            match d.prepare(&self.core, now)? {
-                StreamProgress::Prepared => {
-                    let prepared = d.prepared().ok_or(Fault::Stale)?;
-                    let w = prepared.write.clone();
-                    let response = streams::response(prepared.item)?;
-                    let size = response.encoded_len()?;
-                    if size > self.limits.frame_bytes {
-                        return Err(Fault::TooLarge.into());
-                    }
-                    if p.output_until.is_none() {
-                        p.output_until = Some(
-                            Instant::now()
-                                .checked_add(self.limits.output_lifetime)
-                                .ok_or(Fault::Overflow)?,
-                        );
-                    }
-                    if !p.io.capacity(size, Class::Ordinary) {
-                        return Ok(false);
-                    }
-                    p.io.reserve(size, Class::Ordinary)?;
-                    d.can_queue(&w)?;
-                    let mut bytes = Zeroizing::new(Vec::new());
-                    bytes.try_reserve_exact(size).map_err(|_| Fault::Capacity)?;
-                    bytes.resize(size, 0);
-                    response.encode(&mut bytes)?;
-                    let write = p.next_write.checked_add(1).ok_or(Fault::Overflow)?;
-                    let target = d.target();
-                    p.io.enqueue_owned(
-                        OwnedFrame::new(core::mem::take(&mut *bytes)),
-                        Origin {
-                            client: p.client.serial,
-                            write,
-                        },
-                        Class::Ordinary,
-                    )
-                    .map_err(|r| r.reason)?;
-                    p.flights.push_back(Flight {
-                        native: write,
-                        stream: Some((target, w.clone())),
-                    });
-                    d.queued(&w)?;
-                    p.next_write = write;
-                    p.streams.advance(at);
-                    observe(Event::Queued {
-                        client: p.client.clone(),
-                        write,
-                    });
-                    return Ok(true);
-                }
-                StreamProgress::Advanced => {
-                    p.streams.advance(at);
-                    return Ok(true);
-                }
-                StreamProgress::Stopped | StreamProgress::Finished => {
-                    p.streams.retire(at);
-                    return Ok(true);
-                }
-                _ => {}
-            }
-            offset += 1;
-        }
-        Ok(false)
     }
     fn write_peer(
         &mut self,
@@ -901,32 +750,16 @@ impl<'worker> Server<'worker> {
                 Poll::Ready(Ok(Progress::Activity))
             }
             Poll::Ready(Ok(actual)) => {
-                let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
-                if actual.origin.client != p.client.serial {
-                    return Poll::Ready(Err(Fault::Stale.into()));
-                }
-                let front = p.flights.front().ok_or(Fault::Stale)?;
-                if front.native != actual.origin.write {
-                    return Poll::Ready(Err(Fault::Stale.into()));
-                }
-                let stream = front.stream.as_ref().map(|(t, w)| (*t, w.clone()));
-                if let Some((target, w)) = stream {
-                    let owner = p.streams.by_target(target).ok_or(Fault::Stale)?;
-                    owner.exposed(&w)?;
-                    if actual.complete {
-                        owner.written(&w)?;
-                    }
-                }
-                if actual.complete {
-                    drop(p.flights.pop_front());
+                let completed = self
+                    .peers
+                    .edit_output(i, |peer, deadline| peer.settle_write(deadline, &actual))
+                    .ok_or(Fault::Stale)??;
+                if let Some(client) = completed {
                     self.report.written = self.report.written.saturating_add(1);
                     observe(Event::Written {
-                        client: p.client.clone(),
+                        client,
                         write: actual.origin.write,
                     });
-                }
-                if p.output.is_empty() && p.io.queued_frames() == 0 && !p.streams.has_prepared() {
-                    p.output_until = None;
                 }
                 Poll::Ready(Ok(Progress::Activity))
             }
@@ -966,17 +799,8 @@ impl<'worker> Server<'worker> {
                 Poll::Ready(Ok(Progress::Activity))
             }
             Poll::Ready(Ok(ReadStep::Progress { complete, .. })) => {
-                let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
-                if complete {
-                    p.first = false;
-                }
-                if p.input_until.is_none() {
-                    p.input_until = Some(
-                        Instant::now()
-                            .checked_add(self.limits.input_lifetime)
-                            .ok_or(Fault::Overflow)?,
-                    );
-                }
+                self.peers
+                    .received(i, complete, self.limits.input_lifetime)?;
                 Poll::Ready(Ok(Progress::Activity))
             }
         }
@@ -989,10 +813,8 @@ impl<'worker> Server<'worker> {
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
         let native = Instant::now();
-        let p = self.peers.get(i).ok_or(Fault::Stale)?;
-        if p.first && native >= p.first_until
-            || p.output_until.is_some_and(|d| native >= d)
-            || p.input_until.is_some_and(|d| native >= d)
+        let (p, deadline) = self.peers.timed(i).ok_or(Fault::Stale)?;
+        if deadline.is_some_and(|d| native >= d)
             || self.notify.as_ref().is_some_and(|n| {
                 native >= n.until
                     && p.streams
@@ -1004,22 +826,34 @@ impl<'worker> Server<'worker> {
             return Poll::Ready(Ok(Progress::Activity));
         }
         if self.shutdown.is_some()
-            && p.output.is_empty()
-            && p.io.queued_frames() == 0
+            && !p.has_output()
             && !self
                 .pending
                 .as_ref()
-                .is_some_and(|x| x.request.belongs_to(&p.client))
+                .and_then(|x| x.request.as_ref())
+                .is_some_and(|request| request.belongs_to(&p.client))
             && !self
                 .notify
                 .as_ref()
-                .is_some_and(|x| x.request.belongs_to(&p.client))
+                .and_then(|x| x.response.as_ref())
+                .is_some_and(|response| response.request.belongs_to(&p.client))
         {
             self.close_index(i, CloseCause::Shutdown, observe);
             return Poll::Ready(Ok(Progress::Activity));
         }
-        let prepared = match self.prepare(i, now, observe) {
-            Ok(prepared) => prepared,
+        let prepared = self
+            .peers
+            .edit_output(i, |peer, deadline| {
+                peer.prepare(deadline, &self.core, &self.limits, now)
+            })
+            .ok_or(Fault::Stale)?;
+        let prepared = match prepared {
+            Ok(OutputProgress::Idle) => false,
+            Ok(OutputProgress::Advanced) => true,
+            Ok(OutputProgress::Queued { client, write }) => {
+                observe(Event::Queued { client, write });
+                true
+            }
             Err(Error::Protocol(e)) => {
                 self.close_index(i, CloseCause::Protocol(e), observe);
                 return Poll::Ready(Ok(Progress::Activity));
@@ -1105,10 +939,11 @@ impl<'worker> Server<'worker> {
         if until.is_some_and(|d| Instant::now() >= d) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        for n in 0..4 {
-            let class = (self.class + n) % 4;
-            let progress = match class {
-                0 => match self.worker.poll(cx) {
+        let now = sample.now.as_micros();
+        for n in 0..TURNS.len() {
+            let class = (self.class + n) % TURNS.len();
+            let progress = match TURNS[class] {
+                Turn::Worker => match self.worker.poll(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Ok(Some(c))) => {
                         Poll::Ready(self.completion(c, observe).map(|()| Progress::Activity))
@@ -1119,17 +954,22 @@ impl<'worker> Server<'worker> {
                     Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
                     _ => Poll::Pending,
                 },
-                1 => match self.notification(observe) {
+                Turn::Notification => match self.notification(observe) {
                     Ok(true) => Poll::Ready(Ok(Progress::Activity)),
                     Ok(false) => Poll::Pending,
                     Err(e) => Poll::Ready(Err(e)),
                 },
-                2 => {
+                Turn::Retirement => match self.retire_withdrawals(now, observe) {
+                    Ok(true) => Poll::Ready(Ok(Progress::Activity)),
+                    Ok(false) => Poll::Pending,
+                    Err(error) => Poll::Ready(Err(error)),
+                },
+                Turn::Peer => {
                     let mut progress = Poll::Pending;
                     let count = self.peers.len();
                     for at in self.peers.positions_from(self.cursor) {
                         let (slot, _) = self.peers.at(at).ok_or(Fault::Stale)?;
-                        let step = self.peer(cx, slot, sample.now.as_micros(), observe);
+                        let step = self.peer(cx, slot, now, observe);
                         if step.is_ready() {
                             // A close moves the tail here; let that peer take the next turn.
                             self.cursor = at + usize::from(self.peers.len() == count);
@@ -1139,33 +979,20 @@ impl<'worker> Server<'worker> {
                     }
                     progress
                 }
-                _ => self.accept(cx, listeners, observe),
+                Turn::Accept => self.accept(cx, listeners, observe),
             };
             if progress.is_ready() {
-                self.class = (class + 1) % 4;
+                self.class = (class + 1) % TURNS.len();
                 return progress;
             }
         }
-        let mut target = until;
-        for p in self.peers.values() {
-            for due in p
-                .output_until
-                .into_iter()
-                .chain(p.first.then_some(p.first_until))
-                .chain(p.input_until)
-            {
-                target = Some(target.map_or(due, |t| t.min(due)));
-            }
-        }
-        for due in self
-            .pending
-            .as_ref()
-            .map(|p| p.until)
+        let target = until
             .into_iter()
+            .chain(self.peers.next_deadline())
+            .chain(self.pending.as_ref().map(|p| p.until))
             .chain(self.notify.as_ref().map(|n| n.until))
-        {
-            target = Some(target.map_or(due, |t| t.min(due)));
-        }
+            .chain(self.retirement_wake(now))
+            .min();
         if let Some(target) = target {
             self.timer.as_mut().reset(target);
             if self.timer.as_mut().poll(cx).is_ready() {
@@ -1175,7 +1002,7 @@ impl<'worker> Server<'worker> {
         Poll::Pending
     }
     /// Drive one bounded fair native turn. Fatal clock/storage errors physically
-    /// stop every original MQ before returning; actual disk work still drains.
+    /// stop every original MQ before returning; admitted storage work still drains.
     pub fn poll(
         &mut self,
         cx: &mut Context<'_>,
@@ -1207,9 +1034,9 @@ impl<'worker> Server<'worker> {
     ) -> Result<Progress, Error> {
         poll_fn(|cx| self.poll(cx, listeners, until, &mut observe)).await
     }
-    /// Close actual MQs first with no clock, consume the actual original worker
-    /// receipt, and join the sole worker. A disk fsync can block; a socket grace
-    /// never fabricates cancellation or bounded completion of filesystem calls.
+    /// Close original MQs without reading a clock, settle the original
+    /// mutation and join the writer. The socket grace does not bound storage
+    /// completion.
     pub async fn shutdown(&mut self, mut observe: impl FnMut(Event)) -> Shutdown {
         self.close_all(&mut observe);
         drop(self.notify.take());
@@ -1270,10 +1097,6 @@ impl Drop for Server<'_> {
 
 #[cfg(test)]
 mod response_tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible response setup with exact wire result assertions"
-    )]
     use super::{Code, Fault, Item, Records, Response};
     use gnunet_namestore::SecretKey;
     use gnunet_wire::official::identity::{KEY_LEN, KeyType};

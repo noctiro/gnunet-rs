@@ -11,10 +11,6 @@ use gnunet_types::Error;
 use gnunet_wire::official::{RelativeTime, identity::SecretKeyView};
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions are this one public mock model's observations"
-)]
 fn active_objects_frames_lists_and_local_cancel() -> Result<(), Error> {
     let attribute = Attribute {
         kind: AttributeType::STRING,

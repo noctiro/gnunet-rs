@@ -3,9 +3,10 @@ use super::{Frame, HEADER_LEN, MessageHeader, MessageType, SignaturePurpose, mes
 use gnunet_types::Error;
 
 const FEED_REQUEST_PREFIX: usize = HEADER_LEN + size_of::<u32>();
+const PEER_UPDATE_HASH_END: usize = HEADER_LEN + size_of::<[u8; 64]>();
 
 /// Bytes before the HELLO block in a peer update.
-pub const PEER_UPDATE_PREFIX: usize = 72;
+pub const PEER_UPDATE_PREFIX: usize = PEER_UPDATE_HASH_END + size_of::<u32>();
 /// Fixed KEM/ECDH request and KEM result length.
 pub const KEY_MESSAGE_LEN: usize = 40;
 /// Fixed ECDH result length.
@@ -46,6 +47,43 @@ pub fn sign_request_len(region_bytes: usize) -> Result<usize, Error> {
     length(8, region_bytes)
 }
 
+/// Checked PILS announcement prefix for encoding a HELLO directly in its frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerUpdatePrefix {
+    header: MessageHeader,
+    hash: [u8; 64],
+}
+
+impl PeerUpdatePrefix {
+    /// Bind the address hash to the exact length of the HELLO block to encode.
+    pub fn new(hash: [u8; 64], block_bytes: usize) -> Result<Self, Error> {
+        let total = PEER_UPDATE_PREFIX
+            .checked_add(block_bytes)
+            .ok_or(Error::Overflow)?;
+        Ok(Self {
+            header: MessageHeader::from_total_size(mt::PILS_PEER_ID, total)?,
+            hash,
+        })
+    }
+
+    /// Total encoded length including the HELLO block.
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        self.header.size()
+    }
+
+    /// Write the prefix and lend the exact final HELLO region to its encoder.
+    /// Short output is refused before writing the prefix.
+    pub fn prepare(self, out: &mut [u8]) -> Result<&mut [u8], Error> {
+        let frame = out.get_mut(..self.encoded_len()).ok_or(Error::Capacity)?;
+        let (prefix, block) = frame.split_at_mut(PEER_UPDATE_PREFIX);
+        self.header.encode(prefix)?;
+        prefix[HEADER_LEN..PEER_UPDATE_HASH_END].copy_from_slice(&self.hash);
+        prefix[PEER_UPDATE_HASH_END..].copy_from_slice(&(block.len() as u32).to_be_bytes());
+        Ok(block)
+    }
+}
+
 /// Public peer update; the HELLO, hash and derived public key require verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerUpdate<'a> {
@@ -60,20 +98,17 @@ impl<'a> PeerUpdate<'a> {
         if Frame::decode(bytes)?.header().message_type() != mt::PILS_PEER_ID {
             return Err(Error::Unsupported);
         }
-        let block = block(bytes, PEER_UPDATE_PREFIX, 68)?;
+        let block = block(bytes, PEER_UPDATE_PREFIX, PEER_UPDATE_HASH_END)?;
         Ok(Self {
-            hash: fixed(bytes, 4)?,
+            hash: fixed(bytes, HEADER_LEN)?,
             block,
         })
     }
     /// Encode atomically, including the exact raw block length.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
-        let n = length(PEER_UPDATE_PREFIX, self.block.len())?;
-        let b = prepare(mt::PILS_PEER_ID, n, out)?;
-        b[4..68].copy_from_slice(&self.hash);
-        b[68..72].copy_from_slice(&(self.block.len() as u32).to_be_bytes());
-        b[72..n].copy_from_slice(self.block);
-        Ok(n)
+        let prefix = PeerUpdatePrefix::new(self.hash, self.block.len())?;
+        prefix.prepare(out)?.copy_from_slice(self.block);
+        Ok(prefix.encoded_len())
     }
 }
 
@@ -110,33 +145,49 @@ pub enum Request<'a> {
 impl<'a> Request<'a> {
     /// Decode one exact request, rejecting inconsistent purpose lengths safely.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
-        match Frame::decode(bytes)?.header().message_type() {
+        DecodedRequest::decode(bytes).map(DecodedRequest::into_request)
+    }
+
+    fn decode_frame(frame: Frame<'a>) -> Result<Self, Error> {
+        let body = frame.payload();
+        match frame.header().message_type() {
             mt::PILS_FEED_ADDRESSES => Ok(Self::Feed {
-                block: block(bytes, FEED_REQUEST_PREFIX, HEADER_LEN)?,
+                block: block(body, size_of::<u32>(), 0)?,
             }),
             mt::PILS_SIGN_REQUEST => {
-                let region = bytes.get(8..).ok_or(Error::Truncated)?;
+                let region = body.get(size_of::<u32>()..).ok_or(Error::Truncated)?;
                 check_region(region)?;
                 Ok(Self::Sign {
-                    request: number(bytes, 4)?,
+                    request: number(body, 0)?,
                     region,
                 })
             }
             mt::PILS_KEM_DECAPS => {
-                exact(bytes, KEY_MESSAGE_LEN)?;
+                exact(body, KEY_MESSAGE_LEN - HEADER_LEN)?;
                 Ok(Self::Decapsulate {
-                    request: number(bytes, 36)?,
-                    encapsulation: fixed(bytes, 4)?,
+                    request: number(body, 32)?,
+                    encapsulation: fixed(body, 0)?,
                 })
             }
             mt::PILS_ECDH => {
-                exact(bytes, KEY_MESSAGE_LEN)?;
+                exact(body, KEY_MESSAGE_LEN - HEADER_LEN)?;
                 Ok(Self::Ecdh {
-                    request: number(bytes, 36)?,
-                    public: fixed(bytes, 4)?,
+                    request: number(body, 32)?,
+                    public: fixed(body, 0)?,
                 })
             }
             _ => Err(Error::Unsupported),
+        }
+    }
+
+    /// Exact response extent for a key request. FEED has no direct reply.
+    #[must_use]
+    pub const fn reply_len(self) -> Option<usize> {
+        match self {
+            Self::Feed { .. } => None,
+            Self::Sign { .. } => Some(SIGN_RESULT_LEN),
+            Self::Decapsulate { .. } => Some(KEY_MESSAGE_LEN),
+            Self::Ecdh { .. } => Some(ECDH_RESULT_LEN),
         }
     }
     /// Encode one complete frame; failed preflight preserves the whole output.
@@ -170,6 +221,34 @@ impl<'a> Request<'a> {
             }
         }
         Ok(n)
+    }
+}
+
+/// A PILS request checked against its complete official frame and payload layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodedRequest<'a>(Request<'a>);
+
+impl<'a> DecodedRequest<'a> {
+    /// Validate both the common envelope and the PILS payload.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
+        Self::decode_frame(Frame::decode(bytes)?)
+    }
+
+    /// Validate the PILS payload of an already bounded common frame.
+    pub fn decode_frame(frame: Frame<'a>) -> Result<Self, Error> {
+        Request::decode_frame(frame).map(Self)
+    }
+
+    /// Exact response extent for a key request. FEED has no direct reply.
+    #[must_use]
+    pub const fn reply_len(self) -> Option<usize> {
+        self.0.reply_len()
+    }
+
+    /// Expose the decoded fields for dispatch.
+    #[must_use]
+    pub const fn into_request(self) -> Request<'a> {
+        self.0
     }
 }
 

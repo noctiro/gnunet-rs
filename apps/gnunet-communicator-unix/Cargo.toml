@@ -5,9 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [target.'cfg(unix)'.dependencies]
-gnunet-ipc-unix.workspace = true
-gnunet-client.workspace = true
-gnunet-types.workspace = true
+gnunet-statistics-host.workspace = true
 gnunet-config.workspace = true
 gnunet-unix-communicator-host = { workspace = true, features = ["embedded-config"] }
 gnunet-pils.workspace = true

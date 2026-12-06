@@ -1,8 +1,8 @@
 # Applications
 
 This directory composes core engines and native adapters into GNUnet commands,
-services, communicators and helpers. Each executable's README owns its options,
-configuration, dependencies and examples.
+services, communicators and helpers. The guides cover configuration, options
+and examples for a program or a related family of commands.
 
 ## Commands and supervision
 
@@ -18,13 +18,6 @@ configuration, dependencies and examples.
 | Files | [Directory inspection](gnunet-directory/README.md), [automatic sharing](gnunet-auto-share/README.md), [FS service](gnunet-service-fs/README.md) |
 | Local test environments | [TESTBED](gnunet-testbed/README.md), [TRANSPORT node](gnunet-transport-node/README.md) |
 
-Run commands from the repository root with the pinned toolchain:
-
-```sh
-cargo run -p gnunet-cli --locked -- --help
-cargo run -p gnunet-service-statistics --locked -- -c /path/to/gnunet.conf
-```
-
 ## Services and communicators
 
 `gnunet-service-*` packages provide service processes. Communicators have separate
@@ -34,10 +27,8 @@ cargo run -p gnunet-service-statistics --locked -- -c /path/to/gnunet.conf
 [HTTP/3](gnunet-communicator-http3/README.md) and
 [Unix](gnunet-communicator-unix/README.md) guides.
 
-Shared startup and readiness rules are documented by
-[PROGRAM](../adapters/program-std/README.md) and
-[service startup](../adapters/service-startup/README.md). A service's guide lists
-the dependencies that must be running before it can become ready.
+See [shared SERVICE startup](../adapters/program-std/README.md#service-startup)
+for command options and process setup.
 
 ## Network helpers and providers
 
@@ -45,6 +36,8 @@ the dependencies that must be running before it can become ready.
 [EXIT](gnunet-daemon-exit/README.md), [NAT](gnunet-service-nat/README.md) and
 [audio](gnunet-helper-audio/README.md) select native providers. Their guides
 describe permissions, device access and platform-specific configuration.
+See [DNS monitoring and redirection](../adapters/dns-tools-std/README.md#commands-and-configuration)
+for the two DNS interception clients.
 
 Current platform and interoperability limits are tracked in
 [Implementation status](../IMPLEMENTATION_STATUS.md).

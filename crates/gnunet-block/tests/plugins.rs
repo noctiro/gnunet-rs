@@ -1,8 +1,4 @@
 //! Explicit validation/reply and resource boundaries, without implicit time.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Test assertions accompany fallible signed fixtures"
-)]
 use gnunet_block::{
     BlockType, Reply, ReplyEvaluation, ReturnValue,
     bloom::{BloomGroup, NativeEndian},

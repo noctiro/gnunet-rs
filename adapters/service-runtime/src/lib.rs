@@ -7,6 +7,8 @@
 
 /// Original accepted-stream ownership and socket diagnostics.
 pub mod accepted;
+/// Configured account selection and read-only native identity verification.
+pub mod account;
 /// Official service address admission policy.
 pub mod acl;
 #[cfg(any(unix, windows))]
@@ -25,7 +27,7 @@ pub mod local;
 /// Private local listener preparation before choosing a reactor owner.
 #[cfg(any(unix, windows))]
 pub mod local_listener;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "process"))]
 mod native_spawn;
 /// Official local address shaping and native IPC socket address encoding.
 #[cfg(any(unix, windows))]
@@ -34,11 +36,10 @@ pub mod network;
 pub mod network_change;
 #[cfg(any(unix, windows))]
 mod path;
-/// Private Windows parent/child byte channels with explicit submission receipts.
-#[cfg(windows)]
+#[cfg(all(windows, any(feature = "named-pipe", feature = "child-stdio")))]
 pub mod pipe;
 /// Native command preparation, original child/control ownership and exec helper.
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "process"))]
 pub mod process;
 /// Owned socket/descriptor registration and nonconsuming readiness.
 #[cfg(any(unix, windows))]
@@ -46,7 +47,7 @@ pub mod readiness;
 /// Borrowed listeners and service policies, independent of protocol engines.
 pub mod service;
 /// Native process stop sources registered after console detachment.
-#[cfg(any(unix, windows))]
+#[cfg(all(any(unix, windows), feature = "signals"))]
 pub mod signals;
 mod stream;
 

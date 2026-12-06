@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Real filesystem ownership and durable replay witnesses assert their original outcomes"
-)]
 use super::*;
 use crate::replay::{DATA, LOCK};
 use gnunet_types::Error;

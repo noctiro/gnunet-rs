@@ -1,5 +1,4 @@
-//! Unexecuted source cases. GNS source completion is explicitly mocked; none of
-//! these cases establishes native transport or official C interoperability.
+//! Proof and cancellation tests with a simulated GNS source.
 use super::*;
 use alloc::{vec, vec::Vec};
 use gnunet_identity::SecretKey;
@@ -17,6 +16,19 @@ fn principal(seed: u8) -> Result<Principal, Error> {
     let mut bytes = [seed; 36];
     bytes[..4].copy_from_slice(&abd::EDKEY.to_be_bytes());
     Principal::new(SecretKey::new(bytes)?.public_key()?)
+}
+
+#[test]
+fn resolution_rejects_empty_and_unknown_direction_bits() {
+    assert_eq!(Resolution::try_from(abd::FORWARD), Ok(Resolution::Forward));
+    assert_eq!(
+        Resolution::try_from(abd::BACKWARD),
+        Ok(Resolution::Backward)
+    );
+    assert_eq!(Resolution::try_from(abd::BOTH), Ok(Resolution::Both));
+    for unsupported in [0, 4, abd::FORWARD | 4] {
+        assert_eq!(Resolution::try_from(unsupported), Err(Error::InvalidInput));
+    }
 }
 fn policy(terms: &[(Principal, Option<&[u8]>)]) -> Result<Vec<u8>, Error> {
     let mut payload = Vec::new();
@@ -84,10 +96,6 @@ fn drive(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "source assertions cover actual signature verification after the C request's distinct non-NUL serialization"
-)]
 fn real_signed_c_leaf_and_subject_binding() -> Result<(), Error> {
     let mut bytes = [17; 36];
     bytes[..4].copy_from_slice(&abd::EDKEY.to_be_bytes());
@@ -96,10 +104,12 @@ fn real_signed_c_leaf_and_subject_binding() -> Result<(), Error> {
     let subject = principal(19)?;
     let value = issue(
         &secret,
-        subject,
-        b"member",
-        None,
-        1_000_000,
+        Grant {
+            subject,
+            issuer_attribute: b"member",
+            subject_attribute: None,
+            expiration_us: 1_000_000,
+        },
         time(),
         253,
         65536,
@@ -115,10 +125,12 @@ fn real_signed_c_leaf_and_subject_binding() -> Result<(), Error> {
     let brand = Instance::new();
     let mut query = Query::new(
         &brand,
-        issuer,
-        b"member",
-        subject,
-        abd::FORWARD,
+        QueryTarget {
+            issuer,
+            attribute: b"member",
+            subject,
+            resolution: Resolution::Forward,
+        },
         Limits::default(),
         1_000_000,
         time(),
@@ -133,10 +145,12 @@ fn real_signed_c_leaf_and_subject_binding() -> Result<(), Error> {
     let verified = Credential::verify_ipc(leaf, time(), 253, 65536)?;
     let mut wrong = Query::new(
         &brand,
-        issuer,
-        b"member",
-        other,
-        abd::FORWARD,
+        QueryTarget {
+            issuer,
+            attribute: b"member",
+            subject: other,
+            resolution: Resolution::Forward,
+        },
         Limits::default(),
         1_000_000,
         time(),
@@ -153,10 +167,55 @@ fn real_signed_c_leaf_and_subject_binding() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "source assertions require every AND term for the same requested principal and permit a real direct GNS proof without fake credentials"
-)]
+fn borrowed_c_leaf_authentication_matches_canonical_record() -> Result<(), Error> {
+    let subject = principal(19)?;
+    for kind in [abd::PKEY, abd::EDKEY] {
+        let mut bytes = [17; abd::KEY_BYTES];
+        bytes[..4].copy_from_slice(&kind.to_be_bytes());
+        let secret = SecretKey::new(bytes)?;
+        let value = issue(
+            &secret,
+            Grant {
+                subject,
+                issuer_attribute: b"Member",
+                subject_attribute: None,
+                expiration_us: 1_000_000,
+            },
+            time(),
+            253,
+            65536,
+        )?;
+        let fields = value.view()?.delegate();
+        let roundtrip = Credential::verify_record(value.bytes(), time(), 253, 65536)?;
+        assert_eq!(roundtrip.bytes(), value.bytes());
+        for terminated in [false, true] {
+            let mut raw = vec![0; fields.ipc_len(terminated)?];
+            fields.encode_ipc(&mut raw, terminated)?;
+            let leaf = Delegates::new(&raw, 1)?
+                .iter()
+                .next()
+                .ok_or(Error::NotFound)?;
+            let restored = Credential::verify_ipc(leaf, time(), 253, 65536)?;
+            assert_eq!(restored.bytes(), value.bytes());
+            assert!(matches!(
+                Credential::verify_ipc(leaf, time(), 253, value.bytes().len() - 1),
+                Err(Error::Capacity)
+            ));
+            raw[abd::DELEGATE_PREFIX] ^= 1;
+            let tampered = Delegates::new(&raw, 1)?
+                .iter()
+                .next()
+                .ok_or(Error::NotFound)?;
+            assert!(matches!(
+                Credential::verify_ipc(tampered, time(), 253, 65536),
+                Err(Error::Authentication)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn same_subject_conjunction_and_direct_gns_proof() -> Result<(), Error> {
     let brand = Instance::new();
     let a = principal(1)?;
@@ -167,10 +226,12 @@ fn same_subject_conjunction_and_direct_gns_proof() -> Result<(), Error> {
     for shared in [false, true] {
         let mut query = Query::new(
             &brand,
-            a,
-            b"root",
-            s,
-            abd::BACKWARD,
+            QueryTarget {
+                issuer: a,
+                attribute: b"root",
+                subject: s,
+                resolution: Resolution::Backward,
+            },
             Limits::default(),
             1_000_000,
             time(),
@@ -199,10 +260,6 @@ fn same_subject_conjunction_and_direct_gns_proof() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "source assertions reject distributing a linked-role tail across different AND witnesses and retain original cancellation debts"
-)]
 fn linked_and_requires_one_intermediate_and_original_cancel() -> Result<(), Error> {
     let brand = Instance::new();
     let a = principal(1)?;
@@ -214,10 +271,12 @@ fn linked_and_requires_one_intermediate_and_original_cancel() -> Result<(), Erro
     let s = principal(7)?;
     let mut query = Query::new(
         &brand,
-        a,
-        b"root",
-        s,
-        abd::BACKWARD,
+        QueryTarget {
+            issuer: a,
+            attribute: b"root",
+            subject: s,
+            resolution: Resolution::Backward,
+        },
         Limits::default(),
         1_000_000,
         time(),
@@ -241,10 +300,12 @@ fn linked_and_requires_one_intermediate_and_original_cancel() -> Result<(), Erro
     assert!(outcome == Outcome::Denied);
     let mut query = Query::new(
         &brand,
-        a,
-        b"root",
-        s,
-        abd::BACKWARD,
+        QueryTarget {
+            issuer: a,
+            attribute: b"root",
+            subject: s,
+            resolution: Resolution::Backward,
+        },
         Limits::default(),
         1_000_000,
         time(),

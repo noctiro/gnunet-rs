@@ -7,12 +7,12 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["gnunet-identity/alloc", "gnunet-crypto/alloc", "zeroize/alloc"]
+alloc = ["gnunet-identity/alloc", "zeroize/alloc"]
 
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
 gnunet-identity.workspace = true
 zeroize.workspace = true
 

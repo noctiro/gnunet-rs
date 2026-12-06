@@ -5,6 +5,10 @@ use super::{Frame, MessageHeader, MessageType, message_type as mt};
 use gnunet_types::Error;
 /// Maximum complete application context message accepted by the official API.
 pub const CONTEXT_MAX: usize = 65536 - 1024;
+/// Fixed EVALUATE message fields, before an optional application context.
+pub const EVALUATE_PREFIX: usize = 108;
+/// Fixed REQUEST suggestion fields, before an optional application context.
+pub const REQUEST_PREFIX: usize = 40;
 /// Actual pinned C RESULT layouts: the u64 was not marked GNUNET_PACKED and
 /// GNUNET_NETWORK_STRUCT_BEGIN is empty. This is an IPC ABI, not a P2P choice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,13 +47,40 @@ pub const BLOOM_PREFIX: usize = 84;
 /// Official sender's complete Bloom frame ceiling (fits public CADET messages).
 pub const BLOOM_FRAME_MAX: usize = 60 * 1024;
 /// Status: this element is part of the final intersection.
-pub const ADD_LOCAL: u16 = 0;
+pub const ADD_LOCAL: u16 = Status::AddLocal as u16;
 /// Status: this element must be removed from the caller's original set.
-pub const DEL_LOCAL: u16 = 1;
+pub const DEL_LOCAL: u16 = Status::DelLocal as u16;
 /// Status: peer refusal or actual protocol/resource failure.
-pub const FAILURE: u16 = 2;
+pub const FAILURE: u16 = Status::Failure as u16;
 /// Status: protocol completed, not remote application consumption.
-pub const DONE: u16 = 3;
+pub const DONE: u16 = Status::Done as u16;
+
+/// Checked status of a result after correlation to a live operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
+pub enum Status {
+    /// The element belongs to the final intersection.
+    AddLocal = 0,
+    /// Remove the element from the original local set.
+    DelLocal = 1,
+    /// The peer refused or the operation failed.
+    Failure = 2,
+    /// The protocol completed.
+    Done = 3,
+}
+impl TryFrom<u16> for Status {
+    type Error = Error;
+
+    fn try_from(raw: u16) -> Result<Self, Error> {
+        match raw {
+            ADD_LOCAL => Ok(Self::AddLocal),
+            DEL_LOCAL => Ok(Self::DelLocal),
+            FAILURE => Ok(Self::Failure),
+            DONE => Ok(Self::Done),
+            _ => Err(Error::Malformed),
+        }
+    }
+}
 /// All commands registered by the pinned SETI service.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
@@ -122,7 +153,7 @@ pub enum Response<'a> {
         current_size: u64,
         /// Original request id.
         request_id: u32,
-        /// Raw status (0..3 are the active official values).
+        /// Raw status. A client can discard retired RIDs before checking it.
         status: u16,
         /// Raw network-field value. Pinned C omits htons on
         /// element results; decoding/encoding still preserves those raw bytes.
@@ -225,12 +256,12 @@ impl<'a> Request<'a> {
                 reserved: short(b, 6)?,
                 data: &b[8..],
             },
-            mt::SETI_EVALUATE if b.len() >= 108 => Self::Evaluate {
+            mt::SETI_EVALUATE if b.len() >= EVALUATE_PREFIX => Self::Evaluate {
                 request_id: word(b, 4)?,
                 peer: array(b, 8)?,
                 app_id: array(b, 40)?,
                 return_intersection: word(b, 104)?,
-                context: context(&b[108..])?,
+                context: context(&b[EVALUATE_PREFIX..])?,
             },
             mt::SETI_LISTEN if b.len() == 72 => Self::Listen {
                 operation: word(b, 4)?,
@@ -262,7 +293,7 @@ impl<'a> Request<'a> {
         match self {
             Self::Create => Ok(4),
             Self::Add { data, .. } => sized(8, data.len()),
-            Self::Evaluate { context, .. } => nested(108, context),
+            Self::Evaluate { context, .. } => nested(EVALUATE_PREFIX, context),
             Self::Listen { .. } => Ok(72),
             Self::Accept { .. } => Ok(16),
             Self::Reject { .. } | Self::Cancel { .. } => Ok(8),
@@ -302,9 +333,9 @@ impl<'a> Request<'a> {
                 b[4..8].copy_from_slice(&request_id.to_be_bytes());
                 b[8..40].copy_from_slice(&peer);
                 b[40..104].copy_from_slice(&app_id);
-                b[104..108].copy_from_slice(&return_intersection.to_be_bytes());
+                b[104..EVALUATE_PREFIX].copy_from_slice(&return_intersection.to_be_bytes());
                 if let Some(c) = context {
-                    b[108..].copy_from_slice(c)
+                    b[EVALUATE_PREFIX..].copy_from_slice(c)
                 }
             }
             Self::Listen { operation, app_id } => {
@@ -337,10 +368,10 @@ impl<'a> Response<'a> {
         let kind = Frame::decode(b)?.header().message_type();
         let at = layout.current();
         Ok(match kind {
-            mt::SETI_REQUEST if b.len() >= 40 => Self::Request {
+            mt::SETI_REQUEST if b.len() >= REQUEST_PREFIX => Self::Request {
                 accept_id: word(b, 4)?,
                 peer: array(b, 8)?,
-                context: context(&b[40..])?,
+                context: context(&b[REQUEST_PREFIX..])?,
             },
             mt::SETI_RESULT if b.len() >= layout.prefix() => Self::Result {
                 current_size: u64::from_be_bytes(array(b, at)?),
@@ -360,7 +391,7 @@ impl<'a> Response<'a> {
     /// Exact size for the explicitly selected original RESULT layout.
     pub fn encoded_len_with_layout(self, layout: ResultLayout) -> Result<usize, Error> {
         match self {
-            Self::Request { context, .. } => nested(40, context),
+            Self::Request { context, .. } => nested(REQUEST_PREFIX, context),
             Self::Result { data, .. } => sized(layout.prefix(), data.len()),
         }
     }
@@ -387,9 +418,9 @@ impl<'a> Response<'a> {
                 context,
             } => {
                 b[4..8].copy_from_slice(&accept_id.to_be_bytes());
-                b[8..40].copy_from_slice(&peer);
+                b[8..REQUEST_PREFIX].copy_from_slice(&peer);
                 if let Some(c) = context {
-                    b[40..].copy_from_slice(c)
+                    b[REQUEST_PREFIX..].copy_from_slice(c)
                 }
             }
             Self::Result {

@@ -1,9 +1,5 @@
 //! Structural original-history tests; native receipt provenance is tested by
 //! the actual registration runner and is not established by these wire fixtures.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible history fixtures assert original request generation and raw response class"
-)]
 use super::*;
 use gnunet_wire::official::{AbsoluteTime, datastore};
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

@@ -356,10 +356,6 @@ pub(crate) fn process_fib() -> io::Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert actual kernel descriptor refusal and independently compiled native ABI values"
-    )]
     use super::*;
 
     #[test]

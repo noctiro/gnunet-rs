@@ -1,10 +1,6 @@
 //! Actual FS MQ observations of one encrypted Merkle path, including tail/empty
 //! roots, cooperative cancellation and independently retained corrupt replies.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native range tests assert real wire requests, receipts and original owner retirement"
-)]
 use gnunet_fs::{
     Content,
     content::{BLOCK_BYTES, EncodedNode, Layout, TAG_BYTES},
@@ -16,6 +12,7 @@ use gnunet_fs_host::{
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 use gnunet_wire::official::fs::{BlockType, ClientPut, Request, Response};
+use gnunet_wire::official::{HEADER_LEN, MessageHeader, message_type::FS_PUT};
 use std::{
     collections::HashMap,
     io,
@@ -378,7 +375,7 @@ fn quiet_partial_leaf_cancel_preserves_authenticated_path_and_original_mq() -> T
 }
 
 #[test]
-fn bad_native_type_retains_exact_reply_and_path_budget_refuses_before_query() -> TestResult {
+fn refused_native_replies_stay_exact_and_path_budget_refuses_before_query() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -410,37 +407,52 @@ fn bad_native_type_retains_exact_reply_and_path_budget_refuses_before_query() ->
                 !std::future::poll_fn(|cx| Poll::Ready(listener.poll_accept(cx).is_ready())).await
             );
             policy.max_path_blocks = 1;
-            let peer = async {
-                let (mut stream, _) = listener.accept().await?;
-                let frame = request(&mut stream).await?;
-                let (_, block) = selected(&frame, &blocks)?;
-                // Same authentic query bytes, wrong actual response block type.
-                let raw = reply(BlockType::IBLOCK, block)?;
-                stream.write_all(&raw).await?;
-                let mut extra = [0];
-                assert_eq!(stream.read(&mut extra).await?, 0);
-                Ok::<_, Box<dyn std::error::Error>>(raw)
-            };
-            let run = async {
-                let failure = Buffers::new()
-                    .probe(source, content, 0, policy, |_| Control::Continue)
-                    .await
-                    .err()
-                    .ok_or("expected authentication refusal")?;
-                assert!(matches!(
-                    failure.cause(),
-                    Error::Protocol(ProtocolError::Authentication)
-                ));
-                assert_eq!(failure.progress(), Progress::default());
-                assert_eq!(failure.queries_written(), 1);
-                assert!(failure.retired());
-                Ok::<_, Box<dyn std::error::Error>>(failure)
-            };
-            let (failure, raw) = timeout(Duration::from_secs(3), async {
-                tokio::try_join!(run, peer)
-            })
-            .await??;
-            assert_eq!(failure.last_response(), raw);
+            for short_payload in [None, Some(0), Some(1)] {
+                let peer = async {
+                    let (mut stream, _) = listener.accept().await?;
+                    let frame = request(&mut stream).await?;
+                    let (_, block) = selected(&frame, &blocks)?;
+                    let raw = if let Some(length) = short_payload {
+                        // Complete framing with too few bytes for the PUT codec.
+                        let mut raw = vec![0x91; HEADER_LEN + length];
+                        MessageHeader::new(FS_PUT, length)?.encode(&mut raw)?;
+                        raw
+                    } else {
+                        // Same authentic query bytes, wrong response block type.
+                        reply(BlockType::IBLOCK, block)?
+                    };
+                    stream.write_all(&raw).await?;
+                    let mut extra = [0];
+                    assert_eq!(stream.read(&mut extra).await?, 0);
+                    Ok::<_, Box<dyn std::error::Error>>(raw)
+                };
+                let run = async {
+                    let failure = Buffers::new()
+                        .probe(source.duplicate()?, content, 0, policy, |_| {
+                            Control::Continue
+                        })
+                        .await
+                        .err()
+                        .ok_or("expected a refused reply")?;
+                    let expected = if short_payload.is_some() {
+                        ProtocolError::Truncated
+                    } else {
+                        ProtocolError::Authentication
+                    };
+                    assert!(
+                        matches!(failure.cause(), Error::Protocol(cause) if *cause == expected)
+                    );
+                    assert_eq!(failure.progress(), Progress::default());
+                    assert_eq!(failure.queries_written(), 1);
+                    assert!(failure.retired());
+                    Ok::<_, Box<dyn std::error::Error>>(failure)
+                };
+                let (failure, raw) = timeout(Duration::from_secs(3), async {
+                    tokio::try_join!(run, peer)
+                })
+                .await??;
+                assert_eq!(failure.last_response(), raw);
+            }
             Ok(())
         })
 }

@@ -11,7 +11,7 @@ use gnunet_client::{
     },
 };
 use gnunet_config::Configuration;
-use gnunet_service_runtime::framing::OwnedFrame;
+use gnunet_service_runtime::framing::{FrameReader, OwnedFrame};
 use gnunet_types::{AbsoluteTime, Duration, Error, GenerationalId};
 use std::{
     fmt,
@@ -24,6 +24,7 @@ use std::{
     },
     task::{Context as TaskContext, Poll, Waker},
 };
+use tokio::io::AsyncRead;
 const ACTIVE: u8 = 0;
 const DONE: u8 = 1;
 const CANCELLED: u8 = 2;
@@ -95,8 +96,75 @@ pub(crate) struct ReceivedName {
 }
 
 impl ReceivedName {
+    pub(crate) fn retain<R: AsyncRead + Unpin>(
+        stream: &mut FrameReader<R>,
+        length: usize,
+    ) -> Result<Self, Error> {
+        let end = RESPONSE_LEN.checked_add(length).ok_or(Error::Overflow)?;
+        let prefix_len = end.checked_add(1).ok_or(Error::Overflow)?;
+        let prefix = stream
+            .frame()
+            .and_then(|frame| frame.get(..prefix_len))
+            .filter(|prefix| prefix.last() == Some(&0))
+            .ok_or(Error::Stale)?;
+        // The reader rounds cached capacity to a power of two. Keep it when
+        // that same size class serves the name, including its header and NUL.
+        let limit = prefix_len.next_power_of_two();
+        let frame = if stream.retained_bytes() <= limit {
+            stream.take_cached_frame(limit).ok_or(Error::Stale)?
+        } else {
+            let compact = OwnedFrame::copy_from(prefix)?;
+            if compact.retained_bytes() > limit {
+                return Err(Error::Capacity);
+            }
+            stream.release();
+            stream.trim_idle();
+            compact
+        };
+        Ok(Self { frame, end })
+    }
+
     fn bytes(&self) -> &[u8] {
         &self.frame[RESPONSE_LEN..self.end]
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+    use gnunet_service_runtime::framing::{ReadBounds, ReadStep};
+
+    #[test]
+    fn callback_moves_a_compact_reply_and_copies_only_the_name_prefix_of_a_padded_reply()
+    -> Result<(), Error> {
+        const NAME: &[u8] = b"fixture.local\0";
+        let prefix_len = RESPONSE_LEN + NAME.len();
+        for size in [prefix_len, 8192] {
+            let mut bytes = vec![b'x'; size];
+            bytes[..2].copy_from_slice(&(size as u16).to_be_bytes());
+            bytes[RESPONSE_LEN..prefix_len].copy_from_slice(NAME);
+            let mut reader = ReadBounds::new(RESPONSE_LEN..=8192, 8192)?.bind(bytes.as_slice());
+            let mut cx = TaskContext::from_waker(Waker::noop());
+            assert!(matches!(
+                reader.poll_read(&mut cx),
+                Poll::Ready(Ok(ReadStep::Progress {
+                    complete: false,
+                    ..
+                }))
+            ));
+            assert!(matches!(
+                reader.poll_read(&mut cx),
+                Poll::Ready(Ok(ReadStep::Progress { complete: true, .. }))
+            ));
+            let original = reader.frame().ok_or(Error::Stale)?.as_ptr();
+            let name = ReceivedName::retain(&mut reader, NAME.len() - 1)?;
+            assert_eq!(name.bytes(), &NAME[..NAME.len() - 1]);
+            assert!(name.frame.retained_bytes() <= prefix_len.next_power_of_two());
+            assert_eq!(name.frame.as_ptr() == original, size == prefix_len);
+            assert_eq!(reader.retained_bytes(), 0);
+            assert!(reader.frame().is_none());
+        }
+        Ok(())
     }
 }
 
@@ -476,13 +544,13 @@ impl<const R: usize, const N: usize> Context<R, N> {
         Ok(self.lock()?.core.pending_requests())
     }
     pub(crate) fn publish_local(&self, event: CoreEvent<'static>) -> Result<(), BrokerError> {
-        self.publish(event.into(), || None)
+        self.publish(event.into(), |_| Err(Error::Stale))
     }
 
     pub(crate) fn publish(
         &self,
         callback: Callback,
-        take_frame: impl FnOnce() -> Option<OwnedFrame>,
+        retain_name: impl FnOnce(usize) -> Result<ReceivedName, Error>,
     ) -> Result<(), BrokerError> {
         let mut state = self.lock()?;
         state.reconcile_credits();
@@ -514,14 +582,7 @@ impl<const R: usize, const N: usize> Context<R, N> {
         let next_serial = state.serial.wrapping_add(1);
         let value = match kind {
             CallbackKind::Value(value) => value,
-            CallbackKind::NameLen(len) => {
-                let frame = take_frame().ok_or(Error::Stale)?;
-                let end = RESPONSE_LEN.checked_add(len).ok_or(Error::Stale)?;
-                if frame.get(end).copied() != Some(0) {
-                    return Err(Error::Stale.into());
-                }
-                Value::Name(ReceivedName { frame, end })
-            }
+            CallbackKind::NameLen(len) => Value::Name(retain_name(len)?),
         };
         state.serial = next_serial;
         state.pending = Some(Pending {

@@ -170,11 +170,7 @@ fn checkpoint(c: &Configuration) -> Result<PathBuf, Failure> {
 #[cfg(target_os = "linux")]
 fn helper_timeout(c: &Configuration) -> Result<Duration, Failure> {
     let key = b"HELPER_INPUT_TIMEOUT";
-    let micros = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .unwrap_or(5_000_000);
+    let micros = c.get_optional_time(LOCAL, key)?.unwrap_or(5_000_000);
     let timeout = Duration::from_micros(micros);
     if micros == 0 || micros == u64::MAX || std::time::Instant::now().checked_add(timeout).is_none()
     {

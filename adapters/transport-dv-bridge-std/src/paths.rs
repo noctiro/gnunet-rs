@@ -17,14 +17,8 @@ impl<'id> Bridge<'id> {
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
         times: Times,
     ) -> Result<bool, Error> {
-        if !self.active || self.closing {
-            return Err(Protocol::Closed.into());
-        }
-        let engine = server.engine();
-        engine.validate_times(times)?;
-        if engine.dv_current_source() != Some(&self.source) || !engine.dv_source_accepting() {
-            return Err(Protocol::Stale.into());
-        }
+        self.check_active(server, actor.epoch_id())?;
+        server.engine().validate_times(times)?;
         let routing = actor.routing()?;
         let revision = routing.revision();
         if revision.is_some() && revision == self.path_revision {

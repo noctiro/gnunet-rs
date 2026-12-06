@@ -5,13 +5,17 @@
 //! remain resident. Selected values go directly into caller-provided storage.
 mod codec;
 mod files;
+mod heap;
 mod index;
 mod policy;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 mod recovery;
 mod rows;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 use files::Files;
 pub use files::RecoveryRecord;
-use gnunet_crypto::hash256;
 use gnunet_datastore::backend::{
     Backend, BackendError, Failure, Lifecycle, Maintenance, MaintenancePolicy, Meta, Put,
     PutPolicy, PutReport, SelectedValue, Selection, Usage,
@@ -19,12 +23,32 @@ use gnunet_datastore::backend::{
 pub use gnunet_native::DirectorySync;
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::datastore::MAX_VALUE_BYTES;
+pub use heap::{Heap, HeapSelected};
 use index::Index;
 use std::{
     fmt,
     io::{self, Seek, SeekFrom},
     sync::Arc,
 };
+
+/// Live row and transaction bounds, independent of service quota.
+#[derive(Clone, Copy, Debug)]
+pub struct RowLimits {
+    /// Maximum live records.
+    pub max_records: usize,
+    /// Maximum row insertions, updates and deletions per transaction.
+    pub max_transaction_ops: usize,
+}
+
+impl Default for RowLimits {
+    fn default() -> Self {
+        let limits = Limits::default();
+        Self {
+            max_records: limits.max_records,
+            max_transaction_ops: limits.max_transaction_ops,
+        }
+    }
+}
 
 /// Finite native metadata/log/maintenance bounds, independent of service quota.
 #[derive(Clone, Copy, Debug)]
@@ -365,7 +389,9 @@ impl Store {
         if mutation.operation_count() == 0 && new_value.is_none() {
             return Ok(());
         }
-        let change = self.index.validate(mutation, highwater, self.limits)?;
+        let change = self
+            .index
+            .validate(mutation, highwater, self.limits.max_transaction_ops)?;
         let new_object = match (change.new_row(), new_value) {
             (Some(row), Some(value)) if row.len == value.len() as u64 => {
                 Some((row.meta.uid, value))
@@ -408,7 +434,7 @@ impl Store {
         let append = self.index.transact(
             change,
             sequence,
-            self.limits,
+            self.limits.max_records,
             |event| orders.publish(event),
             || {
                 if let Some((uid, value)) = new_object {
@@ -455,22 +481,6 @@ impl Store {
         self.cleanup_values(deletes);
         Ok(())
     }
-    fn duplicate(
-        &self,
-        key: &[u8; 64],
-        value: &[u8],
-        digest: &[u8; 32],
-    ) -> Result<Option<Stored>, Error> {
-        for row in self.index.key_rows(key) {
-            if row.len == value.len() as u64
-                && row.digest == *digest
-                && self.files.equals_object(row.meta.uid, value, &row.digest)?
-            {
-                return Ok(Some(*row));
-            }
-        }
-        Ok(None)
-    }
 }
 
 impl Lifecycle for Store {
@@ -480,12 +490,12 @@ impl Lifecycle for Store {
     }
     fn maintain(&mut self, policy: MaintenancePolicy) -> Result<Maintenance, Error> {
         self.check_ready()?;
-        let mut policy = policy;
-        policy.max_evictions = policy.max_evictions.min(self.limits.max_transaction_ops);
-        let (mut deleted, maintenance) =
-            self.reclamation
-                .plan(&self.index, None, self.limits.max_records, policy)?;
-        deleted.sort_unstable();
+        let (deleted, maintenance) = self.reclamation.maintenance(
+            &self.index,
+            self.limits.max_records,
+            self.limits.max_transaction_ops,
+            policy,
+        )?;
         self.commit(Mutation::delete(&deleted), self.index.highwater, None)?;
         // Reclaim crash leftovers in the same bounded maintenance cadence. A
         // cleanup refusal cannot reverse an already durable logical mutation.
@@ -568,67 +578,23 @@ impl Backend for Store {
 
     fn put(&mut self, value: Put<'_>, policy: PutPolicy) -> Result<PutReport, Error> {
         self.check_ready()?;
-        if value.value.len() > MAX_VALUE_BYTES || policy.target_bytes > policy.ceiling_bytes {
-            return Err(Error::protocol("put-policy", ProtocolError::InvalidInput));
-        }
-        let digest = hash256(value.value);
-        let old = self.duplicate(value.key, value.value, &digest)?;
-        let inserted = old.is_none();
-        let highwater = if inserted {
-            self.index
-                .highwater
-                .checked_add(1)
-                .ok_or_else(|| Error::protocol("uid-exhausted", ProtocolError::Overflow))?
-        } else {
-            self.index.highwater
-        };
-        let row = if let Some(mut old) = old {
-            old.meta.priority = old.meta.priority.saturating_add(value.priority);
-            old.meta.replication = old.meta.replication.saturating_add(value.replication);
-            old.meta.expiration = old.meta.expiration.max(value.expiration);
-            old
-        } else {
-            Stored {
-                meta: Meta {
-                    uid: highwater,
-                    key: *value.key,
-                    kind: value.kind,
-                    priority: value.priority,
-                    anonymity: value.anonymity,
-                    replication: value.replication,
-                    expiration: value.expiration,
-                },
-                len: value.value.len() as u64,
-                digest,
-            }
-        };
-        let max = policy
-            .max_evictions
-            .min(self.limits.max_transaction_ops.saturating_sub(1));
-        let (mut deleted, maintenance) = self.reclamation.plan(
+        let plan = self.reclamation.put(
             &self.index,
-            Some(&row),
             self.limits.max_records,
-            MaintenancePolicy {
-                now: policy.now,
-                ceiling_bytes: policy.ceiling_bytes,
-                target_bytes: policy.target_bytes,
-                max_evictions: max,
+            self.limits.max_transaction_ops,
+            value,
+            policy,
+            |row| {
+                self.files
+                    .equals_object(row.meta.uid, value.value, &row.digest)
             },
         )?;
-        deleted.sort_unstable();
         self.commit(
-            Mutation::Batch {
-                upsert: Some(&row),
-                deletes: &deleted,
-            },
-            highwater,
-            inserted.then_some(value.value),
+            plan.mutation(),
+            plan.highwater,
+            plan.report.inserted.then_some(value.value),
         )?;
-        Ok(PutReport {
-            inserted,
-            maintenance,
-        })
+        Ok(plan.report)
     }
     fn select(
         &mut self,
@@ -649,7 +615,10 @@ impl Backend for Store {
     }
     fn remove(&mut self, key: &[u8; 64], value: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let Some(row) = self.duplicate(key, value, &hash256(value))? else {
+        let Some(row) = self.index.duplicate(key, value, |row| {
+            self.files.equals_object(row.meta.uid, value, &row.digest)
+        })?
+        else {
             return Ok(false);
         };
         self.commit(

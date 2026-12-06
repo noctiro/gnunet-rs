@@ -1,8 +1,9 @@
 # Native NAT helpers and supervision
 
-`gnunet-nat-helper-host::{client,server}` implement the dedicated helper
-executables. Packet construction and validation stay in `gnunet_nat::icmp`;
-process supervision is available separately through feature `supervisor`.
+The two installed executables select `execution` for their raw sockets and
+process-local credentials, output and stop signals. Services select
+`supervisor` to launch and reap those executables and consume their output.
+Packet construction and validation stay in `gnunet_nat::icmp`.
 
 ## Executable interfaces
 
@@ -79,8 +80,8 @@ stderr route; they never write protocol stdout.
 These are native capabilities, not platform substitutions: raw socket access,
 UDP bind, output qualification and restoration retain their actual errors.
 Windows standalone observers require the qualified output pipe; ordinary shell
-redirection does not provide that contract. The normal NAT supervisor prepares
-it automatically. The finite sender observes console stop and its original
+redirection does not provide that contract. The NAT supervisor registers the read end through the SERVICE runtime’s
+`child-stdio` feature before passing the writer to Tokio’s child process. The finite sender observes console stop and its original
 five-second budget; it supplies no Unix parent-death-signal claim.
 
 ## Caller-driven supervision
@@ -91,11 +92,13 @@ process or network request. Drive it under the caller's entered Tokio runtime;
 no hidden runtime or forwarding task is created. Paths are explicit executable
 locations, never shell commands.
 
+An incomplete observation times out from the read that supplied its first byte.
+Additional fragments do not extend that deadline. Complete lines have no timer
+of their own. If the trailing line expires, the supervisor closes that helper's
+pipe and discards any observations still buffered for dispatch.
+
 Copied Bounds retain their original canonical expiry and native target. Process,
 clock and protocol failures have separate typed causes. Cancellation requests
 stop once and continues polling the original child. A requested kill, empty
 output or retirement timeout is not a successful reap. Unknown retirement stays
 in NAT's unresolved cleanup report after the bounded child slot is released.
-
-Installation privileges and native raw-network interoperability are tracked in
-[implementation status](../../IMPLEMENTATION_STATUS.md).

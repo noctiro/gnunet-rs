@@ -180,6 +180,7 @@ impl ReceiveSlot {
                     return Poll::Ready(ReceiveBuffer {
                         slot: Rc::clone(&self.0),
                         bytes,
+                        #[cfg(all(target_os = "linux", feature = "helper-process"))]
                         clear_on_return: 0,
                     });
                 }
@@ -220,6 +221,7 @@ impl Drop for ReceiveSlot {
 pub(crate) struct ReceiveBuffer {
     slot: Rc<RefCell<State>>,
     bytes: Vec<u8>,
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     clear_on_return: usize,
 }
 
@@ -232,7 +234,7 @@ impl ReceiveBuffer {
         &mut self.bytes
     }
 
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     pub(crate) fn clear_on_return(&mut self, end: usize) {
         self.clear_on_return = end;
     }
@@ -271,6 +273,7 @@ impl Drop for ReceiveBuffer {
             match &mut *state {
                 State::Held(waiter) => {
                     let waker = waiter.take();
+                    #[cfg(all(target_os = "linux", feature = "helper-process"))]
                     self.bytes[..self.clear_on_return].fill(0);
                     *state = State::Ready(mem::take(&mut self.bytes));
                     waker

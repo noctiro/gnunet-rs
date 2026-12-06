@@ -2,18 +2,19 @@
 //! PILS MQ; discovery, local whole writes and PEERSTORE results grant no keys or
 //! durable-publication authority. No communicator/helper process is hidden here.
 use crate::{
-    Failure, discovery,
+    Failure,
+    address_cache::AddressCache,
+    discovery,
     generation::{self, Reservations, retirement},
     hello::HelloSink,
     pils,
     publication::{self, HelloTask, Publications, SignTask, StoreTask},
     settings::Settings,
     time::{Bounds, Clock},
-    validated::ValidatedStore,
     writer::Writer,
 };
 use gnunet_client_host::EndpointSource;
-use gnunet_crypto::{EddsaPublicKey, Entropy};
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_nat_client_host as nat;
 use gnunet_peerstore_client_host as ps;
 use gnunet_pils::client::{self as pc, Identity, OperationId};
@@ -22,8 +23,10 @@ use gnunet_transport::{
     Engine, PeerId, Signer, Times,
     signing::{ValidationId, ValidationMode, ValidationRequest},
 };
-use gnunet_transport_host::{Server, Step as NativeStep};
-use gnunet_types::Error as Fault;
+use gnunet_transport_ipc_host::{
+    NativeTurn, NativeWork, Server, Step as NativeStep, TurnProgress, maintenance::Maintenance,
+};
+use gnunet_types::{Entropy, Error as Fault};
 use std::{
     future::Future,
     pin::Pin,
@@ -37,8 +40,8 @@ use tokio::time::{Instant, Sleep};
 pub struct Instances<'id> {
     /// Actual PILS operation and MQ identity allocation domain.
     pub pils: &'id mut pc::Instance,
-    /// Independent validated-address STORE client allocation domain.
-    pub validated: &'id mut ps::Instance,
+    /// Independent foreign-address cache client allocation domain.
+    pub address_cache: &'id mut ps::Instance,
     /// Independent own-address public STORE allocation domain.
     pub publications: &'id mut ps::Instance,
     /// Independent actual HELLO-add client allocation domain.
@@ -79,8 +82,10 @@ pub enum Event<'id> {
         /// Checked local allocation sequence only; never a wire token.
         generation: u64,
     },
-    /// Exact retired foreign-address effect and actual result/no-admission.
-    ValidatedRetired(crate::validated::RetiredValidation<'id>),
+    /// The optional foreign-address cache stopped; live peer work continues.
+    AddressCacheFailed(Failure),
+    /// Exact retired foreign-address effect and actual service result or local retirement.
+    AddressCacheWriteRetired(crate::address_cache::RetiredCacheWrite<'id>),
     /// Terminal result of an admitted stamp or range for a retired authority.
     ReservationRetired(retirement::ReservationOutcome<'id>),
     /// Original actual FLOW range outcome, retaining the genuine receipt.
@@ -96,7 +101,7 @@ pub enum Event<'id> {
     /// Actual protocol/socket/timer step, including isolated input refusal.
     Transport(NativeStep),
     /// First unread original native retirement and bounded coalesced count.
-    NativeRetired(gnunet_transport_host::NativeRetirement),
+    NativeRetired(gnunet_transport_ipc_host::NativeRetirement),
     /// Original external candidate-source facts, retaining their actual tokens.
     Discovery(discovery::Event<'id>),
     /// Original NAT REGISTER source facts. Written is only a local whole write.
@@ -129,7 +134,7 @@ pub enum Event<'id> {
 /// Exact observed counter projection; absent C-internal events are not guessed.
 #[derive(Clone, Copy, Default)]
 pub struct Statistics {
-    /// Actual failed foreign-address STORE operations, not local queue refusals.
+    /// Failed admitted foreign-address STORE operations.
     pub foreign_address_failures: u64,
 }
 /// Actual current local public source for deferred purpose35 work. This owns
@@ -146,57 +151,17 @@ impl Signer for TransportSigner {
         ValidationMode::Deferred
     }
 }
-/// Actual scheduled native work, preserving the Owner's one maintenance state.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TransportWork {
-    /// One fair native receive/write step.
-    Step,
-    /// Original due maintenance tick.
-    Tick,
-    /// Original deferred-work retry turn.
-    Retry,
+/// Native TRANSPORT ports borrowed from the standalone service.
+pub type TransportTurn<'a, 'id, E> = NativeTurn<'a, TransportSigner, E, AddressCache<'id>>;
+
+pub(crate) fn poll_native<E: Entropy>(
+    cx: &mut Context<'_>,
+    turn: TransportTurn<'_, '_, E>,
+) -> Poll<Result<TurnProgress, Failure>> {
+    turn.poll(cx)
+        .map(|result| result.map(TurnProgress::Settled).map_err(Failure::from))
 }
-/// Explicit disjoint actual IO ports lent for one call. A DV observer can drive
-/// the same real Server without reborrowing Owner/Scheduler or replaying a step.
-pub struct TransportContext<'a, 'id, E: Entropy> {
-    /// Original native Server and its actual held RX/TX/FC state.
-    pub server: &'a mut Server,
-    /// Actual fresh separate mono/absolute observations for this original turn.
-    pub times: Times,
-    /// Original Step/Tick/Retry choice, fixed by the same Owner state machine.
-    pub work: TransportWork,
-    /// Actual original public source; deferred signing stays with Owner/PILS.
-    pub signer: &'a mut TransportSigner,
-    /// Original process entropy port, without hidden opening or generation.
-    pub entropy: &'a mut E,
-    /// Real original validated-address provider/persistence barrier.
-    pub store: &'a mut ValidatedStore<'id>,
-}
-impl<E: Entropy> TransportContext<'_, '_, E> {
-    /// Standard non-DV path. Native and persistence semantics are identical to
-    /// the observer path; this performs real work and never synthesizes Ready.
-    pub fn poll_standard(self, cx: &mut Context<'_>) -> Poll<Result<NativeStep, Failure>> {
-        let actual = match self.work {
-            TransportWork::Step => self.server.poll_step_at(
-                cx,
-                None,
-                self.times,
-                self.signer,
-                self.entropy,
-                self.store,
-            ),
-            TransportWork::Tick => {
-                self.server
-                    .poll_tick_at(cx, self.times, self.entropy, self.store)
-            }
-            TransportWork::Retry => {
-                self.server
-                    .poll_retry_deferred_at(cx, self.times, self.entropy, self.store)
-            }
-        };
-        actual.map(|result| result.map_err(|error| Box::new(error) as Failure))
-    }
-}
+
 struct Validation<'id> {
     request: ValidationRequest,
     bounds: Bounds,
@@ -213,7 +178,7 @@ struct Rotation<'id> {
 /// canceling a poll never discards its original actual completion.
 pub struct Owner<'id, E: Entropy> {
     pils: pils::Pils<'id, SignTask>,
-    validated: ValidatedStore<'id>,
+    address_cache: AddressCache<'id>,
     writer: Writer<'id, StoreTask>,
     hello: HelloSink<'id, HelloTask<'id>>,
     discovery: discovery::Provider<'id>,
@@ -231,18 +196,12 @@ pub struct Owner<'id, E: Entropy> {
     clock: Clock,
     entropy: E,
     core_limits: gnunet_transport::Limits,
-    native_limits: gnunet_transport_host::NativeLimits,
-    clients: usize,
+    native_limits: gnunet_transport_ipc_host::NativeLimits,
     pending_bytes: usize,
     tolerant: bool,
     publication_limits: publication::Limits,
     operation: Duration,
-    tick: Duration,
-    deferred: bool,
-    retry_turn: bool,
-    maintenance_retry: Option<bool>,
-    next_tick: Instant,
-    alarm: Option<Pin<Box<Sleep>>>,
+    maintenance: Maintenance,
     stopped: bool,
     rotation: Option<Rotation<'id>>,
     reservation_drain: Option<retirement::Drain<'id>>,
@@ -297,18 +256,18 @@ impl<'id, E: Entropy> Owner<'id, E> {
             settings.publication.hello,
             settings.pils,
         )?;
-        let validated = ValidatedStore::new(
-            instances.validated,
+        let address_cache = AddressCache::new(
+            instances.address_cache,
             sources.peerstore.duplicate()?,
             clock.clone(),
-            settings.validated,
+            settings.address_cache,
         )?;
         let writer = Writer::new(
             instances.publications,
             sources.peerstore.duplicate()?,
             settings.peerstore,
             settings.native.lifetime,
-            settings.validated.initial,
+            settings.address_cache.initial,
             settings.native.input,
         )?;
         let hello = HelloSink::new(
@@ -328,7 +287,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
         validate_array_capacity::<Validation<'id>>(settings.core.control_messages)?;
         Ok(Self {
             pils,
-            validated,
+            address_cache,
             writer,
             hello,
             discovery,
@@ -347,17 +306,11 @@ impl<'id, E: Entropy> Owner<'id, E> {
             entropy,
             core_limits: settings.core,
             native_limits: settings.native,
-            clients: settings.clients,
             pending_bytes: settings.pending_bytes,
             tolerant: settings.options.tolerant,
             publication_limits: settings.publication,
             operation: settings.operation,
-            tick: settings.tick,
-            deferred: false,
-            retry_turn: false,
-            maintenance_retry: None,
-            next_tick: Instant::now(),
-            alarm: None,
+            maintenance: Maintenance::new(settings.tick)?,
             stopped: false,
             rotation: None,
             reservation_drain: None,
@@ -367,12 +320,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
     }
     /// Admission is possible only after a real original-source public identity.
     pub fn ready(&self) -> bool {
-        !self.stopped
-            && self.rotation.is_none()
-            && self
-                .server
-                .as_ref()
-                .is_some_and(|s| !s.persistence_pending())
+        !self.stopped && self.rotation.is_none() && self.server.is_some()
     }
     /// Current active original PILS observation for DV range admission/use.
     /// A different Actor PILS source must be independently checked by its owner;
@@ -518,12 +466,25 @@ impl<'id, E: Entropy> Owner<'id, E> {
     pub fn snapshot(&self) -> Option<gnunet_transport::Snapshot> {
         self.server.as_ref().map(|s| s.engine().snapshot())
     }
+    #[cfg(feature = "program")]
+    pub(crate) fn listener_capacity(&self) -> (usize, bool) {
+        let clients = self
+            .server
+            .as_ref()
+            .map_or(0, |s| s.engine().client_count());
+        (clients, clients < self.core_limits.clients)
+    }
     /// Exact original counters, without claiming unexposed C internal events.
     pub fn statistics(&self) -> Statistics {
         Statistics {
-            foreign_address_failures: self.validated.store_failures(),
+            foreign_address_failures: self.address_cache.store_failures(),
         }
     }
+    /// Foreign addresses dropped locally or lost without a PEERSTORE result.
+    pub fn address_cache_drops(&self) -> u64 {
+        self.address_cache.dropped()
+    }
+
     /// Adopt a canonical connection only after external ACL/credential checks.
     pub fn admit(
         &mut self,
@@ -533,7 +494,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
             return Err(Fault::Closed);
         }
         let server = self.server.as_mut().ok_or(Fault::NotReady)?;
-        if self.rotation.is_some() || server.persistence_pending() {
+        if self.rotation.is_some() {
             return Err(Fault::WouldBlock);
         }
         server.admit(c)
@@ -589,8 +550,6 @@ impl<'id, E: Entropy> Owner<'id, E> {
                         self.pils.cancel(operation)?;
                     }
                 }
-                self.alarm = None;
-                self.maintenance_retry = None;
                 return Ok(false);
             }
             self.publications
@@ -609,7 +568,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
         )?)?;
         self.server = Some(Server::new_with_native(
             engine,
-            self.clients,
+            self.core_limits.clients,
             self.pending_bytes,
             self.native_limits,
         )?);
@@ -619,7 +578,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
             .set_tolerant(self.tolerant);
         self.publications = Some(Publications::new(identity, self.publication_limits)?);
         self.identity = Some(identity);
-        self.next_tick = Instant::now();
+        self.maintenance.reset();
         self.identity_generation = self
             .identity_generation
             .checked_add(1)
@@ -654,7 +613,6 @@ impl<'id, E: Entropy> Owner<'id, E> {
             || self.pils.pending_jobs() != 0
             || self.server.as_ref().is_some_and(Server::dv_source_active)
             || !self.validations.is_empty()
-            || !self.validated.idle()
             || self
                 .publications
                 .as_ref()
@@ -666,7 +624,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
         {
             return Ok(false);
         }
-        if !self.pils.reusable() || !self.validated.reusable() || !self.writer.reusable() {
+        if !self.pils.reusable() || !self.writer.reusable() {
             self.restart_native = true;
             return Err(Fault::Unavailable.into());
         }
@@ -687,15 +645,10 @@ impl<'id, E: Entropy> Owner<'id, E> {
         // durable monotime book.
         publications.finish_rotation(identity)?;
         server.replace_local_peer(PeerId(*identity.peer().as_bytes()))?;
-        let announcement = self.pils.announcement().ok_or(Fault::NotReady)?;
-        publications.announcement(server, announcement, utc)?;
         self.identity = Some(identity);
         self.reservation_drain = None;
         self.rotation = None;
-        self.deferred = false;
-        self.retry_turn = false;
-        self.maintenance_retry = None;
-        self.next_tick = Instant::now();
+        self.maintenance.reset();
         self.identity_generation = generation;
         self.dv_scope = Some(crate::sender::DvScope::allocated(identity, generation));
         observe(Event::IdentityActivated {
@@ -735,15 +688,6 @@ impl<'id, E: Entropy> Owner<'id, E> {
                         previous: previous.ok_or(Fault::Stale)?,
                         observed: identity,
                     });
-                }
-                if self.rotation.is_none()
-                    && let (Some(server), Some(publications), Some(announcement)) = (
-                        &self.server,
-                        &mut self.publications,
-                        self.pils.announcement(),
-                    )
-                {
-                    publications.announcement(server, announcement, utc)?;
                 }
                 if first {
                     observe(Event::Ready(identity));
@@ -912,15 +856,6 @@ impl<'id, E: Entropy> Owner<'id, E> {
         }
         Ok(changed)
     }
-    fn transport_error(store: &mut ValidatedStore<'id>, error: Failure) -> Failure {
-        match store.take_error() {
-            Some(original) => Box::new(crate::Failures {
-                original: Some(original),
-                cleanup: vec![error],
-            }),
-            None => error,
-        }
-    }
     /// Drive every child/native guard before logical sampling. Each call does a
     /// finite round across sources; an unchanged Pending round never self-wakes.
     pub fn poll(
@@ -929,9 +864,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
         generation: &mut Reservations,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<(), Failure>> {
-        self.poll_with_transport(cx, generation, observe, &mut |cx, context| {
-            context.poll_standard(cx)
-        })
+        self.poll_with_transport(cx, generation, observe, &mut poll_native)
     }
     /// Drive the same guards/providers/maintenance with an actual native IO
     /// observer. The production DV session consumes this port; callbacks may
@@ -943,8 +876,8 @@ impl<'id, E: Entropy> Owner<'id, E> {
         observe: &mut impl FnMut(Event<'id>),
         transport: &mut impl FnMut(
             &mut Context<'_>,
-            TransportContext<'_, 'id, E>,
-        ) -> Poll<Result<NativeStep, Failure>>,
+            TransportTurn<'_, 'id, E>,
+        ) -> Poll<Result<TurnProgress, Failure>>,
     ) -> Poll<Result<(), Failure>> {
         match self.poll_inner(cx, generation, observe, transport) {
             Poll::Ready(Err(original)) => {
@@ -964,8 +897,8 @@ impl<'id, E: Entropy> Owner<'id, E> {
         observe: &mut impl FnMut(Event<'id>),
         transport: &mut impl FnMut(
             &mut Context<'_>,
-            TransportContext<'_, 'id, E>,
-        ) -> Poll<Result<NativeStep, Failure>>,
+            TransportTurn<'_, 'id, E>,
+        ) -> Poll<Result<TurnProgress, Failure>>,
     ) -> Poll<Result<(), Failure>> {
         if self.stopped {
             return Poll::Ready(Err(Fault::Closed.into()));
@@ -978,13 +911,6 @@ impl<'id, E: Entropy> Owner<'id, E> {
             // all those actual original outcomes and independent causes.
             self.restart_native = true;
             return Poll::Ready(Err(Fault::Unavailable.into()));
-        }
-        if let Err(e) = self.validated.native_guard(cx) {
-            self.restart_native = !self.validated.reusable();
-            return Poll::Ready(Err(self
-                .validated
-                .take_error()
-                .unwrap_or_else(|| Box::new(e))));
         }
         let mut changed = self.sender.native_guard(cx);
         if let Some(server) = &mut self.server {
@@ -1043,18 +969,34 @@ impl<'id, E: Entropy> Owner<'id, E> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(Box::new(e))),
             Poll::Pending => {}
         }
-        // A live Server still owns its exact persistence barrier during
-        // rotation. Keep the STORE row here until that barrier consumes it.
-        match self.validated.poll(cx) {
-            Poll::Ready(Ok(())) => changed = true,
-            Poll::Ready(Err(e)) => {
-                self.restart_native = !self.validated.reusable();
-                return Poll::Ready(Err(self
-                    .validated
-                    .take_error()
-                    .unwrap_or_else(|| Box::new(e))));
+        // Validated addresses are discovery hints. A cache failure belongs to
+        // PEERSTORE's owner and cannot retire authenticated TRANSPORT streams.
+        let cache_failure = if self.address_cache.reusable() {
+            match self.address_cache.poll(cx) {
+                Poll::Ready(Ok(())) => {
+                    changed = true;
+                    None
+                }
+                Poll::Ready(Err(cause)) => Some(
+                    self.address_cache
+                        .take_error()
+                        .unwrap_or_else(|| Box::new(cause)),
+                ),
+                Poll::Pending => None,
             }
-            Poll::Pending => {}
+        } else {
+            self.address_cache.take_error()
+        };
+        if let Some(error) = cache_failure {
+            observe(Event::AddressCacheFailed(error));
+            let (retired, cleanup) = self.address_cache.retire_now();
+            if let Some(retired) = retired {
+                observe(Event::AddressCacheWriteRetired(retired));
+            }
+            for error in cleanup {
+                observe(Event::AddressCacheFailed(error));
+            }
+            changed = true;
         }
         match self.hello.poll(cx) {
             Poll::Ready(Ok(done)) => {
@@ -1141,7 +1083,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
                 return Poll::Ready(Err(Fault::Deadline.into()));
             }
             let server = self.server.as_mut().ok_or(Fault::NotReady)?;
-            let outputs = server.poll_identity_outputs(cx, &mut self.validated);
+            let outputs = server.poll_identity_outputs(cx, &mut self.address_cache);
             if let Some(original) = server.take_native_retirement() {
                 observe(Event::NativeRetired(original));
                 changed = true;
@@ -1155,11 +1097,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
                 changed = true;
             }
             if let Poll::Ready(Err(error)) = outputs {
-                self.restart_native = !self.validated.reusable();
-                return Poll::Ready(Err(Self::transport_error(
-                    &mut self.validated,
-                    Box::new(error),
-                )));
+                return Poll::Ready(Err(Box::new(error)));
             }
             let drained = outputs.is_ready();
             changed |= drained && !rotation.outputs_drained;
@@ -1270,34 +1208,34 @@ impl<'id, E: Entropy> Owner<'id, E> {
             let mut signer = TransportSigner(identity.peer());
             let result = transport(
                 cx,
-                TransportContext {
+                NativeTurn {
                     server,
                     times,
-                    work: TransportWork::Step,
-                    signer: &mut signer,
+                    work: NativeWork::Io(&mut signer),
                     entropy: &mut self.entropy,
-                    store: &mut self.validated,
+                    store: &mut self.address_cache,
                 },
             );
             if let Some(original) = server.take_native_retirement() {
                 observe(Event::NativeRetired(original));
             }
             match result {
-                Poll::Ready(Ok(s)) => {
-                    self.deferred |= matches!(s, NativeStep::WorkDeferred(_));
+                Poll::Ready(Ok(TurnProgress::Cleanup)) => changed = true,
+                Poll::Ready(Ok(TurnProgress::Settled(s))) => {
+                    self.maintenance.observe_io(&s);
                     observe(Event::Transport(s));
                     changed = true
                 }
                 Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Err(Self::transport_error(&mut self.validated, e)));
+                    return Poll::Ready(Err(e));
                 }
                 Poll::Pending => {}
             }
-            if !server.persistence_pending() {
+            {
                 let discovery = server.discover_at(
                     times,
                     &mut self.discovery,
-                    std::num::NonZeroUsize::new(16).ok_or(Fault::InvalidInput)?,
+                    discovery::CANDIDATE_SCAN_QUANTUM,
                 );
                 let discovery = match discovery {
                     Ok(step) => Some(step),
@@ -1305,56 +1243,40 @@ impl<'id, E: Entropy> Owner<'id, E> {
                     Err(e) => return Poll::Ready(Err(Box::new(e))),
                 };
                 if discovery.is_some_and(|step| {
-                    !matches!(step, gnunet_transport_host::discovery::DiscoveryStep::Idle)
+                    !matches!(
+                        step,
+                        gnunet_transport_ipc_host::discovery::DiscoveryStep::Idle
+                    )
                 }) {
                     changed = true;
                 }
             }
-            let timer_due = Instant::now() >= self.next_tick;
-            if timer_due && (!server.persistence_pending() || self.maintenance_retry.is_some()) {
-                let retry = *self
-                    .maintenance_retry
-                    .get_or_insert(self.deferred && self.retry_turn);
+            if let Some(work) = self.maintenance.poll_due(cx) {
                 let result = transport(
                     cx,
-                    TransportContext {
+                    NativeTurn {
                         server,
                         times,
-                        work: if retry {
-                            TransportWork::Retry
-                        } else {
-                            TransportWork::Tick
-                        },
-                        signer: &mut signer,
+                        work: NativeWork::Maintenance(work),
                         entropy: &mut self.entropy,
-                        store: &mut self.validated,
+                        store: &mut self.address_cache,
                     },
                 );
                 if let Some(original) = server.take_native_retirement() {
                     observe(Event::NativeRetired(original));
                 }
                 match result {
-                    Poll::Ready(Ok(s)) => {
-                        if retry {
-                            self.deferred = matches!(s, NativeStep::WorkDeferred(_));
-                        } else {
-                            self.deferred |= matches!(s, NativeStep::WorkDeferred(_));
+                    Poll::Ready(Ok(progress)) => {
+                        self.maintenance.observe_turn(&progress)?;
+                        if let TurnProgress::Settled(step) = progress {
+                            observe(Event::Transport(step));
                         }
-                        observe(Event::Transport(s));
-                        self.retry_turn = !retry;
-                        self.maintenance_retry = None;
-                        self.next_tick = Instant::now()
-                            .checked_add(self.tick)
-                            .ok_or(Fault::Overflow)?;
-                        self.alarm = None;
                         changed = true;
                     }
                     Poll::Ready(Err(e)) => {
-                        return Poll::Ready(Err(Self::transport_error(&mut self.validated, e)));
+                        return Poll::Ready(Err(e));
                     }
-                    Poll::Pending => {
-                        self.alarm = None;
-                    }
+                    Poll::Pending => {}
                 }
             }
             let (progress, outcome) =
@@ -1365,9 +1287,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
             if let Some(outcome) = outcome {
                 observe(Event::FlowRange(outcome));
             }
-            if !server.persistence_pending()
-                && let Some(publications) = &mut self.publications
-            {
+            if let Some(publications) = &mut self.publications {
                 changed |= publications.advance(
                     server,
                     &mut self.pils,
@@ -1378,11 +1298,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
                 )?;
             }
         }
-        if self
-            .server
-            .as_ref()
-            .is_some_and(|s| !s.persistence_pending())
-        {
+        if self.server.is_some() {
             changed |= self.validation_step(times)?;
         }
         if let Some(server) = &mut self.server {
@@ -1393,27 +1309,6 @@ impl<'id, E: Entropy> Owner<'id, E> {
             if let Some(outcome) = outcome {
                 observe(Event::Burst(outcome));
             }
-        }
-        if self.server.is_some()
-            && self.maintenance_retry.is_none()
-            && self
-                .server
-                .as_ref()
-                .is_some_and(|s| !s.persistence_pending())
-        {
-            if self.alarm.is_none() {
-                self.alarm = Some(Box::pin(tokio::time::sleep_until(self.next_tick)));
-            }
-            if let Some(alarm) = &mut self.alarm {
-                let _ready = alarm.as_mut().poll(cx);
-            }
-        }
-        if self
-            .server
-            .as_ref()
-            .is_some_and(Server::persistence_pending)
-        {
-            self.alarm = None;
         }
         if changed {
             Poll::Ready(Ok(()))
@@ -1507,20 +1402,20 @@ impl<'id, E: Entropy> Owner<'id, E> {
         }
         self.discovery
             .close_all(&mut |e| observe(Event::Discovery(e)));
-        let (retired, cleanup) = self.validated.retire_now();
+        let (retired, cleanup) = self.address_cache.retire_now();
         errors.extend(cleanup);
         if let Some(done) = retired {
             if let Some(error) = &done.failure {
                 errors.push(error.boxed());
             }
-            observe(Event::ValidatedRetired(done));
+            observe(Event::AddressCacheWriteRetired(done));
         }
         errors.extend(self.hello.close());
         if let Some(done) = self.hello.take_retired() {
             observe(Event::HelloRetired(done));
         }
         self.validations.clear();
-        self.alarm = None;
+        self.maintenance.reset();
         errors
     }
 }

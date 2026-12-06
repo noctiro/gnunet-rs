@@ -1,7 +1,7 @@
 //! Actual Owner/reactor/native composition. No fixture or placeholder port.
 use super::{
     Failure, Failures, Unreaped, control::Control, readiness::Readiness, reporting::Reports,
-    settings::Settings, usage::Usage,
+    settings::Settings, shutdown::Shutdown, usage::Usage,
 };
 use crate::{
     listeners::ManagedListeners,
@@ -34,35 +34,10 @@ impl reactor::Clock for Clock {
             .map_err(io::Error::other)
     }
 }
-struct Bounds {
-    term: Option<Instant>,
-    kill: Option<Instant>,
-}
-impl Bounds {
-    fn new() -> Self {
-        Self {
-            term: None,
-            kill: None,
-        }
-    }
-    fn start(&mut self, s: &Settings) -> Result<(), Failure> {
-        if self.term.is_none() {
-            let term = Instant::now()
-                .checked_add(s.shutdown_grace)
-                .ok_or("ARM shutdown grace overflow")?;
-            let kill = term
-                .checked_add(s.kill_grace)
-                .ok_or("ARM kill grace overflow")?;
-            self.term = Some(term);
-            self.kill = Some(kill)
-        }
-        Ok(())
-    }
-}
 pub(super) struct Inputs<'a, 'route, 'log> {
     pub(super) bound: BoundListeners,
     pub(super) parent: Option<ControlReceiver>,
-    pub(super) settings: &'a Settings,
+    pub(super) settings: Settings,
     pub(super) config: &'a Configuration,
     pub(super) clock: &'a SharedClock,
     pub(super) reports: &'a Reports<'route, 'log>,
@@ -184,8 +159,7 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
         &mut frames,
     )
     .map_err(reactor::Error::from)?;
-    let mut state = State::new(bound, settings.native)?;
-    state.set_unix_access(settings.access)?;
+    let mut state = State::new(bound, settings.native, &registry, settings.control_access)?;
     #[cfg(unix)]
     let environment = bounded_environment(settings.native.process.launch.max_environment_bytes)?;
     #[cfg(windows)]
@@ -199,7 +173,7 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
     let mut revision = source.sample()?.revision;
     let mut time = Clock { source };
     let mut control = Control::new(parent)?;
-    let mut bounds = Bounds::new();
+    let mut shutdown = Shutdown::new(settings.shutdown);
     let mut started = false;
     let mut announced = false;
     // The inventory admits at most one child per service. Reserve its bounded
@@ -214,7 +188,6 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
     let outcome = {
         let mut driver = Driver::new(
             &mut owner,
-            &registry,
             &mut managed,
             &mut children,
             &mut state,
@@ -234,34 +207,16 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
                     }
                 }
             },
-            &settings.options,
             &mut rows,
             &mut time,
         )?;
-        let mut deadline = None;
-        let mut killed = false;
         loop {
-            let mut alarm = deadline.map(|at| Box::pin(tokio::time::sleep_until(at)));
             let selected = poll_fn(|cx| {
                 // Original native shutdown target precedes clock/provider polling.
                 if driver.phase() == core::Phase::Closed {
                     return Poll::Ready(Ok(Activity::Closed));
                 }
-                if deadline.is_some_and(|at| Instant::now() >= at) {
-                    if killed {
-                        return Poll::Ready(Err("ARM original KILL/reap grace elapsed".into()));
-                    }
-                    driver.kill_remaining();
-                    killed = true;
-                    deadline = bounds.kill;
-                    alarm = deadline.map(|at| Box::pin(tokio::time::sleep_until(at)));
-                    if deadline.is_some_and(|at| Instant::now() >= at) {
-                        return Poll::Ready(Err("ARM original KILL/reap grace elapsed".into()));
-                    }
-                }
-                if let Some(alarm) = &mut alarm {
-                    let _registered = alarm.as_mut().poll(cx);
-                }
+                shutdown.poll(cx, || driver.kill_remaining())?;
                 match subscription.poll_changed(cx, revision) {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(Box::new(e) as Failure)),
                     Poll::Ready(Ok(s)) => revision = s.revision,
@@ -270,22 +225,21 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
                 match control.poll(cx, reports) {
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {
-                        if let Err(error) = bounds.start(settings) {
-                            return Poll::Ready(Err(error));
-                        }
-                        deadline = if killed { bounds.kill } else { bounds.term };
                         driver.shutdown();
-                        // Same immutable target; registering it here avoids a new source wait.
-                        if alarm.is_none() {
-                            alarm = deadline.map(|at| Box::pin(tokio::time::sleep_until(at)));
-                            if let Some(a) = &mut alarm {
-                                let _registered = a.as_mut().poll(cx);
-                            }
+                        // Start before any in-flight native preparation settles.
+                        if !shutdown.started() {
+                            shutdown.start(Instant::now())?;
+                            shutdown.poll(cx, || driver.kill_remaining())?;
                         }
                     }
                     Poll::Pending => {}
                 }
                 let result = driver.poll_drive(cx);
+                // STOP arm can enter Draining even when the driver yields Pending.
+                if driver.phase() == core::Phase::Draining && !shutdown.started() {
+                    shutdown.start(Instant::now())?;
+                    shutdown.poll(cx, || driver.kill_remaining())?;
+                }
                 let mut local = false;
                 if let Some(event) = driver.take_resource_event() {
                     local = true;
@@ -362,9 +316,15 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
     let _retired = state.retire_io();
     drop(managed);
     if children.pending_children() != 0 {
-        if let Err(e) = bounds.start(settings) {
-            cleanup.push(e)
-        }
+        let now = Instant::now();
+        let (term, reap) = match shutdown.start(now) {
+            Ok(targets) => (targets.term, targets.reap),
+            Err(error) => {
+                cleanup.push(error);
+                (now, now)
+            }
+        };
+        drop(shutdown);
         originals.clear();
         originals.extend(children.children().cloned());
         for child in &originals {
@@ -374,7 +334,6 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
                 cleanup.push(Box::new(error) as Failure)
             }
         }
-        let term = bounds.term.unwrap_or_else(Instant::now);
         collect(
             &mut children,
             &state,
@@ -399,7 +358,7 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
                 &state,
                 &registry,
                 &mut usage,
-                bounds.kill.unwrap_or(term),
+                reap,
                 &mut cleanup,
             )
             .await;
@@ -437,6 +396,7 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
         }))
     }
 }
+
 fn record(
     usage: &mut Usage,
     registry: &Registry,
@@ -544,3 +504,6 @@ fn bounded_environment(maximum: usize) -> Result<EnvironmentSnapshot, Failure> {
         std::env::current_dir()?,
     )?)
 }
+
+#[cfg(all(test, unix))]
+mod tests;

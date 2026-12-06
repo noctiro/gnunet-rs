@@ -18,7 +18,9 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 mod application;
+pub mod embedded;
 mod peerstore;
+mod profile;
 pub use peerstore::{Outcome as HelloAddOutcome, Status as HelloAddStatus};
 /// Original source/protocol/clock failure. Native owners close before returning.
 #[derive(Debug)]
@@ -119,16 +121,31 @@ pub struct Statistics {
     /// Original HELLO sends admitted to CORE.
     pub hellos_gossipped: u64,
 }
-/// Externally owned stable allocation domains, no self-reference/leaked instance.
-pub struct Instances<'id> {
-    /// CORE domain.
-    pub core: &'id mut core::Instance,
-    /// PILS domain.
-    pub pils: &'id mut gnunet_pils::client::Instance,
-    /// General PEERSTORE domain.
-    pub peerstore: &'id mut ps::Instance,
-    /// Dedicated monitor domain.
-    pub monitor: &'id mut ps::Instance,
+/// Owns the four separate IPC capability domains of one TOPOLOGY runtime.
+pub struct Instances {
+    core: core::Instance,
+    pils: gnunet_pils::client::Instance,
+    peerstore: ps::Instance,
+    monitor: ps::Instance,
+}
+
+impl Instances {
+    /// Create an idle set with no endpoint connections.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            core: core::Instance::new(),
+            pils: gnunet_pils::client::Instance::new(),
+            peerstore: ps::Instance::new(),
+            monitor: ps::Instance::new(),
+        }
+    }
+}
+
+impl Default for Instances {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 /// Explicit native endpoints; all selectors are snapshot together before admission.
 pub struct Sources {
@@ -141,7 +158,7 @@ pub struct Sources {
     /// TRANSPORT application.
     pub transport: EndpointSource,
 }
-/// Host memory, exact profile and native/lifetime bounds.
+/// Host memory, exact profiles, and per-operation and source bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Pure business resources.
@@ -164,8 +181,6 @@ pub struct Limits {
     pub grace: Duration,
     /// Finite source rotation interval (fresh source epochs).
     pub source_lifetime: Duration,
-    /// Original finite daemon intent; never renewed by reconnect.
-    pub lifetime: Duration,
     /// Maximum scheduler bookkeeping interval.
     pub tick: Duration,
 }
@@ -194,7 +209,6 @@ impl Default for Limits {
             operation: Duration::from_secs(30),
             grace: Duration::from_secs(5),
             source_lifetime: Duration::from_secs(3600),
-            lifetime: Duration::from_secs(365 * 86400),
             tick: Duration::from_millis(100),
         }
     }
@@ -214,22 +228,29 @@ impl Limits {
         {
             return Err(Fault::Capacity);
         }
-        for d in [
-            self.operation,
-            self.grace,
-            self.source_lifetime,
-            self.lifetime,
-            self.tick,
-        ] {
-            if d.is_zero()
-                || d.as_micros() >= u128::from(u64::MAX)
-                || Instant::now().checked_add(d).is_none()
-            {
-                return Err(Fault::Deadline);
-            }
+        for duration in [self.operation, self.grace, self.source_lifetime, self.tick] {
+            validate_duration(duration)?;
         }
         Ok(())
     }
+}
+fn validate_duration(duration: Duration) -> Result<(), Fault> {
+    if duration.is_zero()
+        || duration.as_micros() >= u128::from(u64::MAX)
+        || Instant::now().checked_add(duration).is_none()
+    {
+        return Err(Fault::Deadline);
+    }
+    Ok(())
+}
+
+/// Whole-runtime termination policy, independent of bounded operations and source rotation.
+#[derive(Clone, Copy, Debug)]
+pub enum Lifetime {
+    /// The embedding owner explicitly stops the runtime.
+    CallerOwned,
+    /// A fixed daemon deadline that reconnection does not renew.
+    Finite(Duration),
 }
 #[derive(Clone, Copy)]
 struct Bound {
@@ -264,6 +285,10 @@ struct Link<'id> {
     peer: core::Peer<'id>,
     node: Node,
 }
+struct CoreReady {
+    local: [u8; 32],
+    monitor_after: Instant,
+}
 /// Real caller-driven composition; exactly zero background tasks/threads.
 pub struct Runtime<'id> {
     statistics: Statistics,
@@ -280,13 +305,12 @@ pub struct Runtime<'id> {
     alarm_at: Option<u64>,
     timer: Pin<Box<Sleep>>,
     tick: Instant,
-    intent: Bound,
+    intent: Option<Bound>,
     source_at: Instant,
     links: Vec<Link<'id>>,
     sends: Vec<Sending<'id>>,
     turn: u8,
-    ready: Option<Instant>,
-    core_local: Option<[u8; 32]>,
+    core_ready: Option<CoreReady>,
     closed: bool,
     yield_due: bool,
     cleanup: Option<Error>,
@@ -304,7 +328,12 @@ pub enum Progress {
 impl<'id> Runtime<'id> {
     /// Construct real native owners from one grouped selector snapshot and one
     /// canonical clock. Opens no socket, hidden Resolver, thread, store or task.
-    pub fn new(instances: Instances<'id>, sources: Sources, limits: Limits) -> Result<Self, Error> {
+    pub fn new(
+        instances: &'id mut Instances,
+        sources: Sources,
+        limits: Limits,
+        lifetime: Lifetime,
+    ) -> Result<Self, Error> {
         limits.validate()?;
         let [cs, pi, pss, ts] = EndpointSource::snapshot_all([
             &sources.core,
@@ -321,10 +350,16 @@ impl<'id> Runtime<'id> {
         let subscription = clock.subscribe().map_err(Error::Clock)?;
         let sample = clock.sample().map_err(Error::Clock)?;
         let now = sample.now.as_micros();
-        let intent = bound(now, limits.lifetime)?;
+        let intent = match lifetime {
+            Lifetime::CallerOwned => None,
+            Lifetime::Finite(duration) => {
+                validate_duration(duration)?;
+                Some(bound(now, duration)?)
+            }
+        };
         let engine = Engine::new(limits.core, now)?;
         let core = core::Client::new(
-            instances.core,
+            &mut instances.core,
             cs,
             limits.core_order,
             0,
@@ -345,7 +380,7 @@ impl<'id> Runtime<'id> {
             },
         )?;
         let pils = pils::Client::new(
-            instances.pils,
+            &mut instances.pils,
             pi,
             limits.pils_profile,
             pils::Limits {
@@ -355,7 +390,12 @@ impl<'id> Runtime<'id> {
             },
             limits.hello,
         )?;
-        let peerstore = peerstore::Port::new(instances.peerstore, instances.monitor, pss, limits)?;
+        let peerstore = peerstore::Port::new(
+            &mut instances.peerstore,
+            &mut instances.monitor,
+            pss,
+            limits,
+        )?;
         let app = application::Application::new(ts, limits.io_slice)?;
         let tick = Instant::now()
             .checked_add(limits.tick)
@@ -383,8 +423,7 @@ impl<'id> Runtime<'id> {
             links: Vec::new(),
             sends: Vec::new(),
             turn: 0,
-            ready: None,
-            core_local: None,
+            core_ready: None,
             closed: false,
             yield_due: false,
             cleanup: None,
@@ -404,7 +443,7 @@ impl<'id> Runtime<'id> {
     /// Actual source readiness snapshot; it is not permanent connection authority.
     pub fn readiness(&self) -> Readiness {
         Readiness {
-            core: self.ready.is_some(),
+            core: self.core_ready.is_some(),
             pils: self.pils.identity().is_some(),
             monitor: self.peerstore.synced().is_some(),
             transport: self.app.attached(),
@@ -416,8 +455,7 @@ impl<'id> Runtime<'id> {
     }
     fn core_lost(&mut self, now: Option<u64>, observe: &mut impl FnMut(Event<'id>)) {
         self.links.clear();
-        self.ready = None;
-        self.core_local = None;
+        self.core_ready = None;
         self.engine.connections_lost(now.unwrap_or(0));
         observe(Event::Lost("CORE"));
     }
@@ -467,7 +505,10 @@ impl<'id> Runtime<'id> {
             return Ok(true);
         }
         let at = Instant::now();
-        if at >= self.intent.hard || now.is_some_and(|n| n >= self.intent.until) {
+        if self
+            .intent
+            .is_some_and(|intent| at >= intent.hard || now.is_some_and(|n| n >= intent.until))
+        {
             self.close(observe)?;
             return Ok(true);
         }
@@ -546,13 +587,18 @@ impl<'id> Runtime<'id> {
             .chain(self.peerstore.next_native())
             .chain(self.app.next_native())
             .chain(std::iter::once(self.source_at))
-            .chain(std::iter::once(self.intent.hard))
+            .chain(self.intent.map(|intent| intent.hard))
             .fold(self.tick, Instant::min)
     }
     fn prepare(&mut self, now: u64, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Error> {
         self.engine.expire(now);
-        if self.ready.is_some_and(|at| Instant::now() >= at)
-            && self.peerstore.begin_monitor(self.intent.until)?
+        if self
+            .core_ready
+            .as_ref()
+            .is_some_and(|ready| Instant::now() >= ready.monitor_after)
+            && self
+                .peerstore
+                .begin_monitor(self.intent.map(|intent| intent.until))?
         {
             return Ok(true);
         }
@@ -627,28 +673,25 @@ impl<'id> Runtime<'id> {
                 event: core::Inbound::Ready { local, .. },
                 ..
             } => {
-                self.core_local = Some(local.identity().0);
-                if self
-                    .engine
-                    .local()
-                    .is_some_and(|own| own != local.identity().0)
-                {
+                let local = local.identity().0;
+                if self.engine.local().is_some_and(|own| own != local) {
                     let _lost = self.core.reconnect()?;
                     self.core_lost(Some(now), observe);
                     return Poll::Ready(Ok(()));
                 }
-                self.ready = Some(
-                    Instant::now()
+                self.core_ready = Some(CoreReady {
+                    local,
+                    monitor_after: Instant::now()
                         .checked_add(Duration::from_secs(1))
                         .ok_or(Fault::Overflow)?,
-                );
+                });
             }
             core::Progress::Inbound {
                 event: core::Inbound::Connected(peer),
                 ..
             } => {
                 let identity = peer.identity().0;
-                if Some(identity) != self.core_local {
+                if self.core_ready.as_ref().map(|ready| ready.local) != Some(identity) {
                     if let Some(link) = self
                         .links
                         .iter_mut()
@@ -689,13 +732,11 @@ impl<'id> Runtime<'id> {
                 self.peerstore
                     .receive(message, epoch, peer.0, now, observe)?;
             }
-            core::Progress::Finished {
-                epoch,
-                peer,
-                send,
-                payload,
-                completion,
-            } => {
+            core::Progress::Finished(finished) => {
+                let (payload, completion) = finished.into_parts();
+                let epoch = payload.epoch();
+                let peer = payload.peer();
+                let send = payload.send();
                 observe(Event::GossipFinished(send, payload, completion.outcome));
                 if let Some(i) = self
                     .sends
@@ -734,23 +775,25 @@ impl<'id> Runtime<'id> {
         };
         match progress {
             pils::Progress::Inbound(gnunet_pils::client::Inbound::Identity {
-                identity,
-                identity_changed,
-                ..
+                identity, ..
             }) => {
-                if (identity_changed && self.engine.local().is_some())
-                    || self
-                        .core_local
-                        .is_some_and(|own| own != *identity.peer().as_bytes())
+                let peer = *identity.peer().as_bytes();
+                // Only an observed CORE peer can disagree. While CORE is
+                // attaching, its Ready will check the latest PILS identity.
+                if self
+                    .core_ready
+                    .as_ref()
+                    .is_some_and(|ready| ready.local != peer)
                 {
                     match self.core.reconnect() {
                         Ok(_) => {}
+                        // A failed send may already have started CORE retirement.
                         Err(gnunet_client_host::ConnectError::Protocol(Fault::Conflict)) => {}
-                        Err(e) => return Poll::Ready(Err(e.into())),
+                        Err(error) => return Poll::Ready(Err(error.into())),
                     }
                     self.core_lost(Some(now), observe);
                 }
-                self.engine.set_local(*identity.peer().as_bytes(), now);
+                self.engine.set_local(peer, now);
                 observe(Event::Identity(identity));
             }
             pils::Progress::Lost { .. } => {
@@ -805,10 +848,14 @@ impl<'id> Runtime<'id> {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        let target = self
-            .engine
-            .next_deadline(now)
-            .min(self.intent.until)
+        let mut policy_deadline = self.engine.next_deadline(now);
+        if policy_deadline <= now {
+            // An expired HELLO must leave the inventory before arming another alarm.
+            self.engine.expire(now);
+            policy_deadline = self.engine.next_deadline(now);
+        }
+        let target = policy_deadline
+            .min(self.intent.map_or(u64::MAX, |intent| intent.until))
             .min(self.peerstore.next_logical().unwrap_or(u64::MAX))
             .min(self.app.next_logical().unwrap_or(u64::MAX));
         if self.alarm_at != Some(target) {
@@ -933,12 +980,11 @@ impl<'id> Runtime<'id> {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         for _ in 0..self.limits.core.peers.saturating_mul(4).saturating_add(4) {
             match self.core.poll(&mut cx, None) {
-                Poll::Ready(Ok(core::Progress::Finished {
-                    send,
-                    payload,
-                    completion,
-                    ..
-                })) => observe(Event::GossipFinished(send, payload, completion.outcome)),
+                Poll::Ready(Ok(core::Progress::Finished(finished))) => {
+                    let (payload, completion) = finished.into_parts();
+                    let send = payload.send();
+                    observe(Event::GossipFinished(send, payload, completion.outcome));
+                }
                 Poll::Ready(Ok(core::Progress::Closed)) => break,
                 Poll::Ready(Err(e)) => {
                     if first.is_none() {

@@ -731,11 +731,6 @@ impl<'a, 'slots> Owner<'a, 'slots> {
             let d = self.core.begin_discovery(bounds.expires, now)?;
             let q = discovery::Query {
                 original: d,
-                key: gnunet_pt::exit::discovery_key(),
-                block_type: 10,
-                replication: 1,
-                options: 1,
-                expires: bounds.expires,
                 hard: bounds.hard,
             };
             match self.dht.as_mut().ok_or(Fault::Unavailable)?.start(q) {

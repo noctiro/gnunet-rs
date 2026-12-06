@@ -1,7 +1,6 @@
 use gnunet_client_host::EndpointSource;
 use gnunet_consensus_client_host as consensus;
-use gnunet_pils::client::{Completion, Epoch, Identity, LossReport, OperationId};
-use gnunet_pils_host::client as pils;
+use gnunet_eddsa::{EddsaPrivateKey, EddsaSignature};
 use gnunet_secretsharing as math;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{
@@ -14,7 +13,7 @@ use std::{fmt, sync::Arc};
 pub enum Error {
     /// Actual pure resource/time/protocol refusal.
     Protocol(Fault),
-    /// Original shared configuration/Clock/Resolver/PILS failure.
+    /// Original shared configuration, clock or resolver failure.
     Client(gnunet_client_host::ConnectError),
     /// Actual original CONSENSUS owner failure.
     Consensus(consensus::Error),
@@ -84,22 +83,18 @@ impl std::error::Error for Error {
         }
     }
 }
-/// Coherently frozen actual PILS/CONSENSUS endpoint selections, same Clock.
-/// There is deliberately no Clone/Debug or implicit runtime/resolver creation.
+/// The configured raw peer signer and the CONSENSUS endpoint for both rounds.
 pub struct Sources {
-    pub(crate) pils: EndpointSource,
+    pub(crate) signer: Arc<EddsaPrivateKey>,
     pub(crate) consensus: EndpointSource,
 }
 impl Sources {
-    /// Freeze actual selected endpoints after a coherent source snapshot.
-    pub fn new(pils: EndpointSource, consensus: EndpointSource) -> Result<Self, Error> {
-        if !Arc::ptr_eq(&pils.clock(), &consensus.clock()) {
-            return Err(Fault::InvalidInput.into());
-        }
-        let [pils, consensus] = EndpointSource::snapshot_all([&pils, &consensus])?;
-        let pils = pils.fixed_endpoint()?;
-        let consensus = consensus.fixed_endpoint()?;
-        Ok(Self { pils, consensus })
+    /// Freeze the endpoint once. The signer must come from `[PEER] PRIVATE_KEY`.
+    pub fn new(signer: Arc<EddsaPrivateKey>, consensus: EndpointSource) -> Result<Self, Error> {
+        Ok(Self {
+            signer,
+            consensus: consensus.fixed_endpoint()?,
+        })
     }
 }
 /// Original native and arithmetic resource policy; no value changes official wire.
@@ -115,12 +110,6 @@ pub struct Limits {
     pub peers: usize,
     /// Aggregate owner/source/vector reservation, not a measured process RSS cap.
     pub retained_bytes: usize,
-    /// One original PILS signing operation slot.
-    pub pils: pils::Limits,
-    /// Actual public announcement parsing limits.
-    pub hello: gnunet_pils::HelloLimits,
-    /// Explicit actual PILS identity profile; never aliases a legacy master peer.
-    pub profile: gnunet_pils::Profile,
     /// Actual native CONSENSUS source policy.
     pub consensus: consensus::Limits,
 }
@@ -132,16 +121,6 @@ impl Default for Limits {
             frame_bytes: 65535,
             peers: 1024,
             retained_bytes: 32 << 20,
-            pils: pils::Limits {
-                pending_operations: 1,
-                ..Default::default()
-            },
-            hello: gnunet_pils::HelloLimits {
-                maximum_input_bytes: 65535,
-                maximum_address_bytes: 65535,
-                maximum_addresses: 256,
-            },
-            profile: gnunet_pils::Profile::Reference029,
             consensus: consensus::Limits::default(),
         }
     }
@@ -155,16 +134,10 @@ impl Limits {
             || self.peers == 0
             || self.peers > self.math.participants
             || self.retained_bytes == 0
-            || self.pils.pending_operations != 1
-            || !(368..=65535).contains(&self.pils.frame_bytes)
-            || self.pils.io_slice_bytes == 0
             || self.consensus.frame_bytes < 430
             || self.consensus.queued_frames < 3
             || self.consensus.local_elements < 1
             || self.consensus.queued_bytes < self.consensus.frame_bytes
-            || self.hello.maximum_input_bytes < 176
-            || self.hello.maximum_address_bytes == 0
-            || self.hello.maximum_addresses == 0
         {
             return Err(Fault::InvalidInput.into());
         }
@@ -313,128 +286,33 @@ pub struct TranscriptParts {
     /// Actual original ephemeral Paillier public/private material.
     pub keypair: gnunet_paillier::KeyPair,
 }
-/// The same actual PILS owner, observed identity and original Round1 facts.
-/// Construction is sealed to the completed original Round1 path. Moving this
-/// session does not create a connection, identity epoch or signing operation.
-pub struct SigningSession<'a> {
-    pub(crate) client: pils::Client<'a, 1>,
-    pub(crate) identity: Identity<'a>,
-    round1: Option<Report<'a>>,
-    closed: bool,
-}
-impl<'a> SigningSession<'a> {
-    pub(crate) fn new(
-        client: pils::Client<'a, 1>,
-        identity: Identity<'a>,
-        report: Report<'a>,
-    ) -> Self {
-        Self {
-            client,
-            identity,
-            round1: Some(report),
-            closed: false,
-        }
-    }
-    /// Original observed identity, retaining its actual source/instance brand.
-    #[must_use]
-    pub const fn identity(&self) -> Identity<'a> {
-        self.identity
-    }
-    /// Original Round1 operation, signature and source facts. Closing transfers
-    /// these once; no numeric surrogate replaces their branded operation IDs.
-    #[must_use]
-    pub fn round1_report(&self) -> Option<&Report<'a>> {
-        self.round1.as_ref()
-    }
-    /// Actual original PILS storage plus its finite future-frame allowance.
-    /// Re-read retained capacities after later signing/announcement progress;
-    /// inline client, identity and report storage belongs to its owner size.
-    pub fn retained_bytes(&self) -> Result<usize, Error> {
-        let client = self.client.storage_reservation_bytes()?;
-        let report = self
-            .round1
-            .as_ref()
-            .map_or(Ok(0), Report::retained_storage_bytes)?;
-        client
-            .checked_add(report)
-            .ok_or_else(|| Fault::Overflow.into())
-    }
-    /// Physically retire this same PILS session before returning all original
-    /// Round1 facts and the actual branded IDs retired by that close, once.
-    pub fn close(&mut self) -> Option<Report<'a>> {
-        if !self.closed {
-            let retired = self.client.close();
-            let idle = self.client.is_idle();
-            if let Some(report) = &mut self.round1 {
-                report.signature_result_unknown = report.signature_result_missing();
-                report.pils_retired = retired;
-                report.pils_idle = idle;
-            }
-            self.closed = true;
-        }
-        self.round1.take()
-    }
-}
-impl Drop for SigningSession<'_> {
-    fn drop(&mut self) {
-        let _report = self.close();
-    }
-}
-/// Original first-round material and the still-live original signing session.
-/// Dropping an unconsumed handoff closes that actual session and erases secrets.
-pub struct CompletedRound1<'a> {
+/// A closed first CONSENSUS round and the signing authority for its second round.
+/// The two stages cannot pick different local peers.
+pub struct CompletedRound1 {
     pub(crate) transcript: Transcript,
-    pub(crate) session: SigningSession<'a>,
+    pub(crate) consensus: EndpointSource,
+    pub(crate) signer: Arc<EddsaPrivateKey>,
+    pub(crate) report: Report,
 }
-impl<'a> CompletedRound1<'a> {
-    /// Unchanged original roster, threshold, bounds and mathematical owners.
+impl CompletedRound1 {
+    /// Immutable original membership, deadlines and commitment material.
     #[must_use]
     pub const fn transcript(&self) -> &Transcript {
         &self.transcript
     }
-    /// Same original PILS owner and actual first-round signing/source facts.
+    /// Signing and CONSENSUS observations from the completed first round.
     #[must_use]
-    pub const fn signing_session(&self) -> &SigningSession<'a> {
-        &self.session
-    }
-    /// Move both original owners into the next phase without reopening PILS.
-    #[must_use]
-    pub fn into_parts(self) -> (Transcript, SigningSession<'a>) {
-        (self.transcript, self.session)
+    pub const fn report(&self) -> &Report {
+        &self.report
     }
 }
-/// Original physical PILS source loss, independent of any signing result.
-pub struct PilsLoss<'a> {
-    /// Original actual source epoch.
-    pub epoch: Epoch<'a>,
-    /// Actual source cause.
-    pub cause: pils::LossCause,
-    /// Actual retained original operation/feed facts.
-    pub report: LossReport<'a, 1>,
-}
-/// Stage observations. No secret result, physical delivery or DKG is inferred.
+/// Stage observations. A signature alone proves neither delivery nor consensus.
 #[derive(Default)]
-pub struct Report<'a> {
-    /// Original actual active identity; never relabelled as a legacy master key.
-    pub identity: Option<Identity<'a>>,
-    /// Original signing operation.
-    pub signature_operation: Option<OperationId<'a>>,
-    /// Actual original whole SIGN frame write.
-    pub signature_written: bool,
-    /// Actual independently verified returned signature result.
-    pub signature_completion: Option<Completion<'a>>,
-    /// Missing original result at physical close, without an Unsent guess.
-    pub signature_result_unknown: bool,
-    /// Actual original PILS source loss.
-    pub pils_loss: Option<PilsLoss<'a>>,
-    /// First actual preattachment failure.
-    pub pils_retry: Option<std::io::Error>,
-    /// Actual signing IDs retired when the persistent PILS session physically
-    /// closes. Following a successful handoff these may include later-round IDs.
-    pub pils_retired: [Option<OperationId<'a>>; 1],
-    /// Actual persistent PILS idle state observed at physical close; a live
-    /// successful handoff does not manufacture a close observation here.
-    pub pils_idle: bool,
+pub struct Report {
+    /// Configured raw peer identity bound to this commitment.
+    pub identity: Option<[u8; 32]>,
+    /// Local purpose-21 signature over the commitment.
+    pub signature: Option<EddsaSignature>,
     /// Actual original INSERT whole-write receipt.
     pub contribution: Option<consensus::Receipt>,
     /// Actual original CONCLUDE whole-write.
@@ -453,18 +331,10 @@ pub struct Report<'a> {
     pub rejected: u64,
     /// Actual explicit caller cancellation request.
     pub cancelled: bool,
-    /// Actual stage material/session transferred after525 and original
-    /// CONSENSUS closure. PILS remains live until its session owner closes.
+    /// Commitment material transferred after the first CONSENSUS round closed.
     pub completed: bool,
 }
-impl Report<'_> {
-    pub(crate) fn signature_result_missing(&self) -> bool {
-        self.signature_operation.is_some_and(|operation| {
-            self.signature_completion
-                .as_ref()
-                .is_none_or(|completion| completion.operation() != operation)
-        })
-    }
+impl Report {
     /// Actual owned failure-report buffers retained after source retirement.
     /// Inline facts and shared tokens remain in their containing owner layout.
     pub fn retained_storage_bytes(&self) -> Result<usize, Error> {
@@ -475,72 +345,7 @@ impl Report<'_> {
     }
 }
 
-#[cfg(test)]
-mod report_tests {
-    use super::*;
-
-    #[test]
-    fn foreign_branded_completion_does_not_hide_the_original_missing_sign_result()
-    -> Result<(), Error> {
-        let mut a = gnunet_pils::client::Instance::new();
-        let mut b = gnunet_pils::client::Instance::new();
-        let mut left = gnunet_pils::client::Client::<1, 512, 512>::new(
-            &mut a,
-            gnunet_pils::Profile::Reference029,
-            gnunet_pils::HelloLimits {
-                maximum_input_bytes: 512,
-                maximum_address_bytes: 512,
-                maximum_addresses: 16,
-            },
-        )?;
-        let mut right = gnunet_pils::client::Client::<1, 512, 512>::new(
-            &mut b,
-            gnunet_pils::Profile::Reference029,
-            gnunet_pils::HelloLimits {
-                maximum_input_bytes: 512,
-                maximum_address_bytes: 512,
-                maximum_addresses: 16,
-            },
-        )?;
-        let mut region = [0; 9];
-        region[..4].copy_from_slice(&9u32.to_be_bytes());
-        region[4..8].copy_from_slice(&ipc::DKG1_PURPOSE.to_be_bytes());
-        let original = left.sign(&region, gnunet_pils::client::KeyTarget::ServiceCurrent)?;
-        let foreign = right.sign(&region, gnunet_pils::client::KeyTarget::ServiceCurrent)?;
-        if original.value() != foreign.value() || original == foreign {
-            return Err(Fault::Conflict.into());
-        }
-        // A supplied failure is a classification precondition only. This test
-        // creates no signature success, native completion or source epoch.
-        let mut report = Report {
-            signature_operation: Some(original),
-            ..Report::default()
-        };
-        report.signature_completion = Some(gnunet_pils::client::Completion::Failed {
-            operation: foreign,
-            kind: gnunet_pils::client::OperationKind::Sign,
-            reason: gnunet_pils::client::Failure::CryptoRejected,
-        });
-        if !report.signature_result_missing() {
-            return Err(Fault::Conflict.into());
-        }
-        report.signature_completion = Some(gnunet_pils::client::Completion::Failed {
-            operation: original,
-            kind: gnunet_pils::client::OperationKind::Sign,
-            reason: gnunet_pils::client::Failure::CryptoRejected,
-        });
-        if report.signature_result_missing() {
-            return Err(Fault::Conflict.into());
-        }
-        report.signature_completion = None;
-        if !report.signature_result_missing() {
-            return Err(Fault::Conflict.into());
-        }
-        Ok(())
-    }
-}
-/// Exact reason an actual peer element failed admission; no resource/source error
-/// is silently reclassified as a negative cryptographic proof.
+/// Why an incoming first-round commitment was refused.
 #[derive(Debug)]
 pub enum Rejection {
     /// Actual shape/unknown element type refusal.
@@ -577,7 +382,7 @@ impl std::error::Error for Rejection {
     clippy::large_enum_variant,
     reason = "Transfer original actual secret polynomial/key material directly without a new fallible terminal boxing allocation"
 )]
-pub enum Progress<'a> {
+pub enum Progress {
     /// Real finite CPU/IO progress, never publication or protocol success.
     Activity,
     /// Actual invalid/foreign/duplicate peer element was rejected.
@@ -591,7 +396,6 @@ pub enum Progress<'a> {
     ContributionWritten,
     /// Actual525 observed; final local retirement still precedes Complete.
     ConsensusDone,
-    /// Move original Round1 material and its same actual PILS session onward;
-    /// this is not a Share/782/FAIR/DKG completion.
-    Complete(CompletedRound1<'a>),
+    /// The closed commitment round, ready for the reveal stage.
+    Complete(CompletedRound1),
 }

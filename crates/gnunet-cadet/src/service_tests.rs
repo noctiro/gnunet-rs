@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible application service models assert exact official bytes, actual credit effects and original source ownership"
-)]
 use super::*;
 use gnunet_types::MonoInstant;
 use gnunet_wire::official::cadet_peer::ChannelMessage;
@@ -39,6 +35,127 @@ fn peer_emit<'id>(
         },
         MonoInstant(0),
     )?;
+    Ok(())
+}
+
+#[test]
+fn small_source_credit_preserves_full_size_baseline_for_every_endpoint() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut clients = [ClientSlot::new(); 2];
+    let mut ports = [PortSlot::new(); 1];
+    let mut channels = [ChannelSlot::new(); 3];
+    let mut ingress = [[0; 8]; 2];
+    let mut full = [[0; 16]; 3];
+    let mut small = [0; 8];
+    let [first, second] = &mut ingress;
+    let [a, b, c] = &mut full;
+    let mut messages = [
+        MessageSlot::new(first),
+        MessageSlot::new(second),
+        MessageSlot::new(a),
+        MessageSlot::new(&mut small),
+        MessageSlot::new(b),
+        MessageSlot::new(c),
+    ];
+    let mut service = Service::new(
+        &mut instance,
+        [1; 32],
+        &mut clients,
+        &mut ports,
+        &mut channels,
+        &mut messages,
+        Limits {
+            window: 2,
+            loop_payload_bytes: 16,
+            remote_payload_bytes: 8,
+        },
+    )?;
+    let remote = service.attach()?;
+    let local = service.attach()?;
+    let create = |peer| Request::ChannelCreate {
+        channel: CLIENT_CHANNEL_BOUNDARY,
+        peer,
+        port: PORT,
+        options: 0,
+    };
+    assert!(matches!(
+        service.receive(remote, create([2; 32]))?,
+        Event::ChannelCreated(_)
+    ));
+    let open = service.next_open().ok_or(Error::NotReady)?;
+    let peer_instance = peer::Instance::new();
+    let mut tx = [0; 8];
+    let mut rx = [[0; 8]; 3];
+    let mut sends = [peer::SendSlot::new(&mut tx)];
+    let mut receives = rx.each_mut().map(|bytes| peer::ReceiveSlot::new(bytes));
+    let mut owner = peer::ChannelOwner::outbound(
+        &peer_instance,
+        peer::Address {
+            channel: 0,
+            local_peer: [1; 32],
+            remote_peer: [2; 32],
+            port: PORT,
+        },
+        &mut sends,
+        &mut receives,
+        MonoInstant(0),
+        peer::Limits {
+            window: 1,
+            payload_bytes: 8,
+            ..peer::Limits::default()
+        },
+    )?;
+    let mut wire = [0; 256];
+    peer_emit(&mut owner, &mut wire)?;
+    assert_eq!(
+        owner.receive(
+            owner.scope(),
+            ChannelMessage::OpenAck {
+                reserved: 0,
+                channel: 0,
+                port: PORT,
+            },
+            [7; 32],
+            MonoInstant(0),
+        )?,
+        peer::Event::Opened
+    );
+    let short = service.peer_opened(open, &mut owner)?.channel();
+    let _credit = emit(&mut service, remote, &mut wire)?;
+    assert_eq!(service.channel_info(short)?.allowance, 1);
+
+    assert!(matches!(
+        service.receive(local, Request::PortOpen { port: PORT })?,
+        Event::PortOpened(_)
+    ));
+    let Event::ChannelCreated(outgoing) = service.receive(local, create([1; 32]))? else {
+        return Err(Error::NotReady);
+    };
+    let incoming = service.progress()?.ok_or(Error::NotReady)?;
+    let _announcement = emit(&mut service, local, &mut wire)?;
+    let _outgoing_credit = emit(&mut service, local, &mut wire)?;
+    let _incoming_credit = emit(&mut service, local, &mut wire)?;
+    assert_eq!(service.channel_info(outgoing)?.allowance, 1);
+    assert_eq!(service.channel_info(incoming)?.allowance, 1);
+    assert!(
+        service.next_output_len(local)?.is_none(),
+        "a loopback endpoint took another endpoint's full-size reserve"
+    );
+
+    let empty = |channel: Channel<'_>| Request::Data {
+        channel: channel.wire_id(),
+        priority: 0,
+        messages: &[],
+    };
+    assert_eq!(service.receive(remote, empty(short))?, Event::Empty(short));
+    assert_eq!(
+        service.receive(local, empty(outgoing))?,
+        Event::Empty(outgoing)
+    );
+    let _credit = emit(&mut service, remote, &mut wire)?;
+    let _credit = emit(&mut service, local, &mut wire)?;
+    assert_eq!(service.channel_info(short)?.allowance, 1);
+    assert_eq!(service.channel_info(outgoing)?.allowance, 1);
     Ok(())
 }
 
@@ -477,6 +594,77 @@ fn same_mq_dual_namespaces_progress_with_one_shared_baseline_slot_per_channel() 
 }
 
 #[test]
+fn closing_loopback_cancels_only_an_unprepared_announcement() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut clients = [ClientSlot::new(); 2];
+    let mut ports = [PortSlot::new()];
+    let mut channels = [ChannelSlot::new(); 2];
+    let mut buffers = [[0; 16]; 4];
+    let mut messages = buffers.each_mut().map(|bytes| MessageSlot::new(bytes));
+    let mut service = Service::new(
+        &mut instance,
+        [1; 32],
+        &mut clients,
+        &mut ports,
+        &mut channels,
+        &mut messages,
+        Limits {
+            window: 1,
+            loop_payload_bytes: 16,
+            remote_payload_bytes: 16,
+        },
+    )?;
+    let creator = service.attach()?;
+    let listener = service.attach()?;
+    service.receive(listener, Request::PortOpen { port: PORT })?;
+
+    let channel = CLIENT_CHANNEL_BOUNDARY;
+    let mut wire = [0; 256];
+    for prepare in [false, true] {
+        service.receive(
+            creator,
+            Request::ChannelCreate {
+                channel,
+                peer: [1; 32],
+                port: PORT,
+                options: 0,
+            },
+        )?;
+        let incoming = service.progress()?.ok_or(Error::NotReady)?;
+        let announcement = if prepare {
+            let prepared = service
+                .prepare_output(listener, &mut wire)?
+                .ok_or(Error::NotReady)?;
+            assert!(matches!(
+                Response::decode(prepared.bytes())?,
+                Response::ChannelCreate { channel, .. } if channel == incoming.wire_id()
+            ));
+            Some(prepared.output())
+        } else {
+            None
+        };
+
+        service.receive(creator, Request::ChannelDestroy { channel })?;
+        assert_eq!(service.next_output_len(listener)?, None);
+        if let Some(output) = announcement {
+            assert_eq!(service.written(output), Err(Error::NotReady));
+            service.exposed(output)?;
+            service.written(output)?;
+            let (_, length) = emit(&mut service, listener, &mut wire)?;
+            assert_eq!(
+                Response::decode(&wire[..length])?,
+                Response::ChannelDestroy {
+                    channel: incoming.wire_id(),
+                }
+            );
+        }
+        assert_eq!(service.channel_info(incoming), Err(Error::StaleGeneration));
+        assert_eq!(service.next_output_len(listener)?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn accepted_source_loss_preserves_exposure_revokes_ports_and_never_reuses_incoming_wire_id()
 -> Result<(), Error> {
     let mut instance = Instance::new();
@@ -601,6 +789,20 @@ fn remote_effects_require_actual_peer_claim_send_acceptance_and_application_done
     else {
         return Err(Error::Malformed);
     };
+    let data = gnunet_wire::official::message_type::CADET_CHANNEL_APP_DATA;
+    assert!(matches!(
+        service.receive(
+            client,
+            Request::DropMessage {
+                channel: CLIENT_CHANNEL_BOUNDARY,
+                message_type_bytes: data.value().to_be_bytes(),
+            },
+        )?,
+        Event::DropConfigured(configured) if configured == channel
+    ));
+    assert!(!service.consume_peer_drop(channel, MessageType::new(data.value().swap_bytes()))?);
+    assert!(service.consume_peer_drop(channel, data)?);
+    assert!(!service.consume_peer_drop(channel, data)?);
     let open = service.next_open().ok_or(Error::NotReady)?;
     assert!(service.next_output_len(client)?.is_none());
     let peer_instance = peer::Instance::new();
@@ -742,9 +944,36 @@ fn remote_effects_require_actual_peer_claim_send_acceptance_and_application_done
         original_storage
     );
     assert!(service.next_receive_done().is_none());
-    let (_, length) = emit(&mut service, client, &mut wire)?;
+    #[cfg(feature = "alloc")]
+    let frame = {
+        assert!(matches!(
+            service.prepare_output_frame(client, |needed| {
+                assert_eq!(needed, DATA_PREFIX + BATCH.len());
+                Err(Error::Capacity)
+            }),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(
+            service.messages.ingress(client.reference.slot).as_ptr(),
+            original_storage
+        );
+        let (token, frame) = service
+            .prepare_output_frame(client, |_| Ok(()))?
+            .ok_or(Error::NotReady)?;
+        assert_eq!(frame.bytes()[DATA_PREFIX..].as_ptr(), original_storage);
+        service.exposed(token)?;
+        service.written(token)?;
+        frame
+    };
+    #[cfg(feature = "alloc")]
+    let received_wire = frame.bytes();
+    #[cfg(not(feature = "alloc"))]
+    let received_wire = {
+        let (_, length) = emit(&mut service, client, &mut wire)?;
+        &wire[..length]
+    };
     assert_eq!(
-        Response::decode(&wire[..length])?,
+        Response::decode(received_wire)?,
         Response::Data {
             channel: CLIENT_CHANNEL_BOUNDARY,
             priority: 0,

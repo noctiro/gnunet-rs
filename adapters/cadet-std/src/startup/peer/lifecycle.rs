@@ -1,6 +1,6 @@
 //! Generation control owns its original native bound and verified observer token.
 use super::{ApplicationSettings, ProtocolError};
-use crate::startup::foreground::{Failures, Stage};
+use crate::startup::drive::{Failures, Stage};
 use crate::{identity_dh, node, signing};
 use gnunet_pils::client::Identity;
 use std::{future::Future, pin::Pin, task::Context, time::Duration};
@@ -428,10 +428,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert the original native hard bound despite deliberate starvation of the runtime timer driver"
-    )]
     fn native_bound_expires_without_another_timer_driver_turn()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread()

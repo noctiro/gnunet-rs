@@ -6,26 +6,32 @@ use crate::{
 use gnunet_client_host::channel::ConnectionStep;
 use gnunet_service_runtime::{
     clock::Deadline,
-    framing::{Class, OwnedFrame, ReadStep},
+    framing::{Class, ReadStep, ReceiveLayout, ReceiveStorage},
 };
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::message_type;
 use std::{
     future::{Future, poll_fn},
     task::{Context, Poll},
 };
 use tokio::time::Instant;
+
+const REPLY_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
+    ReceiveLayout::large(message_type::RECLAIM_ATTRIBUTE_RESULT, 0),
+    ReceiveLayout::large(message_type::RECLAIM_CREDENTIAL_RESULT, 0),
+    ReceiveLayout::large(message_type::RECLAIM_TICKET_RESULT, 0),
+    ReceiveLayout::large(message_type::RECLAIM_CONSUME_TICKET_RESULT, 0),
+]);
+
 impl<'id> Client<'id> {
-    fn reply(&self) -> Result<Reply, Error> {
-        let bytes = self
+    fn take_reply(&mut self) -> Result<Reply, Error> {
+        let frame = self
             .channel
-            .framing()
-            .and_then(|f| f.frame())
+            .framing_mut()
+            .ok_or(Fault::NotReady)?
+            .try_take_frame(self.limits.frame_bytes)?
             .ok_or(Fault::NotReady)?;
-        // One persistent reply copy; retained RX is released immediately by its
-        // original dispatch. Never build a second parsed secret/payload cache.
-        Ok(Reply {
-            frame: OwnedFrame::copy_from(bytes)?,
-        })
+        Ok(Reply { frame })
     }
     fn release(&mut self) -> Result<(), Fault> {
         self.channel
@@ -124,8 +130,7 @@ impl<'id> Client<'id> {
                 if stream.credit == 0 && stream.kind != ipc::Iteration::Tickets {
                     return Err(Fault::Malformed.into());
                 }
-                let reply = self.reply()?;
-                self.release()?;
+                let reply = self.take_reply()?;
                 let stream = self.stream.as_mut().ok_or(Fault::Conflict)?;
                 stream.credit = stream.credit.saturating_sub(1);
                 return Ok(Progress::Item {
@@ -149,8 +154,7 @@ impl<'id> Client<'id> {
                 _ => return Err(Fault::Malformed.into()),
             }
         }
-        let reply = self.reply()?;
-        self.release()?;
+        let reply = self.take_reply()?;
         self.slots[row]
             .as_mut()
             .ok_or(Fault::StaleGeneration)?
@@ -532,7 +536,10 @@ impl<'id> Client<'id> {
             self.retry = false;
         }
         if self.channel.framing().is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, REPLY_STORAGE)
+            {
                 Poll::Pending => self
                     .channel
                     .poll_wait(cx, until)

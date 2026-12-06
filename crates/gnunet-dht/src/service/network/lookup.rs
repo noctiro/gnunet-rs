@@ -1,8 +1,10 @@
 //! Stage cache replies and route the original peer or local lookup.
 
 use super::{
-    Charge, Filter, Job, NetworkBlocks, NetworkOwner, Outcome, Peer, PeerBloom, TypeCapability,
-    copy, evaluate_reply, finite_add,
+    BlockReply, Charge, Filter, Job, NetworkBlocks, NetworkOwner, Outcome, Peer, PeerBloom,
+    TypeCapability, ValidatedReply, copy,
+    filter::ReplyMatch,
+    finite_add,
     frames::{Block, Pending, ResultFrame},
     jobs::JobSpan,
     monitors::MonitorFanout,
@@ -10,12 +12,15 @@ use super::{
     routes::Route,
     routing::Plan,
 };
-use crate::service::{Entry, Validity, output::Observation, payloads::Payload};
+use crate::service::{
+    Cache, CacheLookup, CacheRecipient, Entry, Validity, output::Observation, payloads::Payload,
+};
 use alloc::vec::Vec;
-use core::num::NonZeroUsize;
-use gnunet_block::ReplyEvaluation;
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use core::{
+    num::{NonZeroU64, NonZeroUsize},
+    ops::ControlFlow,
+};
+use gnunet_types::{BlockType, Entropy, Error};
 use gnunet_wire::official::dht::{GetMessage, Path, RouteOptions, ipc};
 
 pub(super) struct GetQuery<'a> {
@@ -87,7 +92,7 @@ struct CacheReplies<'cache, 'id> {
     continuation: Option<Filter>,
 }
 
-struct CacheLookup<'wire, 'id> {
+struct PeerLookup<'wire, 'id> {
     get: GetMessage<'wire>,
     peer: Peer<'id>,
     now: u64,
@@ -156,30 +161,33 @@ impl<'id> NetworkOwner<'id> {
 
     fn cache_replies<'cache>(
         &self,
-        entries: impl Iterator<Item = &'cache Entry>,
-        lookup: CacheLookup<'_, 'id>,
+        cache: &'cache Cache,
+        own_hello: Option<&'cache Entry>,
+        lookup: PeerLookup<'_, 'id>,
         original_filter: &Filter,
         blocks: &mut impl NetworkBlocks,
     ) -> Result<Option<CacheReplies<'cache, 'id>>, Error> {
-        let CacheLookup {
+        let PeerLookup {
             get,
             peer,
             now,
             until,
         } = lookup;
-        let mut entries = entries.peekable();
-        if entries.peek().is_none() {
-            return Ok(None);
-        }
-        let mut filter = original_filter.duplicate()?;
-        let until = finite_add(now, self.limits.operation_lifetime_micros)?.min(until);
+        let mut staging = None;
         let mut outputs = Vec::new();
         let mut charge = Charge::default();
         let mut serial = self.serial;
-        for entry in entries {
+        let mut deliver = |entry: &'cache Entry| {
+            let (filter, until) = match &mut staging {
+                Some(staged) => staged,
+                None => staging.insert((
+                    original_filter.duplicate()?,
+                    finite_add(now, self.limits.operation_lifetime_micros)?.min(until),
+                )),
+            };
             let payload = self.local.payloads.bytes(&entry.payload);
             if blocks.validate(entry.kind, &entry.key, payload, now)? != Validity::Valid {
-                continue;
+                return Ok(ControlFlow::Continue(()));
             }
             let block = Block {
                 reserved: 0,
@@ -191,20 +199,17 @@ impl<'id> NetworkOwner<'id> {
                 put: Path::new(&entry.put_path)?,
                 get: Path::empty(),
             };
-            let evaluation = evaluate_reply(
-                blocks,
-                get.block_type,
-                &entry.key,
-                get.extended_query,
-                &block,
-                &entry.hash,
+            let verified = ValidatedReply::new(
+                entry.kind,
+                BlockReply::new(&entry.key, Some(get.extended_query), payload)
+                    .with_payload_hash(&entry.hash),
                 now,
-                true,
-                &mut filter,
-            )?;
-            if !matches!(evaluation, ReplyEvaluation::More | ReplyEvaluation::Last) {
-                continue;
-            }
+            );
+            let Some(evaluation) =
+                filter.evaluate_reply(blocks, get.block_type, verified, &entry.hash)?
+            else {
+                return Ok(ControlFlow::Continue(()));
+            };
             let frame = ResultFrame::new(result_for(&block, get.key, get.options))?;
             charge = charge.checked_add(Charge::frame(frame.wire_len()))?;
             self.pending.check(charge)?;
@@ -214,19 +219,39 @@ impl<'id> NetworkOwner<'id> {
                 job,
                 peer,
                 &entry.hash,
-                until.min(block.expiration),
+                (*until).min(block.expiration),
                 &entry.payload,
             )?);
-            if evaluation == ReplyEvaluation::Last {
-                return Ok(Some(CacheReplies {
-                    outputs,
-                    continuation: None,
-                }));
+            if evaluation == ReplyMatch::Last {
+                return Ok(ControlFlow::Break(()));
             }
-        }
+            Ok(ControlFlow::Continue(()))
+        };
+        let own_hello = own_hello.filter(|entry| {
+            matches!(
+                BlockType(get.block_type),
+                BlockType::ANY | BlockType::DHT_HELLO
+            ) && entry.expiration >= now
+        });
+        let complete = if let Some(hello) = own_hello
+            && deliver(hello)?.is_break()
+        {
+            true
+        } else {
+            cache
+                .visit(
+                    CacheLookup::for_peer(*get.key, get.block_type, get.options, now),
+                    deliver,
+                )?
+                .is_break()
+        };
         Ok((!outputs.is_empty()).then_some(CacheReplies {
             outputs,
-            continuation: Some(filter),
+            continuation: if complete {
+                None
+            } else {
+                staging.map(|(filter, _)| filter)
+            },
         }))
     }
 
@@ -262,20 +287,12 @@ impl<'id> NetworkOwner<'id> {
         let mut visited = PeerBloom::from_bytes(*get.peer_bloom);
         visited.insert_key(self.peer(peer)?.key());
         let local = self.demultiplex(get.options, get.key, Some(&visited));
-        let cached = if local && (installed || get.block_type == 0) {
-            self.local
-                .cache
-                .select(get.key, get.block_type, u32::from(get.options.bits()), now);
-            let own_hello = self
-                .local
-                .own_hello
-                .as_ref()
-                .filter(|entry| matches!(get.block_type, 0 | 13) && entry.expiration >= now);
-            // Offer the original self announcement before the selected cache keys.
-            let entries = own_hello.into_iter().chain(self.local.cache.selected());
+        let cache_eligible = local && (installed || get.block_type == 0);
+        let cached = if cache_eligible {
             match self.cache_replies(
-                entries,
-                CacheLookup {
+                &self.local.cache,
+                self.local.own_hello.as_ref(),
+                PeerLookup {
                     get,
                     peer,
                     now,
@@ -343,10 +360,17 @@ impl<'id> NetworkOwner<'id> {
             u32::from(get.options.bits()),
         )?;
         let original = monitor.as_ref().and_then(MonitorFanout::original);
+        let cache_generation =
+            if cache_eligible && continuation.is_some() && self.local.external_cache.is_some() {
+                self.cache_serial.checked_add(1).and_then(NonZeroU64::new)
+            } else {
+                None
+            };
         // Commit reverse-route metadata only after query and output staging.
         // A terminal reply leaves original signing and native send debt intact.
         if let Some(slot) = existing {
-            self.routes.finish_request(slot, continuation);
+            self.routes
+                .replace_request(slot, get.options, continuation, cache_generation);
         } else if let Some(filter) = continuation {
             self.routes.insert(Route {
                 peer,
@@ -356,7 +380,17 @@ impl<'id> NetworkOwner<'id> {
                 xquery,
                 filter,
                 until,
+                cache_generation,
             })?;
+        }
+        if let Some(generation) = cache_generation {
+            self.cache_serial = generation.get();
+            if let Some(cache) = &mut self.local.external_cache {
+                cache.lookup(
+                    CacheLookup::for_peer(*get.key, get.block_type, get.options, now),
+                    CacheRecipient::Peer { peer, generation },
+                );
+            }
         }
         self.monitor_fanouts.commit(monitor);
         // Only committed jobs acquire interests. Dropping a draft leaves the

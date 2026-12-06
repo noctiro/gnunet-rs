@@ -7,24 +7,36 @@ license.workspace = true
 
 [features]
 default = []
-resolver-broker = ["dep:gnunet-resolver-broker", "runtime", "service-runtime"]
+resolver-broker = ["dep:gnunet-resolver-broker", "runtime", "runtime-clock"]
+parent-stop = ["dep:gnunet-service-startup"]
 runtime = ["dep:tokio"]
 binary-io = ["runtime", "dep:zeroize"]
-service-runtime = ["runtime", "dep:gnunet-service-runtime", "dep:gnunet-service-startup"]
+output = ["dep:tokio", "gnunet-service-runtime/signals"]
+runtime-clock = ["dep:gnunet-service-runtime"]
+service-ready = ["dep:gnunet-service-startup", "dep:tokio"]
+service-runtime = [
+    "runtime",
+    "runtime-clock",
+    "service-ready",
+    "dep:gnunet-windows-service-supervisor",
+]
 
 [dependencies]
 libc = { workspace = true, features = ["std"] }
 getrandom.workspace = true
 gnunet-config.workspace = true
-gnunet-crypto.workspace = true
 gnunet-types.workspace = true
 gnunet-native.workspace = true
 gnunet-resolver-broker = { workspace = true, optional = true }
 gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime = { workspace = true, optional = true }
 gnunet-service-startup = { workspace = true, optional = true }
+sha2.workspace = true
 tokio = { workspace = true, optional = true, features = ["rt", "time", "sync"] }
 zeroize = { workspace = true, optional = true, features = ["alloc"] }
+
+[target.'cfg(windows)'.dependencies]
+gnunet-windows-service-supervisor = { workspace = true, optional = true }
 
 [lints]
 workspace = true

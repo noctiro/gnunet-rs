@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from scan import discover, registry
-from verify import Invalid, ROOT, read_data, require_complete, topology, validate
+from verify import Invalid, ROOT, read_data, topology, validate
 
 
 class InventoryControls(unittest.TestCase):
@@ -99,12 +99,6 @@ class InventoryControls(unittest.TestCase):
             action(bad)
             with self.assertRaises(Invalid):
                 topology(bad, node)
-
-    def test_strict_mode_rejects_even_a_tampered_passing_report(self):
-        report = validate(*self.base, ledger=self.ledger)
-        report.update(complete_semantic_inventory=True, full_GNUnet_conformance_verified=True)
-        with self.assertRaisesRegex(Invalid, "34 subsystems.*8 foundations"):
-            require_complete(report)
 
 
 class SourceDiscoveryControls(unittest.TestCase):

@@ -533,7 +533,7 @@ EXPECTED_SCENARIOS = {
 
 def collect_inputs(rust, c_binary):
     paths=[Path(__file__),Path(__file__).with_suffix('.c'),Path(__file__).with_name('STATISTICS_PUBLIC_OWNER.md'),BUILDER,RECEIPT,rust,c_binary,REPO/'spec/gnunet/api/statistics.json']
-    for package in ('adapters/ipc-unix','adapters/config-std','adapters/native-std','crates/gnunet-client','crates/gnunet-types','crates/gnunet-wire','crates/gnunet-statistics','crates/gnunet-crypto'):
+    for package in ('adapters/statistics-std','adapters/config-std','adapters/native-std','crates/gnunet-client','crates/gnunet-types','crates/gnunet-wire','crates/gnunet-statistics','crates/gnunet-crypto'):
         for p in (REPO/package).rglob('*'):
             if p.is_symlink():raise ValueError('source symlink is not supported: '+str(p))
             if p.is_file() and p.suffix in ('.rs','.toml'):paths.append(p)

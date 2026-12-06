@@ -1,21 +1,22 @@
 //! One explicit bounded file/preparation worker. It never owns a network source.
 use super::{
     Error, Limits, Stop,
-    catalog::{MetadataRef, TaskRef, metadata_relative},
-    scan::{self, Entry, Snapshot},
+    catalog::{MetadataRef, TaskRef, VersionDirectory, metadata_relative},
+    require_naming_barrier,
+    scan::{self, Entry, Snapshot, Watch},
 };
-use crate::input_tree::{FrameSource, InputDir, Kind, stamp};
+use crate::input_tree::{FrameSource, Kind};
 use crate::{
     Buffers,
     network::BlockOptions,
     publication::{
         self,
-        auto_prepare::{self, Policy},
+        auto_prepare::{self, Annotations, ArchiveFormat, Destination, Placement, Policy},
     },
 };
+use gnunet_native::filesystem::Directory;
 use std::{
-    ffi::OsStr,
-    fs::File,
+    num::NonZeroU64,
     path::PathBuf,
     sync::{
         Arc,
@@ -32,57 +33,55 @@ pub(super) struct NamedTask {
     pub uncertain: bool,
 }
 impl NamedTask {
-    pub fn park(binding: TaskRef, task: publication::Task) -> Self {
+    pub fn park(binding: TaskRef, task: publication::Task) -> Result<Self, Error> {
         let status = task.status();
-        Self {
+        let task = task.park();
+        require_naming_barrier(task.directory_sync(), "publication task")?;
+        Ok(Self {
             binding,
-            task: task.park(),
+            task,
             phase: status.phase,
             uncertain: super::runner::uncertain(status),
-        }
+        })
     }
-    fn prepared(
-        name: Vec<u8>,
-        task: publication::ParkedTask,
-        uri: Vec<u8>,
-        target: Vec<u8>,
-    ) -> Self {
-        Self {
+    fn prepared(name: Vec<u8>, task: publication::ParkedTask) -> Result<Self, Error> {
+        require_naming_barrier(task.directory_sync(), "publication task")?;
+        let manifest = task
+            .manifest_binding()
+            .ok_or(Error::Binding("prepared task has no original manifest"))?;
+        let wal_capacity = NonZeroU64::new(task.wal_capacity())
+            .ok_or(Error::Binding("prepared task has no WAL capacity"))?;
+        Ok(Self {
             binding: TaskRef {
                 name,
-                id: *task.task_id(),
-                uri,
-                target,
+                manifest,
+                wal_capacity,
             },
             task,
             phase: publication::Phase::Ready,
             uncertain: false,
-        }
+        })
     }
 }
 pub(super) struct Group {
+    pub directory: VersionDirectory,
     pub tasks: Vec<NamedTask>,
     pub uri: Vec<u8>,
     pub bytes: u64,
     pub metadata: Vec<MetadataRef>,
 }
 pub(super) struct Prepare {
-    pub root: PathBuf,
-    pub root_id: crate::FileIdentity,
+    pub watch: Watch,
     pub entry: Entry,
-    pub group: PathBuf,
+    pub group_path: PathBuf,
+    pub group: VersionDirectory,
     pub blocks: BlockOptions,
     pub policy: Policy,
     pub metadata: crate::extraction::MetadataSettings,
     pub limits: Limits,
 }
-struct Preparation {
-    input: Prepare,
-    group_id: crate::FileIdentity,
-}
-
 pub(super) struct Load {
-    pub path: PathBuf,
+    pub directory: VersionDirectory,
     pub tasks: Vec<TaskRef>,
     pub metadata: Vec<MetadataRef>,
     pub uri: Vec<u8>,
@@ -93,14 +92,12 @@ enum Job {
     Load(Box<Load>),
     Activate(Box<publication::ParkedTask>),
     Scan {
-        root: PathBuf,
-        root_id: crate::FileIdentity,
+        watch: Watch,
         limits: scan::ScanLimits,
     },
-    Prepare(Box<Preparation>),
+    Prepare(Box<Prepare>),
     Size {
-        path: PathBuf,
-        identity: crate::FileIdentity,
+        directory: VersionDirectory,
         limits: scan::ScanLimits,
     },
 }
@@ -121,10 +118,6 @@ pub(super) struct Worker {
     busy: Arc<AtomicBool>,
     stop: Stop,
 }
-fn identity(file: &File) -> Result<crate::FileIdentity, Error> {
-    let s = stamp(file).map_err(super::ScanError::from)?;
-    Ok(s.identity)
-}
 fn internal_limits(limits: Limits) -> Result<scan::ScanLimits, Error> {
     let mut scan = limits.scan;
     scan.objects = 1_000_000;
@@ -134,34 +127,29 @@ fn internal_limits(limits: Limits) -> Result<scan::ScanLimits, Error> {
     scan.file_bytes = limits.version_reservation;
     Ok(scan)
 }
-fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<Group, Error> {
-    let Preparation {
-        input: request,
-        group_id,
-    } = request;
+fn prepare(request: Prepare, buffers: &mut Buffers, stop: &Stop) -> Result<Group, Error> {
+    let preparation = auto_prepare::Request::new(
+        request.blocks,
+        request.limits.publication,
+        request.policy,
+        Annotations::metadata_only(request.metadata),
+        Placement::Content,
+    )
+    .map_err(Error::Preparation)?;
     let before = scan::single(
-        &request.root,
-        request.root_id,
+        &request.watch,
         &request.entry.name,
         request.limits.scan,
         stop,
     )?;
-    if before != request.entry {
+    if before.entry != request.entry {
         return Err(super::ScanError::Changed.into());
     }
-    let group = InputDir::open(&request.group).map_err(super::ScanError::from)?;
-    if identity(group.descriptor())? != group_id {
-        return Err(Error::Binding("original preparation group changed"));
-    }
-    let input = request.root.join(super::component(&request.entry.name)?);
-    let prepared = auto_prepare::prepare_with_metadata(
-        &request.group,
-        &input,
+    let prepared = auto_prepare::prepare_owned(
+        Destination::new(&request.group_path, request.group.directory()),
+        before.source,
         buffers,
-        request.blocks,
-        request.limits.publication,
-        request.policy,
-        request.metadata,
+        preparation,
         |_| {
             if stop.requested() {
                 crate::Control::Cancel
@@ -172,13 +160,12 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
     )
     .map_err(Error::Preparation)?;
     let after = scan::single(
-        &request.root,
-        request.root_id,
+        &request.watch,
         &request.entry.name,
         request.limits.scan,
         stop,
     )?;
-    if after != request.entry {
+    if after.entry != request.entry {
         return Err(super::ScanError::Changed.into());
     }
     let auto_prepare::Prepared {
@@ -186,8 +173,10 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
         keywords,
         content_uri,
         metadata,
+        directory_sync,
         ..
     } = prepared;
+    require_naming_barrier(Some(directory_sync), "prepared version")?;
     let mut tasks = Vec::new();
     tasks
         .try_reserve_exact(
@@ -197,37 +186,11 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
                 .ok_or(Error::Binding("prepared task count overflow"))?,
         )
         .map_err(|_| Error::Binding("prepared task table allocation"))?;
-    tasks.push(NamedTask::prepared(
-        b"content".to_vec(),
-        content.park(),
-        content_uri.clone(),
-        content_uri.clone(),
-    ));
+    tasks.push(NamedTask::prepared(b"content".to_vec(), content.park())?);
     for keyword in keywords {
-        let name = keyword.name.as_os_str().as_encoded_bytes();
-        super::component(name)?;
-        let mut owned = Vec::new();
-        owned
-            .try_reserve_exact(name.len())
-            .map_err(|_| Error::Binding("task name allocation"))?;
-        owned.extend_from_slice(name);
-        // These canonical KSK/target bytes came from the actual prepared task builder;
-        // validate them before releasing its public projections/metadata workspace.
-        if !matches!(
-            gnunet_fs::Uri::parse(&keyword.uri, request.limits.publication.plan.ublock.uri)?,
-            gnunet_fs::Uri::Keywords(_)
-        ) || !matches!(
-            gnunet_fs::Uri::parse(&keyword.target, request.limits.publication.plan.ublock.uri)?,
-            gnunet_fs::Uri::Content(_)
-        ) {
-            return Err(Error::Binding("prepared keyword artifact mismatch"));
-        }
-        tasks.push(NamedTask::prepared(
-            owned,
-            keyword.task,
-            keyword.uri,
-            keyword.target,
-        ));
+        let name = keyword.name.into_os_string().into_encoded_bytes();
+        super::component(&name)?;
+        tasks.push(NamedTask::prepared(name, keyword.task)?);
     }
     let mut retained = Vec::new();
     retained
@@ -267,14 +230,15 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
         return Err(Error::Binding("prepared root is not CHK"));
     }
     let actual = scan::owned_bytes(
-        &request.group,
-        group_id,
+        request.group.directory(),
         internal_limits(request.limits)?,
         stop,
     )?;
-    let future_wal = (tasks.len() as u64)
-        .checked_mul(request.limits.publication.storage.max_file_bytes)
-        .ok_or(Error::Binding("future WAL quota overflow"))?;
+    let future_wal = tasks.iter().try_fold(0u64, |bytes, task| {
+        bytes
+            .checked_add(task.binding.wal_capacity.get())
+            .ok_or(Error::Binding("future WAL quota overflow"))
+    })?;
     let bytes = actual
         .checked_add(future_wal)
         .filter(|n| *n <= request.limits.version_reservation)
@@ -282,6 +246,7 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
             "prepared group exceeds original byte reservation",
         ))?;
     Ok(Group {
+        directory: request.group,
         tasks,
         uri: content_uri,
         bytes,
@@ -309,23 +274,19 @@ impl Worker {
                                 .activate()
                                 .map(|task| Value::Task(Box::new(task)))
                                 .map_err(Error::Task),
-                            Job::Scan {
-                                root,
-                                root_id,
-                                limits,
-                            } => scan::observe(&root, root_id, limits, &cancellation)
-                                .map(Value::Scan)
-                                .map_err(Error::Scan),
+                            Job::Scan { watch, limits } => {
+                                scan::observe(&watch, limits, &cancellation)
+                                    .map(Value::Scan)
+                                    .map_err(Error::Scan)
+                            }
                             Job::Prepare(job) => {
                                 prepare(*job, &mut buffers, &cancellation).map(Value::Group)
                             }
-                            Job::Size {
-                                path,
-                                identity,
-                                limits,
-                            } => scan::owned_bytes(&path, identity, limits, &cancellation)
-                                .map(Value::Size)
-                                .map_err(Error::Scan),
+                            Job::Size { directory, limits } => {
+                                scan::owned_bytes(directory.directory(), limits, &cancellation)
+                                    .map(Value::Size)
+                                    .map_err(Error::Scan)
+                            }
                         }
                     };
                     // A canceled observation cannot make a pending job reusable: only the actual
@@ -370,32 +331,16 @@ impl Worker {
     }
     pub async fn scan(
         &mut self,
-        root: PathBuf,
-        root_id: crate::FileIdentity,
+        watch: Watch,
         limits: scan::ScanLimits,
     ) -> Result<Snapshot, Error> {
-        match self
-            .call(Job::Scan {
-                root,
-                root_id,
-                limits,
-            })
-            .await?
-        {
+        match self.call(Job::Scan { watch, limits }).await? {
             Value::Scan(v) => Ok(v),
             _ => Err(Error::Binding("wrong original worker result")),
         }
     }
     pub async fn prepare(&mut self, request: Prepare) -> Result<Group, Error> {
-        let descriptor = InputDir::open(&request.group).map_err(super::ScanError::from)?;
-        let group_id = identity(descriptor.descriptor())?;
-        match self
-            .call(Job::Prepare(Box::new(Preparation {
-                input: request,
-                group_id,
-            })))
-            .await?
-        {
+        match self.call(Job::Prepare(Box::new(request))).await? {
             Value::Group(value) => Ok(value),
             _ => Err(Error::Binding("wrong original worker result")),
         }
@@ -415,13 +360,14 @@ impl Worker {
             _ => Err(Error::Binding("wrong original task activation result")),
         }
     }
-    pub async fn size(&mut self, path: PathBuf, limits: Limits) -> Result<u64, Error> {
-        let input = InputDir::open(&path).map_err(super::ScanError::from)?;
-        let identity = identity(input.descriptor())?;
+    pub async fn size(
+        &mut self,
+        directory: VersionDirectory,
+        limits: Limits,
+    ) -> Result<u64, Error> {
         match self
             .call(Job::Size {
-                path,
-                identity,
+                directory,
                 limits: internal_limits(limits)?,
             })
             .await?
@@ -465,7 +411,7 @@ impl Drop for Worker {
 /// and contains no file payload reads. Task-owned markers/WAL/block files remain
 /// inside the exact Task directories and are checked by the existing Task loader.
 /// Ordinary group metadata files are explicit File members, never extra Tasks.
-fn restore_members(request: &Load, root: &InputDir, stop: &Stop) -> Result<FrameSource, Error> {
+fn restore_members(request: &Load, root: &Directory, stop: &Stop) -> Result<FrameSource, Error> {
     if request.tasks.is_empty()
         || request.tasks.len() > 4097
         || u64::try_from(request.metadata.len())
@@ -516,7 +462,7 @@ fn restore_members(request: &Load, root: &InputDir, stop: &Stop) -> Result<Frame
     if stop.requested() {
         return Err(super::ScanError::Stopped.into());
     }
-    let members = FrameSource::scan(root.descriptor().try_clone()?, count, 255, names_bytes)
+    let members = FrameSource::scan(root.as_file().try_clone()?, count, 255, names_bytes)
         .map_err(super::ScanError::from)?;
     if members.names.len() != wanted.len()
         || members
@@ -538,27 +484,11 @@ fn restore_members(request: &Load, root: &InputDir, stop: &Stop) -> Result<Frame
 
 fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
     use std::io::Read;
-    let root = InputDir::open(&request.path).map_err(super::ScanError::from)?;
-    let original = identity(root.descriptor())?;
-    let members = restore_members(&request, &root, stop)?;
-    let directory = gnunet_native::filesystem::Directory::from_file(root.descriptor())?;
-    // Bound aggregate recovery work and record indexes before loading any plan.
-    let mut wal_total = 0u64;
-    for t in &request.tasks {
-        if stop.requested() {
-            return Err(super::ScanError::Stopped.into());
-        }
-        let dir = directory.open_directory(super::component(&t.name)?.as_ref())?;
-        let file = dir.open_file(OsStr::new("records.wal"))?;
-        let m = file.metadata()?;
-        if !m.is_file() {
-            return Err(Error::Binding("restored task WAL not regular"));
-        }
-        wal_total = wal_total
-            .checked_add(m.len())
-            .filter(|n| *n <= request.limits.preparation.max_group_plan_bytes as u64)
-            .ok_or(Error::Binding("restored group WAL budget"))?;
-    }
+    let directory = request.directory.directory();
+    require_naming_barrier(Some(directory.sync()?), "recovered version")?;
+    let members = restore_members(&request, directory, stop)?;
+    // Charge each original locked WAL before reading its records or repairing it.
+    let mut recovery_bytes = request.limits.preparation.max_group_plan_bytes as u64;
     let mut tasks = Vec::new();
     tasks
         .try_reserve_exact(request.tasks.len())
@@ -567,8 +497,17 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
     let root_ref = bindings
         .next()
         .ok_or(Error::Binding("restored group has no content"))?;
-    let content_task = open_task(&directory, &root_ref, request.limits, stop)?;
-    let artifact = &content_task.manifest().plan.artifact;
+    let content_task = open_task(
+        directory,
+        &root_ref,
+        request.limits,
+        &mut recovery_bytes,
+        stop,
+    )?;
+    let manifest = content_task.manifest();
+    let uri_limits = manifest.limits.ublock.uri;
+    let archive_format = ArchiveFormat::new(manifest.limits, request.limits.preparation.metadata);
+    let artifact = &manifest.plan.artifact;
     let (content, objects) = match artifact {
         publication::plan::Artifact::File(c)
         | publication::plan::Artifact::IndexedFile { content: c, .. } => (*c, 1),
@@ -576,9 +515,7 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
         _ => return Err(Error::Binding("missing restored content")),
     };
     if root_ref.name != b"content"
-        || root_ref.uri != request.uri
-        || root_ref.target != request.uri
-        || !matches!(gnunet_fs::Uri::parse(&request.uri, request.limits.publication.plan.ublock.uri)?, gnunet_fs::Uri::Content(c) if c == content)
+        || !matches!(gnunet_fs::Uri::parse(&request.uri, uri_limits)?, gnunet_fs::Uri::Content(c) if c == content)
     {
         return Err(Error::Binding("restored content CHK mismatch"));
     }
@@ -593,10 +530,7 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
         metadata_relative(&m.relative)?;
         let file = directory.open_file(super::component(&m.name)?.as_ref())?;
         let stat = file.metadata()?;
-        if !stat.is_file()
-            || stat.len() != m.bytes as u64
-            || m.bytes > request.limits.preparation.metadata.max_metadata_bytes
-        {
+        if !stat.is_file() || stat.len() != m.bytes as u64 || m.bytes > archive_format.max_bytes() {
             return Err(Error::Binding("restored metadata length/type"));
         }
         let read_limit = m
@@ -611,21 +545,12 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
         if bytes.len() != m.bytes || gnunet_crypto::hash512(&bytes) != m.hash {
             return Err(Error::Binding("restored metadata bytes not original"));
         }
-        gnunet_fs::metadata::decode_uncompressed(
-            &bytes,
-            gnunet_fs::metadata::Limits {
-                max_coded_bytes: request.limits.preparation.metadata.max_metadata_bytes,
-                max_plain_bytes: request.limits.preparation.metadata.max_metadata_bytes,
-                max_entries: request.limits.preparation.metadata.max_metadata_items,
-            },
-            gnunet_fs::metadata::Mode::Strict,
-        )
-        .map_err(|_| Error::Binding("restored metadata v2"))?;
-        let content =
-            match gnunet_fs::Uri::parse(&m.target, request.limits.publication.plan.ublock.uri)? {
-                gnunet_fs::Uri::Content(c) => c,
-                _ => return Err(Error::Binding("restored metadata target CHK")),
-            };
+        archive_format
+            .wire(&bytes)
+            .map_err(|_| Error::Binding("restored metadata v2"))?;
+        let gnunet_fs::Uri::Content(content) = gnunet_fs::Uri::parse(&m.target, uri_limits)? else {
+            return Err(Error::Binding("restored metadata target CHK"));
+        };
         // Prepared artifact descriptors and the original manifest share postorder.
         let matches = match artifact {
             publication::plan::Artifact::File(c)
@@ -643,26 +568,28 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
         }
     }
     drop(bytes);
-    tasks.push(NamedTask::park(root_ref, content_task));
+    tasks.push(NamedTask::park(root_ref, content_task)?);
     for reference in bindings {
-        let task = open_task(&directory, &reference, request.limits, stop)?;
+        let task = open_task(
+            directory,
+            &reference,
+            request.limits,
+            &mut recovery_bytes,
+            stop,
+        )?;
         if !matches!(
-            &task.manifest().plan.artifact,
-            publication::plan::Artifact::Keywords { query_uri, target_uri, .. }
-                if query_uri == &reference.uri && target_uri == &reference.target
+            task.manifest().plan.artifact,
+            publication::plan::Artifact::Keywords { .. }
         ) {
             return Err(Error::Binding("restored task artifact mismatch"));
         }
-        tasks.push(NamedTask::park(reference, task));
+        tasks.push(NamedTask::park(reference, task)?);
     }
     // No member may have appeared/disappeared while the original recovery set
     // was opened; child WAL recovery does not change the immediate group names.
     members.verify().map_err(super::ScanError::from)?;
-    let named = InputDir::open(&request.path).map_err(super::ScanError::from)?;
-    if identity(root.descriptor())? != original || identity(named.descriptor())? != original {
-        return Err(Error::Binding("restored group changed"));
-    }
     Ok(Group {
+        directory: request.directory,
         tasks,
         uri: request.uri,
         bytes: request.bytes,
@@ -671,19 +598,24 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
 }
 
 fn open_task(
-    parent: &gnunet_native::filesystem::Directory,
+    parent: &Directory,
     reference: &TaskRef,
     limits: Limits,
+    recovery_bytes: &mut u64,
     stop: &Stop,
 ) -> Result<publication::Task, Error> {
     if stop.requested() {
         return Err(super::ScanError::Stopped.into());
     }
     let name = super::component(&reference.name)?;
-    let task = publication::Task::open_at(parent.as_file(), &name, limits.publication.storage)
-        .map_err(Error::Task)?;
-    if task.task_id() != &reference.id {
-        return Err(Error::Binding("restored task id not original"));
-    }
-    Ok(task)
+    let mut storage = limits.publication.storage;
+    storage.max_file_bytes = storage.max_file_bytes.min(reference.wal_capacity.get());
+    publication::Task::open_bound_at(
+        parent.as_file(),
+        &name,
+        storage,
+        reference.manifest,
+        recovery_bytes,
+    )
+    .map_err(Error::Task)
 }

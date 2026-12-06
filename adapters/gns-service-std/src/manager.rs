@@ -1,10 +1,16 @@
 //! Multi-query ownership and failure isolation around the existing resolver.
-use crate::ports::{Bounds, Close, NativeFailure, Operation, Provider, Shared, Value};
+use crate::expiry_checkpoint::{
+    Checkpoint, Eligibility, ExpiryCheckpointError, Location, Recovery, WakeCutoff,
+};
+use crate::ports::{
+    Bounds, Close, NativeFailure, Operation, Provider, RefreshProvider, Shared, Value,
+};
 use crate::refresh;
 use gnunet_gns::{EffectId, Failure, Lookup, QueryId, Record, Resolver};
 use gnunet_types::{AbsoluteTime, Error};
 use std::{
     future::Future,
+    path::Path,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -15,7 +21,7 @@ mod task;
 #[cfg(test)]
 mod tests;
 
-use queries::{Completion, GuardFailure};
+use queries::{CheckpointWait, Completion, GuardFailure, Resume};
 use task::{GuardFault, Kind, StartError, Tasks};
 
 type Op<P> = <P as Provider>::Operation;
@@ -144,6 +150,8 @@ pub enum Event<'a, E, R> {
     /// Actual independent cache-refresh observation. It carries no foreground
     /// query/effect identity and cannot complete or cancel a caller lookup.
     Refresh(refresh::Event<E, R>),
+    /// The private expiry checkpoint failed; this writer accepts no further cuts.
+    ExpiryCheckpointFailed(ExpiryCheckpointError),
     /// Actual process/shared-source observation, independent of other queries.
     Shared(Shared<E>),
     /// All native operations and provider shared resources actually retired.
@@ -151,14 +159,14 @@ pub enum Event<'a, E, R> {
     Stopped,
 }
 /// Bounded business manager. It creates no listener, dependency source, broker,
-/// key, thread or detached task. The future SERVICE owns the same SharedClock
+/// key or detached task. The future SERVICE owns the same SharedClock
 /// and calls poll_native_guard before reading it, then poll with that sample.
 ///
 /// Native failures are per operation. A shared-source failure is an event and
 /// never clears unrelated requests. A later source recovery does not recreate
 /// an old query, renew its Bounds, or replay an exposed CachePut.
 /// One native alarm follows the earliest unfinished query's hard deadline.
-pub struct Manager<'a, P: Provider> {
+pub struct Manager<'a, P: RefreshProvider> {
     resolver: Resolver<'a>,
     provider: P,
     queries: queries::Table<'a>,
@@ -168,9 +176,10 @@ pub struct Manager<'a, P: Provider> {
     closing: bool,
     stopped: bool,
     shared_close_error: Option<NativeError<P>>,
-    refresh: refresh::Pool<Op<P>>,
+    refresh: refresh::Pool<P::RefreshOperation>,
+    checkpoint: Option<Checkpoint>,
 }
-impl<'a, P: Provider> Manager<'a, P> {
+impl<'a, P: RefreshProvider> Manager<'a, P> {
     /// Configure a bounded query/operation table; starts no native work.
     pub fn new(
         instance: &'a mut gnunet_gns::Instance,
@@ -185,7 +194,93 @@ impl<'a, P: Provider> Manager<'a, P> {
         instance: &'a mut gnunet_gns::Instance,
         provider: P,
         limits: gnunet_gns::Limits,
+        refresh_limits: refresh::Limits,
+    ) -> Result<Self, Error> {
+        let resolver = Resolver::new(instance, limits)?;
+        Self::from_resolver(resolver, provider, limits, refresh_limits, None)
+    }
+
+    /// Restore and retain this manager's private expiry history before admission.
+    ///
+    /// The absolute directory must have an existing durable parent.
+    /// The checkpoint worker coalesces updates independently of network queries.
+    /// Orderly shutdown drains the final cut and joins the worker.
+    pub fn new_with_expiry_checkpoint(
+        instance: &'a mut gnunet_gns::Instance,
+        provider: P,
+        limits: gnunet_gns::Limits,
+        refresh_limits: refresh::Limits,
+        directory: &Path,
+    ) -> Result<Self, ExpiryCheckpointError> {
+        Self::with_checkpoint(
+            instance,
+            provider,
+            limits,
+            refresh_limits,
+            Location::Direct(directory),
+        )
+    }
+
+    /// Restore expiry history below a managed namespace root.
+    ///
+    /// Missing directories below `root` are created privately. When the
+    /// root's parent qualifies as a namespace, the root can also be created
+    /// and its directory name is synchronized even after an interrupted start.
+    pub fn new_with_managed_expiry_checkpoint(
+        instance: &'a mut gnunet_gns::Instance,
+        provider: P,
+        limits: gnunet_gns::Limits,
+        refresh_limits: refresh::Limits,
+        root: &Path,
+        directory: &Path,
+    ) -> Result<Self, ExpiryCheckpointError> {
+        Self::with_checkpoint(
+            instance,
+            provider,
+            limits,
+            refresh_limits,
+            Location::Managed { root, directory },
+        )
+    }
+
+    fn with_checkpoint(
+        instance: &'a mut gnunet_gns::Instance,
+        provider: P,
+        limits: gnunet_gns::Limits,
+        refresh_limits: refresh::Limits,
+        location: Location<&Path>,
+    ) -> Result<Self, ExpiryCheckpointError> {
+        Self::with_checkpoint_recovery(
+            instance,
+            provider,
+            refresh_limits,
+            Recovery::prepare(limits, location)?,
+        )
+    }
+
+    pub(crate) fn with_checkpoint_recovery(
+        instance: &'a mut gnunet_gns::Instance,
+        provider: P,
+        refresh_limits: refresh::Limits,
+        recovery: Recovery,
+    ) -> Result<Self, ExpiryCheckpointError> {
+        let limits = recovery.limits();
+        let (resolver, checkpoint) = recovery.restore(instance)?;
+        Ok(Self::from_resolver(
+            resolver,
+            provider,
+            limits,
+            refresh_limits,
+            Some(checkpoint),
+        )?)
+    }
+
+    fn from_resolver(
+        mut resolver: Resolver<'a>,
+        provider: P,
+        limits: gnunet_gns::Limits,
         mut refresh_limits: refresh::Limits,
+        checkpoint: Option<Checkpoint>,
     ) -> Result<Self, Error> {
         if !limits.cache {
             refresh_limits.jobs = 0;
@@ -194,8 +289,7 @@ impl<'a, P: Provider> Manager<'a, P> {
             .queries
             .checked_add(refresh_limits.jobs)
             .ok_or(Error::Overflow)?;
-        let mut resolver = Resolver::new(instance, limits)?;
-        let refresh = refresh::Pool::new(refresh_limits, limits)?;
+        let refresh = refresh::Pool::new(refresh_limits)?;
         resolver.enable_cache_refresh(refresh.enabled());
         Ok(Self {
             resolver,
@@ -208,6 +302,7 @@ impl<'a, P: Provider> Manager<'a, P> {
             stopped: false,
             shared_close_error: None,
             refresh,
+            checkpoint,
         })
     }
     /// Admit one original explicit-zone request. No native provider work starts
@@ -292,6 +387,7 @@ impl<'a, P: Provider> Manager<'a, P> {
             && self.operations() == 0
             && self.refresh.is_empty()
             && self.provider.is_closed()
+            && self.checkpoint.as_ref().is_none_or(Checkpoint::stopped)
     }
     /// Cancel only the exact original query, clock-free. Its original operation
     /// remains until poll_close reports actual Closed. Foreign/stale IDs fail.
@@ -335,7 +431,7 @@ impl<'a, P: Provider> Manager<'a, P> {
         self.queries.remove_completed(query);
         Ok(Some(match completion {
             Completion::Resolved => result,
-            Completion::Cancelled(failure) => Err(failure),
+            Completion::Failed(failure) => Err(failure),
         }))
     }
 
@@ -347,20 +443,43 @@ impl<'a, P: Provider> Manager<'a, P> {
     }
 
     fn collect(&mut self, query: QueryId<'a>) -> Result<(), Error> {
-        if !self.queries.get(query)?.is_complete() && self.resolver.is_finished(query)? {
-            self.queries.complete(query, Completion::Resolved)?;
+        if !self.queries.get(query)?.is_resolved() && self.resolver.is_finished(query)? {
+            let dependency = self.resolver.expiry_dependency(query)?;
+            match self.expiry_eligibility(dependency) {
+                Eligibility::Committed => self.queries.complete(query, Completion::Resolved)?,
+                Eligibility::Pending => self.queries.await_checkpoint(
+                    query,
+                    CheckpointWait {
+                        revision: dependency,
+                        resume: Resume::Result,
+                    },
+                )?,
+                Eligibility::Failed => self
+                    .queries
+                    .complete(query, Completion::Failed(Failure::Fault(Error::Storage)))?,
+            }
             self.retire(query)?;
         }
         Ok(())
     }
 
+    fn expiry_eligibility(&self, revision: u64) -> Eligibility {
+        Eligibility::of(self.checkpoint.as_ref(), revision)
+    }
+
     fn finish(&mut self, query: QueryId<'a>, failure: Failure) -> Result<(), Error> {
         if !self.queries.get(query)?.is_complete() {
             let completion = if self.resolver.is_finished(query)? {
-                Completion::Resolved
+                let waiting = self.queries.get(query)?.checkpoint().is_some();
+                let revision = self.resolver.expiry_dependency(query)?;
+                if !waiting && matches!(self.expiry_eligibility(revision), Eligibility::Committed) {
+                    Completion::Resolved
+                } else {
+                    Completion::Failed(failure)
+                }
             } else {
                 self.resolver.cancel(query)?;
-                Completion::Cancelled(failure)
+                Completion::Failed(failure)
             };
             self.queries.complete(query, completion)?;
         }
@@ -475,6 +594,18 @@ impl<'a, P: Provider> Manager<'a, P> {
         if let Some(error) = self.provider.poll_native_guard(cx) {
             return Ok(Some(Event::Shared(Shared::Failed(error))));
         }
+        if let Some(checkpoint) = &mut self.checkpoint {
+            let before = WakeCutoff::of(Some(checkpoint));
+            let result = checkpoint.poll(cx, &mut self.resolver, self.closing);
+            let ready = WakeCutoff::of(Some(checkpoint));
+            if before != ready {
+                self.queries.schedule_checkpoint_waiters(ready);
+                self.refresh.checkpoint_progress(ready);
+            }
+            if let Err(error) = result {
+                return Ok(Some(Event::ExpiryCheckpointFailed(error)));
+            }
+        }
         Ok(None)
     }
     fn retirement(&mut self) -> Result<Option<ProviderEvent<'a, P>>, Error> {
@@ -496,7 +627,8 @@ impl<'a, P: Provider> Manager<'a, P> {
                     }
                 }
                 Poll::Ready(Close::Closed(report)) => {
-                    self.queries.retired(query, slot)?;
+                    self.queries
+                        .retired(query, slot, WakeCutoff::of(self.checkpoint.as_ref()))?;
                     self.tasks.remove_retired(slot)?;
                     Event::Retired {
                         query,
@@ -536,7 +668,7 @@ impl<'a, P: Provider> Manager<'a, P> {
             let effect = task.effect;
             let entry = self.queries.get(query)?;
             debug_assert_eq!(entry.task(), Some(slot));
-            debug_assert!(!entry.is_complete());
+            debug_assert!(!entry.is_resolved());
             let bounds = entry.bounds;
             let value = match task.poll_value(now) {
                 Poll::Pending => continue,
@@ -615,7 +747,7 @@ impl<'a, P: Provider> Manager<'a, P> {
                     .failed(effect, Error::NotFound, now.as_micros()),
             };
             self.collect(query)?;
-            let same = !self.queries.get(query)?.is_complete()
+            let same = !self.queries.get(query)?.is_resolved()
                 && self
                     .resolver
                     .effect(query)?
@@ -669,13 +801,29 @@ impl<'a, P: Provider> Manager<'a, P> {
                 return Ok(Some(self.apply_guard_failure(query, failure, now)));
             }
             self.collect(query)?;
+            if let Some(wait) = self.queries.get(query)?.checkpoint() {
+                match (self.expiry_eligibility(wait.revision), wait.resume) {
+                    (Eligibility::Pending, _) => continue,
+                    (Eligibility::Committed, Resume::Result) => {
+                        self.queries.complete(query, Completion::Resolved)?;
+                    }
+                    (Eligibility::Committed, Resume::CachePut) => {
+                        self.queries.resume_cache_put(query)?;
+                    }
+                    (Eligibility::Failed, _) => {
+                        self.finish(query, Failure::Fault(Error::Storage))?
+                    }
+                }
+            }
             if self.queries.announce(query)? {
                 return Ok(Some(Event::Ready { query }));
             }
-            if self.closing {
+            if self.closing || self.queries.get(query)?.is_resolved() {
                 continue;
             }
-            return self.start(query, now);
+            if let Some(event) = self.start(query, now)? {
+                return Ok(Some(event));
+            }
         }
         Ok(None)
     }
@@ -709,7 +857,42 @@ impl<'a, P: Provider> Manager<'a, P> {
         let id = effect.id;
         let kind = Kind::of(&effect.kind);
         let bounds = self.queries.get(query)?.bounds;
-        let result = match self.tasks.reserve() {
+        if bounds.expired(now) {
+            return self.expire(query);
+        }
+        let (effect, cache_check) = if matches!(kind, Kind::CachePut) {
+            let cache_check = self.resolver.prepare_cache_put(query, now.as_micros());
+            (
+                self.resolver.effect(query)?.ok_or(Error::NotReady)?,
+                cache_check,
+            )
+        } else {
+            (effect, Ok(0))
+        };
+        if matches!(cache_check, Err(Error::Storage)) {
+            self.finish(query, Failure::Fault(Error::Storage))?;
+            return Ok(None);
+        }
+        if let Ok(revision) = cache_check {
+            match self.expiry_eligibility(revision) {
+                Eligibility::Committed => (),
+                Eligibility::Pending => {
+                    self.queries.await_checkpoint(
+                        query,
+                        CheckpointWait {
+                            revision,
+                            resume: Resume::CachePut,
+                        },
+                    )?;
+                    return Ok(None);
+                }
+                Eligibility::Failed => {
+                    self.finish(query, Failure::Fault(Error::Storage))?;
+                    return Ok(None);
+                }
+            }
+        }
+        let result = match cache_check.and_then(|_| self.tasks.reserve()) {
             Ok(reservation) => reservation.start(query, id, kind, || {
                 // Recheck after reserving ownership and readiness, before I/O.
                 if bounds.expired(now) {
@@ -787,7 +970,12 @@ impl<'a, P: Provider> Manager<'a, P> {
                         self.refresh.poll_close().map(Event::Refresh)
                     } else {
                         self.refresh
-                            .poll(now, &mut self.provider)
+                            .poll(
+                                now,
+                                |effect, bounds| self.provider.start_refresh(effect, bounds),
+                                &mut self.resolver,
+                                self.checkpoint.as_ref(),
+                            )
                             .map(Event::Refresh)
                     }
                 }

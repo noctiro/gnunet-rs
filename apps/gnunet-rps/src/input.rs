@@ -77,11 +77,9 @@ fn time(
     key: &[u8],
     default: Duration,
 ) -> Result<Duration, Failure> {
-    let d = if c.have_value(b"rps-client-rust", key) {
-        Duration::from_micros(c.get_time(b"rps-client-rust", key)?)
-    } else {
-        default
-    };
+    let d = c
+        .get_optional_time(b"rps-client-rust", key)?
+        .map_or(default, Duration::from_micros);
     if d.is_zero()
         || d.as_micros() >= u128::from(u64::MAX)
         || tokio::time::Instant::now().checked_add(d).is_none()
@@ -91,11 +89,10 @@ fn time(
     Ok(d)
 }
 fn size(c: &gnunet_config::Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(if c.have_value(b"rps-client-rust", key) {
-        c.get_size(b"rps-client-rust", key)?.try_into()?
-    } else {
-        default
-    })
+    Ok(c.get_optional_size(b"rps-client-rust", key)?
+        .map(usize::try_from)
+        .transpose()?
+        .unwrap_or(default))
 }
 impl Settings {
     pub(super) fn read(

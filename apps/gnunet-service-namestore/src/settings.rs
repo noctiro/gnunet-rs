@@ -10,33 +10,22 @@ use gnunet_service_runtime::{
 use std::time::Duration;
 const LOCAL: &[u8] = b"namestore-rust";
 fn n(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_number(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_number(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_size(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_size(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
-    Ok(c.get(b"namestore", key)
-        .map(|_| c.get_yesno(b"namestore", key))
-        .transpose()?
-        .unwrap_or(false))
+    Ok(c.get_optional_yesno(b"namestore", key)?.unwrap_or(false))
 }
 fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Failure> {
-    let value = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .unwrap_or(default);
+    let value = c.get_optional_time(LOCAL, key)?.unwrap_or(default);
     if value == 0
         || value == u64::MAX
         || std::time::Instant::now()
@@ -48,7 +37,7 @@ fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Fai
     Ok(Duration::from_micros(value))
 }
 pub(super) struct Settings {
-    pub database: database::Options,
+    pub database: database::Selection,
     pub native: server::Limits,
     pub options: ServiceOptions,
     pub unix: UnixAccess,
@@ -57,7 +46,7 @@ pub(super) struct Settings {
 }
 impl Settings {
     pub fn read(c: &Configuration) -> Result<Self, Failure> {
-        let database = database::Options::read(c)?;
+        let database = database::Selection::read(c, None)?;
         let d = server::Limits::default();
         let native = server::Limits {
             clients: n(c, b"MAX_CLIENTS", d.clients)?,
@@ -66,7 +55,6 @@ impl Settings {
             output_frames: n(c, b"OUTPUT_FRAMES", d.output_frames)?,
             output_bytes: size(c, b"OUTPUT_BYTES", d.output_bytes)?,
             io_slice_bytes: size(c, b"IO_SLICE_BYTES", d.io_slice_bytes)?,
-            snapshot_body_bytes: database.body_bytes(),
             iterators: n(c, b"ITERATORS_PER_CLIENT", d.iterators)?,
             streams: gnunet_namestore::StreamLimits {
                 changes: n(c, b"MONITOR_CHANGES", d.streams.changes)?,

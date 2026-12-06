@@ -16,8 +16,7 @@ PILS MQ ends the original phone. A healthy peer change on the same verified MQ
 updates future `/address` output while preserving original SDK calls, intents
 and bytes. Fresh verified announcements may extend that announcement's lifetime;
 they do not extend original call or write bounds. The caller ego and network
-peer are distinct identities. Native terminal runtime qualification remains
-separate from the service's selected identity profile.
+peer are distinct identities.
 
 Interactive commands:
 

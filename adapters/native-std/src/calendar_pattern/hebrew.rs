@@ -93,10 +93,6 @@ pub(super) fn prefix(input: &[u16], budget: &mut Budget) -> io::Result<Option<(u
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Literal independent Hebrew numeral fixtures assert accepted and rejected native spellings"
-    )]
     fn native_letters_and_quote_spellings() -> io::Result<()> {
         for (text, value) in [
             ("ט\"ו", 15),

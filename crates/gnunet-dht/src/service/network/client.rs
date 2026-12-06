@@ -1,12 +1,11 @@
 //! Local IPC admission joins query delivery and unrouted PUT intents.
 
 use super::{
-    Charge, GetQuery, Jobs, NetworkBlocks, NetworkOwner, PeerBloom, finite_add, jobs::JobSpan,
-    origin_replication, schedule::RetryRecord,
+    Charge, GetQuery, Jobs, NetworkBlocks, NetworkOwner, PeerBloom, finite_add, get_replication,
+    jobs::JobSpan, schedule::RetryRecord,
 };
 use crate::service::{ClientId, Outcome, QueryId, Reply, ValidatedBlock, local_put::LocalPut};
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::{
     FrameInput,
     dht::{RouteOptions, ipc},
@@ -70,7 +69,7 @@ impl<'id> NetworkOwner<'id> {
         };
         let intent_credit = self.limits.unrouted_put_bytes - self.unrouted.bytes();
         let intent = if message.expiration.as_micros() > now {
-            Some(self.plan_intent(client, message, now, intent_credit)?)
+            Some(self.plan_intent(client, &put, now, intent_credit)?)
         } else {
             None
         };
@@ -95,9 +94,14 @@ impl<'id> NetworkOwner<'id> {
                 self.local.limits.seen_hashes,
             )?;
             let cached = cache_hash.and_then(|_| put.block()).is_some_and(|block| {
-                self.local
-                    .cache
-                    .store(&block, now, &mut self.local.payloads, None)
+                if let Some(cache) = &mut self.local.external_cache {
+                    cache.offer(&block);
+                    false
+                } else {
+                    self.local
+                        .cache
+                        .store(&block, now, &mut self.local.payloads, None)
+                }
             });
             let outcome = delivery.commit(cached);
             self.prune_ended_queries(queries);
@@ -131,21 +135,24 @@ impl<'id> NetworkOwner<'id> {
             transfer_limit,
         )?;
         let cached = cache_hash.is_some_and(|hash| {
-            self.local.cache.store_prepared(
-                &ValidatedBlock {
-                    reply: Reply::local(
-                        &intent.key,
-                        intent.kind,
-                        intent.options,
-                        intent.expiration,
-                        (),
-                    ),
-                    hash,
-                },
-                now,
-                &mut self.local.payloads,
-                &mut body,
-            )
+            let block = ValidatedBlock {
+                reply: Reply::local(
+                    &intent.key,
+                    intent.kind,
+                    intent.options,
+                    intent.expiration,
+                    (),
+                ),
+                hash,
+            };
+            if let Some(cache) = &mut self.local.external_cache {
+                cache.offer_prepared(&block, &mut body, &self.local.payloads);
+                false
+            } else {
+                self.local
+                    .cache
+                    .store_prepared(&block, now, &mut self.local.payloads, &mut body)
+            }
         });
         let outcome = delivery.commit(cached);
         self.serial = intent.id.serial;
@@ -184,7 +191,7 @@ impl<'id> NetworkOwner<'id> {
                 GetQuery::local(
                     get.block_type,
                     RouteOptions::from_bits(get.options as u16),
-                    origin_replication(get.replication),
+                    get_replication(get.replication),
                     get.key,
                     get.extended_query,
                 ),
@@ -239,7 +246,7 @@ impl<'id> NetworkOwner<'id> {
             GetQuery::local(
                 q.kind,
                 RouteOptions::from_bits(q.options as u16),
-                origin_replication(q.replication),
+                get_replication(q.replication),
                 &q.key,
                 &q.xquery,
             ),

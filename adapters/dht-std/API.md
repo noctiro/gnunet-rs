@@ -1,12 +1,27 @@
 # DHT service host API
 
-The caller retains its listeners, SharedClock/Resolver, Instances, stop latch and entropy port. `Server::new` reserves bounded metadata and native CLIENT owners; enabled direct IP explicitly binds its UDP sockets and samples interfaces. It does not read a private key. `poll` fairly drives the enabled underlays, original PILS, local IPC and the same original DHT network work. The GNUnet underlay owns CORE, NSE, PEERSTORE HELLO monitor/STORE and TRANSPORT application sources; an IP-only configuration does not construct or poll those native clients. Local service readiness uses the PILS identity and enabled underlay readiness. When CORE is enabled its INIT_REPLY must agree with PILS.
+The caller retains its listeners, SharedClock/Resolver, Instances, stop latch and entropy port. `Server::new` reserves bounded metadata and native CLIENT owners; enabled direct IP explicitly binds its UDP sockets and samples interfaces. It does not read a private key. `poll` fairly drives the enabled underlays, original PILS, local IPC and the same original DHT network work. The GNUnet underlay owns CORE, NSE, PEERSTORE HELLO monitor/STORE and TRANSPORT application sources; an IP-only configuration does not construct or poll those native clients. Startup requires a verified PILS identity. If CORE is present, readiness also requires its first INIT_REPLY to agree with PILS.
 
 CORE peer tokens and DHT peer/job tokens remain bound to their original generations. HELLO addresses are verified public metadata/dial candidates, not address authentication. Purpose6 path signatures and purpose7 local HELLO signatures share the same PILS queue, with distinct typed targets and original operation/identity facts. A whole native FIFO admission is distinct from whole CORE writing and remote processing. Partial/unknown writes are retained as original source facts and never replayed as PUT success. Local GET/PUT/monitor/HELLO commands use the same volatile cache and bounded owner. The ordinary HELLO cache ingress uses the installed BLOCK validator and the block's own expiration; it invents no publisher MQ.
 
-Original canonical and native bounds are separate. Original job bounds are captured before business work and never renewed by peeking/polling/clock revision. Native guards precede canonical/provider polling; issued signature tombstones last until a callback or physical source retirement. Continuous monitoring has no daemon-wide deadline; a new finite monitor admission follows old source retirement. `begin_close` physically closes the same owners, and `poll_close` drains CORE returns without a clock/Resolver. `into_report` preserves unresolved prefixes and does not authorize quiescence. There is no storage worker, disk durability, hidden task, implicit Resolver or key loader in this library.
+Original canonical and native bounds are separate. Original job bounds are captured before business work and never renewed by peeking/polling/clock revision. Native guards precede canonical/provider polling; issued signature tombstones last until a callback or physical source retirement. Continuous monitoring has no daemon-wide deadline; a new finite monitor admission follows old source retirement. `begin_close` closes admission to the original owners, and `poll_close` drains CORE returns without a clock/Resolver. An established PILS connection loss returns the original cause as a terminal error, even when shutdown drains successfully. `into_report` preserves unresolved prefixes and does not authorize quiescence.
+
+The heap cache runs in the DHT owner. It reclaims sparse row storage after
+expiry or eviction without copying the surviving payloads. A configured SQL
+cache runs on one worker and retains no authority to send a reply. The DHT
+owner retains at most one fetched batch and validates it in bounded slices,
+checking the original query or peer route before accepting each row. Other
+reactor sources can run between slices. Normal shutdown discards pending rows
+and waits for worker retirement; the cache has no restart durability.
 
 The standard SERVICE executable supplies configuration and original process resources to this native service composition. The ordinary neighbour controller starts an autonomous self-identity-hash HELLO search on the first logical DHT peer, pauses when the last peer retires, and schedules subsequent rounds using the reference minimum/jitter policy. Its same original round budget survives capacity refusal; resulting GET jobs still use the existing native Work ownership. Verified HELLO RESULTs feed a separate bounded address-candidate queue, alternating with PEERSTORE candidates; a candidate is consumed only after selected-underlay admission or a retained explicit address rejection. This is candidate validation, not authenticated reachability or a remote ACK.
+
+An explicit `gnunet-dht-hello URL` asks the underlay to try the verified URL's
+addresses even when `[dht] DISABLE_TRY_CONNECT = YES` disables automatic
+discovery. Offering a URL does not publish it in the cache or PEERSTORE.
+Both manual and automatic discovery skip the local identity. A new peer
+needs space in its routing bucket and the peer table; an existing peer may
+offer another address even when either is full.
 
 Accepted local PUTs that have not entered any original CORE FIFO retain a
 bounded original intent. This covers startup with no usable peer and safe
@@ -159,8 +174,6 @@ ready send; they retain their tombstones until terminal/physical closure. Alread
 existing CORE priority field uses URGENT2 for RESULT and BEST_EFFORT1 for other
 DHT payloads; critical-control3 remains separate. No wire field was added.
 
-Full current mixed-node acceptance remains open.
-
 ## Recent reverse routes and terminal replies
 
 Reverse routes occupy a deque that grows on demand in original admission order.
@@ -193,10 +206,9 @@ live source keeps its routing key beside its authenticated identity. GET and PUT
 planning borrows those keys in admission order and reserves output slots for the
 selected destinations.
 
-Received P2P GET/PUT replication levels pass unchanged through private u16
-forwarding interfaces. The routing planner bounds fanout independently. A new
-local origination or retry applies the existing maximum16 profile explicitly;
-the original local u32 request, monitor fields and retained intent stay intact. No new local IPC range rejection or implicit high-bit truncation is introduced.
+Peer forwarding preserves the received 16-bit replication level. The routing
+planner bounds fanout independently. Local GET and PUT admission follow the
+[DHT service contract](../../crates/gnunet-dht/README.md).
 
 Before RESULT processing can commit terminal route/query changes, the owner
 captures whether its original query hash has a live reverse route or local
@@ -231,9 +243,29 @@ remain unverified for this revision.
 
 ## Direct IP composition and own HELLO
 
-`Limits::underlays` selects the GNUnet backend, the direct IP backend, or both. One business/cache owner is shared. A raw IP identity prefix is a peer claim,
-not a CORE authenticated connection. Original native endpoints and pending
-sends retain their source generation and truthful completion/retirement facts.
+`Ports::underlays` selects GNUnet, direct IP, or both. Selecting GNUnet requires
+`GnunetPorts`; direct IP uses `ip::Config`. Both share one routing and cache
+owner. A raw IP identity prefix is a peer claim, not a CORE authenticated
+connection. Native endpoints and pending sends retain their source generation
+and completion or retirement facts.
+
+The bounded target table indexes canonical socket endpoints for both families.
+Spontaneous endpoint notifications follow generation order, regardless of the
+address order. Retirement settles queued sends before dropping the generation.
+
+IPv6 link-local peers use the local zone supplied by the receiving socket.
+Admission requires a current interface snapshot with a usable address for that
+zone. A scope-free HELLO hint can dial through an explicit link-local bind
+whose address and zone remain in that snapshot, or refer to an existing unique
+peer endpoint with the same claimed identity, IP and port. A wildcard bind
+does not select a zone for a new hint. HELLO URLs omit the zone and contain
+each address and port once. Network change hints advance the direct-IP scan;
+the standalone service uses native notifications where available, and the
+embedded service consumes its node's hints. Both retain a timed scan. A hint
+triggers a fresh interface snapshot, which determines whether the address set
+changed. A changed local link or failed scan retires scoped endpoint generations
+and cancels their unsent datagrams. The native send result is the final local
+observation of each datagram.
 
 `ip::Config::packets` caps concurrent receive leases, including packets held by
 the caller. The owner allocates a buffer only when a socket reports readability
@@ -250,6 +282,8 @@ retires, then signs the new snapshot; an old signature never authorizes a new
 local address revision. A prepared snapshot owns its canonical block buffer;
 completion verifies the retained signing region and fills the block header in
 that buffer. A successfully prepared replacement withdraws the previous block.
+A failed interface scan withdraws the local address set until a fresh scan
+and signature complete, even if the refreshed addresses have the same bytes.
 The standard HELLO block and DHT message encodings are
 used without a new wire field. Selected official signature coverage remains
 explicit; the normal profile does not authenticate address bytes.

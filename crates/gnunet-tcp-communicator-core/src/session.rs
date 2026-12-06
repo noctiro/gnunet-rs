@@ -2,17 +2,17 @@
 //! No socket/peerstore/TRANSPORT plan is reported as an executed operation.
 use crate::{
     initial,
-    record::{Direction, Receiver, Record},
-    storage::{RecordStorage, Storage},
+    record::{Direction, Receiver, Record, RecordStorage},
+    storage::{RecordBacking, Storage},
     wire,
 };
 use core::fmt;
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey};
 use gnunet_session_crypto::{
     Prk, elligator,
     exchange::{self, EcdhePublic, EcdheSecret},
 };
-use gnunet_types::{Error, Rejected};
+use gnunet_types::{Entropy, Error, Rejected};
 use gnunet_wire::official::{FrameParts, communicator::DEFAULT_PEER_IDLE_TIMEOUT};
 use zeroize::Zeroize;
 mod completions;
@@ -195,7 +195,11 @@ impl<'a> Identity<'a> {
 /// Exclusive backing for a TCP session. Firmware lends slices; hosts can
 /// allocate the same backing on demand with the `alloc` feature.
 pub struct Buffers<'a> {
-    receive: RecordStorage<'a>,
+    receive: RecordBacking<'a>,
+    connection: ConnectionBacking<'a>,
+}
+
+struct ConnectionBacking<'a> {
     transmit: TransmitStorage<'a>,
     completions: completions::Backing<'a>,
     replay: replay::Backing<'a>,
@@ -213,10 +217,12 @@ impl<'a> Buffers<'a> {
         replay: &'a mut [ReplaySlot],
     ) -> Self {
         Self {
-            receive: Storage::Borrowed(receive),
-            transmit: Storage::Borrowed(transmit),
-            completions: completions::Backing::borrowed(completions),
-            replay: replay::Backing::borrowed(replay),
+            receive: RecordBacking::Borrowed(receive),
+            connection: ConnectionBacking {
+                transmit: Storage::Borrowed(transmit),
+                completions: completions::Backing::borrowed(completions),
+                replay: replay::Backing::borrowed(replay),
+            },
         }
     }
 
@@ -227,10 +233,12 @@ impl<'a> Buffers<'a> {
     #[cfg(feature = "alloc")]
     pub fn allocate(completions: core::num::NonZeroUsize) -> Result<Self, Error> {
         Ok(Self {
-            receive: Storage::growable(),
-            transmit: Storage::growable(),
-            completions: completions::Backing::owned(completions.get())?,
-            replay: replay::Backing::owned(REPLAY_CAPACITY)?,
+            receive: RecordBacking::growable(),
+            connection: ConnectionBacking {
+                transmit: Storage::growable(),
+                completions: completions::Backing::owned(completions.get())?,
+                replay: replay::Backing::owned(REPLAY_CAPACITY)?,
+            },
         })
     }
 }
@@ -380,10 +388,17 @@ struct PreparedInitial {
     budget: u64,
 }
 
-struct PreparedConnection {
+struct PreparedHandshake {
     target: Option<EddsaPublicKey>,
     initial: Option<PreparedInitial>,
 }
+
+struct PreparedConnection<'a> {
+    handshake: PreparedHandshake,
+    receive: RecordStorage<'a>,
+    connection: ConnectionBacking<'a>,
+}
+
 /// Exclusively owned bounded session with immutable leased service/native effects.
 /// Closing lanes and original completion callbacks remain usable after ordinary
 /// serial exhaustion; no physical native handle is cloned or invented here.
@@ -464,13 +479,14 @@ impl<'a> Session<'a> {
         scope: &'a mut Scope,
         identity: Identity<'a>,
         handshake: Handshake,
-        mut buffers: Buffers<'a>,
+        buffers: Buffers<'a>,
         policy: Policy,
         time: Time,
         entropy: &mut impl Entropy,
     ) -> Result<Self, Error> {
         let prepared =
-            Self::prepare_connection(identity, handshake, &mut buffers, policy, time, entropy)?;
+            Self::prepare_connection(identity, handshake, buffers, policy, time, entropy)
+                .map_err(|rejection| rejection.reason)?;
         Ok(Self::construct(
             crate::registry::Instance {
                 scope,
@@ -479,7 +495,6 @@ impl<'a> Session<'a> {
             },
             identity,
             prepared,
-            buffers,
             policy,
             time,
         ))
@@ -496,7 +511,7 @@ impl<'a> Session<'a> {
     pub fn managed(
         admission: crate::registry::Admission<'a>,
         identity: Identity<'a>,
-        mut buffers: Buffers<'a>,
+        buffers: Buffers<'a>,
         policy: Policy,
         time: Time,
         entropy: &mut impl Entropy,
@@ -504,16 +519,16 @@ impl<'a> Session<'a> {
         let prepared = match Self::prepare_connection(
             identity,
             Handshake::from_target(admission.target),
-            &mut buffers,
+            buffers,
             policy,
             time,
             entropy,
         ) {
             Ok(prepared) => prepared,
-            Err(reason) => {
+            Err(rejection) => {
                 return Err(Rejected {
-                    reason,
-                    value: (admission, buffers),
+                    reason: rejection.reason,
+                    value: (admission, rejection.value),
                 });
             }
         };
@@ -521,7 +536,6 @@ impl<'a> Session<'a> {
             admission.instance,
             identity,
             prepared,
-            buffers,
             policy,
             time,
         ))
@@ -529,31 +543,70 @@ impl<'a> Session<'a> {
     fn prepare_connection(
         identity: Identity<'a>,
         handshake: Handshake,
-        buffers: &mut Buffers<'a>,
+        buffers: Buffers<'a>,
         policy: Policy,
         time: Time,
         entropy: &mut impl Entropy,
-    ) -> Result<PreparedConnection, Error> {
-        if buffers.receive.limit() < wire::MAX_RECORD
-            || buffers.transmit.limit() < CIPHERTEXT_CAPACITY
+    ) -> Result<PreparedConnection<'a>, Rejected<Buffers<'a>>> {
+        let Buffers {
+            receive,
+            mut connection,
+        } = buffers;
+        let receive = match RecordStorage::check(receive) {
+            Ok(storage) => storage,
+            Err(rejection) => {
+                return Err(Rejected {
+                    reason: rejection.reason,
+                    value: Buffers {
+                        receive: rejection.value,
+                        connection,
+                    },
+                });
+            }
+        };
+        match Self::prepare_handshake(identity, handshake, &mut connection, policy, time, entropy) {
+            Ok(handshake) => Ok(PreparedConnection {
+                handshake,
+                receive,
+                connection,
+            }),
+            Err(reason) => Err(Rejected {
+                reason,
+                value: Buffers {
+                    receive: receive.into_backing(),
+                    connection,
+                },
+            }),
+        }
+    }
+
+    fn prepare_handshake(
+        identity: Identity<'a>,
+        handshake: Handshake,
+        connection: &mut ConnectionBacking<'a>,
+        policy: Policy,
+        time: Time,
+        entropy: &mut impl Entropy,
+    ) -> Result<PreparedHandshake, Error> {
+        if connection.transmit.limit() < CIPHERTEXT_CAPACITY
             || policy.max_backpressure == 0
-            || buffers.completions.limit() < policy.max_backpressure
+            || connection.completions.limit() < policy.max_backpressure
             || policy.rekey_max_bytes == 0
             || !(3..=REPLAY_CAPACITY).contains(&policy.max_replay_operations)
-            || buffers.replay.limit() < policy.max_replay_operations
+            || connection.replay.limit() < policy.max_replay_operations
         {
             return Err(Error::Capacity);
         }
         match handshake {
             Handshake::Initiate(peer) => {
                 let initial = Self::prepare_initial(identity, peer, policy, time, entropy)?;
-                buffers.transmit.ensure_len(wire::INITIAL_KX)?;
-                Ok(PreparedConnection {
+                connection.transmit.ensure_len(wire::INITIAL_KX)?;
+                Ok(PreparedHandshake {
                     target: Some(peer),
                     initial: Some(initial),
                 })
             }
-            Handshake::Accept { expected } => Ok(PreparedConnection {
+            Handshake::Accept { expected } => Ok(PreparedHandshake {
                 target: expected,
                 initial: None,
             }),
@@ -562,8 +615,11 @@ impl<'a> Session<'a> {
     fn construct(
         instance: crate::registry::Instance<'a>,
         identity: Identity<'a>,
-        PreparedConnection { target, initial }: PreparedConnection,
-        buffers: Buffers<'a>,
+        PreparedConnection {
+            handshake: PreparedHandshake { target, initial },
+            receive,
+            connection,
+        }: PreparedConnection<'a>,
         policy: Policy,
         time: Time,
     ) -> Self {
@@ -581,14 +637,14 @@ impl<'a> Session<'a> {
             target,
             initial: [0; wire::INITIAL_KX],
             initial_filled: 0,
-            receive_storage: Some(buffers.receive),
+            receive_storage: Some(receive),
             incoming: None,
             outgoing: None,
             tx: Transmit::new(
-                buffers.transmit,
+                connection.transmit,
                 initial.as_ref().map_or(&[], |initial| &initial.bytes),
             ),
-            completions: Completions::new(buffers.completions, policy.max_backpressure),
+            completions: Completions::new(connection.completions, policy.max_backpressure),
             challenge: [0; 32],
             remote_challenge: [0; 32],
             timeout: after(
@@ -609,7 +665,7 @@ impl<'a> Session<'a> {
             write_limit: 0,
             write_scheduled: false,
             native_write_remaining: None,
-            replay: Replays::new(buffers.replay, policy.max_replay_operations),
+            replay: Replays::new(connection.replay, policy.max_replay_operations),
             replay_first: true,
             pending: Pending::None,
             pending_rekey: None,
@@ -659,10 +715,12 @@ impl<'a> Session<'a> {
             });
         };
         Ok(Buffers {
-            receive,
-            transmit: self.tx.take_storage(),
-            completions: self.completions.take_backing(),
-            replay: self.replay.take_backing(),
+            receive: receive.into_backing(),
+            connection: ConnectionBacking {
+                transmit: self.tx.take_storage(),
+                completions: self.completions.take_backing(),
+                replay: self.replay.take_backing(),
+            },
         })
     }
     /// Current physical/cryptographic/queue phase, with no inferred host success.
@@ -913,10 +971,7 @@ impl<'a> Session<'a> {
                 self.remote_challenge = *opened.challenge();
                 self.target = Some(sender);
                 let storage = self.receive_storage.take().ok_or(Error::NotReady)?;
-                self.incoming = Some(
-                    Receiver::with_storage(opened.into_direction(), storage)
-                        .map_err(|r| r.reason)?,
-                );
+                self.incoming = Some(Receiver::with_storage(opened.into_direction(), storage));
                 self.initial.zeroize();
                 self.initial_filled = 0;
                 self.replay_start(ReplayKind::Handshake, monotonic)?;
@@ -1456,7 +1511,7 @@ impl<'a> Session<'a> {
     /// completion lifetimes are separate: the host may retain only the token.
     /// ```compile_fail,E0502
     /// use gnunet_tcp_communicator_core::session::{Session,Ticket,ResultKind,Time};
-    /// use gnunet_crypto::Entropy;
+    /// use gnunet_types::Entropy;
     /// fn retained<'a>(session:&mut Session<'a>,ticket:Ticket<'a>,rng:&mut impl Entropy){
     ///   let borrowed=session.effect(ticket).unwrap();
     ///   session.acknowledge(ticket,ResultKind::Queued,Time{now:1,signed:1},rng).unwrap();

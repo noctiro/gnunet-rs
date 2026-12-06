@@ -48,7 +48,8 @@ for o in r['observations']:
   why='Wire projection may execute for accepted C output, but native Unicode/checker validation is handled by the separate complete backend proof, including rejected cases and frontend capacity semantics.'
  rows.append('\t'.join((id,action,raw.hex(),arg,expected,status)))
  matrix.append({'id':id,'c_mode':mode,'execution_action':action,'classification':status,'reason':why})
-assert len(rows)==153
+if len(rows)!=153 or len(allobs)!=len(rows):
+ raise ValueError('DNS corpus requires all 153 distinct reviewed observations')
 (crate/'tests/c_corpus.tsv').write_text('\n'.join(rows)+'\n')
 (crate/'c-corpus-map.json').write_text(json.dumps({'rows':matrix,'classifications':{k:sum(x['classification']==k for x in matrix)for k in sorted(set(x['classification']for x in matrix))},'no_full_idna_claim':True},indent=2)+'\n')
 print('rows',len(rows))

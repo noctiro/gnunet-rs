@@ -5,17 +5,19 @@ use super::{
     PutStats, TypeCapability, Validity, finite_add,
     frames::{PutBatch, PutFrame},
     jobs::JobSpan,
-    next_job, origin_replication,
+    next_job,
     queue::serial_index,
     schedule::{Expiry, Retries, RetryRecord},
 };
-use crate::service::payloads::{Payload, Payloads};
+use crate::service::{
+    local_put::LocalPut,
+    payloads::{Payload, Payloads},
+};
 use core::num::NonZeroUsize;
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::{
     AbsoluteTime,
-    dht::{PEER_BLOOM_LEN, Path, PutMessage, RouteOptions, ipc},
+    dht::{PEER_BLOOM_LEN, Path, PutMessage, RouteOptions},
 };
 
 #[derive(Clone, Copy)]
@@ -36,7 +38,7 @@ pub(super) struct UnroutedPut<'id, Body = Payload> {
     pub(super) key: [u8; 64],
     pub(super) kind: u32,
     pub(super) options: u32,
-    replication: u32,
+    replication: u16,
     pub(super) payload: Body,
 }
 
@@ -73,7 +75,7 @@ impl<'id, Body> UnroutedPut<'id, Body> {
             block_type: self.kind,
             options: RouteOptions::from_bits(self.options as u16),
             hop_count: 0,
-            desired_replication_level: origin_replication(self.replication),
+            desired_replication_level: self.replication,
             expiration: AbsoluteTime::from_micros(self.expiration),
             peer_bloom: &[0; PEER_BLOOM_LEN],
             key: &self.key,
@@ -374,10 +376,11 @@ impl<'id> NetworkOwner<'id> {
     pub(super) fn plan_intent(
         &self,
         client: ClientId<'id>,
-        put: ipc::Put<'_>,
+        admitted: &LocalPut<'_>,
         now: u64,
         quota: usize,
     ) -> Result<UnroutedPut<'id, ()>, Error> {
+        let put = admitted.request();
         if self.unrouted.rows.rows().len() == self.limits.unrouted_puts || put.payload.len() > quota
         {
             return Err(Error::Capacity);
@@ -400,7 +403,7 @@ impl<'id> NetworkOwner<'id> {
             key: *put.key,
             kind: put.block_type,
             options: put.options,
-            replication: put.replication,
+            replication: admitted.replication(),
             payload: (),
         })
     }
@@ -463,14 +466,16 @@ impl<'id> NetworkOwner<'id> {
         now: u64,
         entropy: &mut impl Entropy,
     ) -> Result<PutPlan<'id>, Error> {
-        let plan = self.forwarding_plan(
-            put.key,
-            PeerBloom::from_bytes(*put.peer_bloom),
-            put.hop_count,
-            put.desired_replication_level,
-            entropy,
-        )?;
-        let Some(count) = NonZeroUsize::new(plan.len()) else {
+        let (recipients, bloom) = self
+            .forwarding_plan(
+                put.key,
+                PeerBloom::from_bytes(*put.peer_bloom),
+                put.hop_count,
+                put.desired_replication_level,
+                entropy,
+            )?
+            .into_parts();
+        let Some(count) = NonZeroUsize::new(recipients.len()) else {
             return Ok(PutPlan::Idle);
         };
         let expiration = put.expiration.as_micros();
@@ -478,7 +483,7 @@ impl<'id> NetworkOwner<'id> {
             .min(intent.map_or(expiration, |intent| intent.until));
         let message = PutMessage {
             hop_count: put.hop_count.checked_add(1).ok_or(Error::Overflow)?,
-            peer_bloom: plan.bloom().as_bytes(),
+            peer_bloom: bloom.as_bytes(),
             sender_signature: None,
             ..put
         };
@@ -496,7 +501,7 @@ impl<'id> NetworkOwner<'id> {
         let first = next_job(&mut serial, self.local.brand)?;
         PutBatch::stage(
             frame,
-            plan,
+            recipients,
             first,
             until,
             intent.map(|intent| intent.put),

@@ -9,8 +9,8 @@ default = []
 alloc = ["gnunet-wire/alloc"]
 [dependencies]
 gnunet-transport.workspace = true
-gnunet-session-crypto.workspace = true
-gnunet-crypto.workspace = true
+gnunet-session-crypto = { workspace = true, features = ["aead", "exchange"] }
+gnunet-eddsa.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 zeroize.workspace = true

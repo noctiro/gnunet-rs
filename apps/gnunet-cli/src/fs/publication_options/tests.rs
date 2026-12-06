@@ -511,10 +511,10 @@ fn finite_publication_expirations_do_not_wrap_or_silently_become_forever() -> Re
     impl RuntimeClock for OriginalClock {
         fn sample(
             &self,
-        ) -> std::result::Result<gnunet_service_runtime::clock::ClockSample, gnunet_types::Error>
+        ) -> std::result::Result<gnunet_service_runtime::clock::ClockSample, gnunet::types::Error>
         {
             if self.0.fetch_add(1, Ordering::SeqCst) != 0 {
-                return Err(gnunet_types::Error::Unavailable);
+                return Err(gnunet::types::Error::Unavailable);
             }
             Ok(gnunet_service_runtime::clock::ClockSample {
                 now: AbsoluteTime::from_micros(17),
@@ -525,9 +525,9 @@ fn finite_publication_expirations_do_not_wrap_or_silently_become_forever() -> Re
             &self,
         ) -> std::result::Result<
             Box<dyn gnunet_service_runtime::clock::ClockSubscription>,
-            gnunet_types::Error,
+            gnunet::types::Error,
         > {
-            Err(gnunet_types::Error::Unsupported)
+            Err(gnunet::types::Error::Unsupported)
         }
     }
     let default = Selection::default();
@@ -561,7 +561,7 @@ fn finite_publication_expirations_do_not_wrap_or_silently_become_forever() -> Re
         .err()
         .ok_or("original publication clock failure was ignored")?;
     check(
-        failure.downcast_ref::<gnunet_types::Error>() == Some(&gnunet_types::Error::Unavailable),
+        failure.downcast_ref::<gnunet::types::Error>() == Some(&gnunet::types::Error::Unavailable),
         "original publication clock failure was replaced by expiration policy",
     )?;
     let mut forever = Selection::default();

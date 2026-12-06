@@ -1,62 +1,108 @@
 //! One original query future and its listener-bound reply.
 
-use super::listener::{Listener, ReplyPath};
+use super::listener::{Listener, ReplyRoute};
 use crate::{
-    RequestError, RequestReport, StopReason,
+    RequestError, RequestReport, SharedRequestReport, StopReason,
+    budget::Lifetime,
     request::{Completion, Reply},
 };
 use std::{
-    cell::Cell,
     future::Future,
-    io,
+    io, mem,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll, ready},
 };
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
+use triomphe::UniqueArc;
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "A reply retains its original budget and diagnostics without another allocation"
-)]
 enum State {
     Running(Pin<Box<dyn Future<Output = Completion>>>),
-    QueryComplete(Completion),
+    Sending(Delivery),
+    Finished,
+}
+
+// Keep the report in its publication allocation while the socket is pending.
+// The query future and its larger scratch state have already been dropped.
+struct Delivery {
+    reply: Reply,
+    report: UniqueArc<RequestReport>,
+}
+
+impl Delivery {
+    fn new(reply: Reply, report: RequestReport) -> Self {
+        Self {
+            reply,
+            report: UniqueArc::new(report),
+        }
+    }
+
+    fn poll_datagram(
+        &mut self,
+        cx: &mut Context<'_>,
+        route: &ReplyRoute,
+        listeners: &[Option<Listener>; 2],
+    ) -> Poll<Result<usize, RequestError>> {
+        self.reply.budget.poll_guard(cx)?;
+        self.reply.budget.now()?;
+        // The original native deadline was rechecked after the clock sample.
+        let bytes = self.reply.payload.bytes();
+        let result = match ready!(route.poll_send(cx, listeners, bytes)) {
+            Ok(written) if written == bytes.len() => Ok(written),
+            Ok(_) => Err(RequestError::Send(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short DNS UDP datagram send",
+            ))),
+            Err(error) => Err(error),
+        };
+        Poll::Ready(result)
+    }
+
+    fn finish(mut self, result: Result<usize, RequestError>) -> SharedRequestReport {
+        match result {
+            Ok(written) => self.report.sent_bytes = Some(written),
+            Err(error) => self.report.error = Some(error),
+        }
+        SharedRequestReport::publish(self.report)
+    }
 }
 
 pub(super) enum Step {
     ReplyReady,
-    Finished,
+    Finished(SharedRequestReport),
 }
 
 pub(super) struct Task {
-    hard: Instant,
-    alarm: Pin<Box<Sleep>>,
-    cancel: Rc<Cell<Option<StopReason>>>,
-    reply_path: ReplyPath,
+    lifetime: Rc<Lifetime>,
+    reply_route: ReplyRoute,
     state: State,
 }
 
 impl Task {
-    pub(super) fn new(
-        hard: Instant,
-        cancel: Rc<Cell<Option<StopReason>>>,
-        reply_path: ReplyPath,
-        future: impl Future<Output = Completion> + 'static,
+    pub(super) fn new<F: Future<Output = Completion> + 'static>(
+        lifetime: Lifetime,
+        reply_route: ReplyRoute,
+        run: impl FnOnce(Rc<Lifetime>) -> F,
     ) -> Self {
+        let lifetime = Rc::new(lifetime);
+        let future = run(lifetime.clone());
         Self {
-            hard,
-            alarm: Box::pin(tokio::time::sleep_until(hard)),
-            cancel,
-            reply_path,
+            lifetime,
+            reply_route,
             state: State::Running(Box::pin(future)),
         }
     }
 
     pub(super) fn stop(&self, reason: StopReason) {
-        if self.cancel.get().is_none() {
-            self.cancel.set(Some(reason));
-        }
+        self.lifetime.stop(reason);
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.lifetime.stopped()
+    }
+
+    pub(super) fn hard(&self) -> Instant {
+        self.lifetime.hard()
     }
 
     pub(super) fn poll_stopping(
@@ -64,15 +110,10 @@ impl Task {
         cx: &mut Context<'_>,
         listeners: &[Option<Listener>; 2],
     ) -> Poll<Step> {
-        if self.cancel.get().is_none()
-            && (Instant::now() >= self.hard || self.alarm.as_mut().poll(cx).is_ready())
-        {
-            self.stop(StopReason::NativeDeadline);
-        }
-        if self.cancel.get().is_some() {
-            self.poll(cx, listeners)
-        } else {
+        if self.lifetime.check_native().is_ok() {
             Poll::Pending
+        } else {
+            self.poll(cx, listeners)
         }
     }
 
@@ -81,56 +122,32 @@ impl Task {
         cx: &mut Context<'_>,
         listeners: &[Option<Listener>; 2],
     ) -> Poll<Step> {
-        match &mut self.state {
-            State::Running(future) => {
-                let mut completion = ready!(future.as_mut().poll(cx));
-                let step = if completion.reply.is_some() {
+        match mem::replace(&mut self.state, State::Finished) {
+            State::Running(mut future) => {
+                let Poll::Ready(Completion { mut report, reply }) = future.as_mut().poll(cx) else {
+                    self.state = State::Running(future);
+                    return Poll::Pending;
+                };
+                drop(future);
+                let step = if let Some(reply) = reply {
+                    self.state = State::Sending(Delivery::new(reply, report));
+                    cx.waker().wake_by_ref();
                     Step::ReplyReady
                 } else {
-                    completion.report.error.get_or_insert(RequestError::Closed);
-                    Step::Finished
+                    report.error.get_or_insert(RequestError::Closed);
+                    Step::Finished(SharedRequestReport::new(report))
                 };
-                self.state = State::QueryComplete(completion);
-                if matches!(step, Step::ReplyReady) {
-                    cx.waker().wake_by_ref();
-                }
                 Poll::Ready(step)
             }
-            State::QueryComplete(completion) => {
-                let Completion { report, reply } = completion;
-                if let Some(Reply { bytes, budget }) = reply {
-                    if let Err(error) = budget
-                        .poll_guard(cx)
-                        .and_then(|()| budget.now().map(|_| ()))
-                    {
-                        report.error = Some(error);
-                    } else if let Some(socket) = listeners[report.listener].as_ref() {
-                        // The original native deadline was rechecked after the clock sample.
-                        match ready!(socket.poll_send(cx, &self.reply_path, bytes)) {
-                            Ok(written) if written == bytes.len() => {
-                                report.sent_bytes = Some(written);
-                            }
-                            Ok(_) => {
-                                report.error = Some(RequestError::Send(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "short DNS UDP datagram send",
-                                )));
-                            }
-                            Err(error) => report.error = Some(RequestError::Send(error)),
-                        }
-                    } else {
-                        report.error = Some(RequestError::Closed);
-                    }
-                }
-                Poll::Ready(Step::Finished)
+            State::Sending(mut delivery) => {
+                let Poll::Ready(result) = delivery.poll_datagram(cx, &self.reply_route, listeners)
+                else {
+                    self.state = State::Sending(delivery);
+                    return Poll::Pending;
+                };
+                Poll::Ready(Step::Finished(delivery.finish(result)))
             }
-        }
-    }
-
-    pub(super) fn into_report(self) -> Option<RequestReport> {
-        match self.state {
-            State::QueryComplete(completion) => Some(completion.report),
-            State::Running(_) => None,
+            State::Finished => Poll::Pending,
         }
     }
 }

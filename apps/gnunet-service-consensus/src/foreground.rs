@@ -1,4 +1,4 @@
-//! Standard SERVICE lifecycle over original IPC, PILS and generic SET owners.
+//! Standard SERVICE lifecycle over original IPC and generic SET owners.
 use crate::{
     Cause, Mode,
     lifecycle::{Cleanup, Resolver},
@@ -209,8 +209,11 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
         source_clock.clone(),
     )?;
     let mut resolver = Resolver::new(resolver, cleanup.clone());
+    let key_file =
+        config.get_filename(b"PEER", b"PRIVATE_KEY", &gnunet_config::ProcessEnvironment)?;
+    let local_peer = gnunet_pils_host::identity::load_or_initialize_public_key(&key_file)?;
     let sources = Sources::new(
-        EndpointSource::live(live.clone(), b"pils", context.resolution_context()),
+        *local_peer.as_bytes(),
         EndpointSource::live(live, b"set", context.resolution_context()),
     )?;
     let mut server = Server::new(

@@ -491,12 +491,12 @@ impl Engine {
             .ok_or(Error::Deadline)?;
         self.dv_bridge.tx.transfers.reserve(self.limits.messages)?;
         let traffic = if bypass {
-            Traffic::DvFlowExempt
+            Traffic::DvFlowExempt(queue.route)
         } else {
-            Traffic::DvPayload
+            Traffic::DvPayload(queue.route)
         };
         let peer = self.peers.position(queue.peer).ok_or(Error::Stale)?;
-        let mut job = self.prepare_job(Some(queue.route), peer, input, None, traffic)?;
+        let mut job = self.prepare_job(peer, input, None, traffic)?;
         job.expires = until;
         let transfer = Transfer::new(&job, source, queue, written);
         let id = transfer.id.clone();

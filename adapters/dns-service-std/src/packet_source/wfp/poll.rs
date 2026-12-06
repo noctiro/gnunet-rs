@@ -4,6 +4,7 @@ use super::{
     Endpoint, OriginalInput, PacketExposure, Phase, SourceEvent, StopRequest, Token, Wfp, Write,
     input, record, report,
 };
+#[cfg(test)]
 use gnunet_service_runtime::framing::OwnedFrame;
 use std::{
     future::Future,
@@ -333,25 +334,18 @@ impl<'id> Wfp<'id> {
                 "WFP device repeated a live original request token",
             )));
         }
-        let frame = OwnedFrame::copy_from(query.dns);
+        let query =
+            crate::core::Query::decode(query.dns).and_then(crate::core::OwnedQuery::copy_from);
         let token = Token::new(request, index, Arc::clone(&self.owner));
         self.slots[index] = Some(Arc::clone(&token));
         let endpoint = Endpoint::new(token);
-        Poll::Ready(SourceEvent::Input(match frame {
-            Ok(frame) => {
-                let bytes = frame.len();
-                Ok(OriginalInput::checked(
-                    frame,
-                    0..bytes,
-                    input::ReplyOwner::Wfp(endpoint),
-                    received_at,
-                ))
-            }
-            Err(error) => {
-                drop(endpoint);
-                Err(error.into())
-            }
-        }))
+        Poll::Ready(SourceEvent::Input(
+            query
+                .map(|query| {
+                    OriginalInput::checked(query, input::ReplyOwner::Wfp(endpoint), received_at)
+                })
+                .map_err(input::InputRefusal::from),
+        ))
     }
 }
 
@@ -413,10 +407,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assertions check submitted reply and cancellation deadlines while native setup errors propagate"
-    )]
     fn submitted_reply_cancels_once_and_keeps_its_first_deadline() -> io::Result<()> {
         let now = Instant::now();
         let grace = Duration::from_secs(5);

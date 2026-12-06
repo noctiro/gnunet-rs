@@ -448,7 +448,7 @@
     },
     {
       "id": "resolver.service.cname.lifecycle",
-      "requirement": "Iterative safe cycle/hop policy; new target lookup starts fresh30s timer; distinguish explicit Rust resource divergence",
+      "requirement": "New CNAME target exchanges start a fresh 30 s timer; Rust bounds traversal per IPC request",
       "upstream_source": "src/service/util/gnunet-service-resolver.c:648..654,910..924",
       "group": "daemon",
       "status": "core_implemented_host_pending",
@@ -458,10 +458,12 @@
       ],
       "test_references": [
         "tests/lifecycle.rs::cname_ignores_record_owner_for_redirect_restarts_deadline_and_retires_old_generation",
-        "tests/lifecycle.rs::bounded_cname_cycle_rejects_without_partial_cache_or_result_success"
+        "tests/lifecycle.rs::cname_cycle_ends_only_its_request_and_end_queue_exhaustion_rolls_back",
+        "tests/lifecycle.rs::cname_budget_crosses_dns_exchanges_and_allows_a_direct_answer_at_zero",
+        "tests/lifecycle.rs::network_change_retries_the_original_expanded_name_after_cname"
       ],
-      "assertion": "Redirect allocates fresh lookup generation and30s deadline; explicit bounded Rust hop/cycle refusal is atomic.",
-      "remaining": "Explicit policy difference: upstream recursive unbounded behavior is not reproduced; CNAME bound is reported resource error, never fake END."
+      "assertion": "Cache and DNS redirects share one hop budget. A new target creates a fresh lookup and deadline. An upstream replacement preserves the budget.",
+      "remaining": "Rust sends END for the affected request when an alias exceeds the bound; C traversal is unbounded."
     },
     {
       "id": "resolver.service.dns.query",
@@ -524,7 +526,8 @@
       "status": "core_implemented_host_pending",
       "verification": null,
       "implementation": [
-        "owner::Resolver::dns_result",
+        "owner::Resolver::network_result",
+        "owner::State::try_publish_packet",
         "owner::State::complete_cache"
       ],
       "test_references": [
@@ -546,6 +549,7 @@
       ],
       "test_references": [
         "tests/lifecycle.rs::any_a_then_aaaa_keeps_deadline_and_defers_a_until_empty_second_response",
+        "tests/lifecycle.rs::any_authority_only_a_can_return_ipv6_under_original_request_and_deadline",
         "tests/lifecycle.rs::nonempty_aaaa_yields_newest_v6_before_old_v4_and_any_cname_waits_for_second_phase"
       ],
       "assertion": "Nonempty first A caches withoutemit, oldtoken cancellation precedes newAAAA admission, new DNSID sameLookup.",
@@ -803,7 +807,7 @@
   "status_promotion": false,
   "normal_c_or_network_executed_in_this_candidate": false,
   "source_profile_differences": [
-    "Explicit finite CNAME work bound with atomic resource refusal, rather than unbounded C recursion",
+    "Per-request CNAME hop bound with a standard empty reply on exhaustion",
     "Generational original stub association detaches evicted token, rather than aliasing a reused C RequestSocket",
     "Fallible bounded capacity and explicit capability failures never fabricate successful result"
   ]

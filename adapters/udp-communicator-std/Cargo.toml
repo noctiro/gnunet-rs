@@ -8,11 +8,11 @@ license.workspace = true
 [features]
 default = []
 transport = ["dep:gnunet-wire", "dep:gnunet-nat-burst-host", "dep:gnunet-resources", "gnunet-native/socket-io"]
-pils-client = ["dep:gnunet-pils", "dep:gnunet-pils-host", "dep:gnunet-wire", "gnunet-pils-host/client"]
+pils-identity = ["gnunet-pils/local-key", "gnunet-pils-host/local-key", "dep:gnunet-wire"]
 
 [dependencies]
 gnunet-udp-communicator-core = { workspace = true, features = ["alloc"] }
-gnunet-crypto.workspace = true
+gnunet-hash.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-types.workspace = true
 getrandom.workspace = true
@@ -29,7 +29,9 @@ gnunet-service-runtime.workspace = true
 gnunet-nat-burst-host = { workspace = true, optional = true }
 
 [dev-dependencies]
-gnunet-transport-host.workspace = true
+gnunet-pils = { workspace = true, features = ["service"] }
+gnunet-eddsa.workspace = true
+gnunet-transport-ipc-host.workspace = true
 gnunet-transport = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["macros", "time"] }
 
@@ -38,4 +40,4 @@ workspace = true
 
 [[example]]
 name = "normal_udp_peer"
-required-features = ["pils-client", "transport"]
+required-features = ["pils-identity", "transport"]

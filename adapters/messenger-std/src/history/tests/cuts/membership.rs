@@ -104,10 +104,6 @@ impl<'id> Member<'id> {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert contact custody and historical identity across native commit and restart"
-)]
 async fn contact_pressure_retires_only_unowned_contacts_after_commit()
 -> Result<(), Box<dyn std::error::Error>> {
     const OTHER_ROOM: Hash = [7; 64];
@@ -229,10 +225,6 @@ async fn contact_pressure_retires_only_unowned_contacts_after_commit()
 }
 
 #[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "check working custody, slot reuse and read permissions across native restart"
-)]
 async fn committed_membership_cuts_reuse_small_tables_and_preserve_local_reads()
 -> Result<(), Box<dyn std::error::Error>> {
     const SEED: u8 = 42;

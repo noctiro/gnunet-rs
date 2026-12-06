@@ -1,10 +1,5 @@
 //! Original application and provider socket ownership across scheduler transitions.
 
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "assert exact events and receipts from the private original sockets"
-)]
-
 use gnunet_client::gns::encode_result;
 use gnunet_identity::{KEY_LEN, KeyType, SecretKeyView};
 use gnunet_reclaim::{
@@ -408,6 +403,54 @@ fn test_key() -> [u8; KEY_LEN] {
     let mut key = [19; KEY_LEN];
     key[..4].copy_from_slice(&KeyType::Eddsa.value().to_be_bytes());
     key
+}
+
+#[test]
+fn large_and_cached_requests_share_one_live_receive_cursor() -> Result<(), Failure> {
+    runtime()?.block_on(async {
+        let sockets = Sockets::new()?;
+        let ns = namestore::Instance::new();
+        let mut gns = gns::Instance::new();
+        let mut owner = sockets.server(&ns, &mut gns, Limits::default())?;
+        let (mut store, _) = owner.during(sockets.namestore.accept()).await?;
+        let (_, mut app) = sockets.connect(&mut owner).await?;
+        let key = test_key();
+        let large = vec![0x42; 8 * 1024];
+        for (rid, value) in [(0, large.as_slice()), (1, b"small\0")] {
+            let id = Identifier::new([(rid + 1) as u8; 32]);
+            let request = Request::StoreAttribute {
+                rid,
+                expiration: RelativeTime::FOREVER,
+                key: SecretKeyView::new(&key)?,
+                attribute: Attribute::new(
+                    id,
+                    Identifier::ZERO,
+                    AttributeType::STRING,
+                    Name::new(b"receive")?,
+                    Sensitive::new(value),
+                ),
+            };
+            owner.during(send(&mut app, request)).await?;
+            let bytes = owner.during(frame(&mut store)).await?;
+            let wire::Request::Store { rid: store_rid, zone, sets, .. } =
+                wire::Request::decode(&bytes)?
+            else {
+                return Err(Fault::Malformed.into());
+            };
+            assert_eq!(zone.expose_serialized(), &key);
+            assert_eq!(sets.count(), 1);
+            let set = sets.iter().next().ok_or(Fault::Malformed)??;
+            let record = set.records.records().iter().next().ok_or(Fault::Malformed)??;
+            let attribute = Attribute::decode(record.data)?;
+            assert_eq!(attribute.id, id);
+            assert_eq!(attribute.value.expose(), value);
+            send_ns(&mut store, wire::Response::Generic { rid: store_rid, code: 0 }).await?;
+            let reply = owner.during(frame(&mut app)).await?;
+            assert!(matches!(Response::decode(&reply)?, Response::Success { rid: sent, result: 1 } if sent == rid));
+        }
+        assert_eq!(owner.server.report().requests, 2);
+        Ok(())
+    })
 }
 
 #[test]

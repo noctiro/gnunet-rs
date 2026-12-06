@@ -6,7 +6,6 @@ use crate::{
 };
 use gnunet_config::Configuration;
 use gnunet_namestore_host::{
-    backend,
     server::{self, Event, Progress, Server},
     worker::{self, Worker},
 };
@@ -48,7 +47,7 @@ struct Observations {
     socket: Option<SocketEvent>,
     source: Option<(u64, server::CloseCause)>,
     stream: Option<StreamFact>,
-    storage: Option<Arc<backend::Failure>>,
+    storage: Option<worker::Failure>,
     cleanup: Option<server::Error>,
 }
 impl fmt::Debug for Observations {
@@ -193,13 +192,13 @@ impl std::error::Error for Failed {
                     .as_ref()
                     .and_then(|report| report.worker.as_ref())
                     .and_then(|worker| worker.failure.as_ref())
-                    .map(|error| error.as_ref() as _)
+                    .map(|error| error as _)
             })
             .or_else(|| {
                 self.fallback_worker
                     .as_ref()
                     .and_then(|worker| worker.failure.as_ref())
-                    .map(|error| error.as_ref() as _)
+                    .map(|error| error as _)
             })
             .or(self.fallback_error.as_deref())
             .or(self.resolver_drain.as_deref())
@@ -380,12 +379,14 @@ pub(super) async fn run(
     )?;
     let mut resolver = Resolver::new(original_resolver, cleanup.clone());
     // Main already finished every original listener under the target identity.
-    let database = settings.database.recover()?;
-    let recovered = database.recovered_temporaries();
-    let (core, store) = database.into_parts();
-    let generation = store.generation();
+    let worker::Started {
+        core,
+        mut worker,
+        generation,
+        recovered_temporaries: recovered,
+    } = Worker::recover(settings.database).await?;
+    let format = worker.format();
     let rows = core.snapshot()?.rows().len();
-    let mut worker = Worker::start(store)?;
     let mut observations = Observations::default();
     let mut shutdown: Option<server::Shutdown> = None;
     let mut resolver_drain = None;
@@ -425,7 +426,7 @@ pub(super) async fn run(
             }
             {
                 let mut out = io::stdout().lock();
-                writeln!(out, "READY namestore wire=0.29.1 store=rust-marked-snapshot-v1 generation={generation} rows={rows} recovered-pending={recovered} disk-workers=1")?;
+                writeln!(out, "READY namestore wire=0.29.1 store={format} generation={generation} rows={rows} recovered-pending={recovered} storage-workers=1")?;
                 out.flush()?;
             }
             notify_ready.await?;

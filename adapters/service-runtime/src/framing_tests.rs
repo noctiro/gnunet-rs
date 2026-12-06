@@ -1,11 +1,8 @@
 //! Actual original-socket, token, storage and resource-boundary regressions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Physical ownership assertions accompany fallible local setup"
-)]
+use super::transmit::{DRAIN_REUSE_BYTES, IDLE_REUSE_BYTES};
 use super::*;
 use std::future::poll_fn;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroize;
 fn runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
@@ -37,6 +34,340 @@ fn frame(value: u8) -> Vec<u8> {
     vec![0, 8, 0, 99, value, value, value, value]
 }
 
+#[tokio::test]
+async fn connection_forwards_vectored_writes() -> io::Result<()> {
+    let (mut connection, mut peer) = pair().await?;
+    assert!(connection.is_write_vectored());
+    let mut parts = [io::IoSlice::new(b"head"), io::IoSlice::new(b"body")];
+    let mut pending = &mut parts[..];
+    while !pending.is_empty() {
+        let written = connection.write_vectored(pending).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        io::IoSlice::advance_slices(&mut pending, written);
+    }
+    let mut bytes = [0; 8];
+    peer.read_exact(&mut bytes).await?;
+    assert_eq!(&bytes, b"headbody");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_write_readiness_preserves_batch_and_waits_for_socket()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Wake, Waker},
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct WakeFlag {
+        woken: AtomicBool,
+        notified: tokio::sync::Notify,
+    }
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woken.store(true, Ordering::Relaxed);
+            self.notified.notify_one();
+        }
+    }
+
+    let (source, mut peer) = tokio::net::UnixStream::pair()?;
+    let connection = Connection::from_unix(source);
+    let socket = socket2::SockRef::from(&connection);
+    let filler = [0; 4096];
+    socket.set_send_buffer_size(filler.len())?;
+    poll_fn(|cx| connection.poll_write_ready(cx)).await?;
+    let mut filled = 0;
+    // Fill the original socket without clearing Tokio's cached readiness.
+    loop {
+        match socket.send(&filler) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            result => {
+                let bytes = result?;
+                assert_ne!(bytes, 0);
+                filled += bytes;
+            }
+        }
+        assert!((1..=filler.len() * 64).contains(&filled));
+    }
+    assert_ne!(filled, 0);
+
+    let mut framed = Framed::new(connection, limits(Accounting::Retained, 16, 16, 2))?;
+    framed.enqueue_copy(&frame(1), (), Class::Ordinary)?;
+    framed.enqueue_copy(&frame(2), (), Class::Ordinary)?;
+    let flag = Arc::new(WakeFlag::default());
+    let waker = Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(framed.poll_write_untracked_batch(&mut cx).is_pending());
+    assert!(!flag.woken.load(Ordering::Relaxed));
+    assert_eq!(framed.queued_frames(), 2);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        peer.read_exact(&mut vec![0; filled]).await?;
+        flag.notified.notified().await;
+        let mut output = Vec::new();
+        while framed.queued_frames() > 0 {
+            let progress = poll_fn(|cx| framed.poll_write_untracked_batch(cx)).await?;
+            let start = output.len();
+            output.resize(start + progress.bytes, 0);
+            peer.read_exact(&mut output[start..]).await?;
+        }
+        assert_eq!(output, [frame(1), frame(2)].concat());
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    Ok(())
+}
+
+#[test]
+fn staged_frames_compact_oversized_storage_and_preserve_refused_owners()
+-> Result<(), Box<dyn std::error::Error>> {
+    const OVERSIZE: usize = 128;
+    let bytes = frame(0x73);
+    let mut config = limits(Accounting::Retained, 8, 3 * bytes.len(), 4);
+    config.frame_bytes = 32;
+    let (send, receive) = config.checked(config.frame_bytes)?;
+    let mut staged = StagedFrames::new(send, receive);
+    let mut queue = staged.send_queue();
+    for origin in [1, 2, 3] {
+        queue.enqueue_copy(&bytes, origin, Class::Ordinary)?;
+    }
+
+    let oversized = || {
+        let mut storage = Vec::with_capacity(OVERSIZE);
+        storage.extend_from_slice(&bytes);
+        OwnedFrame::new(storage)
+    };
+    let owned = oversized();
+    let ptr = owned.as_ptr();
+    let allocation = owned.retained_bytes();
+    let Err(rejected) = queue.enqueue_owned(owned, 4, Class::Ordinary) else {
+        return Err("owned admission bypassed wire credit".into());
+    };
+    let (owned, owned_origin) = rejected.value;
+    assert_eq!(rejected.reason, Error::WouldBlock);
+    assert_eq!(owned_origin, 4);
+    assert_eq!(owned.as_ptr(), ptr);
+    assert_eq!(owned.retained_bytes(), allocation);
+    assert_eq!(owned.bytes(), bytes);
+
+    let shared = SharedFrame::try_new(oversized()).map_err(|r| r.reason)?;
+    let storage = FrameStorage::Shared(shared.clone());
+    let Err(rejected) = queue.enqueue_frame(storage, 5, Class::Ordinary) else {
+        return Err("shared admission bypassed wire credit".into());
+    };
+    let (storage, shared_origin) = rejected.value;
+    assert_eq!(rejected.reason, Error::WouldBlock);
+    assert_eq!(shared_origin, 5);
+    assert!(matches!(&storage, FrameStorage::Shared(frame) if frame.ptr_eq(&shared)));
+
+    let mut source = vec![0; OVERSIZE];
+    let (prefix, suffix) = bytes.split_at(HEADER_LEN);
+    let start = source.len() - suffix.len();
+    source[start..].copy_from_slice(suffix);
+    let shared = SharedFrame::try_new(OwnedFrame::new(source)).map_err(|r| r.reason)?;
+    let tail = shared.tail(start).ok_or("missing shared suffix")?;
+    let ptr = tail.bytes().as_ptr();
+    let allocation = tail.retained_bytes();
+    let parts = PrefixedFrame::copy_prefix(prefix, tail)?;
+    let Err(rejected) = queue.enqueue_parts(parts, 6, Class::Ordinary) else {
+        return Err("prepared parts bypassed wire credit".into());
+    };
+    let (parts, parts_origin) = rejected.value;
+    assert_eq!(rejected.reason, Error::WouldBlock);
+    assert_eq!(parts_origin, 6);
+    assert_eq!(parts.slices()[1].as_ptr(), ptr);
+    assert_eq!(parts.retained_bytes(), prefix.len() + allocation);
+    assert_eq!(parts.slices()[1], suffix);
+
+    assert_eq!(queue.remove_unwritten_by_origin(|_| true, |_, _| {}), 3);
+    queue
+        .enqueue_owned(owned, owned_origin, Class::Ordinary)
+        .map_err(|r| r.reason)?;
+    queue
+        .enqueue_frame(storage, shared_origin, Class::Ordinary)
+        .map_err(|r| r.reason)?;
+    queue
+        .enqueue_parts(parts, parts_origin, Class::Ordinary)
+        .map_err(|r| r.reason)?;
+    assert!(queue.transmit().body_storage().0 <= config.ordinary.bytes + config.frame_bytes);
+    let mut removed = Vec::new();
+    assert_eq!(
+        queue.remove_unwritten(
+            |_, visible| visible == bytes,
+            |origin, len| removed.push((origin, len)),
+        ),
+        3
+    );
+    assert_eq!(
+        removed,
+        [(4, bytes.len()), (5, bytes.len()), (6, bytes.len())]
+    );
+    let oversized_split = [
+        0, 20, 0, 99, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    ];
+    let (prefix, suffix) = oversized_split.split_at(HEADER_LEN);
+    let mut backing = Vec::with_capacity(OVERSIZE);
+    backing.extend_from_slice(suffix);
+    let prefix = OwnedFrame::copy_from(prefix)?;
+    queue
+        .enqueue_owned_parts(prefix, OwnedFrame::new(backing).into(), 7, Class::Ordinary)
+        .map_err(|r| r.reason)?;
+    assert_eq!(queue.transmit().body_storage(), (oversized_split.len(), 0));
+    assert_eq!(
+        queue.transmit().queued_parts().next(),
+        Some((oversized_split.as_slice(), &[][..]))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn owned_parts_keep_both_allocations_through_refusal_and_partial_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (connection, mut peer) = pair().await?;
+    let expected = [0, 13, 0, 99, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let (prefix, payload) = expected.split_at(6);
+    let prefix = OwnedFrame::copy_from(prefix)?;
+    let mut backing = Vec::with_capacity(16);
+    backing.extend_from_slice(payload);
+    let payload = OwnedFrame::new(backing);
+    let pointers = (prefix.as_ptr(), payload.as_ptr());
+    let retained = prefix.retained_bytes() + payload.retained_bytes();
+    let mut io = Framed::new(
+        connection,
+        limits(Accounting::Retained, 4, expected.len(), 1),
+    )?;
+    io.enqueue_copy(&frame(1), 1, Class::Ordinary)?;
+    let Err(rejected) =
+        io.send_queue()
+            .enqueue_owned_parts(prefix, payload.into(), 2, Class::Ordinary)
+    else {
+        return Err("owned parts bypassed wire credit".into());
+    };
+    let ((prefix, payload), origin) = rejected.value;
+    assert_eq!(rejected.reason, Error::WouldBlock);
+    assert_eq!(origin, 2);
+    assert_eq!((prefix.as_ptr(), payload.as_ptr()), pointers);
+    assert_eq!(
+        io.send_queue()
+            .remove_unwritten_by_origin(|_| true, |_, _| {}),
+        1
+    );
+
+    io.send_queue()
+        .enqueue_owned_parts(prefix, payload, origin, Class::Ordinary)
+        .map_err(|r| r.reason)?;
+    let (first, second) = io.tx.queued_parts().next().ok_or("missing split frame")?;
+    assert_eq!((first.as_ptr(), second.as_ptr()), pointers);
+    assert_eq!(io.tx.body_storage(), (retained, retained - expected.len()));
+    for (bytes, complete) in [(4, false), (4, false), (4, false), (1, true)] {
+        assert_eq!(
+            poll_fn(|cx| io.poll_write(cx)).await?,
+            WriteProgress {
+                origin,
+                bytes,
+                complete
+            }
+        );
+    }
+    assert_eq!(io.tx.body_storage(), (0, 0));
+    let mut wire = [0; 13];
+    peer.read_exact(&mut wire).await?;
+    assert_eq!(wire, expected);
+    Ok(())
+}
+
+#[test]
+fn borrowed_prefix_and_shared_parts_compact_an_oversized_tail()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bytes = frame(0x74);
+    let mut config = limits(Accounting::Retained, 8, 16, 2);
+    config.frame_bytes = 32;
+    let (send, receive) = config.checked(config.frame_bytes)?;
+    let mut staged = StagedFrames::new(send, receive);
+    let (prefix, suffix) = bytes.split_at(HEADER_LEN);
+    let start = config.frame_bytes + 1;
+    let mut backing = vec![0; start + suffix.len()];
+    backing[start..].copy_from_slice(suffix);
+    let shared = SharedFrame::try_new(OwnedFrame::new(backing)).map_err(|r| r.reason)?;
+    let tail = shared.tail(start).ok_or("missing shared suffix")?;
+    let shared_prefix =
+        SharedFrame::try_new(OwnedFrame::copy_from(prefix)?).map_err(|r| r.reason)?;
+    let mut queue = staged.send_queue();
+    queue.enqueue_prefixed(prefix, tail.clone(), 1, Class::Ordinary)?;
+    queue.enqueue_shared_parts(&shared_prefix, tail.clone(), 2, Class::Ordinary)?;
+    assert_eq!(tail.bytes(), suffix);
+    assert!(queue.transmit().body_storage().0 <= config.ordinary.bytes + config.frame_bytes);
+
+    let mut removed = Vec::new();
+    assert_eq!(
+        queue.remove_unwritten(
+            |_, visible| visible == bytes,
+            |origin, len| removed.push((origin, len)),
+        ),
+        2
+    );
+    assert_eq!(removed, [(1, bytes.len()), (2, bytes.len())]);
+    assert_eq!(staged.queued_frames(), 0);
+    Ok(())
+}
+
+#[test]
+fn outgoing_frames_can_exceed_the_receive_limit() -> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(async {
+        let (connection, mut peer) = pair().await?;
+        let original = frame(0x73);
+        let mut io = Framed::with_receive_limit(
+            connection,
+            limits(Accounting::Retained, original.len(), original.len(), 1),
+            HEADER_LEN,
+            ReceiveStorage::Reuse,
+        )?;
+        assert_eq!(io.storage_commitment_bytes()?, HEADER_LEN);
+        io.enqueue_owned(OwnedFrame::copy_from(&original)?, (), Class::Ordinary)
+            .map_err(|rejected| rejected.reason)?;
+        while !poll_fn(|cx| io.poll_write(cx)).await?.complete {}
+        let mut delivered = [0; 8];
+        peer.read_exact(&mut delivered).await?;
+        assert_eq!(delivered.as_slice(), original);
+
+        // Reject the declared incoming size on the header alone.
+        let before = io.retained_storage_bytes()?;
+        peer.write_all(&original[..HEADER_LEN]).await?;
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), rx(&mut io))
+            .await?
+            .err()
+            .ok_or("oversized frame was accepted")?;
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(io.retained_storage_bytes()?, before);
+
+        // The limit is part of the owner configuration even after its reader
+        // closes. Replacement must not use the larger outgoing frame limit.
+        io.retire();
+        let (connection, mut peer) = pair().await?;
+        let mut rebound = io.retire_for_replacement().bind(connection);
+        assert_eq!(rebound.storage_commitment_bytes()?, HEADER_LEN);
+        peer.write_all(&original[..HEADER_LEN]).await?;
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), rx(&mut rebound))
+            .await?
+            .err()
+            .ok_or("replacement widened the receive limit")?;
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        Ok(())
+    })
+}
+
 #[test]
 fn prefixed_output_preserves_wire_order_and_only_cancels_unwritten_origins()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -54,11 +385,24 @@ fn prefixed_output_preserves_wire_order_and_only_cancels_unwritten_origins()
         let mut invalid = prefix;
         invalid[1] += 1;
         assert_eq!(
+            io.enqueue_copy(&invalid, 3, Class::Ordinary),
+            Err(Error::Truncated)
+        );
+        let malformed = OwnedFrame::copy_from(&invalid)?;
+        let original = malformed.as_ptr();
+        let Err(rejected) = io.enqueue_owned(malformed, 3, Class::Ordinary) else {
+            return Err("malformed frame was admitted".into());
+        };
+        assert_eq!(rejected.reason, Error::Truncated);
+        assert_eq!(rejected.value.0.as_ptr(), original);
+        assert_eq!(rejected.value.1, 3);
+        assert_eq!(
             io.send_queue()
                 .enqueue_prefixed(&invalid, suffix.clone(), 3, Class::Ordinary),
             Err(Error::Truncated)
         );
         assert_eq!(io.charged_bytes(), 0);
+        assert_eq!(io.retained_storage_bytes()?, 0);
 
         let shared_prefix = SharedFrame::try_new(OwnedFrame::copy_from(&prefix)?)
             .map_err(|rejected| rejected.reason)?;
@@ -70,8 +414,7 @@ fn prefixed_output_preserves_wire_order_and_only_cancels_unwritten_origins()
                 Class::Ordinary,
             )?;
         }
-        for out in &io.tx.output {
-            let (queued_prefix, queued_suffix) = out.frame.window(&io.tx.short, 0, usize::MAX);
+        for (queued_prefix, queued_suffix) in io.tx.queued_parts() {
             assert_eq!(queued_prefix.as_ptr(), shared_prefix.bytes().as_ptr());
             assert_eq!(queued_suffix.as_ptr(), suffix.bytes().as_ptr());
         }
@@ -121,6 +464,78 @@ fn prefixed_output_preserves_wire_order_and_only_cancels_unwritten_origins()
         assert_eq!(&wire[prefix.len()..], suffix.bytes());
         Ok(())
     })
+}
+
+#[tokio::test]
+async fn copied_short_prefix_reuses_cancelled_storage_and_preserves_the_shared_suffix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (connection, mut peer) = pair().await?;
+    let mut io = Framed::new(connection, limits(Accounting::Retained, 10, 48, 2))?;
+    let prefix = [0, 24, 0, 99, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let source = SharedFrame::try_new(OwnedFrame::copy_from(&[
+        0xa5, 0xff, 0x13, 0x27, 0x63, 0x17, 1, 2, 3, 4, 5, 6, 7, 8,
+    ])?)
+    .map_err(|rejected| rejected.reason)?;
+    let suffix = source.tail(6).ok_or("missing shared suffix")?;
+    let charge = suffix.retained_bytes();
+    let spare = charge - suffix.bytes().len();
+    for origin in [1, 2] {
+        io.send_queue()
+            .enqueue_prefixed(&prefix, suffix.clone(), origin, Class::Ordinary)?;
+    }
+    assert_eq!(io.tx.body_storage().0, 2 * charge);
+    assert_eq!(io.tx.body_storage().1, 2 * spare);
+    let (queued_prefix, queued_suffix) = io
+        .tx
+        .queued_parts()
+        .next_back()
+        .ok_or("missing second frame")?;
+    assert_eq!(queued_prefix, prefix);
+    assert_eq!(queued_suffix.as_ptr(), suffix.bytes().as_ptr());
+    let cancelled_storage = queued_prefix.as_ptr();
+
+    assert_eq!(
+        poll_fn(|cx| io.poll_write(cx)).await?,
+        WriteProgress {
+            origin: 1,
+            bytes: 10,
+            complete: false,
+        },
+    );
+    let mut removed = None;
+    assert_eq!(
+        io.send_queue()
+            .remove_unwritten_by_origin(|_| true, |origin, n| removed = Some((origin, n))),
+        1,
+    );
+    assert_eq!(removed, Some((2, 24)));
+    assert_eq!(io.tx.body_storage().0, charge);
+    assert_eq!(io.tx.body_storage().1, spare);
+
+    let mut replacement = prefix;
+    replacement[15] = 0x21;
+    io.send_queue()
+        .enqueue_prefixed(&replacement, suffix.clone(), 3, Class::Ordinary)?;
+    let (queued_prefix, queued_suffix) = io
+        .tx
+        .queued_parts()
+        .next_back()
+        .ok_or("missing replacement frame")?;
+    assert_eq!(queued_prefix.as_ptr(), cancelled_storage);
+    assert_eq!(queued_suffix.as_ptr(), suffix.bytes().as_ptr());
+
+    while io.queued_frames() != 0 {
+        poll_fn(|cx| io.poll_write(cx)).await?;
+    }
+    let mut wire = [0; 48];
+    peer.read_exact(&mut wire).await?;
+    assert_eq!(&wire[..16], prefix.as_slice());
+    assert_eq!(&wire[16..24], suffix.bytes());
+    assert_eq!(&wire[24..40], replacement.as_slice());
+    assert_eq!(&wire[40..], suffix.bytes());
+    assert_eq!(io.tx.body_storage().0, 0);
+    assert_eq!(io.tx.body_storage().1, 0);
+    Ok(())
 }
 
 #[test]
@@ -339,7 +754,7 @@ fn exact_wire_accounting_and_extra_budget_never_replace_original_admission()
         }
         let (connection, _peer) = pair().await?;
         let mut io = Framed::new(connection, limits(Accounting::Retained, 8, 8, 1))?;
-        let entry_bytes = std::mem::size_of::<Out<u8>>();
+        let entry_bytes = FrameTx::<u8>::entry_size();
         io.reserve(8, Class::Ordinary)?;
         assert_eq!(io.retained_storage_bytes()?, entry_bytes);
         assert_eq!(io.queued_frames(), 0);
@@ -350,6 +765,19 @@ fn exact_wire_accounting_and_extra_budget_never_replace_original_admission()
         })?;
         assert!(!io.capacity(4, Class::Ordinary));
         assert!(io.capacity(4, Class::Reserved));
+        for invalid in [
+            Budget {
+                frames: usize::MAX,
+                bytes: 4,
+            },
+            Budget {
+                frames: 0,
+                bytes: usize::MAX - 8,
+            },
+        ] {
+            assert_eq!(io.set_reserved(invalid), Err(Error::Capacity));
+            assert!(io.capacity(4, Class::Reserved));
+        }
         let before = io.retained_storage_bytes()?;
         io.reserve(4, Class::Reserved)?;
         assert_eq!(io.retained_storage_bytes()?, before + entry_bytes);
@@ -361,6 +789,87 @@ fn exact_wire_accounting_and_extra_budget_never_replace_original_admission()
         Ok(())
     })
 }
+
+#[test]
+fn partially_written_ordinary_body_compacts_followers_and_leaves_reserved_wire_credit()
+-> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(async {
+        let (connection, mut peer) = pair().await?;
+        let head = frame(0x83);
+        let control = frame(0x85);
+        let next = [0, 4, 0, 100];
+        let mut backing = Vec::with_capacity(head.len() + 128);
+        backing.extend_from_slice(&head);
+        let held = OwnedFrame::new(backing);
+        let held_capacity = held.retained_bytes();
+        let mut config = limits(Accounting::Remaining, 4, head.len(), 2);
+        config.frame_bytes = held_capacity - held.len();
+        config.reserved = Budget {
+            frames: 1,
+            bytes: control.len(),
+        };
+        let mut io = Framed::new(connection, config)?;
+        io.enqueue_owned(held, 1u8, Class::Ordinary)
+            .map_err(|r| r.reason)?;
+        assert_eq!(
+            poll_fn(|cx| io.poll_write(cx)).await?,
+            WriteProgress {
+                origin: 1,
+                bytes: 4,
+                complete: false,
+            }
+        );
+        assert!(io.capacity(next.len(), Class::Ordinary));
+        let with_spare = || {
+            let mut backing = Vec::with_capacity(next.len() + 1);
+            backing.extend_from_slice(&next);
+            OwnedFrame::new(backing)
+        };
+        io.enqueue_owned(with_spare(), 2, Class::Ordinary)
+            .map_err(|r| r.reason)?;
+        assert!(io.tx.body_storage().0 <= held_capacity + next.len());
+        assert_eq!(io.tx.body_storage().1, config.frame_bytes);
+        assert!(!io.capacity(control.len(), Class::Ordinary));
+        io.enqueue_owned(OwnedFrame::copy_from(&control)?, 3, Class::Reserved)
+            .map_err(|r| r.reason)?;
+        assert_eq!(io.front_origin(), Some(1));
+        let before = io.retained_storage_bytes()?;
+        assert_eq!(
+            poll_fn(|cx| io.poll_write(cx)).await?,
+            WriteProgress {
+                origin: 1,
+                bytes: 4,
+                complete: true
+            }
+        );
+        assert_eq!(before - io.retained_storage_bytes()?, held_capacity);
+        assert_eq!(io.tx.body_storage().1, 0);
+        for (origin, complete) in [(2, true), (3, false), (3, true)] {
+            assert_eq!(
+                poll_fn(|cx| io.poll_write(cx)).await?,
+                WriteProgress {
+                    origin,
+                    bytes: 4,
+                    complete,
+                }
+            );
+        }
+        let mut received = [0; 20];
+        peer.read_exact(&mut received).await?;
+        let (received_head, rest) = received.split_at(head.len());
+        let (received_next, received_control) = rest.split_at(next.len());
+        assert_eq!(received_head, head);
+        assert_eq!(received_control, control);
+        assert_eq!(received_next, next);
+        let follower = with_spare();
+        let spare = follower.retained_bytes() - follower.len();
+        io.enqueue_owned(follower, 4, Class::Ordinary)
+            .map_err(|r| r.reason)?;
+        assert_eq!(io.tx.body_storage().1, spare);
+        Ok(())
+    })
+}
+
 #[test]
 fn actual_partial_rx_wait_ready_borrow_and_mutable_secret_erasure_preserve_the_next_frame()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -433,7 +942,13 @@ fn widening_and_reusing_short_storage_preserves_a_started_shared_frame()
             }
         );
 
-        assert_eq!(io.remove_unwritten(|id, _| id == 9, |_, _| {}), 1);
+        assert!(io.queued_origins().copied().eq([1, 9]));
+        assert_eq!(
+            io.send_queue()
+                .remove_unwritten_by_origin(|id| id == 1 || id == 9, |_, _| {}),
+            1
+        );
+        assert!(io.queued_origins().copied().eq([1]));
         let (prefix, suffix) = wider.split_at(5);
         let parts = FrameParts::new(prefix, suffix)?;
         io.send_queue()
@@ -454,6 +969,7 @@ fn widening_and_reusing_short_storage_preserves_a_started_shared_frame()
             }
         }
         assert_eq!(io.queued_frames(), 0);
+        assert!(io.queued_origins().next().is_none());
         io.retire();
         let mut actual = Vec::new();
         peer.read_to_end(&mut actual).await?;
@@ -470,12 +986,9 @@ fn rejected_or_unwinding_short_encoders_leave_zeroed_space_for_the_next_frame() 
 
     const LEN: usize = 12;
     const WIRE: [u8; LEN] = [0, 12, 0, 99, 1, 2, 3, 4, 5, 6, 7, 8];
-    let mut tx = FrameTx::default();
-    let limits = limits(Accounting::Retained, LEN, LEN, 1);
-    let mut queue = SendQueue {
-        tx: &mut tx,
-        limits: &limits,
-    };
+    let (limits, _) = limits(Accounting::Retained, LEN, LEN, 1).checked(LEN)?;
+    let mut tx = FrameTx::new(limits);
+    let mut queue = tx.send_queue();
     assert_eq!(
         queue.enqueue_encoded(LEN, 1, Class::Ordinary, |out| {
             out.fill(0xa5);
@@ -483,8 +996,8 @@ fn rejected_or_unwinding_short_encoders_leave_zeroed_space_for_the_next_frame() 
         }),
         Err(Error::Conflict)
     );
-    assert_eq!(queue.tx.short.retained_bytes(), LEN);
-    assert!(queue.tx.output.is_empty());
+    assert_eq!(queue.transmit().short_storage(), LEN);
+    assert_eq!(queue.transmit().queued_frames(), 0);
 
     let interrupted = catch_unwind(AssertUnwindSafe(|| {
         queue.enqueue_encoded(LEN, 2, Class::Ordinary, |out| {
@@ -497,8 +1010,23 @@ fn rejected_or_unwinding_short_encoders_leave_zeroed_space_for_the_next_frame() 
         interrupted,
         Err(payload) if payload.downcast_ref::<&str>() == Some(&"encoder interrupted")
     ));
-    assert!(queue.tx.output.is_empty());
-    assert_eq!(queue.tx.retained, 0);
+    assert_eq!(queue.transmit().queued_frames(), 0);
+    assert_eq!(queue.transmit().charged_bytes(), 0);
+
+    assert_eq!(
+        queue.enqueue_encoded_with_origin(
+            LEN,
+            Class::Ordinary,
+            |out| {
+                out.copy_from_slice(&WIRE);
+                Ok(LEN)
+            },
+            || Err(Error::Overflow),
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(queue.transmit().charged_bytes(), 0);
+    assert_eq!(queue.transmit().queued_frames(), 0);
 
     queue.enqueue_encoded(LEN, 3, Class::Ordinary, |out| {
         assert_eq!(out, &[0; LEN]);
@@ -512,7 +1040,68 @@ fn rejected_or_unwinding_short_encoders_leave_zeroed_space_for_the_next_frame() 
         ),
         1
     );
-    assert_eq!(queue.tx.retained, 0);
+    assert_eq!(queue.transmit().charged_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn heap_encoder_runs_after_admission_and_writes_into_the_queued_allocation() -> Result<(), Error> {
+    const LEN: usize = 64;
+    let (limits, _) = limits(Accounting::Retained, LEN, LEN, 1).checked(LEN)?;
+    let mut tx = FrameTx::new(limits);
+    let mut queue = tx.send_queue();
+    let mut wire = [0x5a; LEN];
+    wire[..4].copy_from_slice(&[0, 64, 0, 99]);
+    let mut origin_calls = 0;
+    assert!(
+        queue
+            .enqueue_encoded_with_origin(
+                LEN,
+                Class::Ordinary,
+                |_| Ok(LEN), // A zeroed message header is invalid.
+                || {
+                    origin_calls += 1;
+                    Ok(1)
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(origin_calls, 0);
+    let mut allocation = None;
+    let origin = queue.enqueue_encoded_with_origin(
+        LEN,
+        Class::Ordinary,
+        |out| {
+            allocation = Some(out.as_ptr());
+            out.copy_from_slice(&wire);
+            Ok(LEN)
+        },
+        || {
+            origin_calls += 1;
+            Ok(1)
+        },
+    )?;
+    assert_eq!(origin, 1);
+    assert_eq!(
+        queue.enqueue_encoded_with_origin(
+            LEN,
+            Class::Ordinary,
+            |_| Err(Error::Conflict),
+            || {
+                origin_calls += 1;
+                Ok(2)
+            }
+        ),
+        Err(Error::WouldBlock)
+    );
+    assert_eq!(origin_calls, 1);
+    assert_eq!(
+        queue.remove_unwritten(
+            |id, bytes| id == 1 && bytes == wire && allocation == Some(bytes.as_ptr()),
+            |id, len| assert_eq!((id, len), (1, LEN)),
+        ),
+        1
+    );
     Ok(())
 }
 
@@ -584,6 +1173,7 @@ fn read_ahead_preserves_held_frames_and_delivers_successors_before_terminal_inpu
                 }
             }
             assert!(io.frame().is_none());
+            assert_eq!(io.retained_storage_bytes()?, 0);
         }
         Ok(())
     })
@@ -718,10 +1308,9 @@ fn retaining_input_keeps_original_on_refusal_and_charges_hidden_headroom()
         let mut io = Framed::<()>::with_receive_storage(
             connection,
             limits(Accounting::Retained, 65535, 32, 4),
-            ReceiveStorage::TransferSelected(&[ReceiveLayout {
-                message_type: DATASTORE_DATA,
-                headroom: HEADROOM,
-            }]),
+            const {
+                ReceiveStorage::TransferSelected(&[ReceiveLayout::large(DATASTORE_DATA, HEADROOM)])
+            },
         )?;
         let mut wire = vec![0x56; usize::from(SIZE)];
         wire[..2].copy_from_slice(&SIZE.to_be_bytes());
@@ -733,35 +1322,107 @@ fn retaining_input_keeps_original_on_refusal_and_charges_hidden_headroom()
         let capacity = wire.len() + HEADROOM;
         assert_eq!(io.retained_storage_bytes()?, capacity);
         assert!(matches!(
-            io.try_retain_frame(wire.len() - 1, |_| Err::<(), _>(Error::Conflict)),
+            io.try_retain_frame(wire.len() - 1, |_, _| Err::<(), _>(Error::Conflict)),
             Err(Error::Capacity)
         ));
         assert!(matches!(
-            io.try_retain_frame(capacity, |bytes| {
+            io.try_retain_frame(capacity, |bytes, retained| {
                 assert_eq!(bytes, wire);
+                assert_eq!(retained, capacity);
                 Err::<(), _>(Error::Conflict)
             }),
             Err(Error::Conflict)
         ));
         assert_eq!(io.frame().ok_or(Error::NotReady)?.as_ptr(), pointer);
         assert_eq!(io.frame(), Some(wire.as_slice()));
-        let (original, ()) = io
-            .try_retain_frame(capacity, |_| Ok(()))?
+        let (original, retained) = io
+            .try_retain_frame(capacity, |_, retained| Ok(retained))?
             .ok_or(Error::NotReady)?;
         assert_eq!(original.as_ptr(), pointer);
         assert_eq!(original.retained_bytes(), capacity);
+        assert_eq!(original.retained_bytes(), retained);
         assert_eq!(io.retained_storage_bytes()?, 0);
 
         let (sent, received) = tokio::join!(peer.write_all(&wire), rx(&mut io));
         sent?;
         received?;
         let pointer = io.frame().ok_or(Error::NotReady)?.as_ptr();
-        let (copy, ()) = io
-            .try_retain_frame(wire.len(), |_| Ok(()))?
+        let (copy, retained) = io
+            .try_retain_frame(wire.len(), |_, retained| Ok(retained))?
             .ok_or(Error::NotReady)?;
         assert_ne!(copy.as_ptr(), pointer);
         assert_eq!(copy.retained_bytes(), wire.len());
+        assert_eq!(copy.retained_bytes(), retained);
         assert_eq!(copy.bytes(), original.bytes());
+        assert_eq!(io.read_progress_bytes(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn bounded_transfer_selects_only_matching_bodies_within_the_wire_extent()
+-> Result<(), Box<dyn std::error::Error>> {
+    use gnunet_wire::official::message_type::{DATASTORE_DATA, DATASTORE_GET};
+
+    runtime()?.block_on(async {
+        const HEADROOM: usize = 8;
+        const MAX_SELECTED: usize = 28;
+        let (connection, mut peer) = pair().await?;
+        let mut io = Framed::<()>::with_receive_storage(
+            connection,
+            limits(Accounting::Retained, 64, 32, 4),
+            const {
+                ReceiveStorage::TransferSelected(&[ReceiveLayout::bounded(
+                    DATASTORE_DATA,
+                    HEADROOM,
+                    MAX_SELECTED,
+                )])
+            },
+        )?;
+
+        let mut wire = [0x62; MAX_SELECTED + 1];
+        wire[2..4].copy_from_slice(&DATASTORE_DATA.value().to_be_bytes());
+        for size in [HEADER_LEN, MAX_SELECTED, wire.len()] {
+            wire[..2].copy_from_slice(&(size as u16).to_be_bytes());
+            peer.write_all(&wire[..size]).await?;
+            rx(&mut io).await?;
+            let pointer = io.frame().ok_or(Error::NotReady)?.as_ptr();
+            if size == MAX_SELECTED {
+                assert_eq!(io.retained_storage_bytes()?, size + HEADROOM);
+                assert!(io.take_large_frame().is_none());
+                assert!(matches!(
+                    io.try_retain_frame(size + HEADROOM, |_, _| Err::<(), _>(Error::Conflict)),
+                    Err(Error::Conflict)
+                ));
+                assert_eq!(io.frame().ok_or(Error::NotReady)?.as_ptr(), pointer);
+            }
+            let budget = if size == MAX_SELECTED {
+                size + HEADROOM
+            } else {
+                // A cached body may also move, but only if its entire
+                // allocation fits the requested budget.
+                size
+            };
+            let original = io.try_take_frame(budget)?.ok_or(Error::NotReady)?;
+            assert_eq!(original.bytes(), &wire[..size]);
+            if size == MAX_SELECTED {
+                assert_eq!(original.as_ptr(), pointer);
+                assert_eq!(original.retained_bytes(), size + HEADROOM);
+                assert_eq!(io.retained_storage_bytes()?, 0);
+            } else {
+                assert_ne!(original.as_ptr(), pointer);
+                assert_eq!(original.retained_bytes(), size);
+            }
+        }
+
+        wire[..2].copy_from_slice(&(MAX_SELECTED as u16).to_be_bytes());
+        wire[2..4].copy_from_slice(&DATASTORE_GET.value().to_be_bytes());
+        peer.write_all(&wire[..MAX_SELECTED]).await?;
+        rx(&mut io).await?;
+        let pointer = io.frame().ok_or(Error::NotReady)?.as_ptr();
+        let cached = io.try_take_frame(MAX_SELECTED)?.ok_or(Error::NotReady)?;
+        assert_ne!(cached.as_ptr(), pointer);
+        assert_eq!(cached.bytes(), &wire[..MAX_SELECTED]);
         assert_eq!(io.read_progress_bytes(), 0);
         Ok(())
     })
@@ -836,6 +1497,48 @@ fn receive_storage_is_lazy_and_reclaims_a_large_burst_when_idle()
 }
 
 #[test]
+fn bounded_reader_charges_only_body_growth_and_can_fit_an_exact_frame()
+-> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(async {
+        let (connection, mut peer) = pair().await?;
+        let mut input = FrameReader::new(connection, 64, 8)?;
+        let mut growth_checks = 0;
+        let small = [0, 9, 0, 99, 1, 2, 3, 4, 5];
+        for _ in 0..2 {
+            peer.write_all(&small).await?;
+            loop {
+                let step = poll_fn(|cx| {
+                    input.poll_read_bounded(cx, || {
+                        growth_checks += 1;
+                        Ok::<_, FrameReadError>(small.len())
+                    })
+                })
+                .await?;
+                match step {
+                    ReadStep::Progress { complete: true, .. } => break,
+                    ReadStep::Progress { .. } => {}
+                    ReadStep::Eof => return Err("unexpected EOF".into()),
+                }
+            }
+            assert_eq!(input.frame(), Some(small.as_slice()));
+            assert_eq!(input.retained_bytes(), small.len());
+            assert!(input.release());
+        }
+        assert_eq!(growth_checks, 1);
+
+        peer.write_all(&[0, 10, 0, 99]).await?;
+        let rejected =
+            poll_fn(|cx| input.poll_read_bounded(cx, || Ok::<_, FrameReadError>(small.len())))
+                .await;
+        assert!(matches!(rejected, Err(FrameReadError::Allocation)));
+        assert_eq!(input.used(), HEADER_LEN);
+        assert_eq!(input.retained_bytes(), 0);
+        assert!(input.frame().is_none());
+        Ok(())
+    })
+}
+
+#[test]
 fn cached_frame_transfer_preserves_the_allocation_and_excludes_previous_bytes()
 -> Result<(), Box<dyn std::error::Error>> {
     runtime()?.block_on(async {
@@ -854,7 +1557,7 @@ fn cached_frame_transfer_preserves_the_allocation_and_excludes_previous_bytes()
         let taken = io
             .rx
             .as_mut()
-            .and_then(|rx| rx.reader.take_cached_frame())
+            .and_then(|rx| rx.reader.take_cached_frame(MAX_MESSAGE_SIZE))
             .ok_or(Error::NotReady)?;
         assert_eq!(taken.as_ptr(), allocation);
         assert_eq!(taken.bytes(), small);
@@ -990,6 +1693,74 @@ fn real_clean_eof_and_partial_truncation_never_create_a_complete_frame()
 }
 
 #[test]
+fn truncated_body_releases_receive_allocations_while_original_write_drains()
+-> Result<(), Box<dyn std::error::Error>> {
+    async fn exercise() -> Result<(), Box<dyn std::error::Error>> {
+        const DECLARED: u16 = 32 * 1024;
+        let (connection, mut peer) = pair().await?;
+        let mut framed = Framed::with_receive_storage(
+            connection,
+            limits(Accounting::Retained, usize::from(DECLARED), 32, 2),
+            ReceiveStorage::TransferLarge,
+        )?;
+        let outgoing = frame(0xb0);
+        framed.enqueue_copy(&outgoing, 21, Class::Ordinary)?;
+        let tx_bytes = framed.retained_storage_bytes()?;
+
+        let previous = frame(0x38);
+        peer.write_all(&previous).await?;
+        rx(&mut framed).await?;
+        assert!(framed.release_frame());
+        let [high, low] = DECLARED.to_be_bytes();
+        let partial = [high, low, 0, 99, 0xa1, 0xa2];
+        peer.write_all(&partial).await?;
+        peer.shutdown().await?;
+        while framed.read_progress_bytes() < partial.len() {
+            assert!(matches!(
+                poll_fn(|cx| framed.poll_read(cx)).await?,
+                ReadStep::Progress {
+                    complete: false,
+                    ..
+                },
+            ));
+        }
+        assert_eq!(
+            framed.retained_storage_bytes()?,
+            tx_bytes + previous.len() + usize::from(DECLARED),
+        );
+
+        let error = poll_fn(|cx| framed.poll_read(cx))
+            .await
+            .err()
+            .ok_or("truncated body did not report EOF")?;
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(framed.read_progress_bytes(), partial.len());
+        assert_eq!(framed.retained_storage_bytes()?, tx_bytes);
+        assert!(framed.frame().is_none());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            framed.poll_read_observed(&mut cx),
+            ReadPoll::Deferred
+        ));
+        assert_eq!(
+            poll_fn(|cx| framed.poll_write(cx)).await?,
+            WriteProgress {
+                origin: 21,
+                bytes: outgoing.len(),
+                complete: true
+            },
+        );
+        let mut received = [0; 8];
+        peer.read_exact(&mut received).await?;
+        assert_eq!(received.as_slice(), outgoing);
+        Ok(())
+    }
+    runtime()?.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), exercise()).await?
+    })
+}
+
+#[test]
 fn callback_unwind_cannot_leave_canceled_frames_or_phantom_queue_charge()
 -> Result<(), Box<dyn std::error::Error>> {
     runtime()?.block_on(async {
@@ -1093,9 +1864,27 @@ fn untracked_vector_write_uses_one_real_progress_quantum_and_preserves_partial_t
             );
             assert_eq!(io.remaining_bytes(), 0);
             assert_eq!(io.charged_bytes(), 0);
-            let mut got = [0; 24];
+
+            let final_frame = frame(5);
+            let (prefix, suffix) = final_frame.split_at(5);
+            let suffix =
+                SharedFrame::try_new(OwnedFrame::copy_from(suffix)?).map_err(|r| r.reason)?;
+            io.send_queue()
+                .enqueue_prefixed(prefix, &suffix, (), Class::Ordinary)?;
+            assert_eq!(
+                poll_fn(|cx| io.poll_write_untracked_batch(cx)).await?,
+                StreamWriteProgress {
+                    bytes: final_frame.len(),
+                    completed_frames: 1
+                }
+            );
+
+            let mut got = [0; 32];
             peer.read_exact(&mut got).await?;
-            assert_eq!(got.as_slice(), [frame(1), frame(2), frame(4)].concat());
+            assert_eq!(
+                got.as_slice(),
+                [frame(1), frame(2), frame(4), final_frame].concat()
+            );
             // Untracked batching has no synthetic operation receipts to consume.
             assert_eq!(io.queued_frames(), 0);
         }
@@ -1196,6 +1985,86 @@ fn tagged_write_reuses_storage_without_releasing_the_partial_origin()
 }
 
 #[test]
+fn write_drain_reclaims_burst_storage_without_an_idle_poll()
+-> Result<(), Box<dyn std::error::Error>> {
+    runtime()?.block_on(async {
+        let original = frame(8);
+        let frames = DRAIN_REUSE_BYTES / FrameTx::<()>::entry_size() + 1;
+        let bytes = frames * original.len();
+        for batch in [false, true] {
+            let (connection, mut peer) = pair().await?;
+            let mut io = Framed::new(
+                connection,
+                limits(Accounting::Retained, bytes, bytes, frames),
+            )?;
+            for _ in 0..frames {
+                io.enqueue_copy(&original, (), Class::Ordinary)?;
+            }
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                io.poll_read_observed(&mut cx),
+                ReadPoll::NativePending
+            ));
+            assert!(io.retained_storage_bytes()? > DRAIN_REUSE_BYTES);
+
+            let mut observed = vec![0; bytes];
+            let send = async {
+                while io.queued_frames() != 0 {
+                    if batch {
+                        poll_fn(|cx| io.poll_write_untracked_batch(cx)).await?;
+                    } else {
+                        poll_fn(|cx| io.poll_write(cx)).await?;
+                    }
+                }
+                Ok::<(), io::Error>(())
+            };
+            let (sent, received) = tokio::join!(send, peer.read_exact(&mut observed));
+            sent?;
+            received?;
+            assert!(io.retained_storage_bytes()? <= DRAIN_REUSE_BYTES);
+            assert!(
+                observed
+                    .chunks_exact(original.len())
+                    .all(|row| row == original)
+            );
+            assert_eq!(io.remaining_bytes(), 0);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn canceling_a_staged_burst_reclaims_storage_without_a_socket() -> Result<(), Error> {
+    let original = frame(9);
+    let frames = DRAIN_REUSE_BYTES / FrameTx::<usize>::entry_size() + 1;
+    let bytes = frames * original.len();
+    let config = limits(Accounting::Remaining, bytes, bytes, frames);
+    let (send, receive) = config.checked(config.frame_bytes)?;
+    let mut staged = StagedFrames::new(send, receive);
+    let mut queue = staged.send_queue();
+    for origin in 0..frames {
+        queue.enqueue_copy(&original, origin, Class::Ordinary)?;
+    }
+    assert!(queue.transmit().retained_bytes()? > DRAIN_REUSE_BYTES);
+    let mut next = 0;
+    assert_eq!(
+        queue.remove_unwritten_by_origin(
+            |_| true,
+            |origin, len| {
+                assert_eq!(origin, next);
+                assert_eq!(len, original.len());
+                next += 1;
+            },
+        ),
+        frames,
+    );
+    assert_eq!(next, frames);
+    assert_eq!(queue.transmit().remaining(), 0);
+    assert!(queue.transmit().retained_bytes()? <= DRAIN_REUSE_BYTES);
+    Ok(())
+}
+
+#[test]
 fn idle_poll_releases_drained_tx_table_and_keeps_the_original_connection()
 -> Result<(), Box<dyn std::error::Error>> {
     runtime()?.block_on(async {
@@ -1203,7 +2072,7 @@ fn idle_poll_releases_drained_tx_table_and_keeps_the_original_connection()
         let original = frame(8);
         let shared = SharedFrame::try_new(OwnedFrame::copy_from(&original)?)
             .map_err(|rejected| rejected.reason)?;
-        let frames = 256;
+        let frames = IDLE_REUSE_BYTES / FrameTx::<()>::entry_size() + 1;
         let mut io = Framed::new(
             connection,
             limits(Accounting::Retained, 256, frames * 8, frames),

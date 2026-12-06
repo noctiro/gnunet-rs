@@ -85,7 +85,7 @@ impl Limits {
             || self.retained_versions < 2
             || self.retained_versions > 4096
             || self.snapshot_body_bytes < snapshot::EMPTY_BYTES
-            || self.snapshot_body_bytes > 64 * 1024 * 1024
+            || self.snapshot_body_bytes > backend::Limits::MAX_BODY_BYTES
         {
             return Err(Fault::Capacity);
         }

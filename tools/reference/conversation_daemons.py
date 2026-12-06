@@ -24,23 +24,12 @@ from urllib.parse import parse_qsl, urlsplit
 
 from conversation_owned import (Blocked, Controller, Deadline, ObservationError,
                                 Owner, described, file_hash)
+import conversation_profile as topology
 
-REVISION = "346358e26d4dcc2dc4f51bef5d52dca29c7d8165"
-PROFILE = "first-normal-no-device-c-caller-to-rust-callee"
-RUST_CADET_PROFILE = "first-normal-no-device-c-caller-to-rust-callee-rust-cadet-backbone"
-CADET_PROFILES = {"c": PROFILE, "rust": RUST_CADET_PROFILE}
-SERVICES = ("resolver", "statistics", "peerstore", "pils", "setu", "revocation",
-            "nat", "transport", "core", "dht", "cadet", "identity", "namestore", "namecache",
-            "zonemaster", "gns")
-C_CLIENTS = ("pils", "hello", "identity", "namestore", "transport", "conversation")
-REQUIRED_C = {"c.service." + name for name in SERVICES} | {
-    "c.communicator.tcp", "c.service.conversation"} | {"c.cli." + name for name in C_CLIENTS}
-REQUIRED_RUST = {"rust.cli.conversation", "rust.service.conversation", "rust.cli.gns",
-                 "rust.helper.launcher"}
 BASE32 = r"[0123456789ABCDEFGHJKMNPQRSTVWXYZ]"
 PERMISSIONS = {"private-runtime-files", "normal-keygen-signing", "normal-storage",
                "private-unix", "two-loopback-tcp-peers", "owned-normal-process-control",
-               "participant-source-artifact-hashing"}
+               "participant-source-artifact-hashing", "caller-arm-empty-service-catalog"}
 MAX_METADATA = 16 << 20
 
 
@@ -85,9 +74,9 @@ def checked_ref(row):
 
 
 def selected_profile(cadet_backend):
-    if cadet_backend not in CADET_PROFILES:
+    if cadet_backend not in topology.CADET_PROFILES:
         raise Blocked("unknown explicitly selected CADET backend")
-    return CADET_PROFILES[cadet_backend]
+    return topology.CADET_PROFILES[cadet_backend]
 
 
 def approval(manifest_path, approval_path, script_path, cadet_backend="c"):
@@ -96,11 +85,13 @@ def approval(manifest_path, approval_path, script_path, cadet_backend="c"):
     except OSError as error:
         raise Blocked("required selected manifest is unavailable: " + str(error)) from error
     record = load_json(approval_path)
-    script_digest, _ = file_hash(script_path, MAX_METADATA)
-    owner_digest, _ = file_hash(Path(script_path).with_name("conversation_owned.py"), MAX_METADATA)
+    hashes = {"manifest_sha256": digest,
+              "controller_sha256": file_hash(script_path, MAX_METADATA)[0],
+              "owner_module_sha256": file_hash(Path(script_path).with_name("conversation_owned.py"), MAX_METADATA)[0],
+              "profile_module_sha256": file_hash(topology.__file__, MAX_METADATA)[0]}
     if record.get("authorized") is not True or record.get("schema") != 1:
         raise Blocked("explicit future no-device runtime approval is absent")
-    if record.get("manifest_sha256") != digest or record.get("controller_sha256") != script_digest or record.get("owner_module_sha256") != owner_digest:
+    if any(record.get(key) != value for key, value in hashes.items()):
         raise Blocked("approval does not bind these exact reviewed inputs/controller bytes")
     if record.get("profile") != selected_profile(cadet_backend) or set(record.get("permissions", [])) != PERMISSIONS:
         raise Blocked("approval scope differs from the selected private no-device profile")
@@ -113,34 +104,30 @@ def approval(manifest_path, approval_path, script_path, cadet_backend="c"):
         raise Blocked("approval is expired or not a finite current one-day authorization")
     # JSON is an accidental-execution fence, not a cryptographic proof of who
     # typed permission. Root must create it only after the actual human reply.
-    return {"manifest_sha256": digest, "controller_sha256": script_digest,
-            "profile": selected_profile(cadet_backend), "cadet_backend": cadet_backend,
-            "owner_module_sha256": owner_digest, "approval": checked_ref({
+    return {**hashes, "profile": selected_profile(cadet_backend), "cadet_backend": cadet_backend,
+            "approval": checked_ref({
                 "path": str(absolute(approval_path)), "sha256": file_hash(approval_path)[0]}),
             "human_authorization_reference": record["human_authorization_reference"]}
 
 
 class Inputs:
-    def __init__(self, manifest, cadet_backend="c"):
+    def __init__(self, manifest, cadet_backend, *, profile_digest):
         self.cadet_backend = cadet_backend
         self.profile = selected_profile(cadet_backend)
         if manifest.get("schema") != 1 or manifest.get("profile") != self.profile:
             raise Blocked("manifest profile differs from the explicitly selected no-device profile")
         if manifest.get("cadet_backend", "c") != cadet_backend:
             raise Blocked("manifest does not explicitly select this CADET backend")
-        required_c, required_rust = set(REQUIRED_C), set(REQUIRED_RUST)
-        if cadet_backend == "rust":
-            required_c.remove("c.service.cadet")
-            required_rust.add("rust.service.cadet")
-        if manifest.get("official_revision") != REVISION:
-            raise Blocked("official source must be the fixed unmodified v0.29.1 revision")
-        if manifest.get("gns_probe") != "rust-normal-cli":
-            raise Blocked("normal C gnunet-gns requires ARM; this no-ARM profile uses the real Rust GNS CLI, never a fake ARM listener")
+        required = topology.required_participants(cadet_backend)
+        if manifest.get("official_revision") != topology.REVISION:
+            raise Blocked("official source must be the fixed unmodified " + topology.RELEASE + " revision")
+        if manifest.get("gns_probe") != "rust-normal-cli-with-owned-c-arm":
+            raise Blocked("the caller's normal GNS CLI requires its own receipted C ARM service")
         if manifest.get("device") is not False or manifest.get("reverse_peer") is not False:
             raise Blocked("device and Rust-peer -> C-callee stages remain unapproved/blocked")
         self.manifest = manifest
         self.receipts = {}
-        self.bindings = []
+        self.bindings = [checked_ref({"path": topology.__file__, "sha256": profile_digest})]
         for name in ("c", "rust"):
             row = manifest["build_receipts"][name]
             self.bindings.append(checked_ref(row))
@@ -151,7 +138,7 @@ class Inputs:
                 raise Blocked("selected binary build is not native to this execution host")
             if receipt.get("implementation") != name or receipt.get("modified_official_source", False):
                 raise Blocked("unmodified official C / actual normal Rust producer receipt mismatch")
-            if name == "c" and receipt.get("official_revision") != REVISION:
+            if name == "c" and receipt.get("official_revision") != topology.REVISION:
                 raise Blocked("C build receipt does not bind the exact official revision")
             if not 1 <= len(receipt.get("underlying_receipts", [])) <= 64 or not 1 <= len(receipt.get("source_bindings", [])) <= 512:
                 raise Blocked("bounded underlying build/source index is absent or too large")
@@ -163,6 +150,9 @@ class Inputs:
                 # Explicit source/manifest/receipt inputs only; never runtime
                 # node keys/DB/dump/PCM. No legacy catalog/source_state is called.
                 self.bindings.append(checked_ref(source))
+            if name == "c" and not any(Path(row["path"]).name == Path(topology.__file__).name
+                                       and row["sha256"] == profile_digest for row in receipt["source_bindings"]):
+                raise Blocked("C build receipt does not bind the approved Conversation profile module")
             self.receipts[name] = receipt
         if self.receipts["c"].get("runtime_closure_staged") is not True or self.receipts["c"].get("generated_defaults_complete") is not True or self.receipts["c"].get("phone_plugin_present") is not True:
             raise Blocked("C selected libraries/plugins/defaults/PHONE closure has not actually been staged and receipted")
@@ -196,9 +186,9 @@ class Inputs:
             row = dict(row)
             row["bytes"] = actual["bytes"]
             self.artifacts[ident] = row
-        if not (required_c | required_rust) <= self.artifacts.keys():
+        if not required <= self.artifacts.keys():
             raise Blocked("required normal C/Rust Conversation/backbone/GNS artifacts are missing")
-        for ident in required_c | required_rust:
+        for ident in required:
             if self.artifacts[ident]["kind"] != "binary":
                 raise Blocked("normal participant must be a real receipted executable")
         self.templates = {}
@@ -359,7 +349,7 @@ def build_config(sections, name, runtime, artifacts, port, nodes, cadet_backend=
     for section in ("peerstore", "namestore", "namecache"):
         put(section + "-sqlite", FILENAME=str(node / "data" / (section + ".sqlite")))
     put("DHTCACHE", DATABASE="heap")
-    for section in SERVICES + ("conversation",):
+    for section in topology.NODE_ENDPOINTS:
         put(section, UNIXPATH=str(node / "r" / (section + ".sock")), PORT="0", HOSTNAME="localhost",
             UNIX_MATCH_UID="YES", UNIX_MATCH_GID="YES", START_ON_DEMAND="NO",
             ACCEPT_FROM="127.0.0.1;", ACCEPT_FROM6="::1;", DISABLE_SOCKET_FORWARDING="YES")
@@ -376,10 +366,10 @@ def build_config(sections, name, runtime, artifacts, port, nodes, cadet_backend=
         HOLE_EXTERNAL="127.0.0.1:" + str(port), DISABLE_V6="YES", IMMEDIATE_START="NO")
     put("NAT", ENABLE_UPNP="NO", ENABLE_IPSCAN="NO", USE_STUN="NO", STUN_SERVERS="",
         RETURN_LOCAL_ADDRESSES="YES", DISABLEV6="YES")
-    put("ARM", START_SYSTEM_SERVICES="NO", DEFAULTSERVICES="")
+    put("ARM", IMMEDIATE_START="NO", NOARMBIND="YES", START_SYSTEM_SERVICES="NO", DEFAULTSERVICES="")
     put("CONVERSATION-COMMAND-RUST", HELPER_RECORD=str(denied / "gnunet-helper-audio-record"),
         HELPER_PLAYBACK=str(denied / "gnunet-helper-audio-playback"),
-        HELPER_LAUNCHER=artifacts.binary("rust.helper.launcher"))
+        HELPER_LAUNCHER=artifacts.binary(topology.LAUNCHER))
     # Unknown backend connection strings must not silently contact an external
     # SQL/DNS service. Root supplies local storage profiles in the full template.
     for section, values in normalized.items():
@@ -392,7 +382,7 @@ def build_config(sections, name, runtime, artifacts, port, nodes, cadet_backend=
         for key, value in values.items():
             if (key in ("PRIVATE_KEY", "SECRET_KEY_FILE", "EGODIR", "SUBSYSTEM_CFG", "KEYFILE", "KEYFILENAME", "UNIXPATH", "FILENAME", "DATABASE_FILE", "PEER_MONOTIME_FILE") or (section == "REVOCATION" and key == "DATABASE")) and value and not within(Path(value), node):
                 raise Blocked("mutable node path is not owned by its original private node")
-    for section in SERVICES + ("conversation",):
+    for section in topology.NODE_ENDPOINTS:
         if len(normalized[section.upper()]["UNIXPATH"].encode()) > 95:
             raise Blocked("private Unix path exceeds the portable short-path policy")
     path = node / "node.conf"
@@ -405,6 +395,26 @@ def build_config(sections, name, runtime, artifacts, port, nodes, cadet_backend=
     path.chmod(0o600)
     state.update(config=path, sections=normalized)
     return state
+
+
+def arm_config(node):
+    """Only ARM sees this configuration: no service BINARY means no manageable children."""
+    base = node["root"] / "arm-defaults"
+    base.mkdir(mode=0o500)
+    path = node["root"] / "arm-only.conf"
+    config = configparser.RawConfigParser(interpolation=None)
+    config.optionxform = str
+    config["arm"] = {
+        "UNIXPATH": node["sections"]["ARM"]["UNIXPATH"], "PORT": "0",
+        "UNIX_MATCH_UID": "YES", "UNIX_MATCH_GID": "YES",
+        "START_USER_SERVICES": "YES", "START_SYSTEM_SERVICES": "NO",
+    }
+    with path.open("x", encoding="utf-8") as output:
+        config.write(output)
+    path.chmod(0o400)
+    return {"node": "a", "artifact": topology.CALLER_ARM.artifact, "base_config": str(base),
+            "config": str(path), "config_sha256": file_hash(path)[0],
+            "unixpath": config["arm"]["UNIXPATH"]}
 
 
 def child_environment(node, artifacts):
@@ -477,27 +487,29 @@ def run_profile(control, artifacts, runtime, result, nodes):
     result["nodes"] = {name: {"config": str(node["config"]), "config_sha256": file_hash(node["config"])[0],
                                      "runtime": str(node["root"]), "tcp_loopback_port": node["port"]}
                        for name, node in nodes.items()}
+    arm = arm_config(nodes["a"])
+    result["gns_arm"] = arm
+    if os.path.lexists(arm["unixpath"]):
+        raise Blocked("caller ARM endpoint already exists before its owner starts")
+    deadline = Deadline(15, control.deadline)
+    arm_owner = control.start("a-gns-arm", [artifacts.binary(topology.CALLER_ARM.artifact), "-c", arm["config"], "-L", "INFO"],
+                              {**envs["a"], "GNUNET_BASE_CONFIG": arm["base_config"]},
+                              role="service", deadline=deadline)
+    arm["owner"] = arm_owner.row["id"]
+    control.wait(lambda: True if unix_probe(arm["unixpath"]) else None, deadline, "caller's private ARM")
     cservice = {}
     for name, node in nodes.items():
-        for service in SERVICES:
+        for participant in topology.backbone(artifacts.cadet_backend):
             deadline = Deadline(15, control.deadline)
-            service_env = envs[name]
-            if service in ("setu", "revocation"):
-                service_env = dict(envs[name])
-                library_key = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
-                service_env[library_key] = ":".join((
-                    str(artifacts.root / "c-prefix/gns-backend/lib"),
-                    str(artifacts.root / "deps/gns-backend/lib"),
-                    service_env[library_key]))
-            ident = "rust.service.cadet" if service == "cadet" and artifacts.cadet_backend == "rust" else "c.service." + service
+            service = participant.name
             child = control.start(name + "-" + service,
-                                  [artifacts.binary(ident), "-c", str(node["config"]), "-L",
+                                  [artifacts.binary(participant.artifact), "-c", str(node["config"]), "-L",
                                    "DEBUG" if service in ("nat", "transport", "gns") else "INFO"],
-                                  service_env, role="service", deadline=deadline)
+                                  envs[name], role="service", deadline=deadline)
             cservice[name, service] = child
             control.wait(lambda: True if unix_probe(node["sections"][service.upper()]["UNIXPATH"]) else None,
                          deadline, "bound private service socket")
-        cservice[name, "tcp"] = control.start(name + "-tcp", [artifacts.binary("c.communicator.tcp"), "-c", str(node["config"]), "-L", "DEBUG"], envs[name], role="service")
+        cservice[name, "tcp"] = control.start(name + "-tcp", [artifacts.binary(topology.TCP_COMMUNICATOR), "-c", str(node["config"]), "-L", "DEBUG"], envs[name], role="service")
     def command(name, ident, node, args, stdin=None, seconds=20):
         return control.command(name, [artifacts.binary(ident), "-c", str(nodes[node]["config"]), "-L", "INFO"] + list(args), envs[node], seconds, stdin)
     # Address publication can legitimately replace the initial empty-address
@@ -534,8 +546,8 @@ def run_profile(control, artifacts, runtime, result, nodes):
     public = {ego: public_key(command("public-" + ego, "c.cli.identity", name, ["-d", "-e", ego]), ego)
               for name, ego in (("a", "caller-a"), ("a", "addressbook-a"), ("b", "callee-b"))}
     result["public_egos"] = public
-    aconv = control.start("a-c-conversation-service", [artifacts.binary("c.service.conversation"), "-c", str(nodes["a"]["config"]), "-L", "INFO"], envs["a"], role="service")
-    bconv = control.start("b-rust-conversation-service", [artifacts.binary("rust.service.conversation"), "-c", str(nodes["b"]["config"]), "-L", "DEBUG"], envs["b"], role="service")
+    aconv = control.start("a-c-conversation-service", [artifacts.binary(topology.CALLER_CONVERSATION.artifact), "-c", str(nodes["a"]["config"]), "-L", "INFO"], envs["a"], role="service")
+    bconv = control.start("b-rust-conversation-service", [artifacts.binary(topology.CALLEE_CONVERSATION.artifact), "-c", str(nodes["b"]["config"]), "-L", "DEBUG"], envs["b"], role="service")
     for name in nodes:
         control.wait(lambda name=name: True if unix_probe(nodes[name]["sections"]["CONVERSATION"]["UNIXPATH"]) else None,
                      Deadline(15, control.deadline), "normal Conversation listener")
@@ -562,11 +574,14 @@ def run_profile(control, artifacts, runtime, result, nodes):
     result["cases"].append({"id": "register-rust-and-pipe-eof", "status": "passed", "observation": observed})
     command("store-phone", "c.cli.namestore", "a", ["-a", "-z", "addressbook-a", "-n", "callee", "-t", "PHONE", "-V", phone, "-e", "5 min", "-p"])
     full_name = "callee." + public["addressbook-a"]
-    def probe_phone(label):
-        data = command(label, "rust.cli.gns", "a", ["-u", full_name, "-t", "PHONE", "-T", "20 s", "-r"], seconds=25)
-        if data.splitlines() != [phone.encode("ascii")]:
-            raise ObservationError("actual normal GNS result is not the selected active-PID PHONE")
-    probe_phone("normal-phone-lookup")
+    data = command("normal-phone-lookup", topology.PHONE_LOOKUP, "a",
+                   ["-u", full_name, "-t", "PHONE", "-T", "20 s", "-r"], seconds=25)
+    if data.splitlines() != [phone.encode("ascii")]:
+        raise ObservationError("actual normal GNS result is not the selected active-PID PHONE")
+    if arm_owner.process.poll() is not None:
+        raise ObservationError("the owned caller ARM exited during the PHONE lookup")
+    result["phone_lookup"] = {"node": "a", "arm_owner": arm["owner"], "client": topology.PHONE_LOOKUP,
+                              "name": full_name, "record_type": "PHONE", "value": phone}
     pairs = []
     for index, (caller_impl, callee_impl) in enumerate((("c", "rust"), ("rust", "c"))):
         for name in nodes:
@@ -656,7 +671,7 @@ def run_profile(control, artifacts, runtime, result, nodes):
     result["cases"].append({"id": "source-eof", "status": "observed-expected-failure", "frontend_exit": code, "owner": observer.row["id"], "source_owner": bconv.row["id"], "retained_sdk_cause": "Eof", "healthy_call_credit": False})
     underlay_exclusion = ("Rust TCP/CORE/CADET underlay" if artifacts.cadet_backend == "c" else
                           "Rust TCP/CORE underlay and CADET encrypted interoperability with an unmodified C peer")
-    result["excluded"] = ["device/pickup/suspend/resume", "Rust caller service -> C callee", "C gnunet-gns ARM-gated CLI", "C stdin EOF shutdown", underlay_exclusion, "whole Conversation/GNUnet completion"]
+    result["excluded"] = ["device/pickup/suspend/resume", "Rust caller service -> C callee", "C gnunet-gns CLI", "C stdin EOF shutdown", underlay_exclusion, "whole Conversation/GNUnet completion"]
     return None
 
 
@@ -666,7 +681,7 @@ def main(argv=None):
     parser.add_argument("--approval", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--phase", choices=("no-device",), required=True)
-    parser.add_argument("--cadet-backend", choices=("c", "rust"), default="c")
+    parser.add_argument("--cadet-backend", choices=topology.CADET_PROFILES, default="c")
     args = parser.parse_args(argv)
     profile = selected_profile(args.cadet_backend)
     output = absolute(args.output)
@@ -682,7 +697,8 @@ def main(argv=None):
     primary = None
     try:
         result["approval"] = approval(absolute(args.manifest), absolute(args.approval), Path(__file__).resolve(), args.cadet_backend)
-        artifacts = Inputs(load_json(args.manifest), args.cadet_backend)
+        artifacts = Inputs(load_json(args.manifest), args.cadet_backend,
+                           profile_digest=result["approval"]["profile_module_sha256"])
         artifacts.snapshot(output / "participants")
         result["snapshots"] = artifacts.snapshot_rows
         result["producer_bindings"] = artifacts.bindings
@@ -736,12 +752,14 @@ def main(argv=None):
             result["participant_or_binding_changes"] = artifacts.unchanged()
         # The original config can be checked without ever reading key/DB data.
         result["configs_unchanged"] = True
-        for name, node in nodes.items():
-            row = result.get("nodes", {}).get(name)
-            if row is None:
-                continue  # partial unpublished configuration; original error retained
+        configs = list(result.get("nodes", {}).values())
+        if (arm := result.get("gns_arm")) is not None:
+            configs.append(arm)
+        for row in configs:
             try:
-                if file_hash(node["config"])[0] != row["config_sha256"]:
+                if file_hash(row["config"])[0] != row["config_sha256"]:
+                    result["configs_unchanged"] = False
+                if "base_config" in row and any(Path(row["base_config"]).iterdir()):
                     result["configs_unchanged"] = False
             except BaseException as error:
                 result["configs_unchanged"] = False
@@ -754,7 +772,7 @@ def main(argv=None):
         active_sockets = []
         if runtime is not None and nodes and reaped:
             for node in nodes.values():
-                for section in SERVICES + ("conversation",):
+                for section in topology.NODE_ENDPOINTS:
                     path = node["sections"].get(section.upper(), {}).get("UNIXPATH")
                     if path is None:
                         continue
@@ -799,8 +817,10 @@ def main(argv=None):
         except BaseException as error:
             # Preserve original cause and independent report failure. A result
             # that could not be saved is never emitted as a successful run.
-            sys.stderr.write(json.dumps({"report_failure": described(error), "original": described(primary) if primary else None}) + "\n")
-            return 2
+            result["report_failure"] = described(error)
+            sys.stderr.write(json.dumps({"report_failure": result["report_failure"], "original": described(primary) if primary else None}) + "\n")
+    if "report_failure" in result:
+        return 2
     return 0 if result["status"] == "passed-selected-no-device-profile" else 3 if result["status"] == "blocked" else 1
 
 

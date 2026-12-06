@@ -7,13 +7,15 @@ mod request_buffer;
 mod tests;
 
 use gnunet_types::{Duration, Error, MonoInstant};
+pub use gnunet_wire::official::datastore::{Data, DataHeader, Request, Response, Status};
+use gnunet_wire::official::{AbsoluteTime, MAX_MESSAGE_SIZE};
 #[cfg(feature = "alloc")]
-use gnunet_wire::official::OwnedFrame;
-pub use gnunet_wire::official::datastore::{Data, Request, Response, Status};
-use gnunet_wire::official::{AbsoluteTime, Frame, MAX_MESSAGE_SIZE, message_type as mt};
+use gnunet_wire::official::{FrameInput, OwnedFrame};
 #[cfg(feature = "alloc")]
 use request_buffer::Owned;
 use request_buffer::{Borrowed, RequestBuffer};
+#[cfg(feature = "alloc")]
+pub use request_buffer::{PreparedPut, PutBuffer};
 
 /// Exclusive nonzero-sized identity storage for one client lifetime.
 #[derive(Debug, Default)]
@@ -363,6 +365,11 @@ struct Active {
     data: DataMatch,
 }
 
+struct MatchedReply {
+    index: usize,
+    outcome: Outcome,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum ReservationState {
     #[default]
@@ -381,6 +388,31 @@ pub struct ReservationSlot {
     amount: u64,
     entries: u32,
 }
+
+enum ReservationEffect {
+    Reserve {
+        index: usize,
+        amount: u64,
+        entries: u32,
+    },
+    Charge {
+        index: usize,
+        bytes: u64,
+    },
+    Release {
+        index: usize,
+    },
+}
+
+struct Admission {
+    index: usize,
+    kind: Kind,
+    length: usize,
+    serial: u64,
+    deadline: MonoInstant,
+    reservation: Option<ReservationEffect>,
+}
+
 /// Allocation-free DATASTORE owner using caller frame buffers.
 pub type Client<'a, 's, 'b> = ClientState<'a, 's, Borrowed<'b>>;
 /// DATASTORE owner that transfers admitted frames directly to its I/O host.
@@ -563,6 +595,20 @@ impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
         now: MonoInstant,
         timeout: Duration,
     ) -> Result<Operation<'a>, Error> {
+        let admission = self.prepare_submission(request, authorization, now, timeout)?;
+        self.slots[admission.index]
+            .buffer
+            .encode(request, admission.length)?;
+        Ok(self.commit_submission(admission))
+    }
+
+    fn prepare_submission(
+        &mut self,
+        request: Request<'_>,
+        authorization: Option<Reservation<'a>>,
+        now: MonoInstant,
+        timeout: Duration,
+    ) -> Result<Admission, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
@@ -590,67 +636,96 @@ impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
         if kind == Kind::Drop && self.pending != 0 {
             return Err(Error::NotReady);
         }
-        let mut reservation = None;
-        let mut charge = 0;
-        match request {
-            Request::Reserve { .. } => {
+        let reservation = match request {
+            Request::Reserve { amount, entries } => {
                 if authorization.is_some() {
                     return Err(Error::InvalidInput);
                 }
-                reservation = Some(
-                    self.reservations
+                Some(ReservationEffect::Reserve {
+                    index: self
+                        .reservations
                         .iter()
                         .position(|r| r.state == ReservationState::Free)
                         .ok_or(Error::Capacity)?,
-                );
+                    amount,
+                    entries,
+                })
             }
             Request::Put(data) if data.reservation != 0 => {
                 let token = authorization.ok_or(Error::PermissionDenied)?;
                 if token.rid != data.reservation {
                     return Err(Error::PermissionDenied);
                 }
-                let r = self.reservation_index(token)?;
-                charge = u64::try_from(data.value.len()).map_err(|_| Error::TooLarge)?;
-                if self.reservations[r].entries == 0 || self.reservations[r].amount < charge {
+                let index = self.reservation_index(token)?;
+                let bytes = u64::try_from(data.value.len()).map_err(|_| Error::TooLarge)?;
+                if self.reservations[index].entries == 0 || self.reservations[index].amount < bytes
+                {
                     return Err(Error::Capacity);
                 }
-                reservation = Some(r);
+                Some(ReservationEffect::Charge { index, bytes })
             }
             Request::Release { reservation: rid } => {
                 let token = authorization.ok_or(Error::PermissionDenied)?;
                 if token.rid != rid {
                     return Err(Error::PermissionDenied);
                 }
-                reservation = Some(self.reservation_index(token)?);
+                Some(ReservationEffect::Release {
+                    index: self.reservation_index(token)?,
+                })
             }
             _ if authorization.is_some() => return Err(Error::InvalidInput),
-            _ => {}
-        }
+            _ => None,
+        };
         let serial = self
             .operation_serial
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        self.slots[index].buffer.encode(request, length)?;
-        if let Some(r) = reservation {
-            match request {
-                Request::Reserve { amount, entries } => {
-                    self.reservations[r] = ReservationSlot {
-                        state: ReservationState::Pending,
-                        operation: serial,
-                        epoch: 0,
-                        rid: 0,
-                        amount,
-                        entries,
-                    };
-                }
-                Request::Put(_) => {
-                    self.reservations[r].amount -= charge;
-                    self.reservations[r].entries -= 1;
-                }
-                Request::Release { .. } => self.reservations[r].state = ReservationState::Closing,
-                _ => {}
+        Ok(Admission {
+            index,
+            kind,
+            length,
+            serial,
+            deadline,
+            reservation,
+        })
+    }
+
+    fn commit_submission(&mut self, admission: Admission) -> Operation<'a> {
+        let Admission {
+            index,
+            kind,
+            serial,
+            deadline,
+            reservation,
+            ..
+        } = admission;
+        let (reservation, charge) = match reservation {
+            Some(ReservationEffect::Reserve {
+                index,
+                amount,
+                entries,
+            }) => {
+                self.reservations[index] = ReservationSlot {
+                    state: ReservationState::Pending,
+                    operation: serial,
+                    epoch: 0,
+                    rid: 0,
+                    amount,
+                    entries,
+                };
+                (Some(index), 0)
             }
-        }
+            Some(ReservationEffect::Charge { index, bytes }) => {
+                self.reservations[index].amount -= bytes;
+                self.reservations[index].entries -= 1;
+                (Some(index), bytes)
+            }
+            Some(ReservationEffect::Release { index }) => {
+                self.reservations[index].state = ReservationState::Closing;
+                (Some(index), 0)
+            }
+            None => (None, 0),
+        };
         let slot = &mut self.slots[index];
         slot.serial = serial;
         slot.kind = kind;
@@ -664,7 +739,7 @@ impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
         self.pending += 1;
         self.queued += 1;
         self.dropping = kind == Kind::Drop;
-        Ok(self.operation(serial))
+        self.operation(serial)
     }
     fn finish(&mut self, index: usize, outcome: Outcome) {
         if self.slots[index].state == State::Queued {
@@ -883,11 +958,8 @@ impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
         let index = self.index(operation)?;
         self.interrupt(index, Interruption::Cancelled, now)
     }
-    fn completion(&self, index: usize) -> Result<Completion<'a>, Error> {
+    fn completion(&self, index: usize, outcome: Outcome) -> Completion<'a> {
         let slot = &self.slots[index];
-        let State::Done(outcome) = slot.state else {
-            return Err(Error::NotReady);
-        };
         let reservation = if slot.kind == Kind::Reserve {
             slot.reservation.and_then(|r| {
                 let r = self.reservations[r];
@@ -906,19 +978,22 @@ impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
         } else {
             None
         };
-        Ok(Completion {
+        Completion {
             operation: self.operation(slot.serial),
             kind: slot.kind,
             outcome,
             interruption: slot.interruption,
             reservation,
-        })
+        }
     }
     /// Release one retained completion and its frame slot. The returned reservation
     /// remains independently accounted until release or physical connection loss.
     pub fn take(&mut self, operation: Operation<'a>) -> Result<Completion<'a>, Error> {
         let index = self.index(operation)?;
-        let completion = self.completion(index)?;
+        let State::Done(outcome) = self.slots[index].state else {
+            return Err(Error::NotReady);
+        };
+        let completion = self.completion(index, outcome);
         self.slots[index].state = State::Free;
         self.slots[index].reservation = None;
         Ok(completion)
@@ -932,33 +1007,65 @@ impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
         input: &'r [u8],
         now: MonoInstant,
     ) -> Result<Option<Reply<'a, 'r>>, Error> {
+        Ok(self
+            .match_input(epoch, input, now)?
+            .map(|(matched, response)| Reply {
+                completion: self.complete_reply(epoch, matched),
+                response,
+            }))
+    }
+
+    /// Retain only a reply matched to the current exchange. Reuse the frame's
+    /// backing allocation when it fits `capacity_limit`, including hidden bytes.
+    /// Ignore unknown message types without consuming that capacity.
+    ///
+    /// # Errors
+    /// A capacity or allocation refusal leaves both the reply's backing and the
+    /// active exchange in place. Invalid replies poison the original connection
+    /// as in [`Self::receive`].
+    #[cfg(feature = "alloc")]
+    pub fn receive_owned(
+        &mut self,
+        epoch: Epoch<'a>,
+        mut input: FrameInput<'_>,
+        now: MonoInstant,
+        capacity_limit: usize,
+    ) -> Result<Option<(Completion<'a>, OwnedFrame)>, Error> {
+        let Some((matched, _)) = self.match_input(epoch, input.bytes(), now)? else {
+            return Ok(None);
+        };
+        let frame = input.try_retain(capacity_limit)?;
+        Ok(Some((self.complete_reply(epoch, matched), frame)))
+    }
+
+    fn match_input<'r>(
+        &mut self,
+        epoch: Epoch<'a>,
+        input: &'r [u8],
+        now: MonoInstant,
+    ) -> Result<Option<(MatchedReply, Response<'r>)>, Error> {
         self.check_epoch(epoch)?;
         self.advance(now)?;
         if self.poisoned {
             return Err(Error::NotReady);
         }
-        let result = self.receive_inner(epoch, input);
+        let result = self.match_reply(input);
         if result.is_err() {
             self.poisoned = true;
         }
         result
     }
-    fn receive_inner<'r>(
-        &mut self,
-        epoch: Epoch<'a>,
+
+    fn match_reply<'r>(
+        &self,
         input: &'r [u8],
-    ) -> Result<Option<Reply<'a, 'r>>, Error> {
+    ) -> Result<Option<(MatchedReply, Response<'r>)>, Error> {
         if input.len() > self.limits.max_frame_bytes {
             return Err(Error::TooLarge);
         }
-        let frame = Frame::decode(input)?;
-        if !matches!(
-            frame.header().message_type(),
-            mt::DATASTORE_STATUS | mt::DATASTORE_DATA | mt::DATASTORE_DATA_END
-        ) {
+        let Some(response) = Response::decode_if_known(input)? else {
             return Ok(None);
-        }
-        let response = Response::decode(input)?;
+        };
         let active = self.active.as_ref().ok_or(Error::Malformed)?;
         let index = active.index;
         if self.slots[index].state != State::Waiting {
@@ -973,19 +1080,6 @@ impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
         {
             return Err(Error::Malformed);
         }
-        if let Some(r) = self.slots[index].reservation {
-            match (kind, response) {
-                (Kind::Reserve, Response::Status(status)) if status.code > 0 => {
-                    self.reservations[r].state = ReservationState::Live;
-                    self.reservations[r].rid = status.code as u32;
-                    self.reservations[r].epoch = epoch.serial;
-                }
-                (Kind::Reserve | Kind::Release, _) => {
-                    self.reservations[r] = ReservationSlot::default()
-                }
-                _ => {}
-            }
-        }
         let outcome = match response {
             Response::Status(status) => Outcome::Status {
                 code: status.code,
@@ -994,11 +1088,27 @@ impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
             Response::Data(data) => Outcome::Data { uid: data.uid },
             Response::End => Outcome::NotFound,
         };
+        Ok(Some((MatchedReply { index, outcome }, response)))
+    }
+
+    fn complete_reply(&mut self, epoch: Epoch<'a>, matched: MatchedReply) -> Completion<'a> {
+        let MatchedReply { index, outcome } = matched;
+        let slot = &self.slots[index];
+        if let Some(r) = slot.reservation {
+            match (slot.kind, outcome) {
+                (Kind::Reserve, Outcome::Status { code, .. }) if code > 0 => {
+                    self.reservations[r].state = ReservationState::Live;
+                    self.reservations[r].rid = code as u32;
+                    self.reservations[r].epoch = epoch.serial;
+                }
+                (Kind::Reserve | Kind::Release, _) => {
+                    self.reservations[r] = ReservationSlot::default()
+                }
+                _ => {}
+            }
+        }
         self.finish(index, outcome);
-        Ok(Some(Reply {
-            completion: self.completion(index)?,
-            response,
-        }))
+        self.completion(index, outcome)
     }
     /// Report that the original physical connection and all partial I/O owners
     /// have actually been destroyed. Exposed mutations are never replayed;
@@ -1067,6 +1177,38 @@ impl<'a> Client<'a, '_, '_> {
 
 #[cfg(feature = "alloc")]
 impl<'a> OwnedClient<'a, '_> {
+    /// Admit a PUT whose value is already in its final allocation. The same
+    /// reservation, size, deadline and queue limits as [`Self::submit`] apply.
+    /// The draft is consumed on refusal; no operation is admitted in that case.
+    pub fn submit_put(
+        &mut self,
+        buffer: PutBuffer,
+        header: DataHeader<'_>,
+        authorization: Option<Reservation<'a>>,
+        now: MonoInstant,
+        timeout: Duration,
+    ) -> Result<Operation<'a>, Error> {
+        self.submit_prepared_put(buffer.prepare(header)?, authorization, now, timeout)
+    }
+
+    /// Admit an already prepared PUT without re-encoding or copying it.
+    ///
+    /// # Errors
+    /// Uses the same admission and reservation checks as [`Self::submit`].
+    /// A refused PUT is consumed without admitting an operation.
+    pub fn submit_prepared_put(
+        &mut self,
+        put: PreparedPut,
+        authorization: Option<Reservation<'a>>,
+        now: MonoInstant,
+        timeout: Duration,
+    ) -> Result<Operation<'a>, Error> {
+        let request = Request::decode(put.bytes())?;
+        let admission = self.prepare_submission(request, authorization, now, timeout)?;
+        self.slots[admission.index].buffer.adopt(put.into_frame());
+        Ok(self.commit_submission(admission))
+    }
+
     /// Lease and transfer the oldest queued frame after reserving its destination.
     /// The callback receives the retained allocation size in bytes, including
     /// any spare capacity, and is called only for an eligible request.

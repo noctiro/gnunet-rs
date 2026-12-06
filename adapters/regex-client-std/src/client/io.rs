@@ -1,14 +1,22 @@
 //! Bounded shared CLIENT/framing steps; no implicit job rebuild or replay.
-use super::{Client, Mode};
-use crate::{EndCause, Epoch, Error, Progress, ipc::SearchResult};
+use super::{Client, Mode, ReadyResult};
+use crate::{EndCause, Epoch, Error, Progress};
 use gnunet_client_host::channel::ConnectionStep;
-use gnunet_service_runtime::{clock::Deadline, framing::ReadStep};
+use gnunet_service_runtime::{
+    clock::Deadline,
+    framing::{ReadStep, ReceiveLayout, ReceiveStorage},
+};
 use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::message_type::REGEX_RESULT;
 use std::{
     future::{Future, poll_fn},
     task::{Context, Poll},
 };
 use tokio::time::Instant;
+
+const RESULT_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::large(REGEX_RESULT, 0)]);
+
 impl<'id> Client<'id> {
     fn dispatch(&mut self, epoch: Epoch<'id>, now: u64) -> Result<Progress<'id>, Error> {
         if self.mode != Mode::Search || !self.written || self.grace.is_some() {
@@ -21,17 +29,9 @@ impl<'id> Client<'id> {
             .framing()
             .and_then(|f| f.frame())
             .ok_or(ProtocolError::NotReady)?;
-        let result = SearchResult::decode(input)?;
-        let len = result
-            .get_path
-            .len()
-            .checked_add(result.put_path.len())
-            .ok_or(ProtocolError::Capacity)?;
-        if len > self.limits.path_entries {
-            return Err(ProtocolError::Capacity.into());
-        }
+        let ready = ReadyResult::decode(input, now, self.limits.path_entries)?;
         self.ordinal = self.ordinal.checked_add(1).ok_or(ProtocolError::Overflow)?;
-        self.result_at = Some(now);
+        self.ready_result = Some(ready);
         self.first_result = true;
         self.channel.reset_backoff();
         self.alarm = None;
@@ -206,7 +206,7 @@ impl<'id> Client<'id> {
         if until.is_some_and(|deadline| Instant::now() >= deadline) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        if self.result_at.is_some() {
+        if self.ready_result.is_some() {
             return Poll::Ready(Ok(Progress::ResultReady {
                 job: self.scope.job(),
                 epoch: self.epoch.ok_or(ProtocolError::Stale)?,
@@ -217,7 +217,11 @@ impl<'id> Client<'id> {
             // Counter exhaustion is refused before any replacement native IO.
             // The reserved token becomes observable only on actual attachment.
             let epoch = self.scope.attachment()?;
-            return match self.channel.poll_connect(cx) {
+            let storage = match self.mode {
+                Mode::Announcement => ReceiveStorage::Reuse,
+                Mode::Search => RESULT_STORAGE,
+            };
+            return match self.channel.poll_connect_with_receive_storage(cx, storage) {
                 Poll::Pending => self
                     .channel
                     .poll_wait(cx, until)

@@ -1,8 +1,4 @@
 //! Real monitor state, exact frame leases and retry ordering; no network I/O.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact monitor events, deadlines and original epoch authority."
-)]
 use gnunet_arm_core::{FrameSlot, monitor::*, wire::*};
 use gnunet_types::{AbsoluteTime, Error};
 #[test]

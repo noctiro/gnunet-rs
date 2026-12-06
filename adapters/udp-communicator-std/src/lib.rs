@@ -2,9 +2,13 @@
 //! No production C backend or dependency on TRANSPORT service ownership.
 #![forbid(unsafe_code)]
 #[cfg(feature = "transport")]
+mod address;
+#[cfg(feature = "transport")]
 pub mod driver;
-#[cfg(feature = "pils-client")]
+#[cfg(feature = "pils-identity")]
 pub mod identity;
+#[cfg(feature = "transport")]
+mod ipc;
 #[cfg(feature = "transport")]
 mod plaintext;
 pub mod replay;

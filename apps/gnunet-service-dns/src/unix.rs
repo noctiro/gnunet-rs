@@ -1,5 +1,6 @@
 //! Unix identity changes, daemon readiness and listener acquisition.
-use crate::{Failure, early, foreground, settings, startup_check};
+use crate::{Failure, early, startup_check};
+use gnunet_dns_service_host::configured::Service;
 use std::{
     io::{self, Write},
     process::ExitCode,
@@ -8,7 +9,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
     use gnunet_program_host::{
         logging::Logger,
         policy::Level,
-        program::Environment,
+        program::{Environment, PreparationIo},
         reporting::Reporter,
         service::{self, Preparation},
         shared_clock::SharedClock,
@@ -31,10 +32,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -88,9 +86,8 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             selected.configuration(),
         )?;
         clock.testing_skew(&config)?;
-        let settings = settings::Settings::read(&config)?;
-        settings.statistics.validate()?;
-        let user = configured_user(&config, b"dns")?
+        let dns = Service::new(config)?;
+        let user = configured_user(dns.configuration(), b"dns")?
             .as_deref()
             .map(resolve_user)
             .transpose()?;
@@ -101,7 +98,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         // No helper, DNSSTUB, source task or new Unix endpoint exists yet.
         let pending = {
             let _entered = runtime.enter();
-            BoundListeners::prepare_before_identity(&config, b"dns", activation)?
+            BoundListeners::prepare_before_identity(dns.configuration(), b"dns", activation)?
         };
         let privileges = apply_privileges(user.as_ref(), GroupsProfile::WithInitgroups)?;
         if user.is_some() {
@@ -112,7 +109,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             );
             startup_check(&reports)?;
         }
-        let bound = runtime.block_on(pending.finish_with_access(settings.unix.into()))?;
+        let bound = runtime.block_on(pending.finish_with_access(dns.local_access().into()))?;
         for error in bound.failures() {
             reports.warning(
                 "dns.listener.alternate",
@@ -126,20 +123,10 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
                 .map(|control| control.register().map_err(|failure| failure.error))
                 .transpose()?
         };
-        runtime.block_on(foreground::run(
-            foreground::Inputs {
-                config,
-                settings,
-                bound,
-                clock,
-                reports: reports.clone(),
-            },
-            parent,
-            async {
-                child.ready()?;
-                Ok(())
-            },
-        ))
+        runtime.block_on(dns.run(bound, clock, reports.clone(), parent, async {
+            child.ready()?;
+            Ok(())
+        }))
     })();
     let result = service::retain_diagnostic(result, reports.take_error());
     let result = child

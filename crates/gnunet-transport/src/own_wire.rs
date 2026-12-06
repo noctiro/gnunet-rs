@@ -3,7 +3,8 @@
 //! Network classification and record expiry are unsigned hints. A verified
 //! certificate binds only its original native address and generation timestamp
 //! to the verifying peer; it grants no listener, resource or reachability lease.
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, hash512};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
+use gnunet_hash::hash512;
 use gnunet_types::Error;
 
 /// Official `GNUNET_SIGNATURE_PURPOSE_TRANSPORT_ADDRESS`.
@@ -194,12 +195,8 @@ fn decode_signature(input: &[u8]) -> Result<[u8; 64], Error> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Protocol mutation assertions preserve the exact original record."
-    )]
     use super::*;
-    use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_eddsa::EddsaPrivateKey;
 
     #[test]
     fn original_region_and_unsigned_fields_have_distinct_authority() -> Result<(), Error> {

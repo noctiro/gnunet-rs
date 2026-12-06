@@ -192,10 +192,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare retention across real cursor lifetimes"
-    )]
     fn shared_revision_survives_until_the_last_cursor_finishes() -> Result<(), Error> {
         let mut core = Core::new(gnunet_identity::Limits::default(), Vec::new())?;
         let mut key = [0x42; 36];

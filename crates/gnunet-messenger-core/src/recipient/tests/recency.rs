@@ -24,12 +24,12 @@ fn deliver<'id>(
     epoch: &Hash,
     flags: u32,
 ) -> Result<Hash, Error> {
-    let hash = gnunet_crypto::hash512(&bytes[68..]);
+    let hash = gnunet_hash::hash512(&bytes[68..]);
     core.on_notification(
         source,
         wire::Response::Receive {
             key: &ROOM,
-            sender: &gnunet_crypto::hash512(&signer.public_key()?),
+            sender: &gnunet_hash::hash512(&signer.public_key()?),
             context: &[0; 64],
             hash: &hash,
             epoch,
@@ -61,7 +61,7 @@ fn nonrecent_signed_epoch_history_cannot_change_the_live_cursor_or_sync_roots() 
         hpke_key: wire::keys::HpkePublicKey::new(&hpke)?,
     };
     let bytes = signed(&remote, &REMOTE, &live, body, 0)?;
-    let historical = gnunet_crypto::hash512(&bytes.expose()[68..]);
+    let historical = gnunet_hash::hash512(&bytes.expose()[68..]);
     deliver(
         &mut core,
         address.1,
@@ -106,7 +106,7 @@ fn authenticated_recent_duplicate_promotes_once_even_when_it_matches_a_get() -> 
         },
         10,
     )?;
-    let hash = gnunet_crypto::hash512(&bytes.expose()[68..]);
+    let hash = gnunet_hash::hash512(&bytes.expose()[68..]);
     let first = written_get(&mut core, address, hash)?;
     deliver(&mut core, address.1, &local, bytes.expose(), &epoch, 0)?;
     drain(&mut core, address.0)?;

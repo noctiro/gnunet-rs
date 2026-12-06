@@ -13,14 +13,18 @@ independently of `official-core`.
 that unchanged Vec to its caller. `send` retains that same `SendOperation<Message>`; no source is regenerated or
 automatically replayed after loss. Retained source allocation capacities (including spare bytes), operation metadata,
 retained outgoing frames/bytes and complete receive frames are separately bounded. Every payload write updates the pure original owner before another input
-frame can be processed. Full local writing is not remote application delivery. The terminal `Finished` action returns the original source allocation.
+frame can be processed. Full local writing is not remote application delivery.
+Host source rows grow on demand. The pure owner selects a slot and the host
+reserves that coordinate before either the request ID or the source is committed.
 For large sends, the queue keeps a separate CORE prefix and shares the source
 allocation. The outgoing budget still charges the complete wire length.
 
-`Activity.payload` is a private-minted per-send `PayloadWrite`, present only
-after positive CORE_SEND bytes. It retains the original epoch, peer,
-SendId and cumulative byte range; INIT and send-request bytes have no such
-receipt. `Finished.payload` retains exact zero/partial/full physical state. These counts include the local IPC envelope and never assert remote receipt. `request_available` observes original request/frontier/native allocation capacity
+`Activity.payload` contains a `PayloadWrite` only after positive CORE_SEND
+bytes. `Progress::Finished(SendFinished)` pairs the terminal byte state with
+the result and original source allocation. Both observations carry the same
+original send and peer; the peer identifies its connection epoch. The counts
+include the IPC envelope. `request_available` observes request, frontier and
+native allocation capacity
 without reserving it or consuming an ID. This local admission observation is
 separate from the later wire SendReady. `poll` and `clock` expose the same driver
 and source clock for containing coordinators.

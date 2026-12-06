@@ -15,9 +15,11 @@ ordinary DNS only after `NotGns`, optional VPN allocation, and the reply on the
 original listener. On Linux, FreeBSD, macOS and Windows, wildcard listeners retain
 the local address and ingress from each datagram. Replies use that address and
 carry the original zone for link-local IPv6. The listener discards datagrams
-with missing or conflicting packet information. Every phase uses the original
-finite canonical and native query targets. VPN reply TTL is capped by both the
-original GNS expiration and requested lease target. Allocation, cancellation and close do not prove remote
+with missing or conflicting packet information. The runtime registers one native
+alarm for the earliest original request deadline. Query work and reply delivery
+share the request's first stop reason and its finite logical and native targets.
+VPN reply TTL is capped by the original GNS expiration and requested lease target.
+Allocation, cancellation and close do not prove remote
 forwarding or lease revocation. Unsupported GNS records may produce a normal
 zero-answer DNS reply, with source-record, skipped and packed counts kept apart.
 
@@ -25,7 +27,9 @@ Call the native guard before canonical/provider work. After permanent Stop call
 `begin_close` and keep polling `poll_close` on the same owner. `into_report`
 physically drops any unobserved remainder and records it as unresolved; neither
 Drop nor an observation timeout grants quiescence. Reports contain metadata and
-original errors, never question names, packets or record bodies.
+original errors, never question names, packets or record bodies. A request
+event and the runtime's first failure can share one `SharedRequestReport`
+after the request has settled.
 
 The packet profile projects A, AAAA, canonical DNS-wire CNAME and VPN
 allocations. It validates upstream source, original request token, wire
@@ -42,6 +46,9 @@ frames are released before the next phase.
 Endpoint metadata is shared; each client obtains a fallible provider
 copy and its own Instance/operations. This does not clone live I/O or native
 operation authority. Ordinary DNS requests keep separate sockets and retry state
-and share one receive workspace. The public with-TLD recursion limit is 128. Connection
-retries retain each source's first owned error and bounded counts alongside
+and share one receive workspace. A validated upstream response is retained
+through downstream send. The transaction ID is restored in its buffer, which
+is kept for large replies and compacted for small replies. The public with-TLD
+recursion limit is 128. Connection retries retain each source's first owned
+error and bounded counts alongside
 terminal cleanup observations.

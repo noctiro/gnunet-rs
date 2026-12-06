@@ -19,15 +19,13 @@ pub struct Keyword<'a> {
     mandatory: bool,
 }
 impl<'a> Keyword<'a> {
-    /// Borrow a representable literal keyword. Empty mandatory text represents
-    /// the official marker-only `%2B` term. Optional empty text, an optional
-    /// leading plus, quotes and NUL cannot round-trip through the URI syntax.
+    /// Borrow a literal lookup label and its separate mandatory flag.
+    ///
+    /// # Errors
+    /// Rejects embedded NUL, which would truncate a C lookup label. KSK URI
+    /// encoding checks its own grammar separately.
     pub fn new(text: &'a [u8], mandatory: bool) -> Result<Self, Error> {
-        if (text.is_empty() && !mandatory)
-            || text.contains(&0)
-            || text.contains(&b'"')
-            || (!mandatory && text.first() == Some(&b'+'))
-        {
+        if text.contains(&0) {
             return Err(Error::InvalidInput);
         }
         Ok(Self {
@@ -60,7 +58,10 @@ impl<'a> Keyword<'a> {
     /// Number of decoded payload bytes; no mandatory marker is included.
     #[must_use]
     pub fn len(self) -> usize {
-        self.bytes().count()
+        match self.text {
+            Text::Plain(text) => text.len(),
+            Text::Encoded(_) | Text::User(_) => self.bytes().count(),
+        }
     }
     /// Whether the payload is empty. A marker-only mandatory term has no payload
     /// bytes but still counts as one term in its keyword URI.
@@ -71,11 +72,14 @@ impl<'a> Keyword<'a> {
     /// Write decoded payload atomically with respect to capacity rejection.
     pub fn write(self, output: &mut [u8]) -> Result<usize, Error> {
         let n = self.len();
-        if output.len() < n {
-            return Err(Error::Capacity);
-        }
-        for (slot, byte) in output.iter_mut().zip(self.bytes()) {
-            *slot = byte;
+        let output = output.get_mut(..n).ok_or(Error::Capacity)?;
+        match self.text {
+            Text::Plain(text) => output.copy_from_slice(text),
+            Text::Encoded(_) | Text::User(_) => {
+                for (slot, byte) in output.iter_mut().zip(self.bytes()) {
+                    *slot = byte;
+                }
+            }
         }
         Ok(n)
     }
@@ -149,8 +153,8 @@ enum Terms<'a> {
     UserArgs(&'a [&'a [u8]]),
 }
 
-/// Ordered keyword artifact view. Serialization retains order and duplicates;
-/// interpreting the search's optional/mandatory sets belongs to the FS owner.
+/// Ordered lookup terms, including duplicates and labels without a KSK URI form.
+/// Interpreting the search's optional and mandatory sets belongs to the FS owner.
 #[derive(Clone, Copy, Debug)]
 pub struct Keywords<'a> {
     terms: Terms<'a>,
@@ -276,7 +280,7 @@ impl<'a> Keywords<'a> {
     pub const fn len(self) -> usize {
         self.count
     }
-    /// A successfully constructed keyword URI always has at least one term.
+    /// A constructed keyword view always has at least one term.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.count == 0
@@ -292,13 +296,17 @@ impl<'a> Keywords<'a> {
     pub(crate) fn encoded_len(self) -> Result<usize, Error> {
         let mut length = self.count - 1;
         for keyword in self.iter() {
-            if !keyword.mandatory && (keyword.is_empty() || keyword.bytes().next() == Some(b'+')) {
-                return Err(Error::InvalidInput);
-            }
+            let mut bytes = keyword.bytes().peekable();
             if keyword.mandatory {
                 length = length.checked_add(3).ok_or(Error::Overflow)?;
+            } else if matches!(bytes.peek(), None | Some(b'+')) {
+                return Err(Error::InvalidInput);
             }
-            for byte in keyword.bytes() {
+            for byte in bytes {
+                // The public parser interprets %22 as syntax instead of data.
+                if byte == b'"' {
+                    return Err(Error::InvalidInput);
+                }
                 length = length
                     .checked_add(if codec::plain(byte) { 1 } else { 3 })
                     .ok_or(Error::Overflow)?;

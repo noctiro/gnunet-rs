@@ -2,10 +2,6 @@
 //! The actor emits only a STORE failure and an unacknowledged loss; no saved
 //! success, durable ACK, authenticated peer or backend commit is fabricated.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Original wire IDs, finite native ownership, real bytes, credit and explicit local outcomes are checked"
-)]
 use gnunet_peerstore_client_host::{
     Cancel, Client, Command, Error as ClientError, Filter, Instance, Kind, Limits, Outcome,
     Progress, Reason, Record, RecordPhase, Submission,
@@ -13,29 +9,13 @@ use gnunet_peerstore_client_host::{
     ipc::{Envelope, Request, Response},
 };
 use gnunet_wire::official::MessageHeader;
-use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
+use std::{error::Error, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     time::Instant,
 };
 type Failure = Box<dyn Error + Send + Sync>;
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Result<Self, Failure> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gpsc-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;
@@ -177,8 +157,8 @@ fn real_original_mqs_failure_no_store_replay_iteration_and_monitor_credit() -> R
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let scratch = Scratch::new()?;
-        let path = scratch.0.join("p");
+        let scratch = gnunet_test_fixtures::private_directory()?;
+        let path = scratch.path().join("p");
         let listener = UnixListener::bind(&path)?;
         let server = tokio::spawn(actor(listener));
         let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
@@ -261,14 +241,19 @@ fn real_original_mqs_failure_no_store_replay_iteration_and_monitor_credit() -> R
                 _ => {}
             }
         }
-        let stopped = client.iterate(filter(), expires)?;
+        let stopped = client.iterate(filter(), None)?;
+        assert_eq!(client.next_deadline(), None);
         loop {
             match client.drive(deadline).await? {
                 Progress::Written {
                     operation,
                     command: Command::Start,
                     ..
-                } if operation == stopped => assert_eq!(client.cancel(stopped)?, Cancel::Draining),
+                } if operation == stopped => {
+                    assert_eq!(client.cancel(stopped)?, Cancel::Draining);
+                    let latest = clock.sample()?.now.as_micros() + limits.retirement_grace_micros;
+                    assert!(client.next_deadline().is_some_and(|at| at <= latest));
+                }
                 Progress::Completed {
                     operation,
                     outcome:
@@ -286,7 +271,7 @@ fn real_original_mqs_failure_no_store_replay_iteration_and_monitor_credit() -> R
         assert_eq!(client.pending(), 0);
         let mut monitor_instance = Instance::new();
         let mut monitor = Client::new_monitor(&mut monitor_instance, source(), limits)?;
-        let watched = monitor.monitor(filter(), true, expires)?;
+        let watched = monitor.monitor(filter(), true, None)?;
         let mut syncs = 0;
         let mut lives = 0;
         let mut initials = 0;
@@ -366,8 +351,8 @@ fn partial_store_stays_charged_and_drains_original_bytes_after_cancel() -> Resul
         .enable_all()
         .build()?
         .block_on(async {
-            let scratch = Scratch::new()?;
-            let path = scratch.0.join("p");
+            let scratch = gnunet_test_fixtures::private_directory()?;
+            let path = scratch.path().join("p");
             let listener = UnixListener::bind(&path)?;
             let value = [0x8d; 4096];
             let original = Record {

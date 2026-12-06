@@ -1,9 +1,9 @@
 //! Network read-ahead for already authenticated sibling references.
-use super::{Error, Lookup};
-use gnunet_fs::content::{NodeRef, TAG_BYTES};
-use gnunet_service_runtime::framing::{Framed, OwnedFrame, ReadStep};
+use super::{Error, Lookup, lookup::Reply};
+use gnunet_fs::content::{HashedCiphertext, HashedFrame, HashedFrameInput, NodeRef};
+use gnunet_service_runtime::framing::{Framed, ReadStep};
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::fs::{BlockType, CLIENT_PUT_PREFIX, Response};
+use gnunet_wire::official::fs::CLIENT_PUT_PREFIX;
 use std::{
     future::poll_fn,
     io,
@@ -15,13 +15,13 @@ mod tests;
 
 // A single native MQ retains about 2 MiB of reordered ciphertext even when
 // the operator admits a larger number of outstanding requests globally.
-const MAX_BUFFERED: usize = 64;
+const MAX_BUFFERED: u32 = 64;
 
 enum Phase {
     Unsent,
     Queued,
     Written,
-    Ready(OwnedFrame),
+    Ready(HashedFrame),
     Delivered,
 }
 
@@ -44,6 +44,8 @@ struct Slot {
 pub(super) struct Window {
     slots: Vec<Slot>,
     front: usize,
+    // Within one connection, locations before this cursor never need a write.
+    next_unsent: usize,
 }
 
 impl Window {
@@ -64,18 +66,7 @@ impl Window {
             }
             return Ok(true);
         }
-        let rotate = lookup.queries == lookup.options.queries_per_connection;
-        let remaining = if rotate || !lookup.connected {
-            lookup.options.queries_per_connection
-        } else {
-            lookup.options.queries_per_connection - lookup.queries
-        };
-        let capacity = lookup
-            .options
-            .request_parallelism
-            .get()
-            .min(remaining)
-            .min(MAX_BUFFERED as u32) as usize;
+        let capacity = lookup.batch_capacity(MAX_BUFFERED);
         if capacity < 2 {
             return Ok(false);
         }
@@ -93,11 +84,7 @@ impl Window {
         for request in [first, second].into_iter().chain(leaves) {
             self.add(request);
         }
-        if rotate {
-            lookup.channel.detach();
-            lookup.connected = false;
-            lookup.queries = 0;
-        }
+        lookup.rotate_if_spent();
         Ok(true)
     }
 
@@ -123,6 +110,25 @@ impl Window {
         self.slots.push(Slot { request, source });
     }
 
+    fn queue_next(
+        &mut self,
+        send: impl FnOnce(u64, NodeRef) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        while let Some(slot) = self.slots.get_mut(self.next_unsent) {
+            if let Source::Query(query) = &mut slot.source
+                && matches!(query.phase, Phase::Unsent)
+            {
+                // A refused admission leaves this exact query at the cursor.
+                send(self.next_unsent as u64, slot.request)?;
+                query.phase = Phase::Queued;
+                self.next_unsent += 1;
+                break;
+            }
+            self.next_unsent += 1;
+        }
+        Ok(())
+    }
+
     pub(super) async fn fetch(&mut self, lookup: &mut Lookup) -> Result<(), Error> {
         poll_fn(|cx| self.poll_front(lookup, cx)).await
     }
@@ -139,26 +145,10 @@ impl Window {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(result) => result?,
         }
-        let framed = lookup.channel.framing().ok_or(Fault::NotReady)?;
-        if framed.queued_frames() == 0
-            && let Some((index, request, query)) =
-                self.slots
-                    .iter_mut()
-                    .enumerate()
-                    .find_map(|(index, slot)| match &mut slot.source {
-                        Source::Query(query) if matches!(query.phase, Phase::Unsent) => {
-                            Some((index, slot.request, query))
-                        }
-                        _ => None,
-                    })
-        {
-            if lookup.queries >= lookup.options.queries_per_connection {
-                return Poll::Ready(Err(Fault::Capacity.into()));
-            }
-            lookup.queue(index as u64, BlockType::DBLOCK, request.key().query)?;
-            query.phase = Phase::Queued;
+        if lookup.framing()?.queued_frames() == 0 {
+            self.queue_next(|origin, request| lookup.queue(origin, request))?;
         }
-        let framed = lookup.channel.framing_mut().ok_or(Fault::NotReady)?;
+        let framed = lookup.framing()?;
         let mut progress = false;
         if framed.queued_frames() != 0 {
             match framed.poll_write(cx) {
@@ -207,40 +197,46 @@ impl Window {
     }
 
     fn accept(&mut self, framed: &mut Framed<u64>) -> Result<(), Error> {
-        let wire = framed.frame().ok_or(Fault::NotReady)?;
-        let wire_len = wire.len();
-        let put = match Response::decode(wire)? {
-            Response::Put(put) => put,
-            Response::Unknown(_) => {
-                framed.release_frame();
-                return Ok(());
-            }
-            _ => return Err(Fault::Malformed.into()),
-        };
-        let key = gnunet_crypto::hash512(put.block);
-        let candidate = self
-            .slots
-            .iter_mut()
-            .find_map(|slot| match &mut slot.source {
-                Source::Query(query)
-                    if matches!(query.phase, Phase::Written) && slot.request.key().query == key =>
+        let wire_len = framed.frame().ok_or(Fault::NotReady)?.len();
+        framed
+            .with_retainable_frame_input(wire_len, |input| -> Result<(), Error> {
+                let Some(shape) = Reply::decode(input.bytes())?.map(|reply| reply.shape()) else {
+                    return Ok(());
+                };
+                let hashed = HashedFrameInput::new(input, CLIENT_PUT_PREFIX)?;
+                let block = hashed.ciphertext();
+                let Some((request, query)) = self.slots.iter_mut().find_map(|slot| match &mut slot
+                    .source
                 {
-                    Some((slot.request, query))
-                }
-                _ => None,
-            });
-        let Some((request, query)) = candidate else {
-            framed.release_frame();
-            return Ok(());
-        };
-        if put.block_type != BlockType::DBLOCK
-            || put.block.len() != request.node().plaintext_bytes() + TAG_BYTES
-        {
-            return Err(Fault::Authentication.into());
-        }
-        let frame = framed.try_take_frame(wire_len)?.ok_or(Fault::Stale)?;
-        query.phase = Phase::Ready(frame);
+                    Source::Query(query)
+                        if matches!(query.phase, Phase::Written)
+                            && &slot.request.key().query == block.query() =>
+                    {
+                        Some((slot.request, query))
+                    }
+                    _ => None,
+                }) else {
+                    return Ok(());
+                };
+                shape.check(request)?;
+                query.phase = Phase::Ready(hashed.retain(wire_len)?);
+                Ok(())
+            })
+            .ok_or(Fault::NotReady)??;
+        framed.release_frame();
         Ok(())
+    }
+
+    fn rewind_queries(&mut self) {
+        self.next_unsent = self.slots.len();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if let Source::Query(query) = &mut slot.source
+                && !matches!(query.phase, Phase::Ready(_) | Phase::Delivered)
+            {
+                query.phase = Phase::Unsent;
+                self.next_unsent = self.next_unsent.min(index);
+            }
+        }
     }
 
     fn reconnect(
@@ -250,13 +246,7 @@ impl Window {
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), Error>> {
         lookup.lost(error)?;
-        for slot in &mut self.slots {
-            if let Source::Query(query) = &mut slot.source
-                && !matches!(query.phase, Phase::Ready(_) | Phase::Delivered)
-            {
-                query.phase = Phase::Unsent;
-            }
-        }
+        self.rewind_queries();
         cx.waker().wake_by_ref();
         Poll::Pending
     }
@@ -268,7 +258,7 @@ impl Window {
         })
     }
 
-    fn front_frame(&self) -> Option<&OwnedFrame> {
+    fn front_frame(&self) -> Option<&HashedFrame> {
         match &self.slots[self.front_query()?].source {
             Source::Query(Query {
                 phase: Phase::Ready(frame),
@@ -278,27 +268,37 @@ impl Window {
         }
     }
 
-    pub(super) fn block(&self) -> Result<&[u8], Error> {
+    pub(super) fn block(&self) -> Result<HashedCiphertext<'_>, Error> {
         let frame = self.front_frame().ok_or(Fault::NotReady)?;
-        Ok(&frame.bytes()[CLIENT_PUT_PREFIX..])
+        Ok(frame.ciphertext())
     }
 
-    pub(super) fn release(&mut self) -> Result<(), Error> {
+    /// Finish this leaf and return the original frame only after its last use.
+    pub(super) fn release(&mut self) -> Result<Option<HashedFrame>, Error> {
         let index = self.front_query().ok_or(Fault::NotReady)?;
         let Source::Query(query) = &mut self.slots[index].source else {
             return Err(Fault::Stale.into());
         };
-        if !matches!(query.phase, Phase::Ready(_)) {
-            return Err(Fault::NotReady.into());
-        }
-        if query.last_use == self.front {
-            query.phase = Phase::Delivered;
-        }
+        let retired = if query.last_use == self.front {
+            match std::mem::replace(&mut query.phase, Phase::Delivered) {
+                Phase::Ready(frame) => Some(frame),
+                previous => {
+                    query.phase = previous;
+                    return Err(Fault::NotReady.into());
+                }
+            }
+        } else {
+            if !matches!(query.phase, Phase::Ready(_)) {
+                return Err(Fault::NotReady.into());
+            }
+            None
+        };
         self.front += 1;
         if !self.has_pending() {
             self.slots.clear();
             self.front = 0;
+            self.next_unsent = 0;
         }
-        Ok(())
+        Ok(retired)
     }
 }

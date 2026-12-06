@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[features]
+helper-process = ["gnunet-tun-host/helper-process"]
+
 [dependencies]
 gnunet-exit = { workspace = true, features = ["alloc"] }
 gnunet-vpn.workspace = true
@@ -12,7 +16,6 @@ gnunet-tun-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-dns.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
-gnunet-crypto.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 getrandom.workspace = true
@@ -21,5 +24,6 @@ tokio = { workspace = true, features = ["net", "time", "rt"] }
 [lints]
 workspace = true
 [dev-dependencies]
-gnunet-cadet.workspace = true
+gnunet-cadet = { workspace = true, features = ["service"] }
+gnunet-cadet-host = { workspace = true, features = ["service"] }
 tokio = { workspace = true, features = ["io-util"] }

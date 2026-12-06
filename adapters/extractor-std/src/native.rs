@@ -167,22 +167,30 @@ impl Provider {
                 "complete in-memory input",
             )));
         }
-        self.run(ptr::null(), bytes.as_ptr().cast(), bytes.len(), &mut guard)
+        self.run(
+            ptr::null(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            self.limits.output_bytes,
+            &mut guard,
+        )
     }
 
     #[cfg(unix)]
     pub(crate) fn extract_filename<E>(
         &mut self,
         name: &std::ffi::CStr,
+        output_bytes: usize,
         guard: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Extraction, Failure<E>> {
-        self.run(name.as_ptr(), ptr::null(), 0, guard)
+        self.run(name.as_ptr(), ptr::null(), 0, output_bytes, guard)
     }
 
     #[cfg(windows)]
     pub(crate) fn extract_mapping<E>(
         &mut self,
         mapping: &gnunet_native::filesystem::ReadMapping,
+        output_bytes: usize,
         guard: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Extraction, Failure<E>> {
         let address = mapping.as_ptr().map_err(|source| {
@@ -191,7 +199,7 @@ impl Provider {
                 source,
             })
         })?;
-        self.run(ptr::null(), address, mapping.len(), guard)
+        self.run(ptr::null(), address, mapping.len(), output_bytes, guard)
     }
 
     fn run<E, G: FnMut() -> Result<(), E>>(
@@ -199,13 +207,15 @@ impl Provider {
         filename: *const c_char,
         data: *const c_void,
         size: usize,
+        output_bytes: usize,
         guard: &mut G,
     ) -> Result<Extraction, Failure<E>> {
         if !self.library.is_open() {
             return Err(Failure::native(NativeError::Closed));
         }
         guard().map_err(Failure::caller)?;
-        let mut collected = Collector::new(self.limits, guard).map_err(Failure::native)?;
+        let mut collected =
+            Collector::new(self.limits, output_bytes, guard).map_err(Failure::native)?;
         collected.check()?;
         // SAFETY: synchronous standard API; either the original held descriptor
         // name or complete borrowed memory is valid for the whole call. The

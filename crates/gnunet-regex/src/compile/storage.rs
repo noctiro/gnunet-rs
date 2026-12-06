@@ -24,6 +24,14 @@ impl<'a, T> Buffer<'a, T> {
         Self::Heap(Vec::new())
     }
 
+    #[cfg(feature = "alloc")]
+    pub(super) fn backing_bytes(&self) -> usize {
+        match self {
+            Self::Fixed { slots, .. } => size_of_val(&**slots),
+            Self::Heap(items) => items.capacity() * size_of::<T>(),
+        }
+    }
+
     fn reserve(&mut self, count: usize, max: usize, kind: Limit) -> Result<(), BuildError> {
         let end = self.len().checked_add(count).ok_or(BuildError::Overflow)?;
         if end > max {

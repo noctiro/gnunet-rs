@@ -1,7 +1,6 @@
 //! Official zonemaster settings plus explicit Rust resource ceilings.
 use crate::{Failure, nonce, owner, service};
-use gnunet_config::Configuration;
-use gnunet_config::ProcessEnvironment;
+use gnunet_config::{Configuration, Environment, ProcessEnvironment};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -30,11 +29,10 @@ pub struct Settings {
     pub grace: Duration,
 }
 fn number(c: &Configuration, section: &[u8], key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(if c.have_value(section, key) {
-        usize::try_from(c.get_number(section, key)?)?
-    } else {
-        default
-    })
+    Ok(c.get_optional_number(section, key)?
+        .map(usize::try_from)
+        .transpose()?
+        .unwrap_or(default))
 }
 fn time(
     c: &Configuration,
@@ -42,11 +40,9 @@ fn time(
     key: &[u8],
     default: Duration,
 ) -> Result<Duration, Failure> {
-    let d = if c.have_value(section, key) {
-        Duration::from_micros(c.get_time(section, key)?)
-    } else {
-        default
-    };
+    let d = c
+        .get_optional_time(section, key)?
+        .map_or(default, Duration::from_micros);
     if d.is_zero()
         || d.as_micros() >= u128::from(u64::MAX)
         || tokio::time::Instant::now().checked_add(d).is_none()
@@ -56,12 +52,36 @@ fn time(
     Ok(d)
 }
 fn flag(c: &Configuration, section: &[u8], key: &[u8], default: bool) -> Result<bool, Failure> {
-    Ok(if c.have_value(section, key) {
-        c.get_yesno(section, key)?
-    } else {
-        default
-    })
+    Ok(c.get_optional_yesno(section, key)?.unwrap_or(default))
 }
+
+fn nonce_config(
+    c: &Configuration,
+    environment: &impl Environment,
+    section: &[u8],
+    maximum_keys: usize,
+) -> Result<nonce::Config, Failure> {
+    if c.get(section, b"NONCE_DIRECTORY").is_some() {
+        let directory = c.get_absolute_filename(section, b"NONCE_DIRECTORY", environment)?;
+        return Ok(nonce::Config::new(directory, maximum_keys)?);
+    }
+
+    let data_home = c
+        .expand_absolute_filename(b"${GNUNET_DATA_HOME}", environment)
+        .map_err(|error| {
+            format!(
+                "set [zonemaster-rust] NONCE_DIRECTORY or an absolute GNUNET_DATA_HOME: {error}"
+            )
+        })?;
+    let directory = data_home.join("gns-publication-rust-v1");
+    let root = c
+        .expand_absolute_filename(b"${GNUNET_HOME}", environment)
+        .ok()
+        .filter(|home| nonce::absolute_without_parent(home) && data_home.starts_with(home))
+        .unwrap_or(data_home);
+    Ok(nonce::Config::managed(root, directory, maximum_keys)?)
+}
+
 impl Settings {
     /// Read only actual official settings and explicit Rust budgets. This
     /// touches no key/store, listener, crypto worker, helper or route.
@@ -70,18 +90,10 @@ impl Settings {
         let mut owner = owner::Limits::default();
         let mut service = service::Limits::default();
         let resources = b"zonemaster-rust";
-        let nonce_directory = if c.have_value(resources, b"NONCE_DIRECTORY") {
-            c.get_filename(resources, b"NONCE_DIRECTORY", &ProcessEnvironment)?
-        } else {
-            let raw = b"${GNUNET_DATA_HOME}/gns-publication-rust-v1";
-            let expanded = c.expand_dollar(raw, &ProcessEnvironment)?;
-            if expanded == raw {
-                return Err("set [zonemaster-rust] NONCE_DIRECTORY or GNUNET_DATA_HOME".into());
-            }
-            c.expand_filename(&expanded, &ProcessEnvironment)?
-        };
-        let nonce = nonce::Config::new(
-            nonce_directory,
+        let nonce = nonce_config(
+            c,
+            &ProcessEnvironment,
+            resources,
             number(c, resources, b"MAX_NONCE_KEYS", 65536)?,
         )?;
         core.jobs = number(c, resources, b"MAX_JOBS", core.jobs)?;

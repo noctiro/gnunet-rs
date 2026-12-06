@@ -1,7 +1,7 @@
 //! As-shot gains from Nikon Type 3 binary records.
 
 use super::cipher::{Cipher, SerialFormat};
-use super::{Kind, NRW_DATA, NRW_SIGNATURE, Records, Row, Tiff};
+use super::{Kind, NRW_DATA, NRW_SIGNATURE, Row, Selection, Tiff};
 use crate::extraction::formats::{
     camera::{AsShotGains, Rational},
     tiff::reader::ByteOrder,
@@ -16,10 +16,10 @@ pub(super) fn is_field(tag: u16) -> bool {
 
 pub(super) fn read<E>(
     note: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
-    records: &Records,
+    records: &Selection,
 ) -> Result<Option<AsShotGains>, E> {
     let color = if let Some(row) = records
-        .field(COLOR_BALANCE)
+        .unique_complete(COLOR_BALANCE)
         .filter(|row| row.kind() == Kind::Undefined)
         && let Some(layout) = note
             .read_field_range(&row, 0, 4)?
@@ -33,6 +33,20 @@ pub(super) fn read<E>(
     let (gains, ratios_read) = match color {
         Some((row, Layout::Fixed { window, encoding })) => {
             (encoding.read(window, note, row, records)?, None)
+        }
+        Some((row, Layout::RatiosOrSplitQ8(window))) => {
+            if records.contains(WHITE_BALANCE_RED_BLUE) {
+                return Ok(read_ratios(note, records)?
+                    .and_then(|[red, blue]| AsShotGains::from_red_blue(red, blue)));
+            }
+            return Ok(window.read(note, row, records)?.and_then(|bytes| {
+                // The J5 records R and B in Q8 around two 0x0200 words. The
+                // separate as-shot ratios confirm this in AUTO and CLOUDY.
+                let [red, 0x0200, 0x0200, blue] = short_quartet(&bytes, order) else {
+                    return None;
+                };
+                GainScale::Q8.gains(red, blue)
+            }));
         }
         Some((row, Layout::Presets(window))) => {
             let ratios = read_ratios(note, records)?;
@@ -51,7 +65,7 @@ pub(super) fn read<E>(
         return Ok(gains);
     }
     if let Some(row) = records
-        .field(NRW_DATA)
+        .unique_complete(NRW_DATA)
         .filter(|row| matches!(row.kind(), Kind::Undefined | Kind::Byte))
         && let Some(gains) = coolpix_balance(note, row)?
     {
@@ -98,6 +112,10 @@ impl GainScale {
 
     fn red_blue(self, [a, b, c, d]: [u8; 4], order: ByteOrder) -> Option<AsShotGains> {
         let [red, blue] = [[a, b], [c, d]].map(|word| u64::from(order.short(word)));
+        self.gains(red, blue)
+    }
+
+    fn gains(self, red: u64, blue: u64) -> Option<AsShotGains> {
         let green = self.unity();
         AsShotGains::new([red, green, green, blue])
     }
@@ -113,6 +131,7 @@ enum Layout {
         encoding: Encoding,
     },
     Presets(SampleWindow),
+    RatiosOrSplitQ8(SampleWindow),
 }
 
 enum Encoding {
@@ -127,7 +146,7 @@ impl Encoding {
         window: SampleWindow,
         note: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
         row: Row,
-        records: &Records,
+        records: &Selection,
     ) -> Result<Option<AsShotGains>, E> {
         let order = note.byte_order();
         Ok(match self {
@@ -200,6 +219,7 @@ impl Layout {
             (b"0402", 622) => masked(4, 158, Channels::Grbg, decimal),
             (b"0403", 630) => masked(4, 160, Channels::Grbg, decimal),
             (b"0404", 1228) => masked(4, 162, Channels::Rggb, decimal),
+            (b"0405", 648) => Self::RatiosOrSplitQ8(SampleWindow::masked(4, 192, decimal)),
             (b"0500" | b"0502", 256) => plain(4, Channels::Grbg),
             (b"0803", 166) => Self::Fixed {
                 window: SampleWindow::masked(4, 36, decimal),
@@ -222,7 +242,7 @@ impl SampleWindow {
         self,
         note: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
         row: Row,
-        records: &Records,
+        records: &Selection,
     ) -> Result<Option<[u8; N]>, E> {
         let cipher = if let Some(mask) = self.mask {
             let Some(cipher) = Cipher::read(note, records, mask.serial)? else {
@@ -247,10 +267,10 @@ impl SampleWindow {
 
 fn read_ratios<E>(
     note: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
-    records: &Records,
+    records: &Selection,
 ) -> Result<Option<[Rational; 2]>, E> {
     let Some(row) = records
-        .field(WHITE_BALANCE_RED_BLUE)
+        .unique_complete(WHITE_BALANCE_RED_BLUE)
         .filter(|row| row.kind() == Kind::Rational && row.count() == 4)
     else {
         return Ok(None);

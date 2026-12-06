@@ -1,9 +1,5 @@
 //! Actual Unix MQ effects retain original DHT owners across partial IO.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Socket tests assert actual bytes and original recipients."
-)]
 use gnunet_dht_client_host::{
     Action, Cancel, Client, EndpointSource, Event, Get, Instance, Limits, LossCause, Monitor,
     Outcome, Progress, ipc,
@@ -199,7 +195,7 @@ fn reconnect_restores_intent_but_never_replays_partial_put() -> Result<(), Failu
             for _ in 0..4{let b=frame(&mut old).await?;match ipc::Request::decode(&b)?{ipc::Request::Get(g)=>{id=Some(g.id);assert_eq!(g.key,&key)},ipc::Request::Known(k)=>assert_eq!(k.hashes.iter().copied().collect::<Vec<_>>(),vec![[7;64]]),ipc::Request::MonitorStart(_)|ipc::Request::HelloGet=>{},_=>return Err("unexpected old subscription".into())}}
             let id=id.ok_or("no old GET")?;old.write_all(&result(&key,id,b"remembered")?).await?;let mut prefix=[0;1];old.read_exact(&mut prefix).await?;assert_eq!(prefix,[0]);rx.await?;let mut tail=Vec::new();old.read_to_end(&mut tail).await?;assert!(tail.is_empty());
             let(mut fresh,_)=listener.accept().await?;let mut restored=[false;4];
-            for _ in 0..4{let b=frame(&mut fresh).await?;match ipc::Request::decode(&b)?{ipc::Request::Get(g)=>{assert_eq!(g.id,id);assert_eq!(g.key,&key);restored[0]=true},ipc::Request::Known(k)=>{assert_eq!(k.hashes.iter().copied().collect::<Vec<_>>(),vec![[7;64],gnunet_crypto::hash512(b"remembered")]);restored[1]=true},ipc::Request::MonitorStart(_)=>restored[2]=true,ipc::Request::HelloGet=>restored[3]=true,_=>return Err("one-shot replayed onto replacement MQ".into())}}
+            for _ in 0..4{let b=frame(&mut fresh).await?;match ipc::Request::decode(&b)?{ipc::Request::Get(g)=>{assert_eq!(g.id,id);assert_eq!(g.key,&key);restored[0]=true},ipc::Request::Known(k)=>{assert_eq!(k.hashes.iter().copied().collect::<Vec<_>>(),vec![[7;64],gnunet_hash::hash512(b"remembered")]);restored[1]=true},ipc::Request::MonitorStart(_)=>restored[2]=true,ipc::Request::HelloGet=>restored[3]=true,_=>return Err("one-shot replayed onto replacement MQ".into())}}
             assert!(restored.into_iter().all(|v|v));fresh.write_all(&result(&key,id,b"fresh")?).await?;let mut monitor=[0;88];ipc::MonitorGet{options:0,block_type:8,hop_count:0,replication:1,key:&key}.encode(&mut monitor)?;fresh.write_all(&monitor).await?;let mut absent=[0;4];ipc::encode_hello(None,false,&mut absent)?;fresh.write_all(&absent).await?;
             let mut end=[0;1];assert_eq!(fresh.read(&mut end).await?,0);Ok::<_,Failure>(())
         });

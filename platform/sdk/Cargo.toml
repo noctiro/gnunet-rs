@@ -10,20 +10,27 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 gnunet-config.workspace = true
+gnunet-gns-client-host.workspace = true
 gnunet-node-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-vpn.workspace = true
 gnunet-vpn-host.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "sync", "time"] }
 
-[target.'cfg(target_os = "ios")'.dependencies]
+[target.'cfg(any(all(target_os = "ios", not(target_abi = "macabi")), target_os = "visionos"))'.dependencies]
 block2.workspace = true
-gnunet-native = { workspace = true, features = ["dns-proxy"] }
-gnunet-service-dns = { path = "../../apps/gnunet-service-dns", features = ["apple-dns-proxy"] }
+gnunet-apple-dns-provider-host.workspace = true
 
 [dev-dependencies]
 gnunet-regex.workspace = true
 gnunet-wire.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
+gnunet-gnscrypto = { workspace = true, features = ["payload"] }
+gnunet-gnsrecord.workspace = true
+gnunet-namecache-client-host.workspace = true
+gnunet-test-fixtures.workspace = true
 
 [lints]
 workspace = true

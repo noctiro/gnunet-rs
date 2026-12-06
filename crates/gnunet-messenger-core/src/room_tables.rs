@@ -206,10 +206,6 @@ mod tests {
     use crate::{SourceRole, storage::RetainedBudget, wire::padding};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert room partition bounds and reuse through the actual tables"
-    )]
     fn reclaimed_room_tables_do_not_retain_rows() -> Result<(), Error> {
         let limits = Limits {
             rooms: 2,

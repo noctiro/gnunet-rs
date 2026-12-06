@@ -60,8 +60,4 @@ OPERATION_TIMEOUT, WORK_UNITS, PAILLIER_KEY_CANDIDATES and PAILLIER_REJECTIONS
 configure that profile before native reservation. Final policy validation
 rejects inconsistent session/native/aggregate limits; it never silently changes
 algorithms. Both startup and normal activity yield between bounded turns so
-single-threaded runtime drivers remain schedulable. Storage reservations are not
-resident-memory or throughput measurements.
-
-Runtime and interoperability qualification is tracked in the central
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+single-threaded runtime drivers remain schedulable.

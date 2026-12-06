@@ -17,11 +17,9 @@ acquisition.
 | `x86_64-pc-windows-msvc` | `Microsoft.Windows.WDK.x64` | `Microsoft.Windows.SDK.CPP.x64` |
 | `aarch64-pc-windows-msvc` | `Microsoft.Windows.WDK.ARM64` | `Microsoft.Windows.SDK.CPP.ARM64` |
 
-This package's WDK license uses **pre-release terms**. The accepted private
-development inputs do not establish permission for live deployment or SDK
-redistribution. Review the supplied license; the tool's MPL license does not
-grant rights to distribute Microsoft's files. Generated SDK files stay under
-`target/` and must not be vendored into the repository.
+This WDK package uses **pre-release license terms**. Keep generated SDK files
+under `target/` and review the supplied WDK license before deployment or
+redistribution.
 
 The checked input profile is fixed:
 
@@ -33,10 +31,8 @@ The checked input profile is fixed:
 | OS declarations | `NTDDI_VERSION=0x0A000012` (`NTDDI_WIN11_BR`), `_WIN32_WINNT=WINVER=0x0A00` |
 | NDIS declarations | `NDIS630=1` |
 
-These select header declarations; they do not establish a driver's minimum OS
-or runtime support. Supporting a different SDK profile requires a separate
-C/Rust ABI comparison. A NuGet version without a prerelease suffix does not
-establish a release license.
+These macros select header declarations; confirm runtime OS support separately.
+Changing the SDK profile requires a new C/Rust ABI comparison.
 
 ## Generate and compile
 

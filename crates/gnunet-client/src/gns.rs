@@ -3,18 +3,28 @@
 //! Record replies are structural observations from the selected GNS service.
 //! Zone authentication, recursion and encrypted-block verification belong to
 //! that service; a client write is not a successful name resolution.
-use gnunet_gnsrecord::{RecordData, RecordSet, RecordType, ZONE_WIRE_LEN, ZoneKey};
+use gnunet_gnsrecord::{
+    RECORD_HEADER_LEN, RecordData, RecordSet, RecordType, ZONE_WIRE_LEN, ZoneKey,
+};
 use gnunet_types::Error;
-use gnunet_wire::official::{Frame, MessageHeader, message_type};
+use gnunet_wire::official::{Frame, MAX_MESSAGE_SIZE, MessageHeader, message_type};
 mod owner;
-pub use owner::{AttemptId, Client, Epoch, Instance, Outbound, QueryId, Received};
+pub use owner::{
+    AttemptId, Client, Epoch, Instance, Outbound, PendingAnswer, PendingOutbound, QueryId, Received,
+};
 
 /// Pinned public service's name extent limit, excluding the terminating NUL.
 pub const MAX_NAME_BYTES: usize = 252;
+/// Depth sent by the ordinary GNUnet lookup API when no limit is supplied.
+pub const DEFAULT_RECURSION_DEPTH: u16 = 128;
 /// Official lookup header before typed zone and terminated name.
 pub const LOOKUP_HEADER_LEN: usize = 20;
+/// Official lookup size with the terminating NUL and an empty name.
+pub const LOOKUP_MIN_LEN: usize = LOOKUP_HEADER_LEN + ZONE_WIRE_LEN + 1;
 /// Official reply header before the serialized record set.
 pub const RESULT_HEADER_LEN: usize = 12;
+/// Upper bound on the number of record headers that fit in a lookup reply.
+pub const MAX_RESULT_RECORDS: usize = (MAX_MESSAGE_SIZE - RESULT_HEADER_LEN) / RECORD_HEADER_LEN;
 
 /// Four unchanged ID bytes echoed by the service. Zero is a legal ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +69,20 @@ pub struct Parameters {
     /// Full DNS/GNS record type, including extension values.
     pub record_type: RecordType,
 }
+
+impl Parameters {
+    /// Create an ordinary lookup with the official client recursion depth.
+    #[must_use]
+    pub const fn new(zone: ZoneKey, record_type: RecordType, options: LocalOptions) -> Self {
+        Self {
+            zone,
+            options,
+            recursion_depth: DEFAULT_RECURSION_DEPTH,
+            record_type,
+        }
+    }
+}
+
 /// Borrowed official type500 request, without casefolding or normalization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Lookup<'a> {
@@ -136,7 +160,7 @@ impl<'a> Lookup<'a> {
     /// Exact immutable frame length.
     #[must_use]
     pub const fn encoded_len(self) -> usize {
-        LOOKUP_HEADER_LEN + ZONE_WIRE_LEN + self.name.len() + 1
+        LOOKUP_MIN_LEN + self.name.len()
     }
     /// Encode without modifying output on refusal.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
@@ -151,8 +175,9 @@ impl<'a> Lookup<'a> {
         output[10..12].copy_from_slice(&self.parameters.recursion_depth.to_be_bytes());
         output[12..16].copy_from_slice(&self.parameters.record_type.value().to_be_bytes());
         output[16..20].copy_from_slice(&(ZONE_WIRE_LEN as u32).to_be_bytes());
-        output[20..20 + ZONE_WIRE_LEN].copy_from_slice(&self.parameters.zone.to_wire());
-        output[20 + ZONE_WIRE_LEN..n - 1].copy_from_slice(self.name);
+        let name_start = LOOKUP_HEADER_LEN + ZONE_WIRE_LEN;
+        output[LOOKUP_HEADER_LEN..name_start].copy_from_slice(&self.parameters.zone.to_wire());
+        output[name_start..n - 1].copy_from_slice(self.name);
         output[n - 1] = 0;
         Ok(n)
     }

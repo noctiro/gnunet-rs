@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native pairing tests assert same-object read leases and canonical-file refusal"
-)]
 use super::*;
 use gnunet_native::filesystem::validate_readonly;
 use std::{

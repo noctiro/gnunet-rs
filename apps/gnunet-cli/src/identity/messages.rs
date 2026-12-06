@@ -1,7 +1,7 @@
 //! Real CLI consumers of the existing standard HPKE envelope helper.
 use super::{Result, SecretKey, crypt, keys};
 use gnunet::{
-    clients::identity::clock::RuntimeClock, crypto::Entropy, gnsrecord::ZoneKey,
+    clients::identity::clock::RuntimeClock, gnsrecord::ZoneKey, types::Entropy,
     types::Error as Fault,
 };
 use std::{

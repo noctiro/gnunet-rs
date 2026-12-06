@@ -109,10 +109,6 @@ impl PluginFunctions for Extension<'_> {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Test assertions accompany fallible fixture construction"
-)]
 fn custom_plugin_callbacks_preserve_inputs_first_match_and_owning_drop() -> Result<(), Error> {
     let calls = Cell::new(0);
     let other = Cell::new(0);
@@ -191,10 +187,6 @@ fn custom_plugin_callbacks_preserve_inputs_first_match_and_owning_drop() -> Resu
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Test assertions accompany fallible fixture construction"
-)]
 fn owning_builtin_registry_routes_all_installed_types_without_allocator_state() -> Result<(), Error>
 {
     let plugins = [

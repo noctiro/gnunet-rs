@@ -27,6 +27,8 @@ pub mod message_type;
 pub mod messenger;
 /// Official NAMECACHE encrypted-block client IPC.
 pub mod namecache;
+/// Official NAMESTORE local IPC and serialized record sets.
+#[cfg(feature = "namestore")]
 pub mod namestore;
 /// Official NAT native-address IPC and external test frames.
 pub mod nat;
@@ -47,17 +49,18 @@ pub mod scalarproduct;
 pub mod set;
 pub mod seti;
 pub mod setu;
+pub mod statistics;
 pub mod testing;
 mod time;
+pub mod transport_application;
 /// Official physical-queue monitoring and virtual-link listing IPC.
 pub mod transport_monitor;
 pub mod vpn;
 
-pub use frame::{
-    Frame, FrameParts, Frames, MessageHeader, MessageSequence, MessageType, SignaturePurpose,
-};
+pub use frame::{Frame, FrameParts, Frames, MessageHeader, MessageSequence, MessageType};
 #[cfg(feature = "shared-frame")]
 pub use frame_storage::{FrameStorage, FrameView, SharedFrame, SharedFrameTail};
+pub use gnunet_types::{SIGNATURE_PURPOSE_LEN, SignaturePurpose};
 #[cfg(feature = "alloc")]
 pub use owned_frame::{FrameBuffer, FrameInput, OwnedFrame};
 pub use time::{AbsoluteTime, RelativeTime};
@@ -68,8 +71,6 @@ pub const UPSTREAM_REVISION: &str = "346358e26d4dcc2dc4f51bef5d52dca29c7d8165";
 pub const HEADER_LEN: usize = 4;
 /// Largest frame expressible by the official 16-bit total-size field.
 pub const MAX_MESSAGE_SIZE: usize = u16::MAX as usize;
-/// Official `GNUNET_CRYPTO_SignaturePurpose` header size (`gnunet_crypto_lib.h:119`).
-pub const SIGNATURE_PURPOSE_LEN: usize = 8;
 
 /// Official DATASTORE service wire/client operations.
 pub mod datastore;

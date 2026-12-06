@@ -10,7 +10,7 @@ use crate::{
     fixed::{Store, iteration_end, iteration_row},
     ipc::{Iteration, Request, Response},
 };
-use gnunet_gnsrecord::{RecordFlags, RecordSet, RecordType};
+use gnunet_gnsrecord::{RecordFlags, RecordSet, RecordType, ZoneKey};
 use gnunet_types::Error;
 // A transformation of one original record; retaining its original bytes and
 // removing it are distinct, so deleted references cannot reappear by fallback.
@@ -20,27 +20,6 @@ enum Rewrite {
     Remove,
 }
 impl Job {
-    pub(super) fn initialize(&mut self) -> Result<(), Error> {
-        match self.mode {
-            Mode::StoreAttribute | Mode::StoreCredential => {
-                let request = Store::from_request(self.request()?).ok_or(Error::Conflict)?;
-                if request.requested_id().is_zero() {
-                    self.transition(Phase::Scan)
-                } else {
-                    self.prepare_object(None)
-                }
-            }
-            Mode::DeleteAttribute | Mode::DeleteCredential => self.transition(Phase::Scan),
-            Mode::Issue | Mode::Revoke | Mode::Iterate(_) => self.transition(Phase::Public),
-            Mode::Consume => {
-                let Request::ConsumeTicket { ticket, .. } = self.request()? else {
-                    return Err(Error::Conflict);
-                };
-                self.issuer = Some(capability(ticket)?.1);
-                self.transition(Phase::ConsumeAuth)
-            }
-        }
-    }
     pub(super) fn action(&self) -> Result<Action<'_>, Error> {
         Ok(match self.phase {
             Phase::Public => Action::PublicKey { key: self.key()? },
@@ -250,24 +229,13 @@ impl Job {
         Ok(())
     }
     fn prepare_object(&mut self, generated: Option<Identifier>) -> Result<(), Error> {
-        let assigned = Store::from_request(self.request()?)
-            .ok_or(Error::Conflict)?
-            .assign_id(generated)?;
-        let mut label = [0; IDENTIFIER_LABEL_BYTES];
-        assigned.label(&mut label)?;
-        let data = Blob::encode(&self.quota, assigned.encoded_len()?, |out| {
-            Ok(assigned.encode_record(out)?.data.len())
-        })?;
-        let row = Row::build(&self.quota, &label, &[assigned.record(data.expose())])?;
+        let request = Store::from_request(self.request()?).ok_or(Error::Conflict)?;
+        let row = Row::store(&self.quota, request, generated)?;
         self.changes.push(row)?;
         self.transition(Phase::Writing(0))
     }
     fn attributes_requested(&self) -> Result<AttributeList<'_>, Error> {
-        if let Request::IssueTicket { attributes, .. } = self.request()? {
-            Ok(attributes)
-        } else {
-            Err(Error::Conflict)
-        }
+        self.original.issue().map(|(attributes, _)| attributes)
     }
     fn issue_after_scan(&mut self) -> Result<(), Error> {
         // An exact set match reuses a real observed capability. Prefix matches,
@@ -310,12 +278,7 @@ impl Job {
         self.next_presentation()
     }
     fn matching_ticket(&self) -> Result<Option<usize>, Error> {
-        let Request::IssueTicket {
-            uri, attributes, ..
-        } = self.request()?
-        else {
-            return Err(Error::Conflict);
-        };
+        let (attributes, uri) = self.original.issue()?;
         for (index, row) in self.rows.iter().enumerate() {
             let (mut ticket, mut rp, mut refs, mut pres) = (None, None, 0usize, 0usize);
             let mut matching = true;
@@ -356,8 +319,7 @@ impl Job {
                     _ => {}
                 }
             }
-            if !matching || ticket.is_none() || rp != Some(uri.expose()) || refs != attributes.len()
-            {
+            if !matching || ticket.is_none() || rp != Some(uri) || refs != attributes.len() {
                 continue;
             }
             let mut required = 0;
@@ -429,22 +391,27 @@ impl Job {
     fn prepare_ticket_store(&mut self) -> Result<(), Error> {
         let ticket = Ticket::decode(self.ticket.as_ref().ok_or(Error::NotReady)?.expose())?;
         let (label, _) = capability(ticket)?;
-        let Request::IssueTicket {
-            uri, attributes, ..
-        } = self.request()?
-        else {
-            return Err(Error::Conflict);
-        };
+        let (attributes, uri) = self.original.issue()?;
         let mut records = Table::new(&self.quota, self.quota.limits.records)?;
-        let mut identifiers = Table::new(&self.quota, self.quota.limits.items)?;
-        for a in attributes.iter() {
-            identifiers.push(Blob::copy(&self.quota, a.id.bytes())?)?;
-        }
-        for id in identifiers.iter() {
+        let id_bytes = Identifier::ZERO.bytes().len();
+        let total = attributes
+            .len()
+            .checked_mul(id_bytes)
+            .ok_or(Error::Overflow)?;
+        // The row borrows each exact reference until serialization. Keep
+        // those fixed-width payloads in one zeroizing allocation.
+        let identifiers = Blob::encode(&self.quota, total, |out| {
+            let mut written = 0;
+            for (attribute, id) in attributes.iter().zip(out.chunks_exact_mut(id_bytes)) {
+                written += attribute.id.encode(id)?;
+            }
+            Ok(written)
+        })?;
+        for id in identifiers.expose().chunks_exact(id_bytes) {
             records.push(object_record(
                 RecordType::RECLAIM_ATTRIBUTE_REF,
                 self.quota.limits.refresh_micros,
-                id.expose(),
+                id,
             ))?;
         }
         for p in self.presentations.iter() {
@@ -464,7 +431,7 @@ impl Job {
         records.push(object_record(
             RecordType::TXT,
             self.quota.limits.refresh_micros,
-            uri.expose(),
+            uri,
         ))?;
         let row = Row::build(&self.quota, label, &records)?;
         drop(records);
@@ -1004,7 +971,7 @@ impl Job {
         }
     }
     pub(super) fn success(&mut self) -> Result<(), Error> {
-        let rid = self.request_id()?;
+        let rid = self.request_id();
         let bytes = match self.mode {
             Mode::StoreAttribute
             | Mode::StoreCredential
@@ -1040,28 +1007,6 @@ impl Job {
         };
         self.install_output(bytes, true)
     }
-    fn encode_response(&self, response: Response<'_>) -> Result<Blob, Error> {
-        Blob::encode(&self.quota, response.encoded_len()?, |out| {
-            response.encode(out)
-        })
-    }
-    fn install_output(&mut self, bytes: Blob, final_item: bool) -> Result<(), Error> {
-        if self.output.is_some() {
-            return Err(Error::WouldBlock);
-        }
-        self.serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
-        self.output = Some(super::engine::PendingOutput {
-            token: Output {
-                domain: self.domain.clone(),
-                serial: self.serial,
-            },
-            bytes,
-            stage: 0,
-            exposed: 0,
-            final_item,
-        });
-        Ok(())
-    }
     pub(super) fn fail(&mut self, error: Error) -> Result<(), Error> {
         if self.end.is_some() {
             return Ok(());
@@ -1084,32 +1029,8 @@ impl Job {
             // complete snapshot that the provider never supplied.
             return Ok(());
         }
-        let rid = self.request_id()?;
-        let response = match self.mode {
-            Mode::Issue => Response::Ticket {
-                rid,
-                ticket: None,
-                uri: None,
-                presentations: PresentationList::empty(),
-            },
-            Mode::Revoke => Response::Revoked {
-                rid,
-                result: u32::MAX,
-            },
-            Mode::Consume => Response::Consumed {
-                rid,
-                result: if error == Error::Authentication {
-                    0
-                } else {
-                    u32::MAX
-                },
-                reserved: 0,
-                identity: self.issuer,
-                attributes: AttributeList::empty(),
-                presentations: PresentationList::empty(),
-            },
-            _ => Response::Success { rid, result: -1 },
-        };
+        let rid = self.request_id();
+        let response = failure_response(self.mode, rid, self.issuer, error);
         let bytes = self.encode_response(response)?;
         self.install_output(bytes, true)
     }
@@ -1120,7 +1041,7 @@ impl Job {
         if self.credit == 0 || self.output.is_some() || self.end.is_some() {
             return Ok(());
         }
-        let rid = self.request_id()?;
+        let rid = self.request_id();
         let issuer = self.issuer.ok_or(Error::NotReady)?;
         while let Some(row) = self.rows.get(self.cursor) {
             let records = self.row_records(row)?;
@@ -1140,5 +1061,38 @@ impl Job {
         }
         let bytes = self.encode_response(iteration_end(kind, rid))?;
         self.install_output(bytes, true)
+    }
+}
+
+pub(super) fn failure_response(
+    mode: Mode,
+    rid: u32,
+    issuer: Option<ZoneKey>,
+    error: Error,
+) -> Response<'static> {
+    match mode {
+        Mode::Issue => Response::Ticket {
+            rid,
+            ticket: None,
+            uri: None,
+            presentations: PresentationList::empty(),
+        },
+        Mode::Revoke => Response::Revoked {
+            rid,
+            result: u32::MAX,
+        },
+        Mode::Consume => Response::Consumed {
+            rid,
+            result: if error == Error::Authentication {
+                0
+            } else {
+                u32::MAX
+            },
+            reserved: 0,
+            identity: issuer,
+            attributes: AttributeList::empty(),
+            presentations: PresentationList::empty(),
+        },
+        _ => Response::Success { rid, result: -1 },
     }
 }

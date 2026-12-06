@@ -106,6 +106,50 @@ impl<'a> Wire<'a> {
     }
 }
 
+/// Immutable uncompressed v2 metadata for a consumer that retains its wire bytes.
+#[cfg(feature = "alloc")]
+pub struct OwnedUncompressed(alloc::boxed::Box<[u8]>);
+
+#[cfg(feature = "alloc")]
+impl OwnedUncompressed {
+    /// Validate one complete uncompressed artifact. Returns `None` for a v1 null marker.
+    pub fn validate(bytes: alloc::boxed::Box<[u8]>, limits: Limits) -> Result<Option<Self>, Error> {
+        match decode_uncompressed(&bytes, limits, Mode::Strict)? {
+            Decoded::NullMarker => Ok(None),
+            Decoded::Present(_) => Ok(Some(Self(bytes))),
+        }
+    }
+
+    /// Borrow the same wire allocation and its checked entry boundaries.
+    #[must_use]
+    pub fn metadata(&self) -> Metadata<'_> {
+        // Strict validation proved the conversion and exact body consumption.
+        let count = word(&self.0, 4) as usize;
+        Metadata {
+            wire: &self.0,
+            body: &self.0[HEADER_BYTES..],
+            total: count,
+            accepted: count,
+            unused: 0,
+            recovery: None,
+            compressed: false,
+        }
+    }
+
+    /// Borrow the complete present v2 wire artifact.
+    #[must_use]
+    pub fn wire(&self) -> Wire<'_> {
+        Wire(&self.0)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl AsRef<[u8]> for OwnedUncompressed {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// A raw artifact's null marker is distinct from a present empty container.
 #[derive(Clone, Copy, Debug)]
 pub enum Decoded<'a> {

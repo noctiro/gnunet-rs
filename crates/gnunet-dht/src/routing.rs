@@ -4,8 +4,9 @@
 //! independently of BLOCK result groups. Candidate admission/authentication is
 //! the underlay owner's responsibility; this planner cannot create a session.
 use core::{cmp::Ordering, num::NonZeroUsize};
-use gnunet_crypto::{Entropy, hash512};
-use gnunet_types::Error;
+use gnunet_hash::hash512;
+use gnunet_types::{Entropy, Error};
+use gnunet_wire::official::dht::PEER_BLOOM_LEN;
 
 pub(crate) mod roster;
 use roster::Roster;
@@ -15,39 +16,48 @@ pub const MAX_REPLICATION: usize = 16;
 const BUCKET_COUNT: usize = 64 * u8::BITS as usize;
 /// Official peer Bloom filter, including its false-positive semantics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PeerBloom([u8; 128]);
+pub struct PeerBloom([u8; PEER_BLOOM_LEN]);
 impl PeerBloom {
     /// Start an empty visited-peer filter.
     #[must_use]
     pub const fn empty() -> Self {
-        Self([0; 128])
+        Self([0; PEER_BLOOM_LEN])
     }
     /// Retain the exact untrusted filter bytes, without treating a match as proof.
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; 128]) -> Self {
+    pub const fn from_bytes(bytes: [u8; PEER_BLOOM_LEN]) -> Self {
         Self(bytes)
     }
     /// Official serialized bits.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 128] {
+    pub const fn as_bytes(&self) -> &[u8; PEER_BLOOM_LEN] {
         &self.0
     }
     /// Insert SHA512(public identity), using sixteen big-endian uint32 positions.
     pub fn insert_key(&mut self, key: &[u8; 64]) {
-        for word in key.as_chunks::<4>().0 {
-            let bit = (u32::from_be_bytes(*word) % 1024) as usize;
-            self.0[bit / 8] |= 1 << (bit % 8);
+        for (byte, mask) in Self::locations(key) {
+            self.0[byte] |= mask;
         }
     }
     /// A possible membership match, never an identity/authentication decision.
     #[must_use]
     pub fn contains_key(&self, key: &[u8; 64]) -> bool {
-        key.as_chunks::<4>().0.iter().all(|word| {
-            let bit = (u32::from_be_bytes(*word) % 1024) as usize;
-            self.0[bit / 8] & (1 << (bit % 8)) != 0
-        })
+        Self::locations(key).all(|(byte, mask)| self.0[byte] & mask != 0)
+    }
+
+    fn locations(key: &[u8; 64]) -> impl Iterator<Item = (usize, u8)> + '_ {
+        const BYTE_BITS: usize = u8::BITS as usize;
+        const FILTER_BITS: u32 = (PEER_BLOOM_LEN * BYTE_BITS) as u32;
+        key.as_chunks::<{ size_of::<u32>() }>()
+            .0
+            .iter()
+            .map(|word| {
+                let bit = (u32::from_be_bytes(*word) % FILTER_BITS) as usize;
+                (bit / BYTE_BITS, 1 << (bit % BYTE_BITS))
+            })
     }
 }
+
 impl Default for PeerBloom {
     fn default() -> Self {
         Self::empty()
@@ -110,7 +120,7 @@ impl Estimate {
         if hop > self.0 * 4.0 {
             return 0;
         }
-        if hop > self.0 * 2.0 {
+        if self.beyond_probabilistic_range(hop) {
             return 1;
         }
         let r = f64::from(replication.clamp(1, MAX_REPLICATION as u16) - 1);
@@ -119,6 +129,40 @@ impl Estimate {
         let fractional = target - whole as f64;
         let extra = f64::from(draw) / 4_294_967_296.0 < fractional;
         (whole + usize::from(extra)).min(MAX_REPLICATION)
+    }
+
+    fn beyond_probabilistic_range(self, hop: f64) -> bool {
+        hop > self.0 * 2.0
+    }
+}
+
+/// The operation and current network estimate used to choose its R5N fanout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Forwarding {
+    /// Validated logarithmic estimate of the current network size.
+    pub estimate: Estimate,
+    /// Number of hops already taken by the message.
+    pub hop: u16,
+    /// Requested replication, normalized by the official R5N fanout rule.
+    pub replication: u16,
+}
+
+impl Forwarding {
+    fn fanout(self, entropy: &mut impl Entropy) -> Result<usize, Error> {
+        let draw = if self.replication <= 1
+            || self
+                .estimate
+                .beyond_probabilistic_range(f64::from(self.hop))
+        {
+            0
+        } else {
+            random(entropy)? as u32
+        };
+        Ok(self.estimate.fanout(self.hop, self.replication, draw))
+    }
+
+    fn random_walk(self) -> bool {
+        self.estimate.random_walk(self.hop)
     }
 }
 /// One already admitted peer candidate. `origin` remains the caller's original
@@ -192,20 +236,38 @@ impl<T: Copy> Roster for SliceRoster<'_, T> {
 /// Atomic routing plan; failure exposes no partially updated external Bloom filter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Plan<T: Copy> {
-    selected: [Option<T>; MAX_REPLICATION],
+    recipients: Recipients<T>,
     bloom: PeerBloom,
+}
+
+/// Original sessions selected for one forwarding turn, in wire queue order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Recipients<T: Copy> {
+    selected: [Option<T>; MAX_REPLICATION],
     len: usize,
 }
+
+impl<T: Copy> Recipients<T> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = T> + '_ {
+        self.selected[..self.len].iter().flatten().copied()
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+}
+
 impl<T: Copy> Plan<T> {
     fn push(&mut self, origin: T, key: &[u8; 64]) {
-        self.selected[self.len] = Some(origin);
-        self.len += 1;
+        self.recipients.selected[self.recipients.len] = Some(origin);
+        self.recipients.len += 1;
         self.bloom.insert_key(key);
     }
 
     /// Selected distinct original sessions, in forwarding order.
     pub fn selected(&self) -> impl Iterator<Item = T> + '_ {
-        self.selected[..self.len].iter().flatten().copied()
+        self.recipients.iter()
     }
     /// Filter after inserting local identity and all selected destinations.
     #[must_use]
@@ -215,25 +277,24 @@ impl<T: Copy> Plan<T> {
 
     #[cfg(feature = "alloc")]
     pub(crate) const fn len(&self) -> usize {
-        self.len
+        self.recipients.len()
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn into_parts(self) -> (Recipients<T>, PeerBloom) {
+        (self.recipients, self.bloom)
     }
 }
 /// Construct one bounded plan. At most `bucket_size` original candidates from
 /// each of the 512 buckets are eligible. Source fallback is eight; the shipped
 /// normal configuration explicitly selects four. The caller supplies this policy.
 /// Entropy refusal leaves all caller-owned candidates/filter untouched.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The original candidate slice, filter, routing policy and entropy port are independent caller-owned inputs."
-)]
 pub fn plan<T: Copy>(
     local: &[u8; 32],
     target: &[u8; 64],
     candidates: &[Candidate<T>],
     visited: PeerBloom,
-    estimate: Estimate,
-    hop: u16,
-    replication: u16,
+    forwarding: Forwarding,
     bucket_size: usize,
     entropy: &mut impl Entropy,
 ) -> Result<Plan<T>, Error> {
@@ -243,7 +304,7 @@ pub fn plan<T: Copy>(
         peers: candidates,
         bucket_size,
     };
-    Selection::new(&local, target).plan(&roster, visited, estimate, hop, replication, entropy)
+    Selection::new(&local, target).plan(&roster, visited, forwarding, entropy)
 }
 /// Whether local is no farther than every eligible unfiltered candidate.
 #[must_use]
@@ -306,27 +367,22 @@ impl<'a> Selection<'a> {
         &self,
         candidates: &R,
         visited: PeerBloom,
-        estimate: Estimate,
-        hop: u16,
-        replication: u16,
+        forwarding: Forwarding,
         entropy: &mut impl Entropy,
     ) -> Result<Plan<R::Origin>, Error> {
         let mut result = Plan {
-            selected: [None; MAX_REPLICATION],
+            recipients: Recipients {
+                selected: [None; MAX_REPLICATION],
+                len: 0,
+            },
             bloom: visited,
-            len: 0,
         };
         result.bloom.insert_key(self.local);
-        let draw = if f64::from(hop) > estimate.0 * 2.0 || replication <= 1 {
-            0
-        } else {
-            random(entropy)? as u32
-        };
-        let count = estimate.fanout(hop, replication, draw);
+        let count = forwarding.fanout(entropy)?;
         if count == 0 {
             return Ok(result);
         }
-        if estimate.random_walk(hop) {
+        if forwarding.random_walk() {
             roster::random_walk(candidates, &mut result, count, entropy)?;
         } else {
             for _ in 0..count {

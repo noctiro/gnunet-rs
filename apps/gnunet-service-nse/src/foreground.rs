@@ -13,6 +13,28 @@ use std::{
     task::Poll,
 };
 
+struct AdmissionReporter<'a>(&'a Reporter);
+
+impl startup::AdmissionDiagnostics for AdmissionReporter<'_> {
+    fn report(&mut self, failure: startup::AdmissionFailure) -> Result<(), Failure> {
+        self.0.warning(
+            "nse.admission",
+            format_args!(
+                "nse unadmitted subscriber {:?}: {}",
+                failure.peer, failure.error
+            ),
+        );
+        if self.failed() {
+            return Err(Box::new(failure.error));
+        }
+        Ok(())
+    }
+
+    fn failed(&self) -> bool {
+        self.0.failed()
+    }
+}
+
 pub(super) async fn run(
     config: &Configuration,
     bound: BoundListeners,
@@ -30,64 +52,55 @@ pub(super) async fn run(
         stop.poll_stop(cx)
             .map(|result| result.map_err(io::Error::other))
     });
-    let mut instance = gnunet_ipc_unix::handle::Instance::new();
+    let on_ready = |bound: &BoundListeners, peer: [u8; 32]| {
+        if ready.get() {
+            return Ok(());
+        }
+        for error in bound.failures() {
+            reports.warning(
+                "nse.listener.alternate",
+                format_args!("nse alternate listener: {error}"),
+            );
+        }
+        if reports.failed() {
+            return Err(io::Error::other(
+                "NSE selected logger failed before readiness",
+            ));
+        }
+        let mut output = io::stdout().lock();
+        write!(output, "READY ")?;
+        for byte in peer {
+            write!(output, "{byte:02x}")?;
+        }
+        writeln!(output)?;
+        output.flush()?;
+        ready.set(true);
+        Ok(())
+    };
+    let observe_socket = |event| {
+        if matches!(&event, SocketEvent::Failed(error) if error.is_emfile()) {
+            return;
+        }
+        let level = if matches!(&event, SocketEvent::Failed(_)) {
+            Level::WARNING
+        } else {
+            Level::DEBUG
+        };
+        reports.message(level, "nse.socket", format_args!("nse socket: {event:?}"));
+    };
+    let mut instance = gnunet_statistics_host::handle::Instance::new();
     let result = startup::foreground_listening_with_clock(
         config,
         bound,
         Limits::default(),
-        |bound, peer| {
-            if ready.get() {
-                return Ok(());
-            }
-            for error in bound.failures() {
-                reports.warning(
-                    "nse.listener.alternate",
-                    format_args!("nse alternate listener: {error}"),
-                );
-            }
-            if reports.failed() {
-                return Err(io::Error::other(
-                    "NSE selected logger failed before readiness",
-                ));
-            }
-            let mut output = io::stdout().lock();
-            write!(output, "READY ")?;
-            for byte in peer {
-                write!(output, "{byte:02x}")?;
-            }
-            writeln!(output)?;
-            output.flush()?;
-            ready.set(true);
-            Ok(())
+        startup::ForegroundHooks {
+            ready: on_ready,
+            shutdown,
+            observe_socket,
+            diagnostics: AdmissionReporter(&reports),
         },
         notification,
-        shutdown,
-        |event| {
-            if matches!(&event, SocketEvent::Failed(error) if error.is_emfile()) {
-                return;
-            }
-            let level = if matches!(&event, SocketEvent::Failed(_)) {
-                Level::WARNING
-            } else {
-                Level::DEBUG
-            };
-            reports.message(level, "nse.socket", format_args!("nse socket: {event:?}"));
-        },
         Arc::new(clock),
-        |failure| {
-            reports.warning(
-                "nse.admission",
-                format_args!(
-                    "nse unadmitted subscriber {:?}: {}",
-                    failure.peer, failure.error
-                ),
-            );
-            if reports.failed() {
-                return Err(Box::new(failure.error) as Failure);
-            }
-            Ok(())
-        },
-        || reports.failed(),
         statistics::Factory::new(&mut instance),
     )
     .await;

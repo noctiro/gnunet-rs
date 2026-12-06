@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 mod line;
+mod quota;
 pub(crate) use line::run;
+pub(crate) use quota::{LineLease, Registry};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Bounds {
@@ -89,6 +91,60 @@ impl Origin {
         self.at(self.now()?.checked_add(delta).ok_or(Fault::Overflow)?)
     }
 }
+
+/// Capture both initial deadlines before access policy or resource admission runs.
+pub(crate) struct Arrival<'clock> {
+    clock: &'clock dyn RuntimeClock,
+    origin: Origin,
+    first: Bounds,
+    startup: Bounds,
+    uncertainty: u64,
+}
+
+impl<'clock> Arrival<'clock> {
+    pub fn capture(clock: &'clock dyn RuntimeClock, limits: &Limits) -> Result<Self, Error> {
+        let origin = Origin::new(clock)?;
+        let first = origin
+            .at(u64::try_from(limits.first_input.as_micros()).map_err(|_| Fault::Overflow)?)?;
+        let startup =
+            origin.at(u64::try_from(limits.startup.as_micros()).map_err(|_| Fault::Overflow)?)?;
+        let uncertainty =
+            u64::try_from(limits.utc_uncertainty.as_micros()).map_err(|_| Fault::Overflow)?;
+        Ok(Self {
+            clock,
+            origin,
+            first,
+            startup,
+            uncertainty,
+        })
+    }
+
+    pub fn start(self) -> Result<Startup, Error> {
+        let control = Arc::new(Control::new(self.uncertainty));
+        control.targets(Some(self.first.earlier(self.startup)))?;
+        control.check(self.clock, false)?;
+        Ok(Startup {
+            origin: self.origin,
+            first: self.first,
+            startup: self.startup,
+            control,
+        })
+    }
+}
+
+pub(crate) struct Startup {
+    origin: Origin,
+    first: Bounds,
+    startup: Bounds,
+    control: Arc<Control>,
+}
+
+impl Startup {
+    pub fn control(&self) -> Arc<Control> {
+        self.control.clone()
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Known {
     pub peer: [u8; 32],
@@ -208,97 +264,6 @@ impl Control {
     }
 }
 
-pub(crate) struct Registry {
-    lines: Cell<usize>,
-    calls: Cell<usize>,
-    reserved: Cell<usize>,
-    failed: Cell<bool>,
-    limits: Limits,
-}
-impl Registry {
-    pub fn new(limits: Limits, fixed: usize) -> Result<Self, Error> {
-        if fixed > limits.total_retained_bytes {
-            return Err(Fault::Capacity.into());
-        }
-        Ok(Self {
-            lines: Cell::new(0),
-            calls: Cell::new(0),
-            reserved: Cell::new(fixed),
-            failed: Cell::new(false),
-            limits,
-        })
-    }
-    pub fn healthy(&self) -> bool {
-        !self.failed.get()
-    }
-    pub fn pending(&self) -> usize {
-        self.lines.get().saturating_add(self.calls.get())
-    }
-    pub fn line(self: &Rc<Self>) -> Result<LineLease, Error> {
-        let n = self.lines.get().checked_add(1).ok_or(Fault::Overflow)?;
-        let bytes = self
-            .reserved
-            .get()
-            .checked_add(self.limits.line_bytes)
-            .ok_or(Fault::Overflow)?;
-        if !self.healthy() {
-            return Err(Fault::NotReady.into());
-        }
-        if n > self.limits.clients || bytes > self.limits.total_retained_bytes {
-            return Err(Fault::Capacity.into());
-        }
-        self.lines.set(n);
-        self.reserved.set(bytes);
-        Ok(LineLease {
-            registry: self.clone(),
-        })
-    }
-    pub fn call(self: &Rc<Self>) -> Result<CallLease, Error> {
-        let n = self.calls.get().checked_add(1).ok_or(Fault::Overflow)?;
-        if !self.healthy() {
-            return Err(Fault::NotReady.into());
-        }
-        if n > self.limits.calls {
-            return Err(Fault::Capacity.into());
-        }
-        self.calls.set(n);
-        Ok(CallLease {
-            registry: self.clone(),
-        })
-    }
-}
-pub(crate) struct LineLease {
-    registry: Rc<Registry>,
-}
-impl Drop for LineLease {
-    fn drop(&mut self) {
-        match (
-            self.registry.lines.get().checked_sub(1),
-            self.registry
-                .reserved
-                .get()
-                .checked_sub(self.registry.limits.line_bytes),
-        ) {
-            (Some(n), Some(b)) => {
-                self.registry.lines.set(n);
-                self.registry.reserved.set(b);
-            }
-            _ => self.registry.failed.set(true),
-        }
-    }
-}
-pub(crate) struct CallLease {
-    registry: Rc<Registry>,
-}
-impl Drop for CallLease {
-    fn drop(&mut self) {
-        if let Some(n) = self.registry.calls.get().checked_sub(1) {
-            self.registry.calls.set(n);
-        } else {
-            self.registry.failed.set(true);
-        }
-    }
-}
 pub(crate) enum LocalEvent {
     RegistrationAccepted,
     Identity {
@@ -343,6 +308,9 @@ impl Events {
     }
     pub fn take(&self) -> Option<LocalEvent> {
         self.rows.borrow_mut().pop_front()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rows.borrow().is_empty()
     }
     pub fn progress(&self) {
         self.activity.set(true);

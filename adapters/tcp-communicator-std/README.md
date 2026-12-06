@@ -13,8 +13,8 @@ Each IPC read/write step offers at most 32 KiB to the socket. Peer TCP sockets
 borrow read windows on demand once input is available. When a peer cannot
 advance, a small unread tail can move into a compact buffer and return the
 window to the shared pool. The pool keeps at most one spare and releases it
-when the last session retires. Preamble bytes stay with their original peer in
-storage sized to that prefix.
+when the last session retires. The four-byte preamble and small retained tails
+stay inline with their original peer's read cursor.
 
 An admitted large TRANSPORT SEND transfers the original receive allocation to
 the peer's waiting queue, retaining at most the fixed SEND prefix in addition
@@ -23,12 +23,16 @@ directly into their outgoing IPC allocation. Fixed control messages use a
 small shared buffer.
 
 Normal PROGRAM startup, paired replay storage and native process epochs are
-owned by [the TCP runtime](../tcp-runtime-std/); remaining work is tracked in
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+owned by [the TCP runtime](../tcp-communicator-runtime-std/).
 
 ## Session and service contracts
 
-Use Communicator::new, admit or admit_connecting, then drive with the original combined process Clock + ReplayHistory port and entropy. Session objects are boxed owners of caller-provided independent backing pools; there are no self-references, leaks, unsafe lifetime extensions or hidden runtimes. The caller supplies the process PILS identity, canonical sockets, listeners, configuration, reconnect attempts and persistent signature monotime. Logical deadline time can regress and is separate from signature monotime.
+Pass the connected `ServiceConnections { peerstore, transport }` to
+`Communicator::new`. Admit peers with `admit` or `admit_connecting` and drive them
+with the process `Clock` and `ReplayHistory` ports and entropy. Session objects
+own their caller-provided backing. The caller supplies the PILS identity,
+sockets, listeners, configuration, reconnect attempts and persistent signature
+monotime. Logical deadline time can regress and is separate from signature monotime.
 
 CREATE requests are retained in a bounded owned queue. Their CreateId capabilities bind the original process, service epoch and request serial. created requires this capability and reports connect-attempt admission, not successful authentication. Shutdown refuses queued and later CREATE requests and finishes existing peers. Service loss retires the old callback epoch; reconnect registers once and reannounces surviving queue identities. A failed or canceled wait never fabricates an application ACK.
 
@@ -41,9 +45,10 @@ timer. Effects blocked on shared service or replay capacity are retried on the
 next owner poll. Each ready peer rotates through its connect, read, write and
 effect tasks. An idle peer releases oversized empty protocol buffers; busy
 peers reuse their backing. A retired peer's waker cannot schedule a successor in
-the same slot. Separate deadline indexes retain the original native and protocol
-handshake bounds and the current session timer. One native wait arms the
-earliest handshake bound.
+the same slot. Live session rows are packed, so the row allocation can shrink
+after a burst even when a survivor still uses a high slot number. Stable slot
+metadata retains readiness and the original native, protocol and session timer
+order. One native wait arms the earliest handshake bound.
 `retire_next` returns the oldest closed session whose original receive and
 replay callbacks have settled. Pending callbacks hold only their own session.
 
@@ -66,7 +71,7 @@ the local max floor. Catalog capacity and failures are explicit, with no silent
 eviction.
 
 The standard product entry is `apps/gnunet-communicator-tcp` (binary
-`gnunet-communicator-tcp`), composed with `adapters/tcp-runtime-std`. It uses the
+`gnunet-communicator-tcp`), composed with `adapters/tcp-communicator-runtime-std`. It uses the
 shared PROGRAM/configuration/logger, original PILS/Resolver/services, same
 Clock, listener/NAT source owners and paired persistent ProcessPorts. The
 runtime performs V2 min0 intent/Unbound1/min1/Bound2 initialization or actual

@@ -1,5 +1,5 @@
 //! One original request and its physical submission state.
-use crate::{ControlKind, Kind, LocalReason, Outcome, SecretKey, Submission};
+use crate::{ControlKind, Kind, LocalReason, Outcome, Submission, client::reply::Expected};
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as Fault;
 use std::num::NonZeroU64;
@@ -41,7 +41,7 @@ impl Cursor {
 pub(super) enum Phase {
     Active {
         send: Send,
-        zone: Option<SecretKey>,
+        expected: Expected,
         deadline: Option<OperationDeadline>,
     },
     Draining {
@@ -91,13 +91,13 @@ impl State {
             && (kind == ControlKind::Stop || self.awaiting_reply())
     }
 
-    pub(super) fn expected_zone(&self, epoch: NonZeroU64) -> Result<Option<&SecretKey>, Fault> {
+    pub(super) fn expected(&self, epoch: NonZeroU64) -> Result<&Expected, Fault> {
         match &self.phase {
             Phase::Active {
                 send: Send::Awaiting(original),
-                zone,
+                expected,
                 ..
-            } if *original == epoch => Ok(zone.as_ref()),
+            } if *original == epoch => Ok(expected),
             _ => Err(Fault::Malformed),
         }
     }

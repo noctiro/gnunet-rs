@@ -121,8 +121,7 @@ One outage deadline covers old-debt draining, restart and verification. Rapid
 failures reuse it; positive native I/O or one second admitted without an observed
 loss ends the episode. The quiet interval is retry policy, not evidence of
 packet delivery. The installed service owns bounded retry delays and first/latest
-failure diagnostics. Native device qualification remains in the central
-[open work](../../IMPLEMENTATION_STATUS.md).
+failure diagnostics.
 
 ## Physical interface recovery
 
@@ -155,8 +154,7 @@ does not become device loss. Recovery preserves original typed failures as
 bounded diagnostics. Retired control timers stop contributing wake deadlines;
 live old jobs and the original outage budget keep their independent wakes.
 The installed service owns physical retry policy and releases every retained
-intent on stop. Native qualification remains in
-[open work](../../IMPLEMENTATION_STATUS.md).
+intent on stop.
 
 ## Shutdown and resource bounds
 

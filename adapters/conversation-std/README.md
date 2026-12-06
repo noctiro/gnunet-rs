@@ -82,6 +82,11 @@ call result; EOF and MQ loss keep their original failure paths.
 
 ## Scheduling and failure retirement
 
+The server alternates between listeners and a FIFO of ready lines. Idle lines
+stay parked until their own I/O, timer or cancellation wakes them. An outgoing
+call blocked by the shared quota retains its input; releasing a call wakes the
+registered waiters. Inbound calls still refuse a full quota.
+
 A frozen bounded effect scan preserves each channel's send/input-credit FIFO
 and the Line's IPC FIFO while allowing other calls to progress around a slow
 peer. Native pending operations retain their original target and exposure.

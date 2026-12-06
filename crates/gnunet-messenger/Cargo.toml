@@ -10,9 +10,9 @@ default = []
 
 [dependencies]
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
-gnunet-crypto.workspace = true
-gnunet-session-crypto.workspace = true
+gnunet-wire = { workspace = true, features = ["messenger-records"] }
+gnunet-crypto = { workspace = true, features = ["zone-keys"] }
+gnunet-session-crypto = { workspace = true, features = ["hpke", "transcript"] }
 gnunet-identity.workspace = true
 subtle.workspace = true
 zeroize.workspace = true

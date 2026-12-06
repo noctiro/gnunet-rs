@@ -8,8 +8,9 @@ Protocol layouts follow the [central contract](../../spec/gnunet/README.md).
 ## Entry and startup
 
 The entry files perform fresh-process platform actions before providers, runtime
-registration or competing native owners. Unix captures inherited descriptors and
-splits daemon startup before changing configured credentials. Windows captures
+registration or competing native owners. Unix captures inherited descriptors,
+loads the SERVICE configuration and then splits daemon startup before changing
+configured credentials. Windows captures
 native activation and parent declarations, detaches a supervised console before
 provider import when requested, and verifies the actual configured account.
 Standalone Windows detachment uses the shared re-exec launcher; supervised
@@ -83,9 +84,6 @@ Neither Drop nor an accepted termination request proves child death.
 
 ## Native tests
 
-The Windows `windows_process` target launches the normal executable, verifies
-qualified startup and managed `-d`, exchanges official TEST/LIST/STOP frames,
-checks cooperative child shutdown, consumes the original service exit and reads
-native resource records. It requires a Windows runner. Unix host process tests
-require building the shared helper first. Current native qualification remains
-tracked in [implementation status](../../IMPLEMENTATION_STATUS.md).
+Run the `windows_process` integration target on Windows to check startup,
+managed `-d`, TEST/LIST/STOP and child retirement. Build the shared spawn helper
+before running the Unix host process tests.

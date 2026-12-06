@@ -11,27 +11,19 @@ use std::{path::PathBuf, time::Duration};
 
 const RUST: &[u8] = b"messenger-rust";
 fn number(c: &Configuration, key: &[u8], d: usize) -> Result<usize, Failure> {
-    Ok(c.get(RUST, key)
-        .map(|_| c.get_number(RUST, key))
-        .transpose()?
+    Ok(c.get_optional_number(RUST, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(d))
 }
 fn size(c: &Configuration, key: &[u8], d: usize) -> Result<usize, Failure> {
-    Ok(c.get(RUST, key)
-        .map(|_| c.get_size(RUST, key))
-        .transpose()?
+    Ok(c.get_optional_size(RUST, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(d))
 }
 fn time(c: &Configuration, key: &[u8], d: u64) -> Result<Duration, Failure> {
-    let t = c
-        .get(RUST, key)
-        .map(|_| c.get_time(RUST, key))
-        .transpose()?
-        .unwrap_or(d);
+    let t = c.get_optional_time(RUST, key)?.unwrap_or(d);
     if t == 0
         || t == u64::MAX
         || std::time::Instant::now()
@@ -43,10 +35,7 @@ fn time(c: &Configuration, key: &[u8], d: u64) -> Result<Duration, Failure> {
     Ok(Duration::from_micros(t))
 }
 fn yes(c: &Configuration, key: &[u8], d: bool) -> Result<bool, Failure> {
-    Ok(c.get(b"messenger", key)
-        .map(|_| c.get_yesno(b"messenger", key))
-        .transpose()?
-        .unwrap_or(d))
+    Ok(c.get_optional_yesno(b"messenger", key)?.unwrap_or(d))
 }
 pub(super) struct Settings {
     pub core: core::Limits,
@@ -95,9 +84,7 @@ impl Settings {
             auto_connecting: yes(c, b"MESSENGER_AUTO_CONNECTING", true)?,
             local_request: yes(c, b"MESSENGER_LOCAL_REQUEST", false)?,
             min_routers: c
-                .get(b"messenger", b"MESSENGER_MIN_ROUTERS")
-                .map(|_| c.get_number(b"messenger", b"MESSENGER_MIN_ROUTERS"))
-                .transpose()?
+                .get_optional_number(b"messenger", b"MESSENGER_MIN_ROUTERS")?
                 .map(usize::try_from)
                 .transpose()?
                 .unwrap_or(2),
@@ -120,7 +107,7 @@ impl Settings {
             events: 256,
             missing_per_room: number(c, b"MISSING_PER_ROOM", 64)?,
             nonce_per_epoch: number(c, b"NONCES_PER_EPOCH", 128)?,
-            frame_bytes: 65524,
+            frame_bytes: core::wire::envelope::MAX_PADDED_MESSAGE_BYTES,
             name_bytes: 4096,
             total_bytes: size(c, b"RETAINED_BYTES", 8 * 1024 * 1024)?,
             work_per_turn: number(c, b"WORK_PER_TURN", 32)?,
@@ -148,11 +135,7 @@ impl Settings {
         {
             return Err("invalid MESSENGER bounded resource policy".into());
         }
-        let volatile = c
-            .get(RUST, b"VOLATILE")
-            .map(|_| c.get_yesno(RUST, b"VOLATILE"))
-            .transpose()?
-            .unwrap_or(false);
+        let volatile = c.get_optional_yesno(RUST, b"VOLATILE")?.unwrap_or(false);
         let history_directory = if volatile {
             None
         } else {
@@ -370,10 +353,6 @@ mod profile_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare independently selected PILS semantics and the unchanged Messenger producer grammar"
-    )]
     fn normal_pils_profile_selects_crypto_without_changing_producer_layout() -> Result<(), Failure>
     {
         let mut config = config()?;
@@ -396,10 +375,6 @@ mod profile_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Exact typed selection refusals must not silently start another producer profile"
-    )]
     fn normal_pils_profile_refuses_conflicts_and_unknown_before_startup() -> Result<(), Failure> {
         let mut config = config()?;
         config.set_value(b"PILS", b"PROFILE", Some(b"deterministic"))?;

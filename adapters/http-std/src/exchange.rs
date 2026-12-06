@@ -1,10 +1,13 @@
 mod body;
+#[cfg(test)]
+mod tests;
 
 use crate::{
-    Error, Fault, HttpLimits, IoLease, Method, Proxy, ProxyKind, Request, State,
-    transport::{Socket, authority, basic, copy, unescape},
+    Error, Fault, HttpLimits, IoLease, Method, ProxyKind, Request, State,
+    transport::{RequestTarget, Socket, authority, basic, copy, unescape},
 };
 use body::BodyBuffer;
+use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Request as HyperRequest, Version, body::Body};
 use hyper_util::rt::TokioIo;
@@ -77,52 +80,54 @@ pub(crate) struct Reply {
 }
 pub(crate) struct Exchange<'a> {
     pub url: &'a Url,
-    pub absolute: bool,
-    pub proxy: Option<&'a Proxy>,
+    pub target: RequestTarget<'a>,
     pub inherited_auth: Option<&'a [u8]>,
     pub request: &'a Request,
     pub lease: Rc<IoLease>,
     pub progress: Arc<State>,
     pub limits: HttpLimits,
 }
+fn request_uri(url: &Url, target: RequestTarget<'_>) -> Result<String, Error> {
+    if let RequestTarget::ForwardProxy(_) = target {
+        let mut clean = url.clone();
+        clean.set_username("").map_err(|_| Fault::InvalidInput)?;
+        clean.set_password(None).map_err(|_| Fault::InvalidInput)?;
+        clean.set_fragment(None);
+        return Ok(clean.into());
+    }
+    let path = url.path();
+    let path = if path.is_empty() { "/" } else { path };
+    if let Some(query) = url.query() {
+        let mut out = String::with_capacity(path.len() + 1 + query.len());
+        out.push_str(path);
+        out.push('?');
+        out.push_str(query);
+        Ok(out)
+    } else {
+        Ok(path.to_owned())
+    }
+}
+
 pub(crate) async fn exchange(socket: Socket, input: Exchange<'_>) -> Result<Reply, Error> {
     let Exchange {
         url,
-        absolute,
-        proxy,
+        target,
         inherited_auth,
         request,
         lease,
         progress,
         limits,
     } = input;
-    let mut clean = url.clone();
-    clean.set_username("").map_err(|_| Fault::InvalidInput)?;
-    clean.set_password(None).map_err(|_| Fault::InvalidInput)?;
-    clean.set_fragment(None);
-    let target = if absolute {
-        clean.as_str().to_owned()
-    } else {
-        let mut path = clean.path().to_owned();
-        if path.is_empty() {
-            path.push('/')
-        }
-        if let Some(query) = clean.query() {
-            path.push('?');
-            path.push_str(query)
-        }
-        path
-    };
+    let uri = request_uri(url, target)?;
+    let uri_len = uri.len();
     let mut builder = HyperRequest::builder()
         .method(request.method().name())
-        .uri(target)
+        .uri(uri)
         .header("Host", authority(url, false)?)
         .header("User-Agent", "GNUnet")
         .header("Accept", "application/octet-stream")
         .header("Connection", "close");
-    if let Some(proxy) = proxy
-        && absolute
-    {
+    if let RequestTarget::ForwardProxy(proxy) = target {
         if proxy.kind == ProxyKind::Http10 {
             builder = builder.version(Version::HTTP_10)
         }
@@ -148,10 +153,13 @@ pub(crate) async fn exchange(socket: Socket, input: Exchange<'_>) -> Result<Repl
             hyper::header::HeaderValue::from_bytes(auth).map_err(|_| Fault::InvalidInput)?,
         );
     }
-    if let Some(action) = &request.0.action {
-        let mut quoted = copy(action)?;
-        quoted.try_reserve(2).map_err(|_| Fault::Capacity)?;
-        quoted.insert(0, b'"');
+    let body = if let Some((action, body)) = request.soap_parts() {
+        let mut quoted = Zeroizing::new(Vec::new());
+        quoted
+            .try_reserve_exact(action.len() + 2)
+            .map_err(|_| Fault::Capacity)?;
+        quoted.push(b'"');
+        quoted.extend_from_slice(action);
         quoted.push(b'"');
         builder = builder
             .header(
@@ -159,14 +167,17 @@ pub(crate) async fn exchange(socket: Socket, input: Exchange<'_>) -> Result<Repl
                 hyper::header::HeaderValue::from_bytes(&quoted).map_err(|_| Fault::InvalidInput)?,
             )
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
-            .header("Content-Length", request.0.body.len());
-    }
-    let native = builder.body(Full::new(request.0.body.clone()))?;
+            .header("Content-Length", body.len());
+        body.clone()
+    } else {
+        Bytes::new()
+    };
+    let native = builder.body(Full::new(body))?;
     let mut bytes = native
         .method()
         .as_str()
         .len()
-        .checked_add(native.uri().to_string().len())
+        .checked_add(uri_len)
         .and_then(|n| n.checked_add(16))
         .ok_or(Fault::Overflow)?;
     if native.headers().len() > limits.headers {

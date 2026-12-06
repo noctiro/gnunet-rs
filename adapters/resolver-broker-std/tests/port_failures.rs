@@ -1,10 +1,7 @@
 //! Real CLIENT sockets distinguish caller time resources from native failures.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite real-socket witnesses assert exact cause and original MQ authority"
-)]
+use clock::AdjustableClock as Adjustable;
+use gnunet_arm_client_host::{Clock, HostError, MonitorHost};
 use gnunet_arm_core::{FrameSlot, monitor::Monitor};
-use gnunet_arm_host::{Clock, HostError, MonitorHost};
 use gnunet_client::statistics::Selector;
 use gnunet_client::statistics_handle::GetFlow;
 use gnunet_client_host::{ConnectError as IpcError, Endpoint, resolution::PortError};
@@ -13,6 +10,7 @@ use gnunet_resolver_broker::{
     BrokerError, ClockSample, ClockSubscription, FamilyProfile, Limits, LiveConfiguration,
     RuntimeClock, broker,
 };
+use gnunet_test_fixtures::clock;
 use gnunet_types::Error;
 use std::{
     error::Error as StdError,
@@ -28,9 +26,6 @@ use tokio::{
     net::TcpListener,
     time::{Instant, timeout},
 };
-#[path = "../../ipc-unix/tests/support/clock_source.rs"]
-pub mod clock_source;
-use clock_source::Adjustable;
 type Test = Result<(), Box<dyn StdError>>;
 #[derive(Clone, Copy)]
 enum Refusal {
@@ -263,7 +258,7 @@ async fn arm(kind: Refusal) -> Test {
 async fn statistics(kind: Refusal) -> Test {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let (context, mut driver, source) = context(kind, true)?;
-    type Handle<'owner> = gnunet_ipc_unix::handle::StatisticsHandle<'owner, 4, 64, 2, 64, 8>;
+    type Handle<'owner> = gnunet_statistics_host::handle::StatisticsHandle<'owner, 4, 64, 2, 64, 8>;
     let mut statistics_instance_1 = gnunet_client::statistics_handle::Instance::new();
     let mut host = Handle::from_config(
         &mut statistics_instance_1,
@@ -297,7 +292,7 @@ async fn statistics(kind: Refusal) -> Test {
             Ok(_) => return Err("port refusal must be returned".into()),
         };
         match error {
-            gnunet_ipc_unix::IpcError::Io(e) => {
+            gnunet_statistics_host::IpcError::Io(e) => {
                 check(&e, kind)?;
             }
             other => return Err(format!("wrong STATISTICS boundary: {other}").into()),
@@ -352,14 +347,15 @@ fn actual_native_refusal_remains_socket_retry() -> Test {
         drop(listener);
         let (context, mut driver, _source) = context(Refusal::Native, true)?;
         let mut statistics_instance_2 = gnunet_client::statistics_handle::Instance::new();
-        let mut host = gnunet_ipc_unix::handle::StatisticsHandle::<4, 64, 2, 64, 8>::from_config(
-            &mut statistics_instance_2,
-            &service(b"statistics", port)?,
-            context.resolution_context(),
-            b"fixture",
-            Default::default(),
-        )?
-        .ok_or("disabled")?;
+        let mut host =
+            gnunet_statistics_host::handle::StatisticsHandle::<4, 64, 2, 64, 8>::from_config(
+                &mut statistics_instance_2,
+                &service(b"statistics", port)?,
+                context.resolution_context(),
+                b"fixture",
+                Default::default(),
+            )?
+            .ok_or("disabled")?;
         host.get(Selector {
             subsystem: b"fixture",
             name: b"value",
@@ -370,7 +366,10 @@ fn actual_native_refusal_remains_socket_retry() -> Test {
             alongside_until(
                 &mut driver,
                 host.drive(Some(until), |event, _| {
-                    if matches!(event, gnunet_ipc_unix::handle::Event::ConnectRetry { .. }) {
+                    if matches!(
+                        event,
+                        gnunet_statistics_host::handle::Event::ConnectRetry { .. }
+                    ) {
                         retried = true;
                     }
                     GetFlow::Continue

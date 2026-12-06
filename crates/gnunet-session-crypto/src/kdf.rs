@@ -1,6 +1,6 @@
 //! Compact, erased session PRKs backed by the shared standard HKDF.
 
-use gnunet_crypto::HkdfSha256;
+use gnunet_hash::HkdfSha256;
 use gnunet_types::Error;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -29,10 +29,12 @@ impl Prk {
         hkdf_expand(&self.0, info, output)
     }
 
+    #[cfg(any(feature = "cake", feature = "tcp", feature = "udp", feature = "hpke"))]
     pub(crate) fn prepare(&self) -> HkdfSha256 {
         HkdfSha256::new(&self.0)
     }
 
+    #[cfg(any(feature = "exchange", feature = "cake"))]
     pub(crate) fn derive(&self, info: &[&[u8]]) -> Result<Self, Error> {
         let mut next = Zeroizing::new([0; 32]);
         self.expand(info, next.as_mut())?;

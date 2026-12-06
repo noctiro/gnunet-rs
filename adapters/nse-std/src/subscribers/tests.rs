@@ -71,10 +71,6 @@ async fn estimate<'a>(
 }
 
 #[tokio::test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert original socket routing and retirement"
-)]
 async fn starts_can_arrive_out_of_admission_order_and_refresh_the_same_slot() -> Result<(), Failure>
 {
     let mut instance = Instance::new();

@@ -4,7 +4,8 @@ use gnunet_core::{
     session::{Event, Identity, Session},
     wire::WordOrder,
 };
-use gnunet_crypto::{EddsaPublicKey, Entropy};
+use gnunet_eddsa::EddsaPublicKey;
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 use std::{
     env,

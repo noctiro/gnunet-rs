@@ -119,10 +119,6 @@ impl Rules {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Independent transition fixtures assert spring gaps, autumn folds and opposite hemispheres"
-    )]
     use super::*;
     fn transition(month: u8, week: u8, weekday: u8) -> Transition {
         Transition {

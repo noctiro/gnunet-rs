@@ -216,12 +216,8 @@ impl Limits {
             || self.io_slice_bytes == 0
             || self.work_units == 0
             || self.core.name_bytes > gnunet_gns_client_host::MAX_NAME_BYTES
-            || self.gns.output.frames == 0
             || self.gns.output.bytes < self.gns.frame_bytes
-            || !(20 + 36 + gnunet_gns_client_host::MAX_NAME_BYTES + 1..=65535)
-                .contains(&self.gns.frame_bytes)
             || self.gns.records == 0
-            || self.gns.io_slice_bytes == 0
             || self.namestore.operations != 1
             || self.namestore.reconnect
             || !(64..=65535).contains(&self.namestore.frame_bytes)
@@ -236,6 +232,9 @@ impl Limits {
         {
             return Err(Fault::InvalidInput.into());
         }
+        self.gns
+            .validate_for_name_bytes(gnunet_gns_client_host::MAX_NAME_BYTES)
+            .map_err(|_| Fault::InvalidInput)?;
         let overhead = self
             .frame_bytes
             .max(self.gns.frame_bytes)

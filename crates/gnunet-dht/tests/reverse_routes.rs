@@ -1,23 +1,23 @@
 //! Reverse route order, deadlines and original RESULT fanout.
-#![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions observe the route and wakeup state after each accepted frame"
-)]
 
+use core::num::NonZeroUsize;
 use gnunet_block::{
     BlockType,
     bloom::{BloomGroup, NativeEndian},
     plugins::{Context, Plugin, Work},
 };
-use gnunet_crypto::{EddsaPrivateKey, Entropy, hash512};
 use gnunet_dht::{
     network::{self, Limits as NetworkLimits, NetworkOwner, Policy},
     path,
     routing::Estimate,
-    service::{BuiltinBlocks, Instance, Limits, LocalOwner},
+    service::{
+        BuiltinBlocks, CacheAction, CacheQueueLimits, CacheRequest, CacheRow, Instance, Limits,
+        LocalOwner,
+    },
 };
-use gnunet_types::Error;
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_hash::hash512;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::{
     AbsoluteTime,
     dht::{
@@ -76,6 +76,365 @@ fn blocks(plugins: &[Plugin]) -> BuiltinBlocks<'_, '_> {
             pow: gnunet_block::revocation::Scratch::Fixed(&mut []),
         },
     }
+}
+
+fn external(instance: &mut Instance) -> Result<NetworkOwner<'_>, Error> {
+    NetworkOwner::new(
+        LocalOwner::with_external_cache(
+            instance,
+            Limits::default(),
+            CacheQueueLimits {
+                requests: NonZeroUsize::new(4).ok_or(Error::InvalidInput)?,
+                bytes: NonZeroUsize::new(4096).ok_or(Error::InvalidInput)?,
+            },
+        )?,
+        [1; 32],
+        NetworkLimits::default(),
+        Policy {
+            estimate: Estimate::new(1.0)?,
+        },
+    )
+}
+
+fn fetched_row(payload: &[u8]) -> CacheRow {
+    let hash = hash512(payload);
+    CacheRow {
+        key: hash,
+        kind: BlockType::FS_DBLOCK.0,
+        options: 0,
+        expiration: 100,
+        hash,
+        payload: payload.to_vec(),
+        put_path: Vec::new(),
+        truncated_peer: None,
+        routing_identity: None,
+    }
+}
+
+fn cache_request<'id>(owner: &mut NetworkOwner<'id>) -> Result<CacheRequest<'id>, Error> {
+    match owner.take_cache_action() {
+        Some(CacheAction::Lookup(original)) => Ok(original),
+        _ => Err(Error::NotFound),
+    }
+}
+
+#[test]
+fn external_cache_replies_only_to_the_original_local_request() -> Result<(), Error> {
+    const PAYLOAD: &[u8] = b"external cache value";
+    let mut instance = Instance::new();
+    let mut owner = external(&mut instance)?;
+    let mut blocks = blocks(&[Plugin::Fs]);
+    let mut entropy = FixedEntropy;
+    let publisher = owner.connect_client()?;
+    let key = hash512(PAYLOAD);
+    let mut wire = [0; ipc::PUT_FIXED_LEN + PAYLOAD.len()];
+    ipc::Put {
+        block_type: BlockType::FS_DBLOCK.0,
+        options: 0,
+        replication: 1,
+        key: &key,
+        expiration: AbsoluteTime::from_micros(100),
+        payload: PAYLOAD,
+    }
+    .encode(&mut wire)?;
+    owner.ingest_client(publisher, &wire, 1, &mut blocks, &mut entropy)?;
+    let Some(CacheAction::Store(row)) = owner.take_cache_action() else {
+        return Err(Error::NotFound);
+    };
+    assert_eq!(row.hash, key);
+    assert_eq!(row.payload.bytes(), PAYLOAD);
+    assert_eq!(owner.local_snapshot().cache_records, 0);
+
+    let request = ipc::Get {
+        options: u32::from(RouteOptions::FIND_APPROXIMATE.bits()),
+        replication: 1,
+        block_type: BlockType::FS_DBLOCK.0,
+        key: &key,
+        id: ipc::RequestId([4; 8]),
+        extended_query: &[],
+    };
+    let mut wire = [0; ipc::GET_FIXED_LEN];
+    request.encode(&mut wire)?;
+    owner.ingest_client(publisher, &wire, 2, &mut blocks, &mut entropy)?;
+    let stale = cache_request(&mut owner)?;
+    let mut stop = [0; ipc::CONTROL_FIXED_LEN];
+    ipc::Stop {
+        key: &key,
+        id: request.id,
+    }
+    .encode(&mut stop)?;
+    owner.ingest_client(publisher, &stop, 3, &mut blocks, &mut entropy)?;
+    owner.ingest_client(publisher, &wire, 4, &mut blocks, &mut entropy)?;
+    let original = cache_request(&mut owner)?;
+    assert_eq!(original.lookup().key, key);
+    assert!(!original.lookup().approximate);
+    owner.stage_cache_lookup(stale, vec![fetched_row(PAYLOAD)], 5)?;
+    assert!(!owner.step_cache_lookup(5, NonZeroUsize::MIN, &mut blocks)?);
+    assert!(owner.take_local_output().is_none());
+
+    let observer = owner.connect_client()?;
+    owner.ingest_client(observer, &wire, 6, &mut blocks, &mut entropy)?;
+    let mut corrupt = fetched_row(PAYLOAD);
+    corrupt.hash[0] ^= 1;
+    let mut expired = fetched_row(PAYLOAD);
+    expired.expiration = 2;
+    let wrong = fetched_row(b"another key");
+    let stored = fetched_row(row.payload.bytes());
+    owner.stage_cache_lookup(original, vec![corrupt, expired, wrong, stored], 7)?;
+    assert!(owner.step_cache_lookup(7, NonZeroUsize::MAX, &mut blocks)?);
+    let output = owner.take_local_output().ok_or(Error::NotFound)?;
+    assert!(output.clients().eq([publisher]));
+    let result = ipc::ResultMessage::decode(output.contiguous().ok_or(Error::NotFound)?)?;
+    assert_eq!(
+        (result.key, result.id, result.payload),
+        (&key, request.id, PAYLOAD)
+    );
+    assert_eq!(owner.local_snapshot().queries, 1);
+    assert!(owner.take_local_output().is_none());
+    Ok(())
+}
+
+#[test]
+fn cache_result_yields_and_does_not_follow_a_reissued_query() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut owner = external(&mut instance)?;
+    let mut blocks = blocks(&[Plugin::Test]);
+    let mut entropy = FixedEntropy;
+    let client = owner.connect_client()?;
+    let key = [9; 64];
+    let id = ipc::RequestId([7; 8]);
+    let mut get = [0; ipc::GET_FIXED_LEN];
+    ipc::Get {
+        options: 0,
+        replication: 1,
+        block_type: BlockType::TEST.0,
+        key: &key,
+        id,
+        extended_query: &[],
+    }
+    .encode(&mut get)?;
+    let row = |payload: &[u8]| CacheRow {
+        key,
+        kind: BlockType::TEST.0,
+        ..fetched_row(payload)
+    };
+    let check_output = |owner: &mut NetworkOwner<'_>, expected: &[u8]| -> Result<(), Error> {
+        let output = owner.take_local_output().ok_or(Error::NotFound)?;
+        let delivery = output.deliveries().next().ok_or(Error::NotFound)?;
+        let bytes = delivery.wire()?.slices().concat();
+        let result = ipc::ResultMessage::decode(&bytes)?;
+        assert_eq!(
+            (result.key, result.id, result.payload),
+            (&key, id, expected)
+        );
+        assert!(owner.take_local_output().is_none());
+        Ok(())
+    };
+
+    owner.ingest_client(client, &get, 1, &mut blocks, &mut entropy)?;
+    let request = cache_request(&mut owner)?;
+    owner.stage_cache_lookup(request, vec![row(b"first"), row(b"old tail")], 2)?;
+    assert!(owner.step_cache_lookup(2, NonZeroUsize::MIN, &mut blocks)?);
+    check_output(&mut owner, b"first")?;
+
+    let mut stop = [0; ipc::CONTROL_FIXED_LEN];
+    ipc::Stop { key: &key, id }.encode(&mut stop)?;
+    owner.ingest_client(client, &stop, 3, &mut blocks, &mut entropy)?;
+    owner.ingest_client(client, &get, 4, &mut blocks, &mut entropy)?;
+    assert!(owner.take_cache_action().is_none());
+    assert!(owner.step_cache_lookup(5, NonZeroUsize::MIN, &mut blocks)?);
+    assert!(owner.take_local_output().is_none());
+
+    let request = cache_request(&mut owner)?;
+    owner.stage_cache_lookup(request, vec![row(b"new result"), row(b"retired tail")], 6)?;
+    assert!(owner.step_cache_lookup(6, NonZeroUsize::MIN, &mut blocks)?);
+    check_output(&mut owner, b"new result")?;
+    owner.retire_external_cache();
+    assert!(!owner.step_cache_lookup(7, NonZeroUsize::MIN, &mut blocks)?);
+    assert!(owner.take_local_output().is_none());
+    Ok(())
+}
+
+#[test]
+fn approximate_client_get_matches_peer_results_by_the_original_query() -> Result<(), Error> {
+    const PAYLOAD: &[u8] = b"peer block with a different key";
+    let mut instance = Instance::new();
+    let mut owner = external(&mut instance)?;
+    let mut blocks = blocks(&[Plugin::Fs]);
+    let mut entropy = FixedEntropy;
+    let client = owner.connect_client()?;
+    let peer = owner.connect_peer([2; 32])?;
+    let key = [9; 64];
+    let actual = hash512(PAYLOAD);
+    assert_ne!(actual, key);
+    let id = ipc::RequestId([6; 8]);
+    let mut get = [0; ipc::GET_FIXED_LEN];
+    ipc::Get {
+        options: u32::from(RouteOptions::FIND_APPROXIMATE.bits()),
+        replication: 1,
+        block_type: BlockType::FS_DBLOCK.0,
+        key: &key,
+        id,
+        extended_query: &[],
+    }
+    .encode(&mut get)?;
+    owner.ingest_client(client, &get, 1, &mut blocks, &mut entropy)?;
+    let Some(network::Work::Send {
+        kind: network::JobKind::Get,
+        frame,
+        ..
+    }) = owner.next_work()
+    else {
+        return Err(Error::NotReady);
+    };
+    let bytes = frame.to_vec()?;
+    let forwarded = GetMessage::decode(&bytes)?;
+    assert_eq!(forwarded.key, &key);
+    assert!(forwarded.options.contains(RouteOptions::FIND_APPROXIMATE));
+
+    let put = PutMessage {
+        block_type: BlockType::FS_DBLOCK.0,
+        options: RouteOptions::NONE,
+        hop_count: 0,
+        desired_replication_level: 1,
+        expiration: AbsoluteTime::from_micros(100),
+        peer_bloom: &[255; 128],
+        key: &actual,
+        truncated_peer: None,
+        put_path: Path::empty(),
+        sender_signature: None,
+        payload: PAYLOAD,
+    };
+    let mut bytes = vec![0; put.encoded_len()?];
+    put.encode(&mut bytes)?;
+    owner.ingest_peer(peer, &bytes, 2, &mut blocks, &mut entropy)?;
+    assert!(owner.take_local_output().is_none());
+
+    let result = ResultMessage {
+        block_type: BlockType::FS_DBLOCK.0,
+        reserved: 0,
+        options: RouteOptions::NONE,
+        expiration: AbsoluteTime::from_micros(100),
+        key: &key,
+        truncated_peer: None,
+        put_path: Path::empty(),
+        get_path: Path::empty(),
+        sender_signature: None,
+        payload: PAYLOAD,
+    };
+    let mut bytes = vec![0; result.encoded_len()?];
+    result.encode(&mut bytes)?;
+    owner.ingest_peer(peer, &bytes, 3, &mut blocks, &mut entropy)?;
+    let output = owner.take_local_output().ok_or(Error::NotFound)?;
+    assert!(output.clients().eq([client]));
+    let result = ipc::ResultMessage::decode(output.contiguous().ok_or(Error::NotFound)?)?;
+    assert_eq!((result.key, result.id, result.payload), (&key, id, PAYLOAD));
+    assert!(owner.take_local_output().is_none());
+    Ok(())
+}
+
+#[test]
+fn external_cache_moves_only_compact_payloads_into_local_delivery() -> Result<(), Error> {
+    const PAYLOAD: &[u8] = &[0x5a; 2048];
+    for spare in [0, 4096, 2 * 1024 * 1024] {
+        let mut instance = Instance::new();
+        let mut owner = external(&mut instance)?;
+        let mut blocks = blocks(&[Plugin::Fs]);
+        let client = owner.connect_client()?;
+        let mut row = fetched_row(PAYLOAD);
+        row.payload = row.payload.into_boxed_slice().into_vec();
+        row.payload
+            .try_reserve_exact(spare)
+            .map_err(|_| Error::Capacity)?;
+        let original = row.payload.as_ptr();
+        let key = row.key;
+        let id = ipc::RequestId([7; 8]);
+        let mut get = [0; ipc::GET_FIXED_LEN];
+        ipc::Get {
+            options: 0,
+            replication: 1,
+            block_type: BlockType::FS_DBLOCK.0,
+            key: &key,
+            id,
+            extended_query: &[],
+        }
+        .encode(&mut get)?;
+        owner.ingest_client(client, &get, 1, &mut blocks, &mut FixedEntropy)?;
+        let request = cache_request(&mut owner)?;
+        owner.stage_cache_lookup(request, vec![row], 2)?;
+        assert!(owner.step_cache_lookup(2, NonZeroUsize::MIN, &mut blocks)?);
+
+        let output = owner.take_local_output().ok_or(Error::NotFound)?;
+        let mut deliveries = output.deliveries();
+        let delivery = deliveries.next().ok_or(Error::NotFound)?;
+        assert_eq!(delivery.client(), client);
+        assert!(deliveries.next().is_none());
+        let [prefix, payload] = delivery.wire()?.slices();
+        assert_eq!(core::ptr::eq(payload.as_ptr(), original), spare == 0);
+        let wire = [prefix, payload].concat();
+        let decoded = ipc::ResultMessage::decode(&wire)?;
+        assert_eq!(
+            (decoded.key, decoded.id, decoded.payload),
+            (&key, id, PAYLOAD)
+        );
+        assert_eq!(owner.local_snapshot().queries, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn peer_cache_completion_uses_the_current_reverse_route() -> Result<(), Error> {
+    for spare in [0, 4096] {
+        check_peer_cache_completion(spare)?;
+    }
+    Ok(())
+}
+
+fn check_peer_cache_completion(spare: usize) -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut owner = external(&mut instance)?;
+    let mut blocks = blocks(&[Plugin::Fs]);
+    let mut entropy = FixedEntropy;
+    let peer = owner.connect_peer([2; 32])?;
+    let mut row = fetched_row(b"other key in approximate lookup");
+    row.payload = row.payload.into_boxed_slice().into_vec();
+    row.payload
+        .try_reserve_exact(spare)
+        .map_err(|_| Error::Capacity)?;
+    let original_payload = row.payload.as_ptr();
+    let key = [9; 64];
+    let options = RouteOptions::FIND_APPROXIMATE | RouteOptions::DEMULTIPLEX_EVERYWHERE;
+    let wire = get_for(BlockType::FS_DBLOCK, &key, options)?;
+    owner.ingest_peer(peer, &wire, 1, &mut blocks, &mut entropy)?;
+    let stale = cache_request(&mut owner)?;
+    owner.ingest_peer(peer, &wire, 2, &mut blocks, &mut entropy)?;
+    let current = cache_request(&mut owner)?;
+    assert!(current.lookup().approximate);
+    owner.stage_cache_lookup(stale, vec![fetched_row(&row.payload)], 3)?;
+    assert!(!owner.step_cache_lookup(3, NonZeroUsize::MIN, &mut blocks)?);
+    assert!(owner.next_work().is_none());
+    owner.stage_cache_lookup(current, vec![row], 4)?;
+    assert!(owner.step_cache_lookup(4, NonZeroUsize::MIN, &mut blocks)?);
+    let Some(network::Work::Send {
+        peer: original,
+        kind,
+        frame,
+        ..
+    }) = owner.next_work()
+    else {
+        return Err(Error::NotReady);
+    };
+    let transferred = core::ptr::eq(frame.slices()[1].as_ptr(), original_payload);
+    assert_eq!(transferred, spare == 0);
+    let bytes = frame.to_vec()?;
+    let result = ResultMessage::decode(&bytes)?;
+    assert_eq!(
+        (original, kind, result.key),
+        (peer, network::JobKind::Result, &key)
+    );
+    assert_eq!(result.payload, b"other key in approximate lookup");
+    assert_eq!(owner.snapshot().routes, 0);
+    Ok(())
 }
 
 #[test]
@@ -381,6 +740,132 @@ fn hello_results_use_the_verified_peer_key_on_each_approximate_route() -> Result
     let other = result(&EddsaPrivateKey::from_seed([18; 32]), 200, false)?;
     owner.ingest_peer(sender, &other, 102, &mut blocks, &mut entropy)?;
     assert_eq!(owner.snapshot().jobs, 2);
+    Ok(())
+}
+
+#[cfg(feature = "shared-frame")]
+#[test]
+fn accepted_result_shares_local_peer_and_cache_backing() -> Result<(), Error> {
+    const KEY: u8 = 7;
+    const PAYLOAD: &[u8] = &[0x5a; 4096];
+    fn subscribe<'id>(
+        owner: &mut NetworkOwner<'id>,
+        key: &[u8; 64],
+        id: ipc::RequestId,
+        now: u64,
+        blocks: &mut BuiltinBlocks<'_, '_>,
+        entropy: &mut FixedEntropy,
+    ) -> Result<gnunet_dht::service::ClientId<'id>, Error> {
+        let client = owner.connect_client()?;
+        let mut wire = [0; ipc::GET_FIXED_LEN];
+        ipc::Get {
+            options: 0,
+            replication: 1,
+            block_type: BlockType::TEST.0,
+            key,
+            id,
+            extended_query: &[],
+        }
+        .encode(&mut wire)?;
+        owner.ingest_client(client, &wire, now, blocks, entropy)?;
+        Ok(client)
+    }
+
+    let key = [KEY; 64];
+    let expiration = AbsoluteTime::from_micros(10_000);
+    let mut instance = Instance::new();
+    let mut owner = NetworkOwner::new(
+        LocalOwner::new(
+            &mut instance,
+            Limits {
+                output_bytes: 2 * (ipc::RESULT_FIXED_LEN + PAYLOAD.len()),
+                ..Limits::default()
+            },
+        )?,
+        [1; 32],
+        NetworkLimits::default(),
+        Policy {
+            estimate: Estimate::new(1.0)?,
+        },
+    )?;
+    let mut blocks = blocks(&[Plugin::Test]);
+    let mut entropy = FixedEntropy;
+    let sender = owner.connect_peer([2; 32])?;
+    let destination = owner.connect_peer([3; 32])?;
+    owner.ingest_peer(destination, &get(KEY)?, 1, &mut blocks, &mut entropy)?;
+    let ids = [1, 2, 3].map(|byte| ipc::RequestId([byte; 8]));
+    let clients = ids.map(|id| subscribe(&mut owner, &key, id, 2, &mut blocks, &mut entropy));
+    let [first, second, excess] = clients;
+    let subscribed = [first?, second?];
+    while let Some(network::Work::Send { job, peer, .. }) = owner.next_work() {
+        owner.admitted(job, peer)?;
+    }
+
+    let result = ResultMessage {
+        block_type: BlockType::TEST.0,
+        reserved: 0,
+        options: RouteOptions::NONE,
+        expiration,
+        key: &key,
+        truncated_peer: None,
+        put_path: Path::empty(),
+        get_path: Path::empty(),
+        sender_signature: None,
+        payload: PAYLOAD,
+    };
+    let mut wire = vec![0; result.encoded_len()?];
+    result.encode(&mut wire)?;
+    let before = (owner.snapshot(), owner.local_snapshot());
+    assert_eq!(
+        owner.ingest_peer(sender, &wire, 3, &mut blocks, &mut entropy),
+        Err(Error::Capacity)
+    );
+    assert_eq!((owner.snapshot(), owner.local_snapshot()), before);
+    assert!(owner.take_local_output().is_none());
+    owner.disconnect_client(excess?)?;
+    assert_eq!(
+        owner.ingest_peer(sender, &wire, 3, &mut blocks, &mut entropy)?,
+        network::Outcome::Result
+    );
+
+    let output = owner.take_local_output().ok_or(Error::NotFound)?;
+    assert!(output.clients().eq(subscribed));
+    assert_eq!(owner.local_snapshot().cache_records, 1);
+    let Some(network::Work::Send {
+        job, peer, frame, ..
+    }) = owner.next_work()
+    else {
+        return Err(Error::NotFound);
+    };
+    let body = frame.slices()[1].as_ptr();
+    assert_eq!(peer, destination);
+    assert_eq!(frame.to_vec()?, wire);
+    owner.admitted(job, peer)?;
+    let cache_reader = subscribe(&mut owner, &key, ids[2], 4, &mut blocks, &mut entropy)?;
+    let cached = owner.take_local_output().ok_or(Error::NotFound)?;
+    let delivery = cached.deliveries().next().ok_or(Error::NotFound)?;
+    assert_eq!(delivery.client(), cache_reader);
+    assert_eq!(delivery.wire()?.slices()[1].as_ptr(), body);
+    owner.close();
+    for (delivery, id) in output.deliveries().zip(ids) {
+        let [prefix, payload] = delivery.wire()?.slices();
+        assert_eq!(payload.as_ptr(), body);
+        let actual = [prefix, payload].concat();
+        let mut expected = vec![0; ipc::RESULT_FIXED_LEN + PAYLOAD.len()];
+        ipc::ResultMessage {
+            block_type: BlockType::TEST.0,
+            options: 0,
+            put_path: Path::empty(),
+            get_path: Path::empty(),
+            id,
+            expiration,
+            key: &key,
+            truncated_peer: None,
+            payload: PAYLOAD,
+        }
+        .encode(&mut expected)?;
+        assert_eq!(actual, expected);
+    }
     Ok(())
 }
 
@@ -862,6 +1347,120 @@ fn reverse_routes_keep_one_payload_with_independent_signing_and_retirement() -> 
 }
 
 #[test]
+fn opaque_reverse_replies_are_seen_only_after_peer_and_local_admission() -> Result<(), Error> {
+    const KEY: &[u8; 64] = &[7; 64];
+    const KIND: BlockType = BlockType(65_000);
+    let mut instance = Instance::new();
+    let mut owner = NetworkOwner::new(
+        LocalOwner::new(
+            &mut instance,
+            Limits {
+                output_frames: 1,
+                ..Limits::default()
+            },
+        )?,
+        [1; 32],
+        NetworkLimits {
+            opaque_seen_hashes: 1,
+            ..NetworkLimits::default()
+        },
+        Policy {
+            estimate: Estimate::new(1.0)?,
+        },
+    )?;
+    let mut blocks = blocks(&[]);
+    let mut entropy = FixedEntropy;
+    let client = owner.connect_client()?;
+    let mut query = [0; ipc::GET_FIXED_LEN];
+    ipc::Get {
+        options: 0,
+        replication: 1,
+        block_type: BlockType::ANY.0,
+        key: KEY,
+        id: ipc::RequestId([1; 8]),
+        extended_query: &[],
+    }
+    .encode(&mut query)?;
+    owner.ingest_client(client, &query, 1, &mut blocks, &mut entropy)?;
+    let sender = owner.connect_peer([2; 32])?;
+    let exact = owner.connect_peer([3; 32])?;
+    let wildcard = owner.connect_peer([4; 32])?;
+    for (peer, kind) in [(exact, KIND), (wildcard, BlockType::ANY)] {
+        let wire = get_for(kind, KEY, RouteOptions::NONE)?;
+        owner.ingest_peer(peer, &wire, 2, &mut blocks, &mut entropy)?;
+    }
+    let monitor = owner.connect_client()?;
+    let mut registration = [0; ipc::MONITOR_LEN];
+    ipc::Monitor {
+        block_type: KIND.0,
+        get: 0,
+        get_response: 1,
+        put: 0,
+        key: Some(KEY),
+    }
+    .encode(false, &mut registration)?;
+    owner.ingest_client(monitor, &registration, 2, &mut blocks, &mut entropy)?;
+
+    let encode = |payload: &[u8]| -> Result<Vec<u8>, Error> {
+        let result = ResultMessage {
+            block_type: KIND.0,
+            reserved: 0,
+            options: RouteOptions::NONE,
+            expiration: AbsoluteTime::from_micros(100),
+            key: KEY,
+            truncated_peer: None,
+            put_path: Path::empty(),
+            get_path: Path::empty(),
+            sender_signature: None,
+            payload,
+        };
+        let mut wire = vec![0; result.encoded_len()?];
+        result.encode(&mut wire)?;
+        Ok(wire)
+    };
+    let first = encode(b"first")?;
+    assert_eq!(
+        owner.ingest_peer(sender, &first, 3, &mut blocks, &mut entropy),
+        Err(Error::Capacity)
+    );
+    assert!(owner.next_work().is_none());
+    assert!(owner.take_local_output().is_none());
+
+    owner.disconnect_client(monitor)?;
+    assert_eq!(
+        owner.ingest_peer(sender, &first, 4, &mut blocks, &mut entropy)?,
+        network::Outcome::OpaqueResult
+    );
+    let output = owner.take_local_output().ok_or(Error::NotFound)?;
+    assert!(output.clients().eq([client]));
+    for expected in [exact, wildcard] {
+        let Some(network::Work::Send {
+            job, peer, frame, ..
+        }) = owner.next_work()
+        else {
+            return Err(Error::NotFound);
+        };
+        assert_eq!(peer, expected);
+        assert_eq!(frame.to_vec()?, first);
+        owner.admitted(job, peer)?;
+    }
+
+    let second = encode(b"second")?;
+    assert_eq!(
+        owner.ingest_peer(sender, &second, 5, &mut blocks, &mut entropy),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        owner.ingest_peer(sender, &first, 6, &mut blocks, &mut entropy)?,
+        network::Outcome::OpaqueResult
+    );
+    assert!(owner.next_work().is_none());
+    assert!(owner.take_local_output().is_none());
+    assert_eq!(owner.snapshot().routes, 2);
+    Ok(())
+}
+
+#[test]
 fn tracked_result_preserves_the_put_path_and_appends_the_sender_to_get() -> Result<(), Error> {
     const KEY: u8 = 7;
     const EXPIRY: u64 = 10_000;
@@ -970,15 +1569,21 @@ fn tracked_result_preserves_the_put_path_and_appends_the_sender_to_get() -> Resu
     );
     assert_eq!(forwarded.payload, payload);
     path::verify_incoming(
-        forwarded.payload,
-        EXPIRY,
-        2,
-        forwarded.truncated_peer,
-        forwarded.put_path,
-        forwarded.get_path,
-        &receiver_id,
-        &recipient_id,
-        forwarded.sender_signature.ok_or(Error::Authentication)?,
+        &path::TrackedPath {
+            payload: forwarded.payload,
+            expiration: forwarded.expiration,
+            recorded: path::RecordedPath {
+                truncated: forwarded.truncated_peer,
+                put: forwarded.put_path,
+                get: forwarded.get_path,
+            },
+            sender_signature: forwarded.sender_signature.ok_or(Error::Authentication)?,
+        },
+        path::ReceiveContext {
+            sender: &receiver_id,
+            recipient: &recipient_id,
+            now: AbsoluteTime::from_micros(2),
+        },
     )
 }
 

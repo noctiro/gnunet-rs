@@ -1,12 +1,12 @@
 //! Official REGEX metric policy over the shared original-MQ STATISTICS producer.
 //! This module owns no independent connection, timer, mutation queue or replay state.
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
-use gnunet_ipc_unix::{
+use gnunet_regex_service::{METRIC_NAMES, Metrics};
+use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_statistics_host::{
     handle,
     producer::{self, Configuration, Metric, Producer, Snapshot},
 };
-use gnunet_regex_service::{METRIC_NAMES, Metrics};
-use gnunet_service_runtime::clock::RuntimeClock;
 /// Shared finite operation/frame policy, original failure and scheduling facts.
 pub use producer::{Failure, Limits, Progress};
 use std::{
@@ -58,10 +58,6 @@ pub struct Owner<'id> {
 impl<'id> Owner<'id> {
     /// Retain the same explicit live configuration, Resolver and actual clock Arc.
     /// Initial cumulative observations form this source's non-delivery baseline.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Return the original shared STATISTICS failure and independent cleanup without per-call boxing"
-    )]
     pub fn new(
         instance: &'id mut handle::Instance,
         live: LiveConfiguration,
@@ -80,10 +76,6 @@ impl<'id> Owner<'id> {
             Namespace::Service,
         )
     }
-    #[expect(
-        clippy::result_large_err,
-        reason = "Return original STATISTICS and independent cleanup failures"
-    )]
     pub(crate) fn with_namespace(
         instance: &'id mut handle::Instance,
         live: LiveConfiguration,
@@ -124,10 +116,6 @@ impl<'id> Owner<'id> {
         self.producer.is_closed()
     }
     /// Supply actual REGEX observations; admission is not a local whole write.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Return the original shared STATISTICS failure and independent cleanup without per-call boxing"
-    )]
     pub fn refresh(&mut self, metrics: Metrics) -> Result<bool, Failure> {
         self.producer
             .refresh(snapshot(metrics, self.rounds_started))
@@ -147,20 +135,12 @@ impl<'id> Owner<'id> {
     }
     /// Freeze final actual metrics with the original finite drain hard target.
     /// Repeated calls cannot renew the original grace or replace its snapshot.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Return the original shared STATISTICS failure and independent cleanup without per-call boxing"
-    )]
     pub fn begin_close(&mut self, metrics: Metrics, grace: Duration) -> Result<(), Failure> {
         self.producer
             .begin_close(snapshot(metrics, self.rounds_started), grace)
     }
     /// Physically retire the same publisher without a new logical clock sample.
     /// Original uncertain mutations are retained by the shared diagnostic report.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Return the original shared STATISTICS failure and independent cleanup without per-call boxing"
-    )]
     pub fn abort(&mut self) -> Result<(), Failure> {
         self.producer.abort()
     }

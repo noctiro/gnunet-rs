@@ -56,15 +56,17 @@ fn retrying_a_waiting_peer_refreshes_its_readiness_without_core_input() -> Resul
         let mut book = Book::new(
             &mut book_instance,
             LOCAL.0,
-            &mut neighbors,
-            RouteStorage::new(
-                &mut routes,
-                &mut by_connection,
-                &mut by_endpoint,
-                &mut route_work,
-            )?,
-            &mut origins,
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut by_connection,
+                    &mut by_endpoint,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             time.elapsed()?,
             connection::Limits::default(),
         )?;
@@ -203,15 +205,17 @@ fn shared_output_room_and_send_slots_reopen_without_another_peer_announcement()
         let mut book = Book::new(
             &mut book_instance,
             LOCAL.0,
-            &mut neighbors,
-            RouteStorage::new(
-                &mut routes,
-                &mut by_connection,
-                &mut by_endpoint,
-                &mut route_work,
-            )?,
-            &mut origins,
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut by_connection,
+                    &mut by_endpoint,
+                    &mut route_work,
+                )?,
+                origins: &mut origins,
+                frames: &mut frames,
+            },
             time.elapsed()?,
             connection::Limits::default(),
         )?;

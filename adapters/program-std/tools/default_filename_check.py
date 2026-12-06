@@ -6,7 +6,10 @@ must return None when HOME/XDG are absent. Historical difference is separate.
 import argparse,json,os,subprocess
 from pathlib import Path
 from _common import sha,require_disjoint_output
-from normal_reference import load,compile_probe
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/reference"))
+from arm_reference import load_with_builder_identity as load, compile_diagnostic_probe as compile_probe
 BASE=Path(__file__).resolve().parents[1]
 def main():
  p=argparse.ArgumentParser()

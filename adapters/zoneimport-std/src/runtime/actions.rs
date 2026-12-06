@@ -1,6 +1,6 @@
 //! Translate one actual pure action to its original native operation exactly once.
 use super::*;
-use gnunet_crypto::Entropy;
+use gnunet_types::Entropy;
 use zeroize::Zeroize;
 
 pub(super) struct Random {

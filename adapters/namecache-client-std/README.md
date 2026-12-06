@@ -24,9 +24,10 @@ accepted only after the client validates:
 - signed inner expiration equal to the original response expiration.
 
 The returned `Block` takes the receive allocation when transferable and copies
-only the ciphertext otherwise. `Block::into_signed` transfers its ciphertext
-and signature proof together. The consumer still checks zone/name authority
-and current-time expiry before opening records.
+only the ciphertext otherwise. `Block::query` derives the authenticated query
+on demand and returns it by value as a `Result`. `Block::into_signed` transfers
+its ciphertext and signature proof together. The consumer still checks zone/name
+authority and current-time expiry before opening records.
 
 `cache` and `cache_shared` check the complete block signature before submission.
 `cache_signed` accepts a `SignedFrame` whose immutable ciphertext has already

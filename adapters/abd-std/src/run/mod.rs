@@ -9,7 +9,7 @@ use std::{
 };
 mod query;
 mod session;
-pub(crate) use session::{Session, session};
+pub(crate) use session::Session;
 
 pub(crate) struct Control {
     reason: Cell<Option<Fault>>,
@@ -178,19 +178,19 @@ impl Targets {
             start,
         })
     }
-    pub fn native(self) -> Result<(), Error> {
+    pub fn native(self) -> Result<(), Fault> {
         if Instant::now() >= self.hard {
-            Err(Fault::Deadline.into())
+            Err(Fault::Deadline)
         } else {
             Ok(())
         }
     }
-    pub fn check(self, clock: &dyn RuntimeClock) -> Result<(), Error> {
+    pub fn check(self, clock: &dyn RuntimeClock) -> Result<(), Fault> {
         self.native()?;
         let now = clock.sample()?.now.as_micros();
         self.native()?;
         if now >= self.canonical {
-            return Err(Fault::Deadline.into());
+            return Err(Fault::Deadline);
         }
         Ok(())
     }

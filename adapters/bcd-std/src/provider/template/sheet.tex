@@ -1,0 +1,37 @@
+% A4 format used by both official BCD PDF print sheets: two columns, five rows.
+\newdimen\BCDwidth     \BCDwidth=210mm
+\newdimen\BCDheight    \BCDheight=297mm
+\newdimen\BCDleft      \BCDleft=17mm
+\newdimen\BCDtop       \BCDtop=10mm
+\newdimen\BCDcolgap    \BCDcolgap=3.5mm
+\newdimen\BCDrowgap    \BCDrowgap=3mm
+\newcount\BCDrows      \BCDrows=5
+\newdimen\BCDtilewidth  \BCDtilewidth=\dimexpr(\BCDwidth-\BCDleft*2-\BCDcolgap)/2\relax
+\newdimen\BCDtileheight \BCDtileheight=\dimexpr(\BCDheight-\BCDtop*2-\BCDrowgap*\numexpr\BCDrows-1\relax)/\BCDrows\relax
+\newdimen\BCDcontentwidth \BCDcontentwidth=\dimexpr\BCDtilewidth-6mm\relax
+\newdimen\BCDcolumn \BCDcolumn=\dimexpr(\BCDcontentwidth-4mm)/2\relax
+\newsavebox{\BCDcontent}
+\newsavebox{\BCDtile}
+
+\newcommand{\BCDsheet}[1]{%
+  \ifdim\dimexpr\ht\BCDcontent+\dp\BCDcontent\relax>\dimexpr\BCDtileheight-6mm\relax
+    \errmessage{Business card does not fit}%
+  \fi
+  \setbox\BCDtile=\hbox{%
+    \fboxsep=0pt\fboxrule=#1\relax
+    \fbox{\vbox to \dimexpr\BCDtileheight-\fboxrule*2\relax{\vfil
+      \hbox to \dimexpr\BCDtilewidth-\fboxrule*2\relax{\hfil\usebox{\BCDcontent}\hfil}%
+      \vfil}}}%
+  % Save the typeset card, including the QR code, as one reusable PDF object.
+  \immediate\pdfxform\BCDtile
+  \edef\BCDform{\the\pdflastxform}%
+  \pdfpagewidth=\BCDwidth \pdfpageheight=\BCDheight
+  \pdfhorigin=\BCDleft \pdfvorigin=\BCDtop
+  \shipout\vbox{\offinterlineskip
+    \loop
+      \hbox{\pdfrefxform\BCDform\relax\kern\BCDcolgap\pdfrefxform\BCDform\relax}%
+      \advance\BCDrows by -1
+    \ifnum\BCDrows>0
+      \kern\BCDrowgap
+    \repeat}%
+}

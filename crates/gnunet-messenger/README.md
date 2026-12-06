@@ -37,12 +37,13 @@ Operations reuse `gnunet-crypto` and `gnunet-session-crypto`:
   encoding alone continues to grant no signature, delivery or authority result.
 - PRIVATE: official eligible-kind gate, hashed/padded short message,
   Base HPKE X25519/HKDF256/ChaCha20Poly1305 with info="messenger" (no NUL), empty
-  AAD and enc32/ciphertext/tag16 framing. Decrypt authenticates then checks
-  the short hash. Caller provides bounded plaintext scratch, erased on every
-  admitted success/failure; no payload-sized hidden allocation is introduced.
+  AAD and enc32/ciphertext/tag16 framing. The output buffer holds the padded
+  plaintext only until in-place sealing; an admitted failure erases it.
+  Decrypt authenticates then checks the short hash.
 - SECRET messages use XChaCha20Poly1305 with fresh nonce24, detached MAC16, actual
-  padded/hashed short bytes and empty AAD. Decrypt also matches the caller's
-  original expected identifier and checks the carried short hash before exposure.
+  padded/hashed short bytes and empty AAD. Decrypt reads the borrowed ciphertext
+  and writes plaintext directly into scratch. It matches the expected identifier
+  and checks the carried short hash before exposure.
   The outer signature/state still binds the public identifier and sender.
 - TRANSCRIPT: hashed unpadded short payload and exact recipient key;
   original linked-message hash is supplied explicitly. Reading checks the short
@@ -68,17 +69,22 @@ Operations reuse `gnunet-crypto` and `gnunet-session-crypto`:
 
 ## Secret storage and bounds
 
-SensitiveBuffer erases its full capacity on clear/drop. AeadKey and RecordSecret
+`SensitiveBuffer` keeps unused bytes zero. Clearing erases the retained prefix;
+drop erases the full array. A write that fails after admission erases its
+output range and leaves the buffer empty. AeadKey and RecordSecret
 are opaque zeroizing owners, without Clone/Hash/public raw getters. Real key
 providers may own and process their own newly provisioned keys; these library
 functions never read a file. Secret copies, KDF output and plaintext scratch are
 zeroizing owners. Debug redacts message/key/record/check contents. Borrowed raw
 SensitiveBytes cannot erase its separate source, so retained sensitive frames
-must remain in an erased owner. Fixed record scratch is516 bytes; variable short
-plaintext storage is always a caller-selected SensitiveBuffer<M> budget.
+must remain in an erased owner. Fixed record scratch is 516 bytes. The caller
+selects the capacity of each variable-length short-message buffer.
 
-Padding generation draws filler from explicit Entropy directly into that
-scratch, writes marker0/native u16 footer, and uses512/4096/32768/65524 rounding. The NAME_MAX/endian profile remains explicit; no negotiation/private
+Padding draws filler from explicit entropy directly into the plaintext span,
+writes its zero marker and native u16 footer, and rounds to 512, 4096, 32768
+or 65524 bytes. PRIVATE and SECRET seal the padded short in the ciphertext
+buffer, which is erased if sealing fails after admission.
+The NAME_MAX/endian profile remains explicit; no negotiation/private
 format is added. Ciphertext/transcript producers reject an outer message that
 cannot fit its signed header/minimum footer at the official65524 ceiling,
 instead of copying C u16 wrap. Decrypt rejects failed tag/hash/body bounds and
@@ -122,7 +128,6 @@ composes these operations with service clients; the
 
 ## Native layout profiles
 
-The pinned MEMBER_ID reset producer/reader uses native u32 without
-htonl/ntohl. Response encoding/decoding therefore requires the explicit original
-producer Profile; the native client retains Limits.profile in each Notification. Other network u32 fields, including RECV flags, remain BE. This is one documented
-reference wire property, with no private extension or old compatibility fallback.
+The reference `MEMBER_ID` reset carries a native-endian `u32`. Its codec
+requires the producer's byte order. Other network `u32` fields, including
+`RECV` flags, use big-endian encoding.

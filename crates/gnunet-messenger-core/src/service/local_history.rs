@@ -14,7 +14,7 @@ use crate::{
     wire,
 };
 use core::num::NonZeroU64;
-use gnunet_crypto::hash512;
+use gnunet_hash::hash512;
 use gnunet_types::Error as Fault;
 use wire::{envelope::Kind, padding::Decode};
 
@@ -731,10 +731,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert local GET classification and deduplication over a deletion graph"
-    )]
     fn local_get_walks_both_branches_and_only_visits_shared_history_once() -> Result<(), Error> {
         let mut instance = Instance::new();
         let mut core = structural_core(&mut instance)?;
@@ -800,10 +796,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert the original signing snapshot and absence of live archived authority"
-    )]
     fn cold_read_keeps_retired_signer_and_current_lineage_context() -> Result<(), Error> {
         const ROOM_KEY: Hash = [16; 64];
         const EPOCH: Hash = [11; 64];

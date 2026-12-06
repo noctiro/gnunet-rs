@@ -1,6 +1,34 @@
-//! Stage original inner frames in the storage that will carry the sealed BOX.
+//! Prepare bounded outgoing packets and seal local BOX messages.
 use super::*;
 use gnunet_transport::communicator::SEND_PREFIX_LEN;
+
+fn check_output_size(length: usize, maximum: usize, room: usize) -> Result<(), Protocol> {
+    if length > maximum {
+        Err(Protocol::TooLarge)
+    } else if length > room {
+        Err(Protocol::Capacity)
+    } else {
+        Ok(())
+    }
+}
+
+fn allocate_output(
+    length: usize,
+    room: usize,
+    allocate: impl FnOnce(usize) -> Result<FrameBuffer, Protocol>,
+) -> Result<FrameBuffer, Protocol> {
+    let spare = room.checked_sub(length).ok_or(Protocol::Capacity)?;
+    let headroom = if spare >= SEND_PREFIX_LEN {
+        SEND_PREFIX_LEN
+    } else {
+        0
+    };
+    let frame = allocate(headroom)?;
+    if frame.retained_bytes() > room {
+        return Err(Protocol::Capacity);
+    }
+    Ok(frame)
+}
 
 fn stage_box<T>(
     mut input: FrameInput<'_>,
@@ -11,19 +39,12 @@ fn stage_box<T>(
     let len = prefix
         .checked_add(input.bytes().len())
         .ok_or(Protocol::Overflow)?;
-    let spare = room.checked_sub(len).ok_or(Protocol::Capacity)?;
     if let Some(staged) = input.try_take_buffer_with_prefix(prefix, room, &mut prepare)? {
         return Ok(staged);
     }
-    let headroom = if spare >= SEND_PREFIX_LEN {
-        SEND_PREFIX_LEN
-    } else {
-        0
-    };
-    let mut frame = FrameBuffer::copy_with_prefix(input.bytes(), prefix, headroom)?;
-    if frame.retained_bytes() > room {
-        return Err(Protocol::Capacity.into());
-    }
+    let mut frame = allocate_output(len, room, |headroom| {
+        FrameBuffer::copy_with_prefix(input.bytes(), prefix, headroom)
+    })?;
     let prepared = prepare(&mut frame)?;
     Ok((frame, prepared))
 }
@@ -31,6 +52,30 @@ fn stage_box<T>(
 impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     Runtime<'id, 'source, 'pils, 'slots, 'out, J, N>
 {
+    pub(super) fn output_room(&self) -> Result<usize, Protocol> {
+        if self.outputs.is_full() {
+            Err(Protocol::Capacity)
+        } else {
+            Ok(self.packet_bytes.room())
+        }
+    }
+
+    pub(super) fn output_buffer(&self, length: usize) -> Result<FrameBuffer, Protocol> {
+        allocate_output(length, self.output_room()?, |headroom| {
+            FrameBuffer::zeroed(length, headroom)
+        })
+    }
+
+    /// Check one BOX's row and minimum byte cost before claiming a durable stamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Capacity` while existing outputs occupy the budget, or
+    /// `TooLarge` if this BOX cannot fit even when the Actor is empty.
+    pub fn check_output_capacity(&self, wire_bytes: usize) -> Result<(), Protocol> {
+        check_output_size(wire_bytes, self.limits.frame_bytes, self.output_room()?)
+    }
+
     /// Whether this source still owns a certification job for this exact target.
     /// Readonly metadata for fair admission selection; it samples no clock and
     /// grants no source liveness, completed signature or native send admission.
@@ -164,9 +209,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             let size = prefix
                 .checked_add(frame.bytes().len())
                 .ok_or(Protocol::Overflow)?;
-            if size > self.limits.frame_bytes {
-                return Err(Protocol::TooLarge.into());
-            }
+            check_output_size(size, self.limits.frame_bytes, room)?;
             bounds.hard = bounds.hard.min(route_hard);
             if let Some(original) = original {
                 bounds.until = bounds.until.min(original.until.as_micros());

@@ -9,26 +9,27 @@ pub(super) struct Collector<'a, G, E> {
     limits: Limits,
     items: Vec<Item>,
     callbacks: usize,
-    retained: usize,
+    payload_bytes: usize,
     failure: Option<Failure<E>>,
 }
 impl<'a, G: FnMut() -> Result<(), E>, E> Collector<'a, G, E> {
-    pub(super) fn new(limits: Limits, guard: &'a mut G) -> Result<Self, NativeError> {
-        let mut items = Vec::new();
-        items
-            .try_reserve_exact(limits.items)
-            .map_err(|_| NativeError::Limit("metadata record allocation"))?;
-        let retained = items
-            .capacity()
-            .checked_mul(std::mem::size_of::<Item>())
-            .filter(|n| *n <= limits.output_bytes)
-            .ok_or(NativeError::Limit("metadata record actual capacity"))?;
+    pub(super) fn new(
+        mut limits: Limits,
+        output_bytes: usize,
+        guard: &'a mut G,
+    ) -> Result<Self, NativeError> {
+        limits.output_bytes = limits.output_bytes.min(output_bytes);
+        if limits.output_bytes < size_of::<Item>() {
+            return Err(NativeError::Limit("metadata record storage"));
+        }
+        limits.value_bytes = limits.value_bytes.min(limits.output_bytes);
+        limits.name_bytes = limits.name_bytes.min(limits.output_bytes - 1);
         Ok(Self {
             guard,
             limits,
-            items,
+            items: Vec::new(),
             callbacks: 0,
-            retained,
+            payload_bytes: 0,
             failure: None,
         })
     }
@@ -40,10 +41,11 @@ impl<'a, G: FnMut() -> Result<(), E>, E> Collector<'a, G, E> {
             return Err(error);
         }
         self.check()?;
+        let retained = self.payload_bytes + self.items.capacity() * size_of::<Item>();
         Ok(Extraction {
             items: self.items,
             callbacks: self.callbacks,
-            retained: self.retained,
+            retained,
         })
     }
     fn push(
@@ -71,6 +73,44 @@ impl<'a, G: FnMut() -> Result<(), E>, E> Collector<'a, G, E> {
             _ => return Err(NativeError::Invalid("metadata format")),
         };
         let append = format != Format::Binary && data.last() != Some(&0);
+        let overflow = || NativeError::Limit("metadata retained capacity");
+        let projected = [
+            data.len(),
+            usize::from(append),
+            plugin.map_or(0, <[u8]>::len),
+            mime.map_or(0, <[u8]>::len),
+        ]
+        .into_iter()
+        .try_fold(self.payload_bytes, usize::checked_add)
+        .ok_or_else(overflow)?;
+        let slots = self
+            .limits
+            .output_bytes
+            .checked_sub(projected)
+            .ok_or_else(overflow)?
+            / size_of::<Item>();
+        if slots <= self.items.len() {
+            return Err(overflow());
+        }
+        if self.items.capacity() > slots {
+            // Spare slots from earlier growth must not displace an observed value.
+            self.items.shrink_to(self.items.len() + 1);
+        }
+        if self.items.len() == self.items.capacity() {
+            let next = self
+                .items
+                .len()
+                .saturating_mul(2)
+                .max(1)
+                .min(slots)
+                .min(self.limits.items);
+            self.items
+                .try_reserve_exact(next - self.items.len())
+                .map_err(|_| NativeError::Limit("metadata record allocation"))?;
+        }
+        if self.items.capacity() > slots {
+            return Err(overflow());
+        }
         let item = Item {
             kind,
             format,
@@ -78,16 +118,16 @@ impl<'a, G: FnMut() -> Result<(), E>, E> Collector<'a, G, E> {
             mime: mime.map(|m| copy(m, false)).transpose()?,
             data: copy(data, append)?,
         };
-        let retained = self
-            .retained
+        let payload_bytes = self
+            .payload_bytes
             .checked_add(
                 item.retained()
                     .ok_or(NativeError::Limit("metadata arithmetic"))?,
             )
-            .filter(|n| *n <= self.limits.output_bytes)
+            .filter(|n| *n <= self.limits.output_bytes - self.items.capacity() * size_of::<Item>())
             .ok_or(NativeError::Limit("metadata actual retained capacity"))?;
         self.items.push(item);
-        self.retained = retained;
+        self.payload_bytes = payload_bytes;
         Ok(())
     }
 }
@@ -185,19 +225,80 @@ pub(super) unsafe extern "C" fn receive<G: FnMut() -> Result<(), E>, E>(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure callback-format/resource assertions preserve native setup failures"
-)]
 mod tests {
     use super::*;
     use crate::Selection;
     use std::convert::Infallible;
 
     #[test]
+    fn file_output_limit_keeps_observations_or_reports_callback_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type Guard = fn() -> Result<(), Infallible>;
+        fn title(records: &mut Collector<'_, Guard, Infallible>) -> c_int {
+            // SAFETY: The callback receives this exact live collector and static
+            // C strings for the duration of the call, just as in Provider::run.
+            unsafe {
+                receive::<Guard, Infallible>(
+                    (records as *mut Collector<'_, Guard, Infallible>).cast(),
+                    std::ptr::null(),
+                    4,
+                    1,
+                    std::ptr::null(),
+                    c"x".as_ptr(),
+                    1,
+                )
+            }
+        }
+        let mut guard: Guard = || Ok(());
+        let limits = Limits::default();
+        let one = size_of::<Item>() + 2;
+
+        let mut small = Collector::new(limits, one, &mut guard)?;
+        assert_eq!(title(&mut small), 0);
+        let observed = small.finish()?;
+        assert_eq!(observed.items()[0].data, b"x\0");
+        assert_eq!(observed.retained_bytes(), one);
+
+        let mut short = Collector::new(limits, one, &mut guard)?;
+        assert_eq!(title(&mut short), 0);
+        assert_eq!(title(&mut short), 1);
+        assert!(matches!(
+            short.finish(),
+            Err(Failure {
+                cause: crate::Cause::Native(NativeError::Limit(_)),
+                ..
+            })
+        ));
+
+        let mut larger = Collector::new(limits, 2 * one, &mut guard)?;
+        assert_eq!(title(&mut larger), 0);
+        assert_eq!(title(&mut larger), 0);
+        assert_eq!(larger.finish()?.callbacks(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn spare_record_slots_do_not_displace_a_later_value() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut guard = || Ok::<(), Infallible>(());
+        let slot = size_of::<Item>();
+        let limits = Limits::default();
+        let mut records = Collector::new(limits, 9 * slot, &mut guard)?;
+        for kind in 0..5 {
+            records.push(kind, 2, None, None, b"")?;
+        }
+        records.push(5, 2, None, None, &[0; 3 * size_of::<Item>()])?;
+        let observed = records.finish()?;
+        assert_eq!(observed.items().len(), 6);
+        assert!(observed.retained_bytes() <= 9 * slot);
+        Ok(())
+    }
+
+    #[test]
     fn native_record_formats_keep_binary_zero_and_terminate_text() -> Result<(), NativeError> {
         let mut guard = || Ok::<(), Infallible>(());
-        let mut records = Collector::new(Limits::default(), &mut guard)?;
+        let limits = Limits::default();
+        let mut records = Collector::new(limits, limits.output_bytes, &mut guard)?;
         // These are extractor.h's actual public values, not renamed private
         // format IDs. Empty binary is valid; empty text still needs its NUL.
         records.push(4, 1, Some(b"title\0"), Some(b"text/plain\0"), b"title")?;
@@ -226,7 +327,7 @@ mod tests {
             value_bytes: 4,
             ..Limits::default()
         };
-        let mut records = Collector::new(limits, &mut guard)?;
+        let mut records = Collector::new(limits, limits.output_bytes, &mut guard)?;
         assert!(matches!(
             records.check(),
             Err(Failure {
@@ -235,13 +336,13 @@ mod tests {
             })
         ));
         records.push(4, 1, None, None, b"abc")?;
-        let retained = records.retained;
+        let payload_bytes = records.payload_bytes;
         assert!(matches!(
             records.push(1, 2, None, None, b"too long"),
             Err(NativeError::Limit(_))
         ));
         assert_eq!(records.items.len(), 1);
-        assert_eq!(records.retained, retained);
+        assert_eq!(records.payload_bytes, payload_bytes);
         assert!(matches!(
             Selection::from_fs(false, Some(b"-")),
             Selection::Disabled

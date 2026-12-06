@@ -1,5 +1,5 @@
 //! Original NAMESTORE host failure and its underlying source.
-use crate::backend;
+use crate::{backend, worker};
 use gnunet_types::Error as Fault;
 use std::{io, sync::Arc};
 
@@ -13,7 +13,7 @@ pub enum Error {
     /// Original canonical clock read or subscription failure.
     Clock(Fault),
     /// Original native persistence and cleanup cause.
-    Storage(Arc<backend::Failure>),
+    Storage(worker::Failure),
 }
 
 impl std::fmt::Display for Error {
@@ -32,7 +32,7 @@ impl std::error::Error for Error {
         match self {
             Self::Protocol(error) | Self::Clock(error) => Some(error),
             Self::Io(error) => Some(error),
-            Self::Storage(error) => Some(error.as_ref()),
+            Self::Storage(error) => Some(error),
         }
     }
 }
@@ -45,7 +45,7 @@ impl From<Fault> for Error {
 
 impl From<backend::Failure> for Error {
     fn from(error: backend::Failure) -> Self {
-        Self::Storage(Arc::new(error))
+        Self::Storage(worker::Failure::Snapshot(Arc::new(error)))
     }
 }
 

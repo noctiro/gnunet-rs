@@ -11,6 +11,11 @@ import os
 import pathlib
 import shlex
 import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "tools"))
+from rust_build.sources import package_sources
 
 PIN = '346358e26d4dcc2dc4f51bef5d52dca29c7d8165'
 CASES = ('pkey_ascii', 'edkey_ascii', 'pkey_nfc', 'edkey_nfc')
@@ -41,11 +46,12 @@ def main():
     env['GNUNET_PREFIX'] = str(a.prefix)
     env['LD_LIBRARY_PATH'] = str(a.prefix / 'lib') + os.pathsep + env.get('LD_LIBRARY_PATH', '')
     env['DYLD_LIBRARY_PATH'] = str(a.prefix / 'lib') + os.pathsep + env.get('DYLD_LIBRARY_PATH', '')
-    rust_inputs = sorted(set([workspace / 'Cargo.toml', workspace / 'Cargo.lock'] +
-        [v for package in ('gnunet-crypto', 'gnunet-gnscrypto')
-         for v in (workspace / 'crates' / package).rglob('*')
-         if v.is_file() and '__pycache__' not in v.parts]))
-    result['rust_sha256'] = {str(v.relative_to(workspace)): digest(v) for v in rust_inputs}
+    def rust_snapshot():
+        paths = [workspace / 'Cargo.toml', workspace / 'Cargo.lock',
+                 *package_sources(workspace, [a.cargo], 'gnunet-gnscrypto')]
+        return {str(v.relative_to(workspace)): digest(v) for v in sorted(paths)}
+
+    result['rust_sha256'] = rust_snapshot()
     def run(argv, name, data=None, run_env=None):
         r = subprocess.run([str(v) for v in argv], input=data, capture_output=True,
                            cwd=workspace, env=run_env or env, timeout=180)
@@ -100,7 +106,7 @@ def main():
         blocks.mkdir()
         rust_env = env.copy()
         rust_env['GNUNET_GNS_VECTOR_OUTPUT'] = str(blocks)
-        run([a.cargo, 'test', '-p', 'gnunet-gnscrypto', '--test', 'conformance', '--locked', '--offline'], 'rust-vectors', run_env=rust_env)
+        run([a.cargo, 'test', '-p', 'gnunet-gnscrypto', '--features', 'payload', '--test', 'conformance', '--locked', '--offline'], 'rust-vectors', run_env=rust_env)
         for case in CASES:
             run([a.output / 'accept_block', blocks / (case + '.zone'), blocks / (case + '.label'),
                  blocks / (case + '.block'), blocks / (case + '.records')], 'c-accept-' + case)
@@ -127,7 +133,7 @@ def main():
             if 'Unicode=1200' not in result['unicode_runtime_profile']:
                 raise RuntimeError('the selected normalization profile requires reference Unicode18')
         result['status'] = 'passed'
-        result['rust_inputs_unchanged'] = result['rust_sha256'] == {str(v.relative_to(workspace)): digest(v) for v in rust_inputs}
+        result['rust_inputs_unchanged'] = result['rust_sha256'] == rust_snapshot()
         result['c_inputs_unchanged'] = result['source_sha256'] == {v: digest(a.source / v) for v in paths}
         result['reference_libraries_unchanged'] = all(digest(pathlib.Path(v['build_path'])) == v['sha256'] and digest(pathlib.Path(v['staged_path'])) == v['sha256'] for v in result['libraries'].values())
         if not all(result[v] for v in ('rust_inputs_unchanged', 'c_inputs_unchanged', 'reference_libraries_unchanged')):

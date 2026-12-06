@@ -1,11 +1,14 @@
 //! One private action view for the existing physical SETI/CADET/IPC reactor.
 //! Original algorithm tokens/Frame allocations are retained, never re-minted.
 mod paillier;
-use crate::{Error, Limits, Profile, Role};
+use crate::{
+    Error, Limits, Profile,
+    input::{ComputationInput, Participant},
+};
 pub(crate) use ecc::{Completion, PeerSource};
 use gnunet_scalarproduct as ecc;
 use gnunet_scalarproduct_paillier as p;
-use gnunet_types::Error as Fault;
+use gnunet_types::{Entropy, Error as Fault};
 use gnunet_wire::official::scalarproduct::{ClientResponse, PeerMessage};
 use std::{mem::size_of, rc::Rc};
 pub(crate) fn classify_paillier(error: p::Error) -> Fault {
@@ -185,22 +188,15 @@ pub(crate) struct Computation<'i> {
     paillier: Vec<paillier::Computation<'i>>,
 }
 impl<'i> Computation<'i> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "selected original profile, brand, vector, key and admission origin are explicit"
-    )]
     pub fn new(
         brand: &'i Instance,
         profile: Profile,
-        role: Role,
-        session: [u8; 64],
-        peer: Option<[u8; 32]>,
-        values: Vec<ecc::Value>,
+        input: ComputationInput,
         limits: Limits,
         key: Option<Rc<gnunet_paillier::KeyPair>>,
-        origin: u64,
-        entropy: &mut impl gnunet_crypto::Entropy,
+        entropy: &mut impl Entropy,
     ) -> Result<Self, Error> {
+        let (session, participant, values, canonical_origin) = input.into_parts();
         let mut this = Self {
             ecc: Vec::new(),
             paillier: Vec::new(),
@@ -213,16 +209,18 @@ impl<'i> Computation<'i> {
                     limits.max_rows,
                     limits.core.max_retained_bytes,
                 )?;
-                let core = match role {
-                    Role::Alice => ecc::Computation::alice(
+                let core = match participant {
+                    Participant::Alice(peer) => ecc::Computation::alice(
                         &brand.ecc,
                         session,
-                        peer.ok_or(Fault::Malformed)?,
+                        peer,
                         vector,
                         limits.core,
                         entropy,
                     )?,
-                    Role::Bob => ecc::Computation::bob(&brand.ecc, session, vector, limits.core)?,
+                    Participant::Bob => {
+                        ecc::Computation::bob(&brand.ecc, session, vector, limits.core)?
+                    }
                 };
                 this.ecc.try_reserve_exact(1).map_err(|_| Fault::Capacity)?;
                 if this
@@ -257,15 +255,20 @@ impl<'i> Computation<'i> {
                     .checked_add(size_of::<Self>())
                     .and_then(|n| n.checked_add(allowance))
                     .ok_or(Fault::Overflow)?;
+                let participant = match participant {
+                    Participant::Alice(peer) => Participant::Alice(paillier::Initiator {
+                        peer,
+                        key: key.ok_or(Fault::NotReady)?,
+                    }),
+                    Participant::Bob => Participant::Bob,
+                };
                 let core = paillier::Computation::new(
                     &brand.paillier,
-                    role,
                     session,
-                    peer,
+                    participant,
                     vector,
                     policy,
-                    key,
-                    origin,
+                    canonical_origin,
                     outside,
                 )?;
                 this.paillier.push(core);
@@ -500,7 +503,7 @@ impl<'i> Computation<'i> {
     }
     pub fn step(
         &mut self,
-        entropy: &mut impl gnunet_crypto::Entropy,
+        entropy: &mut impl Entropy,
         units: usize,
         now: u64,
     ) -> Result<bool, Fault> {

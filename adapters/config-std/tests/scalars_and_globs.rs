@@ -1,8 +1,4 @@
 //! Public scalar conversions and wildcard includes at their final boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible tests compare public conversions and real file inclusion"
-)]
 
 use gnunet_config::{Configuration, Error, parse_size};
 use std::{
@@ -11,6 +7,34 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[test]
+fn optional_scalars_default_only_on_absence() -> Result<(), Error> {
+    let mut config = Configuration::default();
+    config.deserialize(
+        b"[LIMITS]\nnumber = 12\nsize = 2 KiB\ntime = 3 s\nflag = NO\nempty =\n",
+        None,
+    )?;
+    let section = b"limits";
+    assert_eq!(config.get_optional_number(section, b"NUMBER")?, Some(12));
+    assert_eq!(config.get_optional_size(section, b"size")?, Some(2048));
+    assert_eq!(config.get_optional_time(section, b"time")?, Some(3_000_000));
+    assert_eq!(config.get_optional_yesno(section, b"flag")?, Some(false));
+    assert!(matches!(
+        config.get_optional_number(section, b"empty"),
+        Err(Error::InvalidValue)
+    ));
+    config.set_value(section, b"flag", Some(b"true"))?;
+    assert!(matches!(
+        config.get_optional_yesno(section, b"flag"),
+        Err(Error::InvalidValue)
+    ));
+    config.set_value(section, b"number", None)?;
+    assert_eq!(config.get_optional_number(section, b"number")?, None);
+    assert_eq!(config.get_optional_time(section, b"absent")?, None);
+    assert!(matches!(config.get_number(section, b"number"), Err(Error::Missing)));
+    Ok(())
+}
 
 #[test]
 fn decimal_and_binary_sizes_reach_public_configuration_values() -> Result<(), Error> {

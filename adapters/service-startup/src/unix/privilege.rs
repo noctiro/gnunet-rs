@@ -1,4 +1,5 @@
 //! Exact native GNUnet gid/group/uid short-circuit and fallback sequence.
+use gnunet_service_runtime::account::{self, AccountLookupError, Identity};
 use nix::unistd::{self, Gid, Uid};
 use std::{
     ffi::{CStr, CString, OsStr, OsString},
@@ -12,29 +13,6 @@ pub enum GroupsProfile {
     WithInitgroups,
     /// Explicit alternate conditional branch; no implicit groups reset claim.
     WithoutInitgroups,
-}
-/// Infallible actual process identity reads; no supplementary/saved-id promise.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Identity {
-    /// Real UID.
-    pub uid: u32,
-    /// Effective UID.
-    pub euid: u32,
-    /// Real GID.
-    pub gid: u32,
-    /// Effective GID.
-    pub egid: u32,
-}
-impl Identity {
-    /// Read the calling process's actual IDs through safe OS wrappers.
-    pub fn current() -> Self {
-        Self {
-            uid: unistd::getuid().as_raw(),
-            euid: unistd::geteuid().as_raw(),
-            gid: unistd::getgid().as_raw(),
-            egid: unistd::getegid().as_raw(),
-        }
-    }
 }
 /// Native syscall position, used only for truthful local failure diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,7 +116,6 @@ impl std::error::Error for PrivilegeError {
 /// Resolved native account identity, retaining the original raw name for initgroups.
 #[derive(Debug)]
 pub struct PrivilegePlan {
-    name: OsString,
     cname: CString,
     uid: u32,
     gid: u32,
@@ -146,7 +123,7 @@ pub struct PrivilegePlan {
 impl PrivilegePlan {
     /// Original opaque name; this is not filename-expanded again.
     pub fn name(&self) -> &OsStr {
-        &self.name
+        OsStr::from_bytes(self.cname.to_bytes())
     }
     /// UID actually returned by native account lookup.
     pub fn uid(&self) -> u32 {
@@ -161,23 +138,19 @@ impl PrivilegePlan {
 /// This can consult the configured account NSS service; it never changes an
 /// account or invokes the resolver's DNS/NSS convenience APIs.
 pub fn resolve_user(name: &OsStr) -> Result<PrivilegePlan, PrivilegeError> {
-    let cname = CString::new(name.as_bytes()).map_err(|_| PrivilegeError::InvalidName)?;
-    let user = gnunet_native::accounts::user_by_name(&cname)
-        .map_err(|cause| PrivilegeError::AccountUnavailable {
-            name: name.to_owned(),
-            cause: Some(cause),
-        })?
-        .ok_or_else(|| PrivilegeError::AccountUnavailable {
-            name: name.to_owned(),
-            cause: None,
-        })?;
+    let account = account::resolve_user(name).map_err(|error| match error {
+        AccountLookupError::InvalidName => PrivilegeError::InvalidName,
+        AccountLookupError::Unavailable { name, cause } => {
+            PrivilegeError::AccountUnavailable { name, cause }
+        }
+    })?;
     Ok(PrivilegePlan {
-        name: name.to_owned(),
-        cname,
-        uid: user.uid(),
-        gid: user.gid(),
+        uid: account.uid(),
+        gid: account.gid(),
+        cname: account.into_name(),
     })
 }
+
 trait Operations {
     fn set_gid(&mut self, gid: u32) -> io::Result<()>;
     fn set_egid(&mut self, gid: u32) -> io::Result<()>;
@@ -264,6 +237,7 @@ fn primary(
         .map_err(|e| (PrivilegeStage::SetEffectiveUid, e))?;
     Ok(())
 }
+#[derive(Debug)]
 struct SequenceError {
     stage: PrivilegeStage,
     error: io::Error,
@@ -346,14 +320,6 @@ pub fn apply_privileges(
 }
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic,
-        reason = "Pure component tests fail explicitly when the original C sequence selects the wrong branch"
-    )]
-    #![expect(
-        clippy::unwrap_used,
-        reason = "Pure deterministic component fixtures unwrap only fixed valid local test values"
-    )]
     use super::*;
     struct Model {
         calls: Vec<PrivilegeStage>,
@@ -394,8 +360,7 @@ mod tests {
     }
     fn plan() -> PrivilegePlan {
         PrivilegePlan {
-            name: OsString::from("fixture"),
-            cname: CString::new("fixture").unwrap(),
+            cname: c"fixture".to_owned(),
             uid: 123,
             gid: 456,
         }
@@ -411,12 +376,13 @@ mod tests {
     #[test]
     fn original_primary_short_circuit_and_every_fallback_failure_position() {
         // Component-only injected errno/order evidence. No native identity call.
+        let plan = plan();
         for profile in [
             GroupsProfile::WithInitgroups,
             GroupsProfile::WithoutInitgroups,
         ] {
             let p = primary_stages(profile);
-            for failed in 0..p.len() {
+            for (failed, &primary_stage) in p.iter().enumerate() {
                 for fallback_failure in [
                     None,
                     Some(PrivilegeStage::SetBothGid),
@@ -424,49 +390,45 @@ mod tests {
                 ] {
                     let mut m = Model {
                         calls: Vec::new(),
-                        fail: vec![p[failed]],
+                        fail: vec![primary_stage],
                     };
                     if let Some(f) = fallback_failure {
                         m.fail.push(f)
                     }
-                    let result = sequence(&mut m, &plan(), profile);
-                    let mut expected = p[..=failed].to_vec();
-                    expected.push(PrivilegeStage::SetBothGid);
-                    if fallback_failure != Some(PrivilegeStage::SetBothGid) {
-                        expected.push(PrivilegeStage::SetBothUid)
-                    }
-                    assert_eq!(m.calls, expected);
-                    match (result, fallback_failure) {
+                    let result = sequence(&mut m, &plan, profile).map_err(|error| {
                         (
-                            Ok((
-                                PrivilegeRoute::Fallback {
-                                    failed_stage,
-                                    raw_os_error,
-                                },
-                                initialized,
-                            )),
-                            None,
-                        ) => {
-                            assert_eq!(failed_stage, p[failed]);
-                            assert_eq!(raw_os_error, Some(libc::EPERM));
-                            assert_eq!(
-                                initialized,
-                                profile == GroupsProfile::WithInitgroups && failed > 2
-                            );
-                        }
-                        (Err(e), Some(stage)) => {
-                            assert_eq!(e.stage, stage);
-                            assert_eq!(e.primary_stage, p[failed]);
-                            assert_eq!(e.primary_raw_os_error, Some(libc::EPERM));
-                        }
-                        _ => panic!("wrong original short-circuit route"),
+                            error.stage,
+                            error.error.raw_os_error(),
+                            error.primary_stage,
+                            error.primary_raw_os_error,
+                        )
+                    });
+                    let mut expected_calls = p[..=failed].to_vec();
+                    expected_calls.push(PrivilegeStage::SetBothGid);
+                    if fallback_failure != Some(PrivilegeStage::SetBothGid) {
+                        expected_calls.push(PrivilegeStage::SetBothUid);
                     }
+                    assert_eq!(m.calls, expected_calls);
+                    let errno = Some(libc::EPERM);
+                    let expected = match fallback_failure {
+                        None => Ok((
+                            PrivilegeRoute::Fallback {
+                                failed_stage: primary_stage,
+                                raw_os_error: errno,
+                            },
+                            profile == GroupsProfile::WithInitgroups && failed > 2,
+                        )),
+                        Some(stage) => Err((stage, errno, primary_stage, errno)),
+                    };
+                    assert_eq!(result, expected, "{profile:?}, {primary_stage:?}");
                 }
             }
         }
     }
     #[test]
-    fn original_primary_success_conditional_groups_and_raw_name_do_not_normalize() {
+    fn original_primary_success_conditional_groups_and_raw_name_do_not_normalize()
+    -> Result<(), SequenceError> {
+        let plan = plan();
         for profile in [
             GroupsProfile::WithInitgroups,
             GroupsProfile::WithoutInitgroups,
@@ -475,7 +437,7 @@ mod tests {
                 calls: Vec::new(),
                 fail: Vec::new(),
             };
-            let result = sequence(&mut m, &plan(), profile).ok().unwrap();
+            let result = sequence(&mut m, &plan, profile)?;
             assert_eq!(m.calls, primary_stages(profile));
             assert_eq!(
                 result,
@@ -489,5 +451,6 @@ mod tests {
             resolve_user(OsStr::from_bytes(b"a\0b")),
             Err(PrivilegeError::InvalidName)
         ));
+        Ok(())
     }
 }

@@ -1,15 +1,23 @@
 [workspace]
-members = ["crates/*", "adapters/*", "apps/*", "platform/sdk", "tools/xtask"]
+members = [
+    "crates/*",
+    "adapters/*",
+    "apps/*",
+    "platform/sdk",
+    "tests/native-fixtures",
+    "tools/xtask",
+]
 exclude = ["tests/embedded/noalloc"]
 resolver = "3"
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license = "MPL-2.0"
 
 [workspace.lints.rust]
+deprecated = "forbid"
 future_incompatible = { level = "deny", priority = -1 }
 let_underscore_drop = "deny"
 let_underscore_lock = "deny"
@@ -35,7 +43,6 @@ let_unit_value = "deny"
 mem_forget = "deny"
 missing_safety_doc = "deny"
 panic = "deny"
-panic_in_result_fn = "deny"
 print_stderr = "deny"
 print_stdout = "deny"
 redundant_clone = "deny"
@@ -58,27 +65,29 @@ argon2 = { version = "0.6.0", default-features = false, features = ["zeroize"] }
 atomic-waker = { version = "1.1.2", default-features = false }
 base64ct = { version = "1.8.3", default-features = false }
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
-brotli-decompressor = { version = "6.3.2", default-features = false }
+brotli-decompressor = { version = "6.4.1", default-features = false }
 bytes = { version = "1.12.2", default-features = false }
 # The session-crypto reference verifier checks this exact source and checksum.
 chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "zeroize"] }
 cipher = { version = "0.5.2", default-features = false, features = ["zeroize", "stream-wrapper"] }
 crypto-bigint = { version = "0.7.11", default-features = false, features = ["zeroize"] }
 ctr = { version = "0.10.1", default-features = false, features = ["zeroize"] }
-curve25519-dalek = { version = "5.0.0", default-features = false, features = ["zeroize"] }
+curve25519-dalek = { version = "5.1.0", default-features = false, features = ["zeroize"] }
 des = { version = "0.9.0", default-features = false, features = ["zeroize"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }
 encoding_rs = { version = "0.8.44", default-features = false, features = ["alloc"] }
-fax = { version = "0.2.7", default-features = false }
+fax = { version = "0.3.0", default-features = false }
+fips203 = { version = "0.5.0", default-features = false }
+futures-core = { version = "0.3.34", default-features = false }
 getrandom = { version = "0.4.3", default-features = false }
 ghash = { version = "0.6.0", default-features = false, features = ["zeroize"] }
 hashbrown = { version = "0.17.2", default-features = false }
 hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 http-body-util = { version = "0.1.5", default-features = false }
-hyper = { version = "1.12.0", default-features = false, features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+hyper = { version = "1.13.0", default-features = false }
+hyper-util = { version = "0.1.21", default-features = false }
 jpxl-bitstream = { version = "0.3.0", default-features = false }
 jpxl-core = { version = "0.3.0", default-features = false }
 jpxl-decode = { version = "0.3.0", default-features = false }
@@ -89,40 +98,50 @@ macula-mldsa = { version = "0.3.0", default-features = false, features = ["inter
 md-5 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 miniz_oxide = { version = "0.9.1", default-features = false }
 ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
-nix = { version = "0.31.4", default-features = false, features = ["fs"] }
+nix = { version = "0.32.0", default-features = false }
 num-bigint = { version = "0.4.8", default-features = false }
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSString"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 p521 = { version = "0.14.0", default-features = false }
+pem-rfc7468 = { version = "1.0.0", default-features = false }
 poly1305 = { version = "0.9.1", default-features = false, features = ["zeroize"] }
-polyval = { version = "0.7.3", default-features = false, features = ["zeroize", "hazmat"] }
 quick-xml = { version = "0.42.0", default-features = false }
 rc2 = { version = "0.9.0", default-features = false, features = ["zeroize"] }
 rcgen = { version = "0.14.10", default-features = false }
 rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
+rscrypto = { version = "0.13.0", default-features = false, features = ["alloc", "ml-dsa"] }
+rusqlite = { version = "0.43.0", default-features = false }
 rustc-hash = { version = "2.1.3", default-features = false }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 salsa20 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 serde_json = { version = "1.0.154", default-features = false }
 sha1 = { version = "0.11.0", default-features = false }
-sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
 socket2 = { version = "0.6.5", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
+tempfile = { version = "3.27.0", default-features = false, features = ["getrandom"] }
 time = { version = "0.3.55", default-features = false }
 tokio = { version = "1.54.1", default-features = false }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
+tokio-postgres = { version = "0.7.18", default-features = false }
+tokio-postgres-rustls = { version = "0.14.0", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false }
 triomphe = { version = "0.1.17", default-features = false }
 unicode-normalization = { version = "0.1.26", default-features = false }
 url = { version = "2.5.9", default-features = false, features = ["std"] }
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std"] }
-webpki-roots = { version = "1.0.12", default-features = false }
+# GNS proxy pairs certificate DER with Mozilla's trust anchors from the same snapshot.
+webpki-root-certs = { version = "=1.0.12", default-features = false }
+webpki-roots = { version = "=1.0.12", default-features = false }
 windows-sys = { version = "0.61.2", default-features = false }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 x509-parser = { version = "0.18.1", default-features = false }
 yasna = { version = "0.6.0", default-features = false }
-zeroize = { version = "1.9.2", default-features = false, features = ["derive"] }
+zeroize = { version = "1.9.2", default-features = false }
+
+# Test-only native workspace fixtures
+gnunet-test-fixtures = { path = "tests/native-fixtures" }
 
 # Protocol and portable crates
 gnunet-abd = { path = "crates/gnunet-abd", default-features = false }
@@ -145,6 +164,7 @@ gnunet-direct-peer = { path = "crates/gnunet-direct-peer", default-features = fa
 gnunet-dns = { path = "crates/gnunet-dns", default-features = false }
 gnunet-dns-interception = { path = "crates/gnunet-dns-interception", default-features = false }
 gnunet-dnsstub = { path = "crates/gnunet-dnsstub", default-features = false }
+gnunet-eddsa = { path = "crates/gnunet-eddsa", default-features = false }
 gnunet-exit = { path = "crates/gnunet-exit", default-features = false }
 gnunet-fs = { path = "crates/gnunet-fs", default-features = false }
 gnunet-fs-codec = { path = "crates/gnunet-fs-codec", default-features = false }
@@ -152,6 +172,7 @@ gnunet-gns = { path = "crates/gnunet-gns", default-features = false }
 gnunet-gnscrypto = { path = "crates/gnunet-gnscrypto", default-features = false }
 gnunet-gnsrecord = { path = "crates/gnunet-gnsrecord", default-features = false }
 gnunet-gnsrecord-text = { path = "crates/gnunet-gnsrecord-text", default-features = false }
+gnunet-hash = { path = "crates/gnunet-hash", default-features = false }
 gnunet-hello = { path = "crates/gnunet-hello", default-features = false }
 gnunet-hostlist = { path = "crates/gnunet-hostlist", default-features = false }
 gnunet-identity = { path = "crates/gnunet-identity", default-features = false }
@@ -202,10 +223,13 @@ gnunet-zonemaster = { path = "crates/gnunet-zonemaster", default-features = fals
 # Host adapters
 gnunet-abd-client-host = { path = "adapters/abd-client-std", default-features = false }
 gnunet-abd-host = { path = "adapters/abd-std", default-features = false }
-gnunet-arm-host = { path = "adapters/arm-std", default-features = false }
+gnunet-apple-dns-provider-host = { path = "adapters/apple-dns-provider-std", default-features = false }
+gnunet-apple-dns-proxy = { path = "adapters/apple-dns-proxy", default-features = false }
+gnunet-arm-client-host = { path = "adapters/arm-client-std", default-features = false }
 gnunet-arm-service-host = { path = "adapters/arm-service-std", default-features = false }
 gnunet-bcd-host = { path = "adapters/bcd-std", default-features = false }
 gnunet-cadet-host = { path = "adapters/cadet-std", default-features = false }
+gnunet-certificate-host = { path = "adapters/certificate-std", default-features = false }
 gnunet-client-host = { path = "adapters/client-std", default-features = false }
 gnunet-config = { path = "adapters/config-std", default-features = false }
 gnunet-consensus-client-host = { path = "adapters/consensus-client-std", default-features = false }
@@ -217,32 +241,34 @@ gnunet-core-client-host = { path = "adapters/core-client-std", default-features 
 gnunet-core-host = { path = "adapters/core-std", default-features = false }
 gnunet-datastore-host = { path = "adapters/datastore-std", default-features = false }
 gnunet-dht-client-host = { path = "adapters/dht-client-std", default-features = false }
+gnunet-dht-command-host = { path = "adapters/dht-command-std", default-features = false }
 gnunet-dht-service-host = { path = "adapters/dht-std", default-features = false }
 gnunet-did-host = { path = "adapters/did-std", default-features = false }
 gnunet-dns-client-host = { path = "adapters/dns-client-std", default-features = false }
+gnunet-dns-config = { path = "adapters/dns-config-std", default-features = false }
 gnunet-dns-service-host = { path = "adapters/dns-service-std", default-features = false }
 gnunet-dns-tools-host = { path = "adapters/dns-tools-std", default-features = false }
 gnunet-dns2gns-host = { path = "adapters/dns2gns-std", default-features = false }
-gnunet-dnsstub-host = { path = "adapters/dns-std", default-features = false }
+gnunet-dnsstub-host = { path = "adapters/dnsstub-std", default-features = false }
 gnunet-exit-host = { path = "adapters/exit-std", default-features = false }
 gnunet-extractor-host = { path = "adapters/extractor-std", default-features = false }
 gnunet-fs-host = { path = "adapters/fs-std", default-features = false }
+gnunet-gns-api-host = { path = "adapters/gns-api-std", default-features = false }
 gnunet-gns-client-host = { path = "adapters/gns-client-std", default-features = false }
-gnunet-gns-host = { path = "adapters/gns-api-std", default-features = false }
 gnunet-gns-proxy-host = { path = "adapters/gns-proxy-std", default-features = false }
 gnunet-gns-service-host = { path = "adapters/gns-service-std", default-features = false }
 gnunet-hostlist-host = { path = "adapters/hostlist-std", default-features = false }
 gnunet-http-host = { path = "adapters/http-std", default-features = false }
 gnunet-identity-client-host = { path = "adapters/identity-client-std", default-features = false }
 gnunet-identity-host = { path = "adapters/identity-std", default-features = false }
-gnunet-ipc-unix = { path = "adapters/ipc-unix", default-features = false }
+gnunet-messenger-api-host = { path = "adapters/messenger-api-std", default-features = false }
 gnunet-messenger-client-host = { path = "adapters/messenger-client-std", default-features = false }
-gnunet-messenger-host = { path = "adapters/messenger-api-std", default-features = false }
 gnunet-messenger-service-host = { path = "adapters/messenger-std", default-features = false }
 gnunet-namecache-client-host = { path = "adapters/namecache-client-std", default-features = false }
 gnunet-namecache-host = { path = "adapters/namecache-std", default-features = false }
 gnunet-namestore-client-host = { path = "adapters/namestore-client-std", default-features = false }
 gnunet-namestore-host = { path = "adapters/namestore-std", default-features = false }
+gnunet-namestore-storage = { path = "adapters/namestore-storage", default-features = false }
 gnunet-nat-burst-host = { path = "adapters/nat-burst-std", default-features = false }
 gnunet-nat-client-host = { path = "adapters/nat-client-std", default-features = false }
 gnunet-nat-helper-host = { path = "adapters/nat-helper-std", default-features = false }
@@ -252,11 +278,13 @@ gnunet-native = { path = "adapters/native-std", default-features = false }
 gnunet-node-host = { path = "adapters/node-std", default-features = false }
 gnunet-nse-client-host = { path = "adapters/nse-client-std", default-features = false }
 gnunet-nse-host = { path = "adapters/nse-std", default-features = false }
-gnunet-oidc-crypto-host = { path = "adapters/oidc-crypto-std", default-features = false }
+gnunet-nse-proof-host = { path = "adapters/nse-proof-std", default-features = false }
+gnunet-oidc-signing-host = { path = "adapters/oidc-signing-std", default-features = false }
 gnunet-peer-tools-host = { path = "adapters/peer-tools-std", default-features = false }
 gnunet-peerstore-client-host = { path = "adapters/peerstore-client-std", default-features = false }
 gnunet-peerstore-host = { path = "adapters/peerstore-std", default-features = false }
 gnunet-pils-host = { path = "adapters/pils-std", default-features = false }
+gnunet-postgres-host = { path = "adapters/postgres-std", default-features = false }
 gnunet-program-host = { path = "adapters/program-std", default-features = false }
 gnunet-pt-host = { path = "adapters/pt-std", default-features = false }
 gnunet-qr-host = { path = "adapters/qr-std", default-features = false }
@@ -273,6 +301,7 @@ gnunet-revocation-client-host = { path = "adapters/revocation-client-std", defau
 gnunet-revocation-host = { path = "adapters/revocation-std", default-features = false }
 gnunet-rps-client-host = { path = "adapters/rps-client-std", default-features = false }
 gnunet-rps-host = { path = "adapters/rps-std", default-features = false }
+gnunet-rustls-provider = { path = "adapters/rustls-provider", default-features = false }
 gnunet-scalarproduct-client-host = { path = "adapters/scalarproduct-client-std", default-features = false }
 gnunet-scalarproduct-host = { path = "adapters/scalarproduct-std", default-features = false }
 gnunet-secretsharing-client-host = { path = "adapters/secretsharing-client-std", default-features = false }
@@ -281,6 +310,7 @@ gnunet-secretsharing-host = { path = "adapters/secretsharing-std", default-featu
 gnunet-secretsharing-keygen-host = { path = "adapters/secretsharing-keygen-std", default-features = false }
 gnunet-service-runtime = { path = "adapters/service-runtime", default-features = false }
 gnunet-service-startup = { path = "adapters/service-startup", default-features = false }
+gnunet-windows-service-supervisor = { path = "adapters/windows-service-supervisor", default-features = false }
 gnunet-set-client-host = { path = "adapters/set-client-std", default-features = false }
 gnunet-set-host = { path = "adapters/set-std", default-features = false }
 gnunet-seti-client-host = { path = "adapters/seti-client-std", default-features = false }
@@ -288,25 +318,27 @@ gnunet-seti-host = { path = "adapters/seti-std", default-features = false }
 gnunet-setu-client-host = { path = "adapters/setu-client-std", default-features = false }
 gnunet-setu-host = { path = "adapters/setu-std", default-features = false }
 gnunet-snapshot-host = { path = "adapters/snapshot-std", default-features = false }
+gnunet-sqlite-host = { path = "adapters/sqlite-std", default-features = false }
+gnunet-statistics-host = { path = "adapters/statistics-std", default-features = false }
 gnunet-statistics-store = { path = "adapters/statistics-store", default-features = false }
+gnunet-system-dns = { path = "adapters/system-dns-std", default-features = false }
 gnunet-tcp-communicator-host = { path = "adapters/tcp-communicator-std", default-features = false }
-gnunet-tcp-communicator-runtime = { path = "adapters/tcp-runtime-std", default-features = false }
+gnunet-tcp-communicator-runtime = { path = "adapters/tcp-communicator-runtime-std", default-features = false }
 gnunet-tcp-replay-host = { path = "adapters/tcp-replay-std", default-features = false }
 gnunet-testbed-host = { path = "adapters/testbed-std", default-features = false }
-gnunet-tls-crypto-host = { path = "adapters/tls-crypto-std", default-features = false }
 gnunet-topology-host = { path = "adapters/topology-std", default-features = false }
 gnunet-transport-application-host = { path = "adapters/transport-application-std", default-features = false }
 gnunet-transport-dv-bridge-host = { path = "adapters/transport-dv-bridge-std", default-features = false }
-gnunet-transport-dv-crypto-host = { path = "adapters/transport-dv-crypto-std", default-features = false }
+gnunet-transport-dv-pils-host = { path = "adapters/transport-dv-pils-std", default-features = false }
 gnunet-transport-dv-runtime-host = { path = "adapters/transport-dv-runtime-std", default-features = false }
 gnunet-transport-dv-store-host = { path = "adapters/transport-dv-store-std", default-features = false }
-gnunet-transport-host = { path = "adapters/transport-std", default-features = false }
-gnunet-transport-runtime = { path = "adapters/transport-runtime-std", default-features = false }
+gnunet-transport-ipc-host = { path = "adapters/transport-ipc-std", default-features = false }
+gnunet-transport-peerstore-runtime = { path = "adapters/transport-peerstore-std", default-features = false }
 gnunet-transport-service-host = { path = "adapters/transport-service-std", default-features = false }
 gnunet-tun-helper-host = { path = "adapters/tun-helper-std", default-features = false }
 gnunet-tun-host = { path = "adapters/tun-std", default-features = false }
 gnunet-udp-communicator-host = { path = "adapters/udp-communicator-std", default-features = false }
-gnunet-udp-communicator-runtime = { path = "adapters/udp-runtime-std", default-features = false }
+gnunet-udp-communicator-runtime = { path = "adapters/udp-communicator-runtime-std", default-features = false }
 gnunet-unix-communicator-host = { path = "adapters/unix-communicator-std", default-features = false }
 gnunet-uri-host = { path = "adapters/uri-std", default-features = false }
 gnunet-vpn-client-host = { path = "adapters/vpn-client-std", default-features = false }

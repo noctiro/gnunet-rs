@@ -1,6 +1,8 @@
 //! Explicit persistent driver metadata installation under an ordinary FWPM session.
+mod records;
+
 use super::super::{
-    contract::{self, CALLOUTS, Callout, same_guid},
+    contract::{self, CALLOUTS, Callout},
     error::{Cleanup, NativeFailure},
 };
 use std::{
@@ -308,20 +310,7 @@ impl Provisioner {
     /// filters, dynamic guards or runtime registrations are removed here.
     pub fn remove(&mut self, receipt: &InstallationReceipt) -> Result<(), ChangeFailure> {
         self.transaction(*receipt, Access::Change, |engine| {
-            let ids = engine.verified_ids(*receipt)?;
-            for id in ids {
-                super::check("FwpmCalloutDeleteById0", unsafe {
-                    // SAFETY: ID was just queried and nonce/shape-verified in
-                    // this original write transaction, excluding replacement.
-                    api::FwpmCalloutDeleteById0(engine.raw(), id)
-                })?;
-            }
-            super::check("FwpmProviderDeleteByKey0", unsafe {
-                // SAFETY: the same transaction verified this provider binding
-                // and successfully removed its six original callout records.
-                api::FwpmProviderDeleteByKey0(engine.raw(), &contract::DRIVER_PROVIDER)
-            })?;
-            Ok(())
+            engine.remove_verified(*receipt)
         })
     }
 
@@ -332,12 +321,8 @@ impl Provisioner {
         if let Some(result) = self.close_result {
             return result;
         }
-        let result = self.engine.as_ref().map_or(Cleanup::NotNeeded, |engine| {
-            Cleanup::from_result(super::check("FwpmEngineClose0", unsafe {
-                // SAFETY: this is the original exclusively owned ordinary engine;
-                // the cached result excludes all subsequent native close attempts.
-                api::FwpmEngineClose0(engine.raw())
-            }))
+        let result = self.engine.as_mut().map_or(Cleanup::NotNeeded, |engine| {
+            Cleanup::from_result(engine.close())
         });
         if result == Cleanup::Succeeded {
             self.engine = None;
@@ -405,6 +390,7 @@ struct Connection {
     _thread: PhantomData<Rc<()>>,
 }
 impl Connection {
+    #[expect(unsafe_code, reason = "opens the local FWPM engine through the SDK")]
     fn open(wait_ms: u32) -> Result<Self, Error> {
         let session = api::FWPM_SESSION0 {
             displayData: api::FWPM_DISPLAY_DATA0 {
@@ -435,6 +421,15 @@ impl Connection {
     fn raw(&self) -> HANDLE {
         self.handle.as_ptr()
     }
+    #[expect(unsafe_code, reason = "retires the owned FWPM engine through the SDK")]
+    fn close(&mut self) -> Result<(), NativeFailure> {
+        // SAFETY: this is the live engine owned by the provisioner, whose
+        // cached result excludes repeat close attempts and any later use.
+        super::check("FwpmEngineClose0", unsafe {
+            api::FwpmEngineClose0(self.raw())
+        })
+    }
+    #[expect(unsafe_code, reason = "starts a transaction through the FWPM SDK")]
     fn begin(&self, access: Access) -> Result<(), NativeFailure> {
         let flags = match access {
             Access::ReadOnly => api::FWPM_TXN_READ_ONLY,
@@ -445,18 +440,30 @@ impl Connection {
             api::FwpmTransactionBegin0(self.raw(), flags)
         })
     }
+    #[expect(
+        unsafe_code,
+        reason = "commits the live transaction through the FWPM SDK"
+    )]
     fn commit(&self) -> Result<(), NativeFailure> {
         // SAFETY: one original metadata transaction is active on this engine.
         super::check("FwpmTransactionCommit0", unsafe {
             api::FwpmTransactionCommit0(self.raw())
         })
     }
+    #[expect(
+        unsafe_code,
+        reason = "aborts the live transaction through the FWPM SDK"
+    )]
     fn abort(&self) -> Result<(), NativeFailure> {
         // SAFETY: only the original failed metadata transaction is targeted.
         super::check("FwpmTransactionAbort0", unsafe {
             api::FwpmTransactionAbort0(self.raw())
         })
     }
+    #[expect(
+        unsafe_code,
+        reason = "passes borrowed provider metadata to the FWPM SDK"
+    )]
     fn add_provider(&self, receipt: InstallationReceipt) -> Result<(), Error> {
         let mut bytes = binding(receipt, 0);
         let provider = api::FWPM_PROVIDER0 {
@@ -476,6 +483,10 @@ impl Connection {
         })?;
         Ok(())
     }
+    #[expect(
+        unsafe_code,
+        reason = "passes borrowed callout metadata to the FWPM SDK"
+    )]
     fn add_callout(&self, receipt: InstallationReceipt, callout: Callout) -> Result<u32, Error> {
         let mut bytes = binding(receipt, role(callout));
         let mut provider = contract::DRIVER_PROVIDER;
@@ -511,73 +522,22 @@ impl Connection {
         Ok(ids)
     }
 
-    fn provider(&self, receipt: InstallationReceipt) -> Result<(), Error> {
-        let mut output = ptr::null_mut();
-        // SAFETY: the original write transaction holds the fixed key stable.
-        super::check("FwpmProviderGetByKey0", unsafe {
-            api::FwpmProviderGetByKey0(self.raw(), &contract::DRIVER_PROVIDER, &mut output)
-        })?;
-        let allocation =
-            Allocation(NonNull::new(output).ok_or(Error::MissingOutput("FwpmProviderGetByKey0"))?);
-        // SAFETY: the SDK allocation owns this provider and its nested data.
-        let view = unsafe { allocation.0.as_ref() };
-        let problem = if !same_guid(view.providerKey, contract::DRIVER_PROVIDER) {
-            Some(Problem::Identity)
-        } else if view.flags != api::FWPM_PROVIDER_FLAG_PERSISTENT {
-            Some(Problem::Flags)
-        } else if !view.serviceName.is_null() {
-            Some(Problem::Service)
-        } else if !matches_blob(&view.providerData, &binding(receipt, 0)) {
-            Some(Problem::Binding)
-        } else {
-            None
-        };
-        problem.map_or(Ok(()), |problem| {
-            Err(Error::Shape {
-                object: Object::Provider,
-                problem,
-            })
-        })
-    }
-    fn callout(&self, receipt: InstallationReceipt, callout: Callout) -> Result<u32, Error> {
-        let mut output = ptr::null_mut();
-        // SAFETY: fixed original key is stable under the write transaction.
-        super::check("FwpmCalloutGetByKey0", unsafe {
-            api::FwpmCalloutGetByKey0(self.raw(), &callout.key(), &mut output)
-        })?;
-        let allocation =
-            Allocation(NonNull::new(output).ok_or(Error::MissingOutput("FwpmCalloutGetByKey0"))?);
-        // SAFETY: the successful SDK allocation owns this record and nested data.
-        let view = unsafe { allocation.0.as_ref() };
-        let problem = if !same_guid(view.calloutKey, callout.key()) {
-            Some(Problem::Identity)
-        } else if view.providerKey.is_null()
-            // SAFETY: null is excluded; this nested GUID belongs to the same
-            // successful allocation and remains valid through the comparison.
-            || !same_guid(unsafe { *view.providerKey }, contract::DRIVER_PROVIDER)
-        {
-            Some(Problem::Provider)
-        } else if !same_guid(view.applicableLayer, callout.layer()) {
-            Some(Problem::Layer)
-        } else if view.flags & !api::FWPM_CALLOUT_FLAG_REGISTERED
-            != api::FWPM_CALLOUT_FLAG_PERSISTENT
-        {
-            Some(Problem::Flags)
-        } else if !matches_blob(&view.providerData, &binding(receipt, role(callout))) {
-            Some(Problem::Binding)
-        } else {
-            None
-        };
-        if let Some(problem) = problem {
-            return Err(Error::Shape {
-                object: Object::Callout(callout),
-                problem,
-            });
+    #[expect(unsafe_code, reason = "deletes verified metadata through the FWPM SDK")]
+    fn remove_verified(&self, receipt: InstallationReceipt) -> Result<(), Error> {
+        let ids = self.verified_ids(receipt)?;
+        for id in ids {
+            // SAFETY: this live engine owns the write transaction that just
+            // verified this ID and its binding, excluding replacement.
+            super::check("FwpmCalloutDeleteById0", unsafe {
+                api::FwpmCalloutDeleteById0(self.raw(), id)
+            })?;
         }
-        if view.calloutId == 0 {
-            return Err(Error::MissingOutput("FwpmCalloutGetByKey0"));
-        }
-        Ok(view.calloutId)
+        // SAFETY: the key is valid and the same transaction verified the
+        // provider binding and removed all its original callout records.
+        super::check("FwpmProviderDeleteByKey0", unsafe {
+            api::FwpmProviderDeleteByKey0(self.raw(), &contract::DRIVER_PROVIDER)
+        })?;
+        Ok(())
     }
 }
 
@@ -603,22 +563,5 @@ fn blob(bytes: &mut [u8; BINDING_BYTES]) -> api::FWP_BYTE_BLOB {
     api::FWP_BYTE_BLOB {
         size: BINDING_BYTES as u32,
         data: bytes.as_mut_ptr(),
-    }
-}
-fn matches_blob(blob: &api::FWP_BYTE_BLOB, expected: &[u8; BINDING_BYTES]) -> bool {
-    if blob.size != BINDING_BYTES as u32 || blob.data.is_null() {
-        return false;
-    }
-    // SAFETY: caller borrows a successful SDK allocation whose checked blob
-    // extent retains these exact native bytes until its owning allocation drops.
-    unsafe { std::slice::from_raw_parts(blob.data, BINDING_BYTES) == expected }
-}
-struct Allocation<T>(NonNull<T>);
-impl<T> Drop for Allocation<T> {
-    fn drop(&mut self) {
-        let mut pointer = self.0.as_ptr().cast::<c_void>();
-        // SAFETY: this one successful SDK allocation is freed exactly once;
-        // nested pointers are no longer observed after its owner is dropped.
-        unsafe { api::FwpmFreeMemory0(&mut pointer) };
     }
 }

@@ -1,11 +1,12 @@
 //! Numeric bootstrap endpoints for raw DNS exchanges.
-use super::{DnsLimits, Error, push_server};
+use super::{DnsBootstrap, DnsLimits, Error, push_server};
 use gnunet_native::filesystem::open_regular;
 use gnunet_types::Error as Fault;
 use std::{
     io::Read,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -22,6 +23,21 @@ pub(super) enum Dynamic {
     },
     #[cfg(windows)]
     Windows,
+    Application(DnsBootstrap),
+}
+
+pub(super) enum Snapshot {
+    Owned(Vec<SocketAddr>),
+    Shared(Arc<[SocketAddr]>),
+}
+
+impl Snapshot {
+    pub(super) fn as_slice(&self) -> &[SocketAddr] {
+        match self {
+            Self::Owned(servers) => servers,
+            Self::Shared(servers) => servers,
+        }
+    }
 }
 
 impl Dynamic {
@@ -35,7 +51,7 @@ impl Dynamic {
         }))
     }
 
-    pub(super) fn snapshot(&self, limits: DnsLimits) -> Result<Vec<SocketAddr>, Error> {
+    pub(super) fn snapshot(&self, limits: DnsLimits) -> Result<Snapshot, Error> {
         match self {
             Self::File {
                 path,
@@ -52,7 +68,7 @@ impl Dynamic {
                 if bytes.len() > *maximum_bytes {
                     return Err(Fault::Capacity.into());
                 }
-                parse(&bytes, limits.port, limits.servers)
+                parse(&bytes, limits.port, limits.servers).map(Snapshot::Owned)
             }
             #[cfg(windows)]
             Self::Windows => {
@@ -67,7 +83,17 @@ impl Dynamic {
                 if servers.is_empty() {
                     return Err(Fault::NotReady.into());
                 }
-                Ok(servers)
+                Ok(Snapshot::Owned(servers))
+            }
+            Self::Application(read) => {
+                let servers = read();
+                if servers.len() > limits.servers {
+                    return Err(Fault::Capacity.into());
+                }
+                for &address in servers.iter() {
+                    super::valid_server(address)?;
+                }
+                Ok(Snapshot::Shared(servers))
             }
         }
     }

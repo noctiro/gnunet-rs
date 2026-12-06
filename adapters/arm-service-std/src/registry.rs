@@ -256,8 +256,7 @@ impl Registry {
         let postfix = expanded(config, b"arm", b"GLOBAL_POSTFIX", env)?;
         let mut services = Vec::new();
         let mut diagnostics = Vec::new();
-        let sections = config.sections().collect::<Vec<_>>();
-        for section in sections {
+        for section in config.sections() {
             let name = section.name();
             if name.eq_ignore_ascii_case(b"arm") {
                 continue;

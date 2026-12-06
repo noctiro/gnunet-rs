@@ -1,10 +1,6 @@
 use super::HandshakeData;
-use crate::{
-    credentials::Tls,
-    local_keys,
-    tls::{self, Profile},
-};
-use gnunet_tls_crypto_host::certificate::P256Key;
+use crate::{Profile, credentials::Tls, local_keys, tls};
+use gnunet_rustls_provider::certificate::P256Key;
 use quinn_proto::{Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, Event, Transmit};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::{
@@ -143,23 +139,14 @@ fn deliver(sender: &mut Peer, receiver: &mut Peer, now: Instant) -> TestResult<(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert exact application bytes and negotiated ALPN"
-)]
 fn native_bridge_handshake_retry_and_stream() -> TestResult<()> {
-    let provider = gnunet_tls_crypto_host::provider();
+    let provider = gnunet_rustls_provider::provider();
     let key = P256Key::generate()?;
     let certificate = key.self_signed(vec!["gnunet".to_owned()])?;
     let encoded = key.pkcs8()?;
     let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(encoded.as_bytes().to_vec()));
-    let client = tls::client(Arc::clone(&provider), Profile::Raw)?;
-    let server = tls::server(
-        provider,
-        vec![certificate.der().clone()],
-        private,
-        Profile::Raw,
-    )?;
+    let client = tls::client(Arc::clone(&provider))?;
+    let server = tls::server(provider, vec![certificate.der().clone()], private)?;
     let config = Tls::from_configs(client, server, Profile::Raw)?;
     let mut client = Peer::new(None, 9000)?;
     let mut server = Peer::new(Some(config.server), 9001)?;

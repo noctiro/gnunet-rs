@@ -53,7 +53,7 @@ fn historical_controls_refuse_missing_causality_wrong_body_member_and_epoch() ->
         },
         10,
     )?;
-    let predecessor_hash = gnunet_crypto::hash512(&predecessor.expose()[68..]);
+    let predecessor_hash = gnunet_hash::hash512(&predecessor.expose()[68..]);
     let bytes = announcement_bytes(&remote, &REMOTE, &predecessor_hash, &key, 81)?;
     let announcement = direct(&mut core, address, bytes.expose(), old)?;
     assert!(!core.message(room, &announcement)?.history_complete());

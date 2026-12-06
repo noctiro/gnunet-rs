@@ -7,8 +7,8 @@ license.workspace = true
 [features]
 default = []
 h3-profile = ["dep:h3", "dep:h3-quinn", "dep:http"]
-fresh-tls = ["dep:rcgen", "dep:gnunet-tls-crypto-host"]
-embedded-config = ["fresh-tls", "dep:gnunet-config"]
+fresh-tls = ["dep:rcgen", "dep:gnunet-rustls-provider"]
+embedded-config = ["fresh-tls", "dep:gnunet-certificate-host", "dep:gnunet-config"]
 program = ["embedded-config", "dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-startup", "tokio/signal"]
 [dependencies]
 aes-gcm.workspace = true
@@ -16,7 +16,8 @@ getrandom = { workspace = true, features = ["std"] }
 hkdf.workspace = true
 hmac.workspace = true
 sha2.workspace = true
-gnunet-tls-crypto-host = { workspace = true, optional = true }
+gnunet-rustls-provider = { workspace = true, optional = true, features = ["certificate"] }
+gnunet-certificate-host = { workspace = true, optional = true, features = ["files"] }
 gnunet-config = { workspace = true, optional = true }
 gnunet-program-host = { workspace = true, optional = true, features = ["resolver-broker"] }
 gnunet-resolver-broker = { workspace = true, optional = true }
@@ -34,18 +35,22 @@ gnunet-nat-client-host.workspace = true
 gnunet-resources = { workspace = true, features = ["alloc"] }
 zeroize = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync"] }
-rustls.workspace = true
 bytes.workspace = true
-http = { version = "1.5.0", default-features = false, optional = true }
+http = { version = "1.6.0", default-features = false, optional = true }
+# Quinn 0.11 omits the packet number space required by Rustls 0.23.47's read_hs_in_space.
+# Revisit after https://github.com/quinn-rs/quinn/pull/2701 merges and a compatible release ships.
+rustls = { version = "=0.23.46", default-features = false, features = ["std"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
 quinn-proto = { version = "0.11.19", default-features = false }
 h3 = { version = "0.0.8", default-features = false, optional = true }
 h3-quinn = { version = "0.0.10", default-features = false, optional = true }
 rcgen = { workspace = true, optional = true }
-socket2.workspace = true
 
 [dev-dependencies]
-gnunet-tls-crypto-host.workspace = true
+gnunet-pils = { workspace = true, features = ["service"] }
+gnunet-test-fixtures.workspace = true
+gnunet-rustls-provider = { workspace = true, features = ["certificate"] }
+socket2.workspace = true
 
 [lints]
 workspace = true

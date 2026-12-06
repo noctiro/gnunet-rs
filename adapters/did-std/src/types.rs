@@ -219,7 +219,7 @@ pub struct Limits {
     pub retirement_grace: Duration,
     /// GNS policy bits.
     pub gns_options: u16,
-    /// Actual ordinary API default128.
+    /// GNS recursion depth for DID lookups.
     pub gns_recursion: u16,
 }
 impl Default for Limits {
@@ -237,7 +237,7 @@ impl Default for Limits {
             io_slice_bytes: 65535,
             retirement_grace: Duration::from_secs(5),
             gns_options: 0,
-            gns_recursion: 128,
+            gns_recursion: gnunet_gns_client_host::DEFAULT_RECURSION_DEPTH,
         }
     }
 }

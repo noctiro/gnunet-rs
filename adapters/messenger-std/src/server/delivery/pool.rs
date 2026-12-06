@@ -1,6 +1,7 @@
 //! Connection FIFOs and deadline order over one bounded delivery pool.
 
 use super::{Destination, Fault, Lane, Task};
+use gnunet_types::slot_heap::{Cell as HeapCell, Heap};
 use std::{iter, num::NonZeroU32};
 use tokio::time::Instant;
 
@@ -35,7 +36,7 @@ struct Cell<'c> {
     previous: Option<Slot>,
     // Vacant slots instead use this link for the pool's free list.
     next: Option<Slot>,
-    deadline_at: usize,
+    deadline: HeapCell,
 }
 
 pub(in crate::server) struct Tasks<'c> {
@@ -44,9 +45,7 @@ pub(in crate::server) struct Tasks<'c> {
     lanes: Vec<Chain>,
     cells: Vec<Cell<'c>>,
     free: Option<Slot>,
-    // Each live task appears exactly once. Cells track their heap positions
-    // so cancellation never leaves a tombstone in the deadline order.
-    deadlines: Vec<Slot>,
+    deadlines: Heap,
 }
 
 impl<'c> Tasks<'c> {
@@ -64,7 +63,7 @@ impl<'c> Tasks<'c> {
             lanes,
             cells: Vec::new(),
             free: None,
-            deadlines: Vec::new(),
+            deadlines: Heap::default(),
         })
     }
 
@@ -121,15 +120,12 @@ impl<'c> Tasks<'c> {
         if needed > self.limit {
             return Ok(false);
         }
-        if needed > self.cells.capacity().min(self.deadlines.capacity()) {
+        if needed > self.cells.capacity() {
             let capacity = needed
                 .max(self.cells.capacity().saturating_mul(2))
                 .min(self.limit);
             self.cells
                 .try_reserve_exact(capacity.saturating_sub(self.cells.len()))
-                .map_err(|_| Fault::Capacity)?;
-            self.deadlines
-                .try_reserve_exact(capacity.saturating_sub(self.deadlines.len()))
                 .map_err(|_| Fault::Capacity)?;
         }
         Ok(true)
@@ -141,33 +137,32 @@ impl<'c> Tasks<'c> {
         let lane = self
             .lane_index(task.destination.lane())
             .ok_or(Fault::Stale)?;
-        let slot = self
-            .free
-            .or_else(|| Slot::at(self.cells.len()))
-            .ok_or(Fault::Capacity)?;
         let sequence = task.sequence;
         let previous = self.lanes[lane].tail;
-        let deadline_at = self.deadlines.len();
-        let cell = Cell {
-            task: Some(task),
-            previous,
-            next: None,
-            deadline_at,
-        };
-        if self.free.is_some() {
-            self.free = self.cells[slot.index()].next;
-            self.cells[slot.index()] = cell;
+        let slot = if let Some(slot) = self.free {
+            let cell = &mut self.cells[slot.index()];
+            self.free = cell.next.take();
+            cell.task = Some(task);
+            cell.previous = previous;
+            // The heap rank in this cell can still refer to another task.
+            slot
         } else {
-            self.cells.push(cell);
-        }
+            let slot = Slot::at(self.cells.len()).ok_or(Fault::Capacity)?;
+            self.cells.push(Cell {
+                task: Some(task),
+                previous,
+                next: None,
+                deadline: HeapCell::EMPTY,
+            });
+            slot
+        };
         if let Some(previous) = previous {
             self.cells[previous.index()].next = Some(slot);
         } else {
             self.lanes[lane].head = Some(slot);
         }
         self.lanes[lane].tail = Some(slot);
-        self.deadlines.push(slot);
-        self.sift_up(deadline_at);
+        self.update_deadline(slot);
         Ok(TaskId { slot, sequence })
     }
 
@@ -224,32 +219,28 @@ impl<'c> Tasks<'c> {
     pub(in crate::server) fn clear(&mut self) {
         self.cells.clear();
         self.lanes.fill(Chain::default());
-        self.deadlines.clear();
+        self.deadlines = Heap::default();
         self.free = None;
     }
 
     pub(in crate::server) fn deadline(&self) -> Option<Instant> {
-        let first = self.deadlines.first()?;
-        self.cells[first.index()]
-            .task
-            .as_ref()
-            .map(|task| task.until)
+        self.first_deadline().map(|(_, until)| until)
     }
 
     pub(in crate::server) fn pop_expired(&mut self, now: Instant) -> Option<Task<'c>> {
-        if self.deadline()? > now {
+        let (slot, until) = self.first_deadline()?;
+        if until > now {
             return None;
         }
-        self.remove(*self.deadlines.first()?)
+        self.remove(slot)
     }
 
     fn remove(&mut self, slot: Slot) -> Option<Task<'c>> {
+        let destination = self.cells[slot.index()].task.as_ref()?.destination;
+        let lane = self.lane_index(destination.lane())?;
         let cell = &mut self.cells[slot.index()];
         let task = cell.task.take()?;
-        let (previous, next, at) = (cell.previous, cell.next, cell.deadline_at);
-        cell.next = self.free;
-        self.free = Some(slot);
-        let lane = self.lane_index(task.destination.lane())?;
+        let (previous, next) = (cell.previous, cell.next);
         if let Some(previous) = previous {
             self.cells[previous.index()].next = next;
         } else {
@@ -260,60 +251,24 @@ impl<'c> Tasks<'c> {
         } else {
             self.lanes[lane].tail = previous;
         }
-        self.deadlines.swap_remove(at);
-        if let Some(moved) = self.deadlines.get(at) {
-            self.cells[moved.index()].deadline_at = at;
-            if at > 0 && self.earlier(at, (at - 1) / 2) {
-                self.sift_up(at);
-            } else {
-                self.sift_down(at);
-            }
-        }
+        self.update_deadline(slot);
+        self.cells[slot.index()].next = self.free;
+        self.free = Some(slot);
         Some(task)
     }
 
-    fn earlier(&self, left: usize, right: usize) -> bool {
-        let key = |at: usize| {
-            self.cells[self.deadlines[at].index()]
-                .task
-                .as_ref()
-                .map(|task| (task.until, task.sequence))
-        };
-        key(left) < key(right)
+    fn first_deadline(&self) -> Option<(Slot, Instant)> {
+        let first = self.deadlines.first(&self.cells, |cell| &cell.deadline)?;
+        Some((Slot::at(first)?, self.cells[first].task.as_ref()?.until))
     }
 
-    fn swap_deadlines(&mut self, left: usize, right: usize) {
-        self.deadlines.swap(left, right);
-        self.cells[self.deadlines[left].index()].deadline_at = left;
-        self.cells[self.deadlines[right].index()].deadline_at = right;
-    }
-
-    fn sift_up(&mut self, mut child: usize) {
-        while child > 0 {
-            let parent = (child - 1) / 2;
-            if !self.earlier(child, parent) {
-                break;
-            }
-            self.swap_deadlines(child, parent);
-            child = parent;
-        }
-    }
-
-    fn sift_down(&mut self, mut parent: usize) {
-        while parent < self.deadlines.len() / 2 {
-            let left = 2 * parent + 1;
-            let right = left + 1;
-            let child = if right < self.deadlines.len() && self.earlier(right, left) {
-                right
-            } else {
-                left
-            };
-            if !self.earlier(child, parent) {
-                break;
-            }
-            self.swap_deadlines(child, parent);
-            parent = child;
-        }
+    fn update_deadline(&mut self, slot: Slot) {
+        self.deadlines.update(
+            &mut self.cells,
+            slot.index(),
+            |cell| &mut cell.deadline,
+            |cell, _| cell.task.as_ref().map(|task| (task.until, task.sequence)),
+        );
     }
 }
 

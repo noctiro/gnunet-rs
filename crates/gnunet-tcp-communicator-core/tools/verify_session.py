@@ -5,7 +5,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from session_inputs import (CORE, HOST, PACKAGES, NOALLOC, TOOLS, Commands, Inputs, copy_workspace,
+from session_inputs import (CORE, HOST, SUITE_ARGS, NOALLOC, TOOLS, Commands, Inputs, copy_workspace,
                             check_test_requirements, disjoint_output, require, same, sha, tree, workspace_contract)
 from test_session_inputs import LABELS
 
@@ -45,7 +45,7 @@ def main():
         copied_metadata = {name: cmd.metadata('copied-metadata-' + name, flags)
                            for name, flags in profiles.items()}
         copied_contract = workspace_contract(workspace, copied_metadata)
-        same(copied_contract, baseline, 'all workspace dependency/feature/role/registry contracts')
+        same(copied_contract, baseline, 'workspace dependency, feature, policy source and registry contracts')
         (out / 'copied-contract.json').write_text(json.dumps(copied_contract, indent=2) + '\n')
         if args.prepare_only:
             same(tree(origin),before,'original workspace during development preparation')
@@ -69,9 +69,8 @@ def main():
                              '--reference', args.component_reference, '--output', out / 'elligator'])
         cmd.run('services', [sys.executable, '-B', TOOLS / 'compare_services.py', *common,
                             '--reference', args.reference, '--output', out / 'services'])
-        selected = [piece for package in PACKAGES for piece in ('-p', package)]
         cmd.run('rustdoc', [*cmd.cargo, 'doc', '--manifest-path', workspace / 'Cargo.toml',
-                            '--locked', '--offline', *selected, '--no-deps', '-j', '1'])
+                            '--locked', '--offline', *SUITE_ARGS, '--no-deps', '-j', '1'])
         for target in ('thumbv6m-none-eabi', 'thumbv7em-none-eabi'):
             cmd.run(target, [*cmd.cargo, 'check', '--manifest-path', workspace / NOALLOC / 'Cargo.toml',
                              '--locked', '--offline', '--target', target, '-j', '1'])

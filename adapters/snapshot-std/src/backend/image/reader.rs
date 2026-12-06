@@ -1,8 +1,8 @@
 //! Bounded recovery into the decoder's final buffers.
 
-use super::{CHUNK_BYTES, Failure, ReadbackDigest, failure, os};
-use gnunet_crypto::Hash512State;
+use super::{CHUNK_BYTES, Failure, ReadbackDigest, failure, os, require_end};
 use gnunet_types::Error;
+use sha2::{Digest, Sha512};
 use std::{
     fmt,
     fs::File,
@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 pub struct RecoveryBody<'file> {
     file: Take<&'file mut File>,
     generation: NonZeroU64,
-    checksum: Hash512State,
+    checksum: Sha512,
     digest: &'file mut ReadbackDigest,
     buffer: Zeroizing<[u8; CHUNK_BYTES]>,
     next: usize,
@@ -30,7 +30,7 @@ impl<'file> RecoveryBody<'file> {
         generation: NonZeroU64,
         digest: &'file mut ReadbackDigest,
     ) -> Self {
-        let mut checksum = Hash512State::new();
+        let mut checksum = Sha512::new();
         checksum.update(prefix);
         Self {
             file: file.take(len as u64),
@@ -83,15 +83,8 @@ impl<'file> RecoveryBody<'file> {
         while self.file.limit() != 0 {
             self.fill()?;
         }
-        let trailing = self
-            .file
-            .get_mut()
-            .read(&mut self.buffer[..1])
-            .map_err(|error| os("readback-body", error))?;
-        if trailing != 0 {
-            return Err(failure("readback-mismatch", Error::Storage, None));
-        }
-        Ok(self.checksum.finish())
+        require_end(self.file.get_mut())?;
+        Ok(self.checksum.finalize().into())
     }
 
     fn fill(&mut self) -> Result<(), Failure> {
@@ -106,7 +99,7 @@ impl<'file> RecoveryBody<'file> {
 
 fn read_hashed(
     reader: &mut impl Read,
-    checksum: &mut Hash512State,
+    checksum: &mut Sha512,
     digest: &mut ReadbackDigest,
     mut out: &mut [u8],
 ) -> Result<(), Failure> {

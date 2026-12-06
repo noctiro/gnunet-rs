@@ -54,6 +54,10 @@ pub mod wintun;
 #[cfg(windows)]
 pub mod event_wait;
 
+/// Local calendar text used by GNUnet metadata, commands and logs.
+#[cfg(any(unix, windows))]
+pub mod time_text;
+
 /// Native Windows calendar conversion and bounded UTF-16 formatting.
 #[cfg(windows)]
 pub mod calendar;
@@ -124,10 +128,6 @@ pub use unix::{hostname, hostname_max_length, local_fqdn};
 /// Bounded native interface snapshots.
 pub mod interfaces;
 
-/// Original macOS DNS proxy UDP flows with bounded callback and buffer ownership.
-#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "dns-proxy"))]
-pub mod dns_proxy;
-
 /// Scoped Darwin PF DNS state retirement under an explicit original deadline.
 #[cfg(target_os = "macos")]
 pub mod pf;
@@ -136,20 +136,20 @@ pub mod pf;
 #[cfg(target_os = "freebsd")]
 pub mod pf_freebsd;
 
-/// Original BSD routing-socket notifications for PF interface scope observation.
-#[cfg(all(feature = "socket-io", any(target_os = "macos", target_os = "freebsd")))]
-pub mod pf_scope;
-
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "freebsd"
+#[cfg(all(
+    feature = "helper-runtime",
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )
 ))]
-mod nat_helper_io;
+pub mod helper_process;
 
-/// Raw NAT-helper descriptors and permanent credential boundary.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Raw ICMP sockets for the Linux reversal helper.
+#[cfg(all(feature = "raw-nat", any(target_os = "linux", target_os = "android")))]
 pub mod nat_helper;
 
 /// Linux transparent UDP DNS metadata and exact-source reply sockets.
@@ -162,29 +162,34 @@ pub mod transparent_dns;
 ))]
 mod ancillary_abi;
 
+/// Deadline-bounded Netlink datagrams shared by Linux native adapters.
 #[cfg(target_os = "linux")]
-mod linux_netlink;
+pub mod linux_netlink;
+
+/// Kernel network namespace identity for Linux sockets and process coordination.
+#[cfg(target_os = "linux")]
+pub mod linux_namespace;
 
 /// Linux routing table operations for exact interface routes.
 #[cfg(target_os = "linux")]
 pub mod linux_routing;
 
-/// Linux network namespace ownership for isolated TESTING topologies.
+/// Trusted executable paths for Linux network administration.
 #[cfg(target_os = "linux")]
-pub mod netjail;
+pub mod linux_tools;
 
-/// Darwin/modern FreeBSD raw NAT-helper descriptors and credential boundary.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+/// Raw BSD sockets and kernel packet normalization for the reversal helper.
+#[cfg(all(feature = "raw-nat", any(target_os = "macos", target_os = "freebsd")))]
 #[path = "nat_helper_bsd.rs"]
 pub mod nat_helper;
 
-/// Windows helper output lifetimes and native stop ownership.
-#[cfg(windows)]
-#[path = "nat_helper_windows/mod.rs"]
+/// Native socket polling for the Windows reversal helper.
+#[cfg(all(windows, feature = "raw-nat"))]
+#[path = "nat_helper_windows.rs"]
 pub mod nat_helper;
 
 /// No-replacement publication of an already prepared private directory.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_vendor = "apple")]
 pub mod directory;
 
 #[cfg(any(unix, windows))]

@@ -11,10 +11,6 @@ fn config(
     Ok(cfg)
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent source assertions in a fallible fixture test"
-)]
 fn initial_ready_nonlifeness_tick_replaces_skew_and_stop_preserves_accumulation()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut clock = Clock::new()?;
@@ -42,10 +38,6 @@ fn initial_ready_nonlifeness_tick_replaces_skew_and_stop_preserves_accumulation(
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent source assertions in a fallible fixture test"
-)]
 fn partial_setting_failure_zero_forever_and_unsigned_clock_semantics()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut clock = Clock::new()?;
@@ -70,10 +62,6 @@ fn partial_setting_failure_zero_forever_and_unsigned_clock_semantics()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent source assertions in a fallible fixture test"
-)]
 fn stale_and_foreign_tickets_cannot_advance_offset_or_replace_timer()
 -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config(b"100ms", b"1s")?;

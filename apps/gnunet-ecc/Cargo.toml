@@ -10,14 +10,13 @@ name = "gnunet-ecc"
 path = "src/main.rs"
 
 [dependencies]
-gnunet-program-host = { workspace = true, features = ["service-runtime"] }
+gnunet-program-host = { workspace = true, features = ["runtime-clock"] }
 gnunet-config.workspace = true
 gnunet-native.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true
-gnunet-crypto.workspace = true
-gnunet-session-crypto.workspace = true
-gnunet-gnsrecord.workspace = true
+gnunet-eddsa.workspace = true
+gnunet-session-crypto = { workspace = true, features = ["exchange"] }
 gnunet-types.workspace = true
 zeroize.workspace = true
 getrandom.workspace = true

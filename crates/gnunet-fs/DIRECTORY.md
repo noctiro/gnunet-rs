@@ -63,18 +63,21 @@ they need neither a whole-file copy nor full source re-encoding.
 
 ## Traversal
 
-`walk::Walk` schedules recursive file/directory jobs over caller-owned task slots
-and namespace identifier storage. The host obtains work with `begin`, reads it
+`walk::Walk` uses caller-owned task slots and namespace identifier storage.
+`walk::GrowingWalk` (feature `walk-storage`) runs the same scheduler with bounded
+storage allocated as entries arrive. The host obtains work with `begin`, reads it
 through FileReader/SourceParser, admits VerifiedEntry children and returns
 the corresponding completion receipt. Namespace jobs remain explicit until a
-namespace owner supplies their resolved content. Classification, shared-content
-reuse and ancestor-cycle policy are caller choices. Depth, entry count, queued
-work and total content bytes have independent limits; refused admission preserves
-the original entry for retry. Growing storage preserves task identity. Retried
-parent reads reuse retained entry ranges, and late attempts cannot finish a new
-generation. Cancellation drains admitted originals before quiescence and never
-becomes successful traversal. Empty-ready polling is constant time; task history
-and shared-content lookup remain bounded by the caller's entry capacity.
+namespace owner supplies their resolved content. A host that uses the decoded
+URI for naming can pass the same authenticated `ParsedEntry` to `admit_parsed`.
+Classification, shared-content reuse and ancestor-cycle policy are caller choices.
+Depth, entry count, queued work and total content bytes have independent limits.
+Refused admission preserves the original entry for retry. Changing storage capacity
+preserves task identity. Retried parent reads reuse retained entry ranges, and late
+attempts cannot finish a new generation. Cancellation drains admitted originals
+before quiescence and never becomes successful traversal. Empty-ready polling is
+constant time; task history and shared-content lookup remain bounded by the
+caller's entry capacity.
 
 ## Encoding
 
@@ -104,7 +107,8 @@ the metadata planner sets its own compression work limits.
 
 ## Inline content
 
-Type174 FULL_DATA items are raw InlineHints, without a global65536 parser cap.
+`FULL_DATA` items are raw `InlineHint`s. The parser does not apply the
+automatic inline size limit.
 All raw candidates and present-empty data remain visible; the caller can explicitly
 apply C's first logical item projection. `verify_inline` requires resolved contextual
 CHK/LOC Content and exact plaintext size, then actually encodes all data/index nodes
@@ -114,20 +118,7 @@ on refusal; retry the operation with sufficient buffers. The private VerifiedInl
 contains only successfully matched bytes and Content, with no path, availability,
 expiry or durability credit. Namespace content must resolve separately.
 
-VerifiedInline::item provides canonical binary type174 for an metadata
-plan. `automatic_inline_fits` implements the optional positive-length <=65536 and
-no-extra-entry-block producer heuristic using baseline/augmented metadata
-lengths. It is separate from the parser, explicit hint insertion and publication
-owner's `<65536` read policy. Compression is provided by the alloc-gated pure Rust
-compressor; core and default inflation do not allocate.
-
-## Checks
-
-Rust tests cover records up to two blocks plus one byte, real80KiB hints,
-compressed/raw root-entry products, arbitrary contiguous splits, refusal/retry,
-prefix recovery and complete inline trees through65537bytes. These are not
-an original C directory comparison. Nested local artifacts can be inspected and
-their inline CHKs verified. Source-bound reading and recursive scheduling are
-implemented in the pure core; native transfer, namespace authentication, filesystem
-anchoring/path/collision/link policy and owned-output handling remain necessary.
-Directory draft cases and all FS/Node completion remain pending separate acceptance.
+`VerifiedInline::item` provides a canonical binary item for the metadata plan.
+Automatic insertion requires a positive payload of at most 65,536 bytes.
+`inline_metadata_window` gives the encoded metadata sizes that keep the original
+entry block count. Explicit hint verification uses the caller's work bound.

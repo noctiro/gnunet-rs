@@ -78,7 +78,7 @@ update parks the query while other tunnels can send. Retiring an unqueued query
 releases its reservation on the tunnel.
 
 The caller supplies a [discovery port](src/discovery.rs).
-[`discovery::Native`](src/discovery/native.rs) owns a readonly DHT GET for
+[`discovery::Dht`](src/discovery/ipc.rs) owns a readonly DHT GET for
 SHA512("dns"), block type 10, replication 1, DEMULTIPLEX_EVERYWHERE and an empty
 extended query. One GET, output frame and input frame are bounded. Advertisements
 are signed 112-byte public blocks. Readonly MQ recovery preserves the original
@@ -86,8 +86,10 @@ GET and its bounds; cancellation suppresses it and physically retires the MQ or
 pending connection before ending. A write or end observation claims neither
 remote success nor absence of matching exits.
 
-The [advertisement owner](src/owner/advertisements.rs) binds verified blocks to
-their original query and native lease. The [PRE host](src/owner/pre.rs) handles
+The DHT adapter stores each candidate inline in its original discovery result.
+The [advertisement owner](src/owner/advertisements.rs) checks lifetime and
+capacity before the core verifies the signature and admits the lease.
+The [PRE host](src/owner/pre.rs) handles
 CADET events and classifies one nested DNS frame per turn, allowing ready DNS
 decisions to advance between frames. The owner resumes CADET input after the
 original receive acknowledgement is written or the delivery is retired. Queries,
@@ -159,5 +161,4 @@ and drain share one original native deadline while the Resolver remains live.
 A PT or Reporter failure aborts the original statistics source without admitting
 new deltas or starting a drain. Native timeout retires unconfirmed I/O; original
 and independent cleanup errors remain in the result. The Resolver disconnects
-last. Native deployment and official-peer qualification are tracked in
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+last.

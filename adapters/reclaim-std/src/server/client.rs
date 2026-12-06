@@ -1,12 +1,14 @@
 //! Accepted application connections and their original requests and writes.
 
 use super::*;
+use gnunet_reclaim::business::Incoming;
 use gnunet_resources::{PackedSlot, reclaim_sparse, try_reserve_bounded};
 use gnunet_service_runtime::{
     accepted::{AcceptedConnection, SocketEvent},
-    framing::{Class, Framed, OwnedFrame, ReadStep},
+    framing::{Class, Framed, ReadStep, ReceiveStorage},
     service::PeerAddress,
 };
+use gnunet_types::Rejected;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Origin {
@@ -19,8 +21,6 @@ struct Origin {
 struct OutputSend {
     origin: Origin,
     token: Output,
-    total: usize,
-    sent: usize,
 }
 
 struct Link {
@@ -53,12 +53,17 @@ impl Requests {
             .min_by_key(|tag| tag.slot);
     }
 
-    fn set_prepared(&mut self, rid: u32, tag: Tag, ready: bool) -> Result<bool, Fault> {
+    fn link_mut(&mut self, rid: u32, tag: Tag) -> Result<&mut Link, Fault> {
         let index = self.position(rid).map_err(|_| Fault::StaleGeneration)?;
         let link = &mut self.by_rid[index];
         if link.tag != tag {
             return Err(Fault::StaleGeneration);
         }
+        Ok(link)
+    }
+
+    fn set_prepared(&mut self, rid: u32, tag: Tag, ready: bool) -> Result<bool, Fault> {
+        let link = self.link_mut(rid, tag)?;
         if link.prepared == ready {
             return Ok(false);
         }
@@ -98,16 +103,10 @@ impl Peer {
         &mut self,
         rid: u32,
         tag: Tag,
-        has_response: bool,
+        prepared: bool,
     ) -> Result<bool, Fault> {
-        let queued = self
-            .output
-            .as_ref()
-            .is_some_and(|send| send.origin.job == tag);
-        let prepared = self
-            .requests
-            .set_prepared(rid, tag, has_response && !queued)?;
-        Ok(prepared && self.output.is_none())
+        let became_ready = self.requests.set_prepared(rid, tag, prepared)?;
+        Ok(became_ready && self.output.is_none())
     }
 }
 
@@ -146,7 +145,11 @@ impl Server<'_, '_> {
                     id: ClientId { slot, serial },
                 },
                 requests: Requests::default(),
-                io: Framed::new(connection, self.limits.framing())?,
+                io: Framed::with_receive_storage(
+                    connection,
+                    self.limits.framing(),
+                    ReceiveStorage::TransferLarge,
+                )?,
                 read_first: false,
                 output: None,
             })
@@ -167,6 +170,10 @@ impl Server<'_, '_> {
         let Some(mut peer) = self.peers.remove(slot) else {
             return;
         };
+        let retired = peer
+            .io
+            .front_origin()
+            .map(|origin| (origin, peer.io.written_prefix_bytes()));
         peer.io.retire();
         for link in peer.requests.by_rid {
             let Some(entry) = self
@@ -183,18 +190,16 @@ impl Server<'_, '_> {
             }
             entry.job.output_lost();
         }
-        if let Some(output) = peer.output {
-            let exposure = if output.sent == output.total {
-                Exposure::Written { bytes: output.sent }
-            } else if output.sent > 0 {
-                Exposure::Partial { bytes: output.sent }
-            } else {
+        if let Some((origin, bytes)) = retired {
+            let exposure = if bytes == 0 {
                 Exposure::Unsent
+            } else {
+                Exposure::Partial { bytes }
             };
             observe(Event::OutputRetired {
                 client: peer.client.clone(),
-                job: output.origin.job.serial,
-                rid: output.origin.rid,
+                job: origin.job.serial,
+                rid: origin.rid,
                 exposure,
             });
         }
@@ -226,54 +231,62 @@ impl Server<'_, '_> {
     }
 
     fn process(&mut self, slot: PackedSlot) -> Result<(), Error> {
-        let peer = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
-        let request = Request::decode(peer.io.frame().ok_or(Fault::NotReady)?)?;
-        let rid = request.request_id();
-        let position = peer.requests.position(rid);
-        match request {
-            Request::IterateNext { .. } | Request::IterateStop { .. } => {
-                let index = position.map_err(|_| Fault::StaleGeneration)?;
-                let tag = peer.requests.by_rid[index].tag;
-                self.jobs
-                    .edit(tag)
-                    .filter(|entry| entry.client == Some(peer.client.id))
-                    .ok_or(Fault::StaleGeneration)?
-                    .control(request)?;
-            }
-            _ => {
-                if self.shutdown.is_some() {
-                    return Err(Fault::Closed.into());
+        let Peer {
+            client,
+            requests,
+            io,
+            ..
+        } = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
+        let started = io
+            .with_frame_input(|input| match Incoming::decode(input)? {
+                Incoming::Control(control) => {
+                    let index = requests
+                        .position(control.request_id())
+                        .map_err(|_| Fault::StaleGeneration)?;
+                    self.jobs
+                        .control(requests.by_rid[index].tag, client.id, control)?;
+                    Ok(false)
                 }
-                let Err(index) = position else {
-                    return Err(Fault::Conflict.into());
-                };
-                try_reserve_bounded(&mut peer.requests.by_rid, self.limits.per_client, 1)?;
-                let now = self.last_now;
-                let duration = u64::try_from(self.limits.operation_lifetime.as_micros())
-                    .map_err(|_| Fault::Overflow)?;
-                let until = now
-                    .checked_add(duration)
-                    .filter(|n| *n != u64::MAX)
-                    .ok_or(Fault::Overflow)?;
-                let hard = Instant::now()
-                    .checked_add(self.limits.operation_lifetime)
-                    .ok_or(Fault::Overflow)?;
-                let tag = self.jobs.insert(peer.client.id, request, hard, || {
-                    self.factory.start(request, now, until)
-                })?;
-                peer.requests.by_rid.insert(
-                    index,
-                    Link {
-                        rid,
-                        tag,
-                        prepared: false,
-                    },
-                );
-                self.report.requests = self.report.requests.saturating_add(1);
-            }
+                Incoming::Start(start) => {
+                    if self.shutdown.is_some() {
+                        return Err(Fault::Closed);
+                    }
+                    let rid = start.request_id();
+                    let Err(index) = requests.position(rid) else {
+                        return Err(Fault::Conflict);
+                    };
+                    try_reserve_bounded(&mut requests.by_rid, self.limits.per_client, 1)?;
+                    let now = self.last_now;
+                    let duration = u64::try_from(self.limits.operation_lifetime.as_micros())
+                        .map_err(|_| Fault::Overflow)?;
+                    let until = now
+                        .checked_add(duration)
+                        .filter(|n| *n != u64::MAX)
+                        .ok_or(Fault::Overflow)?;
+                    let hard = Instant::now()
+                        .checked_add(self.limits.operation_lifetime)
+                        .ok_or(Fault::Overflow)?;
+                    let tag = self.jobs.insert(client.id, hard, || {
+                        self.factory.start_frame(start, now, until)
+                    })?;
+                    requests.by_rid.insert(
+                        index,
+                        Link {
+                            rid,
+                            tag,
+                            prepared: false,
+                        },
+                    );
+                    Ok(true)
+                }
+            })
+            .ok_or(Fault::NotReady)??;
+        // Detaching transferable input has already advanced the receive cursor.
+        if io.frame().is_some() {
+            io.release_frame();
         }
-        if !peer.io.release_frame() {
-            return Err(Fault::Conflict.into());
+        if started {
+            self.report.requests = self.report.requests.saturating_add(1);
         }
         self.peers.settled_input(slot)?;
         Ok(())
@@ -291,7 +304,11 @@ impl Server<'_, '_> {
         let Some(tag) = peer.requests.first_output else {
             return Ok(false);
         };
-        let entry = self.jobs.state_mut(tag).ok_or(Fault::StaleGeneration)?;
+        let entry = self
+            .jobs
+            .state_mut(tag)
+            .filter(|entry| entry.client == Some(peer.client.id))
+            .ok_or(Fault::StaleGeneration)?;
         if Instant::now() >= entry.hard {
             if entry.job.status().end.is_none() {
                 let entry = self.jobs.edit(tag).ok_or(Fault::StaleGeneration)?;
@@ -301,29 +318,29 @@ impl Server<'_, '_> {
             }
             return Ok(true);
         }
-        let view = entry.job.response().ok_or(Fault::NotReady)?;
+        let rid = entry.job.request_id();
+        let link = peer.requests.link_mut(rid, tag)?;
+        if !link.prepared {
+            return Err(Fault::NotReady.into());
+        }
         let sequence = self.next_output.checked_add(1).ok_or(Fault::Overflow)?;
-        let token = view.output.clone();
         let origin = Origin {
             client: peer.client.id.serial,
             job: tag,
             sequence,
-            rid: entry.rid,
+            rid,
         };
-        let frame = OwnedFrame::copy_from(view.bytes.expose())?;
-        let total = frame.len();
-        peer.io.reserve(total, Class::Ordinary)?;
-        if let Err(rejected) = peer.io.enqueue_owned(frame, origin, Class::Ordinary) {
-            return Err(rejected.reason.into());
-        }
-        entry.job.output_queued(&token)?;
-        peer.requests.set_prepared(origin.rid, tag, false)?;
-        peer.output = Some(OutputSend {
-            origin,
-            token,
-            total,
-            sent: 0,
-        });
+        let token = entry.job.enqueue_output(|frame| {
+            peer.io
+                .enqueue_owned(frame, origin, Class::Ordinary)
+                .map_err(|rejected| Rejected {
+                    value: rejected.value.0,
+                    reason: rejected.reason,
+                })
+        })?;
+        link.prepared = false;
+        peer.requests.track_first_output();
+        peer.output = Some(OutputSend { origin, token });
         self.next_output = sequence;
         observe(Event::Queued {
             client: peer.client.clone(),
@@ -339,7 +356,7 @@ impl Server<'_, '_> {
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
         let peer = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
-        let Some(outgoing) = peer.output.as_mut() else {
+        let Some(outgoing) = peer.output.as_ref() else {
             return Poll::Pending;
         };
         let progress = match peer.io.poll_write(cx) {
@@ -353,23 +370,16 @@ impl Server<'_, '_> {
         if outgoing.origin != progress.origin || progress.origin.client != peer.client.id.serial {
             return Poll::Ready(Err(Fault::StaleGeneration.into()));
         }
-        outgoing.sent = outgoing
-            .sent
-            .checked_add(progress.bytes)
-            .filter(|n| *n <= outgoing.total)
-            .ok_or(Fault::Overflow)?;
-        if progress.complete != (outgoing.sent == outgoing.total) {
-            return Poll::Ready(Err(Fault::Conflict.into()));
-        }
         let entry = if progress.complete {
             self.jobs.edit(progress.origin.job)
         } else {
             self.jobs.state_mut(progress.origin.job)
         }
         .ok_or(Fault::StaleGeneration)?;
-        entry.job.output_exposed(&outgoing.token, progress.bytes)?;
+        let receipt = entry
+            .job
+            .output_progress(&outgoing.token, progress.bytes, progress.complete);
         if progress.complete {
-            entry.job.output_written(&outgoing.token)?;
             entry.output_until = None;
             peer.output = None;
             self.report.written = self.report.written.saturating_add(1);
@@ -378,6 +388,7 @@ impl Server<'_, '_> {
                 rid: progress.origin.rid,
             });
         }
+        receipt?;
         Poll::Ready(Ok(Progress::Activity))
     }
 

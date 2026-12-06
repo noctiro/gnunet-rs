@@ -90,10 +90,7 @@ mod actual {
                 std::env::args_os(),
                 &Environment::capture(),
                 &mut NlsDisabled,
-                &mut logger,
-                &clock,
-                &mut stdout,
-                &mut stderr,
+                program::PreparationIo::new(&mut logger, &clock, &mut stdout, &mut stderr),
             )?;
             let mut task_error = None;
             let result = match prepared {

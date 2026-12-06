@@ -61,21 +61,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             let _next = self.owner.restart(utc)?;
             // An automatic spawn pauses this source scan until its real native
             // acknowledgment. Do not reinterpret Some(now) as a timer callback.
-            self.state.pending_native = self.owner.take_native()?.map(|effect| match effect {
-                NativeEffect::Spawn {
-                    ticket,
-                    child,
-                    service,
-                    pipe_control,
-                    ..
-                } => Native::Spawn {
-                    ticket,
-                    child,
-                    service,
-                    pipe: pipe_control,
-                },
-                NativeEffect::Term { ticket, child } => Native::Term { ticket, child },
-            });
+            self.state.pending_native = self.owner.take_native()?.map(Native::from);
             self.state.scanning = self.state.pending_native.is_some();
             return Ok(true);
         }
@@ -95,14 +81,10 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             if self.owner.phase() == Phase::Serving && self.managed.ordinary_ready()? {
                 return Ok(true);
             }
-            if self.state.control_accept.ready()
-                && let Some(control) = self.state.control.as_ref()
+            if let Some(control) = &self.state.control
+                && control.ordinary_ready().map_err(Error::Io)?
             {
-                for listener in control.iter() {
-                    if listener.level_readiness().map_err(Error::Io)?.is_some() {
-                        return Ok(true);
-                    }
-                }
+                return Ok(true);
             }
         }
         Ok(false)
@@ -110,31 +92,26 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     /// Poll one full ordinary callback settlement. At a cooperative budget yield,
     /// no unrelated I/O or IDLE callback is polled ahead of unfinished effects.
     pub fn poll_drive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Activity, Error>> {
-        let mut progressed = false;
         loop {
-            for _ in 0..self.state.limits.settlement_budget {
+            let mut remaining = self.state.limits.settlement_budget;
+            while remaining > 0 {
                 match self.settle(cx) {
-                    Ok(true) => progressed = true,
+                    Ok(true) => {
+                        self.state.unreported_progress = true;
+                        remaining -= 1;
+                    }
                     Ok(false) => break,
                     Err(error) => return Poll::Ready(Err(error)),
                 }
             }
-            if self.state.native_waiting {
+            if remaining == 0 {
+                cx.waker().wake_by_ref();
                 return Poll::Pending;
-            }
-            // Check settlement once more to distinguish budget from idle. It
-            // performs at most one operation and retains all effects on errors.
-            match self.settle(cx) {
-                Ok(true) => {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                Err(error) => return Poll::Ready(Err(error)),
-                Ok(false) => {}
             }
             if self.state.native_waiting {
                 return Poll::Pending;
             }
+            let progressed = std::mem::take(&mut self.state.unreported_progress);
             if self.owner.phase() == Phase::Closed {
                 return Poll::Ready(Ok(Activity::Closed));
             }
@@ -172,14 +149,14 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
                 match work {
                     Ok(true) => {
                         self.state.next_ordinary = (lane + 1) % lanes;
-                        progressed = true;
+                        self.state.unreported_progress = true;
                         break;
                     }
                     Ok(false) => {}
                     Err(error) => return Poll::Ready(Err(error)),
                 }
             }
-            if progressed {
+            if self.state.unreported_progress {
                 continue;
             }
             if let Poll::Ready(signal) = process::poll_exit(self.children, cx) {
@@ -188,7 +165,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
                 }
                 match self.reap() {
                     Ok(true) => {
-                        progressed = true;
+                        self.state.unreported_progress = true;
                         continue;
                     }
                     Ok(false) => {}
@@ -229,7 +206,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
                         self.state.scanning = true;
                         self.state.counters.timer_callbacks =
                             self.state.counters.timer_callbacks.saturating_add(1);
-                        progressed = true;
+                        self.state.unreported_progress = true;
                         continue;
                     }
                     if let Some(sleep) = timer.sleep.as_mut()

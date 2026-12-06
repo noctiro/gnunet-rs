@@ -87,7 +87,7 @@ impl Stamp {
                 .checked_sub(1)
                 .ok_or_else(|| io::Error::other("logging borrow overflow"))?;
         }
-        Self::from_calendar(Calendar::new(seconds, micros, false)?, absolute_us, offset)
+        Self::from_calendar(Calendar::local(seconds)?, micros, absolute_us, offset)
     }
     /// Source log_setup filename calendar: UTC, unshifted, with second precision.
     pub fn setup_now() -> io::Result<Self> {
@@ -102,15 +102,16 @@ impl Stamp {
         let absolute = (seconds as u64)
             .wrapping_mul(1_000_000)
             .wrapping_add(u64::from(micros));
-        Self::from_calendar(
-            Calendar::new(seconds, i64::from(micros), true)?,
-            absolute,
-            0,
-        )
+        Self::from_calendar(Calendar::utc(seconds)?, i64::from(micros), absolute, 0)
     }
-    fn from_calendar(calendar: Calendar, absolute_us: u64, offset: i64) -> io::Result<Self> {
+    fn from_calendar(
+        calendar: Calendar,
+        micros: i64,
+        absolute_us: u64,
+        offset: i64,
+    ) -> io::Result<Self> {
         Ok(Self {
-            date: calendar.date(),
+            date: crate::native::calendar_date(&calendar, micros),
             absolute_us,
             calendar,
             offset,
@@ -819,12 +820,15 @@ impl<'a> Logger<'a> {
     pub fn scope_state(&self) -> ScopeState {
         self.scope.clone()
     }
-    /// Generate scope bytes through explicit fallible caller entropy.
+    /// Generate a diagnostic scope ID using a callback that fills the entire buffer.
+    ///
+    /// # Errors
+    /// Returns the callback's error after clearing any partial output.
     pub fn scope_fresh(
-        entropy: &mut impl gnunet_crypto::Entropy,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), gnunet_types::Error>,
     ) -> Result<[u8; 16], gnunet_types::Error> {
         let mut scope = [0; 16];
-        if let Err(error) = entropy.fill(&mut scope) {
+        if let Err(error) = fill(&mut scope) {
             scope.fill(0);
             return Err(error);
         }
@@ -876,19 +880,105 @@ fn native_micros(value: i64) -> i64 {
     value
 }
 
+#[derive(Clone, Copy)]
+struct FilesystemSite {
+    id: &'static str,
+    level: Level,
+    location: CallSite<'static>,
+}
+
+impl FilesystemSite {
+    const LOG_OPEN: Self = Self::log_setup("common.setup_log_file.open");
+    #[cfg(windows)]
+    const LOG_MKDIR: Self = Self::log_setup("common.setup_log_file.mkdir");
+
+    const fn log_setup(id: &'static str) -> Self {
+        Self {
+            id,
+            level: Level::ERROR,
+            location: CallSite {
+                component: None,
+                file: b"common_logging.c",
+                function: b"setup_log_file",
+                line: 418,
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+impl FilesystemSite {
+    const DISK: &'static [u8] = b"util-disk";
+    const TEST: &'static [u8] = b"GNUNET_DISK_directory_test";
+    const CREATE: &'static [u8] = b"GNUNET_DISK_directory_create";
+
+    const STAT: Self = Self::disk(
+        "disk.directory_test.stat",
+        Level::WARNING,
+        Some(Self::DISK),
+        Self::TEST,
+        478,
+    );
+    const EXISTING_FILE: Self = Self::disk(
+        "disk.directory_test.file",
+        Level::INFO,
+        Some(Self::DISK),
+        Self::TEST,
+        485,
+    );
+    const ACCESS: Self = Self::disk(
+        "disk.directory_test.access",
+        Level::WARNING,
+        Some(Self::DISK),
+        Self::TEST,
+        498,
+    );
+    const CREATE_FIRST: Self = Self::disk(
+        "disk.directory_create.first",
+        Level::ERROR,
+        None,
+        Self::CREATE,
+        606,
+    );
+    const CREATE_SECOND: Self = Self::disk(
+        "disk.directory_create.second",
+        Level::ERROR,
+        None,
+        Self::CREATE,
+        635,
+    );
+    const MKDIR: Self = Self::disk(
+        "disk.directory_create.mkdir",
+        Level::ERROR,
+        Some(Self::DISK),
+        Self::CREATE,
+        649,
+    );
+
+    const fn disk(
+        id: &'static str,
+        level: Level,
+        component: Option<&'static [u8]>,
+        function: &'static [u8],
+        line: i32,
+    ) -> Self {
+        Self {
+            id,
+            level,
+            location: CallSite {
+                component,
+                file: b"disk.c",
+                function,
+                line,
+            },
+        }
+    }
+}
+
 impl Logger<'_> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Pinned filesystem diagnostic macros have distinct source site, component, function and native errno arguments"
-    )]
     fn filesystem_log(
         &mut self,
-        id: &'static str,
-        kind: Level,
-        component: Option<&[u8]>,
-        file: &[u8],
-        function: &[u8],
-        line: i32,
+        site: FilesystemSite,
         body: Message<'_>,
         stamp: &Stamp,
         stderr: &mut impl Write,
@@ -897,14 +987,9 @@ impl Logger<'_> {
         let fallback_offset = stamp.offset;
         let translations = self.translations();
         self.source_lazy(
-            id,
-            kind,
-            CallSite {
-                component,
-                file,
-                function,
-                line,
-            },
+            site.id,
+            site.level,
+            site.location,
             || body.render(translations.as_ref()),
             || {
                 Stamp::now(clock.as_ref().map_or(Ok(fallback_offset), |v| {
@@ -914,30 +999,21 @@ impl Logger<'_> {
             stderr,
         )
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Native syscall diagnostics retain explicit fixed source function/line, original IO error and file arguments"
-    )]
     fn syscall_log(
         &mut self,
-        id: &'static str,
+        site: FilesystemSite,
         operation: &[u8],
         path: &[u8],
         error: &io::Error,
-        file: &[u8],
-        function: &[u8],
-        line: i32,
-        kind: Level,
         stamp: &Stamp,
         stderr: &mut impl Write,
     ) -> io::Result<()> {
         let error = error_text(error);
-        let location_line = i64::from(line);
         let values = [
             Value::Bytes(operation),
             Value::Bytes(path),
-            Value::Bytes(file),
-            Value::Signed(location_line),
+            Value::Bytes(site.location.file),
+            Value::Signed(i64::from(site.location.line)),
             Value::Bytes(&error),
         ];
         let body = Message::Translated {
@@ -945,21 +1021,7 @@ impl Logger<'_> {
             template: b"`%s' failed on file `%s' at %s:%d with error: %s\n",
             arguments: &values,
         };
-        self.filesystem_log(
-            id,
-            kind,
-            if file == b"disk.c" {
-                Some(b"util-disk")
-            } else {
-                None
-            },
-            file,
-            function,
-            line,
-            body,
-            stamp,
-            stderr,
-        )
+        self.filesystem_log(site, body, stamp, stderr)
     }
     #[cfg(unix)]
     fn directory_test(
@@ -972,18 +1034,7 @@ impl Logger<'_> {
             Err(error) => {
                 let errno = error.raw_os_error().unwrap_or(libc::EIO);
                 if errno != libc::ENOENT {
-                    self.syscall_log(
-                        "disk.directory_test.stat",
-                        b"stat",
-                        path,
-                        &error,
-                        b"disk.c",
-                        b"GNUNET_DISK_directory_test",
-                        478,
-                        Level::WARNING,
-                        stamp,
-                        stderr,
-                    )?;
+                    self.syscall_log(FilesystemSite::STAT, b"stat", path, &error, stamp, stderr)?;
                 }
                 Ok(-1)
             }
@@ -992,12 +1043,7 @@ impl Logger<'_> {
                 body.extend_from_slice(path);
                 body.push(b'\n');
                 self.filesystem_log(
-                    "disk.directory_test.file",
-                    Level::INFO,
-                    Some(b"util-disk"),
-                    b"disk.c",
-                    b"GNUNET_DISK_directory_test",
-                    485,
+                    FilesystemSite::EXISTING_FILE,
                     Message::Literal(&body),
                     stamp,
                     stderr,
@@ -1008,14 +1054,10 @@ impl Logger<'_> {
                 Ok(()) => Ok(1),
                 Err(error) => {
                     self.syscall_log(
-                        "disk.directory_test.access",
+                        FilesystemSite::ACCESS,
                         b"access",
                         path,
                         &error,
-                        b"disk.c",
-                        b"GNUNET_DISK_directory_test",
-                        498,
-                        Level::WARNING,
                         stamp,
                         stderr,
                     )?;
@@ -1028,28 +1070,14 @@ impl Logger<'_> {
     fn directory_failure(
         &mut self,
         path: &[u8],
-        second_pass: bool,
+        site: FilesystemSite,
         stamp: &Stamp,
         stderr: &mut impl Write,
     ) -> io::Result<()> {
         let mut body = b"Creating directory `".to_vec();
         body.extend_from_slice(path);
         body.extend_from_slice(b"' failed\n");
-        self.filesystem_log(
-            if second_pass {
-                "disk.directory_create.second"
-            } else {
-                "disk.directory_create.first"
-            },
-            Level::ERROR,
-            None,
-            b"disk.c",
-            b"GNUNET_DISK_directory_create",
-            if second_pass { 635 } else { 606 },
-            Message::Literal(&body),
-            stamp,
-            stderr,
-        )
+        self.filesystem_log(site, Message::Literal(&body), stamp, stderr)
     }
     #[cfg(unix)]
     fn create_directory(
@@ -1066,7 +1094,12 @@ impl Logger<'_> {
             if end == len || directory[end] == b'/' {
                 let result = self.directory_test(&directory[..end], stamp, stderr)?;
                 if result == 0 {
-                    self.directory_failure(&directory[..end], false, stamp, stderr)?;
+                    self.directory_failure(
+                        &directory[..end],
+                        FilesystemSite::CREATE_FIRST,
+                        stamp,
+                        stderr,
+                    )?;
                     return Ok(-1);
                 }
                 if result == 1 {
@@ -1082,7 +1115,7 @@ impl Logger<'_> {
                 let path = &directory[..position];
                 let result = self.directory_test(path, stamp, stderr)?;
                 if result == 0 {
-                    self.directory_failure(path, true, stamp, stderr)?;
+                    self.directory_failure(path, FilesystemSite::CREATE_SECOND, stamp, stderr)?;
                     return Ok(-1);
                 }
                 if result == -1
@@ -1091,14 +1124,10 @@ impl Logger<'_> {
                     let errno = error.raw_os_error().unwrap_or(libc::EIO);
                     if errno != libc::EEXIST {
                         self.syscall_log(
-                            "disk.directory_create.mkdir",
+                            FilesystemSite::MKDIR,
                             b"mkdir",
                             path,
                             &error,
-                            b"disk.c",
-                            b"GNUNET_DISK_directory_create",
-                            649,
-                            Level::ERROR,
                             stamp,
                             stderr,
                         )?;
@@ -1165,14 +1194,10 @@ impl Logger<'_> {
         };
         if let Err(error) = gnunet_native::paths::create_directory_all(parent) {
             self.syscall_log(
-                "common.setup_log_file.mkdir",
+                FilesystemSite::LOG_MKDIR,
                 b"mkdir",
                 &os_bytes::encode(parent.as_os_str()),
                 &error,
-                b"common_logging.c",
-                b"setup_log_file",
-                418,
-                Level::ERROR,
                 stamp,
                 stderr,
             )?;
@@ -1208,23 +1233,21 @@ impl Logger<'_> {
             other => other,
         };
         let file = match opened {
-            Ok(file) => crate::process_stderr::lift(file)?,
+            Ok(file) => file,
             Err(error) => {
                 self.syscall_log(
-                    "common.setup_log_file.open",
+                    FilesystemSite::LOG_OPEN,
                     b"open",
                     bytes,
                     &error,
-                    b"common_logging.c",
-                    b"setup_log_file",
-                    418,
-                    Level::ERROR,
                     stamp,
                     stderr,
                 )?;
                 return Err(error);
             }
         };
+        #[cfg(unix)]
+        let file = crate::process_stderr::lift(file)?;
         if let Some(process) = &mut self.files.process {
             process.install(&file)?;
         }

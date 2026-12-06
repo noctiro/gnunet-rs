@@ -23,21 +23,18 @@ use gnunet_core::{
     session::{Event as CryptoEvent, HeapSession, Identity, Phase},
     wire::{RECORD_PREFIX, WordOrder},
 };
-use gnunet_crypto::Entropy;
 /// Actual native accept diagnostics from the shared Unix/TCP listener adapter.
 pub use gnunet_service_runtime::accepted::SocketEvent;
 use gnunet_service_runtime::clock::{ClockSubscription, RuntimeClock, SystemClock};
 use gnunet_service_runtime::credentials::UnixAccess;
+use gnunet_service_runtime::readiness::ReadySources;
 use gnunet_service_runtime::service::{Listener, PeerAddress, ServiceOptions};
-use gnunet_service_runtime::{
-    accepted::AcceptState,
-    connection::Connection,
-    framing::{Class, OwnedFrame},
-};
+use gnunet_service_runtime::{accepted::AcceptState, connection::Connection, framing::Class};
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    HEADER_LEN,
-    core::{ClassOrder, Direction, PeerClass, PeerId},
+    HEADER_LEN, MAX_MESSAGE_SIZE,
+    core::{ClassOrder, PeerClass, PeerId},
 };
 use io::{Link, TransportLink};
 use peer_events::PeerEvents;
@@ -53,7 +50,6 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroizing;
 
 const CONTROL_FRAME_BYTES: usize = 1024;
 const SEND_OVERHEAD: usize = tr::SEND_PREFIX_LEN + RECORD_PREFIX;
@@ -66,13 +62,14 @@ pub struct Limits {
     pub max_clients: usize,
     /// Simultaneous actual TRANSPORT peers and requests per application.
     pub max_peers: usize,
-    /// Queued wire bytes per physical link and queued record bytes per peer.
-    /// Each peer frame may also retain its fixed TRANSPORT IPC prefix.
+    /// Retained notification bytes per application outbox, queued wire bytes
+    /// per physical link, and queued record bytes per peer. Each peer frame
+    /// may also retain its fixed TRANSPORT IPC prefix.
     pub max_pending_bytes: usize,
     /// Retained frame metadata per FIFO and pending application submission queue.
     pub max_pending_frames: usize,
-    /// Total solicited application body reservations plus queued plaintext.
-    /// A transferred native frame can also retain one fixed CORE SEND prefix.
+    /// Total solicited application body reservations and full queued plaintext
+    /// backing, including any retained CORE SEND prefixes.
     pub max_reserved_bytes: usize,
     /// Maximum bytes offered in one actual socket syscall, at least one.
     pub io_slice_bytes: usize,
@@ -85,7 +82,7 @@ impl Default for Limits {
             max_pending_bytes: 1024 * 1024,
             max_pending_frames: 256,
             max_reserved_bytes: 8 * 1024 * 1024,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -200,10 +197,12 @@ pub struct Report {
     pub rejected_unsupported: u64,
     /// Failed original TRANSPORT MQs, with all their peer state retired.
     pub transport_losses: u64,
-    /// Valid peer notifications declined by the local simultaneous-peer limit.
+    /// CONNECT notifications declined for capacity or an unusable peer KEM key.
     pub peer_refusals: u64,
     /// Actual receives discarded without creating a locally unadmitted session.
     pub unadmitted_records: u64,
+    /// Records discarded before crypto because this peer's control FIFO was full.
+    pub congested_records: u64,
     /// Most recent malformed/control-exhausted TRANSPORT input causing MQ loss.
     pub last_protocol_loss: Option<Error>,
     /// Actual TRANSPORT disconnects of known authenticated peer associations.
@@ -235,7 +234,7 @@ pub struct Host<'a> {
     clock_subscription: Option<Box<dyn ClockSubscription>>,
     clock_revision: u64,
     applications: Applications,
-    clients: BTreeMap<u64, ClientLink>,
+    clients: ReadySources<ClientLink>,
     next_client: u64,
     accept: AcceptState,
     endpoint: Endpoint,
@@ -294,9 +293,9 @@ impl<'a> Host<'a> {
         }
         if limits.max_clients == 0
             || limits.max_peers == 0
-            || limits.max_pending_bytes < 65535
+            || limits.max_pending_bytes < MAX_MESSAGE_SIZE
             || limits.max_pending_frames == 0
-            || limits.max_reserved_bytes < 65535
+            || limits.max_reserved_bytes < MAX_MESSAGE_SIZE
             || limits.io_slice_bytes == 0
             || info.len() > PeerSession::MAX_LOCAL_INFO_BYTES
             || class.0 > u32::from(u16::MAX)
@@ -332,7 +331,7 @@ impl<'a> Host<'a> {
                 class_order,
                 limits,
             ),
-            clients: BTreeMap::new(),
+            clients: ReadySources::new(limits.max_clients)?,
             next_client: 0,
             accept: AcceptState::default(),
             endpoint,
@@ -395,8 +394,10 @@ impl<'a> Host<'a> {
     fn attach_admitted_client(&mut self, connection: Connection) -> Result<u64, HostError> {
         let id = self.next_client.checked_add(1).ok_or(Error::Capacity)?;
         let link = Link::new_application(connection, self.limits)?;
-        let registration = self.applications.attach(id)?;
-        self.clients.insert(id, ClientLink::new(link, registration));
+        self.clients.insert_with_waker(|_, waker| {
+            self.applications.attach(id, waker)?;
+            Ok(ClientLink::new(id, link))
+        })?;
         self.next_client = id;
         inc(&mut self.report.accepted);
         Ok(id)
@@ -432,7 +433,10 @@ impl<'a> Host<'a> {
         self.peers.clear();
         self.retired_credits.clear();
         self.output.fill(0);
-        self.report.closed = self.report.closed.saturating_add(self.clients.len() as u64);
+        self.report.closed = self
+            .report
+            .closed
+            .saturating_add(self.clients.rows().len() as u64);
         self.clients.clear();
         self.applications.clear();
     }
@@ -451,16 +455,15 @@ impl<'a> Host<'a> {
             Pass::Due(now),
             &mut self.applications,
             |id, p, applications| {
-                let mut events = PeerEvents {
+                if p.expire(id, now, &mut self.report) {
+                    return Ok(true);
+                }
+                let event = p.session.tick(now, &mut Random, &mut self.output)?;
+                PeerEvents {
                     applications,
                     report: &mut self.report,
-                };
-                let loss = p.loss(id, PeerLossOrigin::AssociationExpired, now);
-                let event = p.session.tick(now, &mut Random, &mut self.output)?;
-                if event == CryptoEvent::Lost {
-                    events.loss(loss);
                 }
-                events.crypto_event(
+                .crypto_event(
                     id,
                     p,
                     event.map_payload(|never| match never {}),
@@ -510,27 +513,28 @@ impl<'a> Host<'a> {
             .ok_or(Error::Stale)?;
         let (peer, applications) = edit.parts();
         let plaintext = applications.submission(submission).ok_or(Error::Stale)?;
-        // Reserve the final frame and FIFO metadata before using a nonce.
-        let mut frame = Zeroizing::new(Vec::new());
-        frame.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
-        frame.resize(size, 0);
-        let mut send = transport.send_queue();
-        send.reserve(size, Class::Ordinary)?;
-        let n = peer.session.send_messages(
-            now,
-            plaintext.messages.sequence(),
-            &mut frame[tr::SEND_PREFIX_LEN..],
-        )?;
-        frame.truncate(tr::SEND_PREFIX_LEN + n);
-        TransportRequest::encode_send_in_place(tr::PeerId(id.0), plaintext.priority, &mut frame)?;
-        send.enqueue_owned(OwnedFrame::from_zeroizing(frame), (), Class::Ordinary)
-            .map_err(|rejected| rejected.reason)?;
+        // Complete queue admission and allocate the final frame before using a nonce.
+        transport
+            .send_queue()
+            .enqueue_encoded(size, (), Class::Ordinary, |frame| {
+                let n = peer.session.send_messages(
+                    now,
+                    plaintext.messages.sequence(),
+                    &mut frame[tr::SEND_PREFIX_LEN..],
+                )?;
+                TransportRequest::encode_send_in_place(
+                    tr::PeerId(id.0),
+                    plaintext.priority,
+                    frame,
+                )?;
+                Ok(tr::SEND_PREFIX_LEN + n)
+            })?;
         peer.credits -= 1;
         inc(&mut self.report.transport_sends);
         let accepted = applications
             .take_submission(submission)
             .ok_or(Error::Stale)?;
-        applications.traffic(Direction::Outbound, id, accepted.messages().sequence());
+        applications.sent(id, accepted);
         applications.solicit();
         Ok(true)
     }
@@ -562,7 +566,6 @@ impl<'a> Host<'a> {
             Poll::Pending => {}
         }
         let now = sample.now.as_micros();
-        self.applications.ready().begin();
         let mut work = false;
         if self.transport.is_none()
             && self.connecting.is_none()
@@ -679,8 +682,4 @@ impl<'a> Host<'a> {
     ) -> Result<(), HostError> {
         poll_fn(|cx| self.poll(cx, listeners, &mut observe)).await
     }
-}
-fn unknown_request(bytes: &[u8]) -> bool {
-    gnunet_wire::official::Frame::decode(bytes)
-        .is_ok_and(|f| !matches!(f.header().message_type().value(), 64 | 74 | 76 | 78))
 }

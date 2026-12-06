@@ -17,10 +17,6 @@ fn channel<'id>(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions distinguish ownership, capacity and compaction failures"
-)]
 fn a_pending_open_follows_its_original_flow_after_compaction() -> Result<(), Error> {
     let mut domain = core::Instance::new();
     let mut clients = [core::ClientSlot::new()];

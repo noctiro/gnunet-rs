@@ -23,7 +23,7 @@ fn replayed_own_join_cannot_initialize_a_fresh_or_sibling_source() -> Result<(),
         },
         0,
     )?;
-    let hash = gnunet_crypto::hash512(&old.expose()[68..]);
+    let hash = gnunet_hash::hash512(&old.expose()[68..]);
     assert_eq!(direct(&mut core, address, old.expose(), hash)?, hash);
     assert!(!core.source_joined(source)?);
     assert!(!core.joined(room)?);

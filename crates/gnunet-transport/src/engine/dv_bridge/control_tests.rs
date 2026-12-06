@@ -3,7 +3,7 @@
 //! an end-to-end BOX acceptance receipt. Purpose35 responses use real signatures.
 use super::*;
 use alloc::vec;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_wire::official::{
     FrameBuffer,
     communicator::{Characteristics, Queue as WireQueue, Request as WireRequest},
@@ -435,12 +435,13 @@ impl Harness {
             neighbour: [0; 32],
             message: &outer,
         })?;
-        let original = self
-            .engine
-            .dv_prepare_incoming(&self.source, &self.comm, &incoming, times(now))?
-            .origin;
-        self.engine.dv_input_admitted(&original.id())?;
-        Ok(original)
+        self.engine.dv_try_native_incoming(
+            &self.source,
+            &self.comm,
+            incoming.as_slice().into(),
+            times(now),
+            |_, original, _| Ok(original),
+        )?
     }
     fn port(&mut self, peer: PeerId, input: &[u8], now: u64) -> Result<Delivery, Error> {
         let original = self.admit_port(now)?;
@@ -523,7 +524,7 @@ fn raw_native_bounds_and_fc_survive_duplicates_held_inbox_and_refusal_reset() ->
     }
     check(
         h.engine.dv_inbox().is_some()
-            && h.engine.dv_bridge.ingresses.len() == 1
+            && h.engine.dv_bridge.ingresses.is_empty()
             && h.engine.held.len() == 1,
     )?;
     check(h.engine.dv_source_debts(&h.source) == 2)?;
@@ -568,7 +569,7 @@ fn raw_native_bounds_and_fc_survive_duplicates_held_inbox_and_refusal_reset() ->
         .err()
         .ok_or(Error::Conflict)?;
     let current = refusal.current;
-    check(current.serial != old.serial)?;
+    check(current != old)?;
     let packet = h.engine.dv_inbox().ok_or(Error::NotFound)?;
     check(
         packet.id == current
@@ -587,6 +588,179 @@ fn raw_native_bounds_and_fc_survive_duplicates_held_inbox_and_refusal_reset() ->
     };
     check(client == h.comm && bytes.get(8..16) == Some([2; 8].as_slice()))?;
     check(h.engine.dv_source_debts(&h.source) == 0 && h.engine.buffered_bytes() == 0)
+}
+
+#[test]
+fn retiring_inbox_stays_owned_until_the_original_communicator_closes() -> Result<(), Error> {
+    let mut h = Harness::new()?;
+    let outer = message(dv::BOX_TYPE, 4)?;
+    let incoming = wire(WireRequest::Incoming {
+        flow_control: true,
+        flow_id: [3; 8],
+        validity: 1_000_000,
+        peer: h.carrier.0,
+        neighbour: [0; 32],
+        message: &outer,
+    })?;
+    h.engine.receive_dv_at(
+        NativeInput {
+            source: &h.source,
+            owner: &h.comm,
+            frame: incoming.as_slice().into(),
+            until: MonoInstant(70),
+            absolute_until: AbsoluteTime::from_micros(1_000_080),
+        },
+        times(10),
+        &mut h.local,
+        &mut h.random,
+    )?;
+    let original = h.engine.dv_inbox().ok_or(Error::NotReady)?.id;
+    check(matches!(
+        h.engine
+            .dv_drop_native_incoming(&h.source, &h.comm, &incoming, times(10)),
+        Err(Error::Conflict)
+    ))?;
+    let refused = h
+        .engine
+        .dv_try_inbox(&original, |_, actor, _| Err::<(), _>(actor))?
+        .err()
+        .ok_or(Error::Conflict)?;
+    check(matches!(
+        h.engine.dv_drop_inbox(&original),
+        Err(Error::Stale)
+    ))?;
+    check(matches!(
+        h.engine.dv_finish_incoming(refused.original),
+        Err(Rejected {
+            reason: Error::Stale,
+            ..
+        })
+    ))?;
+    check(h.engine.output().is_none() && h.engine.buffered_bytes() == outer.len())?;
+
+    h.engine.dv_begin_retire_source(&h.source)?;
+    check(h.engine.dv_unadmitted_owner(&h.source) == Some(h.comm.clone()))?;
+    check(matches!(
+        h.engine.dv_retire_source(&h.source),
+        Err(Error::NotReady)
+    ))?;
+    check(matches!(
+        h.engine.dv_discard_inbox_source(&h.source),
+        Err(Error::NotReady)
+    ))?;
+    h.engine.close(&h.comm)?;
+    check(h.engine.dv_discard_inbox_source(&h.source)?)?;
+    check(h.engine.buffered_bytes() == 0)?;
+    check(matches!(
+        h.engine.dv_drop_inbox(&refused.current),
+        Err(Error::Stale)
+    ))?;
+    while let Some(output) = h.engine.output() {
+        if let Output::Frame { client, bytes } = output {
+            check(
+                client != h.comm && Frame::decode(&bytes)?.header().message_type().value() != 1203,
+            )?;
+        }
+    }
+    h.engine.dv_retire_source(&h.source)
+}
+
+#[test]
+fn dv_inbox_and_held_track_backing_until_acceptance_or_drop() -> Result<(), Error> {
+    use gnunet_client::transport::RECEIVE_PREFIX_LEN;
+
+    for (headroom, tight) in [(0, false), (0, true), (256, false)] {
+        let mut h = Harness::new()?;
+        h.engine.limits.messages = 1;
+        let outer = message(dv::BOX_TYPE, 4)?;
+        let incoming = wire(WireRequest::Incoming {
+            flow_control: false,
+            flow_id: [0; 8],
+            validity: 1_000_000,
+            peer: h.carrier.0,
+            neighbour: [0; 32],
+            message: &outer,
+        })?;
+        // Both frames have more backing than their visible DV bytes require.
+        let mut first = FrameBuffer::copy_from(&incoming, headroom)?;
+        let mut second = FrameBuffer::copy_from(&incoming, headroom)?;
+        let first_backing = first.retained_bytes() - RECEIVE_PREFIX_LEN;
+        let second_backing = second.retained_bytes() - RECEIVE_PREFIX_LEN;
+        let initial = h.engine.buffered_bytes();
+        h.engine.limits.bytes = initial
+            + if tight {
+                2 * outer.len()
+            } else {
+                first_backing + second_backing
+            };
+        let reuse = headroom == 0 && !tight;
+        let first_charge = if reuse { first_backing } else { outer.len() };
+        let second_charge = if reuse { second_backing } else { outer.len() };
+
+        for frame in [&mut first, &mut second] {
+            h.engine.receive_dv_at(
+                NativeInput {
+                    source: &h.source,
+                    owner: &h.comm,
+                    frame: frame.input(),
+                    until: MonoInstant(70),
+                    absolute_until: AbsoluteTime::from_micros(1_000_080),
+                },
+                times(10),
+                &mut h.local,
+                &mut h.random,
+            )?;
+            check(frame.is_empty() == reuse)?;
+        }
+        let first = h.engine.dv_inbox().ok_or(Error::NotReady)?;
+        check(first.bytes == outer && h.engine.held.len() == 1)?;
+        let first_address = first.bytes.as_ptr();
+        let first = first.id;
+        let second_address = h
+            .engine
+            .held
+            .front()
+            .ok_or(Error::NotReady)?
+            .message
+            .bytes()
+            .as_ptr();
+        let full = initial + first_charge + second_charge;
+        check(h.engine.buffered_bytes() == full)?;
+
+        let refusal = h
+            .engine
+            .dv_try_inbox(&first, |_, _, _| Err::<(), _>(Error::WouldBlock))?
+            .err()
+            .ok_or(Error::Conflict)?;
+        let current = h.engine.dv_inbox().ok_or(Error::NotReady)?;
+        check(current.bytes.as_ptr() == first_address && current.id == refusal.current)?;
+        check(h.engine.buffered_bytes() == full)?;
+
+        let (original, accepted) = h
+            .engine
+            .dv_try_inbox(&refusal.current, |_, original, mut input| {
+                input
+                    .try_retain(first_charge + RECEIVE_PREFIX_LEN)
+                    .map(|frame| (original, frame))
+            })?
+            .map_err(|refused| refused.original)?;
+        check(accepted.bytes() == outer && accepted.bytes().as_ptr() == first_address)?;
+        check(h.engine.buffered_bytes() == initial + second_charge)?;
+        check(
+            h.engine
+                .dv_finish_incoming(original)
+                .map_err(|r| r.reason)?
+                == IngressEnd::NoAck,
+        )?;
+
+        h.engine.pump_held()?;
+        check(h.engine.buffered_bytes() == initial + second_charge && h.engine.held.is_empty())?;
+        let second = h.engine.dv_inbox().ok_or(Error::NotReady)?;
+        check(second.bytes == outer && second.bytes.as_ptr() == second_address)?;
+        check(h.engine.dv_drop_inbox(&second.id)? == IngressEnd::NoAck)?;
+        check(h.engine.buffered_bytes() == initial)?;
+    }
+    Ok(())
 }
 
 #[test]

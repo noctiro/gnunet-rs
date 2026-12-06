@@ -498,6 +498,10 @@ impl Selection {
         self.entries().find(|field| field.row.tag() == tag)
     }
 
+    fn contains(&self, tag: u16) -> bool {
+        self.slots.iter().flatten().any(|slot| slot.tag() == tag)
+    }
+
     // A partial observation can supply ordinary metadata but cannot prove that
     // no unseen row claims the same tag.
     fn unique_complete(&self, tag: u16) -> Option<Row> {

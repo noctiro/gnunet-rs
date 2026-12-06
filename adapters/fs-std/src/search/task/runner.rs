@@ -1,16 +1,16 @@
 //! One owned run: ordered reauthentication, durable staging and actual retirement.
 use super::{
-    Cause, Control, Counts, Event, Failure, Outcome, Phase, Progress, QueryFailure, StopReason,
-    append, codec, model,
+    Cause, Control, Counts, Downloads, Event, Failure, Outcome, Phase, Progress, QueryFailure,
+    StopReason, append, codec, model, selection,
 };
 use crate::{
     durable::store::Store,
     ipc,
     search::{self, ResultId, Session, Step, observation::Staged},
+    time_limit::control::OBSERVATION_INTERVAL,
 };
 use gnunet_fs::client::Instance;
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
-use std::time::Duration;
 use tokio::time::Instant;
 
 pub(super) struct Run<'a> {
@@ -60,15 +60,12 @@ impl Stats {
             queries: self.counts.queries.max(self.historical.queries),
         }
     }
-    fn observe<F, const N: usize>(
+    fn observe<const N: usize>(
         &mut self,
-        session: &Session<'_, F, N>,
+        session: &Session<'_, N>,
         step: &Step,
         live: bool,
-    ) -> Result<(), Cause>
-    where
-        F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-    {
+    ) -> Result<(), Cause> {
         self.counts.results = session.results().len();
         self.counts.queries = session.query_count();
         if let Some(id) = result_id(step) {
@@ -91,6 +88,21 @@ impl Stats {
     }
 }
 impl Run<'_> {
+    fn notify(
+        &mut self,
+        stats: &Stats,
+        event: Event<'_>,
+        control: &mut impl FnMut(Progress, Event<'_>, &mut Downloads<'_>) -> Control,
+    ) -> Control {
+        control(
+            stats.progress(self.store, self.state),
+            event,
+            &mut Downloads {
+                store: self.store,
+                state: self.state,
+            },
+        )
+    }
     fn request(&mut self, reason: StopReason, stats: &Stats) -> Result<StopReason, Cause> {
         self.attempted_stop = Some(reason);
         let phase = if reason == StopReason::Cancelled {
@@ -121,7 +133,7 @@ impl Run<'_> {
         deadline: AbsoluteTime,
         last: &mut Option<AbsoluteTime>,
         stats: &Stats,
-        control: &mut impl FnMut(Progress, Event<'_>) -> Control,
+        control: &mut impl FnMut(Progress, Event<'_>, &mut Downloads<'_>) -> Control,
     ) -> Result<Option<StopReason>, Cause> {
         let now = clock.sample()?.now;
         if last.is_some_and(|old| now < old) {
@@ -131,15 +143,16 @@ impl Run<'_> {
         if now >= deadline {
             return self.request(StopReason::Deadline, stats).map(Some);
         }
-        let decision = control(stats.progress(self.store, self.state), Event::Tick);
+        let decision = self.notify(stats, Event::Tick, control);
         self.decision(decision, stats)
     }
     pub(super) async fn drive(
         &mut self,
         source: ipc::EndpointSource,
         deadline: AbsoluteTime,
-        mut control: impl FnMut(Progress, Event<'_>) -> Control,
+        mut control: impl FnMut(Progress, Event<'_>, &mut Downloads<'_>) -> Control,
     ) -> Result<Outcome, Box<Failure>> {
+        let task_id = *self.store.task_id();
         let mut stats = Stats {
             historical: self.state.counts,
             start_raw: self.state.observations.len(),
@@ -159,8 +172,7 @@ impl Run<'_> {
             {
                 return Ok(reason);
             }
-            let manifest = self.state.manifest.clone();
-            let mut options = manifest.options;
+            let mut options = self.state.manifest.options;
             options.deadline = deadline;
             stats
                 .visible
@@ -175,13 +187,10 @@ impl Run<'_> {
                 .try_reserve_exact(options.limits.queries)
                 .map_err(|_| ProtocolError::Capacity)?;
             identities.resize_with(options.limits.queries, Instance::new);
-            let query = manifest.query()?;
-            let mut session = match Session::<_, 1024>::new(
-                query,
-                &mut identities,
-                || source.duplicate(),
-                options,
-            ) {
+            let identities = &mut identities;
+            let mut session = match self.state.manifest.with_query(move |query| {
+                Session::<1024>::new(query, identities, source.duplicate()?, options)
+            })? {
                 Ok(session) => session,
                 Err(error) if is_deadline(&error) => {
                     deadline_observation = Some(error);
@@ -223,16 +232,20 @@ impl Run<'_> {
                     {
                         return Ok(reason);
                     }
-                    let decision = control(
-                        stats.progress(self.store, self.state),
+                    let query = record
+                        .source_namespace_query()
+                        .and_then(|id| session.query(id));
+                    let download = selection::offer(task_id, record, query.as_ref());
+                    let decision = self.notify(
+                        &stats,
                         Event::Restored {
                             result: session.result_id(index),
                             record,
-                            query: record
-                                .source_namespace_query()
-                                .and_then(|id| session.query(id)),
+                            query,
                             continuation: record.continuation().and_then(|id| session.query(id)),
+                            download,
                         },
+                        &mut control,
                     );
                     if let Some(reason) = self.decision(decision, &stats)? {
                         return Ok(reason);
@@ -245,7 +258,7 @@ impl Run<'_> {
                         return Ok(reason);
                     }
                     let prepared = match session
-                        .drive_staged(Some(Instant::now() + Duration::from_millis(50)))
+                        .drive_staged(Some(Instant::now() + OBSERVATION_INTERVAL))
                         .await
                     {
                         Ok(prepared) => prepared,
@@ -281,10 +294,8 @@ impl Run<'_> {
                         Staged::Step(step) => step,
                     };
                     stats.observe(&session, &step, true)?;
-                    let decision = control(
-                        stats.progress(self.store, self.state),
-                        live_event(&session, &step),
-                    );
+                    let decision =
+                        self.notify(&stats, live_event(task_id, &session, &step), &mut control);
                     if let Step::Failed { query, cause } = step {
                         if matches!(&cause, ipc::Error::Protocol(ProtocolError::Deadline)) {
                             deadline_observation = Some(search::Error::Transport(cause));
@@ -373,10 +384,11 @@ fn result_id(step: &Step) -> Option<ResultId> {
         _ => None,
     }
 }
-fn live_event<'s, F, const N: usize>(session: &'s Session<'_, F, N>, step: &'s Step) -> Event<'s>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+fn live_event<'s, const N: usize>(
+    task_id: [u8; 32],
+    session: &'s Session<'_, N>,
+    step: &'s Step,
+) -> Event<'s> {
     let record = result_id(step).and_then(|id| session.result(id));
     let source = match step {
         Step::Failed { query, .. } | Step::Rejected { query, .. } | Step::Native { query, .. } => {
@@ -384,13 +396,16 @@ where
         }
         _ => record.and_then(|r| r.source_namespace_query()),
     };
+    let query = source.and_then(|id| session.query(id));
+    let download = record.and_then(|record| selection::offer(task_id, record, query.as_ref()));
     Event::Live {
         step,
         record,
-        query: source.and_then(|id| session.query(id)),
+        query,
         continuation: record
             .and_then(|r| r.continuation())
             .and_then(|id| session.query(id)),
+        download,
     }
 }
 fn is_deadline(error: &search::Error) -> bool {

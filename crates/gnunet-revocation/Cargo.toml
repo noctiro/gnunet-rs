@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-gnunet-block.workspace = true
+gnunet-block = { workspace = true, features = ["revocation"] }
 gnunet-gnsrecord.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

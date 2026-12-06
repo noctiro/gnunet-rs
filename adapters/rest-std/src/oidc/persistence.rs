@@ -569,6 +569,7 @@ impl Provider {
         {
             return Err(Fault::InvalidInput.into());
         }
+        let issuer = Issuer::new(options.origin, options.login_ui, options.client_secret)?;
         let (store, loaded) = backend::Store::open_decoded(
             Namespace::Oidc,
             &options.directory,
@@ -589,7 +590,6 @@ impl Provider {
             }
             None => return Err(Fault::NotReady.into()),
         };
-        let issuer = Issuer::new(options.origin, options.login_ui, options.client_secret)?;
         let mut provider = Self::from_state(clock.clone(), signer, issuer, options.limits, state);
         let material = Arc::new(material);
         let mut worker = worker::Worker::start(store)?;

@@ -2,10 +2,6 @@ use super::{CallbackWork, Decision, FixedEngine, Instance, OutputPhase, Query, W
 use gnunet_types::Error;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert exact fixed-lane wire behavior"
-)]
 fn fixed_lanes_keep_same_dns_id_requests_independent_and_scrub_retired_bytes() -> Result<(), Error>
 {
     const WIDTH: usize = 32;
@@ -68,10 +64,6 @@ fn fixed_lanes_keep_same_dns_id_requests_independent_and_scrub_retired_bytes() -
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert indexed callbacks preserve original capabilities through timeout and slot reuse"
-)]
 fn indexed_callbacks_keep_frozen_membership_and_original_mq_debt() -> Result<(), Error> {
     let mut arena = [0; 4 * 32];
     let domain = Instance::new();
@@ -168,10 +160,6 @@ fn indexed_callbacks_keep_frozen_membership_and_original_mq_debt() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert indexed rounds stop at their original tail across retries"
-)]
 fn provider_round_visits_only_admissible_work_and_does_not_chase_retries() -> Result<(), Error> {
     let mut arena = [0; 5 * 32];
     let domain = Instance::new();

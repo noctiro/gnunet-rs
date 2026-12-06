@@ -1,6 +1,6 @@
 use super::{Event, HeapSession, Identity, Phase, SECOND, Session, flight::Storage};
 use crate::wire::WordOrder;
-use gnunet_crypto::Entropy;
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 
 struct FixtureEntropy(u64);
@@ -19,10 +19,6 @@ impl Entropy for FixtureEntropy {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible exchange steps precede assertions about original flight bytes and storage"
-)]
 fn heap_flights_match_fixed_storage_and_release_after_confirmation() -> Result<(), Error> {
     const LIMIT: usize = 1024;
     type Heap<'a> = HeapSession<'a, LIMIT>;

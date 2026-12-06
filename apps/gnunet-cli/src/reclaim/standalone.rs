@@ -360,6 +360,7 @@ pub(crate) fn run() -> Result<()> {
         b"gnunet-reclaim",
         b"re:claimID command line tool",
         arguments.options(expiration.clone()),
+        Default::default(),
     )?
     else {
         return Ok(());

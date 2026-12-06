@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod message;
+mod send_receipt;
 mod sends;
 
 pub use gnunet_client::core::{
@@ -32,11 +33,12 @@ use gnunet_service_runtime::{
 };
 use gnunet_types::{Error as ProtocolError, Rejected};
 use gnunet_wire::official::{
-    HEADER_LEN, MessageHeader,
+    FrameParts, HEADER_LEN, MAX_MESSAGE_SIZE, MessageHeader,
     core::{INIT_PREFIX, SEND_PREFIX, SEND_REQUEST_LEN},
 };
 pub use message::Message;
 use message::TRAFFIC_STORAGE;
+pub use send_receipt::{PayloadState, PayloadWrite, SendFinished};
 use sends::Sends;
 use std::{
     future::{Future, poll_fn},
@@ -75,12 +77,12 @@ impl Default for Limits {
         Self {
             sends: 32,
             source_bytes: 1024 * 1024,
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             output: Budget {
                 frames: 64,
                 bytes: 1024 * 1024,
             },
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -97,7 +99,7 @@ impl Limits {
     fn validate(self) -> Result<(), ProtocolError> {
         if self.sends == 0
             || self.source_bytes == 0
-            || !(56..=65535).contains(&self.frame_bytes)
+            || !(SEND_REQUEST_LEN..=MAX_MESSAGE_SIZE).contains(&self.frame_bytes)
             || self.output.frames == 0
             || self.output.bytes < self.frame_bytes
             || self.io_slice_bytes == 0
@@ -171,79 +173,6 @@ pub enum LossCause {
     /// Caller requested a new physical MQ.
     Requested,
 }
-/// Private-minted original CORE_SEND physical state. It describes bytes in the
-/// native service MQ, never remote receipt or delivery. Copying a receipt keeps
-/// the same observation; consumers deduplicate by original send and byte total.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PayloadState<'a> {
-    epoch: ConnectionEpoch<'a>,
-    peer: Peer<'a>,
-    send: SendId<'a>,
-    written: usize,
-    frame_bytes: usize,
-}
-impl<'a> PayloadState<'a> {
-    /// Original physical service MQ generation.
-    #[must_use]
-    pub const fn epoch(self) -> ConnectionEpoch<'a> {
-        self.epoch
-    }
-    /// Original announced peer generation, even after disconnect/reconnect.
-    #[must_use]
-    pub const fn peer(self) -> Peer<'a> {
-        self.peer
-    }
-    /// Exact original admitted source/send operation.
-    #[must_use]
-    pub const fn send(self) -> SendId<'a> {
-        self.send
-    }
-    /// Cumulative bytes actually written from the original CORE_SEND frame.
-    /// This includes its IPC envelope; request/control bytes are excluded.
-    #[must_use]
-    pub const fn written(self) -> usize {
-        self.written
-    }
-    /// Exact complete CORE_SEND frame size, including its IPC envelope.
-    #[must_use]
-    pub const fn frame_bytes(self) -> usize {
-        self.frame_bytes
-    }
-    /// Whether any actual byte of this original CORE_SEND was exposed.
-    #[must_use]
-    pub const fn exposed(self) -> bool {
-        self.written != 0
-    }
-    /// Whether all bytes of this original local CORE_SEND were written.
-    #[must_use]
-    pub const fn complete(self) -> bool {
-        self.written == self.frame_bytes
-    }
-}
-/// One actual positive original payload write, minted only after native poll_write
-/// and the pure original operation both committed this same nonzero byte range.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PayloadWrite<'a> {
-    state: PayloadState<'a>,
-    bytes: usize,
-}
-impl<'a> PayloadWrite<'a> {
-    /// Original cumulative physical state after this exact write.
-    #[must_use]
-    pub const fn state(self) -> PayloadState<'a> {
-        self.state
-    }
-    /// This exact original positive native byte range length.
-    #[must_use]
-    pub const fn bytes(self) -> usize {
-        self.bytes
-    }
-    /// Original cumulative byte offset before this exact write.
-    #[must_use]
-    pub const fn previous(self) -> usize {
-        self.state.written - self.bytes
-    }
-}
 /// One original action. No event asserts remote application delivery.
 pub enum Progress<'a> {
     /// Attached physical stream; INIT_REPLY has not yet authorized peers.
@@ -256,19 +185,7 @@ pub enum Progress<'a> {
         event: Inbound<'a>,
     },
     /// Original owned source and terminal local result, returned exactly once.
-    Finished {
-        /// Original epoch.
-        epoch: ConnectionEpoch<'a>,
-        /// Original peer generation.
-        peer: Peer<'a>,
-        /// Original operation.
-        send: SendId<'a>,
-        /// Actual terminal physical byte state for this exact original send.
-        /// Peer/connection loss does not imply zero or complete output.
-        payload: PayloadState<'a>,
-        /// Actual terminal result and source.
-        completion: SendCompletion<Message>,
-    },
+    Finished(SendFinished<'a>),
     /// Stream/attempt/queues have already stopped; old results drain before reconnect.
     Lost {
         /// Original physical epoch.
@@ -614,7 +531,7 @@ pub struct Client<'a, const P: usize = 64, const S: usize = 32> {
     context_failed: bool,
 }
 impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
-    /// Reserve source metadata and one canonical-clock subscription; perform no I/O.
+    /// Set source limits and reserve one canonical-clock subscription; perform no I/O.
     pub fn new(
         instance: &'a mut Instance,
         source: EndpointSource,
@@ -633,7 +550,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
             return Err(ProtocolError::Capacity.into());
         }
         let core = CoreClient::with_send_limit(instance, order, options, types, limits.sends)?;
-        let pending = Sends::new(limits.sends)?;
+        let pending = Sends::new(limits.sends);
         let physical = Physical::new(source, limits)?;
         Ok(Self {
             physical,
@@ -676,7 +593,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         Some(PendingContext {
             row: std::num::NonZeroUsize::MIN.saturating_add(row.index()),
             written: pending.written(),
-            frame_bytes: SEND_PREFIX + pending.size(),
+            frame_bytes: pending.frame_bytes(),
         })
     }
     /// Clone the same canonical source clock; reserve no additional listener.
@@ -805,9 +722,14 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                 });
             }
         };
-        let (operation, len) = self
-            .core
-            .request_send(peer, priority, deadline, message, &mut bytes)?;
+        let (operation, len) = self.core.request_send_with_reservation(
+            peer,
+            priority,
+            deadline,
+            message,
+            &mut bytes,
+            |slot| self.pending.reserve(slot),
+        )?;
         let send = operation.id();
         bytes.truncate(len);
         // The queue record and final immutable allocation were preflighted above.
@@ -872,28 +794,19 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         self.operation(NativeOperation::Finish, Some(index));
         let epoch = self.epoch.ok_or(ProtocolError::Stale)?;
         let resolved = self.pending.resolve(index, |op| self.core.finish(op))?;
-        let send = resolved.send;
-        let completion = resolved.completion;
-        let payload = PayloadState {
-            epoch,
-            peer: resolved.peer,
-            send,
-            written: resolved.written,
-            frame_bytes: SEND_PREFIX + completion.source.as_ref().len(),
-        };
+        let payload = resolved.payload;
+        debug_assert_eq!(epoch, payload.epoch());
         let discard_frame = resolved.prepared && !payload.exposed();
         if discard_frame && let Some(framed) = &mut self.physical.framed {
-            framed
-                .send_queue()
-                .remove_unwritten_by_origin(|origin| origin == Origin::Payload(send), |_, _| {});
+            framed.send_queue().remove_unwritten_by_origin(
+                |origin| origin == Origin::Payload(payload.send()),
+                |_, _| {},
+            );
         }
-        Ok(Some(Progress::Finished {
-            epoch,
-            peer: payload.peer(),
-            send,
+        Ok(Some(Progress::Finished(SendFinished::record(
             payload,
-            completion,
-        }))
+            resolved.completion,
+        ))))
     }
     fn retire(&mut self, cause: LossCause) -> Result<Progress<'a>, Error> {
         self.operation(NativeOperation::Retire, None);
@@ -940,7 +853,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
             return Ok(());
         };
         self.operation(NativeOperation::SetupPayload, Some(index));
-        let len = SEND_PREFIX + self.pending.get(index)?.size();
+        let len = self.pending.get(index)?.frame_bytes();
         let mut queue = self
             .physical
             .framed
@@ -957,10 +870,11 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                 if let Some(shared) = pending.operation.source().shared_for_output() {
                     queue.enqueue_prefixed(prefix, shared, origin, Class::Ordinary)
                 } else {
-                    let frame = OwnedFrame::copy_from_parts(prefix, body)?;
-                    queue
-                        .enqueue_owned(frame, origin, Class::Ordinary)
-                        .map_err(|rejected| rejected.reason)
+                    queue.enqueue_copy_parts(
+                        FrameParts::new(prefix, body)?,
+                        origin,
+                        Class::Ordinary,
+                    )
                 }
             })
         })?;
@@ -1074,21 +988,12 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                         context.pending = pending;
                     }
                     let outcome = self.core.payload_bytes_written(send, progress.bytes)?;
-                    let written = self.pending.get_mut(index)?.write(progress.bytes)?;
+                    let state = self.pending.write(index, progress.bytes)?;
                     if outcome.is_some() {
                         self.pending.mark_terminal(index)?;
                     }
-                    let pending = self.pending.get(index)?;
-                    Some(PayloadWrite {
-                        state: PayloadState {
-                            epoch,
-                            peer: pending.peer,
-                            send,
-                            written,
-                            frame_bytes: SEND_PREFIX + pending.size(),
-                        },
-                        bytes: progress.bytes,
-                    })
+                    debug_assert_eq!(epoch, state.epoch());
+                    Some(PayloadWrite::record(state, progress.bytes))
                 } else {
                     None
                 };

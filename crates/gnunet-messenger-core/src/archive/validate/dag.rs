@@ -257,10 +257,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check duplicate acceptance orders and reuse on a later graph"
-    )]
     fn fixed_workspace_checks_full_width_sequences() -> Result<(), Error> {
         let limits = Limits {
             messages_per_room: 3,
@@ -285,10 +281,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check cyclic input refusal and workspace reuse"
-    )]
     fn fixed_workspace_rejects_cycles_and_accepts_a_later_graph() -> Result<(), Error> {
         let limits = Limits {
             messages_per_room: 5,

@@ -1,8 +1,4 @@
 //! Focused structural history and complete numeric-policy preservation.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible history tests assert exact original fields and real signed source bytes"
-)]
 use super::*;
 use crate::durable::store::{self, Store};
 use crate::ipc;
@@ -44,12 +40,9 @@ fn manifest() -> TestResult<Manifest> {
         Keyword::new(b"\xff", true)?,
     ];
     let uri = Uri::Keywords(Keywords::new(&terms)?);
-    let mut query_uri = vec![0; uri.encoded_len()?];
-    uri.encode(&mut query_uri)?;
-    Ok(Manifest {
-        query_uri,
-        max_observations: 73,
-        options: search::Options {
+    Ok(Manifest::new(
+        uri,
+        search::Options {
             anonymity: 7,
             local_only: true,
             deadline: AbsoluteTime::from_micros(123456),
@@ -85,7 +78,8 @@ fn manifest() -> TestResult<Manifest> {
                 io_slice_bytes: 17,
             },
         },
-    })
+        73,
+    )?)
 }
 fn policies(options: search::Options) -> Vec<u64> {
     let mut values = vec![u64::from(options.anonymity), u64::from(options.local_only)];
@@ -137,11 +131,20 @@ fn manifest_roundtrip_retains_all_policies_and_omits_only_run_deadline() -> Test
     let Event::Manifest(decoded) = codec::decode_event(kind, &bytes)? else {
         return Err("manifest type changed".into());
     };
-    assert_eq!(decoded.query_uri, original.query_uri);
+    assert_eq!(decoded.canonical_uri()?, original.canonical_uri()?);
     assert_eq!(decoded.max_observations, 73);
     assert_eq!(decoded.options.deadline, AbsoluteTime::from_micros(0));
     assert_eq!(policies(decoded.options), expected);
-    assert!(matches!(decoded.query()?,Uri::Keywords(keywords) if keywords.len()==3));
+    assert!(
+        decoded
+            .with_query(|query| matches!(query, Uri::Keywords(keywords) if keywords.len() == 3))?
+    );
+    let mut old_version = bytes.clone();
+    old_version[..2].copy_from_slice(&1_u16.to_be_bytes());
+    assert!(matches!(
+        codec::decode_event(kind, &old_version),
+        Err(ModelError::Version)
+    ));
     let mut trailing = bytes;
     trailing.push(0);
     assert!(matches!(
@@ -149,10 +152,131 @@ fn manifest_roundtrip_retains_all_policies_and_omits_only_run_deadline() -> Test
         Err(ModelError::Format)
     ));
     let mut invalid = original;
-    invalid.options.limits.queries = 65;
+    for queries in [0, 65] {
+        invalid.options.limits.queries = queries;
+        assert_eq!(invalid.validate(), Err(ModelError::Limit));
+    }
+    invalid.options.limits.queries = 64;
+    invalid.validate()?;
+    invalid.options.limits.results = 0;
     assert_eq!(invalid.validate(), Err(ModelError::Limit));
     Ok(())
 }
+
+#[test]
+fn reopened_task_retains_literal_labels_and_flags_without_a_bookmark() -> TestResult {
+    let temporary = Temporary::new()?;
+    let path = temporary.0.join("literal");
+    let expected = [
+        (b"+optional".as_slice(), false),
+        (b"quoted\"label".as_slice(), true),
+        (b"".as_slice(), false),
+        (b"+optional".as_slice(), true),
+        (b"\xff".as_slice(), true),
+    ];
+    let keywords = expected
+        .into_iter()
+        .map(|(label, mandatory)| Keyword::new(label, mandatory))
+        .collect::<Result<Vec<_>, _>>()?;
+    let task = super::super::Task::create(
+        &path,
+        Uri::Keywords(Keywords::new(&keywords)?),
+        manifest()?.options,
+        super::super::Limits::default(),
+    )?;
+    assert_eq!(task.manifest().canonical_uri()?, None);
+    drop(task);
+    let task = super::super::Task::open(&path, store::Limits::default())?;
+    let restored = task.manifest().with_query(|query| {
+        let Uri::Keywords(words) = query else {
+            return Vec::new();
+        };
+        words
+            .iter()
+            .map(|term| (term.bytes().collect::<Vec<_>>(), term.mandatory()))
+            .collect::<Vec<_>>()
+    })?;
+    assert_eq!(
+        restored,
+        expected.map(|(label, mandatory)| (label.to_vec(), mandatory))
+    );
+    assert_eq!(task.manifest().canonical_uri()?, None);
+    Ok(())
+}
+
+#[test]
+fn task_admission_and_reopen_count_distinct_labels() -> TestResult {
+    use super::super::{Cause, Limits, Task};
+
+    let temporary = Temporary::new()?;
+    let path = temporary.0.join("distinct");
+    let mut options = search::Options {
+        anonymity: 1,
+        local_only: true,
+        deadline: AbsoluteTime::NEVER,
+        limits: search::Limits::default(),
+        block: ublock::Limits::default(),
+        protocol: ipc::ProtocolLimits::default(),
+        native: ipc::Limits::default(),
+    };
+    let labels: Vec<_> = (1..=65_u8).map(|value| [value]).collect();
+    let terms = labels
+        .iter()
+        .map(|label| Keyword::new(label, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    let distinct = Uri::Keywords(Keywords::new(&terms)?);
+    assert!(matches!(
+        Task::create(&path, distinct, options, Limits::default()),
+        Err(error) if matches!(error.cause, Some(Cause::Model(ModelError::Limit)))
+    ));
+    assert!(!path.exists());
+
+    options.limits.queries = 1;
+    let label = b"+a literal\" label";
+    let terms = (0..labels.len())
+        .map(|index| Keyword::new(label, index % 2 == 0))
+        .collect::<Result<Vec<_>, _>>()?;
+    let repeated = Uri::Keywords(Keywords::new(&terms)?);
+    drop(Task::create(&path, repeated, options, Limits::default())?);
+    let task = Task::open(&path, store::Limits::default())?;
+    assert_eq!(task.manifest().canonical_uri()?, None);
+    let mut identities = [gnunet_fs::client::Instance::new()];
+    let identities = &mut identities;
+    let endpoint = temporary.0.join("unused.sock");
+    let session = task.manifest().with_query(move |query| {
+        search::Session::<8>::new(
+            query,
+            identities,
+            ipc::EndpointSource::unix(endpoint.clone()),
+            options,
+        )
+    })??;
+    assert_eq!(session.query_count(), 1);
+    let spec = &session.queries[0].spec;
+    assert_eq!(spec.label.as_slice(), label);
+    assert_eq!((spec.mandatory, spec.optional), (33, 32));
+    Ok(())
+}
+
+#[test]
+fn namespace_manifest_roundtrip_preserves_opaque_identifier_bytes() -> TestResult {
+    let key = EddsaPublicKey::from_bytes([37; 32]);
+    let identifier = b"a/b%2f\xff";
+    let expected = Namespace::new(key, identifier)?;
+    let original = Manifest::new(Uri::Namespace(expected), manifest()?.options, 5)?;
+    let uri = original.canonical_uri()?;
+    let (kind, body) = codec::encode_event(&Event::Manifest(original))?;
+    let Event::Manifest(decoded) = codec::decode_event(kind, &body)? else {
+        return Err("namespace manifest type changed".into());
+    };
+    assert!(
+        decoded.with_query(|query| matches!(query, Uri::Namespace(value) if value == expected))?
+    );
+    assert_eq!(decoded.canonical_uri()?, uri);
+    assert!(decoded.keyword_labels().is_none());
+    Ok(())
+}
+
 #[test]
 fn raw_prefix_restart_preserves_pending_summary_and_refuses_invalid_lifecycle() -> TestResult {
     let temporary = Temporary::new()?;

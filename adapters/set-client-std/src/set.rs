@@ -20,6 +20,7 @@ use std::{
     time::Instant,
 };
 mod input;
+mod write;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Tag {
     Mutation(u64),
@@ -97,7 +98,13 @@ impl Set {
                 operation: operation as u32,
             },
         };
-        let session = Session::new(source, crate::encode(init)?, limits, bounds)?;
+        let session = Session::new(
+            source,
+            crate::encode(init)?,
+            limits,
+            bounds,
+            input::RECEIVE_STORAGE,
+        )?;
         Ok(Self {
             session,
             domain,
@@ -634,7 +641,7 @@ impl Set {
                 complete,
                 failure,
             } => self.written(epoch, tag, bytes, complete, failure),
-            Step::Frame { epoch, bytes } => self.frame(epoch, &bytes),
+            Step::Frame => self.receive(),
         };
         Poll::Ready(match result {
             Ok(p) => Ok(p),

@@ -19,7 +19,8 @@ use crate::{
     },
 };
 use core::{convert::Infallible, ops::Range};
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy, hash512};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey};
+use gnunet_hash::hash512;
 use gnunet_session_crypto::{
     Prk,
     aead::Payload,
@@ -27,6 +28,7 @@ use gnunet_session_crypto::{
     session::{self as crypto, Role},
     transcript::Hash512State,
 };
+use gnunet_types::Entropy;
 use gnunet_types::{AbsoluteTime, Error};
 use gnunet_wire::official::{MAX_MESSAGE_SIZE, MessageSequence, core::KxState};
 use subtle::ConstantTimeEq;
@@ -173,6 +175,7 @@ struct Association {
 pub struct Session<'a, const F: usize = 1024, Flight: flight::Storage<F> = FixedFlight<F>> {
     identity: &'a Identity,
     peer: EddsaPublicKey,
+    peer_kem: EcdhePublic,
     order: WordOrder,
     local_info: &'a [u8],
     local_class: u16,
@@ -231,10 +234,12 @@ impl<'a, const F: usize, Flight: flight::Storage<F>> Session<'a, F, Flight> {
         if F < MIN_INITIATOR_HELLO || local_info.len() > Self::MAX_LOCAL_INFO_BYTES {
             return Err(Error::Capacity);
         }
+        let peer_kem = EcdhePublic::from_edwards(peer.as_bytes())?;
         let initiator = wire::is_initiator(identity.public.as_bytes(), peer.as_bytes(), order);
         Ok(Self {
             identity,
             peer,
+            peer_kem,
             order,
             local_info,
             local_class,
@@ -362,7 +367,9 @@ impl<'a, const F: usize, Flight: flight::Storage<F>> Session<'a, F, Flight> {
         self.handshake = Handshake::Idle;
     }
 
-    pub(crate) fn association_expiry(&self) -> Option<u64> {
+    /// Earliest time this association must retire even if output is blocked.
+    #[must_use]
+    pub fn association_expiry(&self) -> Option<u64> {
         self.association.as_ref()?;
         let probe = if self.unanswered >= 3 {
             self.probe_at
@@ -373,7 +380,9 @@ impl<'a, const F: usize, Flight: flight::Storage<F>> Session<'a, F, Flight> {
         (expiry != u64::MAX).then_some(expiry)
     }
 
-    pub(crate) fn expire_association(&mut self, now: u64) -> Option<bool> {
+    /// Retire expired keys without generating a new flight. The result records
+    /// whether the retired association was confirmed, or `None` if none expired.
+    pub fn expire_association(&mut self, now: u64) -> Option<bool> {
         if now < self.association_expiry()? {
             return None;
         }
@@ -465,8 +474,7 @@ impl<'a, const F: usize, Flight: flight::Storage<F>> Session<'a, F, Flight> {
     ) -> Result<Event<Infallible>, Error> {
         let size = MIN_INITIATOR_HELLO + self.local_info.len();
         self.capacity(output, size)?;
-        let recipient = EcdhePublic::from_edwards(self.peer.as_bytes())?;
-        let (encapsulation, shared) = exchange::kem_encapsulate_random(recipient, entropy)?;
+        let (encapsulation, shared) = exchange::kem_encapsulate_random(self.peer_kem, entropy)?;
         let ephemeral = EcdheSecret::generate(entropy)?;
         output[..size].fill(0);
         wire::header(output, size, 80)?;
@@ -616,10 +624,8 @@ impl<'a, const F: usize, Flight: flight::Storage<F>> Session<'a, F, Flight> {
         let peer_class = u16::from_be_bytes(wire::array(plain, 32)?);
         let (ephemeral, ephemeral_shared) =
             exchange::kem_encapsulate_random(initiator_ephemeral, entropy)?;
-        let (challenge, identity_shared) = exchange::kem_encapsulate_random(
-            EcdhePublic::from_edwards(self.peer.as_bytes())?,
-            entropy,
-        )?;
+        let (challenge, identity_shared) =
+            exchange::kem_encapsulate_random(self.peer_kem, entropy)?;
         let handshake = crypto::handshake(&early, &ephemeral_shared)?;
         let master = crypto::master(&handshake, &identity_shared)?;
         output[..size].fill(0);

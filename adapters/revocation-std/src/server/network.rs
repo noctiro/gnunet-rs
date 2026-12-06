@@ -1,6 +1,6 @@
 //! Actual shared CORE flooding and SETU reconciliation. Only durable inventory
 //! creates new outgoing knowledge intents; no old IPC mutation is replayed.
-use super::{Error, Event, Limits, Metrics, Origin};
+use super::{Error, Event, Limits, Metric, Metrics, Origin};
 use crate::Inventory;
 use gnunet_client_host::EndpointSource;
 use gnunet_core_client_host as core;
@@ -192,7 +192,7 @@ impl<'id> Network<'id> {
             set_limits,
             limits,
             order,
-            app: gnunet_crypto::hash512(replication::APPLICATION_LABEL),
+            app: gnunet_hash::hash512(replication::APPLICATION_LABEL),
             local: None,
             peers: Vec::new(),
             set_epoch: None,
@@ -221,7 +221,7 @@ impl<'id> Network<'id> {
     fn retire_core_peers(&mut self) {
         self.peers.retain_mut(|peer| {
             if peer.core.take().is_some() {
-                self.metrics.add(1);
+                self.metrics.record(Metric::Disconnected);
             }
             peer.sync_due = None;
             peer.has_owner()
@@ -287,8 +287,8 @@ impl<'id> Network<'id> {
         let Some(local) = self.local else {
             return false;
         };
-        let a = gnunet_crypto::hash512(&local);
-        let b = gnunet_crypto::hash512(&id);
+        let a = gnunet_hash::hash512(&local);
+        let b = gnunet_hash::hash512(&id);
         for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).rev() {
             let a = match self.order {
                 core::ClassOrder::Little => u32::from_le_bytes(*a),
@@ -622,7 +622,7 @@ impl<'id> Network<'id> {
                         peer.sync_due = due;
                     }
                     if new_connection {
-                        self.metrics.add(0);
+                        self.metrics.record(Metric::Connected);
                     }
                 }
             }
@@ -634,7 +634,7 @@ impl<'id> Network<'id> {
                 if let Some(index) = self.peers.iter().position(|peer| peer.core == Some(token)) {
                     self.peers[index].core = None;
                     self.peers[index].sync_due = None;
-                    self.metrics.add(1);
+                    self.metrics.record(Metric::Disconnected);
                     self.retire_peer_if_idle(index);
                 }
             }
@@ -660,13 +660,11 @@ impl<'id> Network<'id> {
                     },
                 })));
             }
-            core::Progress::Finished {
-                epoch,
-                peer: token,
-                send,
-                payload,
-                completion,
-            } => {
+            core::Progress::Finished(finished) => {
+                let (payload, completion) = finished.into_parts();
+                let epoch = payload.epoch();
+                let token = payload.peer();
+                let send = payload.send();
                 Self::event(
                     observe,
                     NetworkEvent::FloodEnded(send, payload, completion.outcome),
@@ -741,50 +739,46 @@ impl<'id> Network<'id> {
                 else {
                     return Poll::Ready(Ok(None));
                 };
-                let response = record.response()?;
-                if let setu::ipc::Response::Result {
-                    status, element, ..
-                } = response
-                {
-                    Self::event(observe, NetworkEvent::UnionStatus(original.id, status));
-                    match status {
-                        setu::ipc::Status::AddLocal if original.drain.is_none() => {
-                            if element.kind != ELEMENT {
-                                self.metrics.add(2);
-                            } else {
-                                // C counts the actual supported element callback,
-                                // independently of later proof verification/result.
-                                self.metrics.add(3);
-                            }
-                            if let Ok(proof) = replication::decode(element.kind, element.data) {
-                                self.input_serial =
-                                    self.input_serial.checked_add(1).ok_or(Fault::Overflow)?;
-                                return Poll::Ready(Ok(Some(NetworkInput {
-                                    certificate: Certificate::copy(proof),
-                                    origin: Origin::Union {
-                                        epoch: original.epoch,
-                                        operation: original.id,
-                                        serial: self.input_serial,
-                                    },
-                                })));
-                            }
+                let status = record.status();
+                Self::event(observe, NetworkEvent::UnionStatus(original.id, status));
+                match status {
+                    setu::ipc::Status::AddLocal if original.drain.is_none() => {
+                        let element = record.element().ok_or(Fault::Malformed)?;
+                        if element.kind != ELEMENT {
+                            self.metrics.record(Metric::UnsupportedRevocation);
+                        } else {
+                            // C counts the actual supported element callback,
+                            // independently of later proof verification/result.
+                            self.metrics.record(Metric::ReceivedRevocation);
                         }
-                        setu::ipc::Status::Done | setu::ipc::Status::Failure => {
-                            self.metrics.add(if status == setu::ipc::Status::Done {
-                                5
-                            } else {
-                                4
-                            });
-                            let at = Instant::now();
-                            let retry_at = if self.peers[i].core.is_some() {
-                                later(at, self.limits.reconciliation_interval)?
-                            } else {
-                                at
-                            };
-                            self.retire_union(i, j, retry_at);
+                        if let Ok(proof) = replication::decode(element.kind, element.data) {
+                            self.input_serial =
+                                self.input_serial.checked_add(1).ok_or(Fault::Overflow)?;
+                            return Poll::Ready(Ok(Some(NetworkInput {
+                                certificate: Certificate::copy(proof),
+                                origin: Origin::Union {
+                                    epoch: original.epoch,
+                                    operation: original.id,
+                                    serial: self.input_serial,
+                                },
+                            })));
                         }
-                        _ => {}
                     }
+                    setu::ipc::Status::Done | setu::ipc::Status::Failure => {
+                        self.metrics.record(if status == setu::ipc::Status::Done {
+                            Metric::CompletedUnion
+                        } else {
+                            Metric::FailedUnion
+                        });
+                        let at = Instant::now();
+                        let retry_at = if self.peers[i].core.is_some() {
+                            later(at, self.limits.reconciliation_interval)?
+                        } else {
+                            at
+                        };
+                        self.retire_union(i, j, retry_at);
+                    }
+                    setu::ipc::Status::AddLocal | setu::ipc::Status::AddRemote => {}
                 }
             }
             setu::Step::LocalEnd(op, reason, submission) => {
@@ -842,17 +836,11 @@ impl<'id> Network<'id> {
                     drop(incoming);
                     return Poll::Ready(Ok(None));
                 }
-                let id = match incoming.request()? {
-                    setu::ipc::Response::Incoming {
-                        peer,
-                        context: None,
-                        ..
-                    } => peer,
-                    _ => {
-                        drop(incoming);
-                        return Poll::Ready(Ok(None));
-                    }
-                };
+                if incoming.context().is_some() {
+                    drop(incoming);
+                    return Poll::Ready(Ok(None));
+                }
+                let id = incoming.peer();
                 let index = match self.reserve_peer(id) {
                     Ok(i) => i,
                     Err(_) => {
@@ -974,15 +962,14 @@ impl<'id> Network<'id> {
         let mut context = Context::from_waker(std::task::Waker::noop());
         for _ in 0..self.limits.peers.saturating_mul(4).saturating_add(4) {
             match self.core.poll(&mut context, None) {
-                Poll::Ready(Ok(core::Progress::Finished {
-                    send,
-                    payload,
-                    completion,
-                    ..
-                })) => Self::event(
-                    observe,
-                    NetworkEvent::FloodEnded(send, payload, completion.outcome),
-                ),
+                Poll::Ready(Ok(core::Progress::Finished(finished))) => {
+                    let (payload, completion) = finished.into_parts();
+                    let send = payload.send();
+                    Self::event(
+                        observe,
+                        NetworkEvent::FloodEnded(send, payload, completion.outcome),
+                    );
+                }
                 Poll::Ready(Ok(core::Progress::Lost { epoch, cause })) => {
                     Self::event(observe, NetworkEvent::CoreLost(epoch, cause))
                 }

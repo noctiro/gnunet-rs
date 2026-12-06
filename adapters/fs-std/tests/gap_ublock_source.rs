@@ -1,10 +1,6 @@
 //! Actual signed source rows, bounded UID continuations and safe retirement.
 //! This deterministic StorePort fixture does not claim native DATASTORE IO.
 #![cfg(feature = "server")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible source models assert original row/cause/UID and explicit multi-result ownership"
-)]
 use gnunet_crypto::{gns::EdkeySecret, hash512};
 use gnunet_fs::ublock;
 use gnunet_fs_host::server::{

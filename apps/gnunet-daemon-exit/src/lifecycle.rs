@@ -81,21 +81,21 @@ impl fmt::Debug for Facts {
 struct State {
     errors: [Option<Failure>; N],
     facts: Option<Facts>,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     helper: Option<gnunet_tun_host::helper::Report>,
     dns_advertisement: Option<crate::dns_advertisement::Report>,
     packet_close: Option<gnunet_tun_host::Loss>,
 }
 impl State {
     fn helper_failure(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             self.helper
                 .as_ref()
                 .filter(|report| report.failed())
                 .map(|report| report as &(dyn std::error::Error + 'static))
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         {
             None
         }
@@ -119,7 +119,7 @@ impl Failed {
             "EXIT original={:?}; facts={:?}; DNS advertisement={:?}; packet close={:?}",
             self.original, self.state.facts, self.state.dns_advertisement, self.state.packet_close
         )?;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         write!(f, "; helper={:?}", self.state.helper)?;
         for (name, error) in NAMES.iter().zip(&self.state.errors) {
             if let Some(error) = error {
@@ -160,7 +160,7 @@ impl Cleanup {
     pub fn dns_advertisement(&self, report: crate::dns_advertisement::Report) {
         self.0.borrow_mut().dns_advertisement = Some(report);
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn helper(&self, report: gnunet_tun_host::helper::Report) {
         self.0.borrow_mut().helper = Some(report);
     }
@@ -173,7 +173,7 @@ impl Cleanup {
             "STOPPED exit facts={:?}; DNS advertisement={:?}; packet close={:?}",
             s.facts, s.dns_advertisement, s.packet_close
         )?;
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         write!(out, "; helper={:?}", s.helper)?;
         writeln!(
             out,

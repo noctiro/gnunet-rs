@@ -2,7 +2,7 @@
 use crate::{Failure, control::Signals, early::Inherited, statistics};
 use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution::SharedResolution};
 use gnunet_config::Configuration;
-use gnunet_ipc_unix::producer;
+use gnunet_statistics_host::producer;
 use gnunet_program_host::{program::Prepared, shared_clock::SharedClock};
 use gnunet_resolver_broker::Driver;
 use gnunet_service_runtime::clock::RuntimeClock;
@@ -317,7 +317,7 @@ async fn run_owned(resolver: ResolverOwner, inputs: RunInputs) -> Result<(), Fai
     } = inputs;
     let instance = gnunet_unix_communicator_host::Instance::new();
     let mut pils = gnunet_pils::client::Instance::new();
-    let mut statistics_instance = gnunet_ipc_unix::handle::Instance::new();
+    let mut statistics_instance = gnunet_statistics_host::handle::Instance::new();
     // Install the guard before signals/bind/statistics construction can fail.
     let mut owners = Owners {
         runtime: None,

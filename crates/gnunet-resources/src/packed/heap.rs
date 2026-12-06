@@ -17,36 +17,27 @@ pub struct PackedSlotHeap {
 }
 
 impl PackedSlotHeap {
-    /// Reserve metadata for a slot before admitting the original row.
+    /// Prepare empty metadata through this slot before admitting the row.
+    /// A prepared slot enters the index only when it is given a key by
+    /// [`Self::update`]. If admission is abandoned, any new metadata is
+    /// available for reuse.
     ///
     /// # Errors
     /// Returns a capacity error if the metadata cannot fit within `limit`.
     pub fn reserve(&mut self, slot: PackedSlot, limit: usize) -> Result<(), Error> {
-        if slot.after() > limit {
-            return Err(Error::Capacity);
+        let extent = slot.after();
+        let additional = extent.saturating_sub(self.ranks.len());
+        try_reserve_bounded(&mut self.ranks, limit, additional)?;
+        if additional != 0 {
+            self.ranks.resize(extent, Cell::EMPTY);
         }
-        let additional = slot.after().saturating_sub(self.ranks.len());
-        try_reserve_bounded(&mut self.ranks, limit, additional)
+        Ok(())
     }
 
-    /// Attach an admitted slot using the space reserved for this index.
+    /// Reindex a prepared slot after its key changes. `None` disarms it.
     ///
     /// # Panics
-    /// Panics if this index's storage was not reserved for the slot.
-    pub fn attach(&mut self, slot: PackedSlot) {
-        assert!(
-            slot.after() <= self.ranks.capacity(),
-            "packed heap slot was not reserved"
-        );
-        if self.ranks.len() < slot.after() {
-            self.ranks.resize(slot.after(), Cell::EMPTY);
-        }
-    }
-
-    /// Reindex an attached slot after its key changes. `None` disarms it.
-    ///
-    /// # Panics
-    /// Panics if `slot` has not been attached to this index.
+    /// Panics if this index has no prepared metadata for `slot`.
     pub fn update<T, K: Ord>(
         &mut self,
         rows: &PackedSlots<T>,
@@ -67,7 +58,7 @@ impl PackedSlotHeap {
     /// Forget a slot after its row leaves the table and reclaim unused metadata.
     ///
     /// # Panics
-    /// Panics if `slot` has not been attached to this index.
+    /// Panics if this index has no prepared metadata for `slot`.
     pub fn remove<T, K: Ord>(
         &mut self,
         rows: &PackedSlots<T>,
@@ -88,5 +79,46 @@ impl PackedSlotHeap {
     ) -> Option<(K, PackedSlot)> {
         let slot = PackedSlot::from_offset(self.heap.first(&self.ranks, |rank| rank)?)?;
         Some((deadline(rows.get(slot)?)?, slot))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_reservation_leaves_existing_deadlines_and_slot_reusable() -> Result<(), Error> {
+        let mut rows = PackedSlots::new(2)?;
+        let mut deadlines = PackedSlotHeap::default();
+        let key = |deadline: &u64| Some(*deadline);
+
+        let entry = rows.reserve_entry()?;
+        deadlines.reserve(entry.slot(), 2)?;
+        let first = entry.insert(20);
+        deadlines.update(&rows, first, key);
+
+        let abandoned = {
+            let entry = rows.reserve_entry()?;
+            assert_eq!(deadlines.reserve(entry.slot(), 1), Err(Error::Capacity));
+            deadlines.reserve(entry.slot(), 2)?;
+            entry.slot()
+        };
+        assert_eq!(deadlines.first(&rows, key), Some((20, first)));
+        assert_eq!(rows.len(), 1);
+
+        let entry = rows.reserve_entry()?;
+        assert_eq!(entry.slot(), abandoned);
+        deadlines.reserve(entry.slot(), 2)?;
+        let sooner = entry.insert(10);
+        deadlines.update(&rows, sooner, key);
+        assert_eq!(deadlines.first(&rows, key), Some((10, sooner)));
+
+        assert_eq!(rows.remove(sooner), Some(10));
+        deadlines.remove(&rows, sooner, key);
+        assert_eq!(deadlines.first(&rows, key), Some((20, first)));
+        assert_eq!(rows.remove(first), Some(20));
+        deadlines.remove(&rows, first, key);
+        assert_eq!(deadlines.first(&rows, key), None);
+        Ok(())
     }
 }

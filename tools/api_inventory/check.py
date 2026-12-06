@@ -544,7 +544,6 @@ def main():
     parser.add_argument('--build', type=Path)
     parser.add_argument('--strict', action='store_true')
     parser.add_argument('--json', action='store_true', help='emit full machine-readable result including required_criteria for all 42 owners')
-    parser.add_argument('--requirements', action='store_true', help='include per-owner IDs for the parent evidence validator')
     parser.add_argument('--show', choices=REQUIRED, help='show one subsystem operation inventory')
     parser.add_argument('--self-test', action='store_true')
     args = parser.parse_args()
@@ -558,7 +557,7 @@ def main():
         if args.show:
             print(json.dumps(next(row for row in bundle[2]['subsystems'] if row['id'] == args.show), indent=2))
         else:
-            if not (args.requirements or args.json):
+            if not args.json:
                 result.pop('required_criteria')
             print(json.dumps(result, sort_keys=True))
         if args.strict:

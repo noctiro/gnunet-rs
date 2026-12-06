@@ -184,10 +184,6 @@ mod tests {
         assert_eq!(suffix, Some(vec![0xd800, u16::from(b'\\'), 0xdc00]));
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Literal UTF-16/native-byte vectors independently assert valid Unicode, isolated surrogates and their canonical spelling"
-    )]
     fn windows_code_units_have_one_lossless_local_byte_spelling() -> io::Result<()> {
         let units = [
             0x0043, 0x003a, 0x005c, 0x4e2d, 0xd83d, 0xde80, 0xd800, 0x002f, 0xdc00, 0x0000,
@@ -211,10 +207,6 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Native wide roundtrip asserts exact original code units rather than lossy display text"
-    )]
     fn native_windows_arguments_retain_isolated_surrogates_and_unicode() -> io::Result<()> {
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
         let units = [0xd800, 0x61, 0xdc00, 0xd83d, 0xde80];
@@ -231,10 +223,6 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "All non-UTF-8 Unix bytes remain borrowed and owned decode transfers the original native spelling"
-    )]
     fn unix_native_bytes_are_unchanged() -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let bytes = b"\xff\0\xed\xa0\x80";

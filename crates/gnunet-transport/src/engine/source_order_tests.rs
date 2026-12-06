@@ -47,13 +47,53 @@ fn fixture() -> Result<(Engine, ClientId, ClientId, PeerId, PeerId), Error> {
 }
 
 #[test]
+fn flow_sequence_wraps_on_the_wire_without_stopping_the_scheduler() -> Result<(), Error> {
+    let mut engine = Engine::new(NoSigning.identity(), Limits::default())?;
+    let peer = PeerId([2; 32]);
+    let source = engine.dv_attach_source(NoSigning.identity())?;
+    let start = Times::shared_coordinate(0);
+    engine.dv_install_path(
+        &source,
+        peer,
+        dv_bridge::test_box_mtu(1024)?,
+        gnunet_types::Duration(FLOW_KEEPALIVE + 1),
+        start,
+    )?;
+    let slot = engine.peers.position(peer).ok_or(Error::NotFound)?;
+    engine.peers[slot].flow_sequence = u32::MAX;
+    engine.tick(0, &mut FixedEntropy)?;
+    let demand = engine
+        .monotime_demand()
+        .ok_or(Error::NotReady)?
+        .id()
+        .clone();
+    engine.supply_monotime(
+        &demand,
+        crate::monotime::Span::checked(1, FLOW_KEEPALIVE)?,
+        start,
+    )?;
+
+    let mut previous = 0;
+    for (now, sequence) in [(0, u32::MAX), (FLOW_KEEPALIVE, 0)] {
+        check(engine.tick(now, &mut FixedEntropy)? == WorkStatus::Ready)?;
+        let packet = engine.dv_virtual_packet().ok_or(Error::NotFound)?;
+        let flow = Flow::decode(packet.bytes)?;
+        check(packet.target == peer && flow.sequence == sequence && flow.sender_time > previous)?;
+        previous = flow.sender_time;
+        let id = packet.id();
+        engine.dv_try_virtual(&id, |_, _| Ok::<(), Error>(()))??;
+    }
+    Ok(())
+}
+
+#[test]
 fn default_first_pass_preserves_source_order_without_waiting_for_remote_ack() -> Result<(), Error> {
     let (mut engine, origin, other_origin, peer, other_peer) = fixture()?;
     let large = message(64, 200)?;
     let small = message(64, 40)?;
-    engine.enqueue(None, peer, &large, Some(origin.clone()), Traffic::Payload)?;
+    engine.enqueue(peer, &large, Some(origin.clone()), Traffic::Payload)?;
     let older = engine.job_serial;
-    engine.enqueue(None, peer, &small, Some(origin.clone()), Traffic::Payload)?;
+    engine.enqueue(peer, &small, Some(origin.clone()), Traffic::Payload)?;
     let later = engine.job_serial;
     let flow = Flow {
         sequence: 1,
@@ -65,21 +105,9 @@ fn default_first_pass_preserves_source_order_without_waiting_for_remote_ack() ->
         sync_ready: false,
     }
     .encode();
-    engine.enqueue(None, peer, &flow, None, Traffic::Control)?;
-    engine.enqueue(
-        None,
-        peer,
-        &small,
-        Some(other_origin.clone()),
-        Traffic::Payload,
-    )?;
-    engine.enqueue(
-        None,
-        other_peer,
-        &small,
-        Some(origin.clone()),
-        Traffic::Payload,
-    )?;
+    engine.enqueue(peer, &flow, None, Traffic::Flow)?;
+    engine.enqueue(peer, &small, Some(other_origin.clone()), Traffic::Payload)?;
+    engine.enqueue(other_peer, &small, Some(origin.clone()), Traffic::Payload)?;
     engine.pump(0, &mut FixedEntropy, false)?;
     check(
         engine
@@ -137,14 +165,12 @@ fn explicit_reordering_preferences_keep_their_existing_first_pass_admission() ->
     for preference in [32, 256] {
         let (mut engine, origin, _, peer, _) = fixture()?;
         engine.enqueue(
-            None,
             peer,
             &message(64, 200)?,
             Some(origin.clone()),
             Traffic::Payload,
         )?;
         engine.enqueue(
-            None,
             peer,
             &message(64, 40)?,
             Some(origin.clone()),
@@ -168,9 +194,9 @@ fn expiring_an_unstaged_original_releases_its_stream_head() -> Result<(), Error>
     let (mut engine, origin, _, peer, _) = fixture()?;
     let large = message(64, 200)?;
     let small = message(64, 40)?;
-    engine.enqueue(None, peer, &large, Some(origin.clone()), Traffic::Payload)?;
+    engine.enqueue(peer, &large, Some(origin.clone()), Traffic::Payload)?;
     engine.jobs.back_mut().ok_or(Error::NotFound)?.expires = 10;
-    engine.enqueue(None, peer, &small, Some(origin), Traffic::Payload)?;
+    engine.enqueue(peer, &small, Some(origin), Traffic::Payload)?;
 
     engine.pump(10, &mut FixedEntropy, true)?;
     check(engine.dv_virtual_packet_where(|_| true).is_none())?;
@@ -282,7 +308,7 @@ fn check_direct_queue_precedence(extra_peers: u8) -> Result<(), Error> {
             origin: 0,
         }
         .encode();
-        engine.enqueue(None, target, &challenge, None, Traffic::Control)?;
+        engine.enqueue(target, &challenge, None, Traffic::Control)?;
         check(engine.pump(0, &mut FixedEntropy, false)? == WorkStatus::Ready)
     };
     send(&mut engine, peer)?;

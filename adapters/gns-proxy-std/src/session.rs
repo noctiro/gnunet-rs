@@ -8,7 +8,7 @@ use crate::{
     types::{SessionContext, SessionInput},
     vpn, wire,
 };
-use gnunet_gns_host::tld;
+use gnunet_gns_api_host::lookup;
 use gnunet_resolver_broker::{Completion, Family, Reply};
 use gnunet_types::Error as Fault;
 use std::{cell::RefCell, future::Future, io, net::SocketAddr, pin::Pin, rc::Rc, sync::Arc};
@@ -20,7 +20,7 @@ pub struct Report {
     /// Actual original session error, if its protocol workflow failed.
     pub error: Option<Error>,
     /// Original GNS/IDENTITY physical-retirement/cancellation facts.
-    pub lookup: Option<tld::Diagnostics>,
+    pub lookup: Option<lookup::Diagnostics>,
     /// Actual GNS source loss cause, independent of final close metadata.
     pub gns_loss: Option<gnunet_gns_client_host::LossCause>,
     /// Actual IDENTITY source loss cause, independent of final close metadata.
@@ -210,27 +210,29 @@ impl http::Connector for Connector {
     }
 }
 fn lookup_progress<'g, 'id>(
-    progress: tld::Progress<'g, 'id>,
+    progress: lookup::Progress<'g, 'id>,
     report: &mut Report,
-) -> Option<tld::Outcome<'g, 'id>> {
+) -> Option<lookup::Outcome<'g, 'id>> {
     match progress {
-        tld::Progress::Finished(outcome) => return Some(outcome),
-        tld::Progress::Gns(gnunet_gns_client_host::Progress::Lost { cause, .. }) => {
+        lookup::Progress::Finished(outcome) => return Some(outcome),
+        lookup::Progress::Gns(gnunet_gns_client_host::Progress::Lost { cause, .. }) => {
             if report.gns_loss.is_none() {
                 report.gns_loss = Some(cause)
             } else {
                 report.omitted_lookup_errors = report.omitted_lookup_errors.saturating_add(1)
             }
         }
-        tld::Progress::Identity(gnunet_identity_client_host::Progress::Lost { cause, .. }) => {
+        lookup::Progress::Identity(gnunet_identity_client_host::Progress::Lost {
+            cause, ..
+        }) => {
             if report.identity_loss.is_none() {
                 report.identity_loss = Some(cause)
             } else {
                 report.omitted_lookup_errors = report.omitted_lookup_errors.saturating_add(1)
             }
         }
-        tld::Progress::Gns(gnunet_gns_client_host::Progress::ConnectRetry { error, .. })
-        | tld::Progress::Identity(gnunet_identity_client_host::Progress::ConnectRetry {
+        lookup::Progress::Gns(gnunet_gns_client_host::Progress::ConnectRetry { error, .. })
+        | lookup::Progress::Identity(gnunet_identity_client_host::Progress::ConnectRetry {
             error,
             ..
         }) => {
@@ -240,8 +242,8 @@ fn lookup_progress<'g, 'id>(
                 report.omitted_lookup_errors = report.omitted_lookup_errors.saturating_add(1)
             }
         }
-        tld::Progress::Gns(gnunet_gns_client_host::Progress::Unavailable(error))
-        | tld::Progress::Identity(gnunet_identity_client_host::Progress::Unavailable(error)) => {
+        lookup::Progress::Gns(gnunet_gns_client_host::Progress::Unavailable(error))
+        | lookup::Progress::Identity(gnunet_identity_client_host::Progress::Unavailable(error)) => {
             if report.lookup_ports_error.is_none() {
                 report.lookup_ports_error = Some(error)
             } else {
@@ -326,21 +328,20 @@ async fn resolve(
     budget.check()?;
     let mut domain = gnunet_gns_client_host::Instance::new();
     let identity = gnunet_identity_client_host::Instance::new();
-    let mut lookup = tld::Lookup::new(
+    let mut lookup = lookup::Lookup::new(
         &mut domain,
         &identity,
-        tld::Sources {
+        lookup::Sources {
             gns: ports.sources.gns.duplicate().map_err(Error::Connect)?,
             identity: ports.sources.identity.duplicate().map_err(Error::Connect)?,
         },
         &ports.configuration,
-        tld::Request {
-            name: name.as_bytes(),
-            record_type: gnunet_gns_client_host::RecordType::new(0),
-            options: gnunet_gns_client_host::LocalOptions::DEFAULT,
-            recursion_depth: 128,
-        },
-        tld::Bounds::bounded(budget.until(), budget.hard()),
+        lookup::Request::new(
+            name.as_bytes(),
+            gnunet_gns_client_host::RecordType::new(0),
+            gnunet_gns_client_host::LocalOptions::DEFAULT,
+        ),
+        lookup::Bounds::Bounded(budget.bounds()),
         ports.limits.lookup,
     )
     .map_err(Error::Gns)?;
@@ -353,7 +354,7 @@ async fn resolve(
                 return Err(Error::Gns(cause));
             }
             Err(error) => {
-                report.lookup = lookup.cancel().map(tld::Report::into_diagnostics);
+                report.lookup = lookup.cancel().map(lookup::Report::into_diagnostics);
                 return Err(error);
             }
         };
@@ -361,13 +362,13 @@ async fn resolve(
             continue;
         };
         return match outcome {
-            tld::Outcome::Answer {
+            lookup::Outcome::Answer {
                 answer,
                 report: closed,
             } => {
                 report.was_gns = true;
                 report.lookup = Some(closed.into_diagnostics());
-                let records = answer.result()?.records();
+                let records = answer.records();
                 let plan = Plan::gns(
                     name,
                     port,
@@ -379,7 +380,7 @@ async fn resolve(
                 drop(answer);
                 Ok(plan)
             }
-            tld::Outcome::NotGns { report: closed } => {
+            lookup::Outcome::NotGns { report: closed } => {
                 report.was_not_gns = true;
                 report.lookup = Some(closed.into_diagnostics());
                 let mut plan = Plan::dns(name, port)?;
@@ -527,8 +528,8 @@ pub(crate) async fn run(input: SessionInput) -> Report {
             Box::new(browser.take().ok_or(Fault::Closed)?)
         };
         let view = http::View {
-            browser_host: connection.plan.browser_host.clone(),
-            upstream_host: connection.plan.upstream_host.clone(),
+            browser_host: &connection.plan.browser_host,
+            upstream_host: &connection.plan.upstream_host,
             port: connection.plan.port,
             tls: connection.plan.tls,
         };
@@ -536,7 +537,7 @@ pub(crate) async fn run(input: SessionInput) -> Report {
             // Keep Hyper's connection state out of sessions still negotiating SOCKS.
             .wait(Box::pin(http::serve(
                 io,
-                connection,
+                connection.clone(),
                 view,
                 ports.limits.http,
                 budget.clone(),

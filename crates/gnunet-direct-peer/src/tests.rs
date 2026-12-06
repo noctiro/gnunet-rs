@@ -1,7 +1,7 @@
 use super::*;
 use core::num::{NonZeroU16, NonZeroU64};
 use gnunet_core::{session::Identity, wire::WordOrder};
-use gnunet_crypto::{fingerprint::Buffer, hash512};
+use gnunet_hash::{fingerprint::Buffer, hash512};
 use gnunet_transport::{PeerId, direct_discovery as discovery, dv, p2p::Fragment};
 use gnunet_types::RelativeTime;
 

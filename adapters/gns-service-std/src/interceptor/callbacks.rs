@@ -1,11 +1,8 @@
 //! Original DNS callbacks and their independently retiring GNS queries.
 
 use super::{Decision, Route, dns, packet};
-use crate::{
-    Bounds, QueryId,
-    slot_fifo::{Fifo, Links},
-};
-use gnunet_resources::{PackedSlot, PackedSlots};
+use crate::{Bounds, QueryId};
+use gnunet_resources::{PackedSlot, PackedSlots, SlotFifo, SlotLinks};
 use gnunet_types::Error as Fault;
 use std::{collections::HashMap, mem, num::NonZeroU64};
 
@@ -101,35 +98,42 @@ pub(super) struct Row<'d, 'q> {
     pub(super) bounds: Bounds,
     pub(super) state: State<'q>,
     cancel_error: Option<Fault>,
-    lane: Option<Lane>,
-    links: Links,
+    links: SlotLinks<Lane>,
 }
 
 impl Row<'_, '_> {
-    #[expect(clippy::expect_used, reason = "work links address live callbacks")]
-    fn links(rows: &mut PackedSlots<Self>, slot: PackedSlot) -> &mut Links {
-        &mut rows.get_mut(slot).expect("live DNS callback").links
+    fn links(&mut self) -> &mut SlotLinks<Lane> {
+        &mut self.links
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) enum Lane {
+    #[default]
     Start,
     Reply,
     Blocked,
     Cleanup,
 }
 
-#[derive(Default)]
 struct Queues {
-    starts: Fifo,
-    replies: Fifo,
-    blocked: Fifo,
-    cleanup: Fifo,
+    starts: SlotFifo<Lane>,
+    replies: SlotFifo<Lane>,
+    blocked: SlotFifo<Lane>,
+    cleanup: SlotFifo<Lane>,
 }
 
 impl Queues {
-    fn lane(&mut self, lane: Lane) -> &mut Fifo {
+    fn new() -> Self {
+        Self {
+            starts: SlotFifo::new(Lane::Start),
+            replies: SlotFifo::new(Lane::Reply),
+            blocked: SlotFifo::new(Lane::Blocked),
+            cleanup: SlotFifo::new(Lane::Cleanup),
+        }
+    }
+
+    fn lane(&mut self, lane: Lane) -> &mut SlotFifo<Lane> {
         match lane {
             Lane::Start => &mut self.starts,
             Lane::Reply => &mut self.replies,
@@ -166,17 +170,13 @@ fn reclaim_index<K: Eq + std::hash::Hash, V>(index: &mut HashMap<K, V>) {
     }
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "callbacks are addressed through their original live rows or queues"
-)]
 impl<'d, 'q> Callbacks<'d, 'q> {
     pub(super) fn new(limit: usize) -> Result<Self, Fault> {
         Ok(Self {
             rows: PackedSlots::new(limit)?,
             by_request: HashMap::new(),
             by_query: HashMap::new(),
-            queues: Queues::default(),
+            queues: Queues::new(),
             live_source: 0,
         })
     }
@@ -194,7 +194,7 @@ impl<'d, 'q> Callbacks<'d, 'q> {
     }
 
     pub(super) fn has_starts(&self) -> bool {
-        self.queues.starts.len() != 0
+        !self.queues.starts.is_empty()
     }
 
     pub(super) fn insert(
@@ -212,8 +212,7 @@ impl<'d, 'q> Callbacks<'d, 'q> {
             bounds,
             state,
             cancel_error: None,
-            lane: None,
-            links: Links::default(),
+            links: SlotLinks::default(),
         });
         let previous = self.by_request.insert(token.sequence(), slot);
         debug_assert!(previous.is_none(), "the original DNS sequence is unique");
@@ -224,13 +223,21 @@ impl<'d, 'q> Callbacks<'d, 'q> {
 
     pub(super) fn request(&self, token: dns::Request<'d>) -> Option<PackedSlot> {
         let slot = *self.by_request.get(&token.sequence())?;
-        (self.get(slot).token == token).then_some(slot)
+        (self.rows.get(slot)?.token == token).then_some(slot)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the owner unlinks every live work lane before removing its row"
+    )]
     pub(super) fn get(&self, slot: PackedSlot) -> &Row<'d, 'q> {
         self.rows.get(slot).expect("live DNS callback")
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the owner unlinks every live work lane before removing its row"
+    )]
     fn get_mut(&mut self, slot: PackedSlot) -> &mut Row<'d, 'q> {
         self.rows.get_mut(slot).expect("live DNS callback")
     }
@@ -330,8 +337,10 @@ impl<'d, 'q> Callbacks<'d, 'q> {
         delivery: Delivery,
         mut cancel: impl FnMut(QueryId<'q>) -> Result<(), Fault>,
     ) {
-        for position in 0..self.rows.len() {
-            let (slot, row) = self.rows.at(position).expect("packed DNS callback");
+        let mut position = 0;
+        // Ending a callback only relinks its row; retirement removes it later.
+        while let Some((slot, row)) = self.rows.at(position) {
+            position += 1;
             if row.state.gone() {
                 continue;
             }
@@ -395,9 +404,7 @@ impl<'d, 'q> Callbacks<'d, 'q> {
     }
 
     pub(super) fn next(&mut self, lane: Lane) -> Option<PackedSlot> {
-        let slot = self.queues.lane(lane).pop(&mut self.rows, Row::links)?;
-        self.get_mut(slot).lane = None;
-        Some(slot)
+        self.queues.lane(lane).pop(&mut self.rows, Row::links)
     }
 
     pub(super) fn release_output(&mut self) {
@@ -421,7 +428,7 @@ impl<'d, 'q> Callbacks<'d, 'q> {
     }
 
     fn schedule(&mut self, slot: PackedSlot, lane: Option<Lane>) {
-        let old = mem::replace(&mut self.get_mut(slot).lane, lane);
+        let old = self.get(slot).links.owner();
         if old == lane {
             return;
         }

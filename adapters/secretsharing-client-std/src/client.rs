@@ -1,15 +1,14 @@
 use crate::{
     Bounds, Cause, Decryption, Epoch, Error, Kind, Limits, Loss, Progress, Receipt, Share, ipc,
-    types::freeze,
 };
 use gnunet_client_host::{
     EndpointSource,
     channel::{Channel, ConnectionStep},
 };
 use gnunet_service_runtime::clock::Alarm;
-use gnunet_service_runtime::framing::{Class, OwnedFrame, ReadStep};
+use gnunet_service_runtime::framing::{Class, OwnedFrame, ReadStep, ReceiveLayout, ReceiveStorage};
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::Frame;
+use gnunet_wire::official::{Frame, HEADER_LEN, message_type::SECRETSHARING_CLIENT_SECRET_READY};
 use std::{
     future::poll_fn,
     sync::Arc,
@@ -17,6 +16,9 @@ use std::{
 };
 use tokio::time::Instant;
 use zeroize::Zeroizing;
+
+const RECEIVE_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::large(SECRETSHARING_CLIENT_SECRET_READY, 0)]);
 
 /// One official operation on its own original MQ. Use inside an entered Tokio
 /// runtime. Explicit polling starts no worker, task, service, crypto or Resolver.
@@ -57,7 +59,7 @@ impl Client {
         original.check(source.clock().as_ref())?;
         let kind = match request {
             ipc::Request::Generate(generate) => {
-                if generate.peers.len() / 32 > limits.peers {
+                if generate.participants()?.len() > limits.peers {
                     return Err(Fault::Capacity.into());
                 }
                 Kind::Generate
@@ -238,10 +240,9 @@ impl Client {
                 (Kind::Decrypt, ipc::Response::DecryptDone { success, .. }) => Some(success),
                 _ => return Poll::Ready(Err(Fault::Malformed.into())),
             };
-            let storage = freeze(frame, self.limits.frame_bytes)?;
-            if !framed.release_frame() {
-                return Poll::Ready(Err(Fault::Conflict.into()));
-            }
+            let storage = framed
+                .try_take_frame(self.limits.frame_bytes)?
+                .ok_or(Fault::NotReady)?;
             // Original hard/canonical bounds also fence parsing/allocation; a
             // fully shaped late frame cannot renew authority to deliver a result.
             if self.expired(cx) {
@@ -252,7 +253,10 @@ impl Client {
             self.physical_close();
             return Poll::Ready(Ok(match success {
                 None => Progress::Generated {
-                    share: Share { storage, offset: 4 },
+                    share: Share {
+                        storage,
+                        offset: HEADER_LEN,
+                    },
                     receipt,
                 },
                 Some(success) => Progress::Decrypted {
@@ -303,7 +307,10 @@ impl Client {
         }
         self.check()?;
         if self.epoch.is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, RECEIVE_STORAGE)
+            {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
                 Poll::Ready(Ok(ConnectionStep::Unavailable(error))) => {

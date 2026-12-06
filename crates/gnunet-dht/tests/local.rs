@@ -1,19 +1,17 @@
 //! Original local operations and real BLOCK/cache boundaries.
-#![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify fallible protocol transitions"
-)]
 use gnunet_block::{
     bloom::NativeEndian,
     plugins::{Context, Plugin, Work},
 };
-use gnunet_crypto::EddsaPrivateKey;
-use gnunet_dht::service::{BuiltinBlocks, Instance, Limits, LocalOwner, Output};
-use gnunet_types::Error;
+use gnunet_dht::service::{BuiltinBlocks, Destination, Instance, Limits, LocalOwner, Output};
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_types::{Error, Rejected};
 use gnunet_wire::official::{
     AbsoluteTime, FrameParts,
-    dht::ipc::{self, Get, Hashes, Known, Monitor, Put, RequestId},
+    dht::{
+        RouteOptions,
+        ipc::{self, Get, Hashes, Known, Monitor, Put, RequestId},
+    },
 };
 
 fn wire_bytes(frame: FrameParts<'_>) -> Result<Vec<u8>, Error> {
@@ -46,9 +44,18 @@ fn blocks<'a>(hello: &'a mut [u8]) -> BuiltinBlocks<'static, 'a> {
     }
 }
 fn get(key: &[u8; 64], id: u8, kind: u32) -> Result<Vec<u8>, Error> {
+    get_with_options(key, id, kind, RouteOptions::NONE)
+}
+
+fn get_with_options(
+    key: &[u8; 64],
+    id: u8,
+    kind: u32,
+    options: RouteOptions,
+) -> Result<Vec<u8>, Error> {
     let mut out = vec![0; 88];
     Get {
-        options: 0,
+        options: u32::from(options.bits()),
         replication: 1,
         block_type: kind,
         key,
@@ -86,7 +93,7 @@ fn known_duplicate_hashes_use_one_original_seen_slot() -> Result<(), Error> {
     let mut scratch = [];
     let mut b = blocks(&mut scratch);
     owner.ingest(c, &get(&key, 1, 8)?, 0, &mut b)?;
-    let hash = gnunet_crypto::hash512(b"known");
+    let hash = gnunet_hash::hash512(b"known");
     let mut hashes = [0; 128];
     hashes[..64].copy_from_slice(&hash);
     hashes[64..].copy_from_slice(&hash);
@@ -131,6 +138,80 @@ fn local_put_without_get_does_not_invent_a_get_result_event() -> Result<(), Erro
     assert!(owner.take_output().is_none());
     Ok(())
 }
+
+#[test]
+fn cached_get_queues_its_monitor_before_the_reply_or_neither() -> Result<(), Error> {
+    let key = [0x5a; 64];
+    let value = b"cached";
+    let request = get(&key, 9, 8)?;
+    let mut registration = [0; ipc::MONITOR_LEN];
+    Monitor {
+        block_type: 8,
+        get: 1,
+        get_response: 0,
+        put: 0,
+        key: Some(&key),
+    }
+    .encode(false, &mut registration)?;
+    let mut notice = [0; 88];
+    ipc::MonitorGet {
+        block_type: 8,
+        options: 0,
+        hop_count: 0,
+        replication: 1,
+        key: &key,
+    }
+    .encode(&mut notice)?;
+    let batch_bytes = notice.len() + ipc::RESULT_FIXED_LEN + value.len();
+    let mut hello = [0; 4];
+    ipc::encode_hello(None, true, &mut hello)?;
+
+    // One queued HELLO reply exhausts either the frame budget or the byte budget.
+    for (output_frames, output_bytes) in [(2, batch_bytes + hello.len()), (3, batch_bytes)] {
+        let mut instance = Instance::new();
+        let mut owner = LocalOwner::new(
+            &mut instance,
+            Limits {
+                output_frames,
+                output_bytes,
+                ..Limits::default()
+            },
+        )?;
+        let client = owner.connect()?;
+        let mut scratch = [];
+        let mut blocks = blocks(&mut scratch);
+        owner.ingest(client, &put(&key, value, 100, 8)?, 0, &mut blocks)?;
+        owner.ingest(client, &registration, 0, &mut blocks)?;
+        owner.ingest(client, &hello, 0, &mut blocks)?;
+        let before = owner.snapshot();
+        assert_eq!(
+            owner.ingest(client, &request, 0, &mut blocks),
+            Err(Error::Capacity)
+        );
+        assert_eq!(owner.snapshot(), before);
+        let pending = owner.take_output().ok_or(Error::NotFound)?;
+        assert_eq!(
+            ipc::Request::decode(pending.contiguous().ok_or(Error::NotFound)?)?,
+            ipc::Request::HelloUrl(None)
+        );
+        assert!(owner.take_output().is_none());
+
+        owner.ingest(client, &request, 0, &mut blocks)?;
+        assert_eq!(owner.snapshot().output_bytes, batch_bytes);
+        let observed = owner.take_output().ok_or(Error::NotFound)?;
+        assert!(observed.clients().eq([client]));
+        assert_eq!(observed.contiguous(), Some(notice.as_slice()));
+        let result = owner.take_output().ok_or(Error::NotFound)?;
+        assert!(result.clients().eq([client]));
+        let bytes = result_bytes(&result)?;
+        let reply = ipc::ResultMessage::decode(&bytes)?;
+        assert_eq!(reply.id, RequestId([9; 8]));
+        assert_eq!(reply.payload, value);
+        assert!(owner.take_output().is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn expired_intrinsic_block_is_filtered_without_rejecting_new_query() -> Result<(), Error> {
     let key = EddsaPrivateKey::from_seed([9; 32]);
@@ -191,7 +272,7 @@ fn stop_and_known_are_confined_to_original_client_and_key() -> Result<(), Error>
     let mut b = blocks(&mut scratch);
     o.ingest(a, &get(&key, 1, 8)?, 0, &mut b)?;
     o.ingest(c, &get(&key, 1, 8)?, 0, &mut b)?;
-    let h = gnunet_crypto::hash512(b"first");
+    let h = gnunet_hash::hash512(b"first");
     let known = Known {
         key: &key,
         id: RequestId([1; 8]),
@@ -446,7 +527,7 @@ fn concrete_last_and_any_query_have_different_lifetimes() -> Result<(), Error> {
     let mut scratch = [];
     let mut b = blocks(&mut scratch);
     b.context = Context::new(&[Plugin::Fs, Plugin::Test], NativeEndian::native());
-    let key = gnunet_crypto::hash512(b"fs");
+    let key = gnunet_hash::hash512(b"fs");
     o.ingest(c, &put(&key, b"fs", 100, 1)?, 0, &mut b)?;
     o.ingest(c, &put(&key, b"test", 100, 8)?, 0, &mut b)?;
     o.ingest(c, &get(&key, 1, 0)?, 0, &mut b)?;
@@ -466,31 +547,63 @@ fn concrete_last_and_any_query_have_different_lifetimes() -> Result<(), Error> {
     Ok(())
 }
 #[test]
-fn approximate_lookup_considers_four_nearest_keys() -> Result<(), Error> {
-    use gnunet_wire::official::dht::ipc::ResultMessage;
-    let mut i = Instance::new();
-    let mut o = LocalOwner::new(&mut i, Limits::default())?;
-    let c = o.connect()?;
+fn approximate_client_get_only_uses_exact_local_blocks() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut owner = LocalOwner::new(&mut instance, Limits::default())?;
+    let client = owner.connect()?;
+    let publisher = owner.connect()?;
     let mut scratch = [];
-    let mut b = blocks(&mut scratch);
-    for n in 1..=6 {
-        let mut key = [0; 64];
-        key[63] = n;
-        o.ingest(c, &put(&key, &[n], 100, 8)?, 0, &mut b)?;
-    }
-    let zero = [0; 64];
-    let mut wire = get(&zero, 1, 8)?;
-    wire[7] = 4;
-    o.ingest(c, &wire, 0, &mut b)?;
-    let mut values = Vec::new();
-    while let Some(f) = o.take_output() {
-        let wire = result_bytes(&f)?;
-        let r = ResultMessage::decode(&wire)?;
-        assert_eq!(r.key, &zero);
-        values.push(r.payload[0]);
-    }
-    values.sort_unstable();
-    assert_eq!(values, vec![1, 2, 3, 4]);
+    let mut registry = blocks(&mut scratch);
+    let key = [0; 64];
+    let mut nearby = key;
+    nearby[63] = 1;
+    owner.ingest(
+        publisher,
+        &put(&nearby, b"cached nearby", 100, 8)?,
+        0,
+        &mut registry,
+    )?;
+    let options = RouteOptions::FIND_APPROXIMATE;
+    owner.ingest(
+        client,
+        &get_with_options(&key, 1, 8, options)?,
+        0,
+        &mut registry,
+    )?;
+    assert!(owner.take_output().is_none());
+    assert_eq!(owner.snapshot().queries, 1);
+
+    owner.ingest(
+        publisher,
+        &put(&nearby, b"new nearby", 100, 8)?,
+        1,
+        &mut registry,
+    )?;
+    assert!(owner.take_output().is_none());
+    owner.ingest(publisher, &put(&key, b"exact", 100, 8)?, 1, &mut registry)?;
+    let output = owner.take_output().ok_or(Error::NotFound)?;
+    let wire = result_bytes(&output)?;
+    let result = ipc::ResultMessage::decode(&wire)?;
+    assert_eq!(
+        (result.key, result.id, result.payload),
+        (&key, RequestId([1; 8]), b"exact".as_slice())
+    );
+    assert!(owner.take_output().is_none());
+
+    owner.ingest(
+        client,
+        &get_with_options(&key, 2, 8, options)?,
+        2,
+        &mut registry,
+    )?;
+    let output = owner.take_output().ok_or(Error::NotFound)?;
+    let wire = result_bytes(&output)?;
+    let result = ipc::ResultMessage::decode(&wire)?;
+    assert_eq!(
+        (result.key, result.id, result.payload),
+        (&key, RequestId([2; 8]), b"exact".as_slice())
+    );
+    assert!(owner.take_output().is_none());
     Ok(())
 }
 #[test]
@@ -688,54 +801,6 @@ fn local_put_cannot_invent_a_truncated_route_predecessor() -> Result<(), Error> 
     let before = o.snapshot();
     assert_eq!(o.ingest(c, &frame, 0, &mut b), Err(Error::Unsupported));
     assert_eq!(o.snapshot(), before);
-    Ok(())
-}
-
-#[test]
-fn approximate_filtering_does_not_expand_the_original_nearest_key_set() -> Result<(), Error> {
-    use gnunet_block::ReplyEvaluation;
-    use gnunet_dht::service::{Blocks, ValidatedReply, Validity};
-    struct Filter<'a>(BuiltinBlocks<'static, 'a>);
-    impl Blocks for Filter<'_> {
-        fn type_capability(&self, kind: u32) -> Result<gnunet_dht::service::TypeCapability, Error> {
-            Blocks::type_capability(&self.0, kind)
-        }
-
-        fn query(&mut self, k: u32, q: &[u8; 64], x: &[u8]) -> Result<(), Error> {
-            self.0.query(k, q, x)
-        }
-        fn validate(&mut self, k: u32, q: &[u8; 64], p: &[u8], t: u64) -> Result<Validity, Error> {
-            self.0.validate(k, q, p, t)
-        }
-        fn reply(
-            &mut self,
-            r: u32,
-            candidate: ValidatedReply<'_>,
-        ) -> Result<ReplyEvaluation, Error> {
-            let p = candidate.input().block();
-            let actual = self.0.reply(r, candidate)?;
-            Ok(if p[0] <= 4 {
-                ReplyEvaluation::Irrelevant
-            } else {
-                actual
-            })
-        }
-    }
-    let mut i = Instance::new();
-    let mut o = LocalOwner::new(&mut i, Limits::default())?;
-    let c = o.connect()?;
-    let mut scratch = [];
-    let mut b = Filter(blocks(&mut scratch));
-    for n in 1..=6 {
-        let mut key = [0; 64];
-        key[63] = n;
-        o.ingest(c, &put(&key, &[n], 100, 8)?, 0, &mut b)?;
-    }
-    let mut frame = get(&[0; 64], 1, 8)?;
-    frame[7] = 4;
-    o.ingest(c, &frame, 0, &mut b)?;
-    assert!(o.take_output().is_none());
-    assert_eq!(o.snapshot().queries, 1);
     Ok(())
 }
 
@@ -991,6 +1056,35 @@ fn put_replies_and_monitor_notice_share_one_block_and_cancel_independently() -> 
     assert_eq!(Some(wire.slices()[1].as_ptr()), allocation);
     assert_eq!(wire_bytes(wire)?, expected_notice);
     assert!(deliveries.next().is_none());
+    drop(deliveries);
+
+    let (destination, body) = output.into_parts();
+    let Destination::Block(mut recipients) = destination else {
+        return Err(Error::InvalidInput);
+    };
+    recipients.advance();
+    recipients.advance();
+    let prefix_address = recipients.front().ok_or(Error::NotFound)?.prefix().as_ptr();
+    let refused = recipients.try_admit_prefix(|prefix, remaining| {
+        assert!(remaining.is_empty());
+        assert_eq!(prefix.as_ptr(), prefix_address);
+        Err(Rejected {
+            reason: Error::WouldBlock,
+            value: prefix,
+        })
+    });
+    assert_eq!(refused, Some(Err(Error::WouldBlock)));
+    assert_eq!(recipients.front().ok_or(Error::NotFound)?.client(), both);
+    recipients
+        .try_admit_prefix(|prefix, _| {
+            assert_eq!(prefix.as_ptr(), prefix_address);
+            let (expected_prefix, expected_body) = expected_notice.split_at(prefix.len());
+            assert_eq!(prefix.bytes(), expected_prefix);
+            assert_eq!(body.bytes(), expected_body);
+            Ok(())
+        })
+        .ok_or(Error::NotFound)??;
+    assert!(recipients.is_empty());
     assert!(owner.take_output().is_none());
 
     let second = [0x42; 4096];
@@ -1011,5 +1105,68 @@ fn put_replies_and_monitor_notice_share_one_block_and_cancel_independently() -> 
     let bytes = result_bytes(&output)?;
     assert_eq!(ipc::ResultMessage::decode(&bytes)?.payload, second);
     assert!(owner.take_output().is_none());
+    Ok(())
+}
+
+#[cfg(feature = "shared-frame")]
+#[test]
+fn split_monitor_fanout_keeps_the_original_prefix_through_retry() -> Result<(), Error> {
+    let key = [0x29; 64];
+    let payload = [0x41; 4096];
+    let mut instance = Instance::new();
+    let mut owner = LocalOwner::new(&mut instance, Limits::default())?;
+    let publisher = owner.connect()?;
+    let query = owner.connect()?;
+    let monitor_clients = [owner.connect()?, owner.connect()?];
+    let mut scratch = [];
+    let mut blocks = blocks(&mut scratch);
+    owner.ingest(query, &get(&key, 1, 8)?, 0, &mut blocks)?;
+    let mut start = [0; ipc::CONTROL_FIXED_LEN];
+    Monitor {
+        block_type: 8,
+        get: 0,
+        get_response: 0,
+        put: 1,
+        key: Some(&key),
+    }
+    .encode(false, &mut start)?;
+    for monitor in monitor_clients {
+        owner.ingest(monitor, &start, 0, &mut blocks)?;
+    }
+    owner.ingest(publisher, &put(&key, &payload, 100, 8)?, 0, &mut blocks)?;
+    let output = owner.take_output().ok_or(Error::NotFound)?;
+    assert!(
+        output
+            .clients()
+            .eq([query, monitor_clients[0], monitor_clients[1]])
+    );
+    let (destination, body) = output.into_parts();
+    let Destination::Block(mut recipients) = destination else {
+        return Err(Error::InvalidInput);
+    };
+    assert_eq!(recipients.try_admit_prefix(|_, _| Ok(())), Some(Ok(())));
+    let prefix = recipients.front().ok_or(Error::NotFound)?.prefix().as_ptr();
+    let first = recipients.try_share_monitor_prefix()?.clone();
+    assert_eq!(first.bytes().as_ptr(), prefix);
+    assert!(first.ptr_eq(recipients.try_share_monitor_prefix()?));
+    assert_eq!(
+        recipients.front().ok_or(Error::NotFound)?.client(),
+        monitor_clients[0]
+    );
+    recipients.advance();
+    assert!(recipients.try_admit_prefix(|_, _| Ok(())).is_none());
+    assert_eq!(
+        recipients.front().ok_or(Error::NotFound)?.client(),
+        monitor_clients[1]
+    );
+    let second = recipients.try_share_monitor_prefix()?.clone();
+    assert!(first.ptr_eq(&second));
+    recipients.advance();
+    assert!(recipients.is_empty());
+
+    let wire = wire_bytes(FrameParts::new(second.bytes(), body.bytes())?)?;
+    let notice = ipc::MonitorPut::decode(&wire)?;
+    assert_eq!(notice.key, &key);
+    assert_eq!(notice.payload, payload);
     Ok(())
 }

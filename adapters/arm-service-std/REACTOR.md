@@ -26,7 +26,9 @@ listeners, native child registry, `State`, LIST scratch and `LaunchContext`.
 borrow preserves native processes, bootstrap/control state, partial frames,
 leased effects, pending exits and restart timers.
 
-Owner identity and the immutable service registry are checked when reborrowing.
+The state holds the immutable service registry and control admission policy.
+Initial attachment checks the service mapping against the formal owner.
+Reborrowing checks the original owner identity independently of slot reuse.
 A foreign live child is refused before consuming a wait. An unexpected completed
 receipt is returned through `Error::ForeignCompletion`; it is never acknowledged
 as a configured service's successful reap. Final callers explicitly drain the

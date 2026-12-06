@@ -3,10 +3,6 @@
 use super::*;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert the rejection, replay and deletion behavior across a selected root"
-)]
 fn rejected_original_releases_its_slot_and_keeps_authenticated_ancestry() -> Result<(), Error> {
     const MAXIMUM: usize = 8192;
     let limits = Limits {

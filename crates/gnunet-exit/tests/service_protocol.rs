@@ -1,10 +1,6 @@
 //! One pure service-selection model. Attachment, whole TUN writes and ACK calls
 //! are explicit model premises, not native device/channel qualification claims.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "One focused pure model checks same-hash TCP/UDP target selection, ambiguous duplicates and immutable original tuples"
-)]
 use gnunet_exit::{
     Address, AfProfile, PeerProfiles,
     engine::{Config, Effect, Engine, Limits, Service, Target},
@@ -12,7 +8,7 @@ use gnunet_exit::{
     policy::{Endpoint, Policy, Prefix, Protocol},
 };
 use gnunet_types::{Error, MonoInstant};
-use gnunet_vpn::packet::Packet;
+use gnunet_wire::ip::Packet;
 use gnunet_wire::official::vpn::PeerMessage;
 struct ModelEntropy(u8);
 impl Entropy for ModelEntropy {

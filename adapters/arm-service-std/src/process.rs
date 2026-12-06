@@ -83,6 +83,7 @@ pub(crate) type ControlEvent = std::convert::Infallible;
 #[cfg(windows)]
 pub(crate) enum ControlEvent {
     Ready,
+    ReadinessUnreported,
     RetirementRequested,
 }
 

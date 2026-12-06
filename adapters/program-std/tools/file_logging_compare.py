@@ -6,7 +6,10 @@ compiler-dependent __FILE__ field is projected after exact profile validation.
 import argparse,json,os,re,shutil,subprocess,time
 from pathlib import Path
 from _common import sha,require_disjoint_output
-from normal_reference import load,compile_probe
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/reference"))
+from arm_reference import load_with_builder_identity as load, compile_diagnostic_probe as compile_probe
 from logging_compare import date_boundary
 BASE=Path(__file__).resolve().parents[1]
 def save(p,v):p.write_text(json.dumps(v,indent=2)+'\n')

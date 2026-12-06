@@ -2,11 +2,15 @@
 """Reproduce current Root canonical accept from exact production source bodies."""
 import argparse,hashlib,importlib.util,json,os,re,shutil,subprocess,sys,time
 from pathlib import Path
+
 sys.dont_write_bytecode=True
 PACKAGE=Path(__file__).resolve().parent
 TOOLS=PACKAGE.parents[1]
-sys.path.insert(0,str(TOOLS))
-from rust_toolchain import rust_channel
+sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
+import arm_reference
+from rust_build.artifacts import ARTIFACTS_SOURCE
+from rust_build.lints import LINTS_SOURCE, workspace_lints
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 PROBE=Path('tools/reference/accepted-stream/probe')
 PROBE_NAME='canonical-accept-probe'
 TOOL_TESTS={'test_audit_traversal_unknown_role_and_missing_registry_rejected','test_audited_source_content_change_is_rejected','test_canonical_option_mismatch_and_impure_wrapper_rejected','test_dependency_contract_preserves_all_semantic_fields','test_docs_require_all_four_and_three_compile_fail_controls','test_exact_observation_sets_reject_duplicate_and_empty_rows','test_file_addition_and_deletion_change_discovered_snapshot','test_missing_or_changed_full_root_lints_are_visible','test_native_dependency_role_rejects_foreign_path','test_output_overlap_blocks_source_and_ancestor','test_payload_actor_and_original_fd_evidence_are_required','test_probe_is_the_only_permitted_lock_change','test_runtime_missing_duplicate_and_required_new_case_rejected'}
@@ -33,13 +37,6 @@ def audit_inputs(audit,metadata,source,sysroot):
   if not p.is_relative_to(base.resolve())or sha(p)!=row['sha256']:raise ValueError('reviewed std/mio/socket2/native source changed')
   paths.add(p)
  return paths
-def lint(text,prefix):
- result={}
- for kind in ['rust','clippy','rustdoc']:
-  found=re.search(r'(?ms)^\['+re.escape(prefix+kind)+r'\]\s*\n(.*?)(?=^\[|\Z)',text)
-  if not found:raise ValueError('missing full lint '+kind)
-  result[kind]='\n'.join(line.strip()for line in found[1].splitlines()if line.strip()and not line.strip().startswith('#'))
- return result
 def contract(package,root):
  fields=['name','req','source','kind','rename','optional','uses_default_features','target','path'];rows=[];root=Path(root).resolve()
  for row in package['dependencies']:
@@ -101,15 +98,14 @@ def main():
   if done.returncode:raise RuntimeError(label+' failed; see '+str(out/(label+'.stderr')))
   return done.stdout.decode(errors='replace')
  try:
-  sys.path.insert(0,str(repo/'adapters/arm-std/tools'));import reference as ref
-  verified,normal_inputs=ref.load(reference,source,repo);assert verified==normal
+  verified,normal_inputs=arm_reference.load(reference,source,repo);assert verified==normal
   metadata=json.loads(run('root-metadata',cargo+['metadata','--manifest-path',repo/'Cargo.toml','--offline','--locked','--format-version=1']));original_roles=local_roles(metadata,repo)
   sysroot=Path(run('toolchain-sysroot',['rustc','+'+channel,'--print','sysroot']).strip()).resolve();run('toolchain-version',['rustc','+'+channel,'--version','--verbose'])
-  if lint((repo/'Cargo.toml').read_text(),'workspace.lints.')!=lint((PACKAGE/'lint-policy.toml').read_text(),'workspace.lints.'):raise ValueError('full root lint contract mismatch')
+  root_lints=workspace_lints((repo/'Cargo.toml').read_text())
   def discover():
-   again,current=ref.load(reference,source,repo)
+   again,current=arm_reference.load(reference,source,repo)
    if again!=normal or current!=normal_inputs:raise ValueError('normal C commitment changed')
-   paths=files(repo)|files(PACKAGE)|{TOOLS/'rust_toolchain.py',TOOLS/'cargo_artifacts.py'}|{Path(p)for p in normal_inputs};paths|=audit_inputs(json.loads((PACKAGE/'prewrapping-source-audit.json').read_text()),metadata,source,sysroot)
+   paths=files(repo)|files(PACKAGE)|{TOOLCHAIN_SOURCE,ARTIFACTS_SOURCE,LINTS_SOURCE}|{Path(p)for p in normal_inputs};paths|=audit_inputs(json.loads((PACKAGE/'prewrapping-source-audit.json').read_text()),metadata,source,sysroot)
    return snapshot(paths)
   before=discover();(out/'inputs-before.json').write_text(json.dumps(before,indent=2)+'\n')
   run('tool-boundaries',[sys.executable,'-B',PACKAGE/'test_tools.py','-v']);control_output=(out/'tool-boundaries.stderr').read_text();names=re.findall(r'^(test_\S+) \(__main__\.Guards\) \.\.\. ok$',control_output,re.M)
@@ -120,7 +116,6 @@ def main():
   probe=generated/PROBE
   run('add-probe-member',cargo+['init','--offline','--bin','--vcs','none','--name',PROBE_NAME,probe],cwd=generated)
   (probe/'Cargo.toml').write_bytes((PACKAGE/'probe/Cargo.toml.in').read_bytes())
-  root_text=(generated/'Cargo.toml').read_text()
   run('extend-lock',cargo+['metadata','--manifest-path',generated/'Cargo.toml','--offline','--format-version=1'],cwd=generated)
   check_probe_lock((repo/'Cargo.lock').read_text(),(generated/'Cargo.lock').read_text())
   isolated=json.loads(run('generated-metadata',cargo+['metadata','--manifest-path',generated/'Cargo.toml','--offline','--locked','--format-version=1'],cwd=generated));generated_roles=local_roles(isolated,generated)
@@ -131,7 +126,7 @@ def main():
    if generated_roles[name]!=original_roles[name]or contract(old,repo)!=contract(new,generated):raise ValueError('actual local dependency contract/type role changed: '+name)
   registry=lambda m:{(p['name'],p['version'],p['source'])for p in m['packages']if p['source']is not None}
   if registry(isolated)!=registry(metadata):raise ValueError('new/missing unreviewed registry package')
-  if lint(root_text,'workspace.lints.')!=lint((repo/'Cargo.toml').read_text(),'workspace.lints.'):raise ValueError('generated root lint policy changed')
+  if workspace_lints((generated/'Cargo.toml').read_text())!=root_lints:raise ValueError('generated root lint policy changed')
   allowed={'Cargo.toml','Cargo.lock',(PROBE/'Cargo.toml').as_posix()};actual={str(p.relative_to(generated)):sha(p)for p in files(generated)}
   if {k:v for k,v in actual.items()if k not in allowed}!={k:v for k,v in relative_original.items()if k not in allowed}:raise ValueError('production source copied/generated differently')
   generated_before=snapshot(files(generated));fmt=['-p','gnunet-native','-p','gnunet-service-runtime','-p','gnunet-ipc-unix','-p','gnunet-resolver-broker','-p','canonical-accept-probe'];run('format',cargo+['fmt','--manifest-path',generated/'Cargo.toml',*fmt,'--check'],cwd=generated)
@@ -143,8 +138,9 @@ def main():
    text=run('tests-'+name,cargo+['test','--manifest-path',generated/'Cargo.toml','--offline','--locked','-p',group['package'],*group['targets'],'-j','2','--','--test-threads=2'],cwd=generated);runtime_groups[name]=tests(text,expected)[0]
   for name,group in reviewed['docs'].items():
    text=run('docs-'+name,cargo+['test','--manifest-path',generated/'Cargo.toml','--offline','--locked','-p',group['package'],'--doc','-j','2'],cwd=generated);doc_groups[name]=docs(text,group['count'],group['compile_fail'])
-  run('clippy',cargo+['clippy','--manifest-path',generated/'Cargo.toml','--offline','--locked',*fmt,'--all-targets','-j','2','--','-D','warnings'],cwd=generated)
-  run('rustdoc',cargo+['doc','--manifest-path',generated/'Cargo.toml','--offline','--locked',*fmt,'--no-deps','-j','2'],{'RUSTDOCFLAGS':'-D warnings'},cwd=generated)
+  ipc_server=['--features','gnunet-ipc-unix/server']
+  run('clippy',cargo+['clippy','--manifest-path',generated/'Cargo.toml','--offline','--locked',*fmt,*ipc_server,'--all-targets','-j','2','--','-D','warnings'],cwd=generated)
+  run('rustdoc',cargo+['doc','--manifest-path',generated/'Cargo.toml','--offline','--locked',*fmt,*ipc_server,'--no-deps','-j','2'],{'RUSTDOCFLAGS':'-D warnings'},cwd=generated)
   run('actual-native-compare',[sys.executable,'-B',PACKAGE/'observe.py','--repository',repo,'--source',source,'--reference',reference,'--workspace',generated,'--output',out/'observed','--toolchain',channel])
   observed=json.loads((out/'observed/result.json').read_text())
   if observed['status']!='passed-canonical-and-raw-observation'or observed['normal_C_count']!=24 or observed['Rust_count']!=18 or len(observed['differences'])!=8 or any(r['accept_mode']=='canonical'for r in observed['differences']):raise ValueError('actual42 observations incomplete')

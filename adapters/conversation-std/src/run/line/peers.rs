@@ -82,12 +82,12 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
         let Some(index) = self.calls.iter().position(Option::is_none) else {
             return self.reject_unbound(channel, Fault::Capacity);
         };
-        let lease = match self.registry.call() {
+        let lease = match self.quota.try_acquire() {
             Ok(lease) => lease,
-            Err(Error::Protocol(Fault::Capacity)) => {
+            Err(Fault::Capacity) => {
                 return self.reject_unbound(channel, Fault::Capacity);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         let now = self.now()?;
         let current = self.selected()?;

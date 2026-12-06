@@ -25,6 +25,10 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
+    pub(crate) const fn bitmap_bytes(length: usize) -> usize {
+        length.div_ceil(BITS)
+    }
+
     pub(crate) fn new(length: usize, prefix: usize) -> Result<Self, Error> {
         if prefix > length {
             return Err(Error::InvalidInput);
@@ -46,7 +50,7 @@ impl Coverage {
             return Ok(None);
         }
 
-        let bytes = self.length.div_ceil(BITS);
+        let bytes = Self::bitmap_bytes(self.length);
         let mut bits = Vec::new();
         bits.try_reserve_exact(bytes).map_err(|_| Error::Capacity)?;
         bits.resize(self.settled / BITS, u8::MAX);

@@ -99,10 +99,6 @@ fn read_original(range: ArchiveOriginalRange, output: &mut [u8]) -> Result<(), E
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert exact graph identity, cold byte custody and independent room order"
-)]
 fn detached_page_indexes_borrowed_rows_and_validates_its_identity() -> Result<(), Error> {
     let mut instance = Instance::new();
     let (core, room) = fixture(&mut instance)?;
@@ -143,10 +139,6 @@ fn detached_page_indexes_borrowed_rows_and_validates_its_identity() -> Result<()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert corruption refusal and cleanup of attempted detached bytes"
-)]
 fn detached_page_refuses_duplicate_orders_and_changed_cold_originals() -> Result<(), Error> {
     let mut instance = Instance::new();
     let (core, room) = fixture(&mut instance)?;
@@ -180,10 +172,6 @@ fn detached_page_refuses_duplicate_orders_and_changed_cold_originals() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "check exact workspace and cross-page ancestry"
-)]
 fn committed_directory_follows_a_tombstone_across_pages() -> Result<(), Error> {
     let mut instance = Instance::new();
     let (mut core, room) = fixture(&mut instance)?;
@@ -237,10 +225,6 @@ fn committed_directory_follows_a_tombstone_across_pages() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert live timer work cannot leave the room"
-)]
 fn an_original_with_a_pending_deletion_stays_in_the_working_set() -> Result<(), Error> {
     let mut instance = Instance::new();
     let (mut core, room) = fixture(&mut instance)?;
@@ -256,10 +240,6 @@ fn an_original_with_a_pending_deletion_stays_in_the_working_set() -> Result<(), 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert signed detached controls survive recovery without live routing authority"
-)]
 fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
     use gnunet_identity::SecretKey;
     use gnunet_types::AbsoluteTime;
@@ -588,10 +568,6 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert signed request custody, reference binding and deletion parity"
-)]
 fn rooted_archive_preserves_signed_request_target_and_deletion() -> Result<(), Error> {
     use gnunet_identity::SecretKey;
     use gnunet_types::AbsoluteTime;

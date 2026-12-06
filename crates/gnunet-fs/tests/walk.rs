@@ -1,8 +1,4 @@
 //! Real content/strict-directory receipts drive the bounded recursive owner.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify original work ownership and authenticated source composition"
-)]
 use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey};
 use gnunet_fs::{
     Content, Location, Namespace, Uri,
@@ -88,6 +84,58 @@ fn read_directory(
     Ok(parser.completion().ok_or(Error::Incomplete)?)
 }
 
+#[cfg(feature = "walk-storage")]
+#[test]
+fn growing_storage_keeps_admitted_identifiers_and_refuses_quota_atomically() -> TestResult {
+    use gnunet_fs::directory::walk::GrowingWalk;
+
+    let key = EddsaPublicKey::from_bytes([9; 32]);
+    let identifiers = [b"a", b"b", b"c", b"d", b"e", b"f"];
+    let uris = identifiers
+        .into_iter()
+        .map(|name| Namespace::new(key, name).map(Uri::Namespace))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (root, ciphertext) = directory(&uris)?;
+    let mut instance = Instance::new();
+    let retain = 5;
+    let mut walk = GrowingWalk::new(
+        &mut instance,
+        root,
+        Kind::Directory,
+        Limits::default(),
+        retain,
+    )?;
+    let parent = walk.begin()?.ok_or(Error::Stale)?;
+    let mut tasks = Vec::new();
+    let receipt = read_directory(root, &ciphertext, |entry| {
+        let parsed = entry.parse_uri()?;
+        let before = walk.summary();
+        let admission = walk.admit_parsed(parent.id, &parsed, Kind::File);
+        if tasks.len() == retain {
+            assert_eq!(admission, Err(Error::Capacity));
+            assert_eq!(walk.summary(), before);
+        } else {
+            let Admission::Namespace(task) = admission? else {
+                return Err(Error::Kind.into());
+            };
+            tasks.push(task);
+        }
+        Ok(())
+    })?;
+    assert_eq!(tasks.len(), retain);
+    assert_eq!(
+        walk.finish_directory(parent.id, receipt),
+        Err(Error::Incomplete)
+    );
+    for (task, identifier) in tasks.into_iter().zip(identifiers) {
+        let work = walk.begin()?.ok_or(Error::Stale)?;
+        assert_eq!(work.id.task(), task);
+        assert_eq!(work.request, Request::Namespace(key));
+        assert_eq!(walk.namespace_identifier(work.id)?, identifier);
+    }
+    Ok(())
+}
+
 #[test]
 fn recursive_shared_loc_namespace_and_parent_retry_use_real_receipts() -> TestResult {
     let (child, child_cipher) = file(b"child")?;
@@ -111,12 +159,22 @@ fn recursive_shared_loc_namespace_and_parent_retry_use_real_receipts() -> TestRe
     let original = walk.begin()?.ok_or(Error::Stale)?;
     assert!(walk.begin()?.is_none());
     let proof = read_directory(root, &root_cipher, |entry| {
-        let kind = if matches!(entry.entry().uri()?, Uri::Namespace(_)) {
-            Kind::Directory
+        let (kind, wrong_kind) = if matches!(entry.entry().uri()?, Uri::Namespace(_)) {
+            (Kind::Directory, Kind::File)
         } else {
-            Kind::File
+            (Kind::File, Kind::Directory)
         };
-        walk.admit(original.id, entry, kind)?;
+        let task = match walk.admit(original.id, entry, kind)? {
+            Admission::Queued(task)
+            | Admission::Namespace(task)
+            | Admission::Shared { task, .. } => task,
+            _ => return Err(Error::Stale.into()),
+        };
+        assert_eq!(
+            walk.admit(original.id, entry, kind),
+            Ok(Admission::Replay(task))
+        );
+        assert_eq!(walk.admit(original.id, entry, wrong_kind), Err(Error::Kind));
         Ok(())
     })?;
     assert_eq!(walk.summary().entries, 3);

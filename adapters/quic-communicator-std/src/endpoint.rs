@@ -3,7 +3,8 @@ use crate::{
     credentials::Tls,
     drivers::{Construct, Drivers, Id},
     local_keys,
-    socket::Gate,
+    route::{Listener, PeerRoute},
+    socket::{Gate, Socket},
 };
 use gnunet_types::Error as Protocol;
 use std::{
@@ -16,24 +17,9 @@ use std::{
 };
 use tokio::time::Instant;
 mod native;
+mod set;
+pub(crate) use set::Endpoints;
 
-// The official numeric address has no interface zone or flow metadata.
-pub(crate) fn validate_address(address: SocketAddr) -> Result<(), Protocol> {
-    if address.ip().is_multicast()
-        || matches!(address, SocketAddr::V4(v4) if v4.ip().is_broadcast())
-    {
-        return Err(Protocol::InvalidInput);
-    }
-    if let SocketAddr::V6(v6) = address
-        && (v6.flowinfo() != 0
-            || v6.scope_id() != 0
-            || v6.ip().to_ipv4_mapped().is_some()
-            || v6.ip().is_unicast_link_local())
-    {
-        return Err(Protocol::Unsupported);
-    }
-    Ok(())
-}
 /// Caller resource policy for actual QUIC backend allocations/windows.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -84,9 +70,66 @@ impl From<io::Error> for Failure {
     }
 }
 pub(crate) struct Connecting {
-    pub(crate) driver: Id,
+    pub(crate) driver: DriverId,
     pub(crate) connecting: quinn::Connecting,
-    pub(crate) remote: SocketAddr,
+    pub(crate) route: ConnectionRoute,
+}
+
+/// An index into the source's immutable listener set.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct EndpointId(u8);
+
+impl EndpointId {
+    fn at(index: usize) -> Result<Self, Protocol> {
+        u8::try_from(index).map(Self).map_err(|_| Protocol::Capacity)
+    }
+
+    fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// The native peer route and the original local listener that checked it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ConnectionRoute {
+    owner: EndpointId,
+    peer: PeerRoute,
+}
+
+impl ConnectionRoute {
+    fn new(owner: EndpointId, listener: Listener, address: SocketAddr) -> Result<Self, Protocol> {
+        Ok(Self {
+            owner,
+            peer: listener.peer(address)?,
+        })
+    }
+
+    #[cfg(all(test, feature = "fresh-tls"))]
+    pub(crate) fn test_route(
+        owner: u8,
+        listener: Listener,
+        address: SocketAddr,
+    ) -> Result<Self, Protocol> {
+        Self::new(EndpointId(owner), listener, address)
+    }
+
+    pub(crate) const fn owner(self) -> EndpointId {
+        self.owner
+    }
+
+    pub(crate) const fn address(self) -> SocketAddr {
+        self.peer.address()
+    }
+
+    pub(crate) const fn label(self) -> SocketAddr {
+        self.peer.label()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DriverId {
+    owner: EndpointId,
+    id: Id,
 }
 /// Actual endpoint/source shutdown observations. Dropped backend handles close
 /// their real sockets, but std/Quinn expose no separate kernel close errno API.
@@ -98,6 +141,7 @@ pub struct Closed {
     pub handles_dropped: bool,
 }
 pub(crate) struct Endpoint {
+    owner: EndpointId,
     inner: Option<quinn::Endpoint>,
     client: quinn::ClientConfig,
     drivers: Drivers,
@@ -105,74 +149,62 @@ pub(crate) struct Endpoint {
     failed_driver: Option<Id>,
     gate: Arc<Gate>,
     hard: Instant,
-    local: SocketAddr,
+    listener: Listener,
     stopped: bool,
 }
 impl Endpoint {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fresh-tls"))]
     pub(crate) fn bind(
         address: SocketAddr,
         tls: Tls,
         limits: Limits,
         hard: Instant,
     ) -> Result<Self, Failure> {
-        Self::bind_with_socket_policy(address, tls, limits, hard, &Default::default())
+        let tls = configure(tls, limits)?;
+        let socket = native::Bound::bind(
+            gnunet_service_runtime::network::listener_socket::BindAddress::new(address)
+                .map_err(|_| Protocol::InvalidInput)?,
+            &Default::default(),
+        )
+        .map_err(|error| error.into_error())?;
+        Self::adopt(
+            EndpointId(0),
+            socket,
+            &tls,
+            limits.connections,
+            limits.connections,
+            hard,
+            &Gate::new(hard),
+        )
     }
-    pub(crate) fn bind_with_socket_policy(
-        address: SocketAddr,
-        mut tls: Tls,
-        limits: Limits,
+    fn adopt(
+        owner: EndpointId,
+        bound: native::Bound,
+        tls: &ConfiguredTls,
+        connections: usize,
+        pending: usize,
         hard: Instant,
-        socket_policy: &gnunet_service_runtime::network::SocketPolicy,
+        gate: &Arc<Gate>,
     ) -> Result<Self, Failure> {
-        if limits.connections == 0
-            || limits.connections > 65535
-            || limits.bidi < 2
-            || limits.receive_bytes < limits.stream_bytes
-            || limits.stream_bytes < 4096
-            || limits.send_bytes < 4096
-            || limits.initial_bytes == 0
-            || limits.idle.is_zero()
-        {
-            return Err(Protocol::InvalidInput.into());
-        }
         if Instant::now() >= hard {
             return Err(Protocol::Deadline.into());
         }
-        validate_address(address)?;
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(limits.bidi));
-        transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(3));
-        transport.receive_window(quinn::VarInt::from_u32(limits.receive_bytes));
-        transport.stream_receive_window(quinn::VarInt::from_u32(limits.stream_bytes));
-        transport.send_window(limits.send_bytes);
-        transport.datagram_receive_buffer_size(None);
-        transport.datagram_send_buffer_size(0);
-        transport.max_idle_timeout(Some(
-            quinn::IdleTimeout::try_from(limits.idle).map_err(|_| Protocol::InvalidInput)?,
-        ));
-        let transport = Arc::new(transport);
-        tls.client.transport_config(transport.clone());
-        tls.server.transport_config(transport);
-        tls.server.migration(false);
-        tls.server.max_incoming(limits.connections);
-        tls.server.incoming_buffer_size(limits.initial_bytes);
-        tls.server.incoming_buffer_size_total(
-            limits
-                .initial_bytes
-                .checked_mul(limits.connections as u64)
+        let mut server = tls.server.clone();
+        server.max_incoming(pending);
+        server.incoming_buffer_size_total(
+            tls.initial_bytes
+                .checked_mul(pending as u64)
                 .ok_or(Protocol::Overflow)?,
         );
         let config = local_keys::endpoint_config()?;
-        let gate = Gate::new(hard);
-        let mut drivers = Drivers::new(limits.connections, gate.clone())?;
+        let gate = gate.clone();
+        let listener = bound.route;
+        let socket = Arc::new(Socket::from_bound(bound.socket, listener, gate.clone())?);
+        let mut drivers = Drivers::new(connections, gate.clone())?;
         let admission = drivers.reserve()?;
-        // Reserve the endpoint driver before creating the socket.
-        let socket = native::bind_with_socket_policy(address, socket_policy)?;
-        socket.set_nonblocking(true)?;
-        let (endpoint_driver, inner) = match admission
-            .construct(|runtime| quinn::Endpoint::new(config, Some(tls.server), socket, runtime))
-        {
+        let (endpoint_driver, inner) = match admission.construct(|runtime| {
+            quinn::Endpoint::new_with_abstract_socket(config, Some(server), socket, runtime)
+        }) {
             Ok(admitted) => admitted,
             Err(Construct::Backend(error)) => return Err(error.into()),
             Err(Construct::Protocol(error)) => return Err(error.into()),
@@ -188,30 +220,21 @@ impl Endpoint {
                 return Err(error.into());
             }
         };
-        let local = inner.local_addr()?;
         Ok(Self {
+            owner,
             inner: Some(inner),
-            client: tls.client,
+            client: tls.client.clone(),
             drivers,
             endpoint_driver,
             failed_driver: None,
             gate,
             hard,
-            local,
+            listener,
             stopped: false,
         })
     }
-    pub(crate) fn local_addr(&self) -> SocketAddr {
-        self.local
-    }
-    pub(crate) fn validate_peer(&self, remote: SocketAddr) -> Result<(), Protocol> {
-        if self.local.is_ipv4() != remote.is_ipv4() {
-            return Err(Protocol::Unsupported);
-        }
-        if remote.port() == 0 || remote.ip().is_unspecified() {
-            return Err(Protocol::InvalidInput);
-        }
-        validate_address(remote)
+    fn peer(&self, address: SocketAddr) -> Result<ConnectionRoute, Protocol> {
+        ConnectionRoute::new(self.owner, self.listener, address)
     }
     /// A constructor created a real retained driver before returning its error.
     /// The whole source must retire it before another command is admitted.
@@ -219,24 +242,29 @@ impl Endpoint {
         self.failed_driver.is_some()
     }
     /// Reserve the caller's row and this endpoint's driver before starting a dial.
-    pub(crate) fn dial(
+    fn dial(
         &mut self,
-        address: SocketAddr,
-        admit: impl FnOnce() -> Result<(), Protocol>,
+        route: ConnectionRoute,
+        admit: impl FnOnce(ConnectionRoute) -> Result<(), Protocol>,
     ) -> Result<Connecting, Failure> {
         if self.stopped || Instant::now() >= self.hard {
             return Err(Protocol::Closed.into());
         }
-        self.validate_peer(address)?;
+        if route.owner != self.owner {
+            return Err(Protocol::Stale.into());
+        }
         let endpoint = self.inner.as_ref().ok_or(Protocol::Closed)?;
-        admit()?;
+        admit(route)?;
         let admission = self.drivers.reserve()?;
         let config = self.client.clone();
-        match admission.construct(|_| endpoint.connect_with(config, address, "gnunet")) {
+        match admission.construct(|_| endpoint.connect_with(config, route.address(), "gnunet")) {
             Ok((driver, connecting)) => Ok(Connecting {
-                driver,
+                driver: DriverId {
+                    owner: self.owner,
+                    id: driver,
+                },
                 connecting,
-                remote: address,
+                route,
             }),
             Err(Construct::Backend(e)) => Err(Failure::Connect(e)),
             Err(Construct::Protocol(e)) => Err(e.into()),
@@ -252,10 +280,10 @@ impl Endpoint {
     }
     /// Reserve the caller's row only once an admissible Incoming exists. Both
     /// reservations must succeed before Quinn can create a connection driver.
-    pub(crate) fn poll_accept(
+    fn poll_accept(
         &mut self,
         cx: &mut Context<'_>,
-        admit: impl FnOnce() -> Result<(), Protocol>,
+        admit: impl FnOnce(ConnectionRoute) -> Result<(), Protocol>,
     ) -> Poll<Result<Connecting, Failure>> {
         if self.stopped || Instant::now() >= self.hard {
             return Poll::Ready(Err(Protocol::Closed.into()));
@@ -270,11 +298,16 @@ impl Endpoint {
                 Poll::Ready(Some(incoming)) => incoming,
             }
         };
-        let remote = incoming.remote_address();
-        if let Err(reason) = self.validate_peer(remote).and_then(|()| admit()) {
-            incoming.refuse();
-            return Poll::Ready(Err(reason.into()));
-        }
+        let route = match self.peer(incoming.remote_address()).and_then(|route| {
+            admit(route)?;
+            Ok(route)
+        }) {
+            Ok(route) => route,
+            Err(reason) => {
+                incoming.refuse();
+                return Poll::Ready(Err(reason.into()));
+            }
+        };
         let admission = match self.drivers.reserve() {
             Ok(admission) => admission,
             Err(e) => {
@@ -284,9 +317,12 @@ impl Endpoint {
         };
         Poll::Ready(match admission.construct(|_| incoming.accept()) {
             Ok((driver, connecting)) => Ok(Connecting {
-                driver,
+                driver: DriverId {
+                    owner: self.owner,
+                    id: driver,
+                },
                 connecting,
-                remote,
+                route,
             }),
             Err(Construct::Backend(e)) => Err(Failure::Accept(e)),
             Err(Construct::Protocol(e)) => Err(e.into()),
@@ -319,30 +355,31 @@ impl Endpoint {
         }
         Ok(progress)
     }
-    pub(crate) fn driver_done(&self, id: &Id) -> Result<bool, Failure> {
-        Ok(self.drivers.done(id)?)
+    pub(crate) fn driver_done(&self, driver: &DriverId) -> Result<bool, Failure> {
+        Ok(self.drivers.done(&driver.id)?)
     }
-    pub(crate) fn release_driver(&mut self, id: &Id) -> Result<(), Failure> {
-        Ok(self.drivers.retire_done(id)?)
+    pub(crate) fn release_driver(&mut self, driver: &DriverId) -> Result<(), Failure> {
+        Ok(self.drivers.retire_done(&driver.id)?)
     }
-    pub(crate) fn retire_driver_at(&mut self, id: &Id, at: Instant) -> Result<(), Failure> {
-        if id == &self.endpoint_driver {
+    pub(crate) fn retire_driver_at(
+        &mut self,
+        driver: &DriverId,
+        at: Instant,
+    ) -> Result<(), Failure> {
+        if driver.id == self.endpoint_driver {
             return Err(Protocol::InvalidInput.into());
         }
-        Ok(self.drivers.retire_at(id, at)?)
+        Ok(self.drivers.retire_at(&driver.id, at)?)
     }
-    pub(crate) fn driver_was_canceled(&self, id: &Id) -> Result<bool, Failure> {
-        Ok(self.drivers.was_canceled(id)?)
+    pub(crate) fn driver_was_canceled(&self, driver: &DriverId) -> Result<bool, Failure> {
+        Ok(self.drivers.was_canceled(&driver.id)?)
     }
     /// The original process endpoint/socket/driver survives a connection cut.
-    pub(crate) fn cancel_driver(&mut self, id: &Id) -> Result<bool, Failure> {
-        if id == &self.endpoint_driver {
+    pub(crate) fn cancel_driver(&mut self, driver: &DriverId) -> Result<bool, Failure> {
+        if driver.id == self.endpoint_driver {
             return Err(Protocol::InvalidInput.into());
         }
-        Ok(self.drivers.cancel(id)?)
-    }
-    pub(crate) fn statistics(&self) -> crate::socket::Statistics {
-        self.gate.statistics()
+        Ok(self.drivers.cancel(&driver.id)?)
     }
     /// Stops admission and requests real original endpoint/connection closure;
     /// pending backend futures remain caller-driven until final actual teardown.
@@ -369,6 +406,47 @@ impl Endpoint {
             handles_dropped: true,
         }
     }
+}
+
+pub(super) struct ConfiguredTls {
+    client: quinn::ClientConfig,
+    server: quinn::ServerConfig,
+    initial_bytes: u64,
+}
+
+pub(super) fn configure(mut tls: Tls, limits: Limits) -> Result<ConfiguredTls, Failure> {
+    if limits.connections == 0
+        || limits.connections > 65535
+        || limits.bidi < 2
+        || limits.receive_bytes < limits.stream_bytes
+        || limits.stream_bytes < 4096
+        || limits.send_bytes < 4096
+        || limits.initial_bytes == 0
+        || limits.idle.is_zero()
+    {
+        return Err(Protocol::InvalidInput.into());
+    }
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(limits.bidi));
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(3));
+    transport.receive_window(quinn::VarInt::from_u32(limits.receive_bytes));
+    transport.stream_receive_window(quinn::VarInt::from_u32(limits.stream_bytes));
+    transport.send_window(limits.send_bytes);
+    transport.datagram_receive_buffer_size(None);
+    transport.datagram_send_buffer_size(0);
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(limits.idle).map_err(|_| Protocol::InvalidInput)?,
+    ));
+    let transport = Arc::new(transport);
+    tls.client.transport_config(transport.clone());
+    tls.server.transport_config(transport);
+    tls.server.migration(false);
+    tls.server.incoming_buffer_size(limits.initial_bytes);
+    Ok(ConfiguredTls {
+        client: tls.client,
+        server: tls.server,
+        initial_bytes: limits.initial_bytes,
+    })
 }
 
 #[cfg(all(test, feature = "fresh-tls"))]

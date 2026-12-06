@@ -1,13 +1,9 @@
 # Official NAMECACHE wire and ciphertext cache
 
-This is an independent NAMECACHE component for GNUnet v0.29.1 pinned revision
-`346358e26d4dcc2dc4f51bef5d52dca29c7d8165`. It implements the six active
-messages and a bounded volatile encrypted-block cache. It has no GNS resolver,
-zone-secret manager, record decryption, host recovery, DHT or native process.
-
-The core uses `gnunet_gnscrypto::Block` for public block decoding, query,
-expiration and zone-bound verification. Native hosting and persistence belong
-to the [NAMECACHE adapter](../../adapters/namecache-std/README.md).
+NAMECACHE implements the six active GNUnet v0.29.1 messages and a bounded
+volatile cache for opaque encrypted blocks. It uses the public verification
+API from [gnunet-gnscrypto](../gnunet-gnscrypto/README.md). Native hosting
+and persistence belong to the [NAMECACHE adapter](../../adapters/namecache-std/README.md).
 
 ## Wire format
 
@@ -39,12 +35,11 @@ an unvalidated C block structure.
 
 ## Verification
 
-The default feature set is allocation-free. `verify_lookup` checks only public
-material: exact block structure, original query equality, equal inner/outer
-expiration and the official carried-key signature. Expiration0 remains a miss. `Block::verify_signature` factors the existing signature verifier into a public
-entry point corresponding to `GNUNET_GNSRECORD_block_verify`; it does not assert
-that a carried key is authorized for a zone/name. The old `verify_for` continues
-to check its original zone/name binding before calling the same signature code. No plaintext is decrypted by the cache or native-client validation entry point.
+The default feature set is allocation-free. `verify_lookup` checks the block
+framing, original query, inner/outer expiry and signature under the carried
+key. An outer expiry of zero is a miss. The cache and IPC client require
+no record payload ciphers. Consumers that display or resolve records bind
+the carried key to the original zone and label before opening the ciphertext.
 
 ## Cache operations
 

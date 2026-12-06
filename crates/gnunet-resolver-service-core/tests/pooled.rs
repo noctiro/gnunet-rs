@@ -1,8 +1,4 @@
 //! Actual borrowed-storage/effect ownership, separate from copied-observation tests.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Storage/effect authority tests assert exact original bytes and unchanged staged failures."
-)]
 mod support;
 use gnunet_client::resolver::{Family, Request, WireId};
 use gnunet_dns::{AbsoluteTime, Error, Idna, Name, Packet, RData, Record, Type};
@@ -658,11 +654,12 @@ fn timeout_revokes_both_dns_starts_and_appends_end_after_queued_output() -> Resu
         };
         let id = [query.bytes[0], query.bytes[1]];
         let admitted = core.query_admitted_native(held)?;
+        let ipv4 = [record(&[1; 4], eval.utc.as_micros())?];
         assert_eq!(
             core.native_dns_result(
                 &mut scratch,
                 admitted,
-                Packet::new(id, 0, &[], &[], &[], &[]),
+                Packet::new(id, 0, &[], &ipv4, &[], &[]),
                 &mut eval,
             )?,
             real::Disposition::AwaitingAaaa
@@ -678,10 +675,14 @@ fn timeout_revokes_both_dns_starts_and_appends_end_after_queued_output() -> Resu
         );
 
         eval.mono = core.lookup_deadline(lookup)?;
+        eval.utc = AbsoluteTime::from_micros(eval.mono.0);
         assert_eq!(core.tick(&mut scratch, eval.mono)?, 1);
         assert_eq!(core.release_effect(held), Err(Error::StaleGeneration));
         assert!(!core.owns_lookup(lookup));
-        assert_eq!(core.cache().live_bytes(), 0);
+        assert_eq!(
+            core.cache().live_bytes(),
+            b"q.example".len() + b"q".len() + 4
+        );
 
         let ticket = core.take_effect()?.ok_or(Error::NotReady)?;
         assert_eq!(core.effect(ticket)?, Effect::CancelNativeDns(admitted));
@@ -1158,6 +1159,101 @@ fn cache_reply_commits_pins_and_recency_only_when_the_full_reply_fits() -> Resul
     assert!(scratch == checkpoint);
     Ok(())
 }
+
+#[test]
+fn wrong_family_misses_promote_original_then_suffix_only_after_admission() -> Result<(), Error> {
+    let mut memory = Memory::<255, 64>::new([1, 2, 0, 4, 8, 2], 8, 2048)?;
+    let (mut core, mut scratch, mut checkpoint) = memory.raw_views(1)?;
+    let client = core.connect()?;
+    let mut stub = DnsStub::<8, 271, 1>::new()?;
+    stub.add_dns_ip("127.0.0.1")?;
+    let mut work = [0; 255];
+    let mut wire_name = [0; 255];
+    let mut random = |_| Ok(1);
+    let mut eval = Evaluation {
+        mono: MonoInstant(0),
+        utc: AbsoluteTime::UNIX_EPOCH,
+        idna: &AsciiFixture,
+        random: &mut random,
+        text: TextScratch {
+            work: &mut work,
+            wire_name: &mut wire_name,
+        },
+    };
+    let wire = WireId([1; 4]);
+    for (name, owner, expires) in [
+        (b"q.private".as_slice(), b"\x01q\x07private\0".as_slice(), 1),
+        (b"q".as_slice(), b"\x01q\0".as_slice(), 100),
+        (b"r.example".as_slice(), b"\x01r\x07example\0".as_slice(), 1),
+    ] {
+        let request = Request::forward(wire, Family::V4, name)?;
+        let (lookup, token, dns) = start(
+            &mut core,
+            &mut scratch,
+            &mut stub,
+            client,
+            request,
+            &mut eval,
+            0,
+        )?;
+        let rows = [Record {
+            name: Name::from_wire(owner)?,
+            ..record(&[1; 4], expires)?
+        }];
+        core.dns_result(
+            &mut scratch,
+            lookup,
+            token,
+            Packet::new(dns, 0, &[], &rows, &[], &[]),
+            &mut eval,
+        )?;
+        cancel_head(&mut core, &mut stub)?;
+        if name != b"r.example" {
+            while let Some(ticket) = core.take_effect()? {
+                core.release_effect(ticket)?;
+            }
+        }
+    }
+    core.set_search(&mut scratch, Some(b"private"))?;
+    core.copy_logical_state_to(&mut checkpoint)?;
+    core.copy_logical_state_to(&mut scratch)?;
+    let search = Request::forward(wire, Family::V6, b"q")?;
+    assert_eq!(core.effect_count(), 2);
+    assert_eq!(
+        core.request(&mut scratch, client, search, &mut eval),
+        Err(Error::Capacity)
+    );
+    assert!(
+        core == checkpoint,
+        "refused admission changed the cache or original effects"
+    );
+    assert!(scratch == checkpoint);
+    while let Some(ticket) = core.take_effect()? {
+        core.release_effect(ticket)?;
+    }
+
+    let lookup = core
+        .request(&mut scratch, client, search, &mut eval)?
+        .ok_or(Error::NotReady)?;
+    assert!(
+        scratch == checkpoint,
+        "live misses must not copy the resolver state"
+    );
+    let ticket = core.take_effect()?.ok_or(Error::NotReady)?;
+    assert!(matches!(core.effect(ticket)?, Effect::StartQuery(q) if q.lookup == lookup));
+    core.query_unavailable(lookup)?;
+    core.release_effect(ticket)?;
+
+    // After promotions the order is q.private, q, r.example. An exact q
+    // hit expires only the first bucket; a missing or reversed promotion
+    // either leaves both expired buckets or removes both.
+    eval.utc = AbsoluteTime::from_micros(2);
+    let exact = Request::forward(wire, Family::V4, b"q")?;
+    assert_eq!(core.request(&mut scratch, client, exact, &mut eval)?, None);
+    assert_eq!(core.cache().record_count(), 2);
+    Ok(())
+}
+
 #[test]
 fn wrong_pair_staging_is_rejected_before_either_owner_or_scratch_is_copied() -> Result<(), Error> {
     let mut one = Memory::<1024, 65535>::new([1, 2, 0, 2, 4, 4], 8, 70000)?;

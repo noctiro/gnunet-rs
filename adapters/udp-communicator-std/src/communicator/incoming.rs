@@ -1,5 +1,7 @@
 //! Datagram authentication, endpoint preflight and receive admission.
 use super::*;
+use crate::ipc::{RECEIVE_EFFECT_FRAMES, incoming_frame_bound};
+use crate::{address::bound_zone, discovery::validation::Scoped};
 use gnunet_udp_communicator_core::{
     handshake,
     receive::{Policy as RxPolicy, ReceiveEffects},
@@ -18,7 +20,17 @@ impl Communicator<'_> {
         let mut round = self.sockets.receive_round(cx);
         while let Some((socket, result)) = self.sockets.receive_next(cx, &mut round) {
             let activity = match result {
-                Ok(receipt) => self.incoming(socket, identity, journal, receipt, now, classify)?,
+                Ok(receipt) => {
+                    let activity =
+                        self.incoming(socket, identity, journal, receipt, now, classify)?;
+                    if activity.is_none() {
+                        self.sockets
+                            .get_mut(socket)
+                            .ok_or(Error::Stale)?
+                            .park_received(receipt)?;
+                    }
+                    activity
+                }
                 Err(SocketError::Io(error))
                     if gnunet_native::network::isolated_datagram_receive_error(&error) =>
                 {
@@ -83,14 +95,19 @@ impl Communicator<'_> {
             let native = self.sockets.get_mut(socket).ok_or(Error::Stale)?;
             let probe =
                 gnunet_nat_burst_host::wire::BurstMessage::decode(native.bytes(receipt)?, order)?;
-            if probe.local_port != 0 || probe.peer == self.configuration.local {
+            if probe.local_port != 0 || probe.peer == self.local {
                 return Self::discarded(native, receipt, Error::InvalidInput);
             }
+            // An unsigned BURST is not discovery or authenticated ingress and
+            // must not establish a link-local route, even on an explicit bind.
+            let target = match PortableEndpoint::new(receipt.address()) {
+                Ok(target) => PeerTarget::from(target),
+                Err(error) => return Self::discarded(native, receipt, error),
+            };
             if !self.room(1, 256) {
                 return Ok(None);
             }
-            let admission =
-                self.prepare_endpoint_on(probe.peer, receipt.address(), socket, now, classify);
+            let admission = self.prepare_endpoint_on(probe.peer, target, socket, now, classify);
             let native = self.sockets.get_mut(socket).ok_or(Error::Stale)?;
             match admission {
                 Ok(EndpointAdmission::New(plan)) => self.commit_endpoint(plan)?,
@@ -120,27 +137,22 @@ impl Communicator<'_> {
         if self.ack.is_some() {
             return Ok(None);
         }
-        let incoming_bound = receipt
-            .len()
-            .saturating_sub(wire::PREFIX)
-            .checked_add(transport::INCOMING_PREFIX_BYTES)
-            .ok_or(Error::Overflow)?;
-        if incoming_bound > 65535 {
+        let Some(incoming_bound) = incoming_frame_bound(receipt.len()) else {
             return Self::discarded(
                 self.sockets.get_mut(socket).ok_or(Error::Stale)?,
                 receipt,
                 Error::TooLarge,
             );
-        }
+        };
         let bytes = incoming_bound.checked_add(512).ok_or(Error::Overflow)?;
-        if 4 > self.configuration.capacity.frames || bytes > self.configuration.capacity.bytes {
+        if bytes > self.capacity.bytes() {
             return Self::discarded(
                 self.sockets.get_mut(socket).ok_or(Error::Stale)?,
                 receipt,
                 Error::Capacity,
             );
         }
-        if !self.room(4, bytes) {
+        if !self.room(RECEIVE_EFFECT_FRAMES, bytes) {
             return Ok(None);
         }
         let result = self.incoming_staged(socket, identity, journal, receipt, now, classify);
@@ -172,9 +184,14 @@ impl Communicator<'_> {
         now: u64,
         classify: &mut impl FnMut(SocketAddr) -> io::Result<u32>,
     ) -> Result<Option<Activity>, Failure> {
+        let target = PeerTarget::new(receipt.address())?;
         let watermark = self.endpoints.generation();
         let context = self.endpoint_context(now);
+        let default_socket = socket < self.sockets.defaults().len();
         let native = self.sockets.get_mut(socket).ok_or(Error::Stale)?;
+        if !target.matches_bound(native.local_address()) {
+            return Err(Error::InvalidInput.into());
+        }
         let packet = native.bytes(receipt)?;
         let Some(kid) = packet
             .first_chunk::<32>()
@@ -182,11 +199,11 @@ impl Communicator<'_> {
         else {
             return Err(Error::Truncated.into());
         };
-        let profile = native.profile();
+        let family = native.family();
         let mut scratch = self.scratch.for_receipt(receipt)?;
         let path = |peer| Path {
             peer,
-            target: receipt.address(),
+            target,
             socket,
         };
         let mut matched = false;
@@ -206,7 +223,7 @@ impl Communicator<'_> {
                 let endpoint =
                     match self
                         .endpoints
-                        .prepare(path(sender), profile, context, classify)?
+                        .prepare(path(sender), family, context, classify)?
                     {
                         EndpointAdmission::New(plan) => Some(plan),
                         EndpointAdmission::Live => None,
@@ -262,16 +279,24 @@ impl Communicator<'_> {
             return Self::discarded(native, receipt, Error::NotReady);
         }
         if received.is_none() && receipt.len() == 96 && self.discovery.is_some() {
-            let sender =
-                match discovery::verify(packet, receipt.address(), self.configuration.local) {
-                    Ok(Some(sender)) => sender,
-                    Ok(None) => return Self::discarded(native, receipt, Error::NotFound),
-                    Err(error) => return Self::discarded(native, receipt, error),
+            let sender = match discovery::verify(packet, receipt.address(), self.local) {
+                Ok(Some(sender)) => sender,
+                Ok(None) => return Self::discarded(native, receipt, Error::NotFound),
+                Err(error) => return Self::discarded(native, receipt, error),
+            };
+            let local = native.local_address();
+            let state = self.discovery.as_mut().ok_or(Error::Stale)?;
+            let scope = if bound_zone(local).is_none() && bound_zone(target.address()).is_some() {
+                let Some(scope) = default_socket
+                    .then(|| Scoped::observed(sender, target, socket, local, &state.rows))
+                    .flatten()
+                else {
+                    return Self::discarded(native, receipt, Error::NotReady);
                 };
-            let state = self.discovery.as_ref().ok_or(Error::Stale)?;
-            if state.hint.is_some() {
-                return Self::discarded(native, receipt, Error::Capacity);
-            }
+                Some(scope)
+            } else {
+                None
+            };
             let network = match classify(receipt.address()) {
                 Ok(network) => network,
                 Err(error) => {
@@ -284,84 +309,86 @@ impl Communicator<'_> {
                     );
                 }
             };
-            let state = self.discovery.as_mut().ok_or(Error::Stale)?;
-            state.hint = Some(Discovered {
-                peer: sender,
-                source: receipt.address(),
-                network,
-            });
+            state.validations.stage(
+                Discovered {
+                    peer: sender,
+                    source: receipt.address(),
+                    network,
+                },
+                scope,
+                now,
+            )?;
             native.consume(receipt)?;
             return Ok(Some(Activity::Discovered));
         }
-        let (peer_index, sender, boxed, effects, endpoint, frames) = if let Some(received) =
-            received
-        {
-            received
-        } else {
-            let opened = match handshake::open(identity, packet, scratch.as_mut()) {
-                Ok(opened) => opened,
-                Err(error) => return Self::discarded(native, receipt, error),
-            };
-            let sender = opened.sender();
-            let existing = self.peers.slot(sender);
-            let (peers, index) = self.peers.receive_parts()?;
-            if existing.is_none() {
-                peers.reserve_slot()?;
-            }
-            let endpoint = match self
-                .endpoints
-                .prepare(path(sender), profile, context, classify)
-            {
-                Ok(EndpointAdmission::New(plan)) => Some(plan),
-                Ok(EndpointAdmission::Live) => None,
-                Ok(EndpointAdmission::Retiring) => {
-                    return Self::discarded(native, receipt, Error::NotReady);
+        let (peer_index, sender, boxed, effects, endpoint, frames) =
+            if let Some(received) = received {
+                received
+            } else {
+                let opened = match handshake::open(identity, packet, scratch.as_mut()) {
+                    Ok(opened) => opened,
+                    Err(error) => return Self::discarded(native, receipt, error),
+                };
+                let sender = opened.sender();
+                let existing = self.peers.slot(sender);
+                let (peers, index) = self.peers.receive_parts()?;
+                if existing.is_none() {
+                    peers.reserve_slot()?;
                 }
-                Err(EndpointPlanError::Classification(error)) => {
-                    return Self::classification_refused(
-                        native,
-                        receipt,
+                let endpoint = match self
+                    .endpoints
+                    .prepare(path(sender), family, context, classify)
+                {
+                    Ok(EndpointAdmission::New(plan)) => Some(plan),
+                    Ok(EndpointAdmission::Live) => None,
+                    Ok(EndpointAdmission::Retiring) => {
+                        return Self::discarded(native, receipt, Error::NotReady);
+                    }
+                    Err(EndpointPlanError::Classification(error)) => {
+                        return Self::classification_refused(
+                            native,
+                            receipt,
+                            sender,
+                            AddressUse::Initial,
+                            error,
+                        );
+                    }
+                    Err(EndpointPlanError::Protocol(error)) => return Err(error.into()),
+                };
+                let mut new_peer = if existing.is_none() {
+                    let receiver = Receiver::new(
+                        self.local,
                         sender,
-                        AddressUse::Initial,
-                        error,
-                    );
-                }
-                Err(EndpointPlanError::Protocol(error)) => return Err(error.into()),
-            };
-            let mut new_peer = if existing.is_none() {
-                let receiver = Receiver::new(
-                    self.configuration.local,
-                    sender,
-                    RxPolicy {
-                        secrets: self.configuration.transmit.secrets,
-                        maximum_secret_bytes: self.configuration.transmit.maximum_secret_bytes,
-                    },
+                        RxPolicy {
+                            secrets: self.transmit.secrets,
+                            maximum_secret_bytes: self.transmit.maximum_secret_bytes,
+                        },
+                    )?;
+                    Some(Peer::new(sender, receiver, now))
+                } else {
+                    None
+                };
+                let peer = match new_peer.as_mut() {
+                    Some(peer) => peer,
+                    None => peers
+                        .get_mut(existing.ok_or(Error::Stale)?)
+                        .ok_or(Error::Stale)?,
+                };
+                let prepared = peer.receiver.prepare_initial_opened(identity, opened)?;
+                let edits = index.prepare(prepared.selector_changes())?;
+                let mut frames = transport::ReceiveFrames::reserve(sender, prepared.layout())?;
+                let effects = Self::received_or_history(
+                    prepared.commit_into(journal, frames.message_output()),
+                    journal,
                 )?;
-                Some(Peer::new(sender, receiver, now))
-            } else {
-                None
+                let slot = if let Some(peer) = new_peer {
+                    peers.insert_reserved(peer)?
+                } else {
+                    existing.ok_or(Error::Stale)?
+                };
+                edits.apply(slot);
+                (slot, sender, false, effects, endpoint, frames)
             };
-            let peer = match new_peer.as_mut() {
-                Some(peer) => peer,
-                None => peers
-                    .get_mut(existing.ok_or(Error::Stale)?)
-                    .ok_or(Error::Stale)?,
-            };
-            let prepared = peer.receiver.prepare_initial_opened(identity, opened)?;
-            let edits = index.prepare(prepared.selector_changes())?;
-            let mut frames = transport::ReceiveFrames::reserve(sender, prepared.layout())?;
-            let effects = Self::received_or_history(
-                prepared.commit_into(journal, frames.message_output()),
-                journal,
-            )?;
-            let slot = if let Some(peer) = new_peer {
-                peers.insert_reserved(peer)?
-            } else {
-                existing.ok_or(Error::Stale)?
-            };
-            edits.apply(slot);
-            (slot, sender, false, effects, endpoint, frames)
-        };
         drop(scratch);
         let staged = frames.finish(effects.acknowledgements).and_then(|frames| {
             if let Some(plan) = endpoint {
@@ -380,6 +407,17 @@ impl Communicator<'_> {
                 return Err(error.into());
             }
         };
+        if bound_zone(target.address()).is_some()
+            && let Some(state) = &mut self.discovery
+        {
+            // Only a committed INITIAL or BOXED receive can replace a
+            // provisional discovery route with authenticated path evidence.
+            state
+                .validations
+                .authenticated(sender, target.address(), socket, |lease| {
+                    self.endpoints.retire_lease(lease);
+                });
+        }
         self.peers.touch(peer_index, now)?;
         if let Some(ack) = effects.incoming_ack {
             self.ack = Some(AckWork {

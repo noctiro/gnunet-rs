@@ -1,12 +1,14 @@
 use super::{Control, Mailbox, Output, QueryReport, Targets, expiration, publish, yield_once};
 use crate::{Error, Limits, Sources};
-use gnunet_abd::{Action, Credential, LookupId, Outcome, Principal, Query, Record, Time};
+use gnunet_abd::{
+    Action, Credential, LookupId, Outcome, Principal, Query, QueryTarget, Record, Time,
+};
 use gnunet_gns_client_host as gns;
 use gnunet_identity::SecretKey;
 use gnunet_namestore_client_host as ns;
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::{MessageHeader, abd as ipc, message_type as mt};
+use gnunet_wire::official::{abd as ipc, message_type as mt};
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
@@ -338,12 +340,11 @@ impl State<'_, '_, '_> {
             let source = self.next.ok_or(Fault::Overflow)?;
             let following = source.checked_add(1);
             let query = match self.gns.lookup(
-                gns::Parameters {
-                    zone: gns::ZoneKey::from_wire(zone.bytes())?,
-                    options: gns::LocalOptions::DEFAULT,
-                    recursion_depth: 128,
-                    record_type: gns::RecordType::new(record_type),
-                },
+                gns::Parameters::new(
+                    gns::ZoneKey::from_wire(zone.bytes())?,
+                    gns::RecordType::new(record_type),
+                    gns::LocalOptions::DEFAULT,
+                ),
                 &name,
             ) {
                 Ok(value) => value,
@@ -388,7 +389,7 @@ impl State<'_, '_, '_> {
             &self.mailbox,
             &self.control,
             Output {
-                frame: OwnedFrame::new(std::mem::take(&mut *bytes)),
+                frame: OwnedFrame::from_zeroizing(bytes),
                 terminal: false,
                 valid_until: None,
             },
@@ -419,7 +420,7 @@ impl State<'_, '_, '_> {
         }
         name.extend_from_slice(&self.maps[index].name);
         self.report.answers = self.report.answers.saturating_add(1);
-        for record in answer.result()?.records().iter() {
+        for record in answer.records().iter() {
             let record = record?;
             if record.record_type.value() != record_type {
                 continue;
@@ -635,30 +636,33 @@ fn terminal(
         Outcome::Failed(error) => return Err(error.into()),
         Outcome::Cancelled => return Err(Fault::Cancelled.into()),
     };
-    let mut chain_bytes = 0usize;
+    let mut payload_len = 0usize;
     let mut chain_count = 0u32;
-    let mut credential_bytes = 0usize;
     let mut credential_count = 0u32;
     if found == 1 {
         for edge in query.proof_edges() {
-            chain_bytes = chain_bytes
+            payload_len = payload_len
                 .checked_add(edge?.encoded_len()?)
                 .ok_or(Fault::Overflow)?;
             chain_count = chain_count.checked_add(1).ok_or(Fault::Overflow)?;
         }
         for value in query.proof_credentials() {
-            credential_bytes = credential_bytes
+            payload_len = payload_len
                 .checked_add(value.view()?.delegate().ipc_len(true)?)
                 .ok_or(Fault::Overflow)?;
             credential_count = credential_count.checked_add(1).ok_or(Fault::Overflow)?;
         }
     }
-    let n = 20usize
-        .checked_add(chain_bytes)
-        .and_then(|v| v.checked_add(credential_bytes))
-        .ok_or(Fault::Overflow)?;
-    MessageHeader::from_total_size(mt::ABD_VERIFY_RESULT, n)?;
-    let mut body = owned(n - 20, limits.frame_bytes)?;
+    let prefix = ipc::ResultPrefix::new(
+        mt::ABD_VERIFY_RESULT,
+        rid,
+        found,
+        chain_count,
+        credential_count,
+        payload_len,
+    )?;
+    let mut bytes = owned(prefix.frame_len(), limits.frame_bytes)?;
+    let body = prefix.encode(&mut bytes)?;
     let mut at = 0usize;
     if found == 1 {
         for edge in query.proof_edges() {
@@ -675,17 +679,8 @@ fn terminal(
     if at != body.len() {
         return Err(Fault::Conflict.into());
     }
-    let response = ipc::Response::Result {
-        kind: mt::ABD_VERIFY_RESULT,
-        id: rid,
-        found,
-        chain: ipc::Chains::new(&body[..chain_bytes], chain_count)?,
-        delegates: ipc::Delegates::new(&body[chain_bytes..], credential_count)?,
-    };
-    let mut bytes = owned(response.encoded_len()?, limits.frame_bytes)?;
-    response.encode(&mut bytes)?;
     Ok(Output {
-        frame: OwnedFrame::new(std::mem::take(&mut *bytes)),
+        frame: OwnedFrame::from_zeroizing(bytes),
         terminal: true,
         valid_until,
     })
@@ -744,10 +739,12 @@ pub(crate) async fn run(
             .map_err(|_| Fault::Overflow)?;
         let mut query = Query::new(
             &brand,
-            issuer,
-            attribute,
-            subject,
-            resolution,
+            QueryTarget {
+                issuer,
+                attribute,
+                subject,
+                resolution: resolution.try_into()?,
+            },
             limits.core,
             deadline,
             now,

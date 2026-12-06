@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-const LIFETIME: Duration = Duration::from_secs(30);
+pub(super) const RECORD_LIFETIME: Timeout = Timeout(30_000_000);
 const CADENCE: Duration = Duration::from_millis(10);
 pub(crate) struct Budget {
     until: AbsoluteTime,
@@ -27,15 +27,14 @@ pub(crate) struct Budget {
 impl Budget {
     fn new(source: Arc<dyn RuntimeClock>) -> Result<Self, Failure> {
         let hard = Instant::now()
-            .checked_add(LIFETIME)
+            .checked_add(Duration::from_micros(RECORD_LIFETIME.0))
             .ok_or("native record budget overflow")?;
         let now = source.sample()?.now;
-        let until = AbsoluteTime::from_micros(
-            now.as_micros()
-                .checked_add(u64::try_from(LIFETIME.as_micros())?)
-                .filter(|x| *x < u64::MAX)
-                .ok_or("logical record budget overflow")?,
-        );
+        let until = now
+            .after(RECORD_LIFETIME)
+            .ok()
+            .filter(|target| !target.is_never())
+            .ok_or("logical record budget overflow")?;
         let logical = Box::pin(Deadline::at(source, until)?);
         if Instant::now() >= hard {
             return Err("record preparation exhausted original native budget".into());

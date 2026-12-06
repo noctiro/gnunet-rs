@@ -1,14 +1,10 @@
 //! Client IPC shares the frame custody boundary with hosted ingress.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Check authority and exact retention of real signed MESSENGER frames"
-)]
 
 use super::*;
 use crypto::signature::{SigningHeader, encode_signed_peer, message_hash};
-use gnunet_crypto::eddsa::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_types::AbsoluteTime;
-use wire::{Response, SensitiveBytes, profile::Profile};
+use wire::{Response, SensitiveBytes, message::Message, profile::Profile};
 
 mod detached;
 mod reclamation;

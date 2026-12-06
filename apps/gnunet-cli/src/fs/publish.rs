@@ -16,7 +16,8 @@ use gnunet::fs_host::{
     publication::{
         self as task, Task,
         auto_prepare::{
-            self, Annotations, MetadataArtifact, Policy, Prepared, RootKeywords, RootMetadata,
+            self, Annotations, MetadataArtifact, Placement, Policy, Prepared, Request,
+            RootKeywords, RootMetadata,
         },
     },
 };
@@ -553,30 +554,20 @@ async fn execute(
                 observer,
                 root_metadata,
             };
-            let result = if let Some(signer) = worker_signer {
-                auto_prepare::prepare_with_locations(
-                    &worker_state,
-                    &source,
-                    &mut buffers,
-                    blocks,
-                    task::Limits::default(),
-                    policy,
-                    annotations,
-                    &mut |content| signer.sign(content),
-                    control,
-                )
-            } else {
-                auto_prepare::prepare_with_annotations(
-                    &worker_state,
-                    &source,
-                    &mut buffers,
-                    blocks,
-                    task::Limits::default(),
-                    policy,
-                    annotations,
-                    control,
-                )
-            };
+            let mut sign = worker_signer.map(|signer| move |content| signer.sign(content));
+            let placement = sign
+                .as_mut()
+                .map_or(Placement::Content, |sign| Placement::Signed(sign));
+            let result = Request::new(
+                blocks,
+                task::Limits::default(),
+                policy,
+                annotations,
+                placement,
+            )
+            .and_then(|request| {
+                auto_prepare::prepare(&worker_state, &source, &mut buffers, request, control)
+            });
             let _undelivered = sender.send(result);
         });
     let mut prepared: Option<Prepared> = None;
@@ -645,11 +636,6 @@ async fn execute(
         }
         if let Some(wire) = prepared.root_metadata {
             namespace_root = Some((prepared.content_uri, wire));
-        }
-        // Enabled automatic metadata with no usable KSK is an explicit refusal,
-        // never successful searchable publication via an empty placeholder.
-        if automatic_keywords && expected_keywords == 0 {
-            failure.original.get_or_insert_with(||"automatic metadata produced no representable keyword task; use -D for explicit content-only publication".into());
         }
         if matches!(style, Style::Official) {
             display_records = Some(prepared.metadata);

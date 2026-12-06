@@ -3,12 +3,16 @@
 use super::{
     SensitiveBytes,
     body::Body,
-    envelope::{self, Envelope, Header, ShortMessage},
+    envelope::{self, Envelope, Header, ShortMessage, UnsignedHeader},
     padding,
     profile::Profile,
 };
 use core::fmt;
 use gnunet_types::Error;
+
+#[cfg(test)]
+mod tests;
+
 /// Explicit original short-body and immutable short-padding producers. This
 /// metadata adds no wire field; the carried short digest still covers padding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,6 +36,99 @@ impl ShortProfiles {
         self.padding.validate()
     }
 }
+
+/// A signed envelope and its exact content after interpreting outer padding.
+/// The original body profile can be selected by kind and content digest before
+/// decoding the body. The envelope and its padding bounds stay together.
+pub struct MessageContent<'a> {
+    original: Envelope<'a>,
+    padding_profile: Profile,
+    header: Header<'a>,
+    split: padding::Split<'a>,
+}
+
+impl fmt::Debug for MessageContent<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageContent(unverified)")
+            .field("kind", &self.header.kind)
+            .field("padding_bytes", &self.split.padding.len())
+            .finish()
+    }
+}
+
+impl<'a> MessageContent<'a> {
+    /// Decode the signed envelope and split its content using the declared
+    /// transport padding. The original body and signature remain unchecked.
+    ///
+    /// # Errors
+    /// Rejects an invalid padding profile, envelope or required padding footer.
+    pub fn decode(
+        bytes: &'a [u8],
+        padding_profile: Profile,
+        mode: padding::Decode,
+    ) -> Result<Self, Error> {
+        padding_profile.validate()?;
+        let original = Envelope::decode(bytes)?;
+        let header = original.header()?;
+        let split = padding::split(original.raw_body(), padding_profile, mode)?;
+        Ok(Self {
+            original,
+            padding_profile,
+            header,
+            split,
+        })
+    }
+
+    /// Header carried by the original envelope, before authentication.
+    #[must_use]
+    pub const fn header(&self) -> Header<'a> {
+        self.header
+    }
+
+    /// Exact signed hash input, excluding the signature and recognized padding.
+    #[must_use]
+    pub fn hash_input(&self) -> SensitiveBytes<'a> {
+        signed_hash_input(self.original, self.split.padding.len())
+    }
+
+    /// Decode the original body using its producer's declared profile.
+    ///
+    /// # Errors
+    /// Rejects an invalid profile, unknown kind or malformed body.
+    pub fn decode_body(&self, profile: Profile) -> Result<Message<'a>, Error> {
+        let body = Body::decode(self.header.kind, self.split.content.expose(), profile)?;
+        Ok(Message {
+            original: self.original,
+            profile,
+            padding_profile: self.padding_profile,
+            header: self.header,
+            body,
+            padding: self.split.padding,
+        })
+    }
+}
+
+fn signed_hash_input(original: Envelope<'_>, padding_len: usize) -> SensitiveBytes<'_> {
+    let bytes = original.expose_encoded();
+    SensitiveBytes::new(&bytes[envelope::SIGNATURE_LEN..bytes.len() - padding_len])
+}
+
+/// Prepare a frame for detached signing. The caller has written the exact
+/// unpadded body at [`envelope::HEADER_LEN`] in its final frame. Checks the body
+/// against the kind and profile before writing the unsigned header, then
+/// borrows the complete canonical hash input. The signature slot is untouched.
+pub fn prepare_signing<'a>(
+    header: UnsignedHeader<'_>,
+    profile: Profile,
+    frame: &'a mut [u8],
+) -> Result<SensitiveBytes<'a>, Error> {
+    u16::try_from(frame.len()).map_err(|_| Error::TooLarge)?;
+    let body = frame.get(envelope::HEADER_LEN..).ok_or(Error::Capacity)?;
+    Body::decode(header.kind, body, profile)?;
+    envelope::write_unsigned_header(header, frame);
+    Ok(SensitiveBytes::new(&frame[envelope::SIGNATURE_LEN..]))
+}
+
 /// Structurally decoded signed message. No hash/signature, room authorization or
 /// crypto check has occurred. The immutable original bytes remain authoritative.
 #[derive(Clone, Copy)]
@@ -82,19 +179,7 @@ impl<'a> Message<'a> {
         mode: padding::Decode,
     ) -> Result<Self, Error> {
         profile.validate()?;
-        padding_profile.validate()?;
-        let original = Envelope::decode(bytes)?;
-        let header = original.header()?;
-        let split = padding::split(original.raw_body(), padding_profile, mode)?;
-        let body = Body::decode(header.kind, split.content.expose(), profile)?;
-        Ok(Self {
-            original,
-            profile,
-            padding_profile,
-            header,
-            body,
-            padding: split.padding,
-        })
+        MessageContent::decode(bytes, padding_profile, mode)?.decode_body(profile)
     }
     /// Explicit original signed-body producer profile; it is not inferred from
     /// a forwarding socket or a valid-looking footer.
@@ -109,8 +194,7 @@ impl<'a> Message<'a> {
     /// all bytes after tagged signature68 through the unpadded encoded length.
     /// It excludes recognized outer padding and performs no hashing/verification.
     pub fn hash_input(self) -> SensitiveBytes<'a> {
-        let bytes = self.original.expose_encoded();
-        SensitiveBytes::new(&bytes[envelope::SIGNATURE_LEN..bytes.len() - self.padding.len()])
+        signed_hash_input(self.original, self.padding.len())
     }
     /// Exact original full encoded bytes for forwarding/storage, including pad.
     pub const fn original(self) -> Envelope<'a> {
@@ -231,6 +315,21 @@ pub fn encode(
     body.encode(profile, &mut output[envelope::HEADER_LEN..unpadded])?;
     padding::write(unpadded, pad, profile, output)
 }
+fn short_unpadded_len(body: Body<'_>, profile: Profile) -> Result<usize, Error> {
+    envelope::SHORT_PREFIX
+        .checked_add(body.encoded_len(profile)?)
+        .ok_or(Error::Overflow)
+}
+
+/// Exact short encoded length for this typed body and explicit padding choice.
+pub fn short_encoded_len(
+    body: Body<'_>,
+    profile: Profile,
+    pad: padding::Encode<'_>,
+) -> Result<usize, Error> {
+    padding::encoded_length(short_unpadded_len(body, profile)?, pad)
+}
+
 /// Encode a complete short structure from a caller-supplied carried digest.
 /// A crypto owner must hash kind/body/padding and install the real digest;
 /// these structural bytes are never labeled verified by this encoder.
@@ -241,9 +340,7 @@ pub fn encode_short(
     pad: padding::Encode<'_>,
     output: &mut [u8],
 ) -> Result<usize, Error> {
-    let unpadded = envelope::SHORT_PREFIX
-        .checked_add(body.encoded_len(profile)?)
-        .ok_or(Error::Overflow)?;
+    let unpadded = short_unpadded_len(body, profile)?;
     let total = padding::encoded_length(unpadded, pad)?;
     if output.len() < total {
         return Err(Error::Capacity);

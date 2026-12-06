@@ -9,6 +9,6 @@ pub use ipc::profile::Profile;
 mod client;
 mod scope;
 mod types;
-pub use client::Client;
+pub use client::{Client, RejectedFrame};
 pub use scope::{Epoch, Instance, Operation};
 pub use types::{Kind, Limits, Loss, LossCause, Notification, Progress, Report, Submission};

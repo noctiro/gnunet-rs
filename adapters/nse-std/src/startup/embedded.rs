@@ -1,7 +1,8 @@
 //! Direct local sources and caller-owned lifetime for the in-process NSE service.
 use super::{
-    Report, configured_limits,
+    ForegroundHooks, Report, configured_limits,
     driver::{Foreground, Sources, run_foreground},
+    reporting::DefaultDiagnostics,
 };
 use crate::{Limits, statistics::NoStatistics};
 use gnunet_config::Configuration;
@@ -60,15 +61,14 @@ pub struct Ready {
 
 pub(super) fn settings(config: &Configuration) -> Result<owner::Config, Box<dyn Error>> {
     let mut settings = owner::Config::default();
-    if config.get(b"NSE", b"INTERVAL").is_some() {
-        settings.interval_micros = config.get_time(b"NSE", b"INTERVAL")?;
+    if let Some(interval) = config.get_optional_time(b"NSE", b"INTERVAL")? {
+        settings.interval_micros = interval;
     }
-    if config.get(b"NSE", b"WORKDELAY").is_some() {
-        settings.work_delay_micros = config.get_time(b"NSE", b"WORKDELAY")?;
+    if let Some(delay) = config.get_optional_time(b"NSE", b"WORKDELAY")? {
+        settings.work_delay_micros = delay;
     }
-    if config.get(b"NSE", b"WORKBITS").is_some() {
-        settings.work_bits =
-            WorkBits::new(u16::try_from(config.get_number(b"NSE", b"WORKBITS")?)?)?;
+    if let Some(bits) = config.get_optional_number(b"NSE", b"WORKBITS")? {
+        settings.work_bits = WorkBits::new(u16::try_from(bits)?)?;
     }
     Ok(settings)
 }
@@ -157,14 +157,15 @@ pub async fn serve_embedded(
                 proof_file,
             },
         },
-        |_, peer| match on_ready.take() {
-            Some(callback) => callback(Ready { peer }),
-            None => Ok(()),
+        ForegroundHooks {
+            ready: |_: &BoundListeners, peer| match on_ready.take() {
+                Some(callback) => callback(Ready { peer }),
+                None => Ok(()),
+            },
+            shutdown: stop.as_mut(),
+            observe_socket: |_| {},
+            diagnostics: DefaultDiagnostics::Silent,
         },
-        stop.as_mut(),
-        |_| {},
-        |_| Ok(()),
-        || false,
         NoStatistics,
         None::<ReadyFuture<Result<(), Box<dyn Error>>>>,
     )

@@ -172,10 +172,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible span setup with deterministic deadline differences"
-    )]
     fn protocol_deadline_caps_both_original_targets() -> Result<(), Fault> {
         let original = Span::new(1_000_000, Duration::from_secs(1))?;
         let capped = original.capped_at(1_500_000)?;

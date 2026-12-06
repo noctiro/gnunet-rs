@@ -2,7 +2,7 @@
 use crate::Error;
 use gnunet_types::Error as Fault;
 use std::{
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -139,6 +139,21 @@ fn count(total: &mut u64, overflow: &mut bool, n: usize) {
         }
     }
 }
+impl Wire {
+    fn poll_write_with(
+        &self,
+        write: impl FnOnce(Pin<&mut TcpStream>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let mut state = self.0.lock().map_err(|_| io_error())?;
+        let socket = state.socket.as_mut().ok_or_else(io_error)?;
+        let result = write(Pin::new(socket));
+        if let Poll::Ready(Ok(n)) = &result {
+            let facts = &mut state.facts;
+            count(&mut facts.written, &mut facts.counter_overflow, *n);
+        }
+        result
+    }
+}
 impl AsyncRead for Wire {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -163,14 +178,22 @@ impl AsyncWrite for Wire {
         cx: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let mut state = self.0.lock().map_err(|_| io_error())?;
-        let socket = state.socket.as_mut().ok_or_else(io_error)?;
-        let result = Pin::new(socket).poll_write(cx, buffer);
-        if let Poll::Ready(Ok(n)) = &result {
-            let facts = &mut state.facts;
-            count(&mut facts.written, &mut facts.counter_overflow, *n);
-        }
-        result
+        self.poll_write_with(|socket| socket.poll_write(cx, buffer))
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        slices: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_with(|socket| socket.poll_write_vectored(cx, slices))
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.0.lock().is_ok_and(|state| {
+            state
+                .socket
+                .as_ref()
+                .is_some_and(AsyncWrite::is_write_vectored)
+        })
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.0.lock().map_err(|_| io_error())?;

@@ -64,7 +64,7 @@ pub struct Limits {
     /// Independent once-captured cleanup span for existing resources only.
     pub cleanup_grace: Duration,
     /// Actual GNS/IDENTITY native-client resource policy.
-    pub lookup: gnunet_gns_host::tld::Limits,
+    pub lookup: gnunet_gns_api_host::lookup::Limits,
     /// Actual bounded result projection and VPN-intent policy.
     pub records: crate::records::Limits,
     /// Actual VPN-client resource policy; default is one original operation.
@@ -80,7 +80,7 @@ impl Default for Limits {
             sessions: 32,
             session_timeout: Duration::from_secs(300),
             cleanup_grace: Duration::from_secs(5),
-            lookup: gnunet_gns_host::tld::Limits {
+            lookup: gnunet_gns_api_host::lookup::Limits {
                 name_bytes: 255,
                 gns: gnunet_gns_client_host::Limits {
                     output: gnunet_service_runtime::framing::Budget {

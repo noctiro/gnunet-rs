@@ -136,10 +136,6 @@ impl Error for Timeout {
 mod tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert native expiry without depending on another timer-driver turn"
-    )]
     fn retries_do_not_replace_the_first_cause_and_late_readiness_is_refused()
     -> Result<(), Box<dyn Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread()

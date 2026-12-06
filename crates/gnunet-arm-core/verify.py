@@ -4,16 +4,16 @@ import argparse,hashlib,json,os,re,shlex,subprocess,sys,time,importlib.util
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
-ARTIFACT_HELPER=ROOT/'tools/cargo_artifacts.py'
+TOOLS = ROOT / "tools"
 sys.dont_write_bytecode=True
-sys.path.insert(0,str(ARTIFACT_HELPER.parent))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+sys.path.insert(0,str(TOOLS))
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 UPSTREAM=None
 PIN='346358e26d4dcc2dc4f51bef5d52dca29c7d8165'
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def input_files(reference):
- files={ROOT/'Cargo.toml',ROOT/'Cargo.lock',ROOT/'rust-toolchain.toml',ARTIFACT_HELPER,ARTIFACT_HELPER.with_name('rust_toolchain.py'),reference}
+ files={ROOT/'Cargo.toml',ROOT/'Cargo.lock',ROOT/'rust-toolchain.toml',ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE,reference}
  for base in [HERE,ROOT/'crates/gnunet-types',ROOT/'crates/gnunet-wire']:
   for p in base.rglob('*'):
    if 'target' in p.relative_to(base).parts:continue

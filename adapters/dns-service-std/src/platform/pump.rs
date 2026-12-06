@@ -285,7 +285,7 @@ impl Pump {
                                         crate::packet::decode_helper_packet(&self.rx[..self.read])
                                             .map_err(io::Error::other)?;
                                     packet.validate_checksums().map_err(io::Error::other)?;
-                                    if packet.protocol() != gnunet_vpn::packet::UDP
+                                    if packet.protocol() != gnunet_wire::ip::UDP
                                         || packet.ports().map_err(io::Error::other)?.0 != 53
                                     {
                                         return Poll::Ready(Err(io::Error::new(
@@ -316,7 +316,7 @@ impl Pump {
                             Poll::Pending => Poll::Pending,
                             Poll::Ready(ReadEvent::Packet(received)) => {
                                 let raw = received.bytes();
-                                let packet = match gnunet_vpn::packet::Packet::parse(raw) {
+                                let packet = match gnunet_wire::ip::Packet::parse(raw) {
                                     Ok(p) => p,
                                     Err(_) => {
                                         self.report.discarded =
@@ -324,7 +324,7 @@ impl Pump {
                                         return Poll::Ready(Ok(true));
                                     }
                                 };
-                                if packet.protocol() != gnunet_vpn::packet::UDP
+                                if packet.protocol() != gnunet_wire::ip::UDP
                                     || packet.ports().map_err(io::Error::other)?.1 != 53
                                     || raw.len() + 8 > 65535
                                 {

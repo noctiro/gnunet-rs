@@ -1,8 +1,4 @@
 //! One bounded pure algorithm model; not an original-C or SETU service profile.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Published CRC, actual peel, source wire packing and estimator lifecycle are independently checked"
-)]
 use gnunet_setu::{
     ibf::{Cell, Decode, Ibf, Key, Order, crc32},
     strata::{ALL_CELLS, BUCKETS, Strata},

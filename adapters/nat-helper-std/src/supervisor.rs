@@ -1,12 +1,12 @@
 //! Original Rust helper child ownership, without a network-provider dependency.
 //! No shell, inherited stdin,
 //! READY protocol or fake process completion. stdout is bounded line framing.
-use gnunet_nat::{
-    address::parse_ipv4,
-    state::{Reversal, Source},
-};
+mod lines;
+
+use gnunet_nat::state::{Reversal, Source};
 pub use gnunet_service_runtime::clock::Bounds;
 use gnunet_types::Error as Fault;
+use lines::Lines;
 use std::{
     future::Future,
     io,
@@ -174,19 +174,48 @@ struct Row {
     helper: Helper,
     role: Role,
     child: Child,
-    stdout: Option<Reader>,
-    bytes: [u8; 256],
-    at: usize,
-    used: usize,
-    line: [u8; 32],
-    line_used: usize,
-    line_until: Option<Instant>,
+    stdout: Option<Output>,
     bounds: Option<Bounds>,
     retiring: Option<Instant>,
     failure: Option<Error>,
     stop_error: Option<io::Error>,
     exit: Option<std::process::ExitStatus>,
     wait_failed: bool,
+}
+struct Output {
+    reader: Reader,
+    lines: Lines,
+}
+impl Row {
+    fn line_deadline(&self) -> Option<Instant> {
+        self.stdout.as_ref()?.lines.deadline()
+    }
+
+    fn poll_stdout(
+        &mut self,
+        cx: &mut Context<'_>,
+        lifetime: Duration,
+    ) -> Poll<Result<Option<Event>, Error>> {
+        let Some(output) = &mut self.stdout else {
+            return Poll::Pending;
+        };
+        if let Some(endpoint) = output.lines.next()? {
+            let Role::Server { local } = self.role else {
+                return Poll::Ready(Err(Fault::Conflict.into()));
+            };
+            return Poll::Ready(Ok(Some(Event::Observation {
+                helper: self.helper,
+                local,
+                remote: endpoint.ip().octets(),
+                port: endpoint.port(),
+            })));
+        }
+        let mut read = ReadBuf::new(output.lines.writable());
+        std::task::ready!(Pin::new(&mut output.reader).poll_read(cx, &mut read))?;
+        let count = read.filled().len();
+        output.lines.received(count, Instant::now(), lifetime)?;
+        Poll::Ready(Ok((count != 0).then_some(Event::Activity)))
+    }
 }
 enum Reader {
     Child(ChildStdout),
@@ -211,15 +240,29 @@ impl AsyncRead for Reader {
 pub struct Supervisor {
     instance: u64,
     next: u64,
-    paths: Paths,
+    client: PathBuf,
+    server: Option<PathBuf>,
     limits: Limits,
     rows: Vec<Row>,
     cursor: usize,
     timer: Pin<Box<Sleep>>,
 }
 impl Supervisor {
-    /// Validate paths and finite bounds, without launching or checking a binary.
+    /// Configure observer and sender paths and validate finite child limits.
     pub fn new(paths: Paths, limits: Limits) -> Result<Self, Error> {
+        Self::with_programs(paths.client, Some(paths.server), limits)
+    }
+
+    /// Own only reversal senders; a server observer cannot be started.
+    pub fn sender_only(client: PathBuf, limits: Limits) -> Result<Self, Error> {
+        Self::with_programs(client, None, limits)
+    }
+
+    fn with_programs(
+        client: PathBuf,
+        server: Option<PathBuf>,
+        limits: Limits,
+    ) -> Result<Self, Error> {
         if limits.children == 0 || limits.line_lifetime.is_zero() || limits.retirement.is_zero() {
             return Err(Fault::InvalidInput.into());
         }
@@ -229,7 +272,8 @@ impl Supervisor {
         Ok(Self {
             instance,
             next: 1,
-            paths,
+            client,
+            server,
             limits,
             rows: Vec::new(),
             cursor: 0,
@@ -270,13 +314,10 @@ impl Supervisor {
             helper,
             role,
             child,
-            stdout,
-            bytes: [0; 256],
-            at: 0,
-            used: 0,
-            line: [0; 32],
-            line_used: 0,
-            line_until: None,
+            stdout: stdout.map(|reader| Output {
+                reader,
+                lines: Lines::new(),
+            }),
             bounds,
             retiring: None,
             failure: None,
@@ -287,11 +328,13 @@ impl Supervisor {
     }
     /// Start a real server for one actual currently-present local IPv4 lease.
     pub fn start_server(&mut self, local: [u8; 4]) -> Result<Helper, Error> {
-        if !self.paths.server.is_absolute() {
-            return Err(Fault::Unavailable.into());
-        }
+        let server = self
+            .server
+            .as_ref()
+            .filter(|path| path.is_absolute())
+            .ok_or(Fault::Unavailable)?;
+        let mut command = Command::new(server);
         let helper = self.next()?;
-        let mut command = Command::new(&self.paths.server);
         command
             .arg(Ipv4Addr::from(local).to_string())
             .stdin(Stdio::null())
@@ -303,8 +346,7 @@ impl Supervisor {
         let reader = None;
         #[cfg(windows)]
         let reader = {
-            let (reader, writer) = gnunet_native::pipe::output_pair()?;
-            let reader = gnunet_service_runtime::pipe::OutputReader::new(reader)?;
+            let (reader, writer) = gnunet_service_runtime::pipe::OutputReader::pair()?;
             command.stdout(Stdio::from(writer));
             Some(Reader::Pipe(reader))
         };
@@ -341,11 +383,11 @@ impl Supervisor {
         role: Role,
     ) -> Result<Helper, Error> {
         bounds.check(clock)?;
-        if !self.paths.client.is_absolute() {
+        if !self.client.is_absolute() {
             return Err(Fault::Unavailable.into());
         }
         let helper = self.next()?;
-        let mut command = Command::new(&self.paths.client);
+        let mut command = Command::new(&self.client);
         command
             .arg(Ipv4Addr::from(reversal.local).to_string())
             .arg(Ipv4Addr::from(reversal.remote).to_string())
@@ -382,7 +424,6 @@ impl Supervisor {
             );
             row.stdout = None;
             row.bounds = None;
-            row.line_until = None;
             row.stop_error = row.child.start_kill().err();
         }
     }
@@ -410,7 +451,7 @@ impl Supervisor {
         let now = Instant::now();
         for i in 0..self.rows.len() {
             if self.rows[i].bounds.is_some_and(|b| now >= b.hard())
-                || self.rows[i].line_until.is_some_and(|t| now >= t)
+                || self.rows[i].line_deadline().is_some_and(|t| now >= t)
             {
                 self.stop_index(i, Some(Fault::Deadline.into()));
             }
@@ -422,7 +463,7 @@ impl Supervisor {
                 r.bounds
                     .map(|b| b.hard())
                     .into_iter()
-                    .chain(r.line_until)
+                    .chain(r.line_deadline())
                     .chain(r.retiring)
             })
             .min();
@@ -487,45 +528,6 @@ impl Supervisor {
         }
         None
     }
-    fn line(row: &mut Row) -> Result<Option<Event>, Error> {
-        while row.at < row.used {
-            let b = row.bytes[row.at];
-            row.at += 1;
-            if b == b'\n' {
-                let line = &row.line[..row.line_used];
-                let (remote, port) = if let Some(n) = line.iter().position(|&b| b == b':') {
-                    let remote = parse_ipv4(&line[..n])?;
-                    let value =
-                        core::str::from_utf8(&line[n + 1..]).map_err(|_| Fault::Malformed)?;
-                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                        return Err(Fault::Malformed.into());
-                    }
-                    (remote, value.parse::<u16>().map_err(|_| Fault::Malformed)?)
-                } else {
-                    (parse_ipv4(line)?, 0)
-                };
-                row.line_used = 0;
-                row.line_until = None;
-                let Role::Server { local } = row.role else {
-                    return Err(Fault::Conflict.into());
-                };
-                return Ok(Some(Event::Observation {
-                    helper: row.helper,
-                    local,
-                    remote,
-                    port,
-                }));
-            }
-            if row.line_used >= row.line.len() {
-                return Err(Fault::TooLarge.into());
-            }
-            row.line[row.line_used] = b;
-            row.line_used += 1;
-        }
-        row.at = 0;
-        row.used = 0;
-        Ok(None)
-    }
     /// Poll one actual bounded read/wait. Source callbacks require the caller's
     /// current helper/interface generation check; output is never moved to a retry.
     pub fn poll(&mut self, cx: &mut Context<'_>, now: Option<u64>) -> Poll<Event> {
@@ -544,45 +546,18 @@ impl Supervisor {
                     role: row.role,
                 });
             }
-            if self.rows[i].retiring.is_none() {
-                match Self::line(&mut self.rows[i]) {
-                    Ok(Some(e)) => {
+            if self.rows[i].retiring.is_none()
+                && let Poll::Ready(result) = self.rows[i].poll_stdout(cx, self.limits.line_lifetime)
+            {
+                match result {
+                    Ok(Some(event)) => {
                         self.cursor = (i + 1) % self.rows.len();
-                        return Poll::Ready(e);
+                        return Poll::Ready(event);
                     }
-                    Err(e) => {
-                        self.stop_index(i, Some(e));
-                        return Poll::Ready(Event::Activity);
-                    }
-                    Ok(None) => {}
+                    Ok(None) => self.stop_index(i, None),
+                    Err(error) => self.stop_index(i, Some(error)),
                 }
-                let row = &mut self.rows[i];
-                if let Some(stdout) = &mut row.stdout {
-                    let mut read = ReadBuf::new(&mut row.bytes);
-                    match Pin::new(stdout).poll_read(cx, &mut read) {
-                        Poll::Pending => {}
-                        Poll::Ready(Err(e)) => {
-                            self.stop_index(i, Some(e.into()));
-                            return Poll::Ready(Event::Activity);
-                        }
-                        Poll::Ready(Ok(())) => {
-                            let used = read.filled().len();
-                            if used == 0 {
-                                let failure = (row.line_used != 0).then(|| Fault::Truncated.into());
-                                self.stop_index(i, failure);
-                            } else {
-                                row.used = used;
-                                row.at = 0;
-                                if row.line_until.is_none() {
-                                    row.line_until =
-                                        Instant::now().checked_add(self.limits.line_lifetime);
-                                }
-                                self.cursor = (i + 1) % self.rows.len();
-                            }
-                            return Poll::Ready(Event::Activity);
-                        }
-                    }
-                }
+                return Poll::Ready(Event::Activity);
             }
             if self.rows[i].exit.is_none() && !self.rows[i].wait_failed {
                 let status = {

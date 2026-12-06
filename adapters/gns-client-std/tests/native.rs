@@ -1,9 +1,5 @@
 //! Native local framing, original query debt and independent reply budgets.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual native IO assertions verify original ownership and independent query progress"
-)]
-use gnunet_client::gns::{Lookup, encode_result};
+use gnunet_client::gns::{Lookup, RESULT_HEADER_LEN, encode_result};
 use gnunet_gns_client_host::{
     BoundedClient, EndpointSource, Instance, Limits, LocalOptions, LossCause, Parameters, Progress,
     RecordData, RecordFlags, RecordType, ZoneKey, ZoneKeyType,
@@ -59,17 +55,18 @@ async fn frame(stream: &mut UnixStream) -> Result<Vec<u8>, Failure> {
     Ok(bytes)
 }
 fn reply(request: &[u8], count: usize) -> Result<Vec<u8>, Failure> {
-    let id = Lookup::decode(request)?.id();
     let record = RecordData {
         expiration_time: u64::MAX,
         record_type: RecordType::A,
         flags: RecordFlags::from_bits_preserve(0),
         data: &[192, 0, 2, 17],
     };
-    let records = vec![record; count];
-    let mut output = vec![0; 1024];
-    let len = encode_result(id, &records, &mut output)?;
-    output.truncate(len);
+    encode_reply(request, &vec![record; count])
+}
+fn encode_reply(request: &[u8], records: &[RecordData<'_>]) -> Result<Vec<u8>, Failure> {
+    let id = Lookup::decode(request)?.id();
+    let mut output = vec![0; RESULT_HEADER_LEN + gnunet_gnsrecord::serialized_len(records)?];
+    encode_result(id, records, &mut output)?;
     Ok(output)
 }
 async fn step<'a, const R: usize, const N: usize>(
@@ -156,13 +153,7 @@ async fn canceled_partial_frame_drains_same_mq_then_live_reply_survives_close()
     ));
     assert!(matches!(client.drive(None).await?, Progress::Closed));
     assert_eq!(
-        answer
-            .result()?
-            .records()
-            .iter()
-            .next()
-            .ok_or("record")??
-            .data,
+        answer.records().iter().next().ok_or("record")??.data,
         &[192, 0, 2, 17]
     );
     server.await??;
@@ -285,6 +276,7 @@ async fn observation_wait_deadline_does_not_cancel_a_live_original_query() -> Re
 #[tokio::test(flavor = "current_thread")]
 async fn one_record_budget_refusal_keeps_another_original_query_on_the_same_mq()
 -> Result<(), Failure> {
+    const LARGE_DATA: [u8; 8192] = [b'x'; 8192];
     let d = Directory::new()?;
     let path = d.0.join("gns");
     let listener = UnixListener::bind(&path)?;
@@ -292,9 +284,17 @@ async fn one_record_budget_refusal_keeps_another_original_query_on_the_same_mq()
         let (mut socket, _) = listener.accept().await?;
         let large = frame(&mut socket).await?;
         let healthy = frame(&mut socket).await?;
-        let mut bytes = reply(&large, 2)?;
-        bytes.extend_from_slice(&reply(&healthy, 1)?);
-        socket.write_all(&bytes).await?;
+        let record = RecordData {
+            expiration_time: u64::MAX,
+            record_type: RecordType::TXT,
+            flags: RecordFlags::from_bits_preserve(0),
+            data: &LARGE_DATA,
+        };
+        socket.write_all(&reply(&large, 2)?).await?;
+        socket.write_all(&encode_reply(&large, &[record])?).await?;
+        socket
+            .write_all(&encode_reply(&healthy, &[record])?)
+            .await?;
         assert_eq!(socket.read(&mut [0]).await?, 0);
         Ok::<_, Failure>(())
     });
@@ -308,10 +308,11 @@ async fn one_record_budget_refusal_keeps_another_original_query_on_the_same_mq()
     let large = client.lookup(parameters(), b"large")?;
     let healthy = client.lookup(parameters(), b"healthy")?;
     let until = Instant::now() + Duration::from_secs(3);
-    let mut done = false;
+    let mut retained = None;
     let mut refused = 0;
+    let mut ignored = 0;
     let mut original_epoch = None;
-    while !done && Instant::now() < until {
+    while retained.is_none() && Instant::now() < until {
         match step(&mut client, until).await? {
             Progress::Connected(epoch) => {
                 assert!(original_epoch.is_none());
@@ -329,10 +330,16 @@ async fn one_record_budget_refusal_keeps_another_original_query_on_the_same_mq()
                 assert!(client.live(healthy));
                 refused += 1;
             }
+            Progress::Ignored(epoch) => {
+                assert_eq!(Some(epoch), original_epoch);
+                assert!(!client.live(large));
+                assert!(client.live(healthy));
+                ignored += 1;
+            }
             Progress::Answer(answer) => {
                 assert_eq!(answer.query(), healthy);
                 assert_eq!(Some(answer.epoch()), original_epoch);
-                done = true;
+                retained = Some(answer);
             }
             Progress::Lost { .. } => {
                 return Err("one local reply budget retired unrelated original query/MQ".into());
@@ -340,12 +347,25 @@ async fn one_record_budget_refusal_keeps_another_original_query_on_the_same_mq()
             _ => {}
         }
     }
-    assert!(
-        done,
-        "healthy query must finish despite another query exceeding the local record budget"
-    );
     assert_eq!(refused, 1);
+    assert_eq!(ignored, 1);
     let _original = client.close();
+    let answer = retained.ok_or("healthy query did not finish on the original connection")?;
+    let records = answer.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records.padding().len(),
+        8192 - gnunet_gnsrecord::RECORD_HEADER_LEN
+    );
+    let mut iter = records.iter();
+    let record = iter.next().ok_or("missing record")??;
+    assert_eq!(record.data, &LARGE_DATA);
+    assert!(std::ptr::eq(
+        record.data,
+        &answer.bytes()[RESULT_HEADER_LEN + gnunet_gnsrecord::RECORD_HEADER_LEN
+            ..RESULT_HEADER_LEN + records.record_bytes().len()],
+    ));
+    assert!(iter.next().is_none());
     server.await??;
     Ok(())
 }

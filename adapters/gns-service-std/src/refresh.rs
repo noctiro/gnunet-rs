@@ -1,20 +1,21 @@
 //! Independent, bounded refresh owners. No foreground query/effect capability is
 //! retained and no background failure is delivered as a caller lookup result.
-use crate::{Bounds, Close, Operation, Provider, Value};
-use gnunet_gns::{CacheRefresh, EffectKind};
+use crate::expiry_checkpoint::{Checkpoint, Eligibility, WakeCutoff};
+use crate::{Bounds, Operation, RefreshEffect, Value};
+use gnunet_gns::{CacheRefresh, RefreshCandidate, Resolver};
 use gnunet_resources::PackedSlot;
 use gnunet_types::{AbsoluteTime, Duration, Error};
 use gnunet_wire::official::OwnedFrame;
 use std::{
     future::Future,
-    mem,
+    num::NonZeroU64,
     pin::Pin,
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
 
 mod jobs;
-use jobs::{Jobs, Lane, Phase, Start, Task};
+use jobs::{Jobs, Lane};
 
 /// Explicit background resource policy, independent of foreground admission.
 #[derive(Clone, Copy, Debug)]
@@ -89,7 +90,7 @@ pub enum Event<E, R> {
         /// Actual original callback, separate from any foreground result.
         value: Result<Value, E>,
     },
-    /// Actual NAMECACHE status. Only1 means its local cache operation succeeded.
+    /// Actual NAMECACHE status. Only 1 means its local cache operation succeeded.
     Stored {
         /// Independent original refresh coordinate.
         id: Id,
@@ -173,23 +174,15 @@ pub struct Stats {
     pub candidates: u64,
     /// Actual strictly-fresher authenticated selections.
     pub selected: u64,
-    /// Actual status1 value callbacks, not remote publications. Outcomes seen
+    /// Actual status 1 value callbacks, not remote publications. Outcomes seen
     /// only during retirement remain in their original typed native reports.
     pub stored: u64,
 }
 type Observation<O> = Event<<O as Operation>::Error, <O as Operation>::Report>;
 
-enum Retirement<O: Operation> {
-    Pending,
-    Done,
-    Closing(Observation<O>),
-    Closed(Observation<O>),
-}
-
 pub(crate) struct Pool<O: Operation> {
     jobs: Jobs<O>,
     limits: Limits,
-    core: gnunet_gns::Limits,
     serial: u64,
     turn: usize,
     closing: bool,
@@ -198,7 +191,7 @@ pub(crate) struct Pool<O: Operation> {
 }
 
 impl<O: Operation> Pool<O> {
-    pub(crate) fn new(limits: Limits, core: gnunet_gns::Limits) -> Result<Self, Error> {
+    pub(crate) fn new(limits: Limits) -> Result<Self, Error> {
         if limits.jobs > 64
             || limits.jobs > 0
                 && (limits.timeout.0 == 0
@@ -213,7 +206,6 @@ impl<O: Operation> Pool<O> {
         Ok(Self {
             jobs: Jobs::new(limits.jobs)?,
             limits,
-            core,
             serial: 0,
             turn: 0,
             closing: false,
@@ -315,77 +307,16 @@ impl<O: Operation> Pool<O> {
         }
     }
 
-    fn refuse(&mut self, slot: PackedSlot, reason: Error) -> Observation<O> {
-        Event::Refused {
-            id: Some(self.jobs.stop(slot)),
-            reason,
-        }
-    }
-
     pub(crate) fn poll_close(&mut self) -> Option<Observation<O>> {
-        while let Some(slot) = self.jobs.next(Lane::Retire) {
-            let progress: Retirement<O> = self.jobs.edit(slot, |row| {
-                let id = row.id;
-                let retiring = match &mut row.phase {
-                    Phase::Retiring(retiring) => retiring,
-                    Phase::Done => return Retirement::Done,
-                    #[expect(
-                        clippy::unreachable,
-                        reason = "the retirement queue only accepts stopped or retiring refreshes"
-                    )]
-                    _ => unreachable!("retirement owns only stopped or retiring slots"),
-                };
-                let stage = retiring.task.stage;
-                if let Some(error) = retiring.error.take() {
-                    return Retirement::Closing(Event::RetireFailed { id, stage, error });
-                }
-                let task = &mut retiring.task;
-                match task
-                    .operation
-                    .poll_close(&mut Context::from_waker(&task.wake))
-                {
-                    Poll::Pending => Retirement::Pending,
-                    Poll::Ready(Close::Activity) => {
-                        Retirement::Closing(Event::Retiring { id, stage })
-                    }
-                    Poll::Ready(Close::Failed(error)) => {
-                        retiring.pending = None;
-                        Retirement::Closing(Event::RetireFailed { id, stage, error })
-                    }
-                    Poll::Ready(Close::Closed(report)) => {
-                        row.phase = retiring
-                            .pending
-                            .take()
-                            .map_or(Phase::Done, |pending| Phase::Start(Start::Cache(pending)));
-                        Retirement::Closed(Event::Retired { id, stage, report })
-                    }
-                }
-            });
-            match progress {
-                Retirement::Pending => {}
-                Retirement::Done => {
-                    return Some(Event::Finished {
-                        id: self.jobs.finish(slot),
-                    });
-                }
-                Retirement::Closing(event) => {
-                    self.jobs.progress(slot);
-                    return Some(event);
-                }
-                Retirement::Closed(event) => {
-                    self.jobs.forget_wake(slot);
-                    self.jobs.progress(slot);
-                    return Some(event);
-                }
-            }
-        }
-        None
+        self.jobs.poll_close()
     }
 
-    pub(crate) fn poll<P: Provider<Operation = O>>(
+    pub(crate) fn poll(
         &mut self,
         now: AbsoluteTime,
-        provider: &mut P,
+        mut start: impl FnMut(RefreshEffect<'_>, Bounds) -> Result<O, O::Error>,
+        resolver: &mut gnunet_gns::Resolver<'_>,
+        checkpoint: Option<&Checkpoint>,
     ) -> Option<Observation<O>> {
         if let Some((until, slot)) = self.jobs.canonical()
             && now >= until
@@ -398,11 +329,15 @@ impl<O: Operation> Pool<O> {
             self.turn = (self.turn + 1) % LANES.len();
             let event = match lane {
                 Lane::Retire => self.poll_close(),
-                Lane::Start => self
-                    .jobs
-                    .next(lane)
-                    .map(|slot| self.start(slot, now, provider)),
-                Lane::Value => self.receive(now),
+                Lane::Start => self.jobs.poll_start(
+                    now,
+                    self.limits.timeout,
+                    |block, required| {
+                        Self::checkpoint_wait(resolver, checkpoint, now, block, required)
+                    },
+                    &mut start,
+                ),
+                Lane::Value => self.receive(now, resolver),
             };
             if event.is_some() {
                 return event;
@@ -411,79 +346,39 @@ impl<O: Operation> Pool<O> {
         None
     }
 
-    #[expect(
-        clippy::unreachable,
-        reason = "the start queue only accepts prepared refreshes"
-    )]
-    fn start<P: Provider<Operation = O>>(
-        &mut self,
-        slot: PackedSlot,
-        now: AbsoluteTime,
-        provider: &mut P,
-    ) -> Observation<O> {
-        let bounds = match self.jobs.edit(slot, |row| row.arm(self.limits.timeout)) {
-            Ok(bounds) => bounds,
-            Err(reason) => return self.refuse(slot, reason),
-        };
-        if bounds.expired(now) {
-            return self.expire(slot);
-        }
-        let wake = match self.jobs.install(slot) {
-            Ok(wake) => wake,
-            Err(reason) => {
-                self.jobs.forget_wake(slot);
-                return self.refuse(slot, reason);
-            }
-        };
-        let event = self.jobs.edit(slot, |row| {
-            let id = row.id;
-            let Phase::Start(start) = mem::replace(&mut row.phase, Phase::Done) else {
-                unreachable!("the start queue only holds prepared refreshes");
-            };
-            let (stage, effect) = match start {
-                Start::Remote => (Stage::Remote, row.intent.effect()),
-                Start::Cache(block) if block.expiration() <= now.as_micros() => {
-                    return Event::Refused {
-                        id: Some(id),
-                        reason: Error::Timeout,
-                    };
-                }
-                Start::Cache(block) => (Stage::Cache, EffectKind::CachePut { block }),
-            };
-            if bounds.expired(now) {
-                return Event::Expired { id };
-            }
-            match provider.start(&effect, bounds) {
-                Ok(operation) => {
-                    row.phase = Phase::Running(Task {
-                        operation,
-                        stage,
-                        wake,
-                    });
-                    let expired = bounds.expired(now);
-                    if expired {
-                        row.retire(None);
-                    }
-                    Event::Started { id, stage, expired }
-                }
-                Err(error) => Event::Failed {
-                    id,
-                    stage,
-                    error,
-                    expired: bounds.expired(now),
-                },
-            }
-        });
-        if !matches!(event, Event::Started { .. }) {
-            self.jobs.forget_wake(slot);
-        }
-        self.jobs.progress(slot);
-        event
+    pub(crate) fn checkpoint_progress(&mut self, ready: WakeCutoff) {
+        self.jobs.schedule_checkpoint_waiters(ready);
     }
 
-    fn receive(&mut self, now: AbsoluteTime) -> Option<Observation<O>> {
-        while let Some(slot) = self.jobs.next(Lane::Value) {
-            let (id, bounds, task) = self.jobs.running(slot);
+    fn checkpoint_wait(
+        resolver: &Resolver<'_>,
+        checkpoint: Option<&Checkpoint>,
+        now: AbsoluteTime,
+        block: &RefreshCandidate,
+        required: Option<NonZeroU64>,
+    ) -> Result<Option<NonZeroU64>, Error> {
+        if block.expiration() == now.as_micros() {
+            return Err(Error::Timeout);
+        }
+        let revision = resolver.refresh_cache_put_dependency(block, now.as_micros())?;
+        let Some(revision) = NonZeroU64::new(revision.max(required.map_or(0, NonZeroU64::get)))
+        else {
+            return Ok(None);
+        };
+        match Eligibility::of(checkpoint, revision.get()) {
+            Eligibility::Committed => Ok(None),
+            Eligibility::Failed => Err(Error::Storage),
+            Eligibility::Pending => Ok(Some(revision)),
+        }
+    }
+
+    fn receive(
+        &mut self,
+        now: AbsoluteTime,
+        resolver: &mut gnunet_gns::Resolver<'_>,
+    ) -> Option<Observation<O>> {
+        while let Some((slot, id, task)) = self.jobs.next_value() {
+            let bounds = task.bounds;
             if bounds.expired(now) {
                 return Some(self.expire(slot));
             }
@@ -515,7 +410,7 @@ impl<O: Operation> Pool<O> {
             };
             return Some(match (stage, value) {
                 (Stage::Remote, Value::Block(block)) => {
-                    self.candidate(slot, id, bounds, now, block)
+                    self.candidate(slot, id, bounds, now, block, resolver)
                 }
                 (Stage::Cache, Value::Stored(status)) => {
                     if status == 1 {
@@ -524,8 +419,8 @@ impl<O: Operation> Pool<O> {
                     self.jobs.stop(slot);
                     Event::Stored { id, status }
                 }
-                (Stage::Remote, Value::End) => self.refuse(slot, Error::NotFound),
-                _ => self.refuse(slot, Error::Malformed),
+                (Stage::Remote, Value::End) => self.jobs.refuse(slot, Error::NotFound),
+                _ => self.jobs.refuse(slot, Error::Malformed),
             });
         }
         None
@@ -538,23 +433,22 @@ impl<O: Operation> Pool<O> {
         bounds: Bounds,
         now: AbsoluteTime,
         block: OwnedFrame,
+        resolver: &mut gnunet_gns::Resolver<'_>,
     ) -> Observation<O> {
         self.stats.candidates = self.stats.candidates.saturating_add(1);
-        let (result, exhausted) = self.jobs.edit(slot, |row| {
-            let result = row.intent.candidate(block, now.as_micros(), self.core);
-            (result, row.intent.remaining() == 0)
-        });
+        let intent = self.jobs.intent_mut(slot);
+        let result = resolver.refresh_candidate(intent, block, now.as_micros());
+        let exhausted = intent.remaining() == 0;
         if bounds.expired(now) {
             return self.expire(slot);
         }
         match result {
             Ok(Some(block)) => {
                 if block.retained_bytes() > self.limits.bytes - self.jobs.bytes() {
-                    return self.refuse(slot, Error::Capacity);
+                    return self.jobs.refuse(slot, Error::Capacity);
                 }
                 let expiration = block.expiration();
-                self.jobs.edit(slot, |row| row.retire(Some(block)));
-                self.jobs.progress(slot);
+                self.jobs.select(slot, block);
                 self.stats.selected = self.stats.selected.saturating_add(1);
                 Event::Selected { id, expiration }
             }

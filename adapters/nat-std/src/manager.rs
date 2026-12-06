@@ -1,13 +1,19 @@
 //! Actual caller-polled NAT service business/IO owner. Jobs and mappings retain
 //! original Source/Provider/bounds; outcomes are applied only to those originals.
+mod interface_scan;
+mod mapping_admission;
 #[cfg(test)]
 mod mapping_tests;
+#[cfg(feature = "reversal")]
+mod reversal;
+#[cfg(feature = "reversal")]
+use reversal::ReversalWorkers;
 
+/// Actual original cause, retaining concrete clock/DNS/IGD/helper failures.
+pub use crate::Failure;
 use crate::{
     Error,
     deadline::{Bounds, Gate},
-    helpers::{Helper, Supervisor},
-    interfaces,
     resolve::Lookup,
     settings::{External, Settings},
     upnp::{self, Device, Mapping, Protocol},
@@ -28,19 +34,13 @@ use gnunet_wire::official::nat::{self, AddressClass};
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
-    io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    io::AsyncWriteExt,
-    time::{Instant, Sleep},
-};
-/// Actual original cause, retaining concrete clock/DNS/IGD/helper failures.
-pub type Failure = Box<dyn std::error::Error>;
+use tokio::time::{Instant, Sleep};
 /// Actual service-side provider/cleanup observations, never fake IPC ACKs.
 #[derive(Debug)]
 pub enum Event {
@@ -69,13 +69,21 @@ pub enum Event {
         /// Original external port.
         port: u16,
     },
-    /// Actual local test send/helper completion, not remote receipt.
-    TestWritten {
-        /// Original test requester.
-        source: Source,
-    },
     /// Actual original child observation/loss/wait error.
+    #[cfg(feature = "reversal")]
     Helper(crate::helpers::Event),
+    /// A consumed observer line could not be queued for its original subscribers.
+    #[cfg(feature = "reversal")]
+    ReversalDropped {
+        /// Child generation that produced the observation.
+        helper: crate::helpers::Helper,
+        /// Local interface watched by this child.
+        local: std::net::Ipv4Addr,
+        /// Remote address and port parsed from the observation.
+        remote: std::net::SocketAddrV4,
+        /// Reason no notification was queued.
+        error: Fault,
+    },
 }
 #[derive(Clone, Copy)]
 struct Due {
@@ -100,12 +108,6 @@ struct Client {
     dns: Option<Provider>,
     next_dns: Option<Due>,
     next_mapping: Option<Due>,
-}
-struct Interface {
-    local: [u8; 4],
-    helper: Option<Helper>,
-    retry: Option<Instant>,
-    backoff: Duration,
 }
 #[derive(Clone)]
 struct Intent {
@@ -168,9 +170,6 @@ fn observe_cleanup(
 }
 #[derive(Clone)]
 enum Kind {
-    Test {
-        source: Source,
-    },
     Dns {
         source: Source,
         provider: Provider,
@@ -201,9 +200,7 @@ enum Kind {
 impl Kind {
     fn source(&self) -> Option<Source> {
         match self {
-            Self::Test { source } | Self::Dns { source, .. } | Self::Discover { source, .. } => {
-                Some(*source)
-            }
+            Self::Dns { source, .. } | Self::Discover { source, .. } => Some(*source),
             Self::Add { intent: i, .. }
             | Self::Delete { intent: i, .. }
             | Self::Refresh { intent: i, .. } => Some(i.source),
@@ -212,7 +209,6 @@ impl Kind {
     }
 }
 enum Output {
-    TestWritten,
     Dns(Vec<Advertised>),
     Selected(Box<upnp::SelectionReport>),
     Mapped {
@@ -231,13 +227,18 @@ struct Job {
     id: u64,
     kind: Kind,
     bounds: Bounds,
-    future: Option<JobFuture>,
-    result: Option<Result<Output, Failure>>,
 }
-fn retire_reads(row: &mut Job, observe: &mut impl FnMut(Event)) {
-    // Stop original IO before exposing/draining its read observations. Each
-    // take moves this same Vec once; a previously completed report leaves it empty.
-    row.future = None;
+struct PendingJob {
+    job: Job,
+    future: JobFuture,
+}
+impl PendingJob {
+    /// Drop the original I/O before committing or retiring its observations.
+    fn stop_io(self) -> Job {
+        self.job
+    }
+}
+fn retire_reads(row: &Job, observe: &mut impl FnMut(Event)) {
     if let Kind::Discover {
         source,
         observations,
@@ -283,8 +284,14 @@ impl std::error::Error for SharedUpnp {
     }
 }
 struct Fresh {
+    source: FreshSource,
     provider: Provider,
     until: Due,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreshSource {
+    Existing(Provider),
+    PassiveStun(SocketAddress),
 }
 /// Actual native/committed state owner. Constructor opens no listener or socket.
 /// Periodic work creates a fresh job only after its previous original finishes.
@@ -296,17 +303,16 @@ pub struct Manager {
     clock: Arc<dyn RuntimeClock>,
     interface_provider: Provider,
     external_provider: Provider,
-    interfaces: Vec<Interface>,
-    addresses: Vec<Advertised>,
+    // A completed empty scan rules out IPv4 mappings; no scan says nothing.
+    interfaces: Option<Vec<[u8; 4]>>,
     clients: Vec<Client>,
-    jobs: Vec<Job>,
+    jobs: Vec<PendingJob>,
     leases: Vec<Lease>,
     fresh: Vec<Fresh>,
     cleanup_queue: VecDeque<Cleanup>,
     unresolved: usize,
-    retire_sources: Vec<Source>,
-    stun: Vec<(SocketAddress, Provider)>,
-    helpers: Option<Supervisor>,
+    #[cfg(feature = "reversal")]
+    reversal: Option<ReversalWorkers>,
     next: u64,
     next_scan: Due,
     next_external: Due,
@@ -315,7 +321,6 @@ pub struct Manager {
     timer: Pin<Box<Sleep>>,
     cursor: usize,
     stopping: bool,
-    helper_first: bool,
     network_changes: NetworkChanges,
     socket_policy: SocketPolicy,
     scan_first: bool,
@@ -354,17 +359,23 @@ impl Manager {
         if !Arc::ptr_eq(&resolver.clock(), &clock) {
             return Err(Fault::InvalidInput.into());
         }
+        #[cfg(feature = "reversal")]
         if settings.helpers.is_some() && socket_policy.is_protected() {
             return Err(Fault::Unsupported.into());
         }
+        #[cfg(feature = "reversal")]
+        let (settings, reversal) = {
+            let mut settings = settings;
+            let reversal = settings
+                .helpers
+                .take()
+                .map(ReversalWorkers::new)
+                .transpose()?;
+            (settings, reversal)
+        };
         let mut core = Core::new(limits)?;
         let interface_provider = core.provider_started(ProviderKind::Interface)?;
         let external_provider = core.provider_started(ProviderKind::ExternalIp)?;
-        let helpers = settings
-            .helpers
-            .as_ref()
-            .map(|helpers| Supervisor::new(helpers.paths.clone(), helpers.limits))
-            .transpose()?;
         let now = clock.sample()?.now.as_micros();
         let native = Instant::now();
         let subscription = clock.subscribe()?;
@@ -386,17 +397,15 @@ impl Manager {
             clock,
             interface_provider,
             external_provider,
-            interfaces: Vec::new(),
-            addresses: Vec::new(),
+            interfaces: None,
             clients: Vec::new(),
             jobs: Vec::new(),
             leases: Vec::new(),
             fresh: Vec::new(),
             cleanup_queue,
             unresolved: 0,
-            retire_sources: Vec::new(),
-            stun: Vec::new(),
-            helpers,
+            #[cfg(feature = "reversal")]
+            reversal,
             next: 1,
             next_scan: Due {
                 absolute: now,
@@ -411,7 +420,6 @@ impl Manager {
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
             cursor: 0,
             stopping: false,
-            helper_first: false,
             network_changes,
             socket_policy,
             scan_first: true,
@@ -433,20 +441,19 @@ impl Manager {
     pub fn take_notification(&mut self) -> Option<state::Event> {
         self.core.take_event()
     }
+    pub(crate) fn take_notification_for(&mut self, source: Source) -> Option<state::EventKind> {
+        self.core.take_event_for(source)
+    }
     /// Current cleanup/child debt; shutdown is complete only when this iszero.
     pub fn pending(&self) -> usize {
-        self.jobs.len()
-            + self.helpers.as_ref().map_or(0, Supervisor::pending)
-            + self.leases.len()
-            + self.cleanup_queue.len()
+        let pending = self.jobs.len() + self.leases.len() + self.cleanup_queue.len();
+        #[cfg(feature = "reversal")]
+        let pending = pending + self.reversal.as_ref().map_or(0, ReversalWorkers::pending);
+        pending
     }
     /// Mapping removal or helper retirement which could not be established.
     pub const fn unresolved(&self) -> usize {
         self.unresolved
-    }
-    /// Source whose actual local forwarding interface vanished. Native SERVICE must physically close only this original before any further IO on it.
-    pub fn take_retirement(&mut self) -> Option<Source> {
-        self.retire_sources.pop()
     }
     fn serial(&mut self) -> Result<u64, Failure> {
         let n = self.next;
@@ -460,12 +467,9 @@ impl Manager {
         bounds.check(&*self.clock)?;
         self.jobs.try_reserve(1).map_err(|_| Fault::Capacity)?;
         let id = self.serial()?;
-        self.jobs.push(Job {
-            id,
-            kind,
-            bounds,
-            future: Some(future),
-            result: None,
+        self.jobs.push(PendingJob {
+            job: Job { id, kind, bounds },
+            future,
         });
         Ok(id)
     }
@@ -519,7 +523,9 @@ impl Manager {
                     external: reg.external,
                     dns: None,
                     next_dns: None,
-                    next_mapping: if self.settings.enable_upnp {
+                    next_mapping: if self.settings.enable_upnp
+                        && mapping_admission::has_mapping_bindings(protocol, &bindings)
+                    {
                         Some(Due::after(&*self.clock, self.settings.mapping_interval)?)
                     } else {
                         None
@@ -551,38 +557,10 @@ impl Manager {
                     }
                     _ => {}
                 }
+                let mapping_enabled = client.next_mapping.is_some();
                 self.clients.push(client);
-                if self.settings.enable_upnp {
-                    for binding in bindings {
-                        if let SocketAddress::V4 { ip, port } = binding {
-                            if port == 0 {
-                                continue;
-                            }
-                            let proto = match protocol {
-                                6 => Protocol::Tcp,
-                                17 => Protocol::Udp,
-                                _ => continue,
-                            };
-                            let locals: Vec<[u8; 4]> = if ip == [0; 4] {
-                                self.interfaces.iter().map(|i| i.local).collect()
-                            } else if binding.is_private() {
-                                vec![ip]
-                            } else {
-                                Vec::new()
-                            };
-                            for local in locals {
-                                if let Err(error) =
-                                    self.start_discover(source, Ipv4Addr::from(local), port, proto)
-                                {
-                                    observe(Event::Failed {
-                                        job: 0,
-                                        source: Some(source),
-                                        error,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                if mapping_enabled {
+                    self.queue_mapping_discovery(source, observe)?;
                 }
             }
             nat::Request::Stun { sender, payload } => {
@@ -597,19 +575,8 @@ impl Manager {
                 if !matches!(address, SocketAddress::V4 { .. }) {
                     return Ok(());
                 }
-                let provider = if let Some((_, p)) = self.stun.iter().find(|(s, _)| *s == sender) {
-                    *p
-                } else {
-                    if self.stun.len() >= self.settings.jobs {
-                        return Err(Fault::WouldBlock.into());
-                    }
-                    self.stun.try_reserve(1).map_err(|_| Fault::Capacity)?;
-                    let p = self.core.provider_started(ProviderKind::Stun)?;
-                    self.stun.push((sender, p));
-                    p
-                };
                 self.publish_fresh(
-                    provider,
+                    FreshSource::PassiveStun(sender),
                     &[Advertised {
                         address: address.with_port(0),
                         class: AddressClass(AddressClass::EXTERN.0 | AddressClass::GLOBAL.0),
@@ -618,141 +585,64 @@ impl Manager {
                 )?;
             }
             nat::Request::AddGlobal { address } => {
-                let ip = match parse_ipv4(address) {
-                    Ok(ip) if ip != [0; 4] => ip,
-                    _ => return Ok(()),
-                };
-                let sender = SocketAddress::V4 { ip, port: 0 };
-                let provider = if let Some((_, p)) = self.stun.iter().find(|(s, _)| *s == sender) {
-                    *p
-                } else {
-                    if self.stun.len() >= self.settings.jobs {
-                        return Err(Fault::WouldBlock.into());
-                    }
-                    self.stun.try_reserve(1).map_err(|_| Fault::Capacity)?;
-                    let p = self.core.provider_started(ProviderKind::Stun)?;
-                    self.stun.push((sender, p));
-                    p
-                };
-                self.publish_fresh(
-                    provider,
-                    &[Advertised {
-                        address: sender,
-                        class: AddressClass(AddressClass::EXTERN.0 | AddressClass::GLOBAL.0),
-                    }],
-                    self.settings.stun_stale,
-                )?;
+                if let Ok(ip) = parse_ipv4(address) {
+                    self.core.global_hint(ip)?;
+                }
             }
+            #[cfg(feature = "reversal")]
             nat::Request::Reverse { local, remote } => {
-                let helpers = self.helpers.as_mut().ok_or(Fault::Unsupported)?;
-                let reversal = self.core.request_reversal(
-                    source,
-                    SocketAddress::from_wire(local.address())?,
-                    SocketAddress::from_wire(remote.address())?,
-                )?;
-                let bounds = Bounds::after(&*self.clock, self.settings.job_timeout)?;
-                helpers.start_client(reversal, bounds, &*self.clock)?;
+                self.start_reversal(source, local, remote)?
             }
+            #[cfg(not(feature = "reversal"))]
+            nat::Request::Reverse { .. } => return Err(Fault::Unsupported.into()),
         }
         Ok(())
     }
     fn publish_fresh(
         &mut self,
-        provider: Provider,
+        source: FreshSource,
         addresses: &[Advertised],
         lifetime: Duration,
     ) -> Result<(), Failure> {
         let until = Due::after(&*self.clock, lifetime)?;
-        if !self.fresh.iter().any(|f| f.provider == provider) {
-            self.fresh.try_reserve(1).map_err(|_| Fault::Capacity)?;
-        }
         let now = self.clock.sample()?.now.as_micros();
-        self.core
-            .publish_snapshot(provider, addresses, Some(until.absolute), now)?;
-        if let Some(f) = self.fresh.iter_mut().find(|f| f.provider == provider) {
-            f.until = until;
-        } else {
-            self.fresh.push(Fresh { provider, until });
-        }
-        Ok(())
-    }
-    fn start_discover(
-        &mut self,
-        source: Source,
-        internal: Ipv4Addr,
-        port: u16,
-        protocol: Protocol,
-    ) -> Result<(), Failure> {
-        if self.leases.len()
-            + self
-                .jobs
-                .iter()
-                .filter(|j| matches!(j.kind, Kind::Discover { .. } | Kind::Add { .. }))
-                .count()
-            >= self.settings.mappings
-        {
-            return Err(Fault::WouldBlock.into());
-        }
-        if self.leases.iter().any(|l| {
-            l.intent.source == source
-                && l.intent.internal == internal
-                && l.intent.port == port
-                && l.intent.protocol == protocol
-        }) || self.jobs.iter().any(|j| match &j.kind {
-            Kind::Discover {
-                source: s,
-                internal: i,
-                port: p,
-                protocol: t,
-                ..
-            } => *s == source && *i == internal && *p == port && *t == protocol,
-            Kind::Add { intent: i, .. } => {
-                i.source == source
-                    && i.internal == internal
-                    && i.port == port
-                    && i.protocol == protocol
-            }
-            _ => false,
-        }) {
+        if let Some(fresh) = self.fresh.iter_mut().find(|fresh| fresh.source == source) {
+            self.core
+                .publish_snapshot(fresh.provider, addresses, Some(until.absolute), now)?;
+            fresh.until = until;
             return Ok(());
         }
-        let observations = upnp::ReadObservations::new(upnp::Limits::default())?;
-        let bounds = Bounds::after(&*self.clock, self.settings.job_timeout)?;
-        let mut gate = self.gate(bounds)?;
-        let provider = self.core.provider_started(ProviderKind::Mapping {
-            source,
-            protocol: protocol.number(),
-            internal: SocketAddress::V4 {
-                ip: internal.octets(),
-                port,
-            },
-        })?;
-        let resolver = self.resolver.clone();
-        let progress = observations.clone();
-        let future = Box::pin(async move {
-            Ok(Output::Selected(Box::new(
-                upnp::discover(&resolver, &mut gate, Some(internal), progress).await?,
-            )))
-        });
-        match self.admit(
-            Kind::Discover {
-                source,
-                provider,
-                internal,
-                port,
-                protocol,
-                observations,
-            },
-            bounds,
-            future,
-        ) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let now = self.clock.sample()?.now.as_micros();
-                let _cleanup = self.core.provider_stopped(provider, now);
-                Err(e)
+        self.fresh.try_reserve(1).map_err(|_| Fault::Capacity)?;
+        let provider = match source {
+            FreshSource::Existing(provider) => {
+                self.core
+                    .publish_snapshot(provider, addresses, Some(until.absolute), now)?;
+                provider
             }
-        }
+            FreshSource::PassiveStun(_) => {
+                if self
+                    .fresh
+                    .iter()
+                    .filter(|f| matches!(f.source, FreshSource::PassiveStun(_)))
+                    .count()
+                    >= self.settings.jobs
+                {
+                    return Err(Fault::WouldBlock.into());
+                }
+                self.core.provider_started_with_snapshot(
+                    ProviderKind::Stun,
+                    addresses,
+                    Some(until.absolute),
+                    now,
+                )?
+            }
+        };
+        self.fresh.push(Fresh {
+            source,
+            provider,
+            until,
+        });
+        Ok(())
     }
     fn add(&mut self, intent: Intent, bounds: Bounds) -> Result<(), Failure> {
         let mut gate = self.gate(bounds)?;
@@ -899,7 +789,6 @@ impl Manager {
         let bounds = Bounds::after(&*self.clock, self.settings.job_timeout)?;
         let mut gate = self.gate(bounds)?;
         let mut lookup = Lookup::start(&self.resolver, &gate, &host, 128)?;
-        let disable_v6 = self.settings.disable_v6;
         let future = Box::pin(async move {
             loop {
                 if poll_fn(|cx| lookup.poll(cx, &mut gate)).await? {
@@ -910,21 +799,8 @@ impl Manager {
             out.try_reserve_exact(lookup.addresses().len())
                 .map_err(|_| Fault::Capacity)?;
             for &ip in lookup.addresses() {
-                let address = match ip {
-                    IpAddr::V4(ip) => SocketAddress::V4 {
-                        ip: ip.octets(),
-                        port,
-                    },
-                    IpAddr::V6(ip) if !disable_v6 => SocketAddress::V6 {
-                        ip: ip.octets(),
-                        port,
-                        scope: 0,
-                        flow: 0,
-                    },
-                    _ => continue,
-                };
                 out.push(Advertised {
-                    address,
+                    address: SocketAddr::new(ip, port).into(),
                     class: AddressClass(AddressClass::GLOBAL.0 | AddressClass::MANUAL.0),
                 });
             }
@@ -939,75 +815,30 @@ impl Manager {
         let clock = self.clock.clone();
         let socket_policy = self.socket_policy.clone();
         let future = Box::pin(async move {
-            let mut last = None;
-            for (host, port) in settings.servers.iter() {
+            let mut last = Error::Protocol(Fault::NotFound);
+            for entry in crate::probe::attempts(&settings.servers, clock.as_ref(), bounds) {
+                let (host, port, attempt) = entry?;
                 match crate::probe::external_ipv4_with_socket_policy(
                     resolver.clone(),
                     clock.clone(),
                     host,
                     port,
-                    bounds,
+                    attempt,
                     settings.datagrams,
                     socket_policy.clone(),
                 )
                 .await
                 {
                     Ok(ip) => return Ok(Output::External(ip)),
-                    Err(e) => last = Some(e),
+                    Err(e @ (Error::Clock(_) | Error::Entropy(_))) => {
+                        return Err(Box::new(e) as Failure);
+                    }
+                    Err(e) => last = e,
                 }
             }
-            Err(last.map_or_else(
-                || Box::new(Fault::NotFound) as Failure,
-                |e| Box::new(e) as Failure,
-            ))
+            Err(Box::new(last) as Failure)
         });
         self.admit(Kind::External, bounds, future)?;
-        Ok(())
-    }
-    /// Actual remote-test-server output (two opaque challenge bytes). It sends
-    /// no invented acknowledgement and remains bound to the original requester.
-    pub fn test(&mut self, source: Source, request: nat::TestRequest) -> Result<(), Failure> {
-        let bounds = Bounds::after(&*self.clock, self.settings.job_timeout)?;
-        if request.port == 0 {
-            let port = u16::from_be_bytes(request.data);
-            if port == 0 {
-                return Err(Fault::InvalidInput.into());
-            }
-            let helpers = self.helpers.as_mut().ok_or(Fault::Unsupported)?;
-            helpers.start_test(
-                state::Reversal {
-                    source,
-                    local: [0; 4],
-                    remote: request.destination,
-                    port,
-                },
-                bounds,
-                &*self.clock,
-            )?;
-            return Ok(());
-        }
-        let target = SocketAddr::from((request.destination, request.port));
-        let mut gate = self.gate(bounds)?;
-        let future = Box::pin(async move {
-            if request.is_tcp == 1 {
-                gate.check()?;
-                let socket = gate.socket_policy().tcp_socket(target)?;
-                let mut stream = gate.run(socket.connect(target)).await?;
-                gate.run(stream.write_all(&request.data)).await?;
-            } else {
-                let socket = gate.bind_udp(SocketAddr::from(([0, 0, 0, 0], 0))).await?;
-                let n = gate.run(socket.send_to(&request.data, target)).await?;
-                if n != 2 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "short NAT test datagram",
-                    )
-                    .into());
-                }
-            }
-            Ok(Output::TestWritten)
-        });
-        self.admit(Kind::Test { source }, bounds, future)?;
         Ok(())
     }
     /// Physical source stop: discard its callbacks/partial jobs, preserve actual
@@ -1017,8 +848,9 @@ impl Manager {
         source: Source,
         observe: &mut impl FnMut(Event),
     ) -> Result<(), Failure> {
-        if let Some(helpers) = &mut self.helpers {
-            helpers.source_stopped(source);
+        #[cfg(feature = "reversal")]
+        if let Some(reversal) = &mut self.reversal {
+            reversal.supervisor.source_stopped(source);
         }
         if let Some(provider) = self
             .clients
@@ -1029,27 +861,40 @@ impl Manager {
             self.fresh.retain(|f| f.provider != provider);
         }
         self.clients.retain(|c| c.source != source);
-        self.retire_sources.retain(|s| *s != source);
         // Revoke the original source before any fallible cleanup admission.
         // The queue was reserved at construction; retirement needs no scratch Vec.
         let retired = self.core.source_stopped(source);
+        self.retire_work(
+            |job| job.source() == Some(source),
+            |lease| lease.intent.source == source,
+            observe,
+        );
+        retired?;
+        Ok(())
+    }
+    fn retire_work(
+        &mut self,
+        jobs: impl Fn(&Kind) -> bool,
+        leases: impl Fn(&Lease) -> bool,
+        observe: &mut impl FnMut(Event),
+    ) {
         let mut i = 0;
         while i < self.jobs.len() {
-            if self.jobs[i].kind.source() == Some(source)
-                && !matches!(self.jobs[i].kind, Kind::Delete { .. } | Kind::Test { .. })
-            {
-                let mut row = self.jobs.swap_remove(i);
-                retire_reads(&mut row, observe);
+            let kind = &self.jobs[i].job.kind;
+            if !matches!(kind, Kind::Delete { .. }) && jobs(kind) {
+                let row = self.jobs.swap_remove(i).stop_io();
+                retire_reads(&row, observe);
                 if let Kind::Add { intent, attempt } = row.kind
                     && let Some(origin) = CleanupOrigin::from_add(attempt.outcome())
                 {
+                    let source = intent.source;
                     observe(Event::MappingUnknown {
                         source,
                         port: intent.port,
                     });
                     if let Err(error) = self.cleanup(intent, attempt.ownership(), origin) {
                         observe(Event::Failed {
-                            job: 0,
+                            job: row.id,
                             source: Some(source),
                             error,
                         });
@@ -1061,13 +906,16 @@ impl Manager {
         }
         let mut i = 0;
         while i < self.leases.len() {
-            if self.leases[i].intent.source == source {
+            if leases(&self.leases[i]) {
                 let lease = self.leases.swap_remove(i);
+                let source = lease.intent.source;
+                let port = lease.intent.port;
                 if let Err(error) = self.cleanup(
                     lease.intent,
                     lease.mapping.ownership(),
                     CleanupOrigin::Committed,
                 ) {
+                    observe(Event::MappingUnknown { source, port });
                     observe(Event::Failed {
                         job: 0,
                         source: Some(source),
@@ -1078,126 +926,14 @@ impl Manager {
                 i += 1;
             }
         }
-        retired?;
-        Ok(())
-    }
-    fn scan(&mut self, observe: &mut impl FnMut(Event)) -> Result<(), Failure> {
-        let bounds = Bounds::after(&*self.clock, self.settings.job_timeout)?;
-        let gate = self.gate(bounds)?;
-        let addresses = interfaces::scan(
-            &mut self.core,
-            self.interface_provider,
-            &gate,
-            self.settings.interfaces,
-            self.settings.disable_v6,
-        )?;
-        let mut locals = Vec::new();
-        locals
-            .try_reserve_exact(addresses.len())
-            .map_err(|_| Fault::Capacity)?;
-        locals.extend(addresses.iter().filter_map(|a| match a.address {
-            SocketAddress::V4 { ip, .. } if a.address.is_private() => Some(ip),
-            _ => None,
-        }));
-        for lease in &self.leases {
-            if !locals.contains(&lease.intent.internal.octets())
-                && !self.retire_sources.contains(&lease.intent.source)
-            {
-                self.retire_sources
-                    .try_reserve(1)
-                    .map_err(|_| Fault::Capacity)?;
-                self.retire_sources.push(lease.intent.source);
-            }
-        }
-        for job in &self.jobs {
-            let origin = match &job.kind {
-                Kind::Discover {
-                    source, internal, ..
-                } if !locals.contains(&internal.octets()) => Some(*source),
-                Kind::Add { intent, .. } if !locals.contains(&intent.internal.octets()) => {
-                    Some(intent.source)
-                }
-                _ => None,
-            };
-            if let Some(source) = origin
-                && !self.retire_sources.contains(&source)
-            {
-                self.retire_sources
-                    .try_reserve(1)
-                    .map_err(|_| Fault::Capacity)?;
-                self.retire_sources.push(source);
-            }
-        }
-        for i in (0..self.interfaces.len()).rev() {
-            if !locals.contains(&self.interfaces[i].local) {
-                let old = self.interfaces.swap_remove(i);
-                if let (Some(helpers), Some(helper)) = (&mut self.helpers, old.helper) {
-                    helpers.stop(helper)?;
-                }
-            }
-        }
-        for local in locals {
-            if !self.interfaces.iter().any(|i| i.local == local) {
-                self.interfaces
-                    .try_reserve(1)
-                    .map_err(|_| Fault::Capacity)?;
-                self.interfaces.push(Interface {
-                    local,
-                    helper: None,
-                    retry: self.helpers.as_ref().map(|_| Instant::now()),
-                    backoff: Duration::from_millis(100),
-                });
-            }
-        }
-        self.addresses = addresses;
-        let bindings: Vec<(Source, u8, Vec<SocketAddress>)> = self
-            .clients
-            .iter()
-            .filter_map(|c| {
-                self.core
-                    .registration(c.source)
-                    .ok()
-                    .flatten()
-                    .map(|r| (c.source, r.protocol, r.bindings.to_vec()))
-            })
-            .collect();
-        if self.settings.enable_upnp {
-            for (source, protocol, bindings) in bindings {
-                let protocol = match protocol {
-                    6 => Protocol::Tcp,
-                    17 => Protocol::Udp,
-                    _ => continue,
-                };
-                for b in bindings {
-                    if b.port() == 0 {
-                        continue;
-                    }
-                    if b.is_unspecified() {
-                        let locals: Vec<_> = self.interfaces.iter().map(|i| i.local).collect();
-                        for ip in locals {
-                            if let Err(error) =
-                                self.start_discover(source, ip.into(), b.port(), protocol)
-                            {
-                                observe(Event::Failed {
-                                    job: 0,
-                                    source: Some(source),
-                                    error,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
     }
     fn job_failure(
         &mut self,
-        mut row: Job,
+        row: Job,
         error: Failure,
         observe: &mut impl FnMut(Event),
     ) -> Result<(), Failure> {
-        retire_reads(&mut row, observe);
+        retire_reads(&row, observe);
         let source = row.kind.source();
         if let Kind::Delete {
             intent,
@@ -1266,31 +1002,23 @@ impl Manager {
     }
     fn complete(
         &mut self,
-        row: &mut Job,
+        row: &Job,
+        output: Output,
         now: u64,
         observe: &mut impl FnMut(Event),
-    ) -> Result<bool, Failure> {
-        let Some(result) = row.result.as_ref() else {
-            return Ok(false);
-        };
-        if result.is_err() {
-            return Ok(true);
-        }
+    ) -> Result<(), Failure> {
         if row.bounds.hard() <= Instant::now() || now >= row.bounds.expires() {
             return Err(Fault::Deadline.into());
         }
         if row.kind.source().is_some_and(|s| !self.current(s))
-            && !matches!(row.kind, Kind::Delete { .. } | Kind::Test { .. })
+            && !matches!(row.kind, Kind::Delete { .. })
         {
             return Err(Fault::StaleGeneration.into());
         }
-        match (&row.kind, result) {
-            (Kind::Test { source }, Ok(Output::TestWritten)) => {
-                observe(Event::TestWritten { source: *source })
-            }
-            (Kind::Dns { provider, .. }, Ok(Output::Dns(addresses))) => self.publish_fresh(
-                *provider,
-                addresses,
+        match (&row.kind, output) {
+            (Kind::Dns { provider, .. }, Output::Dns(addresses)) => self.publish_fresh(
+                FreshSource::Existing(*provider),
+                &addresses,
                 self.settings.dyndns_interval + self.settings.job_timeout,
             )?,
             (
@@ -1302,15 +1030,8 @@ impl Manager {
                     protocol,
                     ..
                 },
-                Ok(Output::Selected(_)),
+                Output::Selected(report),
             ) => {
-                if self.jobs.len() >= self.settings.jobs {
-                    return Err(Fault::WouldBlock.into());
-                }
-                row.future = None;
-                let Some(Ok(Output::Selected(report))) = row.result.take() else {
-                    return Err(Fault::Conflict.into());
-                };
                 let (selected, failures) = report.into_parts();
                 for failure in failures {
                     observe(Event::Failed {
@@ -1331,7 +1052,7 @@ impl Manager {
                 };
                 self.add(intent, row.bounds)?;
             }
-            (Kind::Add { intent, .. }, Ok(Output::Mapped { mapping, external })) => {
+            (Kind::Add { intent, .. }, Output::Mapped { mapping, external }) => {
                 if self.leases.len() >= self.settings.mappings {
                     return Err(Fault::Capacity.into());
                 }
@@ -1360,14 +1081,11 @@ impl Manager {
                     observe(Event::Failed {
                         job: row.id,
                         source: Some(intent.source),
-                        error: Box::new(SharedUpnp(error.clone())),
+                        error: Box::new(SharedUpnp(error)),
                     });
                 }
                 let id = self.serial()?;
                 let next = Due::after(&*self.clock, self.settings.mapping_interval)?;
-                let Some(Ok(Output::Mapped { mapping, .. })) = row.result.take() else {
-                    return Err(Fault::Conflict.into());
-                };
                 self.leases.push(Lease {
                     id,
                     intent: intent.clone(),
@@ -1377,13 +1095,13 @@ impl Manager {
                     valid: true,
                 });
             }
-            (Kind::Refresh { lease, intent, .. }, Ok(Output::Refreshed { present, external })) => {
+            (Kind::Refresh { lease, intent, .. }, Output::Refreshed { present, external }) => {
                 let index = self
                     .leases
                     .iter()
                     .position(|l| l.id == *lease)
                     .ok_or(Fault::StaleGeneration)?;
-                if *present {
+                if present {
                     let until = Due::after(
                         &*self.clock,
                         self.settings.mapping_interval + self.settings.job_timeout,
@@ -1419,17 +1137,17 @@ impl Manager {
                     )?;
                 }
             }
-            (Kind::Delete { intent, origin, .. }, Ok(Output::Deleted(removal))) => {
+            (Kind::Delete { intent, origin, .. }, Output::Deleted(removal)) => {
                 self.unresolved = self.unresolved.saturating_add(usize::from(observe_cleanup(
                     intent,
                     *origin,
-                    Some(*removal),
+                    Some(removal),
                     observe,
                 )));
             }
-            (Kind::External, Ok(Output::External(ip))) => {
+            (Kind::External, Output::External(ip)) => {
                 self.publish_fresh(
-                    self.external_provider,
+                    FreshSource::Existing(self.external_provider),
                     &[Advertised {
                         address: SocketAddress::V4 {
                             ip: ip.octets(),
@@ -1442,51 +1160,6 @@ impl Manager {
             }
             _ => return Err(Fault::Conflict.into()),
         }
-        Ok(true)
-    }
-    fn helper_event(
-        &mut self,
-        event: crate::helpers::Event,
-        observe: &mut impl FnMut(Event),
-    ) -> Result<(), Failure> {
-        if matches!(&event, crate::helpers::Event::RetirementUnknown { .. }) {
-            self.unresolved = self.unresolved.saturating_add(1);
-        }
-        match &event {
-            crate::helpers::Event::Observation {
-                helper,
-                local,
-                remote,
-                port,
-            } => {
-                if self
-                    .interfaces
-                    .iter()
-                    .any(|i| i.local == *local && i.helper == Some(*helper))
-                {
-                    self.core
-                        .reversal_observed(self.interface_provider, *local, *remote, *port)?;
-                }
-            }
-            crate::helpers::Event::Exited { helper, .. }
-            | crate::helpers::Event::RetirementUnknown { helper, .. } => {
-                if let Some(i) = self
-                    .interfaces
-                    .iter_mut()
-                    .find(|i| i.helper == Some(*helper))
-                {
-                    i.helper = None;
-                    i.retry = if self.stopping {
-                        None
-                    } else {
-                        Instant::now().checked_add(i.backoff)
-                    };
-                    i.backoff = (i.backoff * 2).min(Duration::from_secs(60));
-                }
-            }
-            _ => {}
-        }
-        observe(Event::Helper(event));
         Ok(())
     }
     /// Enforce/arm native job/provider/helper bounds even while canonical source
@@ -1496,18 +1169,13 @@ impl Manager {
         cx: &mut Context<'_>,
         observe: &mut impl FnMut(Event),
     ) -> Result<(), Failure> {
-        if let Some(e) = self
-            .helpers
-            .as_mut()
-            .and_then(|helpers| helpers.poll_native(cx))
-        {
-            self.helper_event(e, observe)?;
-        }
+        #[cfg(feature = "reversal")]
+        self.poll_reversal(cx, reversal::Turn::Native, observe);
         let now = Instant::now();
         let mut i = 0;
         while i < self.jobs.len() {
-            if self.jobs[i].bounds.hard() <= now {
-                let row = self.jobs.swap_remove(i);
+            if self.jobs[i].job.bounds.hard() <= now {
+                let row = self.jobs.swap_remove(i).stop_io();
                 self.job_failure(row, Fault::Deadline.into(), observe)?;
             } else {
                 i += 1;
@@ -1538,7 +1206,7 @@ impl Manager {
             }
         };
         for j in &self.jobs {
-            include(j.bounds.hard());
+            include(j.job.bounds.hard());
         }
         for c in &self.cleanup_queue {
             include(c.bounds.hard());
@@ -1561,10 +1229,9 @@ impl Manager {
             if self.settings.active_stun.is_some() {
                 include(self.next_external.native);
             }
-            for i in &self.interfaces {
-                if let Some(t) = i.retry {
-                    include(t);
-                }
+            #[cfg(feature = "reversal")]
+            if let Some(reversal) = &self.reversal {
+                reversal.include_deadlines(&mut include);
             }
             for c in &self.clients {
                 if let Some(t) = c.next_mapping {
@@ -1600,18 +1267,19 @@ impl Manager {
             }
         }
     }
-    /// Establish actual freshness removals before native notifications/writes. Queue exhaustion fails closed instead of sending an expired queued address.
+    /// Expire provider observations before delivering notifications or writing queued addresses.
     pub fn maintain(&mut self, now: u64) -> Result<(), Failure> {
         let mut i = 0;
         while i < self.fresh.len() {
             if self.fresh[i].until.reached(now) {
                 let provider = self.fresh[i].provider;
-                self.core.publish_snapshot(provider, &[], None, now)?;
-                self.fresh.swap_remove(i);
-                if self.stun.iter().any(|(_, p)| *p == provider) {
-                    self.core.provider_stopped(provider, now)?;
-                    self.stun.retain(|(_, p)| *p != provider);
+                match self.fresh[i].source {
+                    FreshSource::Existing(_) => {
+                        self.core.publish_snapshot(provider, &[], None, now)?
+                    }
+                    FreshSource::PassiveStun(_) => self.core.provider_stopped(provider, now)?,
                 }
+                self.fresh.swap_remove(i);
             } else {
                 i += 1;
             }
@@ -1647,50 +1315,29 @@ impl Manager {
             Poll::Ready(Ok(n)) => n,
         };
         self.maintain(now)?;
-        if !self.helper_first
-            && let Some(helpers) = &mut self.helpers
-            && let Poll::Ready(event) = helpers.poll(cx, Some(now))
-        {
-            self.helper_first = true;
-            self.helper_event(event, observe)?;
+        #[cfg(feature = "reversal")]
+        if self.poll_reversal(cx, reversal::Turn::BeforeJobs(now), observe) {
             return Poll::Ready(Ok(()));
         }
 
         for n in 0..self.jobs.len() {
             let i = (self.cursor + n) % self.jobs.len();
-            if self.jobs[i].result.is_none() {
-                let result = self.jobs[i]
-                    .future
-                    .as_mut()
-                    .ok_or(Fault::Stale)?
-                    .as_mut()
-                    .poll(cx);
-                if let Poll::Ready(result) = result {
-                    self.jobs[i].future = None;
-                    self.jobs[i].result = Some(result);
-                }
-            }
-            if self.jobs[i].result.is_some() {
-                let mut row = self.jobs.swap_remove(i);
-                match self.complete(&mut row, now, observe) {
-                    Err(e) if e.downcast_ref::<Fault>() == Some(&Fault::WouldBlock) => {
-                        self.jobs.push(row);
-                        return Poll::Pending;
-                    }
-                    Err(error) => self.job_failure(row, error, observe)?,
-                    Ok(false) => self.jobs.push(row),
-                    Ok(true) => {
-                        if let Some(Err(error)) = row.result.take() {
-                            self.job_failure(row, error, observe)?;
-                        }
-                    }
+            if let Poll::Ready(result) = self.jobs[i].future.as_mut().poll(cx) {
+                let row = self.jobs.swap_remove(i).stop_io();
+                if let Err(error) =
+                    result.and_then(|output| self.complete(&row, output, now, observe))
+                {
+                    self.job_failure(row, error, observe)?;
                 }
                 self.cursor = if self.jobs.is_empty() {
                     0
                 } else {
                     i % self.jobs.len()
                 };
-                self.helper_first = false;
+                #[cfg(feature = "reversal")]
+                if let Some(reversal) = &mut self.reversal {
+                    reversal.yielded_to_job();
+                }
                 return Poll::Ready(Ok(()));
             }
         }
@@ -1742,33 +1389,11 @@ impl Manager {
         if scan_due {
             cx.waker().wake_by_ref();
         }
-        for i in 0..self.interfaces.len() {
-            if let Some(helpers) = &mut self.helpers
-                && self.interfaces[i].helper.is_none()
-                && self.interfaces[i]
-                    .retry
-                    .is_some_and(|t| Instant::now() >= t)
-            {
-                let local = self.interfaces[i].local;
-                match helpers.start_server(local) {
-                    Ok(h) => {
-                        self.interfaces[i].helper = Some(h);
-                        self.interfaces[i].retry = None;
-                    }
-                    Err(error) => {
-                        self.interfaces[i].retry =
-                            Instant::now().checked_add(self.interfaces[i].backoff);
-                        self.interfaces[i].backoff =
-                            (self.interfaces[i].backoff * 2).min(Duration::from_secs(60));
-                        observe(Event::Failed {
-                            job: 0,
-                            source: None,
-                            error: error.into(),
-                        });
-                    }
-                }
-                return Poll::Ready(Ok(()));
-            }
+        #[cfg(feature = "reversal")]
+        if let Some(reversal) = &mut self.reversal
+            && reversal.try_start_observer(observe)
+        {
+            return Poll::Ready(Ok(()));
         }
         for i in 0..self.clients.len() {
             let source = self.clients[i].source;
@@ -1776,7 +1401,7 @@ impl Manager {
                 && !self
                     .jobs
                     .iter()
-                    .any(|j| matches!(j.kind,Kind::Dns{source:s,..}if s==source))
+                    .any(|j| matches!(j.job.kind,Kind::Dns{source:s,..}if s==source))
             {
                 self.clients[i].next_dns =
                     Some(Due::after(&*self.clock, self.settings.dyndns_interval)?);
@@ -1795,41 +1420,7 @@ impl Manager {
                 let source = self.clients[i].source;
                 self.clients[i].next_mapping =
                     Some(Due::after(&*self.clock, self.settings.mapping_interval)?);
-                if let Some(r) = self.core.registration(source)? {
-                    let protocol = match r.protocol {
-                        6 => Some(Protocol::Tcp),
-                        17 => Some(Protocol::Udp),
-                        _ => None,
-                    };
-                    let bindings = r.bindings.to_vec();
-                    if let Some(protocol) = protocol {
-                        for b in bindings {
-                            if let SocketAddress::V4 { ip, port } = b {
-                                if port == 0 {
-                                    continue;
-                                }
-                                let locals: Vec<_> = if ip == [0; 4] {
-                                    self.interfaces.iter().map(|i| i.local).collect()
-                                } else if b.is_private() {
-                                    vec![ip]
-                                } else {
-                                    Vec::new()
-                                };
-                                for ip in locals {
-                                    if let Err(error) =
-                                        self.start_discover(source, ip.into(), port, protocol)
-                                    {
-                                        observe(Event::Failed {
-                                            job: 0,
-                                            source: Some(source),
-                                            error,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                self.queue_mapping_discovery(source, observe)?;
                 return Poll::Ready(Ok(()));
             }
         }
@@ -1839,7 +1430,7 @@ impl Manager {
                 && !self
                     .jobs
                     .iter()
-                    .any(|j| matches!(j.kind,Kind::Refresh{lease,..}if lease==id))
+                    .any(|j| matches!(j.job.kind,Kind::Refresh{lease,..}if lease==id))
             {
                 self.leases[i].next = Due::after(&*self.clock, self.settings.mapping_interval)?;
                 if let Err(error) = self.refresh(i) {
@@ -1854,7 +1445,10 @@ impl Manager {
         }
         if let Some(settings) = &self.settings.active_stun
             && self.next_external.reached(now)
-            && !self.jobs.iter().any(|j| matches!(j.kind, Kind::External))
+            && !self
+                .jobs
+                .iter()
+                .any(|j| matches!(j.job.kind, Kind::External))
         {
             self.next_external = Due::after(&*self.clock, settings.interval)?;
             if let Err(error) = self.external(settings.clone()) {
@@ -1866,11 +1460,8 @@ impl Manager {
             }
             return Poll::Ready(Ok(()));
         }
-        if let Some(helpers) = &mut self.helpers
-            && let Poll::Ready(event) = helpers.poll(cx, Some(now))
-        {
-            self.helper_event(event, observe)?;
-            self.helper_first = true;
+        #[cfg(feature = "reversal")]
+        if self.poll_reversal(cx, reversal::Turn::AfterJobs(now), observe) {
             return Poll::Ready(Ok(()));
         }
         Poll::Pending
@@ -1884,15 +1475,16 @@ impl Manager {
         while let Some(source) = self.clients.last().map(|c| c.source) {
             self.source_stopped(source, observe)?;
         }
-        if let Some(helpers) = &mut self.helpers {
-            helpers.stop_all();
+        #[cfg(feature = "reversal")]
+        if let Some(reversal) = &mut self.reversal {
+            reversal.supervisor.stop_all();
         }
         let mut i = 0;
         while i < self.jobs.len() {
-            if matches!(self.jobs[i].kind, Kind::Delete { .. }) {
+            if matches!(self.jobs[i].job.kind, Kind::Delete { .. }) {
                 i += 1;
             } else {
-                let row = self.jobs.swap_remove(i);
+                let row = self.jobs.swap_remove(i).stop_io();
                 self.job_failure(row, Fault::Cancelled.into(), observe)?;
             }
         }
@@ -1903,8 +1495,9 @@ impl Manager {
     pub fn abort(&mut self, observe: &mut impl FnMut(Event)) {
         self.stopping = true;
         self.network_changes = NetworkChanges::default();
-        if let Some(helpers) = &mut self.helpers {
-            helpers.stop_all();
+        #[cfg(feature = "reversal")]
+        if let Some(reversal) = &mut self.reversal {
+            reversal.supervisor.stop_all();
         }
         for cleanup in self.cleanup_queue.drain(..) {
             self.unresolved = self.unresolved.saturating_add(1);
@@ -1913,8 +1506,8 @@ impl Manager {
                 port: cleanup.intent.port,
             });
         }
-        for mut row in self.jobs.drain(..) {
-            retire_reads(&mut row, observe);
+        for row in self.jobs.drain(..).map(PendingJob::stop_io) {
+            retire_reads(&row, observe);
             if let Kind::Delete {
                 intent,
                 origin,

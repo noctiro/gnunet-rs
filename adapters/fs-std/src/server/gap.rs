@@ -1,8 +1,10 @@
-//! Actual caller-driven CORE FS137/138/139 and shared-source GAP composition.
+//! Caller-driven CORE and shared-source GAP composition.
 //! No resolver, datastore worker/WAL, task, thread, private wire or peer ACK is created.
 mod respect;
 mod respect_store;
 mod retries;
+mod rotation;
+mod setup;
 pub mod storage;
 use super::{
     LocalDeliveryMetadata, PeerProgress, PeerRouter, ProviderFailure, RouteAdmission,
@@ -13,21 +15,22 @@ use gnunet_core_client_host::{
     Progress, SendId,
 };
 use gnunet_fs::gap::{self as pure, Destination};
-use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
+use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque};
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
     framing::OwnedFrame,
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 use gnunet_wire::official::{
-    Frame, FrameBuffer,
-    core::{ClassOrder, Direction, SEND_PREFIX},
-    fs::{BlockType, CLIENT_PUT_PREFIX, SEARCH_LOOPBACK_ONLY, Search},
-    fs_gap::{MigrationStop, PUT_PREFIX, Put},
+    Frame,
+    core::{Direction, SEND_PREFIX},
+    fs::{BlockType, SEARCH_LOOPBACK_ONLY, Search},
+    fs_gap::{MigrationStop, Put},
     message_type as mt,
 };
 /// Single owner identity for native FS respect persistence.
 pub use respect_store::Instance as RespectInstance;
+pub use setup::{Accounting, CoreSetup, Limits, PrivacySlots, ProtocolState, RoutingSlots};
 use std::{
     collections::VecDeque,
     error::Error as StdError,
@@ -36,27 +39,17 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Waker},
-    time::Duration,
 };
 type Failure = Box<dyn StdError + Send + Sync>;
 /// Exactly the official FS CORE subscriptions, without CADET or DHT messages.
-pub const MESSAGE_TYPES: [u16; 3] = [137, 138, 139];
+pub const MESSAGE_TYPES: [u16; 3] = [
+    mt::FS_GET.value(),
+    mt::FS_PUT.value(),
+    mt::FS_MIGRATION_STOP.value(),
+];
 // The FS queue rank and the embedded GET respect are independent of CORE options.
 const CORE_QUEUE_OPTIONS: u32 = 0;
 const MAX_RETRY_STREAK: u8 = 3;
-
-/// Respect accounting selected before this router may admit any CORE traffic.
-pub enum Accounting<'id> {
-    /// Use the original PEERSTORE configuration and canonical CORE clock.
-    Peerstore {
-        /// Dedicated native PEERSTORE client instance for this router.
-        instance: &'id mut RespectInstance,
-        /// Original PEERSTORE endpoint with the same clock as the CORE endpoint.
-        endpoint: core::EndpointSource,
-    },
-    /// Run a caller-controlled topology without a PEERSTORE dependency.
-    Unmetered,
-}
 
 /// Actual local composition fault; original independent causes are preserved.
 #[derive(Debug)]
@@ -191,35 +184,6 @@ impl StdError for Error {
                         .as_ref()
                         .map(|e| e.as_ref() as &(dyn StdError + 'static))
                 }),
-        }
-    }
-}
-/// Explicit finite host scheduling/source/native bounds.
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    /// Bounded local FS consumer owners, including their pending Ended notices.
-    pub local_routes: usize,
-    /// Actual current/waiting/retiring CORE generations; at least P+native.sends.
-    pub peer_records: usize,
-    /// Complete owned incoming CORE packets awaiting one-inner-frame processing.
-    pub packets: usize,
-    /// Original local query wait, using the same source clock as CORE.
-    pub query_timeout: Duration,
-    /// Finite original send wait; a timed-out partial frame physically retires
-    /// its whole original MQ and reports uncertainty instead of replaying it.
-    pub send_timeout: Duration,
-    /// Actual local offered GAP priority; no remote metadata is inferred.
-    pub priority: u32,
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            local_routes: 128,
-            peer_records: 96,
-            packets: 4,
-            query_timeout: Duration::from_secs(30),
-            send_timeout: Duration::from_secs(10),
-            priority: 32,
         }
     }
 }
@@ -471,10 +435,9 @@ struct SourceItem {
     terminal: bool,
     observed_us: u64,
 }
-/// Native FS GAP peer router and inbound serving owner. Supply the pure owner's
-/// caller buffers/brand and one real BlockSource created against the exact clock
-/// passed to source_factory. In particular reuse LocalServer.on_demand_resolver;
-/// this adapter never creates another index owner, resolver or blocking worker.
+/// Native FS GAP peer router and inbound serving owner. Setup supplies fresh
+/// protocol state and original sources. Reuse the FS server's on-demand
+/// resolver so routing and local requests share one index worker.
 pub struct Router<
     'c,
     'g,
@@ -534,117 +497,6 @@ impl<
     const N: usize,
 > Router<'c, 'g, 'slots, 'bytes, S, E, P, N>
 {
-    /// Construct the real CORE client with exactly137/138/139 and no traffic
-    /// observation flags. Source factory receives the same native source clock.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "CORE, pure routing, peer accounting, source factory and entropy have independent owners"
-    )]
-    pub fn new(
-        instance: &'c mut core::Instance,
-        endpoint: core::EndpointSource,
-        order: ClassOrder,
-        native_limits: core::Limits,
-        gap: pure::Router<'g, 'slots, 'bytes>,
-        privacy: pure::privacy::Policy<'g, 'slots>,
-        accounting: Accounting<'c>,
-        source_factory: impl FnOnce(Arc<dyn RuntimeClock>) -> Result<S, source::Failure>,
-        entropy: E,
-        limits: Limits,
-    ) -> Result<Self, Error> {
-        if gap.routes().next().is_some()
-            || gap.neighbors().next().is_some()
-            || gap.pending_send().is_some()
-            || privacy.pending().is_some()
-            || privacy.credits().next().is_some()
-            || privacy.intents().next().is_some()
-        {
-            return Err(ProtocolError::Conflict.into());
-        }
-        if limits.local_routes == 0
-            || limits.packets == 0
-            || limits.peer_records
-                < P.checked_add(native_limits.sends)
-                    .ok_or(ProtocolError::Capacity)?
-            || limits.query_timeout.is_zero()
-            || limits.send_timeout.is_zero()
-        {
-            return Err(ProtocolError::InvalidInput.into());
-        }
-        validate_array_capacity::<PeerRecord<'c, 'g>>(limits.peer_records)?;
-        validate_array_capacity::<Packet<'c>>(limits.packets)?;
-        validate_array_capacity::<Local<'g>>(limits.local_routes)?;
-        let retries = match &accounting {
-            Accounting::Peerstore { .. } => Some(retries::Queue::new(gap.retry_capacity()?)?),
-            Accounting::Unmetered => None,
-        };
-        let native = Client::new(instance, endpoint, order, 0, &MESSAGE_TYPES, native_limits)?;
-        let clock = native.clock();
-        let respect = match accounting {
-            Accounting::Peerstore { instance, endpoint } => {
-                if !Arc::ptr_eq(&clock, &endpoint.clock()) {
-                    return Err(ProtocolError::Conflict.into());
-                }
-                let store = respect_store::Store::new(
-                    instance,
-                    endpoint,
-                    respect_store::Limits {
-                        operations: 1,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|error| Error::Respect(Box::new(error)))?;
-                Some(
-                    respect::Book::new(store, limits.peer_records)
-                        .map_err(|error| Error::Respect(Box::new(error)))?,
-                )
-            }
-            Accounting::Unmetered => None,
-        };
-        // Construction cannot leave the configured provider partly available.
-        // Retain the factory's original scope inside a distinct lifecycle fault;
-        // ordinary source observations below do not receive this promotion.
-        let source = source_factory(clock.clone()).map_err(Error::SourceInitialization)?;
-        Ok(Self {
-            native,
-            gap,
-            privacy,
-            privacy_timer: None,
-            storage: None,
-            storage_timer: None,
-            storage_retirement_error: None,
-            respect,
-            datastore_load: pure::load::DatastoreLoad::new(),
-            control: None,
-            control_turn: true,
-            source,
-            entropy,
-            clock,
-            peers: Vec::new(),
-            packets: VecDeque::new(),
-            locals: Vec::new(),
-            initial_cursor: 0,
-            retries,
-            job: None,
-            source_item: None,
-            source_paused: false,
-            source_sweep_failed: false,
-            source_terminal_observed: false,
-            send: None,
-            epoch: None,
-            limits,
-            last_route: 0,
-            round: 0,
-            route_cursor: 0,
-            return_cursor: 0,
-            peer_cursor: 0,
-            stopping: false,
-            closed: false,
-            last_now: 0,
-            maintenance: None,
-            report: Report::default(),
-        })
-    }
     /// Read actual cover/intent/claim observations. These are local FS/CORE
     /// handoff facts and do not assert peer processing or statistical anonymity.
     #[must_use]
@@ -737,7 +589,7 @@ impl<
         // last_route remains the original global high-water mark, even if a
         // newer query was admitted before this first activation.
         if let Some(active) =
-            self.admit_ready(serial, original.selection, original.anonymity, seen)?
+            self.admit_ready(serial, &original.selection, original.anonymity, seen)?
         {
             self.locals[index].state = LocalState::Active(active);
             self.report.initial_activations = self.report.initial_activations.saturating_add(1);
@@ -1458,13 +1310,17 @@ impl<
                 ..
             } => self.payload(write.state(), now)?,
             Progress::Activity { .. } | Progress::WaitDeadline => {}
-            Progress::Finished {
-                epoch,
-                peer,
-                send,
-                payload,
-                completion,
-            } => self.finish(epoch, peer, send, Some(payload), completion, now)?,
+            Progress::Finished(finished) => {
+                let (payload, completion) = finished.into_parts();
+                self.finish(
+                    payload.epoch(),
+                    payload.peer(),
+                    payload.send(),
+                    Some(payload),
+                    completion,
+                    now,
+                )?;
+            }
             Progress::PeerLost { epoch, peer } => {
                 if let Some(p) = self
                     .peers
@@ -1618,14 +1474,12 @@ impl<
             return Ok(false);
         }
         self.control_turn = true;
-        let returns = self.gap.ready_returns().count();
-        for offset in 0..returns {
-            let index = (self.return_cursor + offset) % returns;
-            let path = self
-                .gap
-                .ready_returns()
-                .nth(index)
-                .ok_or(ProtocolError::StaleGeneration)?;
+        let mut returns =
+            rotation::Rotation::new(self.return_cursor, self.gap.ready_returns().count());
+        while let Some(path) = returns.next(
+            |rank| self.gap.ready_returns().nth(rank),
+            |previous| self.gap.next_ready_return(previous),
+        )? {
             let Destination::Neighbor(neighbor) = self.gap.destination(path)? else {
                 continue;
             };
@@ -1662,7 +1516,7 @@ impl<
                     return Err(error.into());
                 }
             };
-            self.return_cursor = (index + 1) % returns;
+            self.return_cursor = returns.next_rank();
             self.prepare(tx, route, permit, None)?;
             return Ok(true);
         }
@@ -1776,14 +1630,11 @@ impl<
                 return Ok(false);
             }
         }
-        let routes = self.gap.forwarding().count();
-        for offset in 0..routes {
-            let index = (self.route_cursor + offset) % routes;
-            let route = self
-                .gap
-                .forwarding()
-                .nth(index)
-                .ok_or(ProtocolError::StaleGeneration)?;
+        let mut routes = rotation::Rotation::new(self.route_cursor, self.gap.forwarding().count());
+        while let Some(route) = routes.next(
+            |rank| self.gap.forwarding().nth(rank),
+            |previous| self.gap.next_forwarding_route(previous),
+        )? {
             for step in 0..self.peers.len() {
                 let p = self.peers[(self.peer_cursor + step) % self.peers.len()];
                 if !p.live || p.local {
@@ -1847,7 +1698,7 @@ impl<
                         return Err(error.into());
                     }
                 };
-                self.route_cursor = (index + 1) % routes;
+                self.route_cursor = routes.next_rank();
                 self.peer_cursor = (self.peer_cursor + step + 1) % self.peers.len();
                 self.prepare(tx, route, permit, retry_slot)?;
                 return Ok(true);
@@ -2005,13 +1856,9 @@ impl<
     fn privacy_holds(&mut self) -> Result<(bool, Option<u64>), Error> {
         let mut changed = false;
         let mut next = None;
-        let count = self.gap.ready_returns().count();
-        for i in (0..count).rev() {
-            let path = self
-                .gap
-                .ready_returns()
-                .nth(i)
-                .ok_or(ProtocolError::StaleGeneration)?;
+        let mut previous = None;
+        while let Some(path) = self.gap.previous_ready_return(previous)? {
+            previous = Some(path);
             if !matches!(self.gap.destination(path)?, Destination::Neighbor(_)) {
                 continue;
             }
@@ -2149,21 +1996,10 @@ impl<
             }
             changed = true;
         }
-        let count = self.gap.routes().count();
-        let mut collected = false;
-        for index in (0..count).rev() {
-            let route = { self.gap.routes().nth(index) };
-            if let Some(route) = route {
-                match self.gap.collect(route, self.last_now) {
-                    Ok(()) => {
-                        self.wake_initial();
-                        collected = true;
-                        changed = true;
-                    }
-                    Err(ProtocolError::WouldBlock) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
+        let collected = self.gap.collect_ready(self.last_now)? != 0;
+        if collected {
+            self.wake_initial();
+            changed = true;
         }
         if retired || expired.is_some() || collected {
             self.prune_retries(None);
@@ -2209,7 +2045,6 @@ impl<
                     return Err(ProtocolError::Authentication.into());
                 }
                 let multiple = Put::decode(wire)?.block_type == BlockType::UBLOCK;
-                let frame = FrameBuffer::copy_from(wire, CLIENT_PUT_PREFIX - PUT_PREFIX)?.freeze();
                 let history = self.gap.query_transmissions(active.route)?;
                 let metadata = LocalDeliveryMetadata {
                     last_transmission: history.last_transmission,
@@ -2224,7 +2059,7 @@ impl<
                 } else {
                     None
                 };
-                self.gap.commit_local(active.path)?;
+                let frame = self.gap.take_local_result(active.path)?;
                 if multiple {
                     active.deadline = deadline;
                 } else {
@@ -2388,7 +2223,7 @@ impl<
             self.report.initial_deferred = self.report.initial_deferred.saturating_add(1);
             return Ok(RouteAdmission::Queued);
         }
-        let Some(active) = self.admit_ready(serial, selection, search.anonymity, seen)? else {
+        let Some(active) = self.admit_ready(serial, &selection, search.anonymity, seen)? else {
             return Ok(RouteAdmission::Idle);
         };
         self.locals.push(Local {
@@ -2401,18 +2236,20 @@ impl<
     fn admit_ready(
         &mut self,
         serial: u64,
-        selection: pure::Selection,
+        selection: &pure::Selection,
         anonymity: u32,
         seen: &[[u8; 64]],
     ) -> Result<Option<ActiveLocal<'g>>, Error> {
         let deadline = Deadline::after(self.clock.clone(), self.limits.query_timeout)?;
         let now = self.clock.sample()?.now.as_micros();
         let admission = match self.gap.start_with_seen(
-            selection,
-            serial,
-            anonymity,
-            self.limits.priority,
-            0,
+            pure::LocalQuery {
+                selection,
+                tag: serial,
+                anonymity,
+                priority: self.limits.priority,
+                ttl_seconds: 0,
+            },
             now,
             seen,
             &mut self.entropy,

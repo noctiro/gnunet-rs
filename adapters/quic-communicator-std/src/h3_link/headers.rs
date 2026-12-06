@@ -10,13 +10,14 @@ const ROOT: PathAndQuery = PathAndQuery::from_static("/");
 const PRODUCT: HeaderValue = HeaderValue::from_static(profile::PRODUCT);
 const FRAME_MEDIA_TYPE: HeaderValue = HeaderValue::from_static(profile::FRAME_MEDIA_TYPE);
 
-/// The original numeric remote address, prepared once for the initiator.
+/// The official numeric authority, prepared once for the initiator.
 pub(super) struct Target(Authority);
 
 impl Target {
     pub(super) fn new(remote: SocketAddr) -> Result<Self, Failure> {
         Ok(Self(
-            Authority::try_from(remote.to_string()).map_err(http::Error::from)?,
+            Authority::try_from(crate::route::label(remote).to_string())
+                .map_err(http::Error::from)?,
         ))
     }
 

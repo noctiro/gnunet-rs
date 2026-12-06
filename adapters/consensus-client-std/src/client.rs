@@ -8,9 +8,13 @@ use gnunet_client_host::{
     channel::{Channel, ConnectionStep},
 };
 use gnunet_service_runtime::clock::Alarm;
-use gnunet_service_runtime::framing::{Class, OwnedFrame, ReadStep};
+use gnunet_service_runtime::framing::{Class, OwnedFrame, ReadStep, ReceiveLayout, ReceiveStorage};
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::consensus::{ClientRequest, ClientResponse, Join, USER_TYPE_MAX};
+use gnunet_wire::official::{
+    consensus::{ClientRequest, ClientResponse, Join, JoinHeader, USER_TYPE_MAX, join_encoded_len},
+    message_type::CONSENSUS_CLIENT_RECEIVED_ELEMENT,
+};
+use sha2::{Digest, Sha512};
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
@@ -20,6 +24,10 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::Instant;
+
+const RECEIVE_STORAGE: ReceiveStorage =
+    ReceiveStorage::TransferSelected(&[ReceiveLayout::large(CONSENSUS_CLIENT_RECEIVED_ELEMENT, 0)]);
+
 /// One native original session. Waiting future cancellation preserves all cursors;
 /// explicit close destroys this exact MQ, with no private cancel frame or replay.
 pub struct Client {
@@ -67,11 +75,19 @@ fn clamp_deadline(
     Ok(bounds)
 }
 fn encode(request: ClientRequest<'_>) -> Result<Vec<u8>, Error> {
-    let n = request.encoded_len()?;
+    encode_frame(request.encoded_len()?, |out| request.encode(out))
+}
+
+fn encode_frame(
+    n: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Fault>,
+) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
     bytes.resize(n, 0);
-    request.encode(&mut bytes)?;
+    if encode(&mut bytes)? != n {
+        return Err(Fault::Malformed.into());
+    }
     Ok(bytes)
 }
 impl Client {
@@ -80,6 +96,19 @@ impl Client {
     pub fn new(
         source: EndpointSource,
         join: Join<'_>,
+        limits: Limits,
+        original: Bounds,
+    ) -> Result<Self, Error> {
+        let (header, peers) = join.into_parts();
+        Self::with_peers(source, header, peers.iter(), limits, original)
+    }
+
+    /// Prepare JOIN by encoding borrowed peers directly into its queued frame.
+    /// The client retains the frame, independent of the caller's peer storage.
+    pub fn with_peers<'a>(
+        source: EndpointSource,
+        join: JoinHeader,
+        peers: impl ExactSizeIterator<Item = &'a [u8; 32]>,
         limits: Limits,
         original: Bounds,
     ) -> Result<Self, Error> {
@@ -96,7 +125,11 @@ impl Client {
             return Err(Fault::InvalidInput.into());
         }
         let initial = Alarm::phase(source.clock().as_ref(), limits.initial_timeout, overall)?;
-        let request = encode(ClientRequest::Join(join))?;
+        let n = join_encoded_len(peers.len())?;
+        if n > limits.frame_bytes {
+            return Err(Fault::TooLarge.into());
+        }
+        let request = encode_frame(n, |out| join.encode(peers, out))?;
         let channel = Channel::new(source.duplicate()?, framing)?;
         let mut this = Self {
             source,
@@ -260,7 +293,10 @@ impl Client {
         Ok(())
     }
     fn fingerprint(kind: u16, data: &[u8]) -> [u8; 64] {
-        gnunet_crypto::hash512_parts(&[&kind.to_be_bytes(), data])
+        let mut digest = Sha512::new();
+        digest.update(kind.to_be_bytes());
+        digest.update(data);
+        digest.finalize().into()
     }
     /// Admit an original insertion before CONCLUDE, including before JOIN writes.
     /// The returned continuation has no service/peer processing acknowledgement.
@@ -425,25 +461,32 @@ impl Client {
                     .local
                     .binary_search(&Self::fingerprint(element_type, data))
                     .is_ok();
-                let frame = if own {
+                let observation = if own {
                     None
                 } else {
-                    Some(OwnedFrame::copy_from(bytes)?)
+                    let wire_len = bytes.len();
+                    let epoch = self.epoch.clone().ok_or(Fault::StaleGeneration)?;
+                    let ordinal = self.elements.checked_add(1).ok_or(Fault::Overflow)?;
+                    let frame = self
+                        .channel
+                        .framing_mut()
+                        .ok_or(Fault::NotReady)?
+                        .try_take_frame(wire_len)?
+                        .ok_or(Fault::NotReady)?;
+                    Some(Observation::new(epoch, ordinal, element_type, frame))
                 };
                 self.check()?;
-                self.channel
-                    .framing_mut()
-                    .ok_or(Fault::NotReady)?
-                    .release_frame();
+                if own {
+                    self.channel
+                        .framing_mut()
+                        .ok_or(Fault::NotReady)?
+                        .release_frame();
+                }
                 self.input = None;
                 self.partial_input = 0;
-                if let Some(frame) = frame {
-                    self.elements = self.elements.checked_add(1).ok_or(Fault::Overflow)?;
-                    Ok(Some(Progress::Element(Observation {
-                        epoch: self.epoch.clone().ok_or(Fault::StaleGeneration)?,
-                        ordinal: self.elements,
-                        frame,
-                    })))
+                if let Some(observation) = observation {
+                    self.elements = observation.ordinal();
+                    Ok(Some(Progress::Element(observation)))
                 } else {
                     Ok(Some(Progress::Activity))
                 }
@@ -464,7 +507,10 @@ impl Client {
         }
         self.check()?;
         if self.epoch.is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, RECEIVE_STORAGE)
+            {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
                 Poll::Ready(Ok(ConnectionStep::Unavailable(e))) => Poll::Ready(Err(e.into())),

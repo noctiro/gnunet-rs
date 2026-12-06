@@ -5,13 +5,14 @@
 use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_transport::{PeerId, Signer, Times, dv_bridge as engine};
 use gnunet_transport_dv_runtime_host::{self as runtime, Runtime, Token};
-use gnunet_transport_dv_store_host::box_admission;
-use gnunet_transport_host::{Server, dv_bridge as native};
+use gnunet_transport_ipc_host::{Server, dv_bridge as native};
 use gnunet_types::Error as Protocol;
 use std::collections::VecDeque;
 mod delivery;
+mod native_turn;
 mod neighbours;
 mod paths;
+pub mod session;
 mod task_failure;
 mod transmit;
 pub use task_failure::{TaskFailure, TaskFailureScope};
@@ -120,12 +121,10 @@ struct Path<'id> {
 /// Actual finished original input and the separate unresolved worker debt.
 /// This does not claim peer/application processing or filesystem rollback.
 pub struct Finished<'id> {
-    /// Actual actor processing outcome for the original input.
-    pub disposition: runtime::Disposition,
+    /// Original actor completion carried unchanged across flow-control settlement.
+    pub completion: runtime::InputCompletion<'id>,
     /// Actual original FC disposition; AckQueued is a local IPC enqueue only.
     pub flow_control: engine::IngressEnd,
-    /// Original disk operation remains with the same Provider until drained.
-    pub disk_debt: Option<box_admission::Debt<'id>>,
 }
 /// One actual original input admission attempt. Deferred retains native RX and
 /// its original deadline; caller must wait on Server/actor/provider progress.
@@ -174,12 +173,11 @@ pub struct SendProgress<'id> {
 #[must_use = "close actor and retire this source; drain original FC/native/worker debts"]
 pub struct Bridge<'id> {
     source: engine::Source,
-    native_epoch: Instant,
+    actor_epoch: runtime::EpochId<'id>,
     paths: paths::Ledger<Path<'id>>,
     path_revision: Option<runtime::PathRevision<'id>>,
     active: bool,
     closing: bool,
-    alarm: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
     neighbours: neighbours::Neighbours<'id>,
     sends: Vec<Send<'id>>,
     finished: VecDeque<runtime::Finished<'id, Origin>>,
@@ -209,15 +207,14 @@ impl<'id> Bridge<'id> {
         validate_array_capacity::<runtime::Finished<'id, Origin>>(limits.finished)?;
         paths::Ledger::<Path<'_>>::validate_limit(limits.paths)?;
         let local = PeerId(*actor.identity().peer().as_bytes());
-        let source = server.dv_attach_source(local)?;
+        let source = server.dv_attach_source(local, native_epoch)?;
         Ok(Self {
             source,
-            native_epoch,
+            actor_epoch: actor.epoch_id(),
             paths: paths::Ledger::new(),
             path_revision: None,
             active: true,
             closing: false,
-            alarm: None,
             neighbours,
             sends: Vec::new(),
             finished: VecDeque::new(),
@@ -226,6 +223,24 @@ impl<'id> Bridge<'id> {
             send_cursor: 0,
             limits,
         })
+    }
+
+    fn check_binding(&self, server: &Server, actor: runtime::EpochId<'id>) -> Result<(), Protocol> {
+        if self.actor_epoch != actor || server.engine().dv_current_source() != Some(&self.source) {
+            return Err(Protocol::Stale);
+        }
+        Ok(())
+    }
+
+    fn check_active(&self, server: &Server, actor: runtime::EpochId<'id>) -> Result<(), Protocol> {
+        if !self.active || self.closing {
+            return Err(Protocol::Closed);
+        }
+        self.check_binding(server, actor)?;
+        if !server.dv_source_accepting() {
+            return Err(Protocol::Stale);
+        }
+        Ok(())
     }
     /// Synchronize validated direct queue generations, reporting membership changes.
     /// Reuse a completed observation until a queue changes or expires.
@@ -240,15 +255,9 @@ impl<'id> Bridge<'id> {
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
         times: Times,
     ) -> Result<bool, Error> {
-        if !self.active || self.closing {
-            return Err(Protocol::Closed.into());
-        }
-        let engine = server.engine();
-        if engine.dv_current_source() != Some(&self.source) || !engine.dv_source_accepting() {
-            return Err(Protocol::Stale.into());
-        }
+        self.check_active(server, actor.epoch_id())?;
         self.neighbours
-            .reconcile(engine.dv_direct_queue_view(times)?, actor)
+            .reconcile(server.engine().dv_direct_queue_view(times)?, actor)
     }
     /// Try one fair retained RX. Its allocation can move into the Actor only
     /// after bounded admission; refusal leaves the original available to retry.
@@ -258,19 +267,14 @@ impl<'id> Bridge<'id> {
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
         times: Times,
     ) -> Result<Receive<'id>, Error> {
-        if !self.active || self.closing {
-            return Err(Protocol::Closed.into());
-        }
+        self.check_active(server, actor.epoch_id())?;
         let native_client = server.dv_next_input(&mut self.input_cursor);
         self.inbox_turn = !self.inbox_turn;
         if let Some(inbox) = server.dv_inbox()
             && (self.inbox_turn || native_client.is_none())
         {
             let id = inbox.id.clone();
-            let hard = self
-                .native_epoch
-                .checked_add(std::time::Duration::from_micros(inbox.until.0))
-                .ok_or(Protocol::Overflow)?;
+            let hard = server.dv_native_deadline(&self.source, inbox.until)?;
             if Instant::now() >= hard
                 || inbox
                     .absolute_until
@@ -360,7 +364,7 @@ impl<'id> Bridge<'id> {
         times: Times,
         signer: &mut impl Signer,
     ) -> Result<engine::Delivery, TaskFailure> {
-        self.check_task_source(server, times)?;
+        self.check_task_source(server, actor.epoch_id(), times)?;
         let original = match actor
             .input_origin(token)
             .map_err(|error| TaskFailure::source(error.into()))?
@@ -449,6 +453,9 @@ impl<'id> Bridge<'id> {
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
         token: Token<'id>,
     ) -> Result<(), Error> {
+        if self.actor_epoch != actor.epoch_id() {
+            return Err(Protocol::Stale.into());
+        }
         if self.finished.len() == self.limits.finished {
             return Err(Protocol::WouldBlock.into());
         }
@@ -463,33 +470,26 @@ impl<'id> Bridge<'id> {
         let Some(original) = self.finished.pop_front() else {
             return Ok(None);
         };
-        let runtime::Finished {
-            origin,
-            disposition,
-            disk_debt,
-        } = original;
+        let runtime::Finished { origin, completion } = original;
         let origin = match origin {
             Origin::Ingress(origin) => origin,
             other => {
                 self.finished.push_back(runtime::Finished {
                     origin: other,
-                    disposition,
-                    disk_debt,
+                    completion,
                 });
                 return Err(Protocol::Malformed.into());
             }
         };
         match server.dv_finish_input(origin) {
             Ok(flow_control) => Ok(Some(Finished {
-                disposition,
+                completion,
                 flow_control,
-                disk_debt,
             })),
             Err(refused) => {
                 self.finished.push_back(runtime::Finished {
                     origin: Origin::Ingress(refused.value),
-                    disposition,
-                    disk_debt,
+                    completion,
                 });
                 Err(refused.reason.into())
             }
@@ -502,6 +502,7 @@ impl<'id> Bridge<'id> {
         server: &mut Server,
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
     ) -> Result<(), Error> {
+        self.check_binding(server, actor.epoch_id())?;
         actor.close();
         self.closing = true;
         let mut first = server.dv_begin_retire_source(&self.source).err();
@@ -519,6 +520,9 @@ impl<'id> Bridge<'id> {
         server: &mut Server,
         actor: &Actor<'id, '_, '_, '_, '_, N>,
     ) -> Result<(), Error> {
+        if self.active {
+            self.check_binding(server, actor.epoch_id())?;
+        }
         if !self.closing
             || !actor.is_quiescent()
             || !self.sends.is_empty()

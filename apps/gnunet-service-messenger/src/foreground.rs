@@ -8,8 +8,9 @@ use crate::{
 use gnunet_config::Configuration;
 use gnunet_messenger_service_host::{
     EndpointSource, cadet, history,
-    server::{self, Event, Progress, Server, SystemEntropy},
+    server::{self, Event, Progress, Server},
 };
+use gnunet_native::entropy::NativeEntropy;
 use gnunet_program_host::{reporting::Reporter, shared_clock::SharedClock};
 use gnunet_resolver_broker::{Driver as ResolverDriver, LiveConfiguration};
 use gnunet_service_runtime::{
@@ -113,7 +114,7 @@ fn observe(reports: &Reporter, event: Event) {
     }
 }
 struct Owners<'c, 's, 'p, 'stats> {
-    server: Server<'c, 's, 'p, SystemEntropy, 16>,
+    server: Server<'c, 's, 'p, NativeEntropy, 16>,
     resolver: ResolverDriver<8, 256>,
     statistics: Forwarder<'stats>,
     reports: Reporter,
@@ -244,7 +245,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Failure> {
     let mut history_instance = gnunet_messenger_service_host::core::Instance::new();
     let mut cadet_instance = cadet::Instance::new();
     let mut pils_instance = gnunet_pils::client::Instance::new();
-    let mut statistics_instance = gnunet_ipc_unix::handle::Instance::new();
+    let mut statistics_instance = gnunet_statistics_host::handle::Instance::new();
     let mut ports = storage(settings.native.rooms, cadet::PortSlot::new)?;
     let mut channels = storage(settings.native.tunnels, cadet::ChannelSlot::new)?;
     // No history worker exists during these fallible original owner constructors.
@@ -253,13 +254,10 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Failure> {
         let cadet_source =
             EndpointSource::live(live.clone(), b"cadet", context.resolution_context());
         let pils_source = EndpointSource::live(live.clone(), b"pils", context.resolution_context());
-        let entropy = SystemEntropy;
         let server = Server::<_, 16>::new(
             &mut core_instance,
-            &mut cadet_instance,
+            server::CadetStorage::new(&mut cadet_instance, &mut ports, &mut channels),
             &mut pils_instance,
-            &mut ports,
-            &mut channels,
             settings.core,
             settings.native,
             server::Ports {
@@ -269,7 +267,7 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Failure> {
                 cadet: cadet_source,
                 pils: pils_source,
             },
-            entropy,
+            NativeEntropy::default(),
         )?;
         let statistics = Forwarder::new(
             &mut statistics_instance,

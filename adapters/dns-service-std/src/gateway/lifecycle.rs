@@ -61,15 +61,13 @@ impl<'id> Gateway<'id> {
             self.report.record_cleanup(error);
         }
         self.held_input = None;
-        for index in 0..self.packets.pending_capacity() {
-            if let Some(pending) = self.packets.pending_at(index) {
-                observe(Event::PacketOutputLost {
-                    effect: pending.effect,
-                    exposure: pending.exposure,
-                    total: pending.total,
-                });
-            }
-        }
+        self.packets.for_each_pending(|pending| {
+            observe(Event::PacketOutputLost {
+                effect: pending.effect,
+                exposure: pending.exposure,
+                total: pending.total,
+            });
+        });
         self.packets.request_stop();
         if !self.source_done
             && let Some(retirement) = self.packets.take_immediate_retirement()

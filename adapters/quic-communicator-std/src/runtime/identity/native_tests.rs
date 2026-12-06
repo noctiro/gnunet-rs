@@ -1,6 +1,7 @@
 //! Native TLS drivers, private IPC and signed Rust PILS component fixtures.
 //! This does not qualify official C peers or GNUnet identity authentication.
 use super::*;
+use crate::endpoint::Endpoints;
 use gnunet_pils::{HelloLimits, MasterKey, Service};
 use gnunet_service_runtime::{
     clock::SystemClock,
@@ -32,7 +33,7 @@ fn drain(stream: &Stream, bytes: &mut Vec<u8>) -> io::Result<bool> {
         }
     }
 }
-async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Failure> {
+async fn case(profile: crate::Profile, changed_peer: bool) -> Result<(), Failure> {
     let temporary = std::env::temp_dir();
     let name = format!(
         "quic-source-{}-{}",
@@ -92,8 +93,8 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
         .map(|_| Some(gnunet_transport_quic::h3::SlotLoan::Deferred(reservation)))
         .collect();
     let loans = match profile {
-        crate::tls::Profile::Raw => Buffers::Raw(&mut raw_loans),
-        crate::tls::Profile::Http3 => Buffers::Http3(&mut h3_loans),
+        crate::Profile::Raw => Buffers::Raw(&mut raw_loans),
+        crate::Profile::Http3 => Buffers::Http3(&mut h3_loans),
     };
     let mut pils_instance = gnunet_pils::client::Instance::new();
     let mut runtime = Runtime::new(
@@ -104,18 +105,19 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
             pils: EndpointSource::unix_with_clock(p, clock),
             nat: None,
         },
-        "127.0.0.1:0".parse()?,
+        "127.0.0.1:0".parse::<SocketAddr>()?.try_into()?,
         Tls::fresh(profile, vec!["gnunet".into()])?,
         loans,
         limits,
     )?;
     let bound = runtime.local_addr()?;
     let allocation = runtime.epoch;
-    let mut peer = Endpoint::bind(
-        "127.0.0.1:0".parse()?,
+    let mut peer = Endpoints::bind(
+        Bindings::try_from(SocketAddr::new(bound.ip(), 0))?.into(),
         Tls::fresh(profile, vec!["gnunet".into()])?,
         limits.backend,
         Instant::now() + Duration::from_secs(15),
+        &Default::default(),
     )
     .map_err(Fault::from)?;
     let mut connecting: Vec<quinn::Connecting> = Vec::new();
@@ -131,7 +133,7 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
     let mut saw_unsigned = false;
     let mut cx = Context::from_waker(Waker::noop());
     let until = Instant::now() + Duration::from_secs(10);
-    let exercise_callbacks = matches!(profile, crate::tls::Profile::Raw) && !changed_peer;
+    let exercise_callbacks = matches!(profile, crate::Profile::Raw) && !changed_peer;
     let remote_profile = gnunet_transport_quic::Instance::new();
     let remote_peer = [13; 32];
     let mut remote_body = vec![0; limits.raw_body];
@@ -179,7 +181,7 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
                 );
             }
             if let Some(link) = &mut remote_link {
-                if let raw::Step::ProviderAccepted {
+                if let application::Step::ProviderAccepted {
                     id, complete: true, ..
                 } = link.poll(&mut cx, now).map_err(Fault::from)?
                 {
@@ -190,8 +192,8 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
                 {
                     submitted += 1;
                     link.queue(
-                        raw::SendId(submitted),
-                        zeroize::Zeroizing::new(vec![0, 4, 0, 0]),
+                        SendId(submitted),
+                        ipc::SendBody::copy_from(&[0, 4, 0, 0])?,
                         until,
                         now,
                     )
@@ -277,7 +279,11 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
         }
         if runtime.restored && !cut && connecting.is_empty() && connections.is_empty() {
             for _ in 0..count {
-                connecting.push(peer.dial(bound, || Ok(())).map_err(Fault::from)?.connecting);
+                connecting.push(
+                    peer.dial(bound, |_| Ok(()))
+                        .map_err(Fault::from)?
+                        .connecting,
+                );
             }
         }
         if !cut
@@ -414,12 +420,12 @@ fn native_pils_replacement_retires_tls_drivers_and_keeps_endpoint_for_both_profi
         .enable_all()
         .build()?
         .block_on(async {
-            case(crate::tls::Profile::Raw, false).await?;
-            case(crate::tls::Profile::Raw, true).await?;
+            case(crate::Profile::Raw, false).await?;
+            case(crate::Profile::Raw, true).await?;
             #[cfg(feature = "h3-profile")]
             {
-                case(crate::tls::Profile::Http3, false).await?;
-                case(crate::tls::Profile::Http3, true).await?;
+                case(crate::Profile::Http3, false).await?;
+                case(crate::Profile::Http3, true).await?;
             }
             Ok(())
         })

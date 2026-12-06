@@ -52,10 +52,6 @@ fn policy(label: &str) -> io::Result<Vec<u8>> {
     .map(String::into_bytes)
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Private-file assertions check durable restart and occupied-record refusal"
-)]
 fn original_policy_survives_reopen_and_cannot_be_overwritten() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let canonical = policy(LABEL)?;
@@ -102,10 +98,6 @@ fn original_policy_survives_reopen_and_cannot_be_overwritten() -> io::Result<()>
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Corruption fixtures must retain nonempty uncertainty instead of silently dropping debt"
-)]
 fn truncated_changed_or_unbounded_records_never_mean_empty() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let mut file = fixture.open()?;
@@ -148,10 +140,6 @@ fn truncated_changed_or_unbounded_records_never_mean_empty() -> io::Result<()> {
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Ownership fixtures reject partial or cross-generation cleanup selectors"
-)]
 fn only_a_complete_matching_generation_can_be_recorded() -> io::Result<()> {
     let canonical = policy(LABEL)?;
     assert!(

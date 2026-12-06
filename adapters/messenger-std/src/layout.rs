@@ -2,15 +2,13 @@
 //! encoder; signed body/profile attribution belongs to its original signer/hash.
 //! This module never falls back by trying host byte orders or modifies signatures.
 use crate::core::{
-    self, BodyLayout, OriginalLayout, OriginalSigner,
+    self, BodyLayout, OriginalSigner,
     archive::CommittedRoomHistory,
-    wire::{self, padding, profile::Profile},
+    crypto::signature::HashedContent,
+    wire::{self, profile::Profile},
 };
 use gnunet_types::Error as Fault;
-use wire::{
-    body::Body,
-    envelope::{Envelope, Kind},
-};
+use wire::{body::Body, envelope::Kind};
 /// One immutable explicitly configured original-message override.
 #[derive(Clone, Copy)]
 pub enum Selector {
@@ -219,185 +217,139 @@ impl Policy {
             })
             .map_or_else(|| self.default_body(kind), Ok)
     }
-    /// Select a real accepted app's signed body from its actually bound OPEN
-    /// principal. IPC SEND is unpadded. This does not authenticate that principal
-    /// or relax Core's exact actual app public-key/assigned-ID signature checks.
-    pub fn application(
-        &self,
-        core: &core::Core<'_>,
-        source: core::Source<'_>,
-        raw: &[u8],
-        archive: Option<CommittedRoomHistory<'_, '_>>,
-    ) -> Result<OriginalLayout, core::Error> {
-        let (public, _) = core.service_client(source)?;
-        let header = Envelope::decode(raw)?.header()?;
-        let digest = gnunet_crypto::hash512(raw.get(68..).ok_or(Fault::Truncated)?);
-        let room = core.source_room(source)?;
-        let key = core.room_key(room)?;
-        let signer = OriginalSigner::Member(public);
-        let rule = self.rules.iter().find(
-            |r| matches!(r.selector,Selector::Message{room:r,hash,..}if r==*key&&hash==digest),
-        );
-        let body = if let Some((kind, layout)) = archive
-            .map(|archive| archive.detached_layout(&digest))
-            .transpose()?
-            .flatten()
-        {
-            if kind != header.kind || layout.signer.is_some_and(|actual| actual != signer) {
-                return Err(Fault::Authentication.into());
+
+    fn exact(&self, key: &core::Hash, digest: &core::Hash) -> Option<(BodyLayout, OriginalSigner)> {
+        self.rules.iter().find_map(|rule| match rule.selector {
+            Selector::Message { room, hash, signer } if &room == key && &hash == digest => {
+                Some((rule.body, signer))
             }
-            layout.body
-        } else if let Some(rule) = rule {
-            if !matches!(rule.selector,Selector::Message{signer:expected,..}if expected==signer) {
-                return Err(Fault::Authentication.into());
-            }
-            rule.body
-        } else {
-            self.subject(signer, header.kind)?
-        };
-        Ok(OriginalLayout {
-            body,
-            padding: self.default_room,
-            signer: Some(signer),
+            _ => None,
         })
     }
-    /// Select explicit original body provenance. Signature-specific ambiguity is
-    /// resolved only by actual verification under configured known principals;
-    /// the Core independently checks source generation, signature and membership.
-    pub fn incoming(
+
+    /// Resolve live layout rules for an unpadded SEND. Core binds the source
+    /// and selects detached history before consulting these rules.
+    pub(crate) fn application<'id, 'frame, 'history>(
+        &self,
+        core: &core::Core<'id>,
+        source: core::Source<'id>,
+        request: core::LocalSend<'frame>,
+        archive: Option<&'history CommittedRoomHistory<'history, 'history>>,
+    ) -> Result<core::ClientSend<'id, 'frame, 'history>, core::Error> {
+        core.prepare_client_send(
+            source,
+            request,
+            self.default_room,
+            archive,
+            |public, kind, digest| {
+                let signer = OriginalSigner::Member(*public);
+                if let Some((body, expected)) = self.exact(request.key(), digest) {
+                    if expected != signer {
+                        return Err(Fault::Authentication.into());
+                    }
+                    Ok(body)
+                } else {
+                    self.subject(signer, kind)
+                }
+            },
+        )
+    }
+    /// Resolve the signed body's live producer rules. The enclosing transport
+    /// and any detached original have already been handled by Core.
+    pub(crate) fn incoming_body(
         &self,
         core: &core::Core<'_>,
         room: core::Room<'_>,
-        raw: &[u8],
-        relay: [u8; 32],
-        mode: padding::Decode,
-        archive: Option<CommittedRoomHistory<'_, '_>>,
-    ) -> Result<OriginalLayout, core::Error> {
-        let transport = self.transport(&relay).incoming_padding;
-        let env = Envelope::decode(raw)?;
-        let header = env.header()?;
-        let split = padding::split(env.raw_body(), transport, mode)?;
-        let end = raw
-            .len()
-            .checked_sub(split.padding.len())
-            .ok_or(Fault::Malformed)?;
-        let digest = gnunet_crypto::hash512(raw.get(68..end).ok_or(Fault::Truncated)?);
-        let key = core.room_key(room)?;
-        if let Some((kind, layout)) = archive
-            .map(|archive| archive.detached_layout(&digest))
-            .transpose()?
-            .flatten()
-        {
-            if kind != header.kind {
-                return Err(Fault::Authentication.into());
-            }
-            return Ok(OriginalLayout {
-                padding: transport,
-                ..layout
-            });
+        content: &HashedContent<'_>,
+    ) -> Result<(BodyLayout, Option<OriginalSigner>), core::Error> {
+        let header = content.header();
+        let digest = content.digest();
+        if let Some((body, signer)) = self.exact(core.room_key(room)?, digest) {
+            return Ok((body, Some(signer)));
         }
-        if let Some(rule) = self.rules.iter().find(
-            |r| matches!(r.selector,Selector::Message{room:r,hash,..}if r==*key&&hash==digest),
-        ) {
-            let Selector::Message { signer, .. } = rule.selector else {
-                return Err(Fault::Conflict.into());
-            };
-            return Ok(OriginalLayout {
-                body: rule.body,
-                padding: transport,
-                signer: Some(signer),
-            });
-        }
-        if let Ok(message) = core.message(room, &digest)
+        if let Ok(message) = core.message(room, digest)
             && let Some(signer) = message.original_signer()
         {
-            return Ok(OriginalLayout {
-                body: message.layout().body,
-                padding: transport,
-                signer: Some(signer),
-            });
+            return Ok((message.layout().body, Some(signer)));
         }
         if matches!(
             header.kind,
             Kind::INFO | Kind::PEER | Kind::MISS | Kind::MERGE | Kind::CONNECTION
         ) {
             let signer = OriginalSigner::Peer(*header.sender_id);
-            return Ok(OriginalLayout {
-                body: self.subject(signer, header.kind)?,
-                padding: transport,
-                signer: Some(signer),
-            });
+            return Ok((self.subject(signer, header.kind)?, Some(signer)));
         }
         if header.kind == Kind::JOIN {
-            let message = wire::message::Message::decode_with_profiles(
-                raw,
-                Profile::LITTLE_255,
-                transport,
-                mode,
-            )?;
-            let Body::Join { public_key, .. } = message.body() else {
+            let message = content.decode_body(Profile::LITTLE_255)?;
+            let Body::Join { public_key, .. } = message.message().body() else {
                 return Err(Fault::Malformed.into());
             };
             let signer = OriginalSigner::Member(*public_key.as_bytes());
-            return Ok(OriginalLayout {
-                body: self.subject(signer, header.kind)?,
-                padding: transport,
-                signer: Some(signer),
-            });
+            return Ok((self.subject(signer, header.kind)?, Some(signer)));
         }
-        let mut candidates = Vec::new();
-        candidates
-            .try_reserve(core.members(room)?.count())
-            .map_err(|_| Fault::Capacity)?;
-        for (member, _, id, _) in core.members(room)? {
-            if id != *header.sender_id {
+        self.member_body(core, room, content)
+    }
+
+    fn member_body(
+        &self,
+        core: &core::Core<'_>,
+        room: core::Room<'_>,
+        content: &HashedContent<'_>,
+    ) -> Result<(BodyLayout, Option<OriginalSigner>), core::Error> {
+        let header = content.header();
+        let candidates = || {
+            Ok::<_, core::Error>(
+                core.members(room)?
+                    .filter(|(_, _, id, _)| id == header.sender_id)
+                    .map(|(member, _, _, _)| core.member_public(member).copied()),
+            )
+        };
+        let mut matching = candidates()?;
+        let Some(first) = matching.next().transpose()? else {
+            return Ok((self.default_body(header.kind)?, None));
+        };
+        let first = OriginalSigner::Member(first);
+        let layout = self.subject(first, header.kind)?;
+        let mut shared_signer = Some(first);
+        for public in matching {
+            let signer = OriginalSigner::Member(public?);
+            if signer == first {
                 continue;
             }
-            let public = *core.member_public(member)?;
-            if !candidates.iter().any(|(p, _)| *p == public) {
-                let signer = OriginalSigner::Member(public);
-                candidates.push((public, self.subject(signer, header.kind)?));
+            if self.subject(signer, header.kind)? != layout {
+                return self.match_member_layout(candidates()?, content);
             }
+            shared_signer = None;
         }
-        if candidates.is_empty() {
-            return Ok(OriginalLayout {
-                body: self.default_body(header.kind)?,
-                padding: transport,
-                signer: None,
-            });
-        }
-        if candidates.iter().all(|(_, p)| *p == candidates[0].1) {
-            return Ok(OriginalLayout {
-                body: candidates[0].1,
-                padding: transport,
-                signer: if candidates.len() == 1 {
-                    Some(OriginalSigner::Member(candidates[0].0))
-                } else {
-                    None
-                },
-            });
-        }
+        Ok((layout, shared_signer))
+    }
+
+    fn match_member_layout(
+        &self,
+        candidates: impl Iterator<Item = Result<core::PublicKey, core::Error>>,
+        content: &HashedContent<'_>,
+    ) -> Result<(BodyLayout, Option<OriginalSigner>), core::Error> {
+        let kind = content.header().kind;
+        let mut tried = Vec::new();
         let mut selected = None;
-        for (public, body) in candidates {
-            let layout = OriginalLayout {
-                body,
-                padding: transport,
-                signer: Some(OriginalSigner::Member(public)),
-            };
-            let parsed = wire::message::Message::decode_with_profiles(
-                raw,
-                layout.body_profile(header.kind)?,
-                transport,
-                mode,
-            );
-            if let Ok(message) = parsed
-                && core::crypto::signature::verify_member(message, wire::PublicKey::new(&public)?)
+        for public in candidates {
+            let public = public?;
+            if tried.contains(&public) {
+                continue;
+            }
+            tried.try_reserve(1).map_err(|_| Fault::Capacity)?;
+            tried.push(public);
+            let signer = OriginalSigner::Member(public);
+            let body = self.subject(signer, kind)?;
+            if let Ok(message) = content.decode_body(body.profile(kind)?)
+                && message
+                    .verify_member(wire::PublicKey::new(&public)?)
                     .is_ok()
             {
                 if selected.is_some() {
                     return Err(Fault::Conflict.into());
                 }
-                selected = Some(layout)
+                selected = Some((body, Some(signer)));
             }
         }
         selected.ok_or_else(|| Fault::Authentication.into())

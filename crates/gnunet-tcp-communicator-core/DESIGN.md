@@ -67,5 +67,5 @@ shutdown owns sockets, replay handles, queues and provider retirement separately
 
 ## Native composition
 
-The [runtime host](../../adapters/tcp-runtime-std/README.md) multiplexes shared
+The [runtime host](../../adapters/tcp-communicator-runtime-std/README.md) multiplexes shared
 service links and supervises immutable-key generations above the pure engine.

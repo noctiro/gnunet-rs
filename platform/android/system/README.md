@@ -77,9 +77,9 @@ interface scans when the system refuses the subscription.
 
 ## Optional ICMP traversal
 
-Stage with `--include-nat-helpers` and keep both helper ELFs beside the node
-ELF. Soong includes the client and observer as required vendor modules. Init
-passes `--nat-helpers-directory /vendor/bin` to the node.
+Stage with `--include-nat-helpers` to enable helper supervision in the node.
+Keep both helpers beside the node executable. Soong installs them as required
+vendor modules, and init passes `--nat-helpers-directory /vendor/bin` to the node.
 
 Assign `CAP_NET_RAW` to the two immutable helper executables through the
 board's filesystem policy. Verify that the filesystem and execution policy

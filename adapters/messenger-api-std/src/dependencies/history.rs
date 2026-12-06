@@ -25,7 +25,7 @@ enum Trigger {
 pub(crate) struct Fetch<'id> {
     room: Room<'id>,
     source: Source<'id>,
-    epoch: native::Epoch<'id>,
+    epoch: ipc::Epoch<'id>,
     signer: Identity,
     member: Option<MemberSession<'id>>,
     hash: Hash,
@@ -118,13 +118,13 @@ impl<'id, E: crypto::Entropy, const N: usize> Api<'id, E, N> {
     pub(crate) fn missing_history_get(
         &self,
         source: Source<'id>,
-        epoch: native::Epoch<'id>,
+        epoch: ipc::Epoch<'id>,
         hash: &Hash,
     ) -> Option<Operation<'id>> {
         self.leases.iter().find_map(|lease| {
             (lease.source == source
                 && lease.epoch == epoch
-                && lease.kind == Some(native::Kind::Get)
+                && lease.kind == Some(ipc::Kind::Get)
                 && lease
                     .binding
                     .is_some_and(|binding| binding.message() == hash)

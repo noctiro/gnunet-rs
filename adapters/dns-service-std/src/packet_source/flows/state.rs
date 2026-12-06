@@ -199,10 +199,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure ownership fixture checks real engine effects without constructing native SDK objects"
-    )]
     fn closing_debt_isolated_from_healthy_flow_and_late_acceptance() -> Result<(), Error> {
         let instance = core::Instance::new();
         let mut engine = core::Engine::new(&instance, core::Limits::default())?;
@@ -249,10 +245,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure output lifecycle fixture verifies stale and duplicate effects preserve current ownership"
-    )]
     fn reservations_and_original_effects_cannot_overwrite_or_settle_other_work() -> Result<(), Error>
     {
         let instance = core::Instance::new();

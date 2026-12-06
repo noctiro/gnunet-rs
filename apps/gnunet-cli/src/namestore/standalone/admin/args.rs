@@ -1,10 +1,12 @@
 //! Official record administration PROGRAM flags and typed operations.
 use super::{
-    Buffers, Command, Delegation, Display, Edit, INCLUDE_MAINTENANCE, OMIT_PRIVATE, Operation,
-    Record, Selector,
+    Command, Delegation, Display, Edit, INCLUDE_MAINTENANCE, OMIT_PRIVATE, Operation, Record,
+    Selector,
 };
-use crate::namestore::{RecordFlags, RecordType, Result, ZoneKey, identity, orphans};
-use gnunet::gnsrecord_text::typename_to_number;
+use crate::namestore::{
+    RecordFlags, RecordType, Result, ZoneKey, identity, orphans, record_text::ValueParser,
+};
+use gnunet::gnsrecord_text::{Profile, typename_to_number};
 use gnunet_program_host::{
     getopt::Options,
     helpers::{self, Target},
@@ -257,13 +259,13 @@ impl Arguments {
         let mut nickname_record = None;
         // All finite actions are validated before any one can mutate NAMESTORE.
         if nickname.is_some() || add {
-            let mut codec = Buffers::new()?;
+            let mut parser = ValueParser::new(Profile::NATIVE_255)?;
             if let Some(nickname) = nickname {
                 if nickname.is_empty() {
                     return Err("zone nickname is empty".into());
                 }
                 nickname_record = Some(Record::from_text(
-                    &mut codec,
+                    &mut parser,
                     RecordType::NICK,
                     u64::MAX,
                     RecordFlags::PRIVATE,
@@ -293,7 +295,7 @@ impl Arguments {
                 if !public {
                     flags = flags.union(RecordFlags::PRIVATE);
                 }
-                let record = Record::from_text(&mut codec, kind, expiration, flags, &value)?;
+                let record = Record::from_text(&mut parser, kind, expiration, flags, &value)?;
                 operations.push(Operation::Edit {
                     label: name,
                     edit: Edit::Add(record),

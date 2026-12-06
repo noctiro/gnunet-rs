@@ -1,10 +1,10 @@
 //! Real private-MQ admission; this does not simulate native QUIC acceptance.
 use super::*;
 use crate::ipc::{
-    Step,
+    Failure, Ipc, Step,
     tests::{Directory, TestError, attach, new_ipc, runtime},
 };
-use gnunet_wire::official::message_type as mt;
+use gnunet_wire::official::{communicator::Response, message_type as mt};
 use std::{future::poll_fn, task::Poll, time::Duration};
 use tokio::io::AsyncWriteExt;
 
@@ -51,20 +51,33 @@ fn queued_send_releases_shared_mq_for_original_fc_without_native_acceptance()
         peer.write_all(&received).await?;
         frame(&mut ipc).await?;
         let original_hard = ipc.input_hard().ok_or("missing original command bound")?;
+        let Some(Response::Send(7, _, _, original)) = ipc.frame().map_err(Fault::from)? else {
+            return Err("missing original SEND".into());
+        };
+        let original = original.as_ptr();
 
         // Failed admission must leave the original frame and deadline intact.
-        if !matches!(Sending::from_ipc(&mut ipc, raw::SendId(1), 3, source_hard),
+        let command = ipc.send_command().map_err(Fault::from)?.ok_or("missing SEND")?;
+        if !matches!(Sending::admit(command, SendId(1), 3, source_hard),
             Err(Fault::Protocol(Protocol::TooLarge)))
             || ipc.input_hard() != Some(original_hard)
             || !matches!(ipc.frame(), Ok(Some(Response::Send(7, _, _, _))))
         {
             return Err("failed admission consumed or changed original SEND".into());
         }
+        let command = ipc.send_command().map_err(Fault::from)?.ok_or("missing SEND")?;
+        if !matches!(Sending::admit(command, SendId(1), 1000, Instant::now()),
+            Err(Fault::Protocol(Protocol::Deadline))) || ipc.input_hard() != Some(original_hard)
+        {
+            return Err("expired SEND lost its original deadline or cursor".into());
+        }
 
-        let mut admitted = Sending::from_ipc(&mut ipc, raw::SendId(1), 1000, source_hard)?;
+        let command = ipc.send_command().map_err(Fault::from)?.ok_or("missing SEND")?;
+        let mut admitted = Sending::admit(command, SendId(1), 1000, source_hard)?;
         if admitted.hard != original_hard
             || (admitted.queue, admitted.mid, admitted.total) != (7, [1; 8], 4)
-            || !matches!(&admitted.submission, Submission::Queued(bytes) if bytes.as_slice() == [0,4,0,0])
+            || !matches!(&admitted.submission, Submission::Queued(bytes)
+                if bytes.as_ref() == [0, 4, 0, 0] && bytes.as_ref().as_ptr() == original)
             || admitted.accepted != 0
             || admitted.unknown || admitted.result_queued || admitted.result_written
             || ipc.frame().map_err(|e| format!("frame: {e:?}"))?.is_some()
@@ -93,21 +106,23 @@ fn queued_send_releases_shared_mq_for_original_fc_without_native_acceptance()
 }
 
 #[test]
-fn expired_or_malformed_send_never_acquires_admission() {
-    let future = Instant::now() + Duration::from_secs(1);
-    assert!(matches!(
-        Sending::admit(
-            7,
-            raw::SendId(1),
-            [1; 8],
-            &[0, 4, 0, 0],
-            1000,
-            Instant::now()
-        ),
-        Err(Protocol::Deadline)
-    ));
-    assert!(matches!(
-        Sending::admit(7, raw::SendId(1), [1; 8], &[0, 5, 0, 0], 1000, future),
-        Err(Protocol::Truncated)
-    ));
+fn malformed_send_never_acquires_admission() -> Result<(), TestError> {
+    runtime()?.block_on(async {
+        let directory = Directory::new()?;
+        let (mut ipc, listener, _) = new_ipc(&directory)?;
+        let mut peer = attach(&mut ipc, &listener).await?;
+        let mut malformed = send();
+        malformed[malformed.len() - 3] = 5;
+        peer.write_all(&malformed).await?;
+        frame(&mut ipc).await?;
+        if !matches!(
+            ipc.send_command(),
+            Err(Failure::Protocol(Protocol::Truncated))
+        ) || !ipc.has_frame()
+            || ipc.input_hard().is_none()
+        {
+            return Err("malformed SEND passed the boundary or advanced the cursor".into());
+        }
+        Ok(())
+    })
 }

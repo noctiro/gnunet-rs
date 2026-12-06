@@ -1,14 +1,14 @@
 //! Explicit original DHT provider contract for the real REGEX coordinator.
 //!
-//! The native implementation reuses the actual DHT client. A provider owns the
+//! The IPC implementation reuses the shared DHT client. A provider owns the
 //! original operations, copied payloads, partial native frames and cancellation
 //! debt. Merely implementing an interface or returning a numeric id does not
 //! establish protocol interoperability. No default success provider is supplied.
-mod native;
+mod ipc;
 use gnunet_regex::Hash;
 use gnunet_regex_service::{JobId, Reply};
 use gnunet_service_runtime::clock::RuntimeClock;
-pub use native::{Limits as NativeLimits, Native, PutRetirement};
+pub use ipc::{IpcLimits, IpcProvider, PutRetirement};
 use std::{
     error::Error,
     sync::Arc,

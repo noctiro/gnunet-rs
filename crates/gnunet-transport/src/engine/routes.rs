@@ -1,6 +1,6 @@
 //! Original communicator queues and their ordered peer index.
 
-use super::{ClientId, PathState, PeerId, Queue, RETRY, Times, monitor, slots};
+use super::{ClientId, PathState, PeerId, Queue, RETRY, Times, UNCONFIRMED, monitor, slots};
 use alloc::vec::Vec;
 use core::{
     num::NonZeroU64,
@@ -71,12 +71,30 @@ impl Route {
         self.valid_until
     }
 
+    pub(super) const fn unconfirmed_expired(&self, now: u64) -> bool {
+        self.valid_until == 0 && now.saturating_sub(self.challenge_first) > UNCONFIRMED
+    }
+
     pub(super) fn schedule_challenge(&mut self, times: Times, desired: u64) {
         self.challenge_next = desired.max(self.challenge_not_before);
         self.monitor_next_validation = monitor::next_absolute(
             times,
             self.challenge_next.saturating_sub(times.monotonic().0),
         );
+    }
+
+    /// A fresh hint or newly usable queue can recover a dormant validation.
+    pub(super) fn request_validation(&mut self, times: Times) {
+        let now = times.monotonic().0;
+        if self.valid_until > now {
+            return;
+        }
+        if self.unconfirmed_expired(now) {
+            self.challenge_pending = false;
+            self.challenge_first = now;
+            self.challenge_last = now;
+        }
+        self.schedule_challenge(times, self.challenge_next.min(now));
     }
 }
 
@@ -264,14 +282,18 @@ impl Routes {
         })
     }
 
-    pub(super) fn remove_queue(&mut self, owner: &ClientId, peer: PeerId, queue: u32) {
-        if let Some(removed) = self.queue_index(owner, peer, queue) {
-            if self.rows.remove(removed).valid_until != 0 {
-                self.validity_changed();
-            }
-            if self.release_empty_storage() {
-                return;
-            }
+    pub(super) fn remove_queue(
+        &mut self,
+        owner: &ClientId,
+        peer: PeerId,
+        queue: u32,
+    ) -> Option<u64> {
+        let removed = self.queue_index(owner, peer, queue)?;
+        let route = self.rows.remove(removed);
+        if route.valid_until != 0 {
+            self.validity_changed();
+        }
+        if !self.release_empty_storage() {
             self.by_peer.retain_mut(|index| {
                 if *index == removed {
                     return false;
@@ -280,6 +302,7 @@ impl Routes {
                 true
             });
         }
+        Some(route.serial)
     }
 
     pub(super) fn remove_owner(&mut self, owner: &ClientId) {

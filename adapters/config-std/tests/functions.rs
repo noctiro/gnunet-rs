@@ -1,8 +1,4 @@
 //! Differential fixtures emitted by original pinned C parser/scalar functions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible differential tests compare independently executed original C outputs"
-)]
 use gnunet_config::{
     Configuration, Environment, Error, parse_number, parse_relative_time, parse_size,
 };

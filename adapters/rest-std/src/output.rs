@@ -13,6 +13,8 @@ pub enum OAuthChallenge {
 pub enum Error {
     /// Pure validation/resource/clock failure.
     Core(Fault),
+    /// The operating system could not supply entropy for a new identity key.
+    Entropy(gnunet_native::entropy::ProviderError),
     /// Original shared canonical clock failure, requiring all host jobs to close.
     Clock(Fault),
     /// Exact shared CONFIG validation/serialization failure.
@@ -141,6 +143,7 @@ impl Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Entropy(cause) => Some(cause),
             Self::ConsumeReply { original, .. } => Some(original.as_ref()),
             _ => None,
         }
@@ -188,7 +191,9 @@ impl Json {
         Ok(())
     }
     pub fn string(&mut self, b: &[u8]) -> Result<(), Error> {
-        let s = std::str::from_utf8(b).map_err(|_| Fault::Malformed)?;
+        self.text(std::str::from_utf8(b).map_err(|_| Fault::Malformed)?)
+    }
+    pub fn text(&mut self, s: &str) -> Result<(), Error> {
         let n = gnunet_json::string_len(s)?;
         let start = self.bytes.len();
         let end = start.checked_add(n).ok_or(Fault::Overflow)?;

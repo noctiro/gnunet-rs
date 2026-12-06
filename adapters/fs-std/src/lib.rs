@@ -19,9 +19,13 @@ mod input;
 pub mod input_tree;
 #[cfg(feature = "service")]
 pub mod ipc;
-#[cfg(feature = "network")]
+#[cfg(all(feature = "network", feature = "extraction"))]
 pub mod jobs;
-#[cfg(all(test, feature = "network"))]
+#[cfg(feature = "service")]
+mod keyword_list;
+#[cfg(feature = "service")]
+pub use keyword_list::{KeywordLabel, OwnedKeywords};
+#[cfg(all(test, any(feature = "network", feature = "server")))]
 #[path = "../tests/support/local_peer.rs"]
 mod local_peer;
 #[cfg(feature = "network")]
@@ -29,11 +33,13 @@ pub mod namespace;
 #[cfg(feature = "service")]
 pub mod network;
 mod output;
+#[cfg(feature = "network")]
+mod payload;
 #[cfg(feature = "service")]
 pub mod probe_task;
 #[cfg(feature = "network")]
 pub mod publication;
-#[cfg(feature = "network")]
+#[cfg(all(feature = "network", feature = "extraction"))]
 pub mod unindex_task;
 
 /// Optional bounded directory-change coordinator using actual FS publication tasks.
@@ -46,6 +52,8 @@ pub mod server;
 mod store;
 #[cfg(feature = "service")]
 mod time_limit;
+#[cfg(feature = "network")]
+mod tree;
 pub use error::{Error, Result};
 pub use files::{Buffers, Control, Limits, Progress, Published, ReadFile, open_input};
 use gnunet_fs::content::{EncodedNode, NodeRef};
@@ -54,13 +62,15 @@ pub use gnunet_native::filesystem::{FileIdentity, FileIdentityParts};
 #[cfg(feature = "service")]
 pub use output::IncompleteOutput;
 pub use output::{
-    ArtifactFailure, ArtifactReport, CommitStage, DirectoryStage, OWNER_MARKER_NAME,
-    ObservedFailure, OutputDir, OwnedDirectoryFailure, RevalidateFailure, RevalidateStage,
-    RevalidatedFile,
+    ArtifactFailure, ArtifactReport, ArtifactUpdate, CommitStage, DirectoryStage,
+    OWNER_MARKER_NAME, ObservedFailure, OutputBinding, OutputDir, OwnedDirectoryFailure,
+    RevalidateFailure, RevalidateStage, RevalidatedFile, RevalidationWork,
 };
 #[cfg(feature = "service")]
 pub use output::{RevalidateRangeFailure, RevalidatedRange};
 pub use store::{Insert, Repository, Retention};
+#[cfg(feature = "network")]
+pub use tree::{TreeBudget, TreeError, TreeLimits};
 
 /// Block retrieval port. Returned bytes remain untrusted until the file reader
 /// authenticates their actual size, query, AEAD tag and plaintext hash.

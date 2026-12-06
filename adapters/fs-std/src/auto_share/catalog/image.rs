@@ -365,10 +365,50 @@ impl Image {
         self.original = Some(Original { file, snapshot });
         Ok(())
     }
-    pub(super) fn create_version(&mut self, name: &OsStr) -> Result<(), Error> {
-        drop(self.directory.create_private_directory(name)?);
+    pub(super) fn create_version(&mut self, name: &OsStr) -> Result<Directory, Error> {
+        let version = self.directory.create_private_directory(name)?;
         self.naming_sync = None;
         self.naming_sync = Some(self.directory.sync()?);
+        Ok(version)
+    }
+    pub(super) fn open_version(&self, name: &OsStr) -> io::Result<Directory> {
+        self.directory.open_directory(name)
+    }
+    pub(super) fn selects_version(&self, name: &OsStr, version: &Directory) -> io::Result<bool> {
+        self.directory.same_directory(name, version)
+    }
+    pub(super) fn verify_version_names(
+        &self,
+        version_limit: usize,
+        known: impl Fn(u64) -> bool,
+    ) -> Result<(), Error> {
+        // Reject a directory from a newer image before interpreting a
+        // Preparing row or reusing an ID. Enumeration retains no name table.
+        const STATE_FILES: [&str; 4] = [".lock", "records.wal", IMAGE, NEXT];
+        let limit = version_limit.saturating_add(STATE_FILES.len());
+        for (index, entry) in self.directory.entries()?.enumerate() {
+            let entry = entry?;
+            if index >= limit {
+                return Err(Error::Binding("auto-share state name bound exhausted"));
+            }
+            let name = entry
+                .to_str()
+                .ok_or(Error::Binding("foreign auto-share state name"))?;
+            if STATE_FILES.contains(&name) {
+                continue;
+            }
+            let id = name
+                .strip_prefix("version-")
+                .filter(|suffix| suffix.len() == 16)
+                .and_then(|suffix| u64::from_str_radix(suffix, 16).ok())
+                .filter(|id| super::relative(*id).as_os_str() == entry)
+                .filter(|id| known(*id));
+            if id.is_none() {
+                return Err(Error::Binding(
+                    "version directory has no original catalog row",
+                ));
+            }
+        }
         Ok(())
     }
     pub(super) fn directory_sync(&self) -> Option<DirectorySync> {

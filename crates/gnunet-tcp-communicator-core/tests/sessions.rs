@@ -1,11 +1,7 @@
 //! Bounded session lifecycle fixtures. Effect ACKs here are explicit test ports,
 //! not evidence of a native syscall, normal daemon, or PEERSTORE execution.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Protocol tests assert exact fallible lifecycle results"
-)]
 use core::num::NonZeroUsize;
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_session_crypto::exchange::EcdheSecret;
 use gnunet_tcp_communicator_core::{
     session::{
@@ -14,7 +10,7 @@ use gnunet_tcp_communicator_core::{
     },
     wire,
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::FrameParts;
 
 struct Random(u64);
@@ -69,7 +65,7 @@ fn make<'a>(
     storage: &'a mut Storage,
     key: &'a EddsaPrivateKey,
     exchange: &'a EcdheSecret,
-    target: Option<gnunet_crypto::EddsaPublicKey>,
+    target: Option<gnunet_eddsa::EddsaPublicKey>,
     p: Policy,
     entropy: &mut Random,
 ) -> Result<Session<'a>, Error> {

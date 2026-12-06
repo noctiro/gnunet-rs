@@ -1,6 +1,6 @@
 //! Nikon's MakerNote byte mask, initialized from the original note's own tags.
 
-use super::{Kind, Records, Tiff};
+use super::{Kind, Selection, Tiff};
 
 const SERIAL_NUMBER: u16 = 0x001d;
 const SHUTTER_COUNT: u16 = 0x00a7;
@@ -49,17 +49,17 @@ pub(super) struct Cipher {
 impl Cipher {
     pub(super) fn read<E>(
         note: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
-        records: &Records,
+        records: &Selection,
         format: SerialFormat,
     ) -> Result<Option<Self>, E> {
         let Some(serial) = records
-            .field(SERIAL_NUMBER)
+            .unique_complete(SERIAL_NUMBER)
             .filter(|row| row.kind() == Kind::Ascii && row.len() <= MAX_SERIAL_BYTES)
         else {
             return Ok(None);
         };
         let Some(shutter) = records
-            .field(SHUTTER_COUNT)
+            .unique_complete(SHUTTER_COUNT)
             .filter(|row| row.kind() == Kind::Long && row.count() == 1)
         else {
             return Ok(None);

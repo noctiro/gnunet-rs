@@ -1,6 +1,6 @@
 //! Actual pinned did:gns operations over the admitted DID helper/client stack.
 use super::peer::hexadecimal;
-use gnunet::{clients::did as host, crypto::Entropy, types::Error as Fault};
+use gnunet::{clients::did as host, types::Entropy, types::Error as Fault};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,

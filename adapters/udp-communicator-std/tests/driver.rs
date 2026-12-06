@@ -5,12 +5,15 @@
 #[path = "support/local_pair.rs"]
 mod local;
 mod support;
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_service_runtime::connection::Connection;
 use gnunet_transport::{Engine, Limits, PeerId, Signer};
-use gnunet_transport_host::{AddressStore, Server};
-use gnunet_types::Error;
-use gnunet_udp_communicator_core::{Identity, send::Mode};
+use gnunet_transport_ipc_host::{AddressStore, AddressWrite, Server};
+use gnunet_types::{Entropy, Error};
+use gnunet_udp_communicator_core::{
+    Identity,
+    send::{Mode, Policy},
+};
 use gnunet_udp_communicator_host::{
     driver::{Activity, Capacity, Configuration, Driver},
     replay::Journal,
@@ -60,9 +63,7 @@ impl Signer for Key {
 }
 struct Store;
 impl AddressStore for Store {
-    fn validated(&mut self, _: PeerId, _: &[u8], _: u64) -> Result<(), Error> {
-        Ok(())
-    }
+    fn cache_address(&mut self, _: AddressWrite) {}
 }
 #[derive(Clone, Copy)]
 enum Ipc {
@@ -107,8 +108,10 @@ async fn actual_direct_peer(bind: SocketAddr, ipc: Ipc) -> Test {
     let bsocket = DatagramSocket::bind(bind, Default::default())?;
     let atarget = bsocket.local_address();
     let btarget = asocket.local_address();
-    let mut policy = asocket.profile().sender_policy();
-    policy.secrets = 16;
+    let policy = Policy {
+        secrets: 16,
+        ..Policy::default()
+    };
     let capacity = Capacity {
         io_slice: 1,
         ..Capacity::default()

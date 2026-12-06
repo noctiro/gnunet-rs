@@ -1,10 +1,15 @@
 //! Original physical observation owners, separate from traffic/route authority.
 use super::*;
-use gnunet_wire::official::transport_monitor::{self as wire, Monitor, Request, Response};
+use gnunet_wire::official::{
+    SharedFrame,
+    transport_monitor::{self as wire, Monitor, Request, Response},
+};
 
+mod pending;
 mod queues;
 #[cfg(test)]
 mod tests;
+use pending::{Budget, Pending, encode};
 use queues::Queues;
 
 /// Diagnostic absolute target. An unrepresentable timestamp is NEVER, never
@@ -31,13 +36,13 @@ pub struct DvLink {
 }
 /// One synchronous original-source projection. It contains no native work.
 pub struct Links {
-    /// Original Engine-minted Actor source; None only for a non-DV owner.
+    /// Original Engine-minted Actor source, if it is accepting DV work.
     pub source: Option<dv_bridge::Source>,
     /// Actual bounded current Actor path observations.
     pub rows: Vec<DvLink>,
 }
 impl Links {
-    /// Empty DV projection for an actual non-DV owner.
+    /// Empty DV projection when the owner has no source accepting DV work.
     pub fn direct() -> Self {
         Self {
             source: None,
@@ -59,26 +64,44 @@ struct Subscriber {
     selector: PeerId,
     continuous: bool,
     source: Option<dv_bridge::Source>,
-    pending: VecDeque<Vec<u8>>,
-    bytes: usize,
+    pending: Pending,
     failed: Option<Error>,
 }
+
+impl Subscriber {
+    fn fail(&mut self, reason: Error) {
+        self.failed.get_or_insert(reason);
+        self.pending.clear();
+    }
+
+    fn prepare(&mut self, size: usize) -> Option<Target<'_>> {
+        match self.pending.reserve_frame(size) {
+            Ok(()) => Some(Target(self)),
+            Err(error) => {
+                self.fail(error);
+                None
+            }
+        }
+    }
+}
+
+struct Target<'a>(&'a mut Subscriber);
+
+impl Target<'_> {
+    fn send(self, frame: Result<FrameStorage, Error>) {
+        if let Err(error) = frame.and_then(|frame| self.0.pending.push_reserved(frame)) {
+            self.0.fail(error);
+        }
+    }
+}
+
 pub(super) struct Book {
     subscribers: Vec<Subscriber>,
     queues: Queues,
     clients: usize,
-    frames: usize,
-    bytes: usize,
+    budget: Budget,
     cursor: usize,
     dirty: bool,
-}
-fn encode(r: Response<'_>) -> Result<Vec<u8>, Error> {
-    let mut b = Vec::new();
-    let n = r.encoded_len()?;
-    b.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
-    b.resize(n, 0);
-    r.encode(&mut b)?;
-    Ok(b)
 }
 fn selected(selector: PeerId, peer: PeerId) -> bool {
     selector.0 == [0; 32] || selector == peer
@@ -96,16 +119,12 @@ impl Book {
             .checked_mul(wire::LINK_BYTES + 1)
             .and_then(|n| n.checked_add(l.control_bytes))
             .ok_or(Error::Overflow)?;
-        let mut subscribers = Vec::new();
-        subscribers
-            .try_reserve_exact(l.clients)
-            .map_err(|_| Error::Capacity)?;
+        gnunet_resources::validate_array_capacity::<Subscriber>(l.clients)?;
         Ok(Self {
-            subscribers,
+            subscribers: Vec::new(),
             queues: Queues::default(),
             clients: l.clients,
-            frames,
-            bytes,
+            budget: Budget { frames, bytes },
             cursor: 0,
             dirty: false,
         })
@@ -113,57 +132,53 @@ impl Book {
     pub(super) fn invalidate(&mut self) {
         self.dirty = true;
     }
-    fn append(
-        s: &mut Subscriber,
-        frame: Vec<u8>,
-        frames: usize,
-        bytes: usize,
-    ) -> Result<(), Error> {
-        let next = s.bytes.checked_add(frame.len()).ok_or(Error::Overflow)?;
-        if s.pending.len() >= frames || next > bytes {
-            return Err(Error::Capacity);
-        }
-        s.pending.try_reserve(1).map_err(|_| Error::Capacity)?;
-        s.pending.push_back(frame);
-        s.bytes = next;
-        Ok(())
-    }
-    fn fail(s: &mut Subscriber, reason: Error) {
-        s.failed.get_or_insert(reason);
-        s.pending.clear();
-        s.bytes = 0;
-    }
     fn watching(&self) -> bool {
         self.subscribers
             .iter()
             .any(|s| s.continuous && s.failed.is_none())
     }
-    fn broadcast(subscribers: &mut [Subscriber], report: Monitor<'_>, frames: usize, bytes: usize) {
-        let mut targets = subscribers.iter_mut().filter(|s| {
+    fn broadcast(subscribers: &mut [Subscriber], report: Monitor<'_>) {
+        let targets = subscribers.iter_mut().filter(|s| {
             s.continuous && s.failed.is_none() && selected(s.selector, PeerId(report.peer))
         });
-        let Some(mut last) = targets.next() else {
+        let response = Response::Monitor(report);
+        let size = match response.encoded_len() {
+            Ok(size) => size,
+            Err(error) => {
+                for target in targets {
+                    target.fail(error);
+                }
+                return;
+            }
+        };
+        let mut targets = targets.filter_map(|target| target.prepare(size));
+        let Some(first) = targets.next() else {
             return;
         };
-        match encode(Response::Monitor(report)) {
-            Ok(frame) => {
-                // Encode once; the last subscriber takes that allocation.
-                for next in targets {
-                    if let Err(error) =
-                        copy(&frame).and_then(|b| Self::append(last, b, frames, bytes))
-                    {
-                        Self::fail(last, error);
-                    }
-                    last = next;
+        let Some(second) = targets.next() else {
+            first.send(encode(response, size).map(Into::into));
+            return;
+        };
+        let rest = core::iter::once(second).chain(targets);
+        match encode(response, size).map(SharedFrame::try_new) {
+            Ok(Ok(frame)) => {
+                first.send(Ok(frame.clone().into()));
+                for target in rest {
+                    target.send(Ok(frame.clone().into()));
                 }
-                if let Err(error) = Self::append(last, frame, frames, bytes) {
-                    Self::fail(last, error);
+            }
+            Ok(Err(rejected)) => {
+                // Reference count allocation is optional; keep the first
+                // encoded frame and let each later target try independently.
+                first.send(Ok(rejected.value.into()));
+                for target in rest {
+                    target.send(encode(response, size).map(Into::into));
                 }
             }
             Err(error) => {
-                Self::fail(last, error);
-                for target in targets {
-                    Self::fail(target, error);
+                first.send(Err(error));
+                for target in rest {
+                    target.send(Err(error));
                 }
             }
         }
@@ -175,9 +190,11 @@ impl Book {
         self.dirty = false;
         if self.watching() {
             let subscribers = &mut self.subscribers;
-            let result = self.queues.update(routes, callbacks, self.bytes, |report| {
-                Self::broadcast(subscribers, report, self.frames, self.bytes);
-            });
+            let result = self
+                .queues
+                .update(routes, callbacks, self.budget.bytes, |report| {
+                    Self::broadcast(subscribers, report);
+                });
             if let Err(error) = result {
                 self.fail_all(error);
             }
@@ -190,19 +207,17 @@ impl Book {
         }
     }
     fn initial_frames<'a>(
-        views: impl ExactSizeIterator<Item = Monitor<'a>>,
+        views: impl Iterator<Item = Monitor<'a>>,
         peer: PeerId,
         one_shot: bool,
-    ) -> Result<Vec<Vec<u8>>, Error> {
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(views.len() + usize::from(one_shot))
-            .map_err(|_| Error::Capacity)?;
+        budget: Budget,
+    ) -> Result<Pending, Error> {
+        let mut frames = Pending::new(budget);
         for report in views.filter(|report| selected(peer, PeerId(report.peer))) {
-            frames.push(encode(Response::Monitor(report))?);
+            frames.push(Response::Monitor(report))?;
         }
         if one_shot {
-            frames.push(encode(Response::MonitorEnd)?);
+            frames.push(Response::MonitorEnd)?;
         }
         Ok(frames)
     }
@@ -217,14 +232,15 @@ impl Book {
         self.refresh(routes, callbacks);
         let result = (|| {
             let frames = if self.watching() {
-                Self::initial_frames(self.queues.reports(), peer, one_shot)?
+                Self::initial_frames(self.queues.reports(), peer, one_shot, self.budget)?
             } else if one_shot {
-                Queues::once(routes, callbacks, self.bytes, |current| {
-                    Self::initial_frames(current.reports(), peer, true)
+                Queues::once(routes, callbacks, self.budget.bytes, |current| {
+                    Self::initial_frames(current.reports(), peer, true, self.budget)
                 })?
             } else {
-                self.queues.update(routes, callbacks, self.bytes, |_| {})?;
-                Self::initial_frames(self.queues.reports(), peer, false)?
+                self.queues
+                    .update(routes, callbacks, self.budget.bytes, |_| {})?;
+                Self::initial_frames(self.queues.reports(), peer, false, self.budget)?
             };
             self.admit(client, peer, !one_shot, None, frames)
         })();
@@ -233,7 +249,7 @@ impl Book {
     }
     fn fail_all(&mut self, error: Error) {
         for s in &mut self.subscribers {
-            Self::fail(s, error)
+            s.fail(error)
         }
     }
     fn admit(
@@ -242,51 +258,30 @@ impl Book {
         selector: PeerId,
         continuous: bool,
         source: Option<dv_bridge::Source>,
-        frames: Vec<Vec<u8>>,
+        pending: Pending,
     ) -> Result<(), Error> {
-        let mut fresh = Subscriber {
-            client: client.clone(),
-            selector,
-            continuous,
-            source,
-            pending: VecDeque::new(),
-            bytes: 0,
-            failed: None,
-        };
-        for f in frames {
-            Self::append(&mut fresh, f, self.frames, self.bytes)?;
-        }
         if let Some(i) = self.subscribers.iter().position(|s| s.client == client) {
             let old = &mut self.subscribers[i];
             if old.continuous || old.failed.is_some() {
                 return Err(Error::Conflict);
             }
-            let combined = old.bytes.checked_add(fresh.bytes).ok_or(Error::Overflow)?;
-            if old
-                .pending
-                .len()
-                .checked_add(fresh.pending.len())
-                .is_none_or(|n| n > self.frames)
-                || combined > self.bytes
-            {
-                return Err(Error::Capacity);
-            }
-            old.pending
-                .try_reserve(fresh.pending.len())
-                .map_err(|_| Error::Capacity)?;
-            old.pending.append(&mut fresh.pending);
-            old.bytes = combined;
+            old.pending.append(pending)?;
             old.continuous = continuous;
             old.selector = selector;
             if old.source.is_none() {
-                old.source = fresh.source;
+                old.source = source;
             }
             return Ok(());
         }
-        if self.subscribers.len() == self.clients {
-            return Err(Error::Capacity);
-        }
-        self.subscribers.push(fresh);
+        gnunet_resources::try_reserve_bounded(&mut self.subscribers, self.clients, 1)?;
+        self.subscribers.push(Subscriber {
+            client,
+            selector,
+            continuous,
+            source,
+            pending,
+            failed: None,
+        });
         Ok(())
     }
     pub(super) fn output(&mut self) -> Option<Output> {
@@ -297,14 +292,10 @@ impl Book {
             if s.failed.is_some() {
                 continue;
             }
-            if let Some(bytes) = s.pending.pop_front() {
-                s.bytes -= bytes.len();
+            if let Some(bytes) = s.pending.pop() {
                 let client = s.client.clone();
                 self.cursor = (i + 1) % count;
-                return Some(Output::Frame {
-                    client,
-                    bytes: OwnedFrame::new(bytes).into(),
-                });
+                return Some(Output::Frame { client, bytes });
             }
         }
         None
@@ -312,7 +303,7 @@ impl Book {
     pub(super) fn retire_source(&mut self, source: &dv_bridge::Source) {
         for s in &mut self.subscribers {
             if s.source.as_ref() == Some(source) {
-                Self::fail(s, Error::StaleGeneration)
+                s.fail(Error::StaleGeneration)
             }
         }
     }
@@ -365,38 +356,35 @@ impl Engine {
         self.clients[i].role = Role::Monitor;
         Ok(ReceiveOutcome::Accepted)
     }
-    /// Preflight original caller/role/clock/framing before any host observation.
-    pub fn check_link_request(
-        &self,
-        id: &ClientId,
-        input: &[u8],
-        times: Times,
-        signer: &impl Signer,
-    ) -> Result<PeerId, Error> {
-        self.validate_times(times)?;
-        if signer.identity() != self.identity {
-            return Err(Error::Authentication);
-        }
-        let i = self.client(id)?;
-        if self.clients[i].role != Role::Unregistered {
-            return Err(Error::PermissionDenied);
-        }
-        match Request::decode(input)? {
-            Request::Links { peer, .. } => Ok(PeerId(peer)),
-            _ => Err(Error::Unsupported),
-        }
-    }
     /// Enumerate a finite read-only projection from the original current Actor.
-    /// Supplying these observations changes no peer/route/CORE authority.
+    /// Call the provider only for a validated request, without allowing it to
+    /// mutate the engine between validation and application of its projection.
     pub fn receive_links_at(
         &mut self,
         id: &ClientId,
         input: &[u8],
         times: Times,
         signer: &impl Signer,
-        links: Links,
+        project: impl FnOnce(&Self, PeerId) -> Result<Links, Error>,
     ) -> Result<ReceiveOutcome, Error> {
-        self.check_link_request(id, input, times, signer)?;
+        self.validate_times(times)?;
+        if signer.identity() != self.identity {
+            return Err(Error::Authentication);
+        }
+        let client = self.client(id)?;
+        self.receive_links_from(client, input, times, project)
+    }
+
+    pub(super) fn receive_links_from(
+        &mut self,
+        client: usize,
+        input: &[u8],
+        times: Times,
+        project: impl FnOnce(&Self, PeerId) -> Result<Links, Error>,
+    ) -> Result<ReceiveOutcome, Error> {
+        if self.clients[client].role != Role::Unregistered {
+            return Err(Error::PermissionDenied);
+        }
         let Request::Links {
             include_unconfirmed,
             peer,
@@ -404,28 +392,21 @@ impl Engine {
         else {
             return Err(Error::Unsupported);
         };
-        if links.source.as_ref() != self.dv_current_source()
-            || (!self.dv_source_accepting() && links.source.is_some())
-        {
+        let peer = PeerId(peer);
+        let links = project(self, peer)?;
+        let source = self
+            .dv_current_source()
+            .filter(|_| self.dv_source_accepting());
+        if links.source.as_ref() != source || (source.is_none() && !links.rows.is_empty()) {
             return Err(Error::StaleGeneration);
         }
         if links.rows.len() > self.limits.peers {
             return Err(Error::Capacity);
         }
         self.time_at(times)?;
-        let mut frames = Vec::new();
-        let mut retained = 0usize;
-        let capacity = self
-            .peers
-            .len()
-            .checked_add(links.rows.len())
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::Overflow)?;
-        frames
-            .try_reserve_exact(capacity.min(self.monitor.frames))
-            .map_err(|_| Error::Capacity)?;
+        let mut frames = Pending::new(self.monitor.budget);
         for p in self.peers.iter() {
-            if !selected(PeerId(peer), p.id()) {
+            if !selected(peer, p.id()) {
                 continue;
             }
             let paths = self.routes.direct_paths(p.id(), self.last_monotonic);
@@ -439,14 +420,16 @@ impl Engine {
             if !include_unconfirmed && !direct {
                 continue;
             }
-            self.prepare_observation(
+            self.append_link(
                 &mut frames,
-                &mut retained,
-                self.link_frame(p.id(), p.id(), direct, 0, 0)?,
+                ObservedPath::Direct {
+                    peer: p.id(),
+                    confirmed: direct,
+                },
             )?;
         }
         for (i, r) in links.rows.iter().enumerate() {
-            if !selected(PeerId(peer), r.target)
+            if !selected(peer, r.target)
                 || (!include_unconfirmed && !r.confirmed)
                 || links.rows[..i].iter().any(|old| old.target == r.target)
             {
@@ -466,48 +449,37 @@ impl Engine {
             {
                 continue;
             }
-            self.prepare_observation(
-                &mut frames,
-                &mut retained,
-                self.link_frame(r.target, r.first_hop, r.confirmed, 1, r.distance)?,
-            )?;
+            self.append_link(&mut frames, ObservedPath::DistanceVector(*r))?;
         }
         // The END is constructed only after the original actual selection was
         // completely prepared. No queue admission is called a whole write.
-        self.prepare_observation(&mut frames, &mut retained, encode(Response::LinksEnd)?)?;
-        self.monitor
-            .admit(id.clone(), PeerId(peer), false, links.source, frames)?;
+        frames.push(Response::LinksEnd)?;
+        self.monitor.admit(
+            self.clients[client].id.clone(),
+            peer,
+            false,
+            links.source,
+            frames,
+        )?;
         Ok(ReceiveOutcome::Accepted)
     }
-    fn prepare_observation(
-        &self,
-        frames: &mut Vec<Vec<u8>>,
-        retained: &mut usize,
-        frame: Vec<u8>,
-    ) -> Result<(), Error> {
-        let total = retained.checked_add(frame.len()).ok_or(Error::Overflow)?;
-        if frames.len() >= self.monitor.frames || total > self.monitor.bytes {
-            return Err(Error::Capacity);
-        }
-        frames.try_reserve(1).map_err(|_| Error::Capacity)?;
-        frames.push(frame);
-        *retained = total;
-        Ok(())
-    }
-    fn link_frame(
-        &self,
-        target: PeerId,
-        hop: PeerId,
-        confirmed: bool,
-        route: u32,
-        distance: u32,
-    ) -> Result<Vec<u8>, Error> {
+    fn append_link(&self, frames: &mut Pending, path: ObservedPath) -> Result<(), Error> {
+        let (target, first_hop, confirmed, distance, route) = match path {
+            ObservedPath::Direct { peer, confirmed } => (peer, peer, confirmed, 0, 0),
+            ObservedPath::DistanceVector(link) => (
+                link.target,
+                link.first_hop,
+                link.confirmed,
+                link.distance,
+                1,
+            ),
+        };
         let slot = self.peers.position(target);
         let p = slot.map(|slot| &self.peers[slot]);
         let mut names = Vec::new();
         let mut prefixes: Vec<&[u8]> = Vec::new();
         let mut queues = 0u32;
-        for q in self.routes.for_peer(hop) {
+        for q in self.routes.for_peer(first_hop) {
             queues = queues.checked_add(1).ok_or(Error::Overflow)?;
             if let Some(prefix) = self
                 .clients
@@ -544,7 +516,7 @@ impl Engine {
         let loss = p.map_or(0, |p| {
             i128::from(p.loss_anchor_sent) - i128::from(p.inbound_used)
         });
-        encode(Response::Link(wire::Link {
+        frames.push(Response::Link(wire::Link {
             target: target.0,
             confirmed,
             route,
@@ -583,4 +555,9 @@ impl Engine {
             communicators: &names,
         }))
     }
+}
+
+enum ObservedPath {
+    Direct { peer: PeerId, confirmed: bool },
+    DistanceVector(DvLink),
 }

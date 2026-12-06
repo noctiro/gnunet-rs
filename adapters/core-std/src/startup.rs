@@ -25,9 +25,9 @@ mod driver;
 use driver::run_foreground;
 mod pils;
 pub use pils::PilsFeed;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "program"))]
 mod process;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "program"))]
 pub use process::{PreparedProcess, ProcessPreparation, prepare_process};
 /// Load official defaults plus the selected user's configuration.
 pub fn configuration(selected: Option<&Path>) -> Result<Configuration, Box<dyn StdError>> {
@@ -67,7 +67,7 @@ fn class(config: &Configuration) -> Result<PeerClass, Box<dyn StdError>> {
 /// replacement. PILS loss closes the old epoch and retries its actual endpoint.
 /// This embedding entry never changes process identity. A configured USERNAME
 /// must already match the actual process account. Unix services can apply it
-/// through explicit fresh-process preparation before foreground work.
+/// through explicit fresh-process preparation with the `program` feature.
 /// This API does not daemonize or launch C.
 pub async fn foreground(
     config: &Configuration,
@@ -91,7 +91,7 @@ pub async fn foreground(
 /// Foreground assembly on the caller's canonical process clock, shared by CORE,
 /// PILS verification, Resolver callbacks and both configured CLIENT endpoints.
 /// Like [`foreground`], this never changes process identity; USERNAME requires
-/// the explicit prepared-process path.
+/// the caller to provide a matching process account.
 ///
 /// An embedding host supplies the same absolute `[PEER] PRIVATE_KEY` path as
 /// PILS and already resolved absolute `UNIXPATH` values for its local services.
@@ -201,27 +201,21 @@ pub fn unix_access(config: &Configuration) -> Result<UnixAccess, gnunet_config::
     })
 }
 fn verify_configured_identity(config: &Configuration) -> Result<(), Box<dyn StdError>> {
+    use gnunet_service_runtime::account;
     #[cfg(windows)]
-    gnunet_service_startup::verify_configured_identity(config, b"core")?;
+    account::verify_configured_identity(config, b"core")?;
     #[cfg(unix)]
-    {
-        use gnunet_service_startup::{Identity, configured_user, resolve_user};
-        if let Some(name) = configured_user(config, b"core")? {
-            let plan = resolve_user(&name)?;
-            let actual = Identity::current();
-            if actual.uid != plan.uid()
-                || actual.euid != plan.uid()
-                || actual.gid != plan.gid()
-                || actual.egid != plan.gid()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "CORE configured identity must precede private and service work",
-                )
-                .into());
-            }
+    account::verify_configured_identity(config, b"core").map_err(|error| -> Box<dyn StdError> {
+        match error {
+            account::IdentityError::Configuration(error) => error.into(),
+            account::IdentityError::Lookup(error) => error.into(),
+            account::IdentityError::Mismatch(_) => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "CORE configured identity must precede private and service work",
+            )
+            .into(),
         }
-    }
+    })?;
     Ok(())
 }
 /// Completed native listeners and validated configuration before private work.

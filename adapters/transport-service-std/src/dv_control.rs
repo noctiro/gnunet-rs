@@ -4,16 +4,15 @@ use crate::{
     Failure, Failures,
     foreground::{Reports, Signals},
     generation::Reservations,
-    owner::{self, Owner, TransportContext},
+    owner::{self, Owner, TransportTurn},
     settings::Settings,
     statistics::Publisher,
 };
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::{
     accepted::AcceptState,
     service::{Listener, PeerAddress, ShutdownMode},
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -21,6 +20,11 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
+
+mod recovery;
+
+use recovery::RecoveryWindow;
+
 /// Caller-visible SERVICE control result, never a fabricated IO completion.
 pub(crate) enum Turn {
     Activity,
@@ -72,15 +76,15 @@ impl<'id> Receipts<'id> {
     }
 }
 /// Same actual process ports across every DV bootstrap/live/retirement phase.
-pub(crate) struct Service<'a, 'listen, 'stats> {
+pub(crate) struct Service<'a, 'listen, 'stats, 'ready> {
     pub(crate) reports: Reports,
     pub(crate) settings: &'a Settings,
     pub(crate) listeners: &'a [Listener<'listen>],
     pub(crate) resolver: &'a mut gnunet_resolver_broker::Driver<64, 1024>,
-    pub(crate) signals: &'a mut Signals,
+    pub(crate) signals: &'a mut Signals<'ready>,
     pub(crate) statistics: &'a mut Publisher<'stats>,
     pub(crate) foreign_base: u64,
-    pub(crate) ever_ready: bool,
+    recovery: RecoveryWindow,
     accepting: AcceptState,
     cursor: usize,
     previous_clients: usize,
@@ -89,12 +93,12 @@ pub(crate) struct Service<'a, 'listen, 'stats> {
     resolver_broken: bool,
     stop_requested: bool,
 }
-impl<'a, 'listen, 'stats> Service<'a, 'listen, 'stats> {
+impl<'a, 'listen, 'stats, 'ready> Service<'a, 'listen, 'stats, 'ready> {
     pub(crate) fn new(
         settings: &'a Settings,
         listeners: &'a [Listener<'listen>],
         resolver: &'a mut gnunet_resolver_broker::Driver<64, 1024>,
-        signals: &'a mut Signals,
+        signals: &'a mut Signals<'ready>,
         statistics: &'a mut Publisher<'stats>,
         foreign_base: u64,
     ) -> Self {
@@ -106,7 +110,7 @@ impl<'a, 'listen, 'stats> Service<'a, 'listen, 'stats> {
             signals,
             statistics,
             foreign_base,
-            ever_ready: false,
+            recovery: RecoveryWindow::default(),
             accepting: AcceptState::default(),
             cursor: 0,
             previous_clients: 0,
@@ -127,8 +131,9 @@ impl<'a, 'listen, 'stats> Service<'a, 'listen, 'stats> {
         receipts: &mut Receipts<'id>,
         transport: &mut impl FnMut(
             &mut Context<'_>,
-            TransportContext<'_, 'id, E>,
-        ) -> Poll<Result<gnunet_transport_host::Step, Failure>>,
+            TransportTurn<'_, 'id, E>,
+        )
+            -> Poll<Result<gnunet_transport_ipc_host::TurnProgress, Failure>>,
     ) -> Poll<Result<Turn, Failure>> {
         let owning = owner.poll_with_transport(
             cx,
@@ -136,6 +141,9 @@ impl<'a, 'listen, 'stats> Service<'a, 'listen, 'stats> {
             &mut |event| receipts.observe(event),
             transport,
         );
+        if matches!(owning, Poll::Ready(Err(_))) {
+            self.recovery.fail(Instant::now);
+        }
         self.statistics.refresh(owner::Statistics {
             foreign_address_failures: self
                 .foreign_base
@@ -181,14 +189,18 @@ impl<'a, 'listen, 'stats> Service<'a, 'listen, 'stats> {
                 cleanup,
             })));
         }
-        if owner.ready()
-            && let Some(identity) = owner.dv_identity()
-        {
+        let ready = owner.ready();
+        let identity = if ready { owner.dv_identity() } else { None };
+        if let Some(identity) = identity {
+            if !self.stop_requested {
+                self.recovery.ready(Instant::now);
+            }
             self.reports
                 .ready(gnunet_transport::PeerId(*identity.peer().as_bytes()));
+        } else {
+            self.recovery.pause();
         }
-        self.ever_ready |= owner.ready();
-        let clients = owner.snapshot().map_or(0, |snapshot| snapshot.clients);
+        let (clients, has_capacity) = owner.listener_capacity();
         if clients < self.previous_clients {
             self.accepting.client_closed();
         }
@@ -197,7 +209,7 @@ impl<'a, 'listen, 'stats> Service<'a, 'listen, 'stats> {
             && let Poll::Ready(signal) = self.signals.poll(cx)
         {
             signal?;
-            self.stop_requested = true;
+            self.record_stop();
             if self.settings.options.shutdown == ShutdownMode::Immediate {
                 return Poll::Ready(Ok(Turn::Stop));
             }
@@ -216,7 +228,7 @@ impl<'a, 'listen, 'stats> Service<'a, 'listen, 'stats> {
             {
                 return Poll::Ready(Ok(Turn::Stop));
             }
-        } else if owner.ready() && self.accepting.ready() && clients < self.settings.clients {
+        } else if ready && self.accepting.ready() && has_capacity {
             for _ in 0..self.listeners.len() {
                 let index = self.cursor % self.listeners.len();
                 self.cursor = (self.cursor + 1) % self.listeners.len();
@@ -268,10 +280,17 @@ impl<'a, 'listen, 'stats> Service<'a, 'listen, 'stats> {
     pub(crate) fn stop_requested(&self) -> bool {
         self.stop_requested
     }
+    pub(crate) fn stable_at_failure(&self) -> bool {
+        self.recovery.stable(self.settings.recovery)
+    }
+    fn record_stop(&mut self) {
+        self.stop_requested = true;
+        self.recovery.pause();
+    }
     fn cleanup_signal(&mut self, cx: &mut Context<'_>) -> Result<bool, Failure> {
         if let Poll::Ready(signal) = self.signals.poll(cx) {
             signal?;
-            self.stop_requested = true;
+            self.record_stop();
             if self.draining.is_none() {
                 let hard = Instant::now()
                     .checked_add(self.settings.grace)

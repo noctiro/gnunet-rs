@@ -1,9 +1,5 @@
 //! Bounded source UID fallback model; this fixture is not a native service.
 #![cfg(feature = "server")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Source model assertions distinguish raw record refusals, exact UID continuation and actual DATA_END from local bounds"
-)]
 use gnunet_fs::content::encode_data;
 use gnunet_fs_host::server::{
     cadet_server::source::{

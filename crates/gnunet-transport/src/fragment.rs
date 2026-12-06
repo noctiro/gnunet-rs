@@ -64,7 +64,7 @@ impl Assembly {
         })
     }
     pub(crate) fn charge(&self) -> usize {
-        self.body.len() + self.seen.len()
+        self.body.charge() + self.seen.capacity()
     }
     pub(crate) fn charge_for(total: u16) -> Result<usize, Error> {
         let length = usize::from(total);

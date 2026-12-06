@@ -3,11 +3,10 @@
 //! only locations and opens fresh native resources. Process identity mechanisms
 //! remain explicit and outside the shared async service host.
 #![deny(unsafe_code, missing_docs)]
-mod account;
 mod client;
 mod ready_status;
-pub use account::{configured_user, configured_user_with};
 pub use client::{ClientError, ClientStartup};
+pub use gnunet_service_runtime::account::{configured_user, configured_user_with};
 pub use ready_status::ReadyStatus;
 #[cfg(any(unix, windows))]
 mod stop;
@@ -18,6 +17,12 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(unix)]
+pub use gnunet_service_runtime::account::Identity;
+#[cfg(windows)]
+pub use gnunet_service_runtime::account::{
+    IdentityError, IdentityMismatch, verify_configured_identity,
+};
+#[cfg(unix)]
 pub use unix::CapturedStartup;
 #[cfg(unix)]
 pub use unix::ControlNotice;
@@ -25,8 +30,6 @@ pub use unix::ControlNotice;
 pub use unix::ControlReceiver;
 #[cfg(unix)]
 pub use unix::GroupsProfile;
-#[cfg(unix)]
-pub use unix::Identity;
 #[cfg(unix)]
 pub use unix::InheritedMode;
 #[cfg(unix)]
@@ -60,40 +63,11 @@ pub use unix::daemon;
 #[cfg(unix)]
 pub use unix::resolve_user;
 #[cfg(windows)]
-pub use windows::CapturedStartup;
-#[cfg(windows)]
-pub use windows::ConnectedParent;
-#[cfg(windows)]
-pub use windows::ControlError;
-#[cfg(windows)]
-pub use windows::ControlReceiver;
-#[cfg(windows)]
-pub use windows::ControlSender;
-#[cfg(windows)]
-pub use windows::IdentityError;
-#[cfg(windows)]
-pub use windows::IdentityMismatch;
-#[cfg(windows)]
-pub use windows::ParentBootstrap;
-#[cfg(windows)]
-pub use windows::ParentControl;
-#[cfg(windows)]
-pub use windows::ParentFailure;
-#[cfg(windows)]
-pub use windows::ParentRole;
-#[cfg(windows)]
-pub use windows::ReadyFailure;
-#[cfg(windows)]
-pub use windows::ReadyReceipt;
-#[cfg(windows)]
-pub use windows::ReadySubmission;
-#[cfg(windows)]
-pub use windows::ReadyWriter;
-#[cfg(windows)]
-pub use windows::capture_from_environment;
-#[cfg(windows)]
-pub use windows::daemon;
-#[cfg(windows)]
-pub use windows::launch;
-#[cfg(windows)]
-pub use windows::verify_configured_identity;
+pub use windows::{
+    CapturedStartup, ConnectedParent, ControlReceiver, ParentControl, ParentRole, ReadyFailure,
+    ReadySubmission, ReadyWriter, capture_from_environment, daemon,
+};
+#[cfg(all(windows, feature = "supervisor"))]
+pub use windows::{
+    ControlError, ControlSender, ParentBootstrap, ParentFailure, ReadyReceipt, launch,
+};

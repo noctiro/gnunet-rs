@@ -11,8 +11,14 @@ use core::{
     num::NonZeroUsize,
     str::FromStr,
 };
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_types::Error;
+
+mod native;
+mod outbound;
+pub use native::NativeAddress;
+pub use outbound::{DirectAddress, OutboundAddress, ReversalAddress};
+
 /// Maximum retained numeric source address bytes in this explicit resource profile.
 pub const ADDRESS_CAPACITY: usize = 128;
 /// Source pending NAT-reversal lifetime in logical absolute microseconds.
@@ -160,18 +166,6 @@ impl Address {
     pub const fn socket(self) -> SocketAddr {
         self.0
     }
-    /// Source IPv4 port0 asks NAT for reversal; IPv6 port0 is rejected.
-    pub fn reversal(self) -> Result<bool, Error> {
-        if self.0.is_ipv6() && self.0.port() == 0 {
-            return Err(Error::InvalidInput);
-        }
-        if let IpAddr::V6(ip) = self.0.ip()
-            && ip.is_unicast_link_local()
-        {
-            return Err(Error::InvalidInput);
-        }
-        Ok(self.0.port() == 0)
-    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -226,24 +220,17 @@ impl Default for Slot {
         Self::new()
     }
 }
-/// Source native operation still required for an outbound admission.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Pending {
-    /// Start an actual nonblocking TCP connect; a planned future is not success.
-    Connect,
-    /// Admit an actual official NAT reversal request with IPv4 local/remote addresses.
-    Reversal,
-}
 /// Process-wide identity scope and bounded caller metadata. Actual sessions,
 /// buffers, original connections and connection futures remain caller-owned.
 /// Retained IDs prevent resetting their original scope:
 /// ```compile_fail,E0499
-/// use gnunet_tcp_communicator_core::{registry::{Registry,Slot},session::Scope};
+/// use gnunet_tcp_communicator_core::{registry::{NativeAddress,Registry,Slot},session::Scope};
 /// let mut scope=Scope::new();let mut slots=[Slot::new()];
-/// let mut registry=Registry::new(&mut scope,&mut slots,false);
-/// let id=registry.accepted(b"tcp-127.0.0.1:80").unwrap();drop(registry);
+/// let mut registry=Registry::new(&mut scope,&mut slots);
+/// let address=NativeAddress::new("127.0.0.1:80".parse().unwrap()).unwrap();
+/// let id=registry.accepted(&address).unwrap();drop(registry);
 /// let mut next_slots=[Slot::new()];
-/// let next=Registry::new(&mut scope,&mut next_slots,false);
+/// let next=Registry::new(&mut scope,&mut next_slots);
 /// assert!(next.session(id).is_err());
 /// ```
 /// A slot is reused only after the original Session reaches Closed, including
@@ -255,14 +242,13 @@ pub struct Registry<'a> {
     free: Option<NonZeroUsize>,
     occupied: usize,
     pending: usize,
-    disable_v6: bool,
 }
 impl<'a> Registry<'a> {
     /// Consume a unique scope borrow. Retained IDs prevent safe reset of this same
     /// scope; independent same-valued markers are distinguished by pointer identity.
     #[must_use]
-    pub fn new(scope: &'a mut Scope, slots: &'a mut [Slot], disable_v6: bool) -> Self {
-        Self::with_slots(scope, Slots::borrowed(slots), disable_v6)
+    pub fn new(scope: &'a mut Scope, slots: &'a mut [Slot]) -> Self {
+        Self::with_slots(scope, Slots::borrowed(slots))
     }
 
     /// Start a registry that grows only when a connection or reversal needs a slot.
@@ -271,11 +257,11 @@ impl<'a> Registry<'a> {
     /// # Errors
     /// Returns [`Error::Capacity`] if the configured slot layout cannot fit in memory.
     #[cfg(feature = "alloc")]
-    pub fn owned(scope: &'a mut Scope, limit: usize, disable_v6: bool) -> Result<Self, Error> {
-        Ok(Self::with_slots(scope, Slots::owned(limit)?, disable_v6))
+    pub fn owned(scope: &'a mut Scope, limit: usize) -> Result<Self, Error> {
+        Ok(Self::with_slots(scope, Slots::owned(limit)?))
     }
 
-    fn with_slots(scope: &'a mut Scope, slots: Slots<'a, Slot>, disable_v6: bool) -> Self {
+    fn with_slots(scope: &'a mut Scope, slots: Slots<'a, Slot>) -> Self {
         Self {
             scope,
             slots,
@@ -283,7 +269,6 @@ impl<'a> Registry<'a> {
             free: None,
             occupied: 0,
             pending: 0,
-            disable_v6,
         }
     }
 
@@ -389,55 +374,39 @@ impl<'a> Registry<'a> {
             generation,
         })
     }
-    /// Reserve one source outbound request. Duplicate connected/in-construction
-    /// exact address+peer pairs return Conflict; no partial reservation is committed.
-    /// Equivalent IPv4 reversal addresses compare by IP+peer as the source key does.
+    /// Reserve one outbound request. Direct dials share a slot key by peer and
+    /// canonical IP and port; the original text and wire endpoint stay intact.
+    /// Pending IPv4 reversals use a separate IP and peer key.
     pub fn outbound(
         &mut self,
         target: EddsaPublicKey,
-        raw: &[u8],
-    ) -> Result<(Instance<'a>, Pending), Error> {
-        let numeric = Address::parse(raw)?;
-        if self.disable_v6 && numeric.socket().is_ipv6() {
-            return Err(Error::Unavailable);
-        }
-        let reversal = numeric.reversal()?;
+        address: OutboundAddress<'_>,
+    ) -> Result<Instance<'a>, Error> {
+        let (raw, numeric, state) = address.parts();
+        let socket = numeric.socket();
+        let wire_socket = NativeAddress::wire_socket(socket);
         for s in self
             .rows()
             .iter()
             .filter(|s| s.state.live() && s.target == Some(target))
         {
-            if (s.outbound_key && s.address[..s.length] == *raw)
-                || (reversal
+            if (state == State::Connect
+                && s.outbound_key
+                && s.numeric
+                    .is_some_and(|a| NativeAddress::wire_socket(a.socket()) == wire_socket))
+                || (state.pending_reversal()
                     && s.state.pending_reversal()
-                    && s.numeric
-                        .is_some_and(|a| a.socket().ip() == numeric.socket().ip()))
+                    && s.numeric.is_some_and(|a| a.socket().ip() == socket.ip()))
             {
                 return Err(Error::Conflict);
             }
         }
-        let pending = if reversal {
-            Pending::Reversal
-        } else {
-            Pending::Connect
-        };
-        let id = self.reserve(
-            Some(target),
-            raw,
-            numeric,
-            if reversal {
-                State::ReversalPlanned
-            } else {
-                State::Connect
-            },
-        )?;
-        Ok((id, pending))
+        self.reserve(Some(target), raw, numeric, state)
     }
     /// Reserve metadata only after an actual native listener accepted this original
     /// connection. The verified peer is learned by the session's real KX.
-    pub fn accepted(&mut self, raw: &[u8]) -> Result<Instance<'a>, Error> {
-        let numeric = Address::parse(raw)?;
-        self.reserve(None, raw, numeric, State::Proto)
+    pub fn accepted(&mut self, peer: &NativeAddress) -> Result<Instance<'a>, Error> {
+        self.reserve(None, peer.as_bytes(), Address(peer.socket()), State::Proto)
     }
     /// Commit actual native connect admission (success or EINPROGRESS), never a
     /// merely constructed/unpolled future. Full peer authentication is still pending.
@@ -492,22 +461,24 @@ impl<'a> Registry<'a> {
     pub fn reversal_probe(
         &mut self,
         parent: Instance<'_>,
-        raw: &[u8],
+        peer: &NativeAddress,
         now: u64,
     ) -> Result<Instance<'a>, Error> {
         let p = self.slot(parent)?;
         if !matches!(p.state, State::ReversalWaiting(until) if now < until) {
             return Err(Error::Deadline);
         }
-        let remote = Address::parse(raw)?;
-        if !remote.socket().is_ipv4()
-            || p.numeric
-                .is_none_or(|a| a.socket().ip() != remote.socket().ip())
-        {
+        let remote = peer.socket();
+        if !remote.is_ipv4() || p.numeric.is_none_or(|a| a.socket().ip() != remote.ip()) {
             return Err(Error::Authentication);
         }
         let target = p.target.ok_or(Error::Authentication)?;
-        let child = self.reserve(Some(target), raw, remote, State::Prepared)?;
+        let child = self.reserve(
+            Some(target),
+            peer.as_bytes(),
+            Address(remote),
+            State::Prepared,
+        )?;
         self.slots[child.slot].reversal_parent = Some((parent.slot, parent.generation));
         Ok(child)
     }
@@ -645,6 +616,10 @@ impl<'a> Registry<'a> {
         let s = self.slot(id)?;
         Ok(&s.address[..s.length])
     }
+    /// Validated numeric address of the original live generation.
+    pub fn numeric_address(&self, id: Instance<'_>) -> Result<SocketAddr, Error> {
+        Ok(self.slot(id)?.numeric.ok_or(Error::Stale)?.socket())
+    }
     /// Original target, updated for inbound only by authenticated(session).
     pub fn target(&self, id: Instance<'_>) -> Result<Option<EddsaPublicKey>, Error> {
         Ok(self.slot(id)?.target)
@@ -698,29 +673,26 @@ impl<'a> Registry<'a> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Generation exhaustion regression asserts exact bounded counter behavior"
-    )]
     use super::*;
     #[test]
     fn generation_max_retires_only_its_slot_and_never_wraps() -> Result<(), Error> {
         let mut scope = Scope::new();
         let mut slots = [Slot::new(), Slot::new()];
-        let mut r = Registry::new(&mut scope, &mut slots, false);
-        let last = r.accepted(b"tcp-127.0.0.1:4")?;
+        let mut r = Registry::new(&mut scope, &mut slots);
+        let peer = |port| NativeAddress::new(SocketAddr::from(([127, 0, 0, 1], port)));
+        let last = r.accepted(&peer(4)?)?;
         r.failed(last)?;
         r.slots[last.slot].generation = u64::MAX - 1;
-        let id = r.accepted(b"tcp-127.0.0.1:5")?;
+        let id = r.accepted(&peer(5)?)?;
         assert_eq!(id.slot, last.slot);
         assert_eq!(id.generation, u64::MAX);
         r.failed(id)?;
-        let other = r.accepted(b"tcp-127.0.0.1:6")?;
+        let other = r.accepted(&peer(6)?)?;
         assert_ne!(other.slot, id.slot);
-        assert_eq!(r.accepted(b"tcp-127.0.0.1:7"), Err(Error::Capacity));
+        assert_eq!(r.accepted(&peer(7)?), Err(Error::Capacity));
         r.failed(other)?;
         assert_eq!(r.occupied(), 0);
-        let recycled = r.accepted(b"tcp-127.0.0.1:8")?;
+        let recycled = r.accepted(&peer(8)?)?;
         assert_eq!(recycled.slot, other.slot);
         assert_eq!(recycled.generation, other.generation + 1);
         assert_eq!(r.target(id), Err(Error::Stale));

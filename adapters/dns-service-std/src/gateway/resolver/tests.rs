@@ -1,8 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Verify original job ownership and exact received bytes over a private UDP socket"
-)]
-
 use super::*;
 use crate::core::{Instance, Limits, Query, Work};
 use std::{future::poll_fn, net::Ipv4Addr, time::Duration};

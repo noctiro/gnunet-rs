@@ -9,6 +9,8 @@ mod datagram;
 mod descriptor;
 mod listener;
 mod readiness;
+#[cfg(all(feature = "socket-io", any(target_os = "macos", target_os = "freebsd")))]
+pub mod route_notifications;
 pub use address::{
     SocketAddressHeader, UnixAddressLayout, socket_address_header, unix_address_layout,
 };
@@ -37,7 +39,7 @@ pub use datagram::source::DatagramSource;
 pub use datagram::suppress_udp_connection_resets;
 pub use datagram::{
     datagram_size_error, isolated_datagram_receive_error, isolated_datagram_send_error,
-    socket_family_unavailable,
+    socket_creation_family_unavailable, socket_family_unavailable,
 };
 #[cfg(unix)]
 pub use descriptor::StableFd;

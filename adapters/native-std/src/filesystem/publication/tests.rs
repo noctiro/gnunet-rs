@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions inspect real private-file publication, original-object retention and rejected namespace replacement"
-)]
 use super::*;
 use std::{io::Read, path::PathBuf};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;

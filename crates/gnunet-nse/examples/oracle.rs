@@ -1,5 +1,5 @@
 //! Finite stdin numeric/crypto observer for independent original-C expression vectors.
-use gnunet_crypto::{hash512, pow};
+use gnunet_hash::hash512;
 use gnunet_nse::{
     crypto::{self, ReferenceEndian},
     history,
@@ -26,7 +26,7 @@ fn print_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut memory = vec![pow::Block::new(); pow::MEMORY_BLOCKS];
+    let mut memory = vec![crypto::ProofBlock::new(); crypto::PROOF_MEMORY_BLOCKS];
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line?;

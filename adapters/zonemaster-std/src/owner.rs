@@ -22,6 +22,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+mod authority;
+mod cache;
+mod reconciliation;
 mod streams;
 mod work;
 /// Actual original source lifetimes, worker/job and credit policy.
@@ -119,10 +122,11 @@ struct Intent {
     limit: u64,
     bounds: Bound,
 }
-struct Pending {
+struct Pending<'id> {
     reply: namestore::Reply,
     received: u64,
     bounds: Bound,
+    authority: authority::State<'id>,
 }
 struct Stream<'id> {
     source: Source,
@@ -134,10 +138,10 @@ struct Stream<'id> {
     partial: Option<Instant>,
     control: Option<(namestore::Control<'id>, Bound, u64)>,
     intent: Option<Intent>,
-    pending: Option<Pending>,
+    pending: Option<Pending<'id>>,
+    verifier: Option<authority::Verifier<'id>>,
     terminal: Option<namestore::Progress<'id>>,
     started: bool,
-    synchronized: bool,
     seen: u64,
     started_at: u64,
 }
@@ -266,6 +270,7 @@ pub struct Owner<'id, 'port> {
     public_terminal: Vec<publish::Event>,
     monitor_retry: Option<Instant>,
     inventory_retry: Option<Instant>,
+    reconciliation: reconciliation::Backoff,
     publication_at: Option<u64>,
     credit_at: Option<u64>,
     native_alarm: Option<Pin<Box<Sleep>>>,
@@ -274,9 +279,8 @@ pub struct Owner<'id, 'port> {
     retry: Option<Pin<Box<Sleep>>>,
     cursor: usize,
     metrics: Metrics,
-    cache_blocked: bool,
+    cache_connection: cache::Connection,
     cache_input: Option<Instant>,
-    first_inventory: bool,
     stopped: bool,
     joined: bool,
 }
@@ -336,7 +340,7 @@ impl<'id, 'port> Owner<'id, 'port> {
         for d in [limits.source_lifetime, limits.control_timeout, limits.retry] {
             Bound::after(now, d)?;
         }
-        let core = Core::new(pure, sources.cache.is_some(), now)?;
+        let core = Core::new(pure, sources.cache.is_some())?;
         let subscription = clock.subscribe()?;
         let cache = sources
             .cache
@@ -379,6 +383,7 @@ impl<'id, 'port> Owner<'id, 'port> {
             public_terminal,
             monitor_retry: None,
             inventory_retry: None,
+            reconciliation: reconciliation::Backoff::default(),
             publication_at: None,
             credit_at: None,
             native_alarm: None,
@@ -386,9 +391,8 @@ impl<'id, 'port> Owner<'id, 'port> {
             logical_at: None,
             retry: None,
             cursor: 0,
-            cache_blocked: false,
+            cache_connection: cache::Connection::default(),
             cache_input: None,
-            first_inventory: true,
             stopped: false,
             joined: false,
         })
@@ -471,6 +475,18 @@ impl<'id, 'port> Owner<'id, 'port> {
         }
     }
     fn stop_stream(&mut self, kind: Kind) -> Result<(), Failure> {
+        self.retire_stream(kind)?;
+        if kind == Kind::Monitor && self.inventory.is_some() {
+            self.retire_stream(Kind::Inventory)?;
+        }
+        Ok(())
+    }
+    fn reconcile_publications(&mut self) -> Result<(), Fault> {
+        self.reconciliation.request(Instant::now(), self.limits)?;
+        self.core.request_reconciliation();
+        Ok(())
+    }
+    fn retire_stream(&mut self, kind: Kind) -> Result<(), Failure> {
         let state = match kind {
             Kind::Monitor => {
                 if let Some(mut source) = self.monitor.take() {
@@ -482,6 +498,7 @@ impl<'id, 'port> Owner<'id, 'port> {
                 if let Some(mut source) = self.inventory.take() {
                     let _actual = source.close();
                 }
+                self.credit_at = None;
                 self.inventory_state.take()
             }
         };
@@ -505,87 +522,33 @@ impl<'id, 'port> Owner<'id, 'port> {
         }
         Ok(())
     }
-    fn cache_progress(&mut self, p: namecache::Progress<'id>) -> Result<Event, Failure> {
-        self.cache_blocked = false;
-        match p {
-            namecache::Progress::Completed(c) => {
-                self.cache_input = None;
-                if let Some(i) = self.jobs.iter().position(|r| r.cache == Some(c.operation)) {
-                    let job = self.jobs[i].job;
-                    self.jobs[i].cache = None;
-                    let success = matches!(c.outcome,namecache::Outcome::Cache(code)if code==1);
-                    if !success {
-                        self.failure(
-                            format!(
-                                "zonemaster original NAMECACHE job {job:?} result: {:?}",
-                                c.outcome
-                            )
-                            .into(),
-                        );
-                    }
-                    match self.core.native_done(job, false, success) {
-                        Ok(()) | Err(Fault::Stale) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Ok(Event::Submitted)
-            }
-            namecache::Progress::Lost { report, cause } => {
-                self.cache_input = None;
-                self.failure(
-                    format!("zonemaster original NAMECACHE source loss: {cause:?}; {report:?}")
-                        .into(),
-                );
-                for row in &mut self.jobs {
-                    if row.cache.take().is_some() {
-                        match self.core.native_done(row.job, false, false) {
-                            Ok(()) | Err(Fault::Stale) => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                }
-                Ok(Event::Activity)
-            }
-            namecache::Progress::Unavailable(e) => {
-                self.cache_blocked = true;
-                self.failure(e.into());
-                self.delay()?;
-                Ok(Event::Backpressure)
-            }
-            namecache::Progress::Activity { read_bytes, .. } if read_bytes > 0 => {
-                if self.cache_input.is_none() {
-                    self.cache_input = Some(
-                        Instant::now()
-                            .checked_add(self.limits.control_timeout)
-                            .ok_or(Fault::Overflow)?,
-                    );
-                }
-                Ok(Event::Activity)
-            }
-            namecache::Progress::Ignored { .. } => {
-                self.cache_input = None;
-                Ok(Event::Activity)
-            }
-            namecache::Progress::Closed if !self.stopped => Err(Fault::Closed.into()),
-            _ => Ok(Event::Activity),
-        }
-    }
     fn publish_progress(&mut self, p: publish::Event) -> Result<Event, Failure> {
         match p {
             publish::Event::Submitted { job } => {
                 if let Some(row) = self.jobs.iter_mut().find(|r| r.job == job && r.public) {
                     row.public = false;
-                    self.core.native_done(job, true, true)?;
+                    self.core.public_done(job, true)?;
                 }
                 Ok(Event::Submitted)
             }
-            publish::Event::Lost { job, error } => {
+            publish::Event::Lost {
+                job,
+                disposition,
+                error,
+            } => {
+                let mut reconcile = false;
                 if let Some(row) = self.jobs.iter_mut().find(|r| r.job == job && r.public) {
                     row.public = false;
-                    self.core.native_done(job, true, false)?;
+                    reconcile = disposition == publish::LossDisposition::Dependency
+                        && !row.cancelled
+                        && !self.core.cancelled(job)?;
+                    self.core.public_done(job, false)?;
                 }
                 if let Some(e) = error {
                     self.failure(e);
+                }
+                if reconcile {
+                    self.reconcile_publications()?;
                 }
                 Ok(Event::Activity)
             }
@@ -682,15 +645,6 @@ impl<'id, 'port> Owner<'id, 'port> {
                 return Ok(Some(Event::Activity));
             }
         }
-        for row in &mut self.jobs {
-            if native >= row.bounds.hard && !row.cancelled {
-                row.cancelled = true;
-                self.core.cancel(row.job)?;
-                if let Some(ticket) = &row.ticket {
-                    ticket.cancel();
-                }
-            }
-        }
         for retry in [&mut self.monitor_retry, &mut self.inventory_retry] {
             if retry.is_some_and(|at| at <= native) {
                 *retry = None;
@@ -721,6 +675,7 @@ impl<'id, 'port> Owner<'id, 'port> {
             .into_iter()
             .chain(self.monitor_retry)
             .chain(self.inventory_retry)
+            .chain(self.reconciliation.wake_at(native))
             .chain(self.cache_input)
             .min();
         if let Some(at) = due {
@@ -775,6 +730,31 @@ impl<'id, 'port> Owner<'id, 'port> {
         if child_event.is_some() {
             return Ok(child_event);
         }
+        // A dependency can settle an original operation at its deadline (for
+        // example, during a connect retry). Observe that fact before expiring
+        // the surrounding job. Superseded jobs were already fenced by Core.
+        let cache_waiting = self.cache_connection == cache::Connection::TransportRetry
+            && self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.epoch().is_none());
+        let mut reconcile = false;
+        for row in &mut self.jobs {
+            if native >= row.bounds.hard && !row.cancelled {
+                // This outer bound can precede the cache client's own alarm.
+                // cancelled_work retires the original before sources can run.
+                reconcile |=
+                    cache_waiting && row.cache.is_some() && !self.core.cancelled(row.job)?;
+                row.cancelled = true;
+                self.core.cancel(row.job)?;
+                if let Some(ticket) = &row.ticket {
+                    ticket.cancel();
+                }
+            }
+        }
+        if reconcile {
+            self.reconcile_publications()?;
+        }
         // CPU returns can always be drained. Cancelled results are destroyed
         // without a fake time; live results are applied only after clock ready.
         match self.pool.poll(cx) {
@@ -814,7 +794,7 @@ impl<'id, 'port> Owner<'id, 'port> {
             .core
             .next_deadline()
             .into_iter()
-            .chain((!self.core.inventory_live()).then_some(self.core.inventory_at()))
+            .chain(self.core.inventory_at(now))
             .chain(self.publication_at)
             .chain(self.credit_at)
             .filter(|n| *n > now)
@@ -901,57 +881,15 @@ impl<'id, 'port> Owner<'id, 'port> {
         self.logical_guard(cx, now)?;
         for offset in 0..4 {
             let port = (self.cursor + offset) % 4;
-            if port == 2 && self.cache_blocked && !ready {
+            if port == 2 && self.cache_connection == cache::Connection::Unavailable && !ready {
                 continue;
             }
             if port == 3 && !self.jobs.iter().any(|r| r.public) {
                 continue;
             }
             let next = match port {
-                0 => {
-                    if self
-                        .monitor_state
-                        .as_ref()
-                        .is_some_and(|s| s.pending.is_none() && s.terminal.is_none())
-                    {
-                        if let Some(monitor) = &mut self.monitor {
-                            match monitor.poll(cx, None) {
-                                Poll::Ready(r) => Some(self.stream_progress(
-                                    Kind::Monitor,
-                                    r?,
-                                    self.clock.sample()?.now.as_micros(),
-                                )?),
-                                Poll::Pending => None,
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                1 => {
-                    if self
-                        .inventory_state
-                        .as_ref()
-                        .is_some_and(|s| s.pending.is_none() && s.terminal.is_none())
-                    {
-                        if let Some(iter) = &mut self.inventory {
-                            match iter.poll(cx, None) {
-                                Poll::Ready(r) => Some(self.stream_progress(
-                                    Kind::Inventory,
-                                    r?,
-                                    self.clock.sample()?.now.as_micros(),
-                                )?),
-                                Poll::Pending => None,
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
+                0 => self.poll_stream(Kind::Monitor, cx)?,
+                1 => self.poll_stream(Kind::Inventory, cx)?,
                 2 => {
                     if let Some(cache) = &mut self.cache {
                         match cache.poll(cx, None) {
@@ -1007,6 +945,8 @@ impl<'id, 'port> Owner<'id, 'port> {
         if let Some(mut s) = self.inventory.take() {
             let _actual = s.close();
         }
+        self.monitor_state = None;
+        self.inventory_state = None;
         if let Some(cache) = &mut self.cache {
             let _actual = cache.close();
         }
@@ -1063,8 +1003,6 @@ impl<'id, 'port> Owner<'id, 'port> {
         self.jobs.clear();
         self.core.retire_all_after_native_stop();
         self.metrics.set(Counter::Jobs, 0);
-        self.monitor_state = None;
-        self.inventory_state = None;
         self.native_alarm = None;
         self.logical_alarm = None;
         self.retry = None;

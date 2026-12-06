@@ -11,10 +11,6 @@ fn record(kind: RecordType, expiry: u64, flags: u16) -> RecordData<'static> {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "One pure aggregate model asserts canonical text and source-time policy with public mock values"
-)]
 fn nfc_case_255_shadow_and_private_replacement_floor() -> Result<(), Error> {
     let mut input = [0; 1020];
     let mut normalized = [0; 1020];

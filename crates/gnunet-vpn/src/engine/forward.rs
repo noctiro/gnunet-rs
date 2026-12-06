@@ -1,7 +1,9 @@
 //! Actual raw-IP↔official EXIT conversion; native source/queue effects stay explicit.
 use super::*;
-use crate::packet::{ICMP, ICMPV6, Packet, TCP, UDP};
-use gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE;
+use gnunet_wire::{
+    ip::{self as packet, ICMP, ICMPV6, Packet, TCP, UDP},
+    official::{cadet::MAX_APPLICATION_MESSAGE_SIZE, vpn::icmp},
+};
 
 impl FlowRoute {
     fn from_lease(target: Target, tuple: &Tuple) -> Result<Self, Error> {
@@ -105,12 +107,12 @@ fn outgoing<'a>(
                 }) => destination.family(),
                 FlowRoute::Internet(_) => return Err(Error::Conflict),
             };
-            let header = packet::translate_icmp_header(
+            let header = icmp::translate_icmp_header(
                 from,
                 to,
                 b[..8].try_into().map_err(|_| Error::Truncated)?,
             )?;
-            let payload = if packet::icmp_error(from, b[0]) {
+            let payload = if icmp::icmp_error(from, b[0]) {
                 &b[8..8]
             } else {
                 &b[8..]
@@ -633,7 +635,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                 header: icmp,
                 payload,
             } => {
-                let family = if let Some(family) = Family::from_official_af(af) {
+                let family = if let Some(family) = AfProfile::official_family(af) {
                     family
                 } else {
                     f.peer
@@ -642,14 +644,14 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                         .transmit_af
                         .family(af)?
                 };
-                let error = packet::icmp_error(family, icmp[0]);
+                let error = icmp::icmp_error(family, icmp[0]);
                 if error && !payload.is_empty() {
                     return Err(Error::Malformed);
                 }
                 if !error && !matches!(tuple.protocol, ICMP | ICMPV6) {
                     return Err(Error::Malformed);
                 }
-                let translated = packet::translate_icmp_header(family, source.family(), icmp)?;
+                let translated = icmp::translate_icmp_header(family, source.family(), icmp)?;
                 header[..8].copy_from_slice(&translated);
                 let tail = if error {
                     let ports = matches!(tuple.protocol, TCP | UDP)

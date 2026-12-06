@@ -42,7 +42,7 @@ impl Entry {
 struct Lane {
     head: Entry,
     tail: VecDeque<Entry>,
-    bytes: usize,
+    retained_bytes: usize,
 }
 
 #[derive(Default)]
@@ -96,7 +96,7 @@ pub(super) struct Submissions {
 }
 
 pub(super) enum Admission {
-    Queued,
+    Queued { retained_bytes: usize },
     Full,
 }
 
@@ -120,6 +120,7 @@ impl Submissions {
         peer: PeerId,
         priority: u32,
         body: SendInput<'_>,
+        backing_limit: usize,
         ready: impl FnOnce() -> bool,
     ) -> Result<Admission, Error> {
         let messages = body.messages();
@@ -128,24 +129,26 @@ impl Submissions {
             return Ok(Admission::Full);
         }
         let next = self.next.checked_add(1).ok_or(Error::Overflow)?;
-        let bytes = messages.bytes().len();
         // Retaining the body may detach the RX frame. Reserve a queue slot first.
         let make_entry = || -> Result<Entry, Error> {
             Ok(Entry {
                 id: SubmissionId(self.next),
                 priority,
-                messages: body.retain()?,
+                messages: body.retain(backing_limit)?,
             })
         };
-        if let Some(lane) = self.lanes.get_mut(&peer) {
-            let charge = lane.bytes.checked_add(bytes).ok_or(Error::Overflow)?;
+        let retained_bytes = if let Some(lane) = self.lanes.get_mut(&peer) {
             lane.tail.try_reserve(1).map_err(|_| Error::Capacity)?;
-            lane.tail.push_back(make_entry()?);
-            lane.bytes = charge;
+            let entry = make_entry()?;
+            let retained_bytes = entry.messages.retained_bytes();
+            lane.tail.push_back(entry);
+            lane.retained_bytes += retained_bytes;
+            retained_bytes
         } else {
             self.lanes.try_reserve(1).map_err(|_| Error::Capacity)?;
             self.ready.reserve_lanes(self.lanes.len() + 1)?;
             let head = make_entry()?;
+            let retained_bytes = head.messages.retained_bytes();
             if ready() {
                 self.ready.push_new(head.submission(peer));
             }
@@ -154,13 +157,14 @@ impl Submissions {
                 Lane {
                     head,
                     tail: VecDeque::new(),
-                    bytes,
+                    retained_bytes,
                 },
             );
-        }
+            retained_bytes
+        };
         self.count += 1;
         self.next = next;
-        Ok(Admission::Queued)
+        Ok(Admission::Queued { retained_bytes })
     }
 
     pub(super) fn set_ready(&mut self, peer: PeerId, ready: bool) {
@@ -196,7 +200,7 @@ impl Submissions {
         self.count -= 1;
         if let Some(next) = lane.tail.pop_front() {
             let old = mem::replace(&mut lane.head, next);
-            lane.bytes -= old.messages.bytes().len();
+            lane.retained_bytes -= old.messages.retained_bytes();
             self.ready.arm(lane.head.submission(submission.peer));
             Some(old.messages)
         } else {
@@ -210,7 +214,7 @@ impl Submissions {
         };
         self.ready.disarm(lane.head.id);
         self.count -= 1 + lane.tail.len();
-        lane.bytes
+        lane.retained_bytes
     }
 
     #[cfg(test)]

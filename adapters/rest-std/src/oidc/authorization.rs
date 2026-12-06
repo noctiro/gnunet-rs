@@ -99,10 +99,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure authorization regression asserts the response contract after callback validation"
-    )]
     fn malformed_or_ambiguous_fields_keep_the_trusted_callback_and_state() -> Result<(), Failure> {
         for target in [
             "/openid/authorize?nonce=%FF",

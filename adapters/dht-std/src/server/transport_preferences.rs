@@ -8,6 +8,23 @@ pub(super) struct Change {
     pub cancel: bool,
 }
 
+enum Reconciliation {
+    Scanning(Scan),
+    Offered { change: Change, resume: Scan },
+    Writing { change: Change, resume: Scan },
+    Settled,
+}
+
+#[derive(Clone, Copy)]
+enum Scan {
+    CancelFrom(usize),
+    SuggestFrom(usize),
+}
+
+impl Scan {
+    const START: Self = Self::CancelFrom(0);
+}
+
 /// Only metadata for requests admitted to the one actual application MQ.
 /// A retired MQ removes its requests itself; its cancels never cross epochs.
 pub(super) struct Preferences {
@@ -15,7 +32,7 @@ pub(super) struct Preferences {
     last_epoch: u64,
     registered: Vec<[u8; 32]>,
     maximum: usize,
-    pending: Option<Change>,
+    reconciliation: Reconciliation,
 }
 impl Preferences {
     pub fn new(maximum: usize) -> Result<Self, Error> {
@@ -28,7 +45,7 @@ impl Preferences {
             last_epoch: 0,
             registered,
             maximum,
-            pending: None,
+            reconciliation: Reconciliation::Settled,
         })
     }
     pub fn attached(&mut self, epoch: u64) -> Result<(), Error> {
@@ -36,12 +53,13 @@ impl Preferences {
             || epoch <= self.last_epoch
             || self.epoch.is_some()
             || !self.registered.is_empty()
-            || self.pending.is_some()
+            || !matches!(self.reconciliation, Reconciliation::Settled)
         {
             return Err(Error::StaleGeneration);
         }
         self.epoch = Some(epoch);
         self.last_epoch = epoch;
+        self.reconciliation = Reconciliation::Scanning(Scan::START);
         Ok(())
     }
     pub fn retired(&mut self, epoch: u64) -> Result<(), Error> {
@@ -50,61 +68,77 @@ impl Preferences {
         }
         self.epoch = None;
         self.registered.clear();
-        self.pending = None;
+        self.reconciliation = Reconciliation::Settled;
         Ok(())
     }
-    pub fn next(&self, desired: impl Iterator<Item = [u8; 32]> + Clone) -> Option<Change> {
+    /// Invalidate scan positions after a change to the owning CORE membership.
+    pub fn desired_changed(&mut self) {
+        if self.epoch.is_none() {
+            return;
+        }
+        match &mut self.reconciliation {
+            Reconciliation::Writing { resume, .. } => *resume = Scan::START,
+            _ => self.reconciliation = Reconciliation::Scanning(Scan::START),
+        }
+    }
+    /// Compare only when the caller can admit another operation. The desired
+    /// set stays current until [`Self::desired_changed`] marks a mutation.
+    pub fn next(&mut self, desired: impl Iterator<Item = [u8; 32]> + Clone) -> Option<Change> {
         let epoch = self.epoch?;
-        if self.pending.is_some() {
-            return None;
-        }
-        // Old registrations consume the same bound as live ones. Drain these
-        // before admitting another peer; churn never grows a cancellation list.
-        for peer in &self.registered {
-            if !desired.clone().any(|current| current == *peer) {
-                return Some(Change {
-                    epoch,
-                    peer: *peer,
-                    cancel: true,
-                });
-            }
-        }
-        for peer in desired {
-            if !self.registered.contains(&peer) {
-                if self.registered.len() == self.maximum {
-                    return None;
+        let from = match self.reconciliation {
+            Reconciliation::Scanning(Scan::CancelFrom(from)) => {
+                // A written cancellation removes its row. Resume at that same index.
+                for (index, peer) in self.registered.iter().copied().enumerate().skip(from) {
+                    if !desired.clone().any(|current| current == peer) {
+                        return Some(self.offer(epoch, peer, true, Scan::CancelFrom(index)));
+                    }
                 }
-                return Some(Change {
-                    epoch,
-                    peer,
-                    cancel: false,
-                });
+                0
             }
+            Reconciliation::Scanning(Scan::SuggestFrom(from)) => from,
+            Reconciliation::Offered { change, .. } => return Some(change),
+            Reconciliation::Writing { .. } | Reconciliation::Settled => return None,
+        };
+        // Drain old registrations before admitting peers into the same bound.
+        if self.registered.len() < self.maximum
+            && let Some((index, peer)) = desired
+                .enumerate()
+                .skip(from)
+                .find(|(_, peer)| !self.registered.contains(peer))
+        {
+            return Some(self.offer(epoch, peer, false, Scan::SuggestFrom(index + 1)));
         }
+        self.reconciliation = Reconciliation::Settled;
         None
+    }
+
+    fn offer(&mut self, epoch: u64, peer: [u8; 32], cancel: bool, resume: Scan) -> Change {
+        let change = Change {
+            epoch,
+            peer,
+            cancel,
+        };
+        self.reconciliation = Reconciliation::Offered { change, resume };
+        change
     }
     /// Called only after the actual original Application admitted this frame.
     /// Retain the registration already during a positive partial write, so a
     /// peer loss cannot discard the debt before that frame settles.
     pub fn admitted(&mut self, change: Change) -> Result<(), Error> {
-        if self.epoch != Some(change.epoch) || self.pending.is_some() {
+        let Reconciliation::Offered {
+            change: offered,
+            resume,
+        } = self.reconciliation
+        else {
+            return Err(Error::StaleGeneration);
+        };
+        if change != offered {
             return Err(Error::StaleGeneration);
         }
-        let contains = self.registered.contains(&change.peer);
-        if change.cancel {
-            if !contains {
-                return Err(Error::NotFound);
-            }
-        } else {
-            if contains {
-                return Err(Error::Conflict);
-            }
-            if self.registered.len() == self.maximum {
-                return Err(Error::Capacity);
-            }
+        if !change.cancel {
             self.registered.push(change.peer);
         }
-        self.pending = Some(change);
+        self.reconciliation = Reconciliation::Writing { change, resume };
         Ok(())
     }
     pub fn written(&mut self, epoch: u64) -> Result<(), Error> {
@@ -113,10 +147,7 @@ impl Preferences {
         }
         // A normal address hint shares the same Application but is not a peer
         // registration. It cannot create or remove preference ownership.
-        if let Some(change) = self.pending.take() {
-            if change.epoch != epoch {
-                return Err(Error::StaleGeneration);
-            }
+        if let Reconciliation::Writing { change, resume } = self.reconciliation {
             if change.cancel {
                 let index = self
                     .registered
@@ -125,6 +156,7 @@ impl Preferences {
                     .ok_or(Error::NotFound)?;
                 self.registered.remove(index);
             }
+            self.reconciliation = Reconciliation::Scanning(resume);
         }
         Ok(())
     }

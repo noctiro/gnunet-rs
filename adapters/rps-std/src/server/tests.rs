@@ -1,9 +1,5 @@
 //! Exercise the original CADET bytes and host scheduling with a local MQ.
 
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "assertions identify the original native and core ownership failures"
-)]
 
 use super::*;
 use gnunet_wire::official::{

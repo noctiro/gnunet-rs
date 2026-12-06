@@ -1,133 +1,46 @@
 //! Resolver assembly using official service configuration and one DNS authority.
+mod configuration;
 mod upstreams;
+#[cfg(any(feature = "system-dns", not(any(target_os = "macos", windows))))]
+use crate::MachineDiagnostic;
+#[cfg(feature = "system-dns")]
+use crate::SystemDns;
 use crate::{
-    Host, Limits, MachineDiagnostic, MachineInputs, Ports, Report, SystemDns,
+    DnsBackend, Host, HostSettings, HostStorage, Limits, MachineInputs, Ports, Report,
     storage::{Geometry, Store},
 };
-use gnunet_client::resolver::FamilyProfile;
-use gnunet_config::{Configuration, Environment, ProcessEnvironment, ProjectData};
+#[cfg(unix)]
+pub use configuration::ConfiguredIdentityMismatch;
+pub use configuration::{
+    SECTION, configuration, native_family, unix_access, verify_configured_identity,
+};
+use gnunet_config::Configuration;
 use gnunet_idna::{Backend, NativeProfile, Workspace};
-use gnunet_resolver_service_core::{owner::Resolver, storage::Limits as CoreLimits};
+use gnunet_resolver_service_core::storage::Limits as CoreLimits;
 #[cfg(unix)]
 use gnunet_service_runtime::Activation;
 use gnunet_service_runtime::{BoundListeners, service_options};
 use gnunet_service_runtime::{
     clock::{RuntimeClock, SystemClock},
-    credentials::UnixAccess,
     network::SocketPolicy,
     service::ShutdownMode,
 };
-#[cfg(unix)]
-use gnunet_service_startup::{Identity, configured_user, resolve_user};
 use std::{
     error::Error,
     future::{Future, poll_fn},
     io,
     net::SocketAddr,
-    path::Path,
     pin::Pin,
     sync::Arc,
     task::Poll,
 };
-pub use upstreams::{UpstreamChanges, UpstreamUpdates, Upstreams, upstream_updates};
-/// Build the local IPC family profile from the target SDK's socket ABI.
-pub fn native_family() -> Result<FamilyProfile, gnunet_types::Error> {
-    let (inet, inet6) = gnunet_native::addresses::internet_address_families();
-    FamilyProfile::new(inet, inet6)
-}
-/// Read official configuration defaults plus the selected user configuration.
-/// No private upstream/path keys are introduced.
-pub fn configuration(selected: Option<&Path>) -> Result<Configuration, Box<dyn Error>> {
-    let project = Arc::new(ProjectData::default());
-    let mut cfg = Configuration::create(project.clone(), Default::default())?;
-    let user = if let Some(p) = selected {
-        Some(p.to_path_buf())
-    } else {
-        let raw = match ProcessEnvironment.variable(b"XDG_CONFIG_HOME") {
-            Some(mut b) => {
-                b.push(b'/');
-                b.extend_from_slice(&project.config_file);
-                b
-            }
-            None => project.user_config_file.clone(),
-        };
-        let p = cfg.expand_filename(&raw, &ProcessEnvironment)?;
-        p.is_file().then_some(p)
-    };
-    cfg.load(user.as_deref())?;
-    Ok(cfg)
-}
-/// Explicit current-account mismatch; checking does not change process IDs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(unix)]
-pub struct ConfiguredIdentityMismatch {
-    /// Configured native account's actual UID.
-    pub expected_uid: u32,
-    /// Configured native account's actual primary GID.
-    pub expected_gid: u32,
-    /// Actual real/effective IDs at this service construction boundary.
-    pub actual: Identity,
-}
-#[cfg(unix)]
-impl std::fmt::Display for ConfiguredIdentityMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Resolver USERNAME requires uid={} gid={} before target-account listeners/machine files/host; actual={:?}",
-            self.expected_uid, self.expected_gid, self.actual
-        )
-    }
-}
-#[cfg(unix)]
-impl Error for ConfiguredIdentityMismatch {}
-/// Require the selected account's actual current real/effective IDs. Generic
-/// async embedding never changes the whole process identity behind its caller.
-#[cfg(unix)]
-pub fn verify_configured_identity(config: &Configuration) -> Result<(), Box<dyn Error>> {
-    if let Some(name) = configured_user(config, b"resolver")? {
-        let user = resolve_user(&name)?;
-        let actual = Identity::current();
-        if actual.uid != user.uid()
-            || actual.euid != user.uid()
-            || actual.gid != user.gid()
-            || actual.egid != user.gid()
-        {
-            return Err(Box::new(ConfiguredIdentityMismatch {
-                expected_uid: user.uid(),
-                expected_gid: user.gid(),
-                actual,
-            }));
-        }
-    }
-    Ok(())
-}
-/// Validate the configured account against the real Windows primary-token SID.
-/// No process identity mutation or thread impersonation is performed.
-#[cfg(windows)]
-pub fn verify_configured_identity(config: &Configuration) -> Result<(), Box<dyn Error>> {
-    gnunet_service_startup::verify_configured_identity(config, b"resolver")?;
-    Ok(())
-}
-/// Read this same Resolver section's kernel and Unix-filesystem matching intent.
-/// Absent fields are false. The process entry uses these exact booleans for
-/// finish_with_access; the Host applies them to original accepted credentials.
-pub fn unix_access(config: &Configuration) -> Result<UnixAccess, Box<dyn Error>> {
-    let flag = |key: &[u8]| {
-        config
-            .get(b"resolver", key)
-            .map(|_| config.get_yesno(b"resolver", key))
-            .transpose()
-            .map(|value| value.unwrap_or(false))
-    };
-    Ok(UnixAccess {
-        match_uid: flag(b"UNIX_MATCH_UID")?,
-        match_gid: flag(b"UNIX_MATCH_GID")?,
-    })
-}
+pub use upstreams::{
+    UpstreamChanges, UpstreamSnapshot, UpstreamUpdates, Upstreams, upstream_updates,
+};
 /// Run the same real owner under an already selected process identity. This
 /// embedding path uses actual native UTC and introduces no daemonization or
 /// process-wide privilege mutation; standard binaries prepare listeners before
-/// USERNAME and call [`serve_standalone`] with their original clock.
+/// USERNAME and pass their clock to `serve_standalone`.
 #[cfg(unix)]
 pub async fn foreground(
     config: &Configuration,
@@ -140,17 +53,18 @@ pub async fn foreground(
 ) -> Result<Report, Box<dyn Error>> {
     verify_configured_identity(config)?;
     let unix = unix_access(config)?;
-    let listeners = BoundListeners::prepare_before_identity(config, b"resolver", activation)?;
-    let bound = listeners.finish_with_access(unix.into()).await?;
-    foreground_listening_with_clock(
-        config,
-        bound,
-        files,
-        endpoints,
-        ready,
+    let listeners = BoundListeners::prepare_before_identity(config, SECTION, activation)?;
+    let listeners = listeners.finish_with_access(unix.into()).await?;
+    serve_datagram(
+        ListeningSettings {
+            config,
+            listeners,
+            clock: Arc::new(SystemClock),
+        },
+        DatagramInputs::new(files, endpoints),
+        |bound| std::future::ready(ready(bound)),
         shutdown,
         observe,
-        Arc::new(SystemClock),
     )
     .await
 }
@@ -168,16 +82,17 @@ pub async fn foreground_tcp(
     observe: impl FnMut(crate::SocketEvent),
 ) -> Result<Report, Box<dyn Error>> {
     verify_configured_identity(config)?;
-    let bound = BoundListeners::bind_tcp(config, b"resolver")?;
-    foreground_listening_with_clock(
-        config,
-        bound,
-        files,
-        endpoints,
-        ready,
+    let listeners = BoundListeners::bind_tcp(config, SECTION)?;
+    serve_datagram(
+        ListeningSettings {
+            config,
+            listeners,
+            clock: Arc::new(SystemClock),
+        },
+        DatagramInputs::new(files, endpoints),
+        |bound| std::future::ready(ready(bound)),
         shutdown,
         observe,
-        Arc::new(SystemClock),
     )
     .await
 }
@@ -195,16 +110,17 @@ pub async fn foreground_configured(
     shutdown: impl Future<Output = io::Result<()>>,
     observe: impl FnMut(crate::SocketEvent),
 ) -> Result<Report, Box<dyn Error>> {
-    let bound = bind_configured(config).await?;
-    foreground_listening_with_clock(
-        config,
-        bound,
-        inputs,
-        endpoints,
-        ready,
+    let listeners = bind_configured(config).await?;
+    serve_datagram(
+        ListeningSettings {
+            config,
+            listeners,
+            clock: Arc::new(SystemClock),
+        },
+        DatagramInputs::new(inputs, endpoints),
+        |bound| std::future::ready(ready(bound)),
         shutdown,
         observe,
-        Arc::new(SystemClock),
     )
     .await
 }
@@ -212,16 +128,34 @@ pub async fn foreground_configured(
 /// Explicit DNS authority for an embedded Resolver.
 pub enum EmbeddedDns<'a> {
     /// Hosts, DNS cache and UDP pipeline.
-    Datagram {
-        /// Hosts and resolver literals. Default starts with empty inputs.
-        inputs: MachineInputs,
-        /// Additional servers, including original port and IPv6 scope.
-        endpoints: &'a [SocketAddr],
-        /// Live snapshots replace the startup endpoints, including revocation.
-        updates: UpstreamChanges,
-    },
+    Datagram(DatagramInputs<'a>),
     /// Delegate names, search and results to the operating system.
+    #[cfg(feature = "system-dns")]
     System(SystemDns),
+}
+
+/// Startup data and socket policy for the datagram backend.
+pub struct DatagramInputs<'a> {
+    /// Hosts and resolver literals.
+    pub inputs: MachineInputs,
+    /// Additional servers, including original port and IPv6 scope.
+    pub endpoints: &'a [SocketAddr],
+    /// Live snapshots replace the startup endpoints, including revocation.
+    pub updates: UpstreamChanges,
+    /// Prepare original upstream UDP sockets and their replacements.
+    pub socket_policy: SocketPolicy,
+}
+
+impl<'a> DatagramInputs<'a> {
+    /// Use fixed startup inputs and the default upstream socket policy.
+    pub fn new(inputs: MachineInputs, endpoints: &'a [SocketAddr]) -> Self {
+        Self {
+            inputs,
+            endpoints,
+            updates: UpstreamChanges::default(),
+            socket_policy: SocketPolicy::default(),
+        }
+    }
 }
 
 /// Explicit inputs for a Resolver owned by another application's runtime.
@@ -230,8 +164,6 @@ pub struct EmbeddedSettings<'a> {
     pub config: &'a Configuration,
     /// Exclusive UDP or system-policy backend.
     pub dns: EmbeddedDns<'a>,
-    /// The application's egress policy for upstream DNS sockets and their replacements.
-    pub socket_policy: SocketPolicy,
     /// The application's shared logical clock. The service reserves its own subscription.
     pub clock: Arc<dyn RuntimeClock>,
 }
@@ -251,23 +183,18 @@ pub async fn serve_embedded<Ready: Future<Output = io::Result<()>>>(
     observe: impl FnMut(crate::SocketEvent),
 ) -> Result<Report, Box<dyn Error>> {
     let mut shutdown = std::pin::pin!(shutdown);
-    let Some(bound) = until_stop(shutdown.as_mut(), bind_configured(settings.config)).await? else {
+    let Some(listeners) = until_stop(shutdown.as_mut(), bind_configured(settings.config)).await?
+    else {
         return Ok(Report::default());
     };
-    let EmbeddedSettings {
-        config,
-        dns,
-        socket_policy,
-        clock,
-    } = settings;
+    let EmbeddedSettings { config, dns, clock } = settings;
     serve_listening(
         ListeningSettings {
             config,
-            socket_policy,
             clock,
-            lifecycle: Lifecycle::Embedded,
+            listeners,
         },
-        bound,
+        Lifecycle::Embedded,
         || Ok(dns),
         ready,
         shutdown,
@@ -279,7 +206,7 @@ pub async fn serve_embedded<Ready: Future<Output = io::Result<()>>>(
 async fn bind_configured(config: &Configuration) -> Result<BoundListeners, Box<dyn Error>> {
     verify_configured_identity(config)?;
     let access = unix_access(config)?;
-    BoundListeners::bind_configured(config, b"resolver", access.into()).await
+    BoundListeners::bind_configured(config, SECTION, access.into()).await
 }
 
 enum Lifecycle {
@@ -287,11 +214,14 @@ enum Lifecycle {
     Embedded,
 }
 
-struct ListeningSettings<'a> {
-    config: &'a Configuration,
-    socket_policy: SocketPolicy,
-    clock: Arc<dyn RuntimeClock>,
-    lifecycle: Lifecycle,
+/// Finished IPC listeners, the configuration they belong to and the service clock.
+pub struct ListeningSettings<'a> {
+    /// Service configuration containing the Resolver policy.
+    pub config: &'a Configuration,
+    /// Finished listeners; the service owns their cleanup.
+    pub listeners: BoundListeners,
+    /// The clock from which the host reserves a subscription.
+    pub clock: Arc<dyn RuntimeClock>,
 }
 
 enum Completion {
@@ -382,71 +312,20 @@ impl Error for ForegroundFailure {
             })
     }
 }
-/// Consume actual inherited/prebound listeners finished by the selected account.
-/// The Host receives its one shared UTC source/subscription before any data or
-/// lookup is enabled. Readiness follows initialization of the datagram backend;
-/// it is not a bound-only promise or proof of remote DNS/GNUnet availability.
-/// Every post-construction exit, including Ready/clock/control/logging failure,
-/// performs original clock-free Immediate physical cleanup and retains errors.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Original config/listeners/files, embedding endpoints and exact process callbacks/source remain separate"
-)]
-pub async fn foreground_listening_with_clock(
-    config: &Configuration,
-    bound: BoundListeners,
-    files: MachineInputs,
-    endpoints: &[SocketAddr],
-    ready: impl FnOnce(&BoundListeners) -> io::Result<()>,
-    shutdown: impl Future<Output = io::Result<()>>,
-    observe: impl FnMut(crate::SocketEvent),
-    clock: Arc<dyn RuntimeClock>,
-) -> Result<Report, Box<dyn Error>> {
-    foreground_listening_with_async_ready(
-        config,
-        bound,
-        files,
-        endpoints,
-        |bound| std::future::ready(ready(bound)),
-        shutdown,
-        observe,
-        clock,
-    )
-    .await
-}
-/// Construct the same Host and await the caller's native readiness publication
-/// before driving it. The future may borrow the caller's original status outbox;
-/// no detached writer/task or fabricated native write completion is introduced.
-/// Construction/publication errors retain the same host and listener cleanup.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Original config/listeners/files, embedding endpoints and exact process callbacks/source remain separate"
-)]
-pub async fn foreground_listening_with_async_ready<Ready: Future<Output = io::Result<()>>>(
-    config: &Configuration,
-    bound: BoundListeners,
-    files: MachineInputs,
-    endpoints: &[SocketAddr],
+/// Run the datagram backend with finished listeners. Await the caller's
+/// readiness publication after initialization and before accepting requests.
+/// Construction and publication failures retain host and listener cleanup errors.
+pub async fn serve_datagram<Ready: Future<Output = io::Result<()>>>(
+    settings: ListeningSettings<'_>,
+    dns: DatagramInputs<'_>,
     ready: impl FnOnce(&BoundListeners) -> Ready,
     shutdown: impl Future<Output = io::Result<()>>,
     observe: impl FnMut(crate::SocketEvent),
-    clock: Arc<dyn RuntimeClock>,
 ) -> Result<Report, Box<dyn Error>> {
     serve_listening(
-        ListeningSettings {
-            config,
-            socket_policy: SocketPolicy::default(),
-            clock,
-            lifecycle: Lifecycle::Foreground,
-        },
-        bound,
-        || {
-            Ok(EmbeddedDns::Datagram {
-                inputs: files,
-                endpoints,
-                updates: UpstreamChanges::default(),
-            })
-        },
+        settings,
+        Lifecycle::Foreground,
+        || Ok(EmbeddedDns::Datagram(dns)),
         ready,
         shutdown,
         observe,
@@ -457,23 +336,17 @@ pub async fn foreground_listening_with_async_ready<Ready: Future<Output = io::Re
 /// Run the normal process with finished listeners and the selected clock.
 /// macOS and Windows delegate live lookups to system DNS. Other platforms load
 /// bounded machine inputs for UDP and report discovery failures before readiness.
+#[cfg(any(feature = "system-dns", not(any(target_os = "macos", windows))))]
 pub async fn serve_standalone<Ready: Future<Output = io::Result<()>>>(
-    config: &Configuration,
-    bound: BoundListeners,
-    clock: Arc<dyn RuntimeClock>,
+    settings: ListeningSettings<'_>,
     report_input: impl FnMut(&MachineDiagnostic) -> io::Result<()>,
     ready: impl FnOnce(&BoundListeners) -> Ready,
     shutdown: impl Future<Output = io::Result<()>>,
     observe: impl FnMut(crate::SocketEvent),
 ) -> Result<Report, Box<dyn Error>> {
     serve_listening(
-        ListeningSettings {
-            config,
-            socket_policy: SocketPolicy::default(),
-            clock,
-            lifecycle: Lifecycle::Foreground,
-        },
-        bound,
+        settings,
+        Lifecycle::Foreground,
         || standalone_dns(report_input),
         ready,
         shutdown,
@@ -482,7 +355,7 @@ pub async fn serve_standalone<Ready: Future<Output = io::Result<()>>>(
     .await
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(all(feature = "system-dns", any(target_os = "macos", windows)))]
 fn standalone_dns(
     _: impl FnMut(&MachineDiagnostic) -> io::Result<()>,
 ) -> io::Result<EmbeddedDns<'static>> {
@@ -498,16 +371,12 @@ fn standalone_dns(
     for diagnostic in inputs.diagnostics.drain(..) {
         report_input(&diagnostic)?;
     }
-    Ok(EmbeddedDns::Datagram {
-        inputs,
-        endpoints: &[],
-        updates: UpstreamChanges::default(),
-    })
+    Ok(EmbeddedDns::Datagram(DatagramInputs::new(inputs, &[])))
 }
 
 async fn serve_listening<'a, Ready: Future<Output = io::Result<()>>>(
     settings: ListeningSettings<'_>,
-    mut bound: BoundListeners,
+    lifecycle: Lifecycle,
     prepare_dns: impl FnOnce() -> io::Result<EmbeddedDns<'a>>,
     ready: impl FnOnce(&BoundListeners) -> Ready,
     shutdown: impl Future<Output = io::Result<()>>,
@@ -515,9 +384,8 @@ async fn serve_listening<'a, Ready: Future<Output = io::Result<()>>>(
 ) -> Result<Report, Box<dyn Error>> {
     let ListeningSettings {
         config,
-        socket_policy,
         clock,
-        lifecycle,
+        listeners: mut bound,
     } = settings;
     let embedded = matches!(lifecycle, Lifecycle::Embedded);
     let mut shutdown = std::pin::pin!(shutdown);
@@ -529,9 +397,10 @@ async fn serve_listening<'a, Ready: Future<Output = io::Result<()>>>(
         }
         verify_configured_identity(config)?;
         let unix = unix_access(config)?;
-        let options = service_options(config, b"resolver", ShutdownMode::Immediate)?;
+        let options = service_options(config, SECTION, ShutdownMode::Immediate)?;
         let dns = prepare_dns()?;
         let (mut backing, mut staging) = match &dns {
+            #[cfg(feature = "system-dns")]
             EmbeddedDns::System(_) => {
                 // Native policy has no host table or dynamic DNS record cache here.
                 let geometry = Geometry {
@@ -543,86 +412,81 @@ async fn serve_listening<'a, Ready: Future<Output = io::Result<()>>>(
                 };
                 (Store::new_system(geometry)?, Store::new_system(geometry)?)
             }
-            EmbeddedDns::Datagram { .. } => {
+            EmbeddedDns::Datagram(_) => {
                 let geometry = Geometry::default();
                 (Store::new(geometry)?, Store::new(geometry)?)
             }
         };
-        let core = Resolver::new(
-            backing.buffers(),
-            CoreLimits {
+        let storage = HostStorage {
+            live: backing.buffers(),
+            staging: staging.buffers(),
+            limits: CoreLimits {
                 max_name_bytes: 65535,
                 max_record_bytes: 65535,
                 cname_hops: 32,
             },
-            1,
-        )?;
-        let stage = core.make_scratch(staging.buffers())?;
+            epoch: 1,
+        };
         let mut work = Workspace::new();
         let idna = Backend::new(
             &mut work,
             gnunet_idna::Limits::GNUNET,
             NativeProfile::Libunistring1_5Unicode18_0,
         );
-        let ports = Ports::system();
-        let family = native_family()?;
-        let limits = Limits::default();
-        let (mut host, datagram_inputs) = match dns {
-            EmbeddedDns::Datagram {
+        let (backend, datagram_inputs) = match dns {
+            EmbeddedDns::Datagram(DatagramInputs {
                 inputs,
                 endpoints,
                 updates,
-            } => (
-                Host::<_>::new_with_socket_policy(
-                    core,
-                    stage,
-                    &idna,
-                    ports,
-                    family,
-                    limits,
-                    options,
-                    128,
-                    socket_policy,
-                )?,
+                socket_policy,
+            }) => (
+                DnsBackend::Datagram {
+                    sockets: 128,
+                    policy: socket_policy,
+                },
                 Some((inputs, endpoints, updates)),
             ),
-            EmbeddedDns::System(system) => (
-                Host::new_system(
-                    core,
-                    stage,
-                    &idna,
-                    ports,
-                    family,
-                    limits,
-                    options,
-                    system,
-                    &socket_policy,
-                )?,
-                None,
-            ),
+            #[cfg(feature = "system-dns")]
+            EmbeddedDns::System(system) => (DnsBackend::System(system), None),
         };
+        let mut host = Host::<_>::new_reporting(
+            storage,
+            &idna,
+            HostSettings {
+                ports: Ports::with_clock(clock),
+                family: native_family()?,
+                limits: Limits::default(),
+                service: options,
+                unix_access: unix,
+            },
+            backend,
+            |clock_report, clock_cleanup| {
+                report = Some(clock_report);
+                cleanup = clock_cleanup;
+            },
+        )?;
         let result = async {
-            host.set_runtime_clock(clock)?;
-            host.set_unix_access(unix)?;
-            let mut upstream_updates = if let Some((files, endpoints, updates)) = datagram_inputs {
-                host.load_machine_bytes(&files.hosts, &files.resolv)?;
-                if let Some(domain) = &files.search_domain {
-                    host.set_search_domain(Some(domain))?;
-                }
-                // DNSSTUB prepends registrations. Reverse the native snapshot
-                // to preserve its first-attempt order and IPv6 scopes.
-                for address in files.dns_endpoints.iter().rev() {
-                    host.add_dns_endpoint(*address)?;
-                }
-                for address in endpoints {
-                    host.add_dns_endpoint(*address)?;
-                }
-                updates
-            } else {
-                UpstreamChanges::default()
-            };
+            let mut upstream_updates =
+                if let Some((files, endpoints, mut updates)) = datagram_inputs {
+                    host.load_machine_bytes(&files.hosts, &files.resolv)?;
+                    if let Some(domain) = &files.search_domain {
+                        host.set_search_domain(Some(domain))?;
+                    }
+                    // DNSSTUB prepends registrations. Reverse the native snapshot
+                    // to preserve its first-attempt order and IPv6 scopes.
+                    for address in files.dns_endpoints.iter().rev() {
+                        host.add_dns_endpoint(*address)?;
+                    }
+                    for address in endpoints {
+                        host.add_dns_endpoint(*address)?;
+                    }
+                    updates.publish_startup(host.upstream.datagrams()?.stub.server_endpoints())?;
+                    updates
+                } else {
+                    UpstreamChanges::default()
+                };
             if let Some(snapshot) = upstream_updates.take_pending() {
-                host.replace_dns_upstreams(&snapshot)?;
+                host.replace_dns_endpoints(&snapshot)?;
             }
             if embedded {
                 if stop_requested(shutdown.as_mut()).await?
@@ -641,7 +505,7 @@ async fn serve_listening<'a, Ready: Future<Output = io::Result<()>>>(
                     tokio::select! {
                         biased;
                         snapshot = upstream_updates.next() => {
-                            host.replace_dns_upstreams(&snapshot)?;
+                            host.replace_dns_endpoints(&snapshot)?;
                             tokio::task::yield_now().await;
                         }
                         result = host.drive(&listeners, None, &mut observe) => break result,

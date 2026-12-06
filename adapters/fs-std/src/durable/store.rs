@@ -86,7 +86,7 @@ pub enum FailureKind {
     Sequence,
     /// Another physical writer retains the original lock.
     Locked,
-    /// An anchored name, original inode or physical length changed.
+    /// An anchored name, physical file, or expected task binding did not match.
     Authority,
 }
 /// Original failure shared by the returned error and retained writer fence.
@@ -177,6 +177,52 @@ struct Record {
     body_len: usize,
     digest: [u8; format::DIGEST],
 }
+/// The task header and first committed record expected by an association.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ManifestBinding {
+    pub(crate) task_id: [u8; 32],
+    pub(crate) digest: [u8; format::DIGEST],
+}
+
+enum OpenExpectation<'a> {
+    Directory(Option<FileIdentity>, Option<Marker<'a>>),
+    Manifest {
+        physical: Option<FileIdentity>,
+        binding: ManifestBinding,
+    },
+}
+
+impl OpenExpectation<'_> {
+    fn physical(&self) -> Option<FileIdentity> {
+        match self {
+            Self::Directory(physical, _) => *physical,
+            Self::Manifest { physical, .. } => *physical,
+        }
+    }
+}
+
+struct Marker<'a> {
+    kind: u16,
+    body: &'a [u8],
+}
+
+enum FirstRecord<'a> {
+    Only(Marker<'a>),
+    Digest(&'a [u8; format::DIGEST]),
+}
+
+impl FirstRecord<'_> {
+    fn matches(&self, kind: u16, frame: &[u8], digest: &[u8; format::DIGEST]) -> bool {
+        match self {
+            Self::Only(marker) => {
+                kind == marker.kind
+                    && frame[format::RECORD_HEADER..frame.len() - format::DIGEST] == *marker.body
+            }
+            Self::Digest(expected) => *expected == digest,
+        }
+    }
+}
+
 struct Pending {
     sequence: u64,
     kind: u16,
@@ -212,6 +258,11 @@ impl Store {
     /// This is not a new naming or durability receipt.
     pub(crate) fn directory(&self) -> &File {
         self.root.as_file()
+    }
+
+    /// Physical identity captured from the original held directory.
+    pub(crate) const fn directory_identity(&self) -> FileIdentity {
+        self.root_id
     }
 
     /// Create a NEW task directory below an existing caller-selected parent.
@@ -263,7 +314,7 @@ impl Store {
     }
     /// Open only the registered physical directory. Its actual root descriptor
     /// is checked before any lock/WAL open, recovery write or sync barrier.
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", any(feature = "extraction", test)))]
     pub(crate) fn open_registered(
         path: impl AsRef<Path>,
         limits: Limits,
@@ -271,27 +322,104 @@ impl Store {
     ) -> Result<Self, Error> {
         Self::open_inner(path, limits, Some(expected))
     }
+    /// Reopen an association only with its original directory, task ID and
+    /// first committed record. All three checks precede tail recovery.
+    pub(crate) fn open_exact(
+        path: &Path,
+        limits: Limits,
+        physical: FileIdentity,
+        manifest: ManifestBinding,
+    ) -> Result<Self, Error> {
+        limits.validate()?;
+        let (parent, name) = parent(path)?;
+        Self::open_named(
+            parent,
+            name,
+            limits,
+            OpenExpectation::Manifest {
+                physical: Some(physical),
+                binding: manifest,
+            },
+            None,
+        )
+    }
     fn open_inner(
         path: impl AsRef<Path>,
         limits: Limits,
-        expected: Option<crate::FileIdentity>,
+        expected: Option<FileIdentity>,
     ) -> Result<Self, Error> {
         limits.validate()?;
         let (parent, name) = parent(path.as_ref())?;
-        Self::open_named(parent, name, limits, expected)
+        Self::open_named(
+            parent,
+            name,
+            limits,
+            OpenExpectation::Directory(expected, None),
+            None,
+        )
     }
     /// Open a child of the original caller-owned directory, preserving its
     /// physical naming/lock/recovery checks without another parent resolution.
     pub(crate) fn open_at(parent: &File, name: &OsStr, limits: Limits) -> Result<Self, Error> {
         limits.validate()?;
         let (parent, name) = child(parent, name)?;
-        Self::open_named(parent, name, limits, None)
+        Self::open_named(
+            parent,
+            name,
+            limits,
+            OpenExpectation::Directory(None, None),
+            None,
+        )
+    }
+
+    /// Open one immutable association record; unrelated or extended WALs are left untouched.
+    #[cfg(feature = "auto-share")]
+    pub(crate) fn open_marked_at(
+        parent: &File,
+        name: &OsStr,
+        limits: Limits,
+        expected: Option<FileIdentity>,
+        kind: u16,
+        body: &[u8],
+    ) -> Result<Self, Error> {
+        limits.validate()?;
+        let (parent, name) = child(parent, name)?;
+        Self::open_named(
+            parent,
+            name,
+            limits,
+            OpenExpectation::Directory(expected, Some(Marker { kind, body })),
+            None,
+        )
+    }
+    /// Check the child binding and debit its locked physical length before recovery.
+    #[cfg(feature = "auto-share")]
+    pub(crate) fn open_bound_at(
+        parent: &File,
+        name: &OsStr,
+        limits: Limits,
+        expected: ManifestBinding,
+        recovery_bytes: &mut u64,
+    ) -> Result<Self, Error> {
+        limits.validate()?;
+        let (parent, name) = child(parent, name)?;
+        Self::open_named(
+            parent,
+            name,
+            limits,
+            OpenExpectation::Manifest {
+                physical: None,
+                binding: expected,
+            },
+            Some(recovery_bytes),
+        )
     }
     fn open_named(
         parent: Directory,
         name: OsString,
         limits: Limits,
-        expected: Option<crate::FileIdentity>,
+        expected: OpenExpectation<'_>,
+        recovery_bytes: Option<&mut u64>,
     ) -> Result<Self, Error> {
         let root = parent
             .open_directory(&name)
@@ -304,8 +432,8 @@ impl Store {
                 Some(error),
             )
         })?;
-        if let Some(expected) = expected {
-            let actual = crate::FileIdentity::of(root.as_file()).map_err(|error| {
+        if let Some(expected) = expected.physical() {
+            let actual = FileIdentity::of(root.as_file()).map_err(|error| {
                 Error::native("registered-directory-stat", Certainty::NotWritten, error)
             })?;
             if actual != expected {
@@ -321,8 +449,17 @@ impl Store {
         wal.read_exact(&mut header)
             .map_err(|e| Error::native("read-header", Certainty::NotWritten, e))?;
         let id = format::decode_header(&header)?;
+        let first_record = match expected {
+            OpenExpectation::Directory(_, marker) => marker.map(FirstRecord::Only),
+            OpenExpectation::Manifest { ref binding, .. } => {
+                if id != binding.task_id {
+                    return Err(Error::before("manifest-task-id", FailureKind::Authority));
+                }
+                Some(FirstRecord::Digest(&binding.digest))
+            }
+        };
         let mut store = Self::assembled(parent, name, root, lock, wal, id, limits)?;
-        store.load()?;
+        store.load(first_record, recovery_bytes)?;
         store.verify()?;
         store
             .wal
@@ -375,6 +512,18 @@ impl Store {
     pub fn directory_sync(&self) -> Option<DirectorySync> {
         self.naming_sync
     }
+
+    /// Seal the prepared object's new child name in the original task root.
+    #[cfg(feature = "network")]
+    pub(crate) fn sync_prepared_objects(&mut self, objects: DirectorySync) -> Result<(), Error> {
+        let root = self.root.sync().map_err(|error| {
+            Error::native("prepared-objects-root-sync", Certainty::Unknown, error)
+        })?;
+        self.naming_sync = self
+            .naming_sync
+            .map(|sync| sync.combine(root).combine(objects));
+        self.verify()
+    }
     fn refresh_naming(
         &mut self,
         root_stage: &'static str,
@@ -400,6 +549,17 @@ impl Store {
     #[must_use]
     pub const fn task_id(&self) -> &[u8; 32] {
         &self.task_id
+    }
+    /// Bind the retained first complete record without reading back the WAL.
+    pub(crate) fn manifest_binding(&self) -> Option<ManifestBinding> {
+        self.rows.first().map(|record| ManifestBinding {
+            task_id: self.task_id,
+            digest: record.digest,
+        })
+    }
+    #[cfg(feature = "auto-share")]
+    pub(crate) const fn wal_capacity(&self) -> u64 {
+        self.limits.max_file_bytes
     }
     /// Exactly known accepted records, excluding an uncertain append candidate.
     #[must_use]
@@ -524,10 +684,18 @@ impl Store {
     /// Append once, exposing the record only after its actual fsync and physical
     /// authority checks succeed. No retry/replay occurs after an uncertain write.
     pub fn append(&mut self, kind: u16, body: &[u8]) -> Result<u64, Error> {
+        self.append_parts(kind, &[body])
+    }
+
+    /// Compose the exact candidate directly in Store's bounded frame buffer.
+    /// After an uncertain write the Store keeps the candidate without borrowing
+    /// the caller's parts or requiring another encoding to inspect it.
+    pub(crate) fn append_parts(&mut self, kind: u16, parts: &[&[u8]]) -> Result<u64, Error> {
+        let body = format::Body::new(parts)?;
         let (sequence, next) = self.append_layout(body.len())?;
         self.reserve_record("append-index-allocation")?;
         self.prepare_scratch(format::record_size(body.len())?, "append-frame-allocation")?;
-        let digest = format::frame(sequence, kind, body, &mut self.scratch)?;
+        let digest = format::frame(sequence, kind, &body, &mut self.scratch)?;
         if let Err(error) = self.verify().and_then(|()| self.check_length(self.end)) {
             return self.fence(error);
         }
@@ -650,7 +818,7 @@ impl Store {
         }
         Ok(())
     }
-    fn verify(&self) -> Result<(), Error> {
+    pub(crate) fn verify(&self) -> Result<(), Error> {
         self.root.validate_private().map_err(|error| {
             Error::new(
                 "directory-privacy",
@@ -697,7 +865,11 @@ impl Store {
         }
         Ok(())
     }
-    fn load(&mut self) -> Result<(), Error> {
+    fn load(
+        &mut self,
+        mut first_record: Option<FirstRecord<'_>>,
+        recovery_bytes: Option<&mut u64>,
+    ) -> Result<(), Error> {
         let length = self
             .wal
             .metadata()
@@ -705,6 +877,16 @@ impl Store {
             .len();
         if length < format::HEADER as u64 || length > self.limits.max_file_bytes {
             return Err(Error::before("load-file-limit", FailureKind::Limit));
+        }
+        if let Some(FirstRecord::Only(marker)) = &first_record
+            && length - format::HEADER as u64 != format::record_size(marker.body.len())? as u64
+        {
+            return Err(Error::before("marker-file-length", FailureKind::Authority));
+        }
+        if let Some(remaining) = recovery_bytes {
+            *remaining = remaining
+                .checked_sub(length)
+                .ok_or_else(|| Error::before("load-group-limit", FailureKind::Limit))?;
         }
         while self.end < length {
             self.verify()?;
@@ -722,7 +904,7 @@ impl Store {
                 .map_err(|e| Error::native("load-record-header", Certainty::NotWritten, e))?;
             let Some((kind, body_len)) = format::prefix(&head[..head_len], sequence, self.limits)?
             else {
-                return self.repair_tail(length);
+                break;
             };
             let total = format::record_size(body_len)?;
             if self
@@ -747,7 +929,7 @@ impl Store {
                     )
                     .map_err(|e| Error::native("load-partial-body", Certainty::NotWritten, e))?;
                 format::verify_incomplete_frame(&self.scratch, body_len)?;
-                return self.repair_tail(length);
+                break;
             }
             if self.rows.len() == self.limits.max_records {
                 return Err(Error::before("load-record-limit", FailureKind::Limit));
@@ -762,6 +944,15 @@ impl Store {
                 )
                 .map_err(|e| Error::native("load-record-body", Certainty::NotWritten, e))?;
             let digest = format::verify_frame(&self.scratch)?;
+            if first_record
+                .take()
+                .is_some_and(|expected| !expected.matches(kind, &self.scratch, &digest))
+            {
+                return Err(Error::before(
+                    "first-record-binding",
+                    FailureKind::Authority,
+                ));
+            }
             self.verify()?;
             self.check_length(length)?;
             self.rows.push(Record {
@@ -773,7 +964,17 @@ impl Store {
             });
             self.end += total as u64;
         }
-        self.check_length(length)
+        if first_record.is_some() {
+            return Err(Error::before(
+                "manifest-record-missing",
+                FailureKind::Authority,
+            ));
+        }
+        if self.end < length {
+            self.repair_tail(length)
+        } else {
+            self.check_length(length)
+        }
     }
     fn repair_tail(&mut self, original_length: u64) -> Result<(), Error> {
         self.verify()?;

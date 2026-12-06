@@ -1,6 +1,68 @@
 //! Resolver service name preprocessing, without DNS or native lookup shortcuts.
 use core::net::IpAddr;
+use gnunet_dns::MAX_NAME_LENGTH;
 use gnunet_types::Error;
+
+/// Maximum bytes accepted for the configured search suffix by the C Resolver.
+pub(crate) const MAX_SEARCH_SUFFIX_BYTES: usize = MAX_NAME_LENGTH;
+// The C service formats a name and its terminating NUL in this buffer.
+const NAME_BUFFER_LEN: usize = 255;
+
+pub(crate) fn c_prefix(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len())]
+}
+
+pub(crate) enum Expansion<N> {
+    Original(N),
+    Search(usize),
+}
+
+impl<N> Expansion<N> {
+    pub(crate) fn map_original<T>(self, map: impl FnOnce(N) -> T) -> Expansion<T> {
+        match self {
+            Self::Original(name) => Expansion::Original(map(name)),
+            Self::Search(len) => Expansion::Search(len),
+        }
+    }
+}
+
+impl Expansion<&[u8]> {
+    pub(crate) fn bytes<'a>(&'a self, work: &'a [u8]) -> &'a [u8] {
+        match *self {
+            Self::Original(name) => name,
+            Self::Search(len) => &work[..len],
+        }
+    }
+}
+
+/// Select from native C-string prefixes, writing only a composed name into scratch.
+pub(crate) fn expand_in<'name>(
+    name: &'name [u8],
+    search: Option<&[u8]>,
+    work: &mut [u8],
+) -> Result<Expansion<&'name [u8]>, Error> {
+    if let Some(search) = search
+        && !name.contains(&b'.')
+        && let Some(sum) = name.len().checked_add(search.len())
+        && sum <= MAX_SEARCH_SUFFIX_BYTES
+    {
+        let len = sum + 1;
+        if len > work.len() {
+            return Err(Error::Capacity);
+        }
+        work[..name.len()].copy_from_slice(name);
+        work[name.len()] = b'.';
+        work[name.len() + 1..len].copy_from_slice(search);
+        return Ok(Expansion::Search(len));
+    }
+    if name.len() >= NAME_BUFFER_LEN {
+        return Err(Error::TooLarge);
+    }
+    if name.len() > work.len() {
+        return Err(Error::Capacity);
+    }
+    Ok(Expansion::Original(name))
+}
 /// A copied service hostname. Capacity is explicit rather than a private wire limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Name<const N: usize> {
@@ -11,12 +73,13 @@ impl<const N: usize> Name<N> {
     /// Copy the native C-string prefix; later bytes after an interior NUL have
     /// already passed the service's final-NUL wire check but are not in strdup.
     pub fn from_c_prefix(bytes: &[u8]) -> Result<Self, Error> {
-        let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        let bytes = c_prefix(bytes);
+        let len = bytes.len();
         if len > N {
             return Err(Error::Capacity);
         }
         let mut result = Self { bytes: [0; N], len };
-        result.bytes[..len].copy_from_slice(&bytes[..len]);
+        result.bytes[..len].copy_from_slice(bytes);
         Ok(result)
     }
     /// Original owned native name bytes.
@@ -27,36 +90,18 @@ impl<const N: usize> Name<N> {
 }
 /// Compute the second cache/DNS name after the caller has tried original cache.
 /// Match the single entire search suffix, <=253 combined original+suffix bytes,
-/// then the source's255-byte formatting capacity (including its final NUL).
+/// then the source's 255-byte formatting capacity (including its final NUL).
 /// For unexpanded names >=255, the caller must drop that client as C does.
 pub fn expand<const N: usize>(name: &[u8], search: Option<&[u8]>) -> Result<Name<N>, Error> {
-    let name_end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
-    let name = &name[..name_end];
-    if let Some(search) = search
-        && !name.contains(&b'.')
-    {
-        let search_end = search.iter().position(|b| *b == 0).unwrap_or(search.len());
-        let search = &search[..search_end];
-        if name
-            .len()
-            .checked_add(search.len())
-            .is_some_and(|sum| sum <= 253)
-        {
-            let len = name.len() + search.len() + 1;
-            if len > N {
-                return Err(Error::Capacity);
-            }
-            let mut result = Name { bytes: [0; N], len };
-            result.bytes[..name.len()].copy_from_slice(name);
-            result.bytes[name.len()] = b'.';
-            result.bytes[name.len() + 1..len].copy_from_slice(search);
-            return Ok(result);
+    let mut bytes = [0; N];
+    let len = match expand_in(c_prefix(name), search.map(c_prefix), &mut bytes)? {
+        Expansion::Original(name) => {
+            bytes[..name.len()].copy_from_slice(name);
+            name.len()
         }
-    }
-    if name.len() >= 255 {
-        return Err(Error::TooLarge);
-    }
-    Name::from_c_prefix(name)
+        Expansion::Search(len) => len,
+    };
+    Ok(Name { bytes, len })
 }
 /// Construct the exact native reverse DNS name: reversed octets for V4 or
 /// low-nibble then high-nibble of reversed bytes for V6, with no trailing dot.

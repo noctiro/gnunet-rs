@@ -1,9 +1,8 @@
 # C API source inventory
 
-Versioned declarations, operation candidates and historical Rust-equivalence
-mappings for the reference C implementation. This is discovery/audit data;
-[external release criteria](../external/RELEASE.md) define product acceptance.
-Rust need not reproduce every C function, callback, type or macro.
+Use this inventory to locate versioned C declarations, operation candidates
+and historical Rust mappings. For acceptance, see the
+[external release criteria](../external/RELEASE.md).
 
 | File | Contents |
 | --- | --- |
@@ -17,7 +16,5 @@ Rust need not reproduce every C function, callback, type or macro.
 cargo xtask check-api-inventory
 ```
 
-Regeneration and compiler/build inputs are documented in
-[the inventory tool guide](../../../tools/api_inventory/README.md).
-The [compatibility policy](../compatibility.md) distinguishes external capabilities
-from C internal parity.
+See the [capture and import steps](../../../tools/README.md#c-api-inventory)
+for regeneration and compiler inputs.

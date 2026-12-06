@@ -25,8 +25,10 @@ terminating children, inventing exit receipts or waiting for child exit.
 ## Command parsing
 
 The shared [command parser](src/process/command.rs) implements the official two-pass command-text
-grammar without shell expansion. Only literal spaces delimit arguments;
-apostrophes and tabs remain data. Parsing stops at the first NUL. Unix tokens
+grammar without shell expansion. Only unquoted literal spaces delimit arguments;
+quoted spaces, empty quoted arguments and escaped bytes are retained. Malformed
+quotes and trailing escapes fail before launch. Apostrophes, tabs, dollar signs
+and percent signs remain literal. Parsing stops at the first NUL. Unix tokens
 retain native bytes; Windows tokens use the lossless local string boundary and
 reject malformed encoding. This grammar is independent of native process creation
 and Windows CRT argument quoting. `LaunchError` preserves native/configuration
@@ -136,22 +138,15 @@ failure installs no record and preserves the native error.
 
 ## Integration and verification
 
-The [ARM host](../arm-std/README.md) composes the Unix launch/control interfaces.
+The [ARM host](../arm-client-std/README.md) composes the Unix launch/control interfaces.
 Windows cooperative control and exact startup statuses use
 [qualified private byte pipes](../service-startup/README.md#windows-parent-bootstrap)
 above this registry. Write submission, actual parent receipt and observed exit
 remain separate operations.
-Remaining Windows service/supervisor composition and native qualification are tracked
-in [implementation status](../../IMPLEMENTATION_STATUS.md). Process creation does
-not establish those higher-level capabilities.
 
 `cargo xtask verify test` runs the host's native cases and builds the production
 ARM spawn helper on Unix. For a direct package test run on Unix, set
 `GNUNET_TEST_ARM_SPAWN_HELPER` to the absolute path Cargo reports for that binary.
-Windows standalone children cover literal arguments,
-handle export, full-width exit codes, registry credit, stale tokens, canceled
-waits and teardown while caller Wake code is blocked. These require execution on
-Windows; cross compilation alone does not qualify their runtime behavior.
 
 ## Windows suspended setup
 

@@ -31,7 +31,8 @@ ordinary Clone, Hash, equality, or implicit raw export. Creating a separate key
 owner is explicit; equality uses the constant-time primitive. Production
 generation consumes the caller's entropy port and applies the official
 ECDSA clamping or unclamped EdDSA seed rule. Public derivation uses existing pure
-cryptographic primitives. The anonymous EdDSA seed is the official published
+cryptographic primitives. `SecretKey::sign_raw_eddsa` signs raw bytes for an
+EdDSA ego; an ECDSA ego returns `None`. The anonymous EdDSA seed is the official published
 constant (little-endian1); it does not import a private file. A borrowed wire view
 cannot erase its owner's frame: native owners must use zeroizing receive/transmit
 storage and omit raw frames and keys from diagnostics.

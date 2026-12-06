@@ -1,8 +1,4 @@
 //! Real local task/WAL/spool/native frames; this fixture is not C/P2P acceptance.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible end-to-end tests assert actual receipts, immutable payloads and retained mutation uncertainty"
-)]
 use super::*;
 use crate::BlockSource;
 use crate::local_peer::{Listener, Temporary};
@@ -11,7 +7,10 @@ use gnunet_fs::{
     content::{BLOCK_BYTES, NodeRef},
 };
 use gnunet_service_runtime::local::Stream;
-use gnunet_wire::official::{AbsoluteTime, datastore::Status as NativeStatus};
+use gnunet_wire::official::{
+    AbsoluteTime,
+    datastore::{Request, Status as NativeStatus},
+};
 use std::{
     fs,
     io::{self, Write},

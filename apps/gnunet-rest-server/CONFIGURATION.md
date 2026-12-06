@@ -46,8 +46,12 @@ supplies service endpoints and Resolver selection.
 ## OpenID Connect
 
 Build feature `oidc` and `[rest-rust] OIDC_ENABLED=YES` are both required.
-`OIDC_ORIGIN` supplies the issuer; `[reclaim-rest-plugin] address` supplies the
-login UI. `[reclaim-rest-plugin] oidc_json_web_algorithm` accepts `RS256` (default)
+`OIDC_ORIGIN` supplies the issuer URL. For `https://example.org/tenant`, discovery
+is at `/tenant/.well-known/openid-configuration`, JWKS at `/tenant/jwks.json`,
+and the OpenID endpoints under `/tenant/openid/`. Other REST routes keep their
+root paths. Discovery and ID tokens preserve the configured issuer URL exactly.
+`[reclaim-rest-plugin] address` supplies the login UI.
+`[reclaim-rest-plugin] oidc_json_web_algorithm` accepts `RS256` (default)
 or `HS512`; HS512 requires `jwt_secret`. Optional `OIDC_CLIENT_HMAC_SECRET` selects
 confidential clients; otherwise clients must use public PKCE.
 

@@ -16,8 +16,7 @@ impl Control {
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
+        all(target_vendor = "apple", not(target_os = "watchos")),
         target_os = "freebsd"
     ))]
     #[expect(
@@ -118,8 +117,7 @@ impl Control {
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
+        all(target_vendor = "apple", not(target_os = "watchos")),
         target_os = "freebsd"
     )))]
     pub(super) fn new(_source: SocketAddr, _interface: NonZeroU32) -> io::Result<Self> {
@@ -145,8 +143,7 @@ impl Control {
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
+    all(target_vendor = "apple", not(target_os = "watchos")),
     target_os = "freebsd"
 ))]
 fn field(out: &mut [u8], offset: usize, bytes: &[u8]) {

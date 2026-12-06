@@ -1,8 +1,4 @@
 //! Exact current C peer layouts; structural codecs grant no crypto authority.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible protocol tests assert independently specified C layouts"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     MessageHeader, MessageType,

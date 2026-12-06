@@ -421,10 +421,6 @@ mod tests {
     // Constructing Api would derive its published anonymous key if run; these
     // source regressions are compiled only in this change's validation scope.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible owner setup with original-span and exact-attempt assertions"
-    )]
     fn original_pending_budget_and_established_internal_attempt_are_distinct()
     -> Result<(), Box<dyn std::error::Error>> {
         tokio::runtime::Builder::new_current_thread()
@@ -432,7 +428,7 @@ mod tests {
             .build()?
             .block_on(async {
                 let mut core_instance = domain::Instance::new();
-                let instance = native::Instance::new();
+                let instance = ipc::Instance::new();
                 let mut api = Api::<NoEntropy, 1024>::anonymous(
                     &mut core_instance,
                     &instance,

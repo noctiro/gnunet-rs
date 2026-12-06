@@ -2,24 +2,28 @@
 use crate::{EndpointSource, cadet, carrier, core};
 use core::wire::{self, Response, body::Body, envelope::Kind, padding};
 use core::{
-    Binding, Core, EntryRoute, EntryStep, EntryTarget, Hash, OwnedBytes, PeerHandshake, PublicKey,
-    ReceiveMeta, RetainedId, Room, ServiceBootstrap, Source, SourceRole,
+    Binding, Core, EntryRoute, EntryStep, EntryTarget, Hash, PeerHandshake, PublicKey, RetainedId,
+    Room, ServiceBootstrap, Source, SourceRole,
 };
 use delivery::{
     ArchivedOriginal, Delivery, Destination, Fanout, Lane, LiveMessages, LiveRoute, OutputOriginal,
-    PeerAnswer, TaskId, Tasks,
+    PeerAnswer, TaskId, Tasks, app_queue::ApplicationFrameHints,
 };
-use gnunet_crypto::Entropy;
 use gnunet_pils::client as pc;
 use gnunet_pils_host::client as pils;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
+    connection::Connection,
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep,
+        ReceiveStorage,
+    },
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
-use gnunet_types::Error as Fault;
+use gnunet_types::{Entropy, Error as Fault};
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
@@ -31,7 +35,6 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroizing;
 mod admission;
 mod application;
 mod delivery;
@@ -365,15 +368,11 @@ enum SignRetirement {
 enum SignState<'p> {
     Draft {
         peer: [u8; 32],
-        frame: Zeroizing<Vec<u8>>,
     },
-    Pending {
+    Pending(OriginalSign<'p>),
+    Received {
         original: OriginalSign<'p>,
-        frame: Zeroizing<Vec<u8>>,
-    },
-    Verified {
-        original: OriginalSign<'p>,
-        frame: OwnedBytes,
+        signature: [u8; wire::envelope::SIGNATURE_LEN],
     },
     PreparedCore(OriginalSign<'p>),
     Committed(OriginalSign<'p>),
@@ -397,8 +396,8 @@ impl<'p> Sign<'_, 'p> {
     fn original(&self) -> Option<OriginalSign<'p>> {
         match &self.state {
             SignState::Draft { .. } => None,
-            SignState::Pending { original, .. }
-            | SignState::Verified { original, .. }
+            SignState::Pending(original)
+            | SignState::Received { original, .. }
             | SignState::PreparedCore(original)
             | SignState::Committed(original)
             | SignState::Cancelling(original) => Some(*original),
@@ -419,6 +418,8 @@ pub struct Server<'c, 'slots, 'p, E: Entropy, const O: usize = 16> {
     cadet: cadet::Client<'c, 'slots>,
     pils: pils::Client<'p, O>,
     apps: Vec<Option<App<'c>>>,
+    app_framing: AppFraming,
+    app_frames: ApplicationFrameHints,
     rooms: Vec<Option<RoomEntry<'c>>>,
     tunnels: Vec<Option<Tunnel<'c>>>,
     tasks: Tasks<'c>,
@@ -485,24 +486,18 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
     /// an explicitly supplied real provider, never a seed file.
     /// The independent caller-owned core instance outlives all retained room,
     /// source and provider bindings; no global atomic identity is required.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Independent caller storage and original provider identity brands must remain explicit"
-    )]
     pub fn new(
         core_instance: &'c mut core::Instance,
-        cadet_instance: &'c mut cadet::Instance,
+        cadet: CadetStorage<'c, 'slots>,
         pils_instance: &'p mut pc::Instance,
-        port_slots: &'slots mut [cadet::PortSlot],
-        channel_slots: &'slots mut [cadet::ChannelSlot],
         core_limits: core::Limits,
         limits: Limits,
         ports: Ports,
         entropy: E,
     ) -> Result<Self, Error> {
         limits.validate(O)?;
-        if port_slots.len() < limits.rooms
-            || channel_slots.len() < limits.tunnels
+        if cadet.ports.len() < limits.rooms
+            || cadet.channels.len() < limits.tunnels
             || core_limits.rooms < limits.rooms
             || !Arc::ptr_eq(&ports.clock, &ports.cadet.clock())
             || !Arc::ptr_eq(&ports.clock, &ports.pils.clock())
@@ -517,15 +512,14 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             limits.profile,
         )?;
         let cadet = cadet::Client::new(
-            cadet_instance,
+            cadet.instance,
             ports.cadet.duplicate()?,
-            port_slots,
-            channel_slots,
+            cadet.ports,
+            cadet.channels,
             cadet::Limits {
-                frame_bytes: 65535,
                 io_slice_bytes: limits.io_slice_bytes,
-                max_payload_bytes: 65523,
                 max_send_credit: 8,
+                ..cadet::Limits::default()
             },
         )?;
         let pils = pils::Client::new(
@@ -534,12 +528,12 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             limits.pils_profile,
             pils::Limits {
                 pending_operations: limits.signatures,
-                frame_bytes: 65535,
                 io_slice_bytes: limits.io_slice_bytes,
+                ..pils::Limits::default()
             },
             gnunet_pils::HelloLimits {
-                maximum_input_bytes: 65535,
-                maximum_address_bytes: 65535,
+                maximum_input_bytes: MAX_MESSAGE_SIZE,
+                maximum_address_bytes: MAX_MESSAGE_SIZE,
                 maximum_addresses: 4096,
             },
         )?;
@@ -564,6 +558,8 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             cadet,
             pils,
             apps: slots(limits.clients)?,
+            app_framing: limits.app_framing(core_limits.frame_bytes),
+            app_frames: ApplicationFrameHints::new(limits.clients),
             rooms: slots(limits.rooms)?,
             tunnels: slots(limits.tunnels)?,
             tasks: Tasks::new(limits.deliveries, limits.clients, limits.tunnels)?,
@@ -604,6 +600,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             statistics: Statistics::default(),
         })
     }
+
     /// Current signing authority after verified PILS identity and bounded cleanup.
     #[must_use]
     pub fn local_peer(&self) -> Option<[u8; 32]> {

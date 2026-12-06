@@ -1,26 +1,15 @@
 //! Native text graph staging, exact native capacity needs, and atomic resource refusal.
-#![expect(
-    clippy::unwrap_used,
-    reason = "Tests require successful prerequisite fixture construction and exact operation results."
-)]
-#![expect(
-    clippy::panic,
-    reason = "A wrong typed fixture variant must fail rather than silently omit the assertion."
-)]
 use gnunet_dns::*;
 use gnunet_idna::{Backend, Limits as ILimits, NativeProfile, Workspace};
 const NOW: AbsoluteTime = AbsoluteTime::UNIX_EPOCH;
 const PROFILE: NativeProfile = NativeProfile::Libunistring1_5Unicode18_0;
-fn name<'a>(s: &[u8], arena: &mut Arena<'a>) -> Name<'a> {
-    Name::from_dotted(s, arena).unwrap()
-}
 #[test]
-fn semantic_no_stops_only_current_section_and_later_sections_continue() {
+fn semantic_no_stops_only_current_section_and_later_sections_continue() -> Result<(), Error> {
     let mut bytes = [0; 4096];
     let mut a = Arena::new(&mut bytes);
-    let valid = name(b"EXAMPLE", &mut a);
-    let bad = name(b"\xff", &mut a);
-    let emoji = name(b"xn--e28h", &mut a);
+    let valid = Name::from_dotted(b"EXAMPLE", &mut a)?;
+    let bad = Name::from_dotted(b"\xff", &mut a)?;
+    let emoji = Name::from_dotted(b"xn--e28h", &mut a)?;
     let q = [
         Query {
             name: valid,
@@ -64,18 +53,14 @@ fn semantic_no_stops_only_current_section_and_later_sections_continue() {
     let mut qs = [Query::EMPTY; 8];
     let mut rs = [Record::EMPTY; 8];
     let mut output = [0xa5; 512];
-    let report = packet
-        .pack_native(
-            NOW,
-            &backend,
-            &mut scratch,
-            &mut arena,
-            &mut qs,
-            &mut rs,
-            &mut output,
-            512,
-        )
-        .unwrap();
+    let report = packet.pack_native(
+        NOW,
+        &backend,
+        &mut scratch,
+        NativePacketStorage::new(&mut arena, &mut qs, &mut rs),
+        &mut output,
+        512,
+    )?;
     assert_eq!(
         report.counts,
         Counts {
@@ -100,19 +85,23 @@ fn semantic_no_stops_only_current_section_and_later_sections_continue() {
         &mut pqs,
         &mut prs,
         Limits::DNS,
-    )
-    .unwrap();
+    )?;
     assert_eq!(p.queries[0].name.wire(), b"\x07example\0");
     assert_eq!(p.authority.len(), 1);
     assert_eq!(p.additional.len(), 1);
+    Ok(())
 }
 #[test]
-fn full_form_clones_raw_payloads_and_all_typed_names_without_source_changes() {
+#[expect(
+    clippy::panic,
+    reason = "Unexpected record variants must fail before checking their fields or backing storage"
+)]
+fn full_form_clones_raw_payloads_and_all_typed_names_without_source_changes() -> Result<(), Error> {
     let mut data = [0; 4096];
     let mut source = Arena::new(&mut data);
-    let mixed = name(b"MIXED.Example", &mut source);
-    let unicode = name("é.example".as_bytes(), &mut source);
-    let at = name(b"@", &mut source);
+    let mixed = Name::from_dotted(b"MIXED.Example", &mut source)?;
+    let unicode = Name::from_dotted("é.example".as_bytes(), &mut source)?;
+    let at = Name::from_dotted(b"@", &mut source)?;
     let q = [Query {
         name: at,
         kind: Type::A,
@@ -186,32 +175,36 @@ fn full_form_clones_raw_payloads_and_all_typed_names_without_source_changes() {
     let mut arena = Arena::new(&mut destination);
     let mut qs = [Query::EMPTY; 1];
     let mut rs = [Record::EMPTY; 5];
-    let p = packet
-        .native_builder_form(&backend, &mut scratch, &mut arena, &mut qs, &mut rs)
-        .unwrap();
+    let p = packet.native_builder_form(
+        &backend,
+        &mut scratch,
+        NativePacketStorage::new(&mut arena, &mut qs, &mut rs),
+    )?;
+    assert_eq!(arena.copy(b"disjoint")?, b"disjoint");
     assert_eq!(records, original);
     assert_eq!(p.queries[0].name.wire(), b"\x01@\0");
     assert_eq!(p.answers[0].name.wire(), b"\x05mixed\x07example\0");
     let RData::Soa(soa) = p.answers[0].data else {
-        panic!("SOA")
+        panic!("expected SOA, got {:?}", p.answers[0].data)
     };
     assert_eq!(soa.mname.wire(), b"\x07xn--9ca\x07example\0");
     assert_eq!(soa.serial, 1);
     let RData::Raw(b) = p.answers[3].data else {
-        panic!("raw")
+        panic!("expected raw data, got {:?}", p.answers[3].data)
     };
     assert_eq!(b, b"opaque\0bytes");
     assert_ne!(b.as_ptr(), b"opaque\0bytes".as_ptr());
     let RData::Uri(uri) = p.answers[4].data else {
-        panic!("uri")
+        panic!("expected URI, got {:?}", p.answers[4].data)
     };
     assert_eq!(uri.target, b"https://URI.Example/x");
     let mut copied = [0; 4096];
     let mut arena = Arena::new(&mut copied);
     let mut qs = [Query::EMPTY; 1];
     let mut rs = [Record::EMPTY; 5];
-    let duplicate = p.duplicate_into(&mut arena, &mut qs, &mut rs).unwrap();
+    let duplicate = p.duplicate_into(&mut arena, &mut qs, &mut rs)?;
     assert_eq!(duplicate, p);
+    Ok(())
 }
 struct AsciiFailure<'a, 'b> {
     backend: &'a Backend<'b>,
@@ -226,11 +219,11 @@ impl Idna for AsciiFailure<'_, '_> {
     }
 }
 #[test]
-fn resource_unavailable_and_insufficient_destinations_never_become_tc() {
+fn resource_unavailable_and_insufficient_destinations_never_become_tc() -> Result<(), Error> {
     let mut source_bytes = [0; 255];
     let mut source_arena = Arena::new(&mut source_bytes);
     let q = [Query {
-        name: name(b"abc", &mut source_arena),
+        name: Name::from_dotted(b"abc", &mut source_arena)?,
         kind: Type::A,
         class: 1,
     }];
@@ -259,9 +252,7 @@ fn resource_unavailable_and_insufficient_destinations_never_become_tc() {
                 NOW,
                 &failing,
                 &mut scratch,
-                &mut arena,
-                &mut qs,
-                &mut [],
+                NativePacketStorage::new(&mut arena, &mut qs, &mut []),
                 &mut out,
                 512
             ),
@@ -294,9 +285,7 @@ fn resource_unavailable_and_insufficient_destinations_never_become_tc() {
                 NOW,
                 &backend,
                 &mut scratch,
-                &mut arena,
-                slots,
-                &mut [],
+                NativePacketStorage::new(&mut arena, slots, &mut []),
                 &mut out,
                 512
             )
@@ -304,9 +293,10 @@ fn resource_unavailable_and_insufficient_destinations_never_become_tc() {
         );
         assert_eq!(out, [0xa5; 512]);
     }
+    Ok(())
 }
 #[test]
-fn compression_projection_failure_is_not_a_lookup_no() {
+fn compression_projection_failure_is_not_a_lookup_no() -> Result<(), Error> {
     let label = b"xn--j50iaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let mut input = vec![label.len() as u8];
     input.extend_from_slice(label);
@@ -315,11 +305,8 @@ fn compression_projection_failure_is_not_a_lookup_no() {
     input.extend_from_slice(b"\xc0\0");
     let mut bytes = [0; 4096];
     let mut arena = Arena::new(&mut bytes);
-    let bad = Reader::at(&input, off, input.len(), Limits::DNS)
-        .unwrap()
-        .name(&mut arena)
-        .unwrap();
-    let ff = name(b"\xff", &mut arena);
+    let bad = Reader::at(&input, off, input.len(), Limits::DNS)?.name(&mut arena)?;
+    let ff = Name::from_dotted(b"\xff", &mut arena)?;
     let q = [
         Query {
             name: ff,
@@ -347,18 +334,17 @@ fn compression_projection_failure_is_not_a_lookup_no() {
             NOW,
             &backend,
             &mut scratch,
-            &mut arena,
-            &mut qs,
-            &mut [],
+            NativePacketStorage::new(&mut arena, &mut qs, &mut []),
             &mut out,
             512
         ),
         Err(Error::Malformed)
     );
     assert_eq!(out, [0xa5; 512]);
+    Ok(())
 }
 #[test]
-fn native_size_is_wire_size_not_conservative_builder_capacity() {
+fn native_size_is_wire_size_not_conservative_builder_capacity() -> Result<(), Error> {
     let q = [Query {
         name: Name::ROOT,
         kind: Type::A,
@@ -375,25 +361,22 @@ fn native_size_is_wire_size_not_conservative_builder_capacity() {
         let mut arena = Arena::new(&mut bytes);
         let mut qs = [Query::EMPTY; 1];
         let mut out = [0xa5; 512];
-        let r = p
-            .pack_native(
-                NOW,
-                &backend,
-                &mut scratch,
-                &mut arena,
-                &mut qs,
-                &mut [],
-                &mut out,
-                cap,
-            )
-            .unwrap();
+        let r = p.pack_native(
+            NOW,
+            &backend,
+            &mut scratch,
+            NativePacketStorage::new(&mut arena, &mut qs, &mut []),
+            &mut out,
+            cap,
+        )?;
         assert_eq!(r.native_size, Some(17));
         assert_eq!(r.truncated, truncated);
         assert_eq!(r.counts.queries, count);
     }
+    Ok(())
 }
 #[test]
-fn soa_fixed_fields_follow_both_names_at_exact_c_capacity() {
+fn soa_fixed_fields_follow_both_names_at_exact_c_capacity() -> Result<(), Error> {
     let root = Name::ROOT;
     let record = Record {
         name: root,
@@ -422,29 +405,27 @@ fn soa_fixed_fields_follow_both_names_at_exact_c_capacity() {
         let mut arena = Arena::new(&mut bytes);
         let mut rs = [Record::EMPTY; 1];
         let mut out = [0xa5; 512];
-        let r = p
-            .pack_native(
-                NOW,
-                &backend,
-                &mut scratch,
-                &mut arena,
-                &mut [],
-                &mut rs,
-                &mut out,
-                cap,
-            )
-            .unwrap();
+        let r = p.pack_native(
+            NOW,
+            &backend,
+            &mut scratch,
+            NativePacketStorage::new(&mut arena, &mut [], &mut rs),
+            &mut out,
+            cap,
+        )?;
         assert_eq!(r.native_size, Some(45));
         assert_eq!(r.truncated, truncated);
         assert_eq!(r.counts.answers, count);
     }
+    Ok(())
 }
 #[test]
-fn complete_form_refuses_semantic_input_and_small_storage_before_destination_changes() {
+fn complete_form_refuses_semantic_input_and_small_storage_before_destination_changes()
+-> Result<(), Error> {
     let mut source = [0; 255];
     let mut a = Arena::new(&mut source);
-    let valid = name(b"abc", &mut a);
-    let invalid = name(b"\xff", &mut a);
+    let valid = Name::from_dotted(b"abc", &mut a)?;
+    let invalid = Name::from_dotted(b"\xff", &mut a)?;
     let qs = [
         Query {
             name: valid,
@@ -467,7 +448,11 @@ fn complete_form_refuses_semantic_input_and_small_storage_before_destination_cha
     let mut arena = Arena::new(&mut bytes);
     let mut dest = [Query::EMPTY; 2];
     assert_eq!(
-        p.native_builder_form(&backend, &mut scratch, &mut arena, &mut dest, &mut []),
+        p.native_builder_form(
+            &backend,
+            &mut scratch,
+            NativePacketStorage::new(&mut arena, &mut dest, &mut []),
+        ),
         Err(Error::Malformed)
     );
     assert_eq!(arena.used(), 0);
@@ -476,14 +461,20 @@ fn complete_form_refuses_semantic_input_and_small_storage_before_destination_cha
     let mut bytes = [0xa5; 4];
     let mut arena = Arena::new(&mut bytes);
     assert_eq!(
-        p.native_builder_form(&backend, &mut scratch, &mut arena, &mut dest, &mut []),
+        p.native_builder_form(
+            &backend,
+            &mut scratch,
+            NativePacketStorage::new(&mut arena, &mut dest, &mut []),
+        ),
         Err(Error::Capacity)
     );
     assert_eq!(arena.used(), 0);
     assert_eq!(dest, [Query::EMPTY; 2]);
+    Ok(())
 }
 #[test]
-fn native_uri_cstring_boundary_is_separate_from_raw_lossless_and_needs_no_utf8() {
+fn native_uri_cstring_boundary_is_separate_from_raw_lossless_and_needs_no_utf8() -> Result<(), Error>
+{
     let mut idna = Workspace::new();
     let backend = Backend::new(&mut idna, ILimits::GNUNET, PROFILE);
     let mut work = [0; 255];
@@ -504,7 +495,7 @@ fn native_uri_cstring_boundary_is_separate_from_raw_lossless_and_needs_no_utf8()
         let records = [record];
         let p = Packet::new([1, 2], 0, &[], &records, &[], &[]);
         let mut raw = [0; 512];
-        let raw_len = p.encode(NOW, &mut raw).unwrap();
+        let raw_len = p.encode(NOW, &mut raw)?;
         assert!(raw_len > 12);
         let mut bytes = [0; 255];
         let mut arena = Arena::new(&mut bytes);
@@ -514,17 +505,16 @@ fn native_uri_cstring_boundary_is_separate_from_raw_lossless_and_needs_no_utf8()
             NOW,
             &backend,
             &mut scratch,
-            &mut arena,
-            &mut [],
-            &mut rs,
+            NativePacketStorage::new(&mut arena, &mut [], &mut rs),
             &mut out,
             512,
         );
         if accepted {
-            assert!(!result.unwrap().truncated);
+            assert!(!result?.truncated);
         } else {
             assert_eq!(result, Err(Error::InvalidInput));
             assert_eq!(out, [0xa5; 512]);
         }
     }
+    Ok(())
 }

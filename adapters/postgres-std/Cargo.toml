@@ -1,0 +1,19 @@
+[package]
+name = "gnunet-postgres-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gnunet-config.workspace = true
+gnunet-native.workspace = true
+gnunet-rustls-provider = { workspace = true, features = ["tls12"] }
+rustls.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+tokio-postgres = { workspace = true, features = ["runtime"] }
+tokio-postgres-rustls.workspace = true
+webpki-roots.workspace = true
+
+[lints]
+workspace = true

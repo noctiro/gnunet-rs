@@ -1,5 +1,7 @@
 //! NSE purpose14 verification and caller-memory work, separate from round policy.
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, hash512, pow};
+pub use gnunet_crypto::pow::{Block as ProofBlock, MEMORY_BLOCKS as PROOF_MEMORY_BLOCKS};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
+use gnunet_hash::hash512;
 use gnunet_types::Error;
 use gnunet_wire::official::nse::flood::{self, Fields, Message};
 
@@ -18,6 +20,11 @@ impl WorkBits {
             return Err(Error::InvalidInput);
         }
         Ok(Self(bits))
+    }
+    /// Caller-owned scratch needed for proof admission or search at this threshold.
+    #[must_use]
+    pub const fn memory_blocks(self) -> usize {
+        if self.0 == 0 { 0 } else { PROOF_MEMORY_BLOCKS }
     }
     /// Original configured bit count.
     #[must_use]
@@ -85,13 +92,13 @@ pub fn matching_bits(time: u64, identity: &[u8; 32], endian: ReferenceEndian) ->
 pub fn proof_hash(
     identity: &[u8; 32],
     proof: &[u8; 8],
-    memory: &mut [pow::Block],
+    memory: &mut [ProofBlock],
 ) -> Result<[u8; 64], Error> {
     let mut input = [0; 40];
     input[..8].copy_from_slice(proof);
     input[8..].copy_from_slice(identity);
     let mut output = [0; 64];
-    pow::hash(&SALT, &input, &mut output, memory)?;
+    gnunet_crypto::pow::hash(&SALT, &input, &mut output, memory)?;
     Ok(output)
 }
 
@@ -100,7 +107,7 @@ pub fn valid_proof(
     bits: WorkBits,
     identity: &[u8; 32],
     proof: &[u8; 8],
-    memory: &mut [pow::Block],
+    memory: &mut [ProofBlock],
 ) -> Result<bool, Error> {
     if bits.get() == 0 {
         return Ok(true);
@@ -139,7 +146,7 @@ impl Admitted {
 
 /// Parse and validate the original signed region and exact raw proof.
 /// A capacity error is a local resource refusal, not an invalid cryptographic proof.
-pub fn admit(bytes: &[u8], work: WorkBits, memory: &mut [pow::Block]) -> Result<Admitted, Error> {
+pub fn admit(bytes: &[u8], work: WorkBits, memory: &mut [ProofBlock]) -> Result<Admitted, Error> {
     let message = Message::decode(bytes)?;
     let fields = message.fields()?;
     if !valid_proof(work, &fields.origin, &fields.proof, memory)? {

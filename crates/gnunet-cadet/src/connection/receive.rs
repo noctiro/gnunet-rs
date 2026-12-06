@@ -5,9 +5,10 @@ use super::{
     Neighbor, NeighborRef, Observation, Reset, ResetObservation, ResetProof, Retirement, Role,
     Route, RoutePath, RouteRecord, RouteState, StagedFrame, connection_id,
 };
+#[cfg(feature = "shared-frame")]
 use crate::statistics::Metric;
-use core::{mem, num::NonZeroU64, ops::ControlFlow};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use core::{num::NonZeroU64, ops::ControlFlow};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::{Error, MonoInstant};
 #[cfg(feature = "shared-frame")]
 use gnunet_wire::official::FrameView;
@@ -234,42 +235,39 @@ impl<'id, const P: usize> Book<'id, '_, '_, P> {
         now: MonoInstant,
         mut commit_reset: impl FnMut(ResetObservation) -> Result<(), Error>,
     ) -> Result<Event<'id, 'message>, Error> {
-        self.begin_receive();
-        let result = match self.prepare_receive(source, message, now, &mut commit_reset) {
+        match self.prepare_receive(source, message, now, &mut commit_reset) {
             Ok(ControlFlow::Break(event)) => Ok(event),
             Ok(ControlFlow::Continue(relay)) => {
                 let frame = self.encode_frame(relay.target, relay.kind, message);
                 frame.and_then(|frame| self.forward(relay, frame, now))
             }
             Err(error) => Err(error),
-        };
-        self.finish_receive(source, connection_id(message), frame_type(message), result)
+        }
     }
 
-    /// Validate one original wire frame and report the input effect with its bytes.
+    /// Consume one native arrival and report its routing effect.
     ///
     /// An existing relay route can retain the same allocation when it fits its
-    /// slot; fixed storage copies the exact validated bytes. The callback borrows
-    /// the original frame for the lifetime of the effect. As with [`Self::receive`],
-    /// this entry point does not publish resets to an external store.
+    /// slot; fixed storage copies the exact validated bytes. The callback receives
+    /// the typed effect; endpoint packets borrow the original frame. As with
+    /// [`Self::receive`], this entry point does not publish resets to an external store.
     ///
     /// # Errors
     ///
-    /// Malformed input, stale or unauthorized neighbors, and frame admission
-    /// failures return an error without invoking the callback or changing the
-    /// original bytes.
+    /// Refusals drop this arrival without invoking the callback or changing the
+    /// original bytes. A retained frame pool refusal counts as a dropped input;
+    /// other capacity errors do not. Use [`Self::receive`] for caller-managed
+    /// retries that do not consume the arrival.
     #[cfg(feature = "shared-frame")]
     pub fn receive_frame<R>(
         &mut self,
         source: Neighbor<'id>,
         mut input: FrameView<'_>,
         now: MonoInstant,
-        observe: impl for<'message> FnOnce(&mut Self, Event<'id, 'message>, &'message [u8]) -> R,
+        observe: impl for<'message> FnOnce(&mut Self, Event<'id, 'message>) -> R,
     ) -> Result<R, Error> {
-        self.begin_receive();
+        self.frame_capacity_refused = false;
         let message = PeerMessage::decode(input.bytes())?;
-        let connection = connection_id(message);
-        let kind = frame_type(message);
         let result = match self.prepare_receive(source, message, now, &mut |_| Ok(())) {
             Ok(ControlFlow::Break(event)) => Ok(event),
             Ok(ControlFlow::Continue(relay)) => {
@@ -281,26 +279,12 @@ impl<'id, const P: usize> Book<'id, '_, '_, P> {
             }
             Err(error) => Err(error),
         };
-        let event = self.finish_receive(source, connection, kind, result)?;
-        Ok(observe(self, event, input.bytes()))
-    }
-
-    fn begin_receive(&mut self) {
-        self.frame_capacity_refused = false;
-        self.refused_input = None;
-    }
-
-    fn finish_receive<R>(
-        &mut self,
-        source: Neighbor<'id>,
-        connection: [u8; 32],
-        kind: FrameType,
-        result: Result<R, Error>,
-    ) -> Result<R, Error> {
-        if mem::take(&mut self.frame_capacity_refused) && matches!(&result, Err(Error::Capacity)) {
-            self.refused_input = Some((source.reference, connection, kind));
+        if core::mem::take(&mut self.frame_capacity_refused)
+            && matches!(&result, Err(Error::Capacity))
+        {
+            self.statistics.add(Metric::FullBuffer, 1);
         }
-        result
+        Ok(observe(self, result?))
     }
 
     fn prepare_receive<'message>(
@@ -558,27 +542,6 @@ impl<'id, const P: usize> Book<'id, '_, '_, P> {
         let route = self.publish_route(vacancy, record, Some(initial));
         Ok(Event::Created { route, reset })
     }
-
-    /// Record only the same original native input actually discarded after
-    /// enqueue refused a full retained frame pool. The private refusal label is
-    /// consumed once; coincidentally full pools, other Capacity errors and local
-    /// output retries never become dropped-input observations. No ACK is implied.
-    pub fn discarded_full_buffer(&mut self, source: Neighbor<'id>, message: PeerMessage<'_>) {
-        // Refusal metadata is diagnostic, but foreign domains still cannot
-        // consume this original source's observation.
-        if self.neighbor_slot(source).is_err() {
-            return;
-        }
-        if self.refused_input.take()
-            == Some((
-                source.reference,
-                connection_id(message),
-                frame_type(message),
-            ))
-        {
-            self.statistics.add(Metric::FullBuffer, 1);
-        }
-    }
 }
 
 fn frame_type(message: PeerMessage<'_>) -> FrameType {
@@ -594,6 +557,7 @@ fn frame_type(message: PeerMessage<'_>) -> FrameType {
         PeerMessage::Encrypted { .. } => FrameType::Payload(Kind::Encrypted),
     }
 }
+
 fn valid_broken(
     path: &[[u8; 32]],
     position: usize,

@@ -1,8 +1,4 @@
 //! Bounded admission, exact original identities and independent local resources.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Direct core witnesses assert atomic original frames and callback generations."
-)]
 use gnunet_arm_core::{ConnectionEpoch, FrameSlot, client::*, wire::*};
 use gnunet_types::{AbsoluteTime, Error};
 fn connect(c: &mut Client<'_>) -> Result<ConnectionEpoch, Error> {

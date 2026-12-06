@@ -16,28 +16,30 @@ const DEFAULT_CAMERA_DEVICE: Option<&[u8]> =
     };
 
 pub(super) struct Arguments {
-    png: Target<Option<Vec<u8>>>,
+    file: Target<Option<Vec<u8>>>,
     device: Target<Option<Vec<u8>>>,
-    no_display: Target<i32>,
+    silent: Target<i32>,
+    verbose: Target<u32>,
     timeout: Target<u64>,
 }
 impl Arguments {
     pub fn new() -> Self {
         Self {
-            png: Target::new(None),
+            file: Target::new(None),
             device: Target::new(None),
-            no_display: Target::new(0),
+            silent: Target::new(0),
+            verbose: Target::new(0),
             timeout: Target::new(0),
         }
     }
     pub fn options(&self) -> Options<'static> {
         let mut o = Options::new();
         o.add(helpers::string(
-            b'p',
-            b"png",
+            b'f',
+            b"file",
             b"FILE",
             b"Read one bounded PNG image instead of opening a camera",
-            self.png.clone(),
+            self.file.clone(),
         ));
         o.add(helpers::string(
             b'd',
@@ -47,11 +49,12 @@ impl Arguments {
             self.device.clone(),
         ));
         o.add(helpers::flag(
-            0,
-            b"no-display",
+            b's',
+            b"silent",
             b"Do not request a native camera display window",
-            self.no_display.clone(),
+            self.silent.clone(),
         ));
+        o.add(helpers::verbose(self.verbose.clone()));
         o.add(helpers::relative_time(
             0,
             b"timeout",
@@ -63,20 +66,15 @@ impl Arguments {
     }
     pub fn select(&self, c: &Configuration, remaining: &[Vec<u8>]) -> Result<Settings, Failure> {
         if !remaining.is_empty() {
-            return Err("QR accepts --png FILE or --device DEVICE, not a predecoded URI positional argument".into());
+            return Err("QR accepts --file FILE or --device DEVICE, not a predecoded URI positional argument".into());
         }
         let section = b"qr-rust";
         let num = |k: &[u8], d: u64| -> Result<u64, Failure> {
-            Ok(c.get(section, k)
-                .map(|_| c.get_number(section, k))
-                .transpose()?
-                .unwrap_or(d))
+            Ok(c.get_optional_number(section, k)?.unwrap_or(d))
         };
         let size = |k: &[u8], d: usize| -> Result<usize, Failure> {
             Ok(usize::try_from(
-                c.get(section, k)
-                    .map(|_| c.get_size(section, k))
-                    .transpose()?
+                c.get_optional_size(section, k)?
                     .unwrap_or(u64::try_from(d)?),
             )?)
         };
@@ -98,33 +96,27 @@ impl Arguments {
             )?)?,
         };
         limits.validate()?;
-        let png = self.png.with(|value| {
+        let png = self.file.with(|value| {
             value
                 .as_deref()
                 .map(gnunet_program_host::program::native_path)
                 .transpose()
                 .map(|path| path.map(std::borrow::Cow::into_owned))
         })??;
-        let explicit = self.device.with(|value| {
-            value
-                .as_deref()
-                .map(|bytes| owned(bytes, CAMERA_DEVICE_BYTES))
-                .transpose()
-        })??;
-        if png.is_some() && explicit.is_some() {
-            return Err("select either PNG input or a camera device".into());
-        }
-        let input = match png {
-            Some(path) => Input::Png(path),
-            None => Input::Camera(match explicit {
-                Some(device) => device,
-                None => owned(
-                    c.get(section, b"DEVICE").or(DEFAULT_CAMERA_DEVICE).ok_or(
-                        "camera input on this platform requires --device or [qr-rust] DEVICE",
-                    )?,
-                    CAMERA_DEVICE_BYTES,
-                )?,
-            }),
+        let input = if let Some(path) = png {
+            Input::Png(path)
+        } else {
+            let device = self.device.with(|value| {
+                let device = value
+                    .as_deref()
+                    .or_else(|| c.get(section, b"DEVICE"))
+                    .or(DEFAULT_CAMERA_DEVICE)
+                    .ok_or("camera input on this platform requires --device or [qr-rust] DEVICE")?;
+                owned(device, CAMERA_DEVICE_BYTES)
+            })??;
+            let display = self.silent.get()? == 0
+                && c.get_optional_yesno(section, b"DISPLAY")?.unwrap_or(true);
+            Input::Camera { device, display }
         };
         let library = |key: &[u8]| -> Result<Option<PathBuf>, Failure> {
             Ok(c.get(section, key)
@@ -143,9 +135,7 @@ impl Arguments {
         }
         let us = self.timeout.get()?;
         let us = if us == 0 {
-            c.get(section, b"TOTAL_TIMEOUT")
-                .map(|_| c.get_time(section, b"TOTAL_TIMEOUT"))
-                .transpose()?
+            c.get_optional_time(section, b"TOTAL_TIMEOUT")?
                 .unwrap_or(300_000_000)
         } else {
             us
@@ -157,17 +147,17 @@ impl Arguments {
         if std::time::Instant::now().checked_add(life).is_none() {
             return Err("QR native whole target overflow".into());
         }
-        let display = self.no_display.get()? == 0
-            && c.get(section, b"DISPLAY")
-                .map(|_| c.get_yesno(section, b"DISPLAY"))
-                .transpose()?
-                .unwrap_or(true);
+        let verbosity = match self.verbose.get()? {
+            0 => Verbosity::Quiet,
+            1 => Verbosity::Log,
+            _ => Verbosity::LogAndStdout,
+        };
         Ok(Settings {
             input,
             libraries,
             limits,
             life,
-            display,
+            verbosity,
         })
     }
 }
@@ -185,12 +175,80 @@ fn owned(bytes: &[u8], max: usize) -> Result<Vec<u8>, Failure> {
 }
 pub(super) enum Input {
     Png(PathBuf),
-    Camera(Vec<u8>),
+    Camera { device: Vec<u8>, display: bool },
+}
+#[derive(Clone, Copy)]
+pub(super) enum Verbosity {
+    Quiet,
+    Log,
+    LogAndStdout,
 }
 pub(super) struct Settings {
     pub input: Input,
     pub libraries: gnunet_qr_host::LibraryPaths,
     pub limits: Limits,
     pub life: Duration,
-    pub display: bool,
+    pub verbosity: Verbosity,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn select(options: &[&str]) -> Result<Settings, Failure> {
+        let config = Configuration::create(
+            Arc::new(gnunet_config::ProjectData::default()),
+            Default::default(),
+        )?;
+        #[cfg(windows)]
+        let config = {
+            let mut config = config;
+            config.set_value(b"qr-rust", b"LIBPNG", Some(br"C:\providers\libpng16.dll"))?;
+            config.set_value(b"qr-rust", b"LIBZBAR", Some(br"C:\providers\zbar.dll"))?;
+            config
+        };
+        let args = Arguments::new();
+        let parsed = args.options().run(
+            b"gnunet-qr",
+            std::iter::once("gnunet-qr")
+                .chain(options.iter().copied())
+                .map(Into::into),
+            false,
+        );
+        args.select(
+            &config,
+            parsed.remaining().ok_or("QR option parsing failed")?,
+        )
+    }
+
+    #[test]
+    fn official_file_options_select_png_over_an_explicit_device() -> Result<(), Failure> {
+        for options in [
+            &["-d", "", "-f", "image with spaces.png"][..],
+            &["--device=", "--file=image with spaces.png"],
+        ] {
+            let selected = select(options)?;
+            if !matches!(selected.input, Input::Png(path) if path == std::path::Path::new("image with spaces.png"))
+            {
+                return Err(format!("{options:?} did not select the supplied PNG").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn silent_camera_keeps_progress_options_separate() -> Result<(), Failure> {
+        let selected = select(&["--device=camera", "-s", "-V", "--verbose"])?;
+        match (selected.input, selected.verbosity) {
+            (
+                Input::Camera {
+                    device,
+                    display: false,
+                },
+                Verbosity::LogAndStdout,
+            ) if device == b"camera" => Ok(()),
+            _ => Err("-s must disable the preview without changing verbose progress".into()),
+        }
+    }
 }

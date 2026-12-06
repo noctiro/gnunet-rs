@@ -9,6 +9,9 @@ use gnunet_types::Error;
 #[cfg(feature = "shared-frame")]
 use gnunet_wire::official::{FrameView, SharedFrame};
 
+#[cfg(test)]
+mod tests;
+
 // The wire header encodes the total frame length in a u16.
 const CAPACITY_CLASSES: usize = u16::BITS as usize;
 
@@ -78,9 +81,24 @@ impl Vacancies {
 #[must_use = "publish the encoded frame or return its slot to the pool"]
 pub(super) struct ReservedSlot(FrameIndex);
 
+#[derive(Debug)]
 pub(super) enum StageError {
     Storage(Error),
     Write(Error),
+}
+
+// The slot is still indexed as vacant until the writer succeeds.
+struct FrameDraft<'slot, 'bytes> {
+    payload: &'slot mut Payload<'bytes>,
+    rollback: bool,
+}
+
+impl Drop for FrameDraft<'_, '_> {
+    fn drop(&mut self) {
+        if self.rollback {
+            self.payload.clear();
+        }
+    }
 }
 
 pub(super) struct FramePool<'slots, 'bytes> {
@@ -141,10 +159,14 @@ impl<'slots, 'bytes> FramePool<'slots, 'bytes> {
         write: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<ReservedSlot, StageError> {
         self.stage_into(length, |payload| {
-            if let Err(error) = write(payload.prepare(length).map_err(StageError::Storage)?) {
-                payload.clear();
-                return Err(StageError::Write(error));
-            }
+            let mut draft = FrameDraft {
+                payload,
+                rollback: false,
+            };
+            let bytes = draft.payload.prepare(length).map_err(StageError::Storage)?;
+            draft.rollback = true;
+            write(bytes).map_err(StageError::Write)?;
+            draft.rollback = false;
             Ok(())
         })
     }

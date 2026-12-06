@@ -17,19 +17,24 @@ use gnunet_types::Error as Fault;
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
+    path::Path,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+mod metrics;
 mod network;
 mod peers;
+mod recovery;
 #[cfg(test)]
 mod tests;
 mod types;
+pub use metrics::{Metric, Metrics};
 pub use network::{Instances, NetworkEvent, Sources};
 use peers::Peers;
+pub(crate) use recovery::Recovered;
 pub use types::*;
 #[derive(Clone)]
 enum Origin<'id> {
@@ -131,11 +136,26 @@ fn frame_limits(limits: Limits) -> FrameLimits {
     }
 }
 impl<'id> Server<'id> {
+    /// Open the marked REVOCATION store and start this service's recovery path.
+    /// The parent must already exist. The caller owns listeners and native
+    /// identity, and selects the original CORE and SETU sources explicitly.
+    pub fn open(
+        directory: &Path,
+        instances: Instances<'id>,
+        sources: Sources,
+        policy: RevocationConfig,
+        limits: Limits,
+        ports: Ports,
+    ) -> Result<Self, Error> {
+        let recovered = Recovered::open(directory, policy, limits)?;
+        Self::start(recovered, instances, sources, ports)
+    }
+
     /// Actual marked namespace recovery and explicit owned worker start. All
     /// inputs are caller-owned; old C/unmarked DB files are never opened here.
     /// Apply UID/GID before invoking. Construction grants no network readiness.
     pub fn recover(
-        mut store: Store,
+        store: Store,
         loaded: Loaded,
         instances: Instances<'id>,
         sources: Sources,
@@ -143,24 +163,22 @@ impl<'id> Server<'id> {
         limits: Limits,
         ports: Ports,
     ) -> Result<Self, Error> {
-        limits.validate()?;
-        if policy.matching_bits >= 512
-            || policy.epoch_duration == 0
-            || store.namespace() != Namespace::Revocation
-            || loaded.namespace() != Namespace::Revocation
-            || store.generation() != loaded.generation()
-        {
-            return Err(Fault::Authentication.into());
-        }
-        let mut inventory = Inventory::recover(loaded, limits.certificates, limits.snapshot_bytes)?;
-        // Commit even the initial empty inventory before publishing this owner.
-        // An existing marked root without its canonical image must fail closed.
-        if inventory.generation() == 0 {
-            let committed = store
-                .commit(0, inventory.genesis_body()?)
-                .map_err(Error::Storage)?;
-            inventory.finish_genesis(committed)?;
-        }
+        let recovered = Recovered::from_store(store, loaded, policy, limits)?;
+        Self::start(recovered, instances, sources, ports)
+    }
+
+    pub(crate) fn start(
+        recovered: Recovered,
+        instances: Instances<'id>,
+        sources: Sources,
+        ports: Ports,
+    ) -> Result<Self, Error> {
+        let Recovered {
+            store,
+            inventory,
+            policy,
+            limits,
+        } = recovered;
         let order = sources.core_order;
         let network = network::Network::new(instances, sources, limits, order)?;
         if !std::sync::Arc::ptr_eq(&ports.clock, &network.clock()) {

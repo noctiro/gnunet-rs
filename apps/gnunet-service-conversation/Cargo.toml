@@ -8,8 +8,6 @@ license.workspace = true
 [dependencies]
 gnunet-conversation-host.workspace = true
 gnunet-client-host.workspace = true
-gnunet-cadet-host.workspace = true
-gnunet-pils-host = { workspace = true, features = ["client"] }
 gnunet-pils.workspace = true
 gnunet-config.workspace = true
 gnunet-program-host = { workspace = true, features = ["service-runtime"] }

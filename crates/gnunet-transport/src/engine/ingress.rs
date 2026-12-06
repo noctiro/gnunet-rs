@@ -126,10 +126,10 @@ impl IncomingBody<'_> {
         }
     }
 
-    fn retain(self) -> Result<ReceiveBody, Error> {
+    fn retain(self, room: usize) -> Result<ReceiveBody, Error> {
         match self {
-            Self::Input(input) => ReceiveBody::retain(input),
-            Self::Owned(body) => Ok(body),
+            Self::Input(input) => ReceiveBody::retain(input, room),
+            Self::Owned(body) => body.fit(room),
         }
     }
 }
@@ -193,30 +193,27 @@ impl Engine {
                     None => self.dv_current_source().ok_or(Error::Stale)?,
                 };
                 self.dv_check_source(source)?;
-                let held = Held {
-                    dv: Some(dv_bridge::HeldSource {
+                let room = self.receive_room();
+                if body.bytes().len() > room {
+                    return self.refuse_incoming(owner, peer, packet.token);
+                }
+                let input = dv_bridge::InboxInput {
+                    source: dv_bridge::HeldSource {
                         source: source.clone(),
                         until: expires.mono,
                         absolute_until: expires.absolute,
-                    }),
-                    owner: owner.clone(),
-                    peer,
-                    message: body.retain()?,
-                    token: packet.token,
+                    },
+                    body: body.retain(room)?,
+                    flow: packet.token,
                 };
-                if let Err(refused) = self.dv_stage_inbox(held) {
-                    let held = refused.value;
-                    if matches!(
-                        refused.reason,
-                        Error::WouldBlock | Error::NotReady | Error::Capacity
-                    ) && self.reserve_held(peer, held.message.len()).is_ok()
+                if let Err(refused) = self.dv_stage_inbox(owner, peer, input) {
+                    let input = refused.value;
+                    if dv_bridge::retry_inbox(refused.reason)
+                        && self.reserve_held(peer, input.body.charge()).is_ok()
                     {
-                        self.commit_held(held);
+                        self.commit_held(input.into_held(owner.clone(), peer));
                     } else {
-                        self.dropped = self.dropped.saturating_add(1);
-                        if let Some(token) = held.token {
-                            self.ack(held.owner, peer, token)?;
-                        }
+                        self.refuse_incoming(owner, peer, input.flow)?;
                     }
                 }
             }
@@ -226,12 +223,12 @@ impl Engine {
                 } else {
                     packet.token
                 };
-                if self.reserve_held(peer, body.bytes().len()).is_ok() {
+                if let Ok(room) = self.reserve_held(peer, body.bytes().len()) {
                     self.commit_held(Held {
                         dv: None,
                         owner: owner.clone(),
                         peer,
-                        message: body.retain()?,
+                        message: body.retain(room)?,
                         token: hold_token,
                     });
                     if hold_token.is_none()
@@ -240,10 +237,7 @@ impl Engine {
                         self.ack(owner.clone(), peer, token)?;
                     }
                 } else {
-                    self.dropped = self.dropped.saturating_add(1);
-                    if let Some(token) = packet.token {
-                        self.ack(owner.clone(), peer, token)?;
-                    }
+                    self.refuse_incoming(owner, peer, packet.token)?;
                 }
             }
             Ok(NetworkStep::LocalFailure(error)) | Err(error @ Error::Capacity) => {
@@ -253,6 +247,19 @@ impl Engine {
                 self.drop_incoming(owner, &packet, body.bytes(), Error::Malformed)?;
             }
             Err(reason) => self.drop_incoming(owner, &packet, body.bytes(), reason)?,
+        }
+        Ok(())
+    }
+
+    fn refuse_incoming(
+        &mut self,
+        owner: &ClientId,
+        peer: PeerId,
+        token: Option<[u8; 8]>,
+    ) -> Result<(), Error> {
+        self.dropped = self.dropped.saturating_add(1);
+        if let Some(token) = token {
+            self.ack(owner.clone(), peer, token)?;
         }
         Ok(())
     }
@@ -339,7 +346,7 @@ impl Engine {
             return Err(Error::WouldBlock);
         }
         // Later smaller grants do not revoke already-in-flight data.
-        let room = self.limits.bytes.saturating_sub(self.buffered_bytes());
+        let room = self.receive_room();
         if self.peers[p].received.len() == self.limits.messages || length > room {
             return Err(Error::TooLarge);
         }

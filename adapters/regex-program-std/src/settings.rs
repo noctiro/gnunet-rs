@@ -71,11 +71,9 @@ impl Settings {
     }
 }
 fn duration(config: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
-    let value = if config.get(b"regex", key).is_some() {
-        Duration::from_micros(config.get_time(b"regex", key)?)
-    } else {
-        default
-    };
+    let value = config
+        .get_optional_time(b"regex", key)?
+        .map_or(default, Duration::from_micros);
     if value.is_zero()
         || value > Duration::from_secs(86400)
         || tokio::time::Instant::now().checked_add(value).is_none()
@@ -92,10 +90,6 @@ fn duration(config: &Configuration, key: &[u8], default: Duration) -> Result<Dur
 mod profile_tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare actual REGEX startup selection and its typed refusal"
-    )]
     fn announcement_signer_inherits_node_profile_before_factory_startup() -> Result<(), Failure> {
         let mut config = Configuration::default();
         assert_eq!(

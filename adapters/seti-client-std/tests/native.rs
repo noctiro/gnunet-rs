@@ -1,12 +1,8 @@
-//! One real IPC ownership model. The actor emits only actual failure results;
-//! it does not compute or fabricate a successful intersection or peer identity.
+//! SETI client ownership over local IPC with a scripted service counterpart.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Asserts original byte framing, generations and cancellation without weakening wire outcomes"
-)]
 use gnunet_seti_client_host::{
-    Client, Command, EndpointSource, Incoming, Instance, Limits, Reason, Step, Submission,
+    Client, Command, ElementTypeOrder, EndpointSource, Incoming, Instance, Limits, Reason, Step,
+    Submission,
     clock::{ClockSample, ClockSubscription, RuntimeClock, SystemClock},
     ipc::{self, Request, Response},
 };
@@ -20,6 +16,7 @@ type Failure = Box<dyn Error + Send + Sync>;
 const APP: [u8; 64] = [7; 64];
 const PEER: [u8; 32] = [9; 32];
 const CONTEXT: [u8; 4] = [0, 4, 0, 1];
+const RESULT_DATA: [u8; 64] = [0xa5; 64];
 const LARGE_CONTEXT: [u8; 8192] = {
     let mut context = [0x5a; 8192];
     let [high, low] = 8192_u16.to_be_bytes();
@@ -129,7 +126,39 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
         } if context == CONTEXT => request_id,
         _ => return Err("first original EVALUATE missing".into()),
     };
-    failure(&mut set, first).await?;
+    response(
+        &mut set,
+        Response::Result {
+            current_size: 0,
+            request_id: first + 1,
+            status: u16::MAX,
+            element_type: 0,
+            data: &[],
+        },
+    )
+    .await?;
+    response(
+        &mut set,
+        Response::Result {
+            current_size: 9,
+            request_id: first,
+            status: ipc::DEL_LOCAL,
+            element_type: 0x3412,
+            data: &RESULT_DATA,
+        },
+    )
+    .await?;
+    response(
+        &mut set,
+        Response::Result {
+            current_size: 0,
+            request_id: first,
+            status: ipc::FAILURE,
+            element_type: 0xeeee,
+            data: b"ignored",
+        },
+    )
+    .await?;
     let second = match Request::decode(&frame(&mut set).await?)? {
         Request::Evaluate { request_id, .. } => request_id,
         _ => return Err("second original EVALUATE missing".into()),
@@ -225,6 +254,7 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
             let incoming_bytes = Response::Request {accept_id:7, peer:PEER, context:Some(&LARGE_CONTEXT)}
                 .encoded_len_with_layout(ipc::ResultLayout::Aligned24)?;
             let limits = Limits { operations:2, incoming:2, incoming_lifetime_micros:2_000_000, result_layout:ipc::ResultLayout::Aligned24,
+                element_type_order:ElementTypeOrder::CNativeLittle,
                 incoming_bytes, io_slice_bytes:3, ..Limits::default() };
             let mut set_instance = Instance::new();
             let mut listener_instance = Instance::new();
@@ -236,13 +266,31 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
             set.add(0x1234, b"opaque\0element", set_until)?;
             written(&mut set, Command::Add, end).await?;
             let first = set.evaluate(PEER, APP, true, Some(&CONTEXT), set_until)?;
+            let mut first_request = None;
             loop {
                 match set.drive(Some(end)).await? {
                     Step::Result(result) => {
                         assert_eq!(result.operation(), first);
-                        assert_eq!(result.bytes().len(), 24);
-                        assert!(matches!(result.response()?, Response::Result {status:ipc::FAILURE,..}));
-                        break;
+                        match result.status() {
+                            ipc::Status::DelLocal => {
+                                assert!(first_request.replace(result.request_id()).is_none());
+                                assert_eq!(result.current_size(), 9);
+                                assert_eq!(result.raw_element_type(), 0x3412);
+                                let element = result.element().ok_or("missing DEL_LOCAL element")?;
+                                assert_eq!(element.element_type, 0x1234);
+                                assert_eq!(element.data, RESULT_DATA);
+                                assert!(std::ptr::eq(element.data,
+                                    &result.bytes()[ipc::ResultLayout::Aligned24.prefix()..]));
+                            }
+                            ipc::Status::Failure => {
+                                assert_eq!(first_request, Some(result.request_id()));
+                                assert_eq!(result.raw_element_type(), 0xeeee);
+                                assert_eq!(result.payload(), b"ignored");
+                                assert!(result.element().is_none());
+                                break;
+                            }
+                            _ => return Err("unexpected original result".into()),
+                        }
                     }
                     Step::WaitDeadline | Step::Lost(..) => return Err("actual failure reply missing".into()),
                     _ => {}
@@ -280,14 +328,18 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
                 }
             }
             let mut accepted = accepted.ok_or("retained suggestion missing")?;
-            assert_eq!(accepted.request()?,Response::Request {accept_id:8,peer:PEER,context:Some(&LARGE_CONTEXT)});
+            assert_eq!(accepted.accept_id(), 8);
+            assert_eq!(accepted.peer(), PEER);
+            let context = accepted.context().ok_or("missing original context")?;
+            assert_eq!(context, LARGE_CONTEXT);
+            assert!(std::ptr::eq(context, &accepted.bytes()[accepted.bytes().len() - context.len()..]));
             let third = set.accept(&mut accepted, false, set_until)?;
             assert!(!accepted.pending()); drop(accepted);
             loop {
                 match set.drive(Some(end)).await? {
                     Step::Result(result) => {
                         assert_eq!(result.operation(), third);
-                        assert!(matches!(result.response()?, Response::Result {status:ipc::FAILURE,..}));
+                        assert_eq!(result.status(), ipc::Status::Failure);
                         break;
                     }
                     Step::WaitDeadline | Step::Lost(..) => return Err("accepted operation reply missing".into()),

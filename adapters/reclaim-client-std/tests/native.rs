@@ -5,9 +5,9 @@
 use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
 use gnunet_reclaim_client_host::{
     Attribute, AttributeList, AttributeType, Cancellation, Client, ControlKind, Credential,
-    CredentialType, EndpointSource, Identifier, Instance, Iterator, Limits, LocalReason, Name,
-    Operation, Outcome, PresentationList, Progress, RelativeTime, Reply, SecretKeyView, Sensitive,
-    Submission, Ticket, Uri,
+    CredentialType, EndpointSource, Identifier, Instance, Iterator, Limits, ListLimits,
+    LocalReason, Name, Operation, Outcome, PresentationList, Progress, RelativeTime, Reply,
+    SecretKeyView, Sensitive, Submission, Ticket, Uri,
     clock::{RuntimeClock, SystemClock},
     ipc::{self, Request, Response},
 };
@@ -25,6 +25,12 @@ const PUBLIC_MOCK: [u8; 36] = [
     0, 1, 0, 20, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
     3, 3, 3, 3, 3,
 ];
+const LARGE_VALUE_BYTES: usize = 8 * 1024;
+static LARGE_VALUE: [u8; LARGE_VALUE_BYTES] = {
+    let mut bytes = [b'x'; LARGE_VALUE_BYTES];
+    bytes[LARGE_VALUE_BYTES - 1] = 0;
+    bytes
+};
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Result<Self, Failure> {
@@ -49,6 +55,12 @@ fn attribute() -> Result<Attribute<'static>, Fault> {
         Name::new(b"public-mock")?,
         Sensitive::new(b"VALUE\0"),
     ))
+}
+fn large_attribute() -> Result<Attribute<'static>, Fault> {
+    Ok(Attribute {
+        value: Sensitive::new(&LARGE_VALUE),
+        ..attribute()?
+    })
 }
 fn credential() -> Result<Credential<'static>, Fault> {
     Ok(Credential::new(
@@ -84,6 +96,10 @@ async fn eof(s: &mut UnixStream) -> Result<(), Failure> {
 }
 async fn actor(listener: UnixListener) -> Result<(), Failure> {
     let (mut general, _) = listener.accept().await?;
+    let large = large_attribute()?;
+    let mut serialized = Zeroizing::new(vec![0; large.encoded_len()?]);
+    large.encode(&mut serialized)?;
+    let attributes = AttributeList::new(&serialized, ListLimits::IPC)?;
     for index in 0..7 {
         let b = frame(&mut general).await?;
         let request = Request::decode(&b)?;
@@ -108,7 +124,7 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
                 result: 0x100,
                 reserved: 0,
                 identity: Some(identity()),
-                attributes: AttributeList::empty(),
+                attributes,
                 presentations: PresentationList::empty(),
             },
             _ => return Err(Fault::Malformed.into()),
@@ -147,17 +163,19 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
     else {
         return Err(Fault::Malformed.into());
     };
-    send(
-        &mut attrs,
-        Response::Attribute {
-            rid,
-            reserved: 0,
-            credential_len: 0,
-            identity: Some(identity()),
-            attribute: Some(attribute()?),
-        },
-    )
-    .await?;
+    for rid in [rid.wrapping_add(1), rid] {
+        send(
+            &mut attrs,
+            Response::Attribute {
+                rid,
+                reserved: 0,
+                credential_len: 0,
+                identity: Some(identity()),
+                attribute: Some(large),
+            },
+        )
+        .await?;
+    }
     let b = frame(&mut attrs).await?;
     assert!(
         matches!(Request::decode(&b)?,Request::IterateNext{kind:ipc::Iteration::Attributes,rid:r}if r==rid)
@@ -302,10 +320,7 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
     let op = c.revoke_ticket(key, ticket, until)?;
     done(&mut c, op, wait).await?;
     let op = c.consume_ticket(ticket, uri, until)?;
-    assert!(matches!(
-        done(&mut c, op, wait).await?.view()?,
-        Response::Consumed { result: 0x100, .. }
-    ));
+    let consumed = done(&mut c, op, wait).await?;
     let old = c.store_attribute(key, attr, RelativeTime::FOREVER, until)?;
     loop {
         if matches!(
@@ -344,6 +359,20 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
     }
     assert!(c.epoch().is_none());
     let _closed = c.close();
+    let Response::Consumed {
+        result: 0x100,
+        attributes,
+        ..
+    } = consumed.view()?
+    else {
+        return Err(Fault::Malformed.into());
+    };
+    assert_eq!(attributes.len(), 1);
+    let attribute = attributes.iter().next().ok_or(Fault::Malformed)?;
+    assert!(
+        attribute.value.expose() == LARGE_VALUE.as_slice(),
+        "retained consumed attribute changed"
+    );
     let mut attrs = Iterator::new(
         &instance,
         source(),
@@ -352,30 +381,39 @@ async fn client_flow(path: PathBuf) -> Result<(), Failure> {
         until,
         limits,
     )?;
-    let mut next = false;
-    loop {
+    let mut ignored = None;
+    let mut item = None;
+    let retained = loop {
         match attrs.drive(wait).await? {
+            Progress::Ignored { request_id, .. } => {
+                assert!(ignored.replace(request_id).is_none());
+            }
             Progress::Item { reply, .. } => {
-                assert!(matches!(
-                    reply.view()?,
-                    Response::Attribute {
-                        attribute: Some(_),
-                        ..
-                    }
-                ));
+                assert!(item.replace(reply).is_none());
                 attrs.next(until)?;
-                next = true;
             }
             Progress::Completed(c) => {
-                assert!(next);
                 assert!(matches!(c.outcome, Outcome::Reply(_)));
                 assert!(attrs.epoch().is_none());
-                break;
+                break item.ok_or(Fault::Malformed)?;
             }
             Progress::WaitDeadline => return Err(Fault::Deadline.into()),
             _ => tokio::task::yield_now().await,
         }
-    }
+    };
+    let Response::Attribute {
+        rid,
+        attribute: Some(attribute),
+        ..
+    } = retained.view()?
+    else {
+        return Err(Fault::Malformed.into());
+    };
+    assert_eq!(ignored, Some(rid.wrapping_add(1)));
+    assert!(
+        attribute.value.expose() == LARGE_VALUE.as_slice(),
+        "retained iteration attribute changed"
+    );
     let mut creds = Iterator::new(
         &instance,
         source(),

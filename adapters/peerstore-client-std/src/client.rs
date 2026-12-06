@@ -139,7 +139,11 @@ impl<'a> Client<'a> {
     fn now(&self) -> Result<u64, ProtocolError> {
         Ok(self.clock.sample()?.now.as_micros())
     }
-    fn admit(&mut self, request: Request<'_>, expires: u64) -> Result<Operation<'a>, Error> {
+    fn admit(
+        &mut self,
+        request: Request<'_>,
+        expires: Option<u64>,
+    ) -> Result<Operation<'a>, Error> {
         if self.closed {
             return Err(ProtocolError::Closed.into());
         }
@@ -147,12 +151,12 @@ impl<'a> Client<'a> {
             return Err(ProtocolError::WouldBlock.into());
         }
         let now = self.sample()?;
-        if expires <= now
-            || expires == u64::MAX
-            || expires
-                .checked_add(self.limits.retirement_grace_micros)
-                .is_none_or(|hard| hard == u64::MAX)
-        {
+        if expires.is_some_and(|at| {
+            at <= now
+                || at
+                    .checked_add(self.limits.retirement_grace_micros)
+                    .is_none_or(|hard| hard == u64::MAX)
+        }) {
             return Err(ProtocolError::Deadline.into());
         }
         if self.operations.is_full() {
@@ -178,14 +182,14 @@ impl<'a> Client<'a> {
         self.refresh_alarm();
         Ok(operation)
     }
-    /// Admit a real official STORE. `expires` is a finite original absolute UTC
-    /// operation deadline, separate from the record's own cache expiry. Only a
+    /// Admit a real official STORE. The optional finite absolute UTC deadline
+    /// limits the operation, independently of the record's cache expiry. Only a
     /// matching actual STORE_RESULT produces Outcome::StoreResult; loss never replays it.
     pub fn store(
         &mut self,
         record: Record<'_>,
         options: u32,
-        expires: u64,
+        expires: impl Into<Option<u64>>,
     ) -> Result<Operation<'a>, Error> {
         if self.mode != Mode::Requests || record.subsystem.is_none() || record.key.is_none() {
             return Err(ProtocolError::InvalidInput.into());
@@ -197,12 +201,16 @@ impl<'a> Client<'a> {
                 reserved: 0,
                 record,
             }),
-            expires,
+            expires.into(),
         )
     }
     /// Start an original iterator with official implicit credit1. Subsystem is
     /// required; optional peer/key selectors and empty C strings retain their meaning.
-    pub fn iterate(&mut self, filter: Filter<'_>, expires: u64) -> Result<Operation<'a>, Error> {
+    pub fn iterate(
+        &mut self,
+        filter: Filter<'_>,
+        expires: impl Into<Option<u64>>,
+    ) -> Result<Operation<'a>, Error> {
         if self.mode != Mode::Requests || filter.subsystem.is_none() {
             return Err(ProtocolError::InvalidInput.into());
         }
@@ -212,7 +220,7 @@ impl<'a> Client<'a> {
                 filter,
                 reserved: 0,
             }),
-            expires,
+            expires.into(),
         )
     }
     /// Start this dedicated MQ's one monitor. Initial credit1 is restored only
@@ -222,7 +230,7 @@ impl<'a> Client<'a> {
         &mut self,
         filter: Filter<'_>,
         iterate_first: bool,
-        expires: u64,
+        expires: impl Into<Option<u64>>,
     ) -> Result<Operation<'a>, Error> {
         if self.mode != Mode::Monitor || filter.subsystem.is_none() || !self.operations.is_empty() {
             return Err(ProtocolError::InvalidInput.into());
@@ -233,7 +241,7 @@ impl<'a> Client<'a> {
                 filter,
                 iterate_first,
             }),
-            expires,
+            expires.into(),
         )
     }
     /// Actually active original physical MQ.
@@ -437,7 +445,7 @@ impl<'a> Client<'a> {
         let (slot, _) = self.locate(operation)?;
         let now = self.sample()?;
         let state = self.state(slot)?;
-        if state.live() && now >= state.deadline() {
+        if state.live() && state.deadline().is_some_and(|at| now >= at) {
             self.retire_operation(slot, Reason::Deadline, now)?;
             return Err(ProtocolError::Deadline.into());
         }

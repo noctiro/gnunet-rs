@@ -1,11 +1,18 @@
 //! Bounded typed search history. Loading facts does not authenticate results.
-use super::codec;
+use super::{association::Link, codec};
 pub use crate::search::observation::Observation;
-use crate::{durable::store::Store, search};
-use gnunet_crypto::gns::EdkeySecret;
-use gnunet_fs::{Uri, ublock::Kind};
+use crate::{
+    durable::store::Store,
+    keyword_list::{KeywordLabel, KeywordLimits, OwnedKeywords},
+    search,
+};
+use gnunet_crypto::{EddsaPublicKey, gns::EdkeySecret};
+use gnunet_fs::{Keywords, Namespace, Uri, ublock::Kind};
 use gnunet_types::AbsoluteTime;
-use std::fmt;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
 /// Strict private history refusal, independent of native storage certainty.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,7 +29,7 @@ pub enum ModelError {
     Binding,
     /// A lifecycle or historical-summary transition is not permitted.
     Transition,
-    /// The original official URI parser refused.
+    /// The filesystem protocol rejected the original query representation.
     Protocol(gnunet_types::Error),
 }
 impl fmt::Display for ModelError {
@@ -46,28 +53,129 @@ impl From<gnunet_types::Error> for ModelError {
 /// Immutable original search inputs and complete numeric policy.
 #[derive(Clone, Debug)]
 pub struct Manifest {
-    /// Exact originally selected KSK or SKS URI bytes.
-    pub query_uri: Vec<u8>,
+    pub(super) query: Query,
     /// Search/native/artifact policy. Codec omits deadline and decodes it as zero.
     pub options: search::Options,
     /// Maximum retained authenticated raw observations, separate from WAL limits.
     pub max_observations: usize,
 }
+#[derive(Clone, Debug)]
+pub(super) enum Query {
+    Keywords(OwnedKeywords),
+    Namespace { key: [u8; 32], identifier: Vec<u8> },
+}
+
+impl Query {
+    pub(super) fn keyword_limits(options: search::Options) -> KeywordLimits {
+        let mut uri = options.block.uri;
+        uri.max_input_bytes = uri.max_input_bytes.min(codec::MAX_QUERY_BYTES);
+        KeywordLimits::new(
+            uri,
+            options.block.max_label_bytes,
+            codec::MAX_KEYWORD_LIST_BYTES,
+        )
+    }
+
+    pub(super) fn identifier_limit(options: search::Options) -> usize {
+        options
+            .block
+            .uri
+            .max_identifier_bytes
+            .min(options.block.max_label_bytes)
+            .min(codec::MAX_QUERY_BYTES)
+    }
+
+    fn namespace(key: [u8; 32], identifier: &[u8]) -> Result<Uri<'_>, ModelError> {
+        Ok(Uri::Namespace(Namespace::new(
+            EddsaPublicKey::from_bytes(key),
+            identifier,
+        )?))
+    }
+}
+
 impl Manifest {
-    /// Reparse the original KSK/SKS under its retained artifact URI limits.
-    pub fn query(&self) -> Result<Uri<'_>, ModelError> {
-        match Uri::parse(&self.query_uri, self.options.block.uri)? {
-            uri @ (Uri::Keywords(_) | Uri::Namespace(_)) => Ok(uri),
-            _ => Err(ModelError::Format),
+    pub(super) fn new(
+        query: Uri<'_>,
+        options: search::Options,
+        max_observations: usize,
+    ) -> Result<Self, ModelError> {
+        let query = match query {
+            Uri::Keywords(terms) => Query::Keywords(OwnedKeywords::from_terms(
+                terms,
+                Query::keyword_limits(options),
+            )?),
+            Uri::Namespace(namespace) => {
+                let raw = namespace.identifier();
+                if raw.len() > Query::identifier_limit(options) {
+                    return Err(ModelError::Limit);
+                }
+                Query::Namespace {
+                    key: *namespace.key().as_bytes(),
+                    identifier: codec::copy(raw)?,
+                }
+            }
+            Uri::Content(_) | Uri::Location(_) => return Err(ModelError::Format),
+        };
+        let manifest = Self {
+            options,
+            max_observations,
+            query,
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Lend the authoritative root query with exact ordered labels and mandatory flags.
+    ///
+    /// # Errors
+    /// Returns a protocol or capacity error if the bounded query view cannot be built.
+    pub fn with_query<T>(&self, operation: impl FnOnce(Uri<'_>) -> T) -> Result<T, ModelError> {
+        match &self.query {
+            Query::Keywords(terms) => {
+                let mut keywords = Vec::new();
+                terms.fill(&mut keywords)?;
+                Ok(operation(Uri::Keywords(Keywords::new(&keywords)?)))
+            }
+            Query::Namespace { key, identifier } => {
+                Ok(operation(Query::namespace(*key, identifier)?))
+            }
         }
     }
+
+    /// Borrow the original keyword terms, including duplicates, in their original order.
+    pub fn keyword_labels(&self) -> Option<impl Iterator<Item = KeywordLabel<'_>> + Clone> {
+        match &self.query {
+            Query::Keywords(terms) => Some(terms.iter()),
+            Query::Namespace { .. } => None,
+        }
+    }
+
+    /// Render the optional official bookmark without using it to reconstruct the query.
+    ///
+    /// # Errors
+    /// Returns an encoding or capacity error. Literal keywords with no faithful URI
+    /// representation return `Ok(None)`.
+    pub fn canonical_uri(&self) -> Result<Option<Vec<u8>>, ModelError> {
+        match &self.query {
+            Query::Keywords(terms) => Ok(terms.uri_bytes()?),
+            Query::Namespace { key, identifier } => {
+                let uri = Query::namespace(*key, identifier)?;
+                let mut encoded = Vec::new();
+                let length = uri.encoded_len()?;
+                encoded
+                    .try_reserve_exact(length)
+                    .map_err(|_| ModelError::Limit)?;
+                encoded.resize(length, 0);
+                uri.encode(&mut encoded)?;
+                Ok(Some(encoded))
+            }
+        }
+    }
+
     /// Check immutable inputs without constructing runtime queries or opening sockets.
     pub fn validate(&self) -> Result<(), ModelError> {
-        if self.query_uri.len() > codec::MAX_URI_BYTES
-            || self.max_observations == 0
-            || self.options.limits.queries == 0
-            || self.options.limits.queries > 64
-            || self.options.limits.results == 0
+        let limits = search::ManagedLimits::new(self.options.limits).ok_or(ModelError::Limit)?;
+        if self.max_observations == 0
             || self.options.native.frame_bytes < gnunet_wire::official::fs::SEARCH_PREFIX
             || self.options.native.frame_bytes > u16::MAX as usize
             || self.options.native.io_slice_bytes == 0
@@ -75,7 +183,35 @@ impl Manifest {
             return Err(ModelError::Limit);
         }
         u64::try_from(self.max_observations).map_err(|_| ModelError::Limit)?;
-        let _query = self.query()?;
+        match &self.query {
+            Query::Keywords(terms) => {
+                terms.validate(Query::keyword_limits(self.options))?;
+                drop(
+                    search::terms::group(
+                        terms.iter().map(|word| (word.label, word.mandatory)),
+                        limits.get().queries,
+                        |a, b| a == b,
+                    )
+                    .map_err(|error| match error {
+                        gnunet_types::Error::Capacity => ModelError::Limit,
+                        other => other.into(),
+                    })?,
+                );
+            }
+            Query::Namespace { key, identifier } => {
+                if identifier.len() > Query::identifier_limit(self.options)
+                    || Query::namespace(*key, identifier)?.encoded_len()?
+                        > self
+                            .options
+                            .block
+                            .uri
+                            .max_input_bytes
+                            .min(codec::MAX_QUERY_BYTES)
+                {
+                    return Err(ModelError::Limit);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -96,6 +232,11 @@ pub enum Phase {
     Cancelled,
     /// A run failed; original observations remain for explicit recovery.
     Failed,
+}
+impl Phase {
+    pub(super) fn detaches_downloads(self) -> bool {
+        matches!(self, Self::CancelRequested | Self::Cancelled)
+    }
 }
 /// Last recorded runtime summary, never current authentication or availability.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -123,6 +264,10 @@ pub enum Event<'a> {
         /// Original runtime summary. It may lag later durable raw observations.
         counts: Counts,
     },
+    /// Attach one exact child journal to a verified result.
+    Link(Link),
+    /// Release a slot only if it still belongs to this child.
+    Unlink { result: [u8; 64], child: [u8; 32] },
 }
 /// Typed history with observation bodies borrowed later from the original Store.
 pub struct State {
@@ -134,6 +279,7 @@ pub struct State {
     pub observations: Vec<usize>,
     /// Last explicit historical summary, which may lag raw observation count.
     pub counts: Counts,
+    pub(super) associations: Associations,
     applied: u64,
     last_observed: Option<AbsoluteTime>,
     kind: Kind,
@@ -150,20 +296,20 @@ impl State {
         let Event::Manifest(manifest) = codec::decode_event(first.kind, first.bytes)? else {
             return Err(ModelError::Format.into());
         };
-        let (kind, namespace) = match manifest.query()? {
-            Uri::Namespace(value) => (Kind::Namespace, *value.key().as_bytes()),
-            Uri::Keywords(_) => {
+        let (kind, namespace) = match &manifest.query {
+            Query::Namespace { key, .. } => (Kind::Namespace, *key),
+            Query::Keywords(_) => {
                 let mut seed = [0; 32];
                 seed[0] = 1;
                 (Kind::Keyword, EdkeySecret::from_seed(seed).public_key())
             }
-            _ => return Err(ModelError::Format.into()),
         };
         let mut state = Self {
             manifest,
             phase: Phase::Ready,
             observations: Vec::new(),
             counts: Counts::default(),
+            associations: Associations::default(),
             applied: 1,
             last_observed: None,
             kind,
@@ -260,16 +406,53 @@ impl State {
                     _ => {}
                 }
             }
+            Event::Link(link) => {
+                self.check_link(&link.result, link.retained_bytes())?;
+                if self.associations.children.contains(&link.manifest.task_id) {
+                    return Err(ModelError::Binding);
+                }
+            }
+            Event::Unlink { result, child } => {
+                if self.phase.detaches_downloads()
+                    || self
+                        .associations
+                        .get(result)
+                        .map(|link| &link.manifest.task_id)
+                        != Some(child)
+                {
+                    return Err(ModelError::Transition);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn check_link(&self, result: &[u8; 64], bytes: usize) -> Result<(), ModelError> {
+        let limits = self.manifest.options.limits;
+        let links = &self.associations;
+        if self.phase.detaches_downloads() || links.by_result.contains_key(result) {
+            return Err(ModelError::Transition);
+        }
+        // A live offer can follow an observation beyond the last settled summary.
+        if links.by_result.len() >= limits.results.min(self.observations.len())
+            || links
+                .bytes
+                .checked_add(bytes)
+                .is_none_or(|n| n > limits.retained_bytes)
+        {
+            return Err(ModelError::Limit);
         }
         Ok(())
     }
     /// Preflight and reserve only the affected small index before WAL I/O.
     pub fn prepare(&mut self, event: &Event<'_>) -> Result<(), ModelError> {
         self.check(event)?;
-        if matches!(event, Event::Observation(_)) {
-            self.observations
+        match event {
+            Event::Observation(_) => self
+                .observations
                 .try_reserve(1)
-                .map_err(|_| ModelError::Limit)?;
+                .map_err(|_| ModelError::Limit)?,
+            Event::Link(_) => self.associations.reserve()?,
+            _ => {}
         }
         Ok(())
     }
@@ -289,6 +472,16 @@ impl State {
         }
         let event = codec::decode_event(kind, bytes)?;
         self.prepare(&event)?;
+        self.apply_prepared(sequence, index, event)
+    }
+
+    /// Apply the checked local event after the Store has committed it.
+    pub(super) fn apply_prepared(
+        &mut self,
+        sequence: u64,
+        index: usize,
+        event: Event<'_>,
+    ) -> Result<(), ModelError> {
         match event {
             Event::Manifest(_) => return Err(ModelError::Transition),
             Event::Observation(observation) => {
@@ -298,10 +491,47 @@ impl State {
             Event::Phase { phase, counts } => {
                 self.phase = phase;
                 self.counts = counts;
+                if phase == Phase::CancelRequested {
+                    self.associations = Associations::default();
+                }
             }
+            Event::Link(link) => self.associations.insert(link),
+            Event::Unlink { result, .. } => self.associations.remove(&result),
         }
         self.applied = sequence;
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Associations {
+    by_result: HashMap<[u8; 64], Link>,
+    children: HashSet<[u8; 32]>,
+    bytes: usize,
+}
+impl Associations {
+    pub(super) fn get(&self, result: &[u8; 64]) -> Option<&Link> {
+        self.by_result.get(result)
+    }
+
+    fn reserve(&mut self) -> Result<(), ModelError> {
+        self.by_result
+            .try_reserve(1)
+            .map_err(|_| ModelError::Limit)?;
+        self.children.try_reserve(1).map_err(|_| ModelError::Limit)
+    }
+
+    fn insert(&mut self, link: Link) {
+        self.bytes += link.retained_bytes();
+        self.children.insert(link.manifest.task_id);
+        self.by_result.insert(link.result, link);
+    }
+
+    fn remove(&mut self, result: &[u8; 64]) {
+        if let Some(link) = self.by_result.remove(result) {
+            self.bytes -= link.retained_bytes();
+            self.children.remove(&link.manifest.task_id);
+        }
     }
 }
 

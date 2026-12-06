@@ -16,10 +16,6 @@ use std::{
 };
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "An IO diagnostic without a raw errno retains its actual typed error text instead of failing or inventing an errno"
-)]
 fn typed_io_errors_remain_renderable_without_a_numeric_errno()
 -> Result<(), Box<dyn std::error::Error>> {
     use gnunet_config::diagnostic::{Argument, Level, Site};
@@ -67,10 +63,6 @@ fn typed_io_errors_remain_renderable_without_a_numeric_errno()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert source event count, order and original persistent callback identity"
-)]
 fn operation_local_config_logs_once_and_preserves_persistent_route_after_return()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut logger = Logger::new(b"owned", 7, true)?;
@@ -119,10 +111,6 @@ fn operation_local_config_logs_once_and_preserves_persistent_route_after_return(
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Internal static source cache must survive config operations and later logger setup"
-)]
 fn config_source_first_call_cache_and_skip_use_the_actual_shared_logger_owner()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut logger = Logger::new(b"owned", 7, true)?;
@@ -175,10 +163,6 @@ impl gnunet_program_host::locale::Translations for Rejected {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "A failed selected backend or output cannot masquerade as successful config/log composition"
-)]
 fn rejected_translation_is_not_english_success_and_untranslated_sites_stay_untranslated()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut logger = Logger::new(b"owned", 7, true)?;

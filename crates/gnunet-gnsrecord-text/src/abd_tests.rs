@@ -8,10 +8,6 @@ fn key(byte: u8) -> [u8; 36] {
     bytes
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent original signed-field/grammar assertions, not signature verification"
-)]
 fn delegate_preserves_original_case_unicode_subject_role_and_internal_bar() -> Result<(), Error> {
     let issuer = key(1);
     let subject = key(2);
@@ -61,10 +57,6 @@ fn delegate_preserves_original_case_unicode_subject_role_and_internal_bar() -> R
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Independent count/header/ABI/conjunction shape assertions, with no policy authorization"
-)]
 fn conjunction_uses_selected_header_and_exact_term_order_without_layout_guessing()
 -> Result<(), Error> {
     let a = key(3);

@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 sys.dont_write_bytecode=True
@@ -17,7 +16,10 @@ PIN='346358e26d4dcc2dc4f51bef5d52dca29c7d8165'
 BASE=Path(__file__).resolve().parents[1]
 TOOLS=BASE.parents[1]/"tools"
 sys.path.insert(0,str(TOOLS))
-from rust_toolchain import rust_channel
+from rust_build.lints import LINTS_SOURCE
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
+from rust_build.sources import package_sources
+from candidate import check_full_suite, all_features_manifest, dependency_contract, noalloc_graph, prepare_candidate
 PACKAGE=BASE
 TEST='hpke::tests::normal_c_public_contexts_and_rust_ciphertexts_accepted_by_c'
 
@@ -40,21 +42,6 @@ def flags(entry):
         if value in ('-c','-MD','-MMD') or value==entry['file'] or value.endswith('/crypto_hpke.c') or value.startswith('-O'):continue
         out.append(value)
     return args[0],out
-
-def noalloc(metadata,manifest):
-    packages={p['id']:p for p in metadata['packages']};nodes={n['id']:n for n in metadata['resolve']['nodes']};root=next(p['id'] for p in metadata['packages'] if Path(p['manifest_path']).resolve()==manifest)
-    pending=[root];observed={}
-    while pending:
-        ident=pending.pop()
-        if ident in observed:continue
-        package=packages[ident];features=nodes[ident]['features']
-        if {'alloc','std'}&set(features):raise ValueError('normal dependency graph enabled allocation/std: '+package['name'])
-        observed[ident]={'name':package['name'],'features':features}
-        for dep in nodes[ident]['deps']:
-            if not any(item['kind'] is None for item in dep['dep_kinds']):continue
-            if any('proc-macro' in target['kind'] for target in packages[dep['pkg']]['targets']):continue
-            pending.append(dep['pkg'])
-    return observed
 
 def context_ui(args,repo,env,out,ownership):
     spec=importlib.util.spec_from_file_location('hpke_ownership_helpers',BASE/'tools/ownership.py');module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
@@ -132,23 +119,20 @@ def run(args,out):
     dump(out/'inventory-review.json',inventory_result)
     def discover_paths():
         cpaths=[source/line for line in subprocess.check_output(['git','ls-files'],cwd=source,text=True).splitlines() if (source/line).is_file()]
-        paths=files(PACKAGE)+files(BASE/'reference')+files(BASE/'tools')+cpaths+list(linked)+[TOOLS/'rust_toolchain.py',repo/'rust-toolchain.toml',declarations_path,helper,ref,build/'gnunet_private_config.h',build/'src/include/gnunet_config.h',build/'compile_commands.json',repo/'Cargo.toml',repo/'Cargo.lock',repo/'rust-toolchain.toml']
+        paths=files(PACKAGE)+files(BASE/'reference')+files(BASE/'tools')+cpaths+list(linked)+[LINTS_SOURCE,TOOLCHAIN_SOURCE,repo/'rust-toolchain.toml',declarations_path,helper,ref,build/'gnunet_private_config.h',build/'src/include/gnunet_config.h',build/'compile_commands.json',repo/'Cargo.toml',repo/'Cargo.lock',repo/'rust-toolchain.toml']
         paths += [Path(item['path']) for item in receipt['libraries']]
-        for name in ('gnunet-types','gnunet-wire','gnunet-crypto'):paths+=files(repo/'crates'/name)
+        paths+=package_sources(repo,cargo,'gnunet-session-crypto','gnunet-wire')
         paths += [BASE/name for name in ('hpke-inventory.json','HPKE.md','HPKE_API.md','README.md') if (BASE/name).is_file()]
         return paths
     paths=discover_paths()
     before=snapshot(paths);dump(out/'inputs-before.json',before)
-    rust=out/'rust';rust.mkdir()
-    for directory in ('src','tests','examples'):shutil.copytree(PACKAGE/directory,rust/directory)
-    (rust/'Cargo.toml').write_text((PACKAGE/'Cargo.toml.in').read_text().replace('@REPOSITORY@',str(repo)));shutil.copy2(repo/'Cargo.lock',rust/'Cargo.lock')
-    metadata=json.loads(command(cargo+['metadata','--manifest-path',rust/'Cargo.toml','--offline','--format-version','1'],repo,env,out,'metadata'))
-    dump(out/'normal-noalloc-graph.json',noalloc(metadata,(rust/'Cargo.toml').resolve()))
-    baseline=json.loads(command(cargo+['metadata','--manifest-path',repo/'crates/gnunet-session-crypto/Cargo.toml','--offline','--locked','--format-version','1','--no-deps'],repo,env,out,'baseline-metadata'))
-    def contract(meta,manifest):
-        package=next(p for p in meta['packages'] if Path(p['manifest_path']).resolve()==manifest)
-        return package['features'],sorted(package['dependencies'],key=lambda d:json.dumps(d,sort_keys=True))
-    if contract(metadata,(rust/'Cargo.toml').resolve())!=contract(baseline,(repo/'crates/gnunet-session-crypto/Cargo.toml').resolve()):raise ValueError('new candidate dependencies/features differ from baseline')
+    rust=out/'rust'
+    prepare_candidate(PACKAGE,repo,rust)
+    metadata=json.loads(command(cargo+['metadata',*all_features_manifest(rust/'Cargo.toml'),'--offline','--format-version','1'],repo,env,out,'metadata'))
+    dump(out/'normal-noalloc-graph.json',noalloc_graph(metadata,(rust/'Cargo.toml').resolve()))
+    baseline_meta=json.loads(command(cargo+['metadata','--manifest-path',repo/'crates/gnunet-session-crypto/Cargo.toml','--offline','--locked','--format-version','1','--no-deps'],repo,env,out,'baseline-metadata'))
+    if dependency_contract(metadata,rust/'Cargo.toml')!=dependency_contract(baseline_meta,repo/'crates/gnunet-session-crypto/Cargo.toml'):
+        raise ValueError('standalone template differs from production dependency/feature contract')
     def registry(lock):
         result={}
         for block in lock.read_text().split('[[package]]')[1:]:
@@ -161,13 +145,11 @@ def run(args,out):
     dump(out/'registry-contract.json',{'new_registry_packages':0,'candidate_registry_package_count':len(candidate_registry)})
     generated_before=snapshot(files(rust));dump(out/'generated-before.json',generated_before)
     command(cargo+['fmt','--manifest-path',rust/'Cargo.toml','--all','--','--check'],repo,env,out,'fmt')
-    tested=command(cargo+['test','--manifest-path',rust/'Cargo.toml','--offline','--locked'],repo,env,out,'unit-doc')
-    if 'test result: ok. 24 passed; 0 failed; 3 ignored;' not in tested or 'test result: ok. 7 passed; 0 failed; 0 ignored;' not in tested:raise ValueError('actual unit/public API test counts differ')
-    names=re.findall(r'#\[test\]\s*fn\s+(\w+)',(PACKAGE/'src/hpke/tests.rs').read_text())
-    if len(names)!=8 or any('test hpke::tests::'+name+' ... ok' not in tested for name in names):raise ValueError('new context test omitted')
-    command(cargo+['clippy','--manifest-path',rust/'Cargo.toml','--all-targets','--offline','--locked'],repo,env,out,'clippy')
-    command(cargo+['doc','--manifest-path',rust/'Cargo.toml','--no-deps','--offline','--locked'],repo,env,out,'doc')
-    command(cargo+['check','--manifest-path',rust/'Cargo.toml','--lib','--target','thumbv6m-none-eabi','--offline','--locked'],repo,env,out,'embedded-thumbv6m')
+    tested=command(cargo+['test',*all_features_manifest(rust/'Cargo.toml'),'--offline','--locked'],repo,env,out,'unit-doc')
+    test_scope=check_full_suite(tested,PACKAGE)
+    command(cargo+['clippy',*all_features_manifest(rust/'Cargo.toml'),'--all-targets','--offline','--locked'],repo,env,out,'clippy')
+    command(cargo+['doc',*all_features_manifest(rust/'Cargo.toml'),'--no-deps','--offline','--locked'],repo,env,out,'doc')
+    command(cargo+['check',*all_features_manifest(rust/'Cargo.toml'),'--lib','--target','thumbv6m-none-eabi','--offline','--locked'],repo,env,out,'embedded-thumbv6m')
     command([sys.executable,BASE/'tools/ownership.py','--manifest',rust/'Cargo.toml','--target-dir',out/'ownership-target','--output',out/'ownership','--toolchain',args.toolchain],repo,env,out,'ownership-run')
     ownership=json.loads((out/'ownership/result.json').read_text());ui=out/'context-ui';ui.mkdir();context_ui(args,repo,env,ui,ownership)
     entries=json.loads((build/'compile_commands.json').read_text());entry=next(row for row in entries if row['file'].endswith('/crypto_hpke.c'));cc,options=flags(entry)
@@ -180,7 +162,7 @@ def run(args,out):
         casepath=dest/'cases.txt';casepath.write_text('\n'.join(rows)+'\n');normal=command([binary],build,env,dest,'normal',casepath.read_text())
         if len(normal.splitlines())!=len(rows):raise ValueError('C result row count differs')
         renv=env.copy();renv.update({'GNUNET_HPKE_CASES':str(casepath),'GNUNET_HPKE_RESULTS':str(dest/'normal.stdout'),'GNUNET_HPKE_ACCEPT':str(dest/'rust-accept.txt')})
-        tested=command(cargo+['test','--manifest-path',rust/'Cargo.toml','--offline','--locked',TEST,'--','--ignored','--nocapture'],repo,renv,dest,'rust-compare')
+        tested=command(cargo+['test',*all_features_manifest(rust/'Cargo.toml'),'--offline','--locked',TEST,'--','--ignored','--nocapture'],repo,renv,dest,'rust-compare')
         if 'test '+TEST+' ... ok' not in tested or 'test result: ok. 1 passed; 0 failed; 0 ignored;' not in tested:raise ValueError('actual normal-C Rust comparator did not run')
         accepted=command([binary],build,env,dest,'c-accept-rust',(dest/'rust-accept.txt').read_text())
         if accepted!=(dest/'rust-accept.expected').read_text() or not accepted.splitlines():raise ValueError('C did not accept actual Rust ciphertexts')
@@ -193,7 +175,7 @@ def run(args,out):
             index=next(i for i,line in enumerate(altered) if line.startswith('ROUND 1 ')) if name=='ciphertext' else next(i for i,line in enumerate(altered) if line.startswith('SETUP 1 1 '))
             parts=altered[index].split();slot=5 if name=='ciphertext' else column;value=parts[slot];parts[slot]=('0' if value[0]!='0' else '1')+value[1:];altered[index]=' '.join(parts)
         casepath=control/(name+'.cases');expected=control/(name+'.results');casepath.write_text(source_rows);expected.write_text('\n'.join(altered)+'\n');cenv=env.copy();cenv.update({'GNUNET_HPKE_CASES':str(casepath),'GNUNET_HPKE_RESULTS':str(expected),'GNUNET_HPKE_ACCEPT':str(control/(name+'.accept'))})
-        failed=command(cargo+['test','--manifest-path',rust/'Cargo.toml','--offline','--locked',TEST,'--','--ignored'],repo,cenv,control,name,expected=101)
+        failed=command(cargo+['test',*all_features_manifest(rust/'Cargo.toml'),'--offline','--locked',TEST,'--','--ignored'],repo,cenv,control,name,expected=101)
         if 'test '+TEST+' ... FAILED' not in failed or 'test result: FAILED. 0 passed; 1 failed;' not in failed:raise ValueError('negative control failed for an unrelated reason')
         controls.append({'name':name,'actual_comparator_rejected':True,'exit_code':101})
     after=snapshot(discover_paths())
@@ -203,7 +185,7 @@ def run(args,out):
         if sha(Path(item['path']))!=item['sha256']:raise ValueError('normal library changed')
     dump(out/'inputs-after.json',after);generated_after=snapshot(files(rust));dump(out/'generated-after.json',generated_after)
     if generated_before!=generated_after:raise ValueError('generated candidate source changed')
-    result={'status':'passed','revision':PIN,'scope':'normal unchanged public HPKE contexts; X25519 0x0020 Base/PSK; no handshake/network/daemon claim','inputs_unchanged':True,'generated_inputs_unchanged':True,'profiles':profiles,'unit_tests':{'existing':10,'new_context':8,'additional_gcm':6,'independent_public_api':7,'compile_fail_docs':2,'default_ignored_external_oracles':3},'ownership':{'existing_secret_owner_cases':14,'existing_secret_owner_types':7,'context_and_lifetime_cases':4,'positive_controls':2},'normal_no_std_no_alloc_graph':True,'new_registry_dependencies':0,'negative_controls':controls,'production_c_ffi':False,'inventory':inventory_result,'pending':['Elligator0x0022','AUTH/AuthPSK are declared but not implemented upstream','no upstream public Export function (only stored exporter_secret field)','other HPKE AEAD/KDF suites not present in pinned API'],'differences':['safe short one-shot rejection before C unsigned-underflow path','safe failure erasure; no comparison of C failed outputs as valid bytes','monotonic opaque context has no C-struct clone/rollback/key dump','OneshotLengths explicitly returns total_written and actual C ciphertext-only reported length'],'normal_libraries':snapshot(linked)}
+    result={'status':'passed','revision':PIN,'scope':'normal unchanged public HPKE contexts; X25519 0x0020 Base/PSK; no handshake/network/daemon claim','inputs_unchanged':True,'generated_inputs_unchanged':True,'profiles':profiles,'unit_tests':test_scope,'ownership':{'existing_secret_owner_cases':14,'existing_secret_owner_types':7,'context_and_lifetime_cases':4,'positive_controls':2},'normal_no_std_no_alloc_graph':True,'new_registry_dependencies':0,'negative_controls':controls,'production_c_ffi':False,'inventory':inventory_result,'differences':['safe short one-shot rejection before C unsigned-underflow path','safe failure erasure; no comparison of C failed outputs as valid bytes','monotonic opaque context has no C-struct clone/rollback/key dump','OneshotLengths explicitly returns total_written and actual C ciphertext-only reported length'],'normal_libraries':snapshot(linked)}
     dump(out/'result.json',result);return result
 
 def main():

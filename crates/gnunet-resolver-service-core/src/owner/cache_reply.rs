@@ -1,21 +1,21 @@
 //! Publish complete cache responses and keep their payloads pinned until release.
 
 use super::{
-    ClientId, State, StoredEffect, StoredPayload,
+    ReplyTo, State, StoredEffect, StoredPayload,
     queue::{EffectBatch, Effects},
 };
 use crate::{
-    cache::{Hit, NameRef, ReadyLookup, RecordMeta},
+    cache::{Hit, NameRef, ReadyLookup, Recency, RecordMeta},
     pool::{BlobId, BytePool},
 };
-use gnunet_client::resolver::WireId;
+use gnunet_client::resolver::RESPONSE_LEN;
 use gnunet_dns::{AbsoluteTime, Type};
 use gnunet_types::Error;
 use gnunet_wire::official::{MessageHeader, message_type};
 
 pub(super) enum CachedRequest {
     Answered,
-    Miss,
+    Miss(Recency),
     Deferred,
 }
 
@@ -30,7 +30,7 @@ fn row_payload(row: RecordMeta, pool: &BytePool<'_>) -> Result<(StoredPayload, B
     let size = pool
         .get(id)?
         .len()
-        .checked_add(8 + suffix)
+        .checked_add(RESPONSE_LEN + suffix)
         .ok_or(Error::Overflow)?;
     MessageHeader::from_total_size(message_type::RESOLVER_RESPONSE, size)?;
     Ok((payload, id))
@@ -38,25 +38,19 @@ fn row_payload(row: RecordMeta, pool: &BytePool<'_>) -> Result<(StoredPayload, B
 
 pub(super) struct Replies<'a, 'storage> {
     batch: EffectBatch<'a, 'storage>,
-    client: ClientId,
-    wire: WireId,
+    reply: ReplyTo,
 }
 
 impl<'a, 'storage> Replies<'a, 'storage> {
-    pub(super) fn new(effects: &'a mut Effects<'storage>, client: ClientId, wire: WireId) -> Self {
+    pub(super) fn new(effects: &'a mut Effects<'storage>, reply: ReplyTo) -> Self {
         Self {
             batch: effects.batch(),
-            client,
-            wire,
+            reply,
         }
     }
 
     fn push(&mut self, payload: StoredPayload) -> Result<(), Error> {
-        self.batch.push(StoredEffect::Output {
-            client: self.client,
-            wire: self.wire,
-            payload,
-        })
+        self.batch.push(self.reply.effect(payload))
     }
 
     pub(super) fn row(&mut self, row: RecordMeta, pool: &BytePool<'_>) -> Result<(), Error> {
@@ -84,22 +78,13 @@ impl<'a, 'storage> Replies<'a, 'storage> {
 
 struct OutputQueue<'a, 'storage> {
     effects: &'a mut Effects<'storage>,
-    client: ClientId,
-    wire: WireId,
+    reply: ReplyTo,
 }
 
 impl OutputQueue<'_, '_> {
-    fn effect(&self, payload: StoredPayload) -> StoredEffect {
-        StoredEffect::Output {
-            client: self.client,
-            wire: self.wire,
-            payload,
-        }
-    }
-
     fn row(&mut self, row: RecordMeta, pool: &mut BytePool<'_>) -> Result<(), Error> {
         let (payload, id) = row_payload(row, pool)?;
-        let effect = self.effect(payload);
+        let effect = self.reply.effect(payload);
         let slot = self.effects.reserve()?;
         pool.retain(id)?;
         slot.publish(effect);
@@ -107,7 +92,7 @@ impl OutputQueue<'_, '_> {
     }
 
     fn end(&mut self) -> Result<(), Error> {
-        let effect = self.effect(StoredPayload::End);
+        let effect = self.reply.effect(StoredPayload::End);
         self.effects.push(effect)
     }
 
@@ -129,16 +114,14 @@ impl OutputQueue<'_, '_> {
 impl State<'_> {
     pub(super) fn cached(
         &mut self,
-        client: ClientId,
-        wire: WireId,
+        reply: ReplyTo,
         name: NameRef<'_>,
         desired: u16,
         utc: AbsoluteTime,
     ) -> Result<Hit, Error> {
         let mut out = OutputQueue {
             effects: &mut self.effects,
-            client,
-            wire,
+            reply,
         };
         let hit = self
             .cache
@@ -151,17 +134,16 @@ impl State<'_> {
 
     pub(super) fn try_cached_request(
         &mut self,
-        client: ClientId,
-        wire: WireId,
+        reply: ReplyTo,
         name: NameRef<'_>,
         desired: u16,
         utc: AbsoluteTime,
+        prior: Recency,
     ) -> Result<CachedRequest, Error> {
         let start = self.effects.len();
         let mut out = OutputQueue {
             effects: &mut self.effects,
-            client,
-            wire,
+            reply,
         };
         let result = (|| {
             let lookup = self
@@ -170,10 +152,10 @@ impl State<'_> {
             Ok(match lookup {
                 ReadyLookup::Rows(recency) => {
                     out.end()?;
-                    self.cache.commit_lookup(recency)?;
+                    self.cache.commit_lookup([prior, recency])?;
                     CachedRequest::Answered
                 }
-                ReadyLookup::Miss => CachedRequest::Miss,
+                ReadyLookup::Miss(recency) => CachedRequest::Miss(recency),
                 ReadyLookup::Deferred => CachedRequest::Deferred,
             })
         })();

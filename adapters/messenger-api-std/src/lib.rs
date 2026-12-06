@@ -7,7 +7,8 @@ pub use domain::{
 };
 pub use gnunet_client_host::EndpointSource;
 pub use gnunet_gnsrecord_text as record_text;
-pub use gnunet_messenger_client_host as native;
+/// Low-level Messenger IPC client and its operation types.
+pub use gnunet_messenger_client_host as ipc;
 pub use gnunet_messenger_core as domain;
 mod api;
 mod clock;

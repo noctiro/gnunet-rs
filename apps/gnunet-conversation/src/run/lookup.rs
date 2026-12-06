@@ -2,17 +2,17 @@ use super::{
     Bounds, Control, Failure, Shared,
     state::{Event, Next, State},
 };
+use gnunet_gns_api_host::lookup;
 use gnunet_gns_client_host as gns;
-use gnunet_gns_host::tld;
 use gnunet_identity_client_host as identity;
 use std::task::Poll;
 
 struct Original<'g, 'id> {
-    query: tld::Lookup<'g, 'id>,
+    query: lookup::Lookup<'g, 'id>,
     facts: Shared,
 }
 impl Original<'_, '_> {
-    fn retain(&self, report: tld::Report<'_, '_>) {
+    fn retain(&self, report: lookup::Report<'_, '_>) {
         let mut facts = self.facts.borrow_mut();
         facts.gns_attempts = facts.gns_attempts.saturating_add(1);
         facts.gns_last = Some(report.into_diagnostics());
@@ -39,22 +39,17 @@ pub(super) async fn call(
 ) -> Result<bool, Failure> {
     let mut gns_instance = gns::Instance::new();
     let identity_instance = identity::Instance::new();
-    let query = tld::Lookup::new(
+    let query = lookup::Lookup::new(
         &mut gns_instance,
         &identity_instance,
-        tld::Sources {
+        lookup::Sources {
             gns: state.selectors.gns.duplicate()?,
             identity: state.selectors.identity.duplicate()?,
         },
         &state.config,
-        tld::Request {
-            name,
-            record_type: gns::RecordType::PHONE,
-            options: gns::LocalOptions::DEFAULT,
-            recursion_depth: 128,
-        },
-        tld::Bounds::bounded(bounds.expires(), bounds.hard()),
-        tld::Limits::default(),
+        lookup::Request::new(name, gns::RecordType::PHONE, gns::LocalOptions::DEFAULT),
+        lookup::Bounds::Bounded(bounds),
+        lookup::Limits::default(),
     )?;
     let mut owner = Original {
         query,
@@ -116,18 +111,18 @@ pub(super) async fn call(
                 },
                 Tick::Query=>{
                     match observed.take().ok_or("original GNS scheduling tag lost its owned callback")? {
-                        tld::Progress::Finished(outcome)=>{
+                        lookup::Progress::Finished(outcome)=>{
                             match outcome {
-                                tld::Outcome::NotGns{report}=>{
+                                lookup::Outcome::NotGns{report}=>{
                                     owner.retain(report);
                                     state.notice(b"Actual configured/ego full-name route was not GNS: ",name)?;
                                     return Ok(false);
                                 },
-                                tld::Outcome::Answer{answer,report}=>{
+                                lookup::Outcome::Answer{answer,report}=>{
                                     owner.retain(report);
                                     bounds.check(control.clock.as_ref())?;
                                     let now=control.clock.sample()?.now.as_micros();
-                                    let records=answer.result()?.records();
+                                    let records=answer.records();
                                     let mut selected=None;
                                     for record in records.iter() {
                                         let record=record?;
@@ -140,7 +135,7 @@ pub(super) async fn call(
                                 },
                             }
                         },
-                        tld::Progress::Closed=>return Err("original GNS owner closed without its actual terminal result".into()),
+                        lookup::Progress::Closed=>return Err("original GNS owner closed without its actual terminal result".into()),
                         _=>{},
                     }
                 },

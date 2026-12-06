@@ -1,17 +1,17 @@
 //! Bounded configured PEM/DER pair ownership.
-//! Missing pairs are generated with the existing Rust TLS backend, never a C
-//! subprocess. Partial pairs are refused rather than overwriting an existing key.
+//! HTTP/3 recovers a missing credential with the shared HTTPS PEM publisher.
+//! Raw QUIC accepts an existing pair or creates a new pair when both are absent.
 use super::{Failure, Pair};
-use crate::{credentials::Tls, tls::Profile};
+use crate::{Profile, credentials::Tls};
+use gnunet_certificate_host::{initialize_quic_credentials, recover_transport_credentials};
 use gnunet_native::{
     DirectorySync,
-    filesystem::{Directory, FileIdentity, validate_private_file},
+    filesystem::{Directory, validate_private_file},
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
-    ffi::OsString,
-    fs::{self, File},
-    io::{self, Read, Write},
+    fs,
+    io::{self, Read},
     path::Path,
     sync::Arc,
 };
@@ -35,28 +35,70 @@ fn present(path: &Path) -> io::Result<bool> {
         Err(e) => Err(e),
     }
 }
-fn read(path: &Path, limit: usize, private: bool) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let directory = Directory::open(parent(path))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| invalid("credential path requires a file name"))?;
-    let file = directory.open_file(name)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > u64::try_from(limit)? {
-        return Err(invalid("credential exceeds its regular-file byte bound"));
-    }
-    if private {
-        validate_private_file(&file)?;
-    }
-    let maximum = limit.checked_add(1).ok_or("credential size overflow")?;
-    let mut body = Zeroizing::new(Vec::new());
-    body.try_reserve_exact(maximum)?;
-    file.take(u64::try_from(maximum)?).read_to_end(&mut body)?;
-    if body.len() > limit || body.is_empty() {
-        return Err(invalid("credential is empty or exceeds byte bound"));
-    }
-    Ok(body)
+struct CredentialFile {
+    _directory: Directory,
+    file: fs::File,
+    observed: usize,
+    // One byte past the credential limit detects growth after opening.
+    maximum: usize,
 }
+
+impl CredentialFile {
+    fn open(path: &Path, limit: usize) -> Result<Self, Failure> {
+        let directory = Directory::open(parent(path))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("credential path requires a file name"))?;
+        let file = directory.open_file(name)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > u64::try_from(limit)? {
+            return Err(invalid("credential exceeds its regular-file byte bound"));
+        }
+        Ok(Self {
+            _directory: directory,
+            file,
+            observed: usize::try_from(metadata.len())?,
+            maximum: limit.checked_add(1).ok_or("credential size overflow")?,
+        })
+    }
+
+    fn read(mut self) -> Result<Zeroizing<Vec<u8>>, Failure> {
+        let mut target = self.observed + 1;
+        let mut body = Zeroizing::new(Vec::new());
+        let mut used = 0;
+        while used < self.maximum {
+            if used == body.len() {
+                // A file can grow after metadata is read. Allocate separately
+                // so the previous bytes are wiped before their allocation is
+                // freed, including for PEM files that contain both credentials.
+                let mut next = Zeroizing::new(Vec::new());
+                next.try_reserve_exact(target)?;
+                next.extend_from_slice(&body);
+                next.resize(target, 0);
+                body = next;
+                target = target.saturating_mul(2).min(self.maximum);
+            }
+            match self.file.read(&mut body[used..]) {
+                Ok(0) => break,
+                Ok(read) => used += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if used == 0 || used == self.maximum {
+            return Err(invalid("credential is empty or exceeds byte bound"));
+        }
+        body.truncate(used);
+        Ok(body)
+    }
+}
+
+fn read_key(path: &Path) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    let input = CredentialFile::open(path, KEY_BYTES)?;
+    validate_private_file(&input.file)?;
+    input.read()
+}
+
 fn pem(bytes: &[u8]) -> bool {
     bytes
         .windows(b"-----BEGIN ".len())
@@ -67,15 +109,15 @@ fn install(
     certificates: Vec<CertificateDer<'static>>,
     key: Zeroizing<PrivateKeyDer<'static>>,
 ) -> Result<Tls, Failure> {
-    let provider = gnunet_tls_crypto_host::provider();
-    let client = crate::tls::client(Arc::clone(&provider), profile)?;
+    let provider = gnunet_rustls_provider::provider();
+    let client = crate::tls::client(Arc::clone(&provider))?;
     // Rustls consumes the original owned installation input and performs actual
     // key/certificate consistency checking. The retained parser copy is zeroized.
-    let server = crate::tls::server(provider, certificates, key.clone_key(), profile)?;
+    let server = crate::tls::server(provider, certificates, key.clone_key())?;
     Ok(Tls::from_configs(client, server, profile)?)
 }
-fn load(profile: Profile, pair: &Pair) -> Result<Tls, Failure> {
-    let key_body = read(&pair.key, KEY_BYTES, true)?;
+fn load_key(path: &Path) -> Result<Zeroizing<PrivateKeyDer<'static>>, Failure> {
+    let key_body = read_key(path)?;
     let key = if pem(&key_body) {
         PrivateKeyDer::from_pem_slice(&key_body)
             .map_err(|_| invalid("invalid PEM private TLS key"))?
@@ -86,8 +128,12 @@ fn load(profile: Profile, pair: &Pair) -> Result<Tls, Failure> {
             .map_err(|_| invalid("invalid DER private TLS key"))?
             .clone_key()
     };
-    let key = Zeroizing::new(key);
-    let certificate_body = read(&pair.certificate, CERT_BYTES, false)?;
+    Ok(Zeroizing::new(key))
+}
+
+fn load(profile: Profile, pair: &Pair) -> Result<Tls, Failure> {
+    let key = load_key(&pair.key)?;
+    let mut certificate_body = CredentialFile::open(&pair.certificate, CERT_BYTES)?.read()?;
     let mut certificates = Vec::new();
     certificates.try_reserve_exact(CHAIN)?;
     if pem(&certificate_body) {
@@ -98,79 +144,13 @@ fn load(profile: Profile, pair: &Pair) -> Result<Tls, Failure> {
             certificates.push(c.map_err(|_| invalid("invalid PEM TLS certificate"))?);
         }
     } else {
-        certificates.push(CertificateDer::from(certificate_body.to_vec()))
+        // Transfer the DER body directly to the TLS provider.
+        certificates.push(CertificateDer::from(std::mem::take(&mut *certificate_body)));
     }
     if certificates.is_empty() {
         return Err(invalid("empty certificate chain"));
     }
     install(profile, certificates, key)
-}
-// The original parent and file authorize cleanup; a replacement path does not.
-struct NewFile {
-    directory: Directory,
-    name: OsString,
-    file: File,
-    keep: bool,
-}
-impl NewFile {
-    fn validate_selection(&self, path: &Path) -> io::Result<()> {
-        let current = Directory::open(parent(path))?;
-        if FileIdentity::of(current.as_file())? != FileIdentity::of(self.directory.as_file())?
-            || !self.directory.same_file(&self.name, &self.file)?
-        {
-            return Err(io::Error::other("configured credential namespace changed"));
-        }
-        Ok(())
-    }
-    fn create(path: &Path) -> Result<Self, Failure> {
-        let directory = Directory::open(parent(path))?;
-        directory.validate_namespace()?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| invalid("credential path requires a file name"))?
-            .to_os_string();
-        let file = directory.create_private_file(&name)?;
-        Ok(Self {
-            directory,
-            name,
-            file,
-            keep: false,
-        })
-    }
-    fn remove(&mut self) -> io::Result<()> {
-        if self.keep {
-            return Ok(());
-        }
-        // Do not retry an uncertain original unlink from Drop.
-        self.keep = true;
-        self.directory.remove_file(&self.name, &self.file)
-    }
-}
-impl Drop for NewFile {
-    fn drop(&mut self) {
-        match self.remove() {
-            Ok(()) | Err(_) => {}
-        }
-    }
-}
-#[derive(Debug)]
-struct CreationFailure {
-    original: Failure,
-    cleanup: [Option<io::Error>; 2],
-}
-impl std::fmt::Display for CreationFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "TLS pair creation failed: {}; independent cleanup: {:?}",
-            self.original, self.cleanup
-        )
-    }
-}
-impl std::error::Error for CreationFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.original.as_ref())
-    }
 }
 fn parent(path: &Path) -> &Path {
     path.parent()
@@ -181,61 +161,13 @@ pub(crate) struct Prepared {
     pub tls: Tls,
     pub directory_sync: [Option<DirectorySync>; 2],
 }
-fn create(profile: Profile, pair: &Pair) -> Result<Prepared, Failure> {
-    let key = gnunet_tls_crypto_host::certificate::P256Key::generate()?;
-    let certificate = key.self_signed(vec!["localhost".to_string()])?;
-    let secret = key.pkcs8()?;
-    let serialized = secret.as_bytes();
-    if serialized.len() > KEY_BYTES || certificate.der().as_ref().len() > CERT_BYTES {
-        return Err(invalid("generated credential exceeds byte bound"));
-    }
-    // Check the certificate/key match before creating files. PKCS#8 is only
-    // needed for persistence and reload through the bounded credential reader.
-    let tls = Tls::from_generated(profile, certificate.der().clone(), key)?;
-    gnunet_service_runtime::private_parents(&pair.key)?;
-    gnunet_service_runtime::private_parents(&pair.certificate)?;
-    let mut key_file = NewFile::create(&pair.key)?;
-    let mut cert_file = match NewFile::create(&pair.certificate) {
-        Ok(f) => f,
-        Err(original) => {
-            let cleanup = key_file.remove().err();
-            return Err(Box::new(CreationFailure {
-                original,
-                cleanup: [cleanup, None],
-            }));
-        }
-    };
-    let written = (|| -> Result<[Option<DirectorySync>; 2], Failure> {
-        key_file.file.write_all(serialized)?;
-        cert_file.file.write_all(certificate.der().as_ref())?;
-        key_file.file.sync_all()?;
-        cert_file.file.sync_all()?;
-        let key = key_file.directory.sync()?;
-        let certificate = if parent(&pair.key) != parent(&pair.certificate) {
-            Some(cert_file.directory.sync()?)
-        } else {
-            None
-        };
-        key_file.validate_selection(&pair.key)?;
-        cert_file.validate_selection(&pair.certificate)?;
-        Ok([Some(key), certificate])
-    })();
-    let directory_sync = match written {
-        Ok(receipts) => receipts,
-        Err(original) => {
-            return Err(Box::new(CreationFailure {
-                original,
-                cleanup: [key_file.remove().err(), cert_file.remove().err()],
-            }));
-        }
-    };
-    key_file.keep = true;
-    cert_file.keep = true;
+fn load_prepared(profile: Profile, pair: &Pair) -> Result<Prepared, Failure> {
     Ok(Prepared {
-        tls,
-        directory_sync,
+        tls: load(profile, pair)?,
+        directory_sync: [None, None],
     })
 }
+
 pub(super) fn prepare(profile: Profile, pair: Option<&Pair>) -> Result<Prepared, Failure> {
     let Some(pair) = pair else {
         return Ok(Prepared {
@@ -243,14 +175,19 @@ pub(super) fn prepare(profile: Profile, pair: Option<&Pair>) -> Result<Prepared,
             directory_sync: [None, None],
         });
     };
-    match (present(&pair.key)?, present(&pair.certificate)?) {
-        (true, true) => load(profile, pair).map(|tls| Prepared {
-            tls,
-            directory_sync: [None, None],
-        }),
-        (false, false) => create(profile, pair),
-        _ => Err(invalid(
-            "partial configured TLS pair; existing credential left untouched",
-        )),
+    if (present(&pair.key)?, present(&pair.certificate)?) == (true, true) {
+        return load_prepared(profile, pair);
     }
+    let generated = match profile {
+        Profile::Raw => initialize_quic_credentials(&pair.key, &pair.certificate),
+        Profile::Http3 => recover_transport_credentials(&pair.key, &pair.certificate),
+    }
+    .map_err(|cause| -> Failure { cause })?;
+    let Some(material) = generated else {
+        return load_prepared(profile, pair);
+    };
+    Ok(Prepared {
+        tls: Tls::from_generated(profile, material.certificate.der().clone(), material.key)?,
+        directory_sync: material.directory_sync.map(Some),
+    })
 }

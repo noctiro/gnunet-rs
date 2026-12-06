@@ -1,8 +1,4 @@
 //! Regression coverage for capture revocation and replay under native debt.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Tests assert independent verdicts while propagating fixture admission errors"
-)]
 
 use gnunet_wfp_dns::{
     Addresses, ClassifiedFlow, Error, Family, Flow, FlowId, FlowRemoval, Gate,

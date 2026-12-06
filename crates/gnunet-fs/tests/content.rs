@@ -1,8 +1,4 @@
 //! Local content artifacts and bounded tree ownership through public APIs.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check artifact bytes and rejection boundaries"
-)]
 use gnunet_crypto::{hash512, hkdf_gnunet};
 use gnunet_fs::content::{self, BLOCK_BYTES, BlockKey, CHK_BYTES, MAX_CHILDREN, TAG_BYTES};
 use gnunet_session_crypto::aead::xchacha20poly1305_seal;
@@ -95,6 +91,16 @@ fn data_boundaries_are_deterministic_and_capacity_rejection_is_atomic() -> Resul
 fn query_tag_and_plaintext_key_are_three_independent_authentication_checks() -> Result<(), Error> {
     let input = b"a local artifact";
     let (key, bytes) = sealed(input)?;
+    let node = content::Layout::new(input.len() as u64).root();
+    let mut output = vec![0xa7; input.len() + 3];
+    let proof = content::HashedCiphertext::new(&bytes);
+    assert_eq!(
+        content::NodeRef::new(node, key)
+            .open_hashed(&proof, &mut output)?
+            .data(),
+        Some(input.as_slice())
+    );
+    assert_eq!(&output[input.len()..], &[0xa7; 3]);
     let mut wrong_query = key;
     wrong_query.query[0] ^= 1;
     let mut bad_tag = bytes.clone();
@@ -115,6 +121,14 @@ fn query_tag_and_plaintext_key_are_three_independent_authentication_checks() -> 
             content::open_data(reference, ciphertext, &mut output),
             Err(Error::Authentication)
         );
+        assert!(output[..input.len()].iter().all(|b| *b == 0));
+        assert_eq!(&output[input.len()..], &[0xa7; 3]);
+        output[..input.len()].fill(0xa7);
+        let proof = content::HashedCiphertext::new(ciphertext);
+        assert!(matches!(
+            content::NodeRef::new(node, reference).open_hashed(&proof, &mut output),
+            Err(Error::Authentication)
+        ));
         assert!(output[..input.len()].iter().all(|b| *b == 0));
         assert_eq!(&output[input.len()..], &[0xa7; 3]);
         let mut owned = ciphertext.to_vec();
@@ -149,6 +163,13 @@ fn query_tag_and_plaintext_key_are_three_independent_authentication_checks() -> 
         content::open_data(reference, &forged, &mut output),
         Err(Error::Authentication)
     );
+    assert!(output.iter().all(|b| *b == 0));
+    output.fill(0xa7);
+    let proof = content::HashedCiphertext::new(&forged);
+    assert!(matches!(
+        content::NodeRef::new(node, reference).open_hashed(&proof, &mut output),
+        Err(Error::Authentication)
+    ));
     assert!(output.iter().all(|b| *b == 0));
     assert_eq!(
         content::open_data_in_place(reference, &mut forged),

@@ -1,10 +1,10 @@
 //! Stage local query replies and their matching subscription updates together.
 
 use super::{
-    Blocks, Directed, Entry, LocalOwner, Monitor, Output, OutputBytes, Query, Reply,
+    Blocks, Directed, Entry, LocalOwner, Monitor, Output, OutputBytes, Query, QueryId, Reply,
     ValidatedBlock, ValidatedReply, Validity, bytes,
     output::{BlockTarget, Credit, Observation, ResultRecipient, Stage},
-    payloads::Payloads,
+    payloads::{Payloads, PreparedPayload},
 };
 use alloc::{collections::VecDeque, vec::Vec};
 use gnunet_block::{Reply as BlockReply, ReplyEvaluation};
@@ -12,7 +12,7 @@ use gnunet_resources::{reclaim_sparse, try_reserve_bounded};
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime, OwnedFrame,
-    dht::{Path, ipc},
+    dht::{Path, RouteOptions, ipc},
 };
 
 #[derive(Clone, Copy)]
@@ -31,7 +31,8 @@ impl ValidatedBlock<'_> {
         let reply = &self.reply;
         if reply.expiration < now
             || (query.kind != 0 && query.kind != reply.kind)
-            || (query.options & 4 == 0 && query.key != *reply.key)
+            || (query.options & u32::from(RouteOptions::FIND_APPROXIMATE.bits()) == 0
+                && query.key != *reply.key)
             || query.seen.contains(&self.hash)
         {
             return Ok(None);
@@ -58,13 +59,13 @@ impl ValidatedBlock<'_> {
 impl<'data> Reply<'data> {
     fn message<'a>(&'a self, query: &'a Query<'_>) -> ipc::ResultMessage<'a> {
         // An opaque request ID, including zero, only correlates the original GET.
-        let tracked = query.options & 2 != 0;
+        let tracked = query.options & u32::from(RouteOptions::RECORD_ROUTE.bits()) != 0;
         ipc::ResultMessage {
             block_type: self.kind,
             options: if tracked {
                 self.options
             } else {
-                self.options & !8
+                self.options & !u32::from(RouteOptions::TRUNCATED.bits())
             },
             put_path: if tracked { self.put } else { Path::empty() },
             get_path: if tracked { self.get } else { Path::empty() },
@@ -77,11 +78,58 @@ impl<'data> Reply<'data> {
     }
 }
 
+fn contiguous_result<'id>(
+    query: &Query<'id>,
+    message: ipc::ResultMessage<'_>,
+    len: usize,
+) -> Result<Output<'id>, Error> {
+    let mut frame = bytes(len)?;
+    message.encode(&mut frame)?;
+    Ok(Output::directed(Directed::reply(query), frame))
+}
+
+fn result_prefix<'id>(
+    query: &Query<'id>,
+    message: ipc::ResultMessage<'_>,
+    len: usize,
+) -> Result<BlockTarget<'id>, Error> {
+    let mut prefix = bytes(len - message.payload.len())?;
+    message.encode_prefix(&mut prefix)?;
+    Ok(BlockTarget::Result(ResultRecipient::new(query, prefix)))
+}
+
+/// A single result benefits from splitting only when keeping its existing
+/// payload avoids more copying than the extra prefix and recipient cost.
+fn single_split<'id>(
+    query: &Query<'id>,
+    message: ipc::ResultMessage<'_>,
+    len: usize,
+    retained: usize,
+    limit: usize,
+) -> Result<Option<VecDeque<BlockTarget<'id>>>, Error> {
+    let payload = message.payload.len();
+    let split_cost =
+        len - payload + size_of::<BlockTarget<'_>>() + size_of::<OwnedFrame>() + size_of::<usize>();
+    if payload <= split_cost || retained > limit {
+        return Ok(None);
+    }
+    let mut targets = VecDeque::new();
+    targets.try_reserve_exact(1).map_err(|_| Error::Capacity)?;
+    targets.push_back(result_prefix(query, message, len)?);
+    Ok(Some(targets))
+}
+
 /// A monitor message about the same block, with only event-specific metadata.
 #[derive(Clone, Copy)]
 pub(super) enum BlockNotice {
     Put { replication: u32 },
     Result,
+}
+
+pub(super) struct ReplyContext<'data> {
+    pub(super) query_key: &'data [u8; 64],
+    pub(super) notice: Option<BlockNotice>,
+    pub(super) prepared: Option<&'data mut PreparedPayload>,
 }
 
 impl BlockNotice {
@@ -152,27 +200,17 @@ impl<'data, 'queries, 'id> ReplyBatch<'data, 'queries, 'id> {
             } => {
                 let mut replies = VecDeque::new();
                 replies.try_reserve_exact(2).map_err(|_| Error::Capacity)?;
-                replies.push_back(Self::prefix(first, self.reply.message(first), *first_len)?);
-                replies.push_back(Self::prefix(query, message, len)?);
+                replies.push_back(result_prefix(first, self.reply.message(first), *first_len)?);
+                replies.push_back(result_prefix(query, message, len)?);
                 self.recipients = Recipients::Many(replies);
             }
             Recipients::Many(replies) => {
                 replies.try_reserve(1).map_err(|_| Error::Capacity)?;
-                replies.push_back(Self::prefix(query, message, len)?);
+                replies.push_back(result_prefix(query, message, len)?);
             }
         }
         self.available = remaining;
         Ok(())
-    }
-
-    fn prefix(
-        query: &Query<'id>,
-        message: ipc::ResultMessage<'_>,
-        len: usize,
-    ) -> Result<BlockTarget<'id>, Error> {
-        let mut prefix = bytes(len - message.payload.len())?;
-        message.encode_prefix(&mut prefix)?;
-        Ok(BlockTarget::Result(ResultRecipient::new(query, prefix)))
     }
 
     fn finish(
@@ -180,6 +218,7 @@ impl<'data, 'queries, 'id> ReplyBatch<'data, 'queries, 'id> {
         stage: &mut Stage<'id>,
         monitors: &[Monitor<'id>],
         notice: Option<BlockNotice>,
+        prepared: Option<&mut PreparedPayload>,
     ) -> Result<(), Error> {
         let notice = match notice {
             Some(notice) => notice
@@ -191,23 +230,21 @@ impl<'data, 'queries, 'id> ReplyBatch<'data, 'queries, 'id> {
             (Recipients::None, None) => return Ok(()),
             (Recipients::None, Some(notice)) => notice.encode()?.into(),
             (Recipients::One { query, len }, None) => {
-                let mut frame = bytes(len)?;
-                self.reply.message(query).encode(&mut frame)?;
-                Output::directed(Directed::reply(query), frame)
+                contiguous_result(query, self.reply.message(query), len)?
             }
             (Recipients::One { query, len }, Some(notice)) => {
                 let mut targets = VecDeque::new();
                 targets.try_reserve_exact(2).map_err(|_| Error::Capacity)?;
-                targets.push_back(Self::prefix(query, self.reply.message(query), len)?);
+                targets.push_back(result_prefix(query, self.reply.message(query), len)?);
                 targets.push_back(BlockTarget::Monitors(notice.encode_prefix()?));
-                Self::owned_block(targets, self.reply.payload)?
+                Self::block(targets, self.reply.payload, prepared)?
             }
             (Recipients::Many(mut targets), notice) => {
                 if let Some(notice) = notice {
                     targets.try_reserve_exact(1).map_err(|_| Error::Capacity)?;
                     targets.push_back(BlockTarget::Monitors(notice.encode_prefix()?));
                 }
-                Self::owned_block(targets, self.reply.payload)?
+                Self::block(targets, self.reply.payload, prepared)?
             }
         };
         stage.reserve()?;
@@ -215,10 +252,17 @@ impl<'data, 'queries, 'id> ReplyBatch<'data, 'queries, 'id> {
         Ok(())
     }
 
-    fn owned_block(
+    fn block(
         targets: VecDeque<BlockTarget<'id>>,
         payload: &[u8],
+        prepared: Option<&mut PreparedPayload>,
     ) -> Result<Output<'id>, Error> {
+        if let Some(prepared) = prepared
+            && let Some(body) = prepared.try_share_compact_output()?
+        {
+            debug_assert!(body.bytes() == payload, "the body comes from this reply");
+            return Ok(Output::block(targets, body));
+        }
         let body = OutputBytes::owned(OwnedFrame::copy_from(payload)?);
         Ok(Output::block(targets, body))
     }
@@ -273,21 +317,78 @@ impl PreparedUpdates<'_, '_> {
 }
 
 impl<'id> LocalOwner<'id> {
+    pub(super) fn complete_cached_reply(
+        &mut self,
+        token: QueryId<'id>,
+        block: ValidatedBlock<'_, Vec<u8>>,
+        now: u64,
+        blocks: &mut impl Blocks,
+    ) -> Result<(), Error> {
+        let Some(index) = self.query_index(token) else {
+            return Ok(());
+        };
+        let query = &self.queries[index];
+        let borrowed = block.borrow_payload();
+        let Some(disposition) = borrowed.evaluate(query, now, blocks)? else {
+            return Ok(());
+        };
+        let mut stage = Stage::default();
+        let message = borrowed.reply.message(query);
+        let len = message.encoded_len()?;
+        self.output_credit(&stage).check(1, len)?;
+        // A database row can have spare vector capacity. Keep the compact
+        // original allocation or copy its wire bytes once into a full frame.
+        let frame = match single_split(
+            query,
+            message,
+            len,
+            block.reply.payload.capacity(),
+            message.payload.len(),
+        )? {
+            Some(targets) => {
+                let payload = OwnedFrame::new(block.reply.payload);
+                Output::block(targets, OutputBytes::owned(payload))
+            }
+            None => contiguous_result(query, message, len)?,
+        };
+        stage.push(frame);
+        let output = self.output.prepare(stage)?;
+        match disposition {
+            Disposition::More => {
+                let seen = &mut self.queries[index].seen;
+                try_reserve_bounded(seen, self.limits.seen_hashes, 1)?;
+                seen.push(block.hash);
+            }
+            Disposition::Last => {
+                self.queries.remove(index);
+                reclaim_sparse(&mut self.queries);
+            }
+        }
+        output.commit();
+        Ok(())
+    }
+
     pub(super) fn stage_block_replies(
         &self,
         stage: &mut Stage<'id>,
         block: &ValidatedBlock<'_>,
-        query_key: Option<&[u8; 64]>,
-        notice: Option<BlockNotice>,
+        context: ReplyContext<'_>,
         now: u64,
         blocks: &mut impl Blocks,
     ) -> Result<QueryUpdates, Error> {
-        self.stage_replies(stage, &block.reply, &block.hash, notice, |query| {
-            if query_key.is_some_and(|key| query.key != *key) {
-                return Ok(None);
-            }
-            block.evaluate(query, now, blocks)
-        })
+        self.stage_replies(
+            stage,
+            &block.reply,
+            &block.hash,
+            context.notice,
+            context.prepared,
+            |query| {
+                if query.key != *context.query_key {
+                    return Ok(None);
+                }
+                block.evaluate(query, now, blocks)
+            },
+        )
     }
 
     pub(super) fn stage_opaque_replies(
@@ -295,14 +396,22 @@ impl<'id> LocalOwner<'id> {
         stage: &mut Stage<'id>,
         reply: &Reply<'_>,
         hash: &[u8; 64],
+        prepared: Option<&mut PreparedPayload>,
     ) -> Result<QueryUpdates, Error> {
-        self.stage_replies(stage, reply, hash, Some(BlockNotice::Result), |query| {
-            let matches = query.key == *reply.key
-                && (query.kind == 0 || query.kind == reply.kind)
-                && !query.seen.contains(hash);
-            // Opaque data has no BLOCK verdict that can finish a query.
-            Ok(matches.then_some(Disposition::More))
-        })
+        self.stage_replies(
+            stage,
+            reply,
+            hash,
+            Some(BlockNotice::Result),
+            prepared,
+            |query| {
+                let matches = query.key == *reply.key
+                    && (query.kind == 0 || query.kind == reply.kind)
+                    && !query.seen.contains(hash);
+                // Opaque data has no BLOCK verdict that can finish a query.
+                Ok(matches.then_some(Disposition::More))
+            },
+        )
     }
 
     fn stage_replies(
@@ -311,6 +420,7 @@ impl<'id> LocalOwner<'id> {
         reply: &Reply<'_>,
         hash: &[u8; 64],
         notice: Option<BlockNotice>,
+        prepared: Option<&mut PreparedPayload>,
         mut evaluate: impl FnMut(&Query<'id>) -> Result<Option<Disposition>, Error>,
     ) -> Result<QueryUpdates, Error> {
         let mut batch = ReplyBatch::new(reply, self.output_credit(stage));
@@ -322,7 +432,7 @@ impl<'id> LocalOwner<'id> {
                 matches.push((index, disposition));
             }
         }
-        batch.finish(stage, &self.monitors, notice)?;
+        batch.finish(stage, &self.monitors, notice, prepared)?;
         Ok(QueryUpdates {
             hash: *hash,
             matches,
@@ -354,27 +464,22 @@ impl Entry {
         stage.reserve()?;
         #[cfg(feature = "shared-frame")]
         {
-            // A split reply adds a recipient row and can copy its prefix at
-            // native admission. Keep the contiguous path for small replies.
-            let split_cost = len - payload.len()
-                + size_of::<BlockTarget<'_>>()
-                + size_of::<OwnedFrame>()
-                + size_of::<usize>();
             // A local PUT can have its own header before this payload. Do not
             // retain arbitrary receive headroom through a slow local client.
             let capacity_limit = payload.len() + ipc::PUT_FIXED_LEN;
-            if payload.len() > split_cost && pool.capacity(&self.payload) <= capacity_limit {
-                let mut targets = VecDeque::new();
-                targets.try_reserve_exact(1).map_err(|_| Error::Capacity)?;
-                targets.push_back(ReplyBatch::prefix(query, message, len)?);
+            if let Some(targets) = single_split(
+                query,
+                message,
+                len,
+                pool.capacity(&self.payload),
+                capacity_limit,
+            )? {
                 let body = pool.try_share(&self.payload)?;
                 stage.push(Output::block(targets, body));
                 return Ok(Some(disposition));
             }
         }
-        let mut frame = bytes(len)?;
-        message.encode(&mut frame)?;
-        stage.push(Output::directed(Directed::reply(query), frame));
+        stage.push(contiguous_result(query, message, len)?);
         Ok(Some(disposition))
     }
 }

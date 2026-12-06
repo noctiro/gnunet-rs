@@ -1,45 +1,51 @@
-# Normal singleton SecretSharing public-API caller
+# Compare singleton SecretSharing
 
-`ss_singleton_client.c` links the unchanged official SecretSharing and util
-libraries. It uses `GNUNET_PROGRAM_run` configuration and starts no service.
-After a separately supervised normal Rust PILS and SECRETSHARING service are
-ready, invoke its compiled binary with:
+Build the official reference with `--with-secretsharing-caller` or `--with-all`.
+From a clean Linux checkout, run the official public API caller against the
+Rust SecretSharing service:
+
+```sh
+cargo build --locked -p gnunet-service-secretsharing
+python3 -B tools/reference/secretsharing_singleton.py \
+  --reference "$gnunet_ref/build/build-result.json" --expect-origin pinned \
+  --rust-service target/debug/gnunet-service-secretsharing \
+  --output target/reference-daemons/secretsharing-singleton-pinned
+```
+
+Use a new output directory and `--expect-origin published` for the signed GNU
+package. The runner uses a private Unix socket with cooperative decryption
+disabled. It checks two independent sessions on the same configured peer key:
+one with an empty roster and one explicitly naming the local peer. Both callers
+must complete normally, and the service must stop and remove its socket.
+
+## Standalone caller
+
+[`build_secretsharing_singleton_client.py`](build_secretsharing_singleton_client.py)
+links `ss_singleton_client.c` against the unchanged official SecretSharing and
+util libraries. With the SECRETSHARING service running, invoke its compiled
+binary with either roster mode:
 
 ```
-/ABS/ss_singleton_client -c /ABS/node.conf -L ERROR LOCAL_PID52 START_US DEADLINE_US
+/ABS/ss_singleton_client -c /ABS/node.conf -L ERROR empty START_US DEADLINE_US
+/ABS/ss_singleton_client -c /ABS/node.conf -L ERROR explicit START_US DEADLINE_US
 ```
 
 ## Input and callback contract
 
-`LOCAL_PID52` is the current PILS public identity. Both absolute times are
-decimal GNUnet microseconds; start must precede deadline and the deadline must
-be at most60 seconds ahead. Both requests retain these same original values.
-One native60-second elapsed-time alarm starts before PROGRAM preparation and
-is never renewed. The caller checks both clocks at each business boundary and
-uses the scheduler's normal SIGTERM cleanup path on native expiry. An external
-supervisor must still enforce its original native process bound and consume the
-exit, including during an uninterruptible synchronous library call.
+The caller reads its identity from `[PEER] PRIVATE_KEY`. Supply absolute
+decimal GNUnet microsecond timestamps shared by both requests. Set the start
+before the deadline and the deadline no more than 60 seconds ahead. Keep an
+external process deadline in addition to the caller's 60-second alarm.
 
-The caller requests singleton780 with an empty peer list and threshold1. Its
-actual783 callback must supply a Share whose public serialization has426 bytes,
-threshold/count1, local/original index0, the expected peer and matching public
-key. The temporary serialization remains private in memory and is erased. The
-pinned official API supplies an incorrect `ready_peers` pointer; the caller
-checks the roster through public `share_write`, without patching that API
-or reading an internal C struct.
-
-The original callback Share is retained. The public plaintext-generation API
-creates a nontrivial full128-byte group element; public encryption produces its
-ciphertext. A new official781 uses that exact Share and ciphertext, and its
-actual782 callback must match all128 plaintext bytes. Only bounded public events
-and the public peer identity are printed. Share/secret bytes are never logged,
-hashed or written to disk. Public API callbacks own automatic handle retirement;
-the caller clears those handles and defers its next phase/stop until callbacks
-return. Cleanup cancels still-owned original handles/tasks and destroys the Share.
+Generation must return the expected peer and key in a 426-byte share with one
+participant, threshold one and both indices zero. The pinned C API supplies
+an incorrect `ready_peers` pointer; the caller checks the roster using public
+`share_write`. It then encrypts a 128-byte group element and decrypts it with
+that share, matching every plaintext byte. The trace contains public events
+and identity only.
 
 Success requires exactly one `OPEN`, `GENERATED`, `ENCRYPTED`, `DECRYPTED` and
 `END passed=yes generated=yes encrypted=yes decrypted=yes reason=complete`, plus
-the original exit0. Partial progress, timeout, API failure, external stop
-or an output failure is not a pass. This is a C public-API component, not a C
-peer algorithm, multiparty DKG or FAIR qualification. Writing this source does
-not supply a build or runtime receipt.
+exit status zero. The comparison covers the C client to Rust service direction
+and the singleton generation and decryption operations. Multiparty DKG and FAIR
+have a separate [implementation gap](../../IMPLEMENTATION_STATUS.md).

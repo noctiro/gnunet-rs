@@ -2,7 +2,7 @@
 use super::file::create_new_file;
 use super::*;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Write},
     os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
@@ -10,6 +10,34 @@ use std::{
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[test]
+fn ordinary_win32_names_are_single_unambiguous_components() {
+    for name in [
+        "",
+        "a/b",
+        "a\\b",
+        "key:stream",
+        "key.",
+        "key ",
+        "nUl.pem",
+        "LPT².pem",
+    ] {
+        assert_eq!(
+            validate_win32_component(OsStr::new(name))
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidInput),
+            "accepted {name:?} as an ordinary name",
+        );
+    }
+    for name in [".credentials", "console.pem", "证书.pem"] {
+        assert!(
+            validate_win32_component(OsStr::new(name)).is_ok(),
+            "refused {name:?}"
+        );
+    }
+}
 
 struct Directory(PathBuf);
 impl Directory {
@@ -31,10 +59,6 @@ impl Drop for Directory {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual native directory creation must preserve Unicode/code units, remain idempotent, refuse files and validate the whole path before creating parents"
-)]
 fn iterative_directories_preserve_native_names_and_blocking_errors() -> io::Result<()> {
     let directory = Directory::new()?;
     let leaf = OsString::from_wide(&[0x4e2d, 0xd800, 0x61, 0xdc00]);
@@ -273,10 +297,6 @@ fn create_nonexecutable_file(path: &Path) -> io::Result<File> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Inspect real kernel file ACLs and preservation across native replacement"
-)]
 fn private_creation_and_replacement_retain_native_security() -> io::Result<()> {
     use windows_sys::Win32::Security::SE_DACL_PROTECTED;
     let directory = Directory::new()?;
@@ -338,10 +358,6 @@ fn private_creation_and_replacement_retain_native_security() -> io::Result<()> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert real no-replacement publication refuses a raced-in name and retains both files"
-)]
 fn new_publication_refuses_existing_names_and_keeps_prepared_data() -> io::Result<()> {
     let directory = Directory::new()?;
     let stream = directory.0.join("private.conf:secret");
@@ -368,10 +384,6 @@ fn new_publication_refuses_existing_names_and_keeps_prepared_data() -> io::Resul
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert actual profile discovery without opening or creating that directory"
-)]
 fn primary_token_profile_is_a_bounded_absolute_native_path() -> io::Result<()> {
     let path = profile_directory()?;
     assert!(path.is_absolute());

@@ -1,20 +1,17 @@
 //! Client roles and ordered indexes for notifications and SEND_READY.
 
 use super::{
-    outbox::{Outbox, TrafficFanout},
+    outbox::{Outbox, TrafficBody, TrafficFanout},
     reservations::{Budget, Reservations},
     subscriptions::{Routes, Subscription, View},
 };
-use crate::{
-    Limits,
-    client_io::ready::{Notifier, ReadyClients, Registration},
-};
+use crate::Limits;
 use gnunet_types::Error;
-use gnunet_wire::official::{
-    Frame,
-    core::{self, ClassOrder, Direction, MessageTypes, PeerId, Response},
+use gnunet_wire::official::core::{self, ClassOrder, Direction, MessageTypes, PeerId, Response};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    task::Waker,
 };
-use std::collections::{BTreeMap, btree_map::Entry};
 
 enum Role {
     New,
@@ -29,7 +26,7 @@ pub(super) struct Client {
 }
 
 impl Client {
-    fn new(link: Notifier) -> Self {
+    fn new(link: Waker) -> Self {
         Self {
             role: Role::New,
             requests: Reservations::default(),
@@ -108,15 +105,10 @@ pub(super) struct Clients {
     entries: BTreeMap<u64, Client>,
     grants: Grants,
     routes: Routes,
-    ready: ReadyClients,
 }
 
 impl Clients {
-    pub(super) fn attach(&mut self, id: u64, limit: usize) -> Result<Registration, Error> {
-        let live = self.entries.len();
-        if live >= limit {
-            return Err(Error::Capacity);
-        }
+    pub(super) fn attach(&mut self, id: u64, link: Waker) -> Result<(), Error> {
         if self.entries.contains_key(&id) {
             return Err(Error::Conflict);
         }
@@ -124,16 +116,10 @@ impl Clients {
         // Reserve that slot here so eligibility changes never allocate.
         self.grants
             .0
-            .try_reserve(live + 1 - self.grants.0.len())
+            .try_reserve(self.entries.len() + 1 - self.grants.0.len())
             .map_err(|_| Error::Capacity)?;
-        let registration = self.ready.register(id, limit)?;
-        self.entries
-            .insert(id, Client::new(registration.notifier()));
-        Ok(registration)
-    }
-
-    pub(super) const fn ready(&self) -> &ReadyClients {
-        &self.ready
+        self.entries.insert(id, Client::new(link));
+        Ok(())
     }
 
     pub(super) fn get(&self, id: u64) -> Option<&Client> {
@@ -232,11 +218,11 @@ impl Clients {
         &mut self,
         direction: Direction,
         peer: PeerId,
-        frame: Frame<'_>,
+        body: TrafficBody<'_>,
         limits: Limits,
         mut retire: impl FnMut(u64, &mut Client),
     ) {
-        let kind = frame.header().message_type().value();
+        let kind = body.header().message_type().value();
         let audience = self.routes.recipients(direction, kind, |id| {
             let Role::Application(subscription) = &self.entries.get(&id)?.role else {
                 return None;
@@ -247,7 +233,7 @@ impl Clients {
         if recipients.is_empty() {
             return;
         }
-        let mut traffic = TrafficFanout::new(direction, peer, frame);
+        let mut traffic = TrafficFanout::new(direction, peer, body);
         let (mut full, mut header) = audience.sharing_candidates();
         if full || header {
             for &recipient in recipients {
@@ -256,9 +242,7 @@ impl Clients {
                     View::Header => &mut header,
                 };
                 if *pending && let Some(client) = self.entries.get(&recipient.id) {
-                    let fanout = traffic.view(recipient.view);
-                    fanout.consider(&client.outbox, limits);
-                    *pending = !fanout.sharing_planned();
+                    *pending = !traffic.consider(recipient.view, &client.outbox, limits);
                 }
                 if !full && !header {
                     break;
@@ -273,8 +257,7 @@ impl Clients {
             let client = entry.get_mut();
             let before = client.grant_floor(limits);
             if traffic
-                .view(recipient.view)
-                .emit(&mut client.outbox, limits)
+                .emit(recipient.view, &mut client.outbox, limits)
                 .is_err()
             {
                 retire(id, client);

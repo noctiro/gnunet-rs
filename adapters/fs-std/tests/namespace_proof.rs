@@ -1,10 +1,6 @@
 //! Native signed SKS selection proof and retained-event resource boundaries.
 //! Test fixtures are local Rust peers, not original-C or P2P acceptance.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Focused tests assert actual signed provenance and no event loss"
-)]
 use gnunet_crypto::{EddsaPublicKey, gns::EdkeySecret};
 use gnunet_fs::{Content, Namespace, Uri, client::Instance, ublock};
 use gnunet_fs_host::{
@@ -98,12 +94,9 @@ async fn send(
     stream.write_all(&wire).await?;
     Ok(())
 }
-async fn choose<'id, F, const KNOWN: usize>(
-    session: &mut Session<'id, F, KNOWN>,
-) -> Result<ResultId, Error>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+async fn choose<'id, const KNOWN: usize>(
+    session: &mut Session<'id, KNOWN>,
+) -> Result<ResultId, Error> {
     loop {
         match session.drive(None).await? {
             Step::Result { result } | Step::Update { result } => return Ok(result),
@@ -146,10 +139,10 @@ fn signed_update_lineage_roundtrips_without_a_new_lookup_or_mutable_cycle_parent
         let select = async {
             let mut identities = [Instance::new(), Instance::new()];
             let path = socket.0.clone();
-            let mut session = Session::<_, 4>::new_with_namespace_proof(
+            let mut session = Session::<4>::new_with_namespace_proof(
                 Uri::Namespace(original),
                 &mut identities,
-                move || Ok(ipc::EndpointSource::unix(path.clone())),
+                ipc::EndpointSource::unix(path.clone()),
                 policy,
             )?;
             let root = choose(&mut session).await?;
@@ -243,10 +236,10 @@ fn proof_budget_refusal_keeps_original_event_and_creation_graph_for_retry() -> T
         let select = async {
             let mut identities = [Instance::new(), Instance::new()];
             let path = socket.0.clone();
-            let mut plain = Session::<_, 4>::new(
+            let mut plain = Session::<4>::new(
                 Uri::Namespace(original),
                 &mut identities,
-                move || Ok(ipc::EndpointSource::unix(path.clone())),
+                ipc::EndpointSource::unix(path.clone()),
                 policy,
             )?;
             choose(&mut plain).await?;
@@ -272,10 +265,10 @@ fn proof_budget_refusal_keeps_original_event_and_creation_graph_for_retry() -> T
             drop(plain);
             let mut identities = [Instance::new(), Instance::new()];
             let path = socket.0.clone();
-            let mut proof = Session::<_, 4>::new_with_namespace_proof(
+            let mut proof = Session::<4>::new_with_namespace_proof(
                 Uri::Namespace(original),
                 &mut identities,
-                move || Ok(ipc::EndpointSource::unix(path.clone())),
+                ipc::EndpointSource::unix(path.clone()),
                 Options {
                     limits: Limits {
                         retained_bytes: low,

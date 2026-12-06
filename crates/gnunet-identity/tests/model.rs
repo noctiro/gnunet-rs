@@ -25,10 +25,6 @@ fn create(core: &mut Core, name: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The focused model asserts wire/name/transaction facts while propagating setup errors"
-)]
 fn official_identity_transaction_model() -> Result<(), Error> {
     let key = SecretKeyView::new(&PUBLIC_MOCK)?;
     assert_eq!(key.key_type(), KeyType::Eddsa);
@@ -168,10 +164,6 @@ fn official_identity_transaction_model() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert observable revision and capacity behavior across retained snapshots"
-)]
 fn retained_revisions_share_unchanged_egos_and_release_capacity() -> Result<(), Error> {
     let suffix = "x".repeat(248);
     let count = 32;

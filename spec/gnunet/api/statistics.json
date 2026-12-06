@@ -8,7 +8,7 @@
       "status": "in_progress",
       "rust_equivalence_candidates": [
         "gnunet_client::statistics_handle::StatisticsHandle::new",
-        "gnunet_ipc_unix::handle::StatisticsHandle::from_config"
+        "gnunet_statistics_host::handle::StatisticsHandle::from_config"
       ],
       "reference_sources": [
         {
@@ -61,7 +61,7 @@
       "status": "in_progress",
       "rust_equivalence_candidates": [
         "gnunet_client::statistics_handle::StatisticsHandle::begin_destroy",
-        "gnunet_ipc_unix::handle::StatisticsHandle::destroy"
+        "gnunet_statistics_host::handle::StatisticsHandle::destroy"
       ],
       "reference_sources": [
         {
@@ -146,7 +146,7 @@
       "status": "in_progress",
       "rust_equivalence_candidates": [
         "gnunet_client::statistics_handle::StatisticsHandle::get",
-        "gnunet_ipc_unix::handle::StatisticsHandle::get"
+        "gnunet_statistics_host::handle::StatisticsHandle::get"
       ],
       "reference_sources": [
         {
@@ -239,7 +239,7 @@
       "status": "in_progress",
       "rust_equivalence_candidates": [
         "gnunet_client::statistics_handle::StatisticsHandle::get_cancel",
-        "gnunet_ipc_unix::handle::CallbackContext::get_cancel"
+        "gnunet_statistics_host::handle::CallbackContext::get_cancel"
       ],
       "reference_sources": [
         {
@@ -292,7 +292,7 @@
       "status": "in_progress",
       "rust_equivalence_candidates": [
         "gnunet_client::statistics_handle::StatisticsHandle::set",
-        "gnunet_ipc_unix::handle::StatisticsHandle::set"
+        "gnunet_statistics_host::handle::StatisticsHandle::set"
       ],
       "reference_sources": [
         {
@@ -361,7 +361,7 @@
       "status": "in_progress",
       "rust_equivalence_candidates": [
         "gnunet_client::statistics_handle::StatisticsHandle::update",
-        "gnunet_ipc_unix::handle::StatisticsHandle::update"
+        "gnunet_statistics_host::handle::StatisticsHandle::update"
       ],
       "reference_sources": [
         {
@@ -430,7 +430,7 @@
       "status": "in_progress",
       "rust_equivalence_candidates": [
         "gnunet_client::statistics_handle::StatisticsHandle::watch",
-        "gnunet_ipc_unix::handle::StatisticsHandle::watch"
+        "gnunet_statistics_host::handle::StatisticsHandle::watch"
       ],
       "reference_sources": [
         {
@@ -515,7 +515,7 @@
       "status": "in_progress",
       "rust_equivalence_candidates": [
         "gnunet_client::statistics_handle::StatisticsHandle::watch_cancel",
-        "gnunet_ipc_unix::handle::CallbackContext::watch_cancel"
+        "gnunet_statistics_host::handle::CallbackContext::watch_cancel"
       ],
       "reference_sources": [
         {

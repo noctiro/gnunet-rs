@@ -15,8 +15,10 @@ IFNAMSIZ; EXIT egress denotes one literal interface, not an iptables '+' wildcar
 
 For EXIT with an egress, successful `sysctl -w` enables forwarding for each
 selected family. IPv4 additionally requires exit0 from `iptables -t nat
--A POSTROUTING -o EGRESS -j MASQUERADE`. Tools are selected only from the fixed
-root-owned executable paths `/sbin` and `/usr/sbin`, with no shell or PATH lookup. A fresh controlled environment, null stdin and private stdout/stderr pipes keep
+-A POSTROUTING -o EGRESS -j MASQUERADE`. Tools must be root-owned, protected
+executables at absolute package build paths or in `/sbin` or `/usr/sbin`.
+The helper starts them directly with a controlled environment, null stdin and
+private stdout/stderr pipes to keep
 all command output out of the type185 channel. Each stream retains at most4096
 bytes while draining excess; its total and status/errors are diagnostic. No rc1 or output string means rule absence, no existing rule is deleted, and no
 presence test is treated as proof. Repeated starts can append another rule.

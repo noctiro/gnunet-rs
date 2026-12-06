@@ -1,8 +1,4 @@
 //! Source-layout FS local IPC and encode preflight regressions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible wire regressions assert independent source-layout outcomes"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime, Frame, MessageHeader, MessageType,

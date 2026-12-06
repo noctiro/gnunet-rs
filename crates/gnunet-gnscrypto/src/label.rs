@@ -3,6 +3,8 @@ use crate::nfc_data::{CCC, COMPOSE, DECOMP, DECOMP_CHARS};
 #[cfg(feature = "alloc")]
 use alloc::{string::String, vec::Vec};
 use gnunet_types::Error;
+#[cfg(feature = "alloc")]
+use zeroize::Zeroizing;
 
 mod storage;
 pub use storage::{LabelArray, LabelStorage};
@@ -40,60 +42,98 @@ impl<'a> Label<'a> {
 }
 
 /// An owned NFC label that can be reused across cryptographic operations.
+/// Its storage is erased on drop.
 #[cfg(feature = "alloc")]
 #[derive(Debug, Eq, PartialEq)]
-pub struct LabelBuf(String);
+pub struct LabelBuf(Zeroizing<String>);
 
 #[cfg(feature = "alloc")]
 impl LabelBuf {
     /// Normalize within the input and output byte limit using fallible allocation.
     /// Oversized input returns `TooLarge`; oversized normalized output returns `Capacity`.
     pub fn normalize(input: &str, maximum_bytes: usize) -> Result<Self, Error> {
-        if input.len() > maximum_bytes {
-            return Err(Error::TooLarge);
+        if let Some(label) = Self::copy_ascii(input, maximum_bytes)? {
+            return Ok(label);
         }
-        let capacity = input
-            .chars()
-            .count()
-            .checked_mul(MAX_DECOMPOSITION_WIDTH)
-            .ok_or(Error::Overflow)?;
-        let mut work = Vec::new();
-        work.try_reserve_exact(capacity)
-            .map_err(|_| Error::Capacity)?;
-        work.resize(capacity, '\0');
+        let mut work = normalization_scratch(input)?;
         let scalars = normalize_scalars(input, &mut work)?;
         let required = utf8_len(scalars)?;
         if required > maximum_bytes {
             return Err(Error::Capacity);
         }
-        let mut value = String::new();
-        value
-            .try_reserve_exact(required)
-            .map_err(|_| Error::Capacity)?;
-        value.extend(scalars.iter().copied());
-        Ok(Self(value))
+        let mut label = Self::with_capacity(required)?;
+        label.0.extend(scalars.iter().copied());
+        Ok(label)
+    }
+
+    /// Validate and retain an already NFC label without writing normalized UTF-8.
+    ///
+    /// # Errors
+    /// Rejects noncanonical text, NUL, and any input or normalized output beyond
+    /// the byte limit. Returns a capacity error if storage cannot be reserved.
+    pub fn from_canonical(input: &str, maximum_bytes: usize) -> Result<Self, Error> {
+        if let Some(label) = Self::copy_ascii(input, maximum_bytes)? {
+            return Ok(label);
+        }
+        let mut work = normalization_scratch(input)?;
+        let scalars = normalize_scalars(input, &mut work)?;
+        if !input.chars().eq(scalars.iter().copied()) {
+            return Err(if utf8_len(scalars)? > maximum_bytes {
+                Error::Capacity
+            } else {
+                Error::Malformed
+            });
+        }
+        Self::copy(input)
     }
 
     /// Copy the canonical label without another normalization pass.
     pub fn try_clone(&self) -> Result<Self, Error> {
-        let mut value = String::new();
-        value
-            .try_reserve_exact(self.0.len())
-            .map_err(|_| Error::Capacity)?;
-        value.push_str(&self.0);
-        Ok(Self(value))
+        Self::copy(self.as_str())
     }
 
     /// Borrow the canonical label for key derivation, verification or publication.
     #[must_use]
     pub fn as_label(&self) -> Label<'_> {
-        Label(&self.0)
+        Label(self.as_str())
     }
 
     /// Borrow the canonical UTF-8 bytes as text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Byte capacity of the retained label allocation, for resource accounting.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    fn copy_ascii(input: &str, maximum_bytes: usize) -> Result<Option<Self>, Error> {
+        if input.len() > maximum_bytes {
+            return Err(Error::TooLarge);
+        }
+        if !input.is_ascii() {
+            return Ok(None);
+        }
+        if input.as_bytes().contains(&0) {
+            return Err(Error::InvalidInput);
+        }
+        Self::copy(input).map(Some)
+    }
+
+    fn copy(input: &str) -> Result<Self, Error> {
+        let mut label = Self::with_capacity(input.len())?;
+        label.0.push_str(input);
+        Ok(label)
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Error> {
+        let mut text = Zeroizing::new(String::new());
+        text.try_reserve_exact(capacity)
+            .map_err(|_| Error::Capacity)?;
+        Ok(Self(text))
     }
 }
 
@@ -111,6 +151,20 @@ const MAX_DECOMPOSITION_WIDTH: usize = {
     }
     maximum
 };
+
+#[cfg(feature = "alloc")]
+fn normalization_scratch(input: &str) -> Result<Zeroizing<Vec<char>>, Error> {
+    let capacity = input
+        .chars()
+        .count()
+        .checked_mul(MAX_DECOMPOSITION_WIDTH)
+        .ok_or(Error::Overflow)?;
+    let mut work = Zeroizing::new(Vec::new());
+    work.try_reserve_exact(capacity)
+        .map_err(|_| Error::Capacity)?;
+    work.resize(capacity, '\0');
+    Ok(work)
+}
 
 fn normalize_scalars<'a>(input: &str, scalars: &'a mut [char]) -> Result<&'a [char], Error> {
     if input.as_bytes().contains(&0) {
@@ -205,10 +259,6 @@ fn compose(a: char, b: char) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Unicode official conformance assertions."
-    )]
     use super::*;
     #[test]
     fn unicode_18_complete_nfc_conformance() -> Result<(), Error> {
@@ -280,6 +330,24 @@ mod tests {
             Label::normalize("é", &mut [], &mut bytes),
             Err(Error::Capacity)
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn canonical_owned_labels_preserve_bytes_and_reject_non_nfc() -> Result<(), Error> {
+        for text in ["", "EXAMPLE", "café", "한"] {
+            let label = LabelBuf::from_canonical(text, text.len())?;
+            assert_eq!(label.as_label().as_str(), text);
+            assert_eq!(label.try_clone()?, label);
+        }
+        assert_eq!(
+            LabelBuf::from_canonical("cafe\u{301}", 6),
+            Err(Error::Malformed)
+        );
+        assert_eq!(LabelBuf::from_canonical("\u{344}", 2), Err(Error::Capacity));
+        assert_eq!(LabelBuf::from_canonical("a\0", 2), Err(Error::InvalidInput));
+        assert_eq!(LabelBuf::from_canonical("abcd", 3), Err(Error::TooLarge));
         Ok(())
     }
 }

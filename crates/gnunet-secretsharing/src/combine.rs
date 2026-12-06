@@ -1,189 +1,100 @@
 use crate::{
-    Ciphertext, Error, Group, Limits, Plaintext, Progress, Subgroup, VerifiedPartial,
+    Ciphertext, Error, Group, Limits, Plaintext, Progress, Roster, Subgroup, VerifiedPartial,
     field::{P, Pow, Pow1, Q, mul},
 };
 use alloc::vec::Vec;
 use crypto_bigint::U1024;
 use zeroize::Zeroizing;
 
-/// One original qualified DKG participant. The original index is the point
-/// x=index+1, independent of this participant's position after roster reduction.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct Participant {
-    /// Original authenticated consensus/peer identity.
-    pub peer: [u8; 32],
-    /// Original polynomial index, before any disqualification/removal.
-    pub original_index: u16,
-    /// Actual checked exponentiated aggregate share g^s_i.
-    pub sigma: Subgroup,
-}
-/// Fixed original qualified roster, its original threshold and aggregate key.
-/// This records the caller's completed DKG decision; it is not DKG itself.
-pub struct Roster {
-    members: Vec<Participant>,
-    threshold: usize,
-    public_key: Subgroup,
-    limits: Limits,
-}
-impl Roster {
-    /// Begin bounded uniqueness/threshold admission of one original snapshot.
-    pub fn check(
-        members: Vec<Participant>,
-        threshold: usize,
-        public_key: Subgroup,
-        limits: Limits,
-    ) -> Result<RosterCheck, Error> {
-        limits.validate()?;
-        if threshold == 0 || threshold > members.len() || members.len() > limits.participants {
-            return Err(Error::Roster);
-        }
-        limits.bytes::<Participant>(members.capacity(), 0)?;
-        Ok(RosterCheck {
-            roster: Some(Self {
-                members,
-                threshold,
-                public_key,
-                limits,
-            }),
-            a: 0,
-            b: 1,
-            ready: false,
-            failure: None,
-            taken: false,
-        })
-    }
-    /// Original required number of distinct valid partial decryptions.
-    #[must_use]
-    pub const fn threshold(&self) -> usize {
-        self.threshold
-    }
-    /// Original qualified count, not a maximum original index.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.members.len()
-    }
-    /// A usable roster never contains zero members.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
-    }
-    /// Original aggregate public key.
-    #[must_use]
-    pub const fn public_key(&self) -> Subgroup {
-        self.public_key
-    }
-    /// Original qualified member at its retained array position.
-    #[must_use]
-    pub fn get(&self, position: usize) -> Option<Participant> {
-        self.members.get(position).copied()
-    }
-    /// Actual retained allocation capacity for this original roster.
-    pub fn retained_bytes(&self) -> Result<usize, Error> {
-        self.limits.bytes::<Participant>(self.members.capacity(), 0)
-    }
-}
-/// Original roster admission advances one distinct-pair check per unit. Large
-/// legal rosters never trigger an unbounded quadratic constructor loop.
-pub struct RosterCheck {
-    roster: Option<Roster>,
-    a: usize,
-    b: usize,
-    ready: bool,
-    failure: Option<Error>,
-    taken: bool,
-}
-impl RosterCheck {
-    /// At most units actual peer/index comparisons; neither column is reordered.
-    pub fn advance(&mut self, units: u16) -> Result<Progress, Error> {
-        if let Some(e) = self.failure {
-            return Err(e);
-        }
-        if self.taken {
-            return Err(Error::Finished);
-        }
-        if self.ready {
-            return Ok(Progress::Ready);
-        }
-        let roster = self.roster.as_ref().ok_or(Error::NotReady)?;
-        let count = match roster.limits.units(units) {
-            Ok(n) => n,
-            Err(e) => return Err(self.fail(e)),
-        };
-        for _ in 0..count {
-            let roster = self.roster.as_ref().ok_or(Error::NotReady)?;
-            let n = roster.members.len();
-            if self.a + 1 >= n {
-                self.ready = true;
-                return Ok(Progress::Ready);
-            }
-            if self.b >= n {
-                self.a += 1;
-                self.b = self.a + 1;
-                continue;
-            }
-            let a = roster.members[self.a];
-            let b = roster.members[self.b];
-            if a.peer == b.peer || a.original_index == b.original_index {
-                return Err(self.fail(Error::Roster));
-            }
-            self.b += 1;
-        }
-        Ok(Progress::Advanced)
-    }
-    fn fail(&mut self, e: Error) -> Error {
-        let e = *self.failure.get_or_insert(e);
-        self.roster = None;
-        e
-    }
-    /// Consume the actual unique original snapshot once.
-    pub fn take_result(&mut self) -> Result<Roster, Error> {
-        if let Some(e) = self.failure {
-            return Err(e);
-        }
-        if !self.ready {
-            return Err(Error::NotReady);
-        }
-        let roster = self.roster.take().ok_or(Error::Finished)?;
-        self.taken = true;
-        Ok(roster)
-    }
-    /// Cancel original roster admission without accepting a partial snapshot.
-    pub fn cancel(&mut self) {
-        if !self.taken {
-            self.fail(Error::Cancelled);
-        }
-    }
-}
-/// Original threshold combination over actual signature+DLEQ checked partials.
-/// Each interpolation point is the original stored index, never used as an
-/// offset into a shortened roster. Native consensus/timeout policy is separate.
 enum RosterView<'a> {
     Borrowed(&'a Roster),
     Owned(Roster),
 }
-impl core::ops::Deref for RosterView<'_> {
-    type Target = Roster;
-    fn deref(&self) -> &Roster {
+impl RosterView<'_> {
+    fn as_roster(&self) -> &Roster {
         match self {
             Self::Borrowed(roster) => roster,
             Self::Owned(roster) => roster,
         }
     }
 }
+
+enum Phase {
+    Associate,
+    Denominators,
+    InvertProduct,
+    NextWeight,
+    WeightCommitment,
+    WeightPartial,
+    Unmask,
+    Finished,
+}
+
+struct Denominator {
+    value: U1024,
+    prefix: U1024,
+}
+
+// For x_i = original_index + 1, the weight at zero is
+// product(x_j) / (x_i * product_{j != i}(x_j - x_i)).
+// Prefix products let the reverse pass recover every inverse with one power.
+struct Interpolation {
+    terms: Vec<Denominator>,
+    points: U1024,
+    product: U1024,
+    row: U1024,
+}
+
+impl Interpolation {
+    const fn term_count(partials: usize) -> usize {
+        if partials > 1 { partials } else { 0 }
+    }
+
+    fn new(count: usize) -> Result<Self, Error> {
+        let mut terms = Vec::new();
+        terms
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Capacity)?;
+        Ok(Self {
+            terms,
+            points: U1024::ONE,
+            product: U1024::ONE,
+            row: U1024::ONE,
+        })
+    }
+
+    fn push(&mut self, point: U1024, group: &Group) {
+        let value = *group.mul_q(&self.row, &point);
+        self.terms.push(Denominator {
+            value,
+            prefix: self.product,
+        });
+        self.points = *group.mul_q(&self.points, &point);
+        self.product = *group.mul_q(&self.product, &value);
+        self.row = U1024::ONE;
+    }
+
+    fn next_weight(&mut self, group: &Group) -> Result<Zeroizing<U1024>, Error> {
+        let term = self.terms.pop().ok_or(Error::NotReady)?;
+        let inverse = group.mul_q(&self.product, &term.prefix);
+        self.product = *group.mul_q(&self.product, &term.value);
+        Ok(group.mul_q(&self.points, &inverse))
+    }
+}
+
 /// Original verified-partial combination. The roster view is immutable and
 /// either borrows its original owner or adopts that exact existing owner.
+/// Interpolation uses original DKG indices independently of roster positions.
 pub struct CombineJob<'a> {
     group: Group,
     roster: RosterView<'a>,
     cipher: Ciphertext,
     partials: Option<Vec<VerifiedPartial>>,
     limits: Limits,
-    phase: u8,
+    phase: Phase,
     at: usize,
     other: usize,
-    lookup: usize,
-    num: Zeroizing<U1024>,
-    den: Zeroizing<U1024>,
+    interpolation: Interpolation,
     coefficient: Option<Zeroizing<U1024>>,
     product: Subgroup,
     public_product: Subgroup,
@@ -193,6 +104,14 @@ pub struct CombineJob<'a> {
     taken: bool,
 }
 impl<'a> CombineJob<'a> {
+    /// Interpolation storage to reserve for up to this many proofs. Construction
+    /// also checks the actual allocation capacity against the math budget.
+    pub fn workspace_bytes(partials: usize) -> Result<usize, Error> {
+        Interpolation::term_count(partials)
+            .checked_mul(core::mem::size_of::<Denominator>())
+            .ok_or(Error::Capacity)
+    }
+
     /// Adopt the actual verified values. Roster and partial allocations together
     /// must fit the selected budget, before any original arithmetic begins.
     pub fn new(
@@ -218,25 +137,29 @@ impl<'a> CombineJob<'a> {
         limits: Limits,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        if partials.len() < roster.threshold
-            || partials.len() > roster.members.len()
-            || partials.len() > limits.participants
+        let checked = roster.as_roster();
+        if partials.len() < checked.threshold()
+            || partials.len() > checked.len()
+            || checked.len() > limits.participants
         {
             return Err(Error::Roster);
         }
-        limits.bytes::<VerifiedPartial>(partials.capacity(), roster.retained_bytes()?)?;
+        let base =
+            limits.bytes::<VerifiedPartial>(partials.capacity(), checked.retained_bytes()?)?;
+        let count = Interpolation::term_count(partials.len());
+        limits.bytes::<Denominator>(count, base)?;
+        let interpolation = Interpolation::new(count)?;
+        limits.bytes::<Denominator>(interpolation.terms.capacity(), base)?;
         Ok(Self {
             group: group.clone(),
             roster,
             cipher,
             partials: Some(partials),
             limits,
-            phase: 0,
+            phase: Phase::Associate,
             at: 0,
             other: 0,
-            lookup: 0,
-            num: Zeroizing::new(U1024::ONE),
-            den: Zeroizing::new(U1024::ONE),
+            interpolation,
             coefficient: None,
             product: Subgroup::identity(),
             public_product: Subgroup::identity(),
@@ -249,156 +172,152 @@ impl<'a> CombineJob<'a> {
     fn step(&mut self) -> Result<(), Error> {
         let partials = self.partials.as_ref().ok_or(Error::NotReady)?;
         match self.phase {
-            0 => {
+            Phase::Associate => {
                 // Associate every real proof with the same original roster.
                 if self.at == partials.len() {
-                    self.phase = 1;
+                    if let [partial] = partials.as_slice() {
+                        // The one-point Lagrange coefficient is 1. Both products
+                        // are already available from the associated proof.
+                        return self.begin_unmask(partial.share_commitment(), partial.value());
+                    }
+                    self.phase = Phase::Denominators;
                     self.at = 0;
-                    self.other = 1;
                     return Ok(());
                 }
                 let partial = &partials[self.at];
-                if partial.cipher != self.cipher {
+                if partial.ciphertext() != &self.cipher {
                     return Err(Error::Roster);
                 }
-                let member = self.roster.members.get(self.lookup).ok_or(Error::Roster)?;
-                if member.peer == partial.peer {
-                    if member.original_index != partial.index || member.sigma != partial.sigma {
-                        return Err(Error::Roster);
-                    }
-                    self.at += 1;
-                    self.lookup = 0;
-                } else {
-                    self.lookup += 1;
-                }
-                Ok(())
-            }
-            1 => {
-                // Distinct participants; two valid proofs from one peer are one.
-                if self.at + 1 >= partials.len() {
-                    self.phase = 2;
-                    self.at = 0;
-                    self.other = 0;
-                    return Ok(());
-                }
-                if self.other >= partials.len() {
-                    self.at += 1;
-                    self.other = self.at + 1;
-                    return Ok(());
-                }
-                if partials[self.at].peer == partials[self.other].peer
-                    || partials[self.at].index == partials[self.other].index
-                {
+                let (_, member) = self
+                    .roster
+                    .as_roster()
+                    .find(partial.peer())
+                    .ok_or(Error::Roster)?;
+                if member != partial.member() {
                     return Err(Error::Roster);
                 }
-                self.other += 1;
+                self.at += 1;
                 Ok(())
             }
-            2 => {
+            Phase::Denominators => {
                 if self.at == partials.len() {
-                    if self.public_product != self.roster.public_key {
-                        return Err(Error::InvalidProof);
-                    }
                     self.pow = Some(Pow::new(
-                        &self.product.0,
-                        &P.wrapping_sub(&U1024::from_u32(2)),
-                        1024,
-                        &self.group.p,
-                    )?);
-                    self.phase = 6;
-                    return Ok(());
-                }
-                if self.other == partials.len() {
-                    if *self.den == U1024::ZERO {
-                        return Err(Error::Roster);
-                    }
-                    self.pow = Some(Pow::new(
-                        &self.den,
+                        &self.interpolation.product,
                         &Q.wrapping_sub(&U1024::from_u32(2)),
                         1024,
                         &self.group.q,
                     )?);
-                    self.phase = 3;
+                    self.phase = Phase::InvertProduct;
+                    return Ok(());
+                }
+                let point = U1024::from_u32(u32::from(partials[self.at].original_index()) + 1);
+                if self.other == partials.len() {
+                    self.interpolation.push(point, &self.group);
+                    self.at += 1;
+                    self.other = 0;
                     return Ok(());
                 }
                 if self.other != self.at {
-                    let x = U1024::from_u32(u32::from(partials[self.other].index) + 1);
-                    let j = U1024::from_u32(u32::from(partials[self.at].index) + 1);
-                    self.num = self.group.mul_q(&self.num, &x);
-                    let difference = self.group.sub_q(&x, &j);
-                    self.den = self.group.mul_q(&self.den, &difference);
+                    let x = U1024::from_u32(u32::from(partials[self.other].original_index()) + 1);
+                    // Roster admission has already tied each peer to one
+                    // unique point. A repeated point is a repeated proof.
+                    if x == point {
+                        return Err(Error::Roster);
+                    }
+                    let difference = self.group.sub_q(&x, &point);
+                    self.interpolation.row =
+                        *self.group.mul_q(&self.interpolation.row, &difference);
                 }
                 self.other += 1;
                 Ok(())
             }
-            3 => {
+            Phase::InvertProduct => {
                 if self.pow.as_mut().ok_or(Error::NotReady)?.step() {
-                    let inverse = self.pow.take().ok_or(Error::NotReady)?.finish()?;
-                    let coefficient = self.group.mul_q(&self.num, &inverse);
-                    self.pow = Some(Pow::new(
-                        &partials[self.at].sigma.0,
-                        &coefficient,
-                        1024,
-                        &self.group.p,
-                    )?);
-                    self.coefficient = Some(coefficient);
-                    self.phase = 4;
+                    self.interpolation.product =
+                        *self.pow.take().ok_or(Error::NotReady)?.finish()?;
+                    self.phase = Phase::NextWeight;
                 }
                 Ok(())
             }
-            4 => {
+            Phase::NextWeight => {
+                if self.at == 0 {
+                    self.interpolation.terms = Vec::new();
+                    return self.begin_unmask(self.public_product, self.product);
+                }
+                self.at -= 1;
+                let coefficient = self.interpolation.next_weight(&self.group)?;
+                self.pow = Some(Pow::new(
+                    &partials[self.at].share_commitment().0,
+                    &coefficient,
+                    1024,
+                    &self.group.p,
+                )?);
+                self.coefficient = Some(coefficient);
+                self.phase = Phase::WeightCommitment;
+                Ok(())
+            }
+            Phase::WeightCommitment => {
                 if self.pow.as_mut().ok_or(Error::NotReady)?.step() {
                     let public = self.pow.take().ok_or(Error::NotReady)?.finish()?;
                     self.public_product =
                         Subgroup(*mul(&self.public_product.0, &public, &self.group.p));
                     let coefficient = self.coefficient.take().ok_or(Error::NotReady)?;
                     self.pow = Some(Pow::new(
-                        &partials[self.at].value.0,
+                        &partials[self.at].value().0,
                         &coefficient,
                         1024,
                         &self.group.p,
                     )?);
-                    self.phase = 5;
+                    self.phase = Phase::WeightPartial;
                 }
                 Ok(())
             }
-            5 => {
+            Phase::WeightPartial => {
                 if self.pow.as_mut().ok_or(Error::NotReady)?.step() {
                     let partial = self.pow.take().ok_or(Error::NotReady)?.finish()?;
                     self.product = Subgroup(*mul(&self.product.0, &partial, &self.group.p));
-                    self.at += 1;
-                    self.other = 0;
-                    self.num = Zeroizing::new(U1024::ONE);
-                    self.den = Zeroizing::new(U1024::ONE);
-                    self.phase = 2;
+                    self.phase = Phase::NextWeight;
                 }
                 Ok(())
             }
-            6 => {
+            Phase::Unmask => {
                 if self.pow.as_mut().ok_or(Error::NotReady)?.step() {
                     let inverse = self.pow.take().ok_or(Error::NotReady)?.finish()?;
                     let value = mul(&self.cipher.c2.0, &inverse, &self.group.p);
                     self.result = Some(Plaintext(value));
                     self.partials = None;
-                    self.phase = 7;
+                    self.phase = Phase::Finished;
                 }
                 Ok(())
             }
-            _ => Err(Error::NotReady),
+            Phase::Finished => Err(Error::NotReady),
         }
+    }
+    fn begin_unmask(&mut self, public: Subgroup, product: Subgroup) -> Result<(), Error> {
+        if public != self.roster.as_roster().public_key() {
+            return Err(Error::InvalidProof);
+        }
+        self.pow = Some(Pow::new(
+            &product.0,
+            &P.wrapping_sub(&U1024::from_u32(2)),
+            1024,
+            &self.group.p,
+        )?);
+        self.phase = Phase::Unmask;
+        Ok(())
     }
     fn fail(&mut self, e: Error) -> Error {
         let e = *self.failure.get_or_insert(e);
         self.partials = None;
         self.coefficient = None;
         self.pow = None;
-        self.num = Zeroizing::new(U1024::ZERO);
-        self.den = Zeroizing::new(U1024::ZERO);
+        self.interpolation.terms = Vec::new();
         self.result = None;
         e
     }
-    /// One original association/comparison/product/exponent bit per unit.
-    /// Inversions use cooperative exponentiation under the fixed prime p/q.
+    /// Advance bounded association, field arithmetic, or exponentiation steps.
+    /// Inversion of the public denominator product and final decryption mask
+    /// use cooperative exponentiation under the fixed primes q and p.
     pub fn advance(&mut self, units: u16) -> Result<Progress, Error> {
         if let Some(e) = self.failure {
             return Err(e);
@@ -442,12 +361,14 @@ impl<'a> CombineJob<'a> {
             self.fail(Error::Cancelled);
         }
     }
-    /// Actual retained roster and still-owned proof-vector allocation capacities.
+    /// Actual roster, proof-vector and interpolation allocation capacities.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
-        self.limits.bytes::<VerifiedPartial>(
+        let base = self.limits.bytes::<VerifiedPartial>(
             self.partials.as_ref().map_or(0, Vec::capacity),
-            self.roster.retained_bytes()?,
-        )
+            self.roster.as_roster().retained_bytes()?,
+        )?;
+        self.limits
+            .bytes::<Denominator>(self.interpolation.terms.capacity(), base)
     }
 }
 
@@ -467,3 +388,6 @@ impl CombineJob<'static> {
         Self::with_roster(RosterView::Owned(roster), cipher, partials, group, limits)
     }
 }
+
+#[cfg(test)]
+mod tests;

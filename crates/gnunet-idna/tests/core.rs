@@ -1,25 +1,23 @@
 //! Native text, strict validation, resource and atomic-output contracts.
-#![expect(
-    clippy::unwrap_used,
-    reason = "The test and oracle require exact successful fixture parsing or fail immediately."
-)]
 use gnunet_dns::{Arena, Idna, Name};
 use gnunet_idna::{
     Backend, Error, Limits, NativeProfile, Workspace, normalize_nfc, to_ascii, to_unicode,
     validate_idna2008_label,
 };
 const PROFILE: NativeProfile = NativeProfile::Libunistring1_5Unicode18_0;
-fn ascii(s: &str) -> Result<String, Error> {
+fn ascii(s: &str) -> Result<Vec<u8>, Error> {
     let mut w = Workspace::new();
     let mut out = [0; 1024];
     let n = to_ascii(s.as_bytes(), &mut out, &mut w, Limits::GNUNET, PROFILE)?;
-    Ok(String::from_utf8(out[..n].to_vec()).unwrap())
+    assert!(out[..n].is_ascii(), "non-ASCII output for {s:?}");
+    Ok(out[..n].to_vec())
 }
-fn unicode(s: &str) -> Result<String, Error> {
+fn unicode(s: &str) -> Result<Vec<u8>, Error> {
     let mut w = Workspace::new();
     let mut out = [0; 1024];
     let n = to_unicode(s.as_bytes(), &mut out, &mut w, Limits::GNUNET)?;
-    Ok(String::from_utf8(out[..n].to_vec()).unwrap())
+    assert!(str::from_utf8(&out[..n]).is_ok(), "invalid UTF-8 for {s:?}");
+    Ok(out[..n].to_vec())
 }
 #[test]
 fn native_mapping_and_nontransitional_names() {
@@ -37,7 +35,7 @@ fn native_mapping_and_nontransitional_names() {
         ("..", ".."),
         ("XN--BCHER-KVA", "xn--bcher-kva"),
     ] {
-        assert_eq!(ascii(input).as_deref(), Ok(expected), "{input}");
+        assert_eq!(ascii(input).as_deref(), Ok(expected.as_bytes()), "{input}");
     }
 }
 #[test]
@@ -71,7 +69,11 @@ fn unicode_is_decode_only_and_keeps_case_normalization_and_invalid_ace_failure()
         ("xn--_", "\u{80}"),
         ("xn--bcher-kva", "bücher"),
     ] {
-        assert_eq!(unicode(input).as_deref(), Ok(expected), "{input}");
+        assert_eq!(
+            unicode(input).as_deref(),
+            Ok(expected.as_bytes()),
+            "{input}"
+        );
     }
     for input in ["xn--", "xn---a", "xn--abc-", "xn--$", "xn--uu0c"] {
         assert!(unicode(input).is_err(), "{input}");
@@ -135,8 +137,8 @@ fn runtime_property_version_is_explicit_and_effective() {
     assert!(to_ascii(text, &mut out, &mut w, Limits::GNUNET, PROFILE).is_err());
 }
 #[test]
-fn exact_native_label_and_domain_lengths() {
-    assert_eq!(ascii(&"a".repeat(63)).unwrap().len(), 63);
+fn exact_native_label_and_domain_lengths() -> Result<(), Error> {
+    assert_eq!(ascii(&"a".repeat(63))?.len(), 63);
     assert!(ascii(&"a".repeat(64)).is_err());
     let max = [
         "a".repeat(63),
@@ -146,12 +148,13 @@ fn exact_native_label_and_domain_lengths() {
     ]
     .join(".");
     assert_eq!(max.len(), 253);
-    assert_eq!(ascii(&max).unwrap().len(), 253);
-    assert_eq!(ascii(&(max.clone() + ".")).unwrap().len(), 254);
+    assert_eq!(ascii(&max)?.len(), 253);
+    assert_eq!(ascii(&format!("{max}."))?.len(), 254);
     assert!(ascii(&(max + "a")).is_err());
     assert!(unicode(&"a".repeat(63)).is_ok());
     assert!(unicode(&"a".repeat(64)).is_err());
-    assert!(ascii(&"\u{ad}".repeat(32767)).unwrap().is_empty());
+    assert!(ascii(&"\u{ad}".repeat(32767))?.is_empty());
+    Ok(())
 }
 #[test]
 fn output_is_atomic_for_every_capacity_prefix_and_invalid_input() {
@@ -194,7 +197,7 @@ fn output_is_atomic_for_every_capacity_prefix_and_invalid_input() {
     }
 }
 #[test]
-fn resource_failures_never_turn_into_wire_text_fallback() {
+fn resource_failures_never_turn_into_wire_text_fallback() -> Result<(), gnunet_dns::Error> {
     let mut w = Workspace::new();
     let backend = Backend::new(
         &mut w,
@@ -208,16 +211,17 @@ fn resource_failures_never_turn_into_wire_text_fallback() {
         Err(gnunet_dns::Error::TooLarge)
     );
     let wire = b"\x08xn--e28h\0";
-    let name = Name::from_wire(wire).unwrap();
+    let name = Name::from_wire(wire)?;
     let mut out = [0xa5; 64];
     assert_eq!(
         name.write_native_text(&backend, &mut [0; 64], &mut out),
         Err(gnunet_dns::Error::TooLarge)
     );
     assert_eq!(out, [0xa5; 64]);
+    Ok(())
 }
 #[test]
-fn parser_backend_fallback_and_cstring_boundaries_are_explicit() {
+fn parser_backend_fallback_and_cstring_boundaries_are_explicit() -> Result<(), gnunet_dns::Error> {
     let mut w = Workspace::new();
     let backend = Backend::new(&mut w, Limits::GNUNET, PROFILE);
     for (wire, expected) in [
@@ -227,11 +231,9 @@ fn parser_backend_fallback_and_cstring_boundaries_are_explicit() {
         (&b"\x01\xff\0"[..], &b"\xff"[..]),
         (&b"\x08xn--e28h\0"[..], "😀".as_bytes()),
     ] {
-        let name = Name::from_wire(wire).unwrap();
+        let name = Name::from_wire(wire)?;
         let mut out = [0; 1024];
-        let n = name
-            .write_native_text(&backend, &mut [0; 1024], &mut out)
-            .unwrap();
+        let n = name.write_native_text(&backend, &mut [0; 1024], &mut out)?;
         assert_eq!(&out[..n], expected);
     }
     let mut storage = [0; 255];
@@ -246,9 +248,10 @@ fn parser_backend_fallback_and_cstring_boundaries_are_explicit() {
         ),
         Err(gnunet_dns::Error::InvalidInput)
     );
+    Ok(())
 }
 #[test]
-fn full_wire_name_decodes_expanded_utf8_in_one_workspace() {
+fn full_wire_name_decodes_expanded_utf8_in_one_workspace() -> Result<(), gnunet_dns::Error> {
     use gnunet_dns::{MAX_NATIVE_NAME_BYTES, MAX_WIRE_NAME_LENGTH};
 
     let mut workspace = Workspace::new();
@@ -264,12 +267,10 @@ fn full_wire_name_decodes_expanded_utf8_in_one_workspace() {
     assert_eq!(wire.len(), MAX_WIRE_NAME_LENGTH);
 
     let mut work = [0; MAX_NATIVE_NAME_BYTES];
-    let text = Name::from_wire(&wire)
-        .unwrap()
-        .native_text_in(&backend, &mut work)
-        .unwrap();
+    let text = Name::from_wire(&wire)?.native_text_in(&backend, &mut work)?;
     let expected = widths.map(|width| "😀".repeat(usize::from(width - 7)));
     assert_eq!(text, expected.join(".").as_bytes());
+    Ok(())
 }
 #[test]
 fn maximum_workspace_is_fixed_and_contains_no_hidden_punycode_buffer() {

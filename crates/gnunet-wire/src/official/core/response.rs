@@ -36,6 +36,15 @@ impl<'a> EncodedResponse<'a> {
         Self::traffic(direction, peer, message.header(), message.payload())
     }
 
+    /// Prepare the outer prefix for one already validated complete message.
+    pub fn full_traffic_prefix(
+        direction: Direction,
+        peer: PeerId,
+        header: MessageHeader,
+    ) -> Result<[u8; TRAFFIC_PREFIX], Error> {
+        Self::traffic_prefix(direction, peer, header.size())
+    }
+
     /// Prepare a header preview, preserving the advertised full size.
     pub fn header_traffic(
         direction: Direction,
@@ -51,14 +60,31 @@ impl<'a> EncodedResponse<'a> {
         inner: MessageHeader,
         payload: &'a [u8],
     ) -> Result<Self, Error> {
+        let used = TRAFFIC_PREFIX + HEADER_LEN;
+        let mut prefix = [0; MONITOR_LEN];
+        let outer = Self::traffic_prefix(direction, peer, HEADER_LEN + payload.len())?;
+        prefix[..TRAFFIC_PREFIX].copy_from_slice(&outer);
+        inner.encode(&mut prefix[TRAFFIC_PREFIX..used])?;
+        Ok(Self {
+            prefix,
+            used,
+            payload,
+        })
+    }
+
+    fn traffic_prefix(
+        direction: Direction,
+        peer: PeerId,
+        inner_bytes: usize,
+    ) -> Result<[u8; TRAFFIC_PREFIX], Error> {
         let kind = match direction {
             Direction::Inbound => mt::CORE_NOTIFY_INBOUND,
             Direction::Outbound => mt::CORE_NOTIFY_OUTBOUND,
         };
-        let mut response = Self::new(kind, TRAFFIC_PREFIX + HEADER_LEN, payload)?;
-        response.prefix[HEADER_LEN..TRAFFIC_PREFIX].copy_from_slice(&peer.0);
-        inner.encode(&mut response.prefix[TRAFFIC_PREFIX..response.used])?;
-        Ok(response)
+        let mut prefix = [0; TRAFFIC_PREFIX];
+        MessageHeader::from_total_size(kind, TRAFFIC_PREFIX + inner_bytes)?.encode(&mut prefix)?;
+        prefix[HEADER_LEN..].copy_from_slice(&peer.0);
+        Ok(prefix)
     }
 
     fn peer_class(

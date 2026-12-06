@@ -1,5 +1,5 @@
 //! Range and whole-file authenticated reads over one bounded tree traversal.
-use super::{BlockKey, NodeRef, OpenedNode, RangeTraversal};
+use super::{BlockKey, HashedCiphertext, NodeRef, OpenedNode, RangeTraversal};
 use crate::Content;
 use core::ops::Range;
 use gnunet_types::Error;
@@ -124,6 +124,17 @@ impl<'a> RangeReader<'a> {
         self.accept_opened(request.open(ciphertext, plaintext)?)
     }
 
+    /// Verify and advance the same pending lookup using an exact ciphertext
+    /// view whose query was already computed, such as for reply routing.
+    pub fn open_next_hashed<'b>(
+        &mut self,
+        ciphertext: &HashedCiphertext<'_>,
+        plaintext: &'b mut [u8],
+    ) -> Result<Option<VerifiedChunk<'b>>, Error> {
+        let request = self.next().ok_or(Error::Closed)?;
+        self.accept_opened(request.open_hashed(ciphertext, plaintext)?)
+    }
+
     /// Authenticate the next owned ciphertext block in place and advance the
     /// same range walk. The block must contain exactly the ciphertext and tag.
     pub fn open_next_in_place<'b>(
@@ -212,6 +223,15 @@ impl<'a> FileReader<'a> {
         plaintext: &'b mut [u8],
     ) -> Result<Option<VerifiedChunk<'b>>, Error> {
         self.reader.open_next(ciphertext, plaintext)
+    }
+
+    /// Verify and advance the next lookup using the ciphertext's computed query.
+    pub fn open_next_hashed<'b>(
+        &mut self,
+        ciphertext: &HashedCiphertext<'_>,
+        plaintext: &'b mut [u8],
+    ) -> Result<Option<VerifiedChunk<'b>>, Error> {
+        self.reader.open_next_hashed(ciphertext, plaintext)
     }
     /// Authenticate and decrypt the exact next owned block in place before
     /// advancing the tree. Borrowed plaintext remains in that same buffer.

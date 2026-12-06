@@ -7,11 +7,44 @@ mod tests;
 use super::{Error, Limits, Put, file, indexed};
 use crate::{Buffers, Control, Progress, ReadFile, Repository};
 use gnunet_fs::{Content, Uri, content::Layout, directory as dir, metadata};
-pub(in crate::publication) use metadata_source::{MetadataSite, MetadataStorage};
-pub(crate) use prepare::measure_tree_observed;
-pub(in crate::publication) use prepare::{Locations, prepare_tree_observed};
-pub use prepare::{prepare_tree, prepare_tree_with_metadata};
-use std::{collections::HashMap, mem::size_of};
+pub(in crate::publication) use metadata_source::{
+    MetadataSite, MetadataStorage, MetadataUpdate, OriginalMetadata,
+};
+#[cfg(any(feature = "extraction", test))]
+pub(in crate::publication) use prepare::{
+    Encoding, Locations, measure_tree_observed, prepare_tree_observed,
+};
+pub(in crate::publication) use prepare::{SourceScan, prepare_tree_with_storage};
+pub use prepare::{measure_tree, prepare_tree, prepare_tree_with_metadata};
+use std::{
+    collections::HashMap,
+    mem::size_of,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+/// How to retain a descriptor-anchored tree's regular files.
+#[derive(Clone, Copy, Debug)]
+pub enum Source<'a> {
+    /// Store all data and index blocks. The root pathname is not needed.
+    Full(&'a crate::input_tree::InputDir),
+    /// Store on-demand leaf descriptors and full index blocks.
+    Indexed {
+        /// Original opened directory used for enumeration and reads.
+        input: &'a crate::input_tree::InputDir,
+        /// Path that must resolve to that directory and remain available for serving.
+        named_root: &'a Path,
+    },
+}
+
+impl<'a> Source<'a> {
+    fn parts(self) -> (&'a crate::input_tree::InputDir, Option<&'a Path>) {
+        match self {
+            Self::Full(input) => (input, None),
+            Self::Indexed { input, named_root } => (input, Some(named_root)),
+        }
+    }
+}
 
 /// Real scanner, extractor and plaintext encoder events for publication commands.
 pub enum Event<'a> {
@@ -54,40 +87,59 @@ pub(crate) fn emit(observer: &mut Observer<'_>, event: Event<'_>) -> Result<(), 
     Ok(())
 }
 
+#[cfg(feature = "extraction")]
 pub(crate) fn root_file_progress<'a>(
     observer: &'a mut Observer<'_>,
     total: u64,
     mut control: impl FnMut(Progress) -> Control + 'a,
 ) -> impl FnMut(Progress) -> Control + 'a {
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
-    let mut last = None;
+    let mut cadence = ProgressCadence::new();
     move |progress| {
-        if observer.is_some() {
-            let now = Instant::now();
-            let completed = progress.plaintext_bytes;
-            let already_reported = last.is_some_and(|(before, when)| {
-                before == completed
-                    || (completed != total && now.duration_since(when) < Duration::from_millis(200))
-            });
-            if !already_reported {
-                last = Some((completed, now));
-                if emit(
-                    observer,
-                    Event::Encoding {
-                        relative: std::path::Path::new(""),
-                        completed,
-                        total,
-                        elapsed: now.duration_since(start),
-                    },
-                )
-                .is_err()
-                {
-                    return Control::Cancel;
-                }
-            }
+        let completed = progress.plaintext_bytes;
+        if observer.is_some()
+            && let Some(now) = cadence.observe(completed, total)
+            && emit(
+                observer,
+                Event::Encoding {
+                    relative: std::path::Path::new(""),
+                    completed,
+                    total,
+                    elapsed: now.duration_since(cadence.started),
+                },
+            )
+            .is_err()
+        {
+            return Control::Cancel;
         }
         control(progress)
+    }
+}
+
+struct ProgressCadence {
+    started: Instant,
+    last: Option<(u64, Instant)>,
+}
+
+impl ProgressCadence {
+    const INTERVAL: Duration = Duration::from_millis(200);
+
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last: None,
+        }
+    }
+
+    fn observe(&mut self, completed: u64, total: u64) -> Option<Instant> {
+        let now = Instant::now();
+        if self.last.is_some_and(|(previous, when)| {
+            completed == previous
+                || (completed != total && now.duration_since(when) < Self::INTERVAL)
+        }) {
+            return None;
+        }
+        self.last = Some((completed, now));
+        Some(now)
     }
 }
 
@@ -102,9 +154,9 @@ pub struct MeasuredObject {
 /// Explicit transformation of standard directory metadata from the original
 /// opened descriptor. Returning bytes grants no publication or source receipt.
 pub trait MetadataProvider {
-    /// Preserve required filename/directory fields, return one complete official
-    /// uncompressed v2 container within `max_bytes`, and leave source position
-    /// unchanged. The planner rechecks original descriptors and total budgets.
+    /// Preserve the directory MIME and each disclosed basename; regular files
+    /// require their basename. Return one complete uncompressed v2 container
+    /// within `max_bytes` and leave the source position unchanged.
     fn prepare(
         &mut self,
         source: &std::fs::File,
@@ -113,22 +165,6 @@ pub trait MetadataProvider {
         base: &[u8],
         max_bytes: usize,
     ) -> Result<Vec<u8>, Error>;
-}
-struct OriginalMetadata;
-impl MetadataProvider for OriginalMetadata {
-    fn prepare(
-        &mut self,
-        _: &std::fs::File,
-        _: &std::path::Path,
-        _: bool,
-        base: &[u8],
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, Error> {
-        if base.len() > max_bytes {
-            return Err(Error::Limit);
-        }
-        super::owned(base)
-    }
 }
 /// One actual object and its exact contiguous portion of the weighted PUT plan.
 #[derive(Clone, Debug)]
@@ -349,6 +385,9 @@ pub(super) fn verify(
     control: &mut impl FnMut(Progress) -> Control,
 ) -> Result<(ReadFile, VerifiedTree), Error> {
     let paths = structure(tree, puts, limits)?;
+    // GNU may omit the original filename for a directory. Match its authenticated
+    // parent/CHK after named siblings, retaining multiplicity for identical trees.
+    let mut unnamed = HashMap::<(usize, Content), usize>::new();
     let mut members = Vec::new();
     members
         .try_reserve_exact(tree.objects.len())
@@ -404,9 +443,24 @@ pub(super) fn verify(
             &mut *control,
             |verified| {
                 let entry = verified.entry();
-                let Some(name) = dir::filename(entry.metadata.items()) else {
-                    binding_error = true;
-                    return Err(crate::Error::Corrupt);
+                let directory = dir::claims_directory(entry.metadata.items()) == Some(true);
+                let content = match entry.uri()? {
+                    Uri::Content(content) => content,
+                    Uri::Location(location) => location.content(),
+                    _ => {
+                        binding_error = true;
+                        return Err(crate::Error::Corrupt);
+                    }
+                };
+                let Some(name) = dir::member_filename(entry.metadata.items()) else {
+                    if !directory || entries >= tree.objects.len() - 1 {
+                        binding_error = true;
+                        return Err(crate::Error::Corrupt);
+                    }
+                    unnamed.try_reserve(1).map_err(|_| crate::Error::Limit)?;
+                    *unnamed.entry((index, content)).or_default() += 1;
+                    entries += 1;
+                    return Ok(());
                 };
                 if name.is_empty()
                     || matches!(name, b"." | b"..")
@@ -434,16 +488,10 @@ pub(super) fn verify(
                     return Err(crate::Error::Corrupt);
                 };
                 let expected = &tree.objects[child];
-                let content = match entry.uri()? {
-                    Uri::Content(content) => Some(content),
-                    Uri::Location(location) => Some(location.content()),
-                    _ => None,
-                };
                 if child >= index
                     || members[child]
-                    || content != Some(expected.content)
-                    || (dir::claims_directory(entry.metadata.items()) == Some(true))
-                        != expected.directory
+                    || content != expected.content
+                    || directory != expected.directory
                 {
                     binding_error = true;
                     return Err(crate::Error::Corrupt);
@@ -464,7 +512,22 @@ pub(super) fn verify(
             members[index] = true;
         }
     }
-    if members.iter().any(|m| !m) || entries != tree.objects.len() - 1 {
+    for (index, object) in tree
+        .objects
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !members[*i])
+    {
+        let p = *paths.get(parent(&object.path)).ok_or(Error::Binding)?;
+        let count = unnamed
+            .get_mut(&(p, object.content))
+            .ok_or(Error::Binding)?;
+        if !object.directory || p <= index || *count == 0 {
+            return Err(Error::Binding);
+        }
+        *count -= 1;
+    }
+    if unnamed.values().any(|count| *count != 0) || entries != tree.objects.len() - 1 {
         return Err(Error::Binding);
     }
     Ok((

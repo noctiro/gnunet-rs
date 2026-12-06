@@ -7,8 +7,8 @@ from _common import require_disjoint_output
 ROOT=Path(__file__).resolve().parents[3]
 TOOLS=ROOT/"tools"
 sys.path.insert(0,str(TOOLS))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 p=argparse.ArgumentParser();p.add_argument('--manifest',type=Path,required=True);p.add_argument('--target-dir',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--toolchain');a=p.parse_args();m=a.manifest.resolve();o=a.output.resolve()
 o=require_disjoint_output(o,[m.parent,Path(__file__).resolve().parent,a.target_dir.resolve()])
 o.mkdir(parents=True)
@@ -17,7 +17,7 @@ def sha(f):return hashlib.sha256(f.read_bytes()).hexdigest()
 metadata=json.loads(subprocess.check_output(['cargo',toolchain,'metadata','--offline','--locked','--manifest-path',str(m),'--format-version','1']))
 lock=Path(metadata['workspace_root'])/'Cargo.lock'
 # The exact selected local package may be a standalone package or a member.
-def snapshot():return {str(f):sha(f) for f in [Path(__file__),ROOT/'rust-toolchain.toml',TOOLS/'cargo_artifacts.py',TOOLS/'rust_toolchain.py',m,lock,*sorted((m.parent/'src').rglob('*'))] if f.is_file()}
+def snapshot():return {str(f):sha(f) for f in [Path(__file__),ROOT/'rust-toolchain.toml',ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE,m,lock,*sorted((m.parent/'src').rglob('*'))] if f.is_file()}
 before=snapshot();argv=['cargo',toolchain,'build','--offline','--locked','--lib','--manifest-path',str(m),'--target-dir',str(a.target_dir.resolve()),'--message-format=json'];r=subprocess.run(argv,capture_output=True);(o/'build.stdout').write_bytes(r.stdout);(o/'build.stderr').write_bytes(r.stderr)
 if r.returncode:raise RuntimeError('actual native build failed')
 artifacts=CargoArtifacts(r.stdout)

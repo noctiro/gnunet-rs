@@ -5,7 +5,6 @@ use crate::{
 };
 use gnunet_cadet_host::{self as cadet, EndpointSource};
 use gnunet_config::Configuration;
-use gnunet_crypto::Entropy;
 use gnunet_program_host::{policy::Level, reporting::Reporter, shared_clock::SharedClock};
 use gnunet_resolver_broker::{LiveConfiguration, broker, native_profile};
 use gnunet_service_runtime::{
@@ -14,6 +13,7 @@ use gnunet_service_runtime::{
 use gnunet_service_startup::StopSignals;
 use gnunet_seti as core;
 use gnunet_seti_host::{CloseCause, Error as NativeError, Event, Progress, Server};
+use gnunet_types::Entropy;
 use gnunet_types::Error as ProtocolError;
 use std::{
     error::Error,

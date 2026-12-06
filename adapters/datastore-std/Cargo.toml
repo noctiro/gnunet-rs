@@ -6,21 +6,37 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+backend = ["dep:gnunet-datastore", "dep:gnunet-native", "dep:gnunet-types", "dep:gnunet-wire", "dep:sha2"]
+client = ["dep:gnunet-client", "dep:gnunet-client-host", "dep:gnunet-service-runtime", "dep:gnunet-types", "dep:gnunet-wire", "dep:tokio"]
 default = []
-server = ["dep:gnunet-datastore", "dep:gnunet-crypto", "dep:gnunet-wire", "dep:gnunet-native", "dep:gnunet-resources", "dep:getrandom", "tokio/sync"]
+postgres = ["backend", "dep:gnunet-postgres-host", "dep:tokio", "dep:tokio-postgres"]
+sqlite = ["backend", "dep:gnunet-sqlite-host", "dep:rusqlite"]
+server = [
+    "dep:getrandom",
+    "gnunet-datastore/alloc",
+    "dep:gnunet-resources",
+    "dep:gnunet-service-runtime",
+    "dep:gnunet-types",
+    "dep:gnunet-wire",
+    "tokio/sync",
+]
 
 [dependencies]
-gnunet-client = { workspace = true, features = ["alloc"] }
-gnunet-client-host.workspace = true
-gnunet-service-runtime.workspace = true
-gnunet-types.workspace = true
-gnunet-datastore = { workspace = true, features = ["alloc"], optional = true }
-gnunet-crypto = { workspace = true, optional = true }
+gnunet-client = { workspace = true, features = ["alloc"], optional = true }
+gnunet-client-host = { workspace = true, optional = true }
+gnunet-service-runtime = { workspace = true, optional = true }
+gnunet-types = { workspace = true, optional = true }
+gnunet-datastore = { workspace = true, optional = true }
+gnunet-postgres-host = { workspace = true, optional = true }
 gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
+gnunet-sqlite-host = { workspace = true, optional = true }
 gnunet-wire = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 gnunet-native = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["net", "time", "rt"] }
+rusqlite = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net", "time", "rt"], optional = true }
+tokio-postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
 gnunet-config.workspace = true
@@ -29,3 +45,15 @@ tokio = { workspace = true, features = ["io-util"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "native"
+required-features = ["client"]
+
+[[test]]
+name = "postgres"
+required-features = ["postgres"]
+
+[[test]]
+name = "server"
+required-features = ["backend", "client", "server"]

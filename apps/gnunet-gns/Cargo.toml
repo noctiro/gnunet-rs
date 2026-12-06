@@ -10,7 +10,7 @@ gnunet-program-host = { workspace = true, features = ["resolver-broker", "binary
 gnunet-client-host.workspace = true
 gnunet-config.workspace = true
 gnunet-gns-client-host.workspace = true
-gnunet-gns-host.workspace = true
+gnunet-gns-api-host.workspace = true
 gnunet-identity-client-host.workspace = true
 gnunet-gnsrecord-text.workspace = true
 gnunet-dns.workspace = true

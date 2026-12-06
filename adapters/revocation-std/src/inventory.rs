@@ -193,7 +193,7 @@ impl Inventory {
     }
 
     pub(super) fn genesis_body(&mut self) -> Result<Body, Error> {
-        let (body, _unchanged) = self.image.prepare(*self.image.header(), None)?;
+        let (body, _unchanged) = self.image.prepare(|_, _| Ok(None))?;
         Ok(body)
     }
 
@@ -303,11 +303,10 @@ impl Inventory {
                 .try_reserve_exact(target - self.index.len())
                 .map_err(|_| Error::Capacity)?;
         }
-        let mut header = *self.image.header();
-        header[COUNT].copy_from_slice(&count.to_be_bytes());
-        let (body, update) = self
-            .image
-            .prepare(header, Some(RowEdit::Insert { index, row }))?;
+        let (body, update) = self.image.prepare(|header, _| {
+            header[COUNT].copy_from_slice(&count.to_be_bytes());
+            Ok(Some(RowEdit::Insert { index, row }))
+        })?;
         Ok((
             body,
             Planned {

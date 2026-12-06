@@ -4,12 +4,20 @@
 //! or media. Call carries private key bytes and deliberately has no Debug/Clone.
 //! Opaque key/signature extents are retained; the actual cryptographic owner
 //! must validate their supported typed encoding before use.
-use super::{Frame, MessageHeader, MessageType, message_type as mt};
+use super::{Frame, HEADER_LEN, MessageHeader, MessageType, message_type as mt};
 use gnunet_types::Error;
 /// Official signed ringing purpose.
 pub const RING_PURPOSE: u32 = 20;
 /// Exact signed purpose/port/target/expiration extent.
 pub const RING_INFO_BYTES: usize = 112;
+/// Wire prefix for local audio: the common header and the original call ID.
+pub const LOCAL_AUDIO_PREFIX_LEN: usize = HEADER_LEN + CID_LEN;
+
+const CID_LEN: usize = size_of::<u32>();
+const REGISTER_PAYLOAD_LEN: usize = 68;
+const CALL_PREFIX: usize = 104;
+const RING_PREFIX: usize = 8;
+const PEER_RING_PREFIX: usize = 20;
 fn array<const N: usize>(b: &[u8], at: usize) -> Result<&[u8; N], Error> {
     b.get(at..at.checked_add(N).ok_or(Error::Overflow)?)
         .ok_or(Error::Truncated)?
@@ -30,6 +38,12 @@ fn extent(prefix: usize, a: usize, b: usize) -> Result<usize, Error> {
 }
 fn exact(b: &[u8], n: usize) -> Result<(), Error> {
     if b.len() != n {
+        return Err(Error::Malformed);
+    }
+    Ok(())
+}
+fn exact_frame_extent(frame: Frame<'_>, prefix: usize, a: usize, b: usize) -> Result<(), Error> {
+    if frame.encoded_len() != extent(HEADER_LEN + prefix, a, b)? {
         return Err(Error::Malformed);
     }
     Ok(())
@@ -163,114 +177,122 @@ pub enum Message<'a> {
 }
 impl<'a> Message<'a> {
     /// Decode exactly one complete frame, preserving reserved and original bytes.
+    /// See [`Self::decode_frame`] for payload and type errors.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
-        let f = Frame::decode(input)?;
-        let t = f.header().message_type();
+        Self::decode_frame(Frame::decode(input)?)
+    }
+
+    /// Decode a framed payload without parsing its common header again.
+    /// `Unsupported` means the message type is unknown to this codec. Known
+    /// types with invalid payloads return their validation error.
+    pub fn decode_frame(frame: Frame<'a>) -> Result<Self, Error> {
+        let t = frame.header().message_type();
+        let payload = frame.payload();
         match t {
-            mt::CONVERSATION_AUDIO => Ok(Self::HelperAudio(&input[4..])),
+            mt::CONVERSATION_AUDIO => Ok(Self::HelperAudio(payload)),
             mt::CONVERSATION_CS_PHONE_REGISTER => {
-                exact(input, 72)?;
+                exact(payload, REGISTER_PAYLOAD_LEN)?;
                 Ok(Self::Register {
-                    reserved: u32be(input, 4)?,
-                    port: array(input, 8)?,
+                    reserved: u32be(payload, 0)?,
+                    port: array(payload, 4)?,
                 })
             }
             mt::CONVERSATION_CS_PHONE_CALL => {
-                let n = usize::try_from(u32be(input, 104)?).map_err(|_| Error::TooLarge)?;
-                exact(input, extent(108, n, 0)?)?;
+                let n = usize::try_from(u32be(payload, 100)?).map_err(|_| Error::TooLarge)?;
+                exact_frame_extent(frame, CALL_PREFIX, n, 0)?;
                 Ok(Self::Call {
-                    reserved: u32be(input, 4)?,
-                    target: array(input, 8)?,
-                    port: array(input, 40)?,
-                    private_key: &input[108..],
+                    reserved: u32be(payload, 0)?,
+                    target: array(payload, 4)?,
+                    port: array(payload, 36)?,
+                    private_key: &payload[CALL_PREFIX..],
                 })
             }
             mt::CONVERSATION_CS_PHONE_RING => {
-                let n = usize::try_from(u32be(input, 8)?).map_err(|_| Error::TooLarge)?;
-                exact(input, extent(12, n, 0)?)?;
+                let n = usize::try_from(u32be(payload, 4)?).map_err(|_| Error::TooLarge)?;
+                exact_frame_extent(frame, RING_PREFIX, n, 0)?;
                 Ok(Self::Ring {
-                    cid: u32be(input, 4)?,
-                    public_key: &input[12..],
+                    cid: u32be(payload, 0)?,
+                    public_key: &payload[RING_PREFIX..],
                 })
             }
             mt::CONVERSATION_CS_AUDIO => Ok(Self::Audio {
-                cid: u32be(input, 4)?,
-                data: input.get(8..).ok_or(Error::Truncated)?,
+                cid: u32be(payload, 0)?,
+                data: payload.get(CID_LEN..).ok_or(Error::Truncated)?,
             }),
             mt::CONVERSATION_CADET_PHONE_RING => {
-                let key = usize::try_from(u32be(input, 16)?).map_err(|_| Error::TooLarge)?;
-                let sig = usize::try_from(u32be(input, 20)?).map_err(|_| Error::TooLarge)?;
-                exact(input, extent(24, key, sig)?)?;
-                let end = extent(24, key, 0)?;
+                let key = usize::try_from(u32be(payload, 12)?).map_err(|_| Error::TooLarge)?;
+                let sig = usize::try_from(u32be(payload, 16)?).map_err(|_| Error::TooLarge)?;
+                exact_frame_extent(frame, PEER_RING_PREFIX, key, sig)?;
+                let end = PEER_RING_PREFIX + key;
                 Ok(Self::PeerRing {
-                    reserved: u32be(input, 4)?,
-                    expiration: u64be(input, 8)?,
-                    public_key: &input[24..end],
-                    signature: &input[end..],
+                    reserved: u32be(payload, 0)?,
+                    expiration: u64be(payload, 4)?,
+                    public_key: &payload[PEER_RING_PREFIX..end],
+                    signature: &payload[end..],
                 })
             }
-            mt::CONVERSATION_CADET_AUDIO => Ok(Self::PeerAudio(&input[4..])),
+            mt::CONVERSATION_CADET_AUDIO => Ok(Self::PeerAudio(payload)),
             _ => {
                 if let Ok(action) = ClientControl::decode(t) {
-                    exact(input, 8)?;
+                    exact(payload, CID_LEN)?;
                     Ok(Self::Control {
                         action,
-                        cid: u32be(input, 4)?,
+                        cid: u32be(payload, 0)?,
                     })
                 } else {
                     let action = PeerControl::decode(t)?;
-                    exact(input, 4)?;
+                    exact(payload, 0)?;
                     Ok(Self::PeerControl(action))
                 }
             }
         }
     }
-    fn shape(&self) -> Result<(MessageType, usize), Error> {
-        let (kind, n) = match self {
-            Self::HelperAudio(b) => (mt::CONVERSATION_AUDIO, extent(4, b.len(), 0)?),
-            Self::Register { .. } => (mt::CONVERSATION_CS_PHONE_REGISTER, 72),
+    fn header(&self) -> Result<MessageHeader, Error> {
+        let (kind, payload_len) = match self {
+            Self::HelperAudio(b) => (mt::CONVERSATION_AUDIO, b.len()),
+            Self::Register { .. } => (mt::CONVERSATION_CS_PHONE_REGISTER, REGISTER_PAYLOAD_LEN),
             Self::Call { private_key, .. } => (
                 mt::CONVERSATION_CS_PHONE_CALL,
-                extent(108, private_key.len(), 0)?,
+                extent(CALL_PREFIX, private_key.len(), 0)?,
             ),
             Self::Ring { public_key, .. } => (
                 mt::CONVERSATION_CS_PHONE_RING,
-                extent(12, public_key.len(), 0)?,
+                extent(RING_PREFIX, public_key.len(), 0)?,
             ),
-            Self::Control { action, .. } => (action.kind(), 8),
-            Self::Audio { data, .. } => (mt::CONVERSATION_CS_AUDIO, extent(8, data.len(), 0)?),
+            Self::Control { action, .. } => (action.kind(), CID_LEN),
+            Self::Audio { data, .. } => {
+                (mt::CONVERSATION_CS_AUDIO, extent(CID_LEN, data.len(), 0)?)
+            }
             Self::PeerRing {
                 public_key,
                 signature,
                 ..
             } => (
                 mt::CONVERSATION_CADET_PHONE_RING,
-                extent(24, public_key.len(), signature.len())?,
+                extent(PEER_RING_PREFIX, public_key.len(), signature.len())?,
             ),
-            Self::PeerControl(action) => (action.kind(), 4),
-            Self::PeerAudio(b) => (mt::CONVERSATION_CADET_AUDIO, extent(4, b.len(), 0)?),
+            Self::PeerControl(action) => (action.kind(), 0),
+            Self::PeerAudio(b) => (mt::CONVERSATION_CADET_AUDIO, b.len()),
         };
-        MessageHeader::from_total_size(kind, n)?;
-        Ok((kind, n))
+        MessageHeader::new(kind, payload_len)
     }
     /// Checked complete extent, before any output or admission.
     pub fn encoded_len(&self) -> Result<usize, Error> {
-        Ok(self.shape()?.1)
+        Ok(self.header()?.size())
     }
     /// Encode into caller storage. Every fallible shape/extent check precedes
     /// mutation; no private allocation, signature or media conversion occurs.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
-        let (kind, n) = self.shape()?;
-        if out.len() < n {
-            return Err(Error::Capacity);
-        }
-        let out = &mut out[..n];
-        MessageHeader::from_total_size(kind, n)?.encode(out)?;
+        let header = self.header()?;
+        let n = header.size();
+        let frame = out.get_mut(..n).ok_or(Error::Capacity)?;
+        header.encode(frame)?;
+        let payload = &mut frame[HEADER_LEN..];
         match self {
-            Self::HelperAudio(b) | Self::PeerAudio(b) => out[4..].copy_from_slice(b),
+            Self::HelperAudio(b) | Self::PeerAudio(b) => payload.copy_from_slice(b),
             Self::Register { reserved, port } => {
-                out[4..8].copy_from_slice(&reserved.to_be_bytes());
-                out[8..72].copy_from_slice(*port);
+                payload[..4].copy_from_slice(&reserved.to_be_bytes());
+                payload[4..].copy_from_slice(*port);
             }
             Self::Call {
                 reserved,
@@ -278,21 +300,23 @@ impl<'a> Message<'a> {
                 port,
                 private_key,
             } => {
-                out[4..8].copy_from_slice(&reserved.to_be_bytes());
-                out[8..40].copy_from_slice(*target);
-                out[40..104].copy_from_slice(*port);
-                out[104..108].copy_from_slice(&(private_key.len() as u32).to_be_bytes());
-                out[108..].copy_from_slice(private_key);
+                payload[..4].copy_from_slice(&reserved.to_be_bytes());
+                payload[4..36].copy_from_slice(*target);
+                payload[36..100].copy_from_slice(*port);
+                payload[100..CALL_PREFIX]
+                    .copy_from_slice(&(private_key.len() as u32).to_be_bytes());
+                payload[CALL_PREFIX..].copy_from_slice(private_key);
             }
             Self::Ring { cid, public_key } => {
-                out[4..8].copy_from_slice(&cid.to_be_bytes());
-                out[8..12].copy_from_slice(&(public_key.len() as u32).to_be_bytes());
-                out[12..].copy_from_slice(public_key);
+                payload[..CID_LEN].copy_from_slice(&cid.to_be_bytes());
+                payload[CID_LEN..RING_PREFIX]
+                    .copy_from_slice(&(public_key.len() as u32).to_be_bytes());
+                payload[RING_PREFIX..].copy_from_slice(public_key);
             }
-            Self::Control { cid, .. } => out[4..8].copy_from_slice(&cid.to_be_bytes()),
+            Self::Control { cid, .. } => payload.copy_from_slice(&cid.to_be_bytes()),
             Self::Audio { cid, data } => {
-                out[4..8].copy_from_slice(&cid.to_be_bytes());
-                out[8..].copy_from_slice(data);
+                payload[..CID_LEN].copy_from_slice(&cid.to_be_bytes());
+                payload[CID_LEN..].copy_from_slice(data);
             }
             Self::PeerRing {
                 reserved,
@@ -300,13 +324,14 @@ impl<'a> Message<'a> {
                 public_key,
                 signature,
             } => {
-                let end = 24 + public_key.len();
-                out[4..8].copy_from_slice(&reserved.to_be_bytes());
-                out[8..16].copy_from_slice(&expiration.to_be_bytes());
-                out[16..20].copy_from_slice(&(public_key.len() as u32).to_be_bytes());
-                out[20..24].copy_from_slice(&(signature.len() as u32).to_be_bytes());
-                out[24..end].copy_from_slice(public_key);
-                out[end..].copy_from_slice(signature);
+                let end = PEER_RING_PREFIX + public_key.len();
+                payload[..4].copy_from_slice(&reserved.to_be_bytes());
+                payload[4..12].copy_from_slice(&expiration.to_be_bytes());
+                payload[12..16].copy_from_slice(&(public_key.len() as u32).to_be_bytes());
+                payload[16..PEER_RING_PREFIX]
+                    .copy_from_slice(&(signature.len() as u32).to_be_bytes());
+                payload[PEER_RING_PREFIX..end].copy_from_slice(public_key);
+                payload[end..].copy_from_slice(signature);
             }
             Self::PeerControl(_) => {}
         }

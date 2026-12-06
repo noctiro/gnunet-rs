@@ -21,8 +21,10 @@ and expiry are not authenticated by PEERSTORE. Returned `Observation` owns the
 exact original RECORD frame and records its original MQ, operation and actual
 iteration/initial-monitor/live phase; structural decoding adds no peer proof.
 
-Every operation requires a finite original absolute UTC deadline, independently
-of a stored record's cache expiry. Original request bytes remain bounded
+STORE, iteration and monitoring accept an optional absolute UTC deadline,
+independent of a record's cache expiry. With `None` the request has no active
+deadline entry or alarm. Cancellation still starts a finite drain period.
+Original request bytes remain bounded
 by `source_bytes`; the shared physical FIFO has independent retained frame/byte
 bounds. Operation rows and their completion queue grow with admitted work,
 within the configured limit. When requests overlap, the client indexes active

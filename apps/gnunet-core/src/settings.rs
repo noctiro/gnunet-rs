@@ -13,16 +13,11 @@ pub(super) struct Settings {
 }
 const SECTION: &[u8] = b"core-cli-rust";
 fn number(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Failure> {
-    Ok(c.get(SECTION, key)
-        .map(|_| c.get_number(SECTION, key))
-        .transpose()?
-        .unwrap_or(default))
+    Ok(c.get_optional_number(SECTION, key)?.unwrap_or(default))
 }
 fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
     let value = c
-        .get(SECTION, key)
-        .map(|_| c.get_time(SECTION, key))
-        .transpose()?
+        .get_optional_time(SECTION, key)?
         .unwrap_or(u64::try_from(default.as_micros())?);
     let value = Duration::from_micros(value);
     if value.is_zero()

@@ -1,37 +1,19 @@
 //! CHK measurement through ordinary file/tree encoding without a storage owner.
-use super::{Failure, Limits, Policy, extraction_limits, finish};
+use super::{Failure, Limits, Policy, selection::Selection};
 use crate::{
     Buffers, Control, Progress,
-    extraction::{self, Budget, Context, MetadataSettings, descriptor_info},
-    input_tree::InputDir,
+    extraction::{Budget, Context, MetadataSettings},
+    input_tree::{InputDir, Kind, Selected},
     publication::plan::{
         self,
-        tree::{Event, MeasuredObject, MetadataProvider, Observer, emit, root_file_progress},
+        tree::{Event, MeasuredObject, MetadataSite, Observer, emit, root_file_progress},
     },
 };
 use std::{
     cell::{Cell, RefCell},
-    fs::{self, File},
+    io::Seek,
     path::Path,
 };
-
-struct Metadata<'a, C>(extraction::Extractor<'a, C>);
-
-impl<C: FnMut(Progress) -> Control> MetadataProvider for Metadata<'_, C> {
-    fn prepare(
-        &mut self,
-        source: &File,
-        relative: &Path,
-        directory: bool,
-        base: &[u8],
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, plan::Error> {
-        Ok(self
-            .0
-            .extract_one(source, relative, directory, base, max_bytes)?
-            .wire)
-    }
-}
 
 /// Compute exact CHK values with ordinary selected publication metadata. Work
 /// is bounded and cancellable. This operation owns no repository or service.
@@ -65,87 +47,57 @@ pub fn simulate(
         }),
     };
     context.check()?;
-    let observed = fs::symlink_metadata(input)?;
-    if observed.file_type().is_symlink() || (!observed.is_dir() && !observed.is_file()) {
-        return Err(Failure::Policy);
-    }
-    let mut extractor = Metadata(extraction::Extractor::new(
-        input,
-        policy.metadata,
-        extraction_limits(limits),
-        &context,
-        &metadata,
-    )?);
-    extractor.0.content_file_bytes = if observed.is_dir() {
-        limits.plan.tree.max_file_bytes
+    let mut source = Selected::open(input)?;
+    let original = source.stamp();
+    let mut selected = Selection::scan(&source, limits, policy, metadata, &context, &mut observer)?;
+    let (input, file) = source.encoding_input();
+    let objects = if original.kind == Kind::Directory {
+        let directory = InputDir::from_descriptor(file)?;
+        plan::tree::measure_tree_observed(
+            plan::tree::Source::Indexed {
+                input: &directory,
+                named_root: input,
+            },
+            plan::tree::Encoding {
+                buffers,
+                limits: plan_limits,
+                metadata: &mut selected,
+                observer: observer.take(),
+            },
+            |p| context.report(p),
+        )?
     } else {
-        limits.plan.file.max_file_bytes
+        if original.bytes > plan_limits.file.max_file_bytes {
+            return Err(plan::Error::Limit.into());
+        }
+        emit(&mut observer, Event::ScanComplete)?;
+        selected.take(
+            file,
+            Path::new(""),
+            MetadataSite::File,
+            policy.metadata.max_metadata_bytes,
+        )?;
+        emit(&mut observer, Event::Extracted(Path::new("")))?;
+        emit(&mut observer, Event::MetadataComplete)?;
+        file.rewind()?;
+        let (content, _) = buffers
+            .measure(
+                file,
+                original.bytes,
+                plan_limits.file,
+                root_file_progress(&mut observer, original.bytes, |p| context.report(p)),
+            )
+            .map_err(plan::Error::from)?;
+        if crate::input::named_info(input)? != crate::input::file_info(file)? {
+            return Err(plan::Error::from(crate::Error::SourceChanged).into());
+        }
+        context.check()?;
+        vec![MeasuredObject {
+            relative: Default::default(),
+            content,
+        }]
     };
-    extractor.0.manual = metadata.manual();
-    extractor.0.provider =
-        metadata.open(&context, policy.metadata, extractor.0.content_file_bytes)?;
-    let result = if observed.is_dir() {
-        InputDir::open(input)
-            .map_err(|error| {
-                plan::Error::from(crate::network::tree_publish::TreePublishCause::Source(
-                    error,
-                ))
-            })
-            .and_then(|directory| {
-                plan::tree::measure_tree_observed(
-                    &directory,
-                    input,
-                    buffers,
-                    plan_limits,
-                    &mut extractor,
-                    observer.take(),
-                    |p| context.report(p),
-                )
-            })
-            .map_err(Failure::from)
-    } else {
-        (|| -> Result<Vec<MeasuredObject>, Failure> {
-            let mut file = crate::input::open_exact(input)?;
-            let original = crate::input::file_info(&file)?;
-            if original.bytes > plan_limits.file.max_file_bytes {
-                return Err(plan::Error::Limit.into());
-            }
-            emit(
-                &mut observer,
-                Event::Scanning {
-                    relative: Path::new(""),
-                    directory: false,
-                },
-            )?;
-            emit(&mut observer, Event::ScanComplete)?;
-            extractor.prepare(
-                &file,
-                Path::new(""),
-                false,
-                &[],
-                policy.metadata.max_metadata_bytes,
-            )?;
-            emit(&mut observer, Event::Extracted(Path::new("")))?;
-            emit(&mut observer, Event::MetadataComplete)?;
-            let (content, _) = buffers
-                .measure(
-                    &mut file,
-                    original.bytes,
-                    plan_limits.file,
-                    root_file_progress(&mut observer, original.bytes, |p| context.report(p)),
-                )
-                .map_err(plan::Error::from)?;
-            if descriptor_info(&file)? != original
-                || crate::input::file_info(&crate::input::open_exact(input)?)? != original
-            {
-                return Err(plan::Error::from(crate::Error::SourceChanged).into());
-            }
-            context.check()?;
-            Ok(vec![MeasuredObject {
-                relative: Default::default(),
-                content,
-            }])
-        })()
-    };
-    finish(extractor.0.provider.take(), result)
+    source.verify()?;
+    selected.complete()?;
+    Ok(objects)
 }

@@ -2,10 +2,23 @@
 
 `gnunet-revocation-host` serves REVOCATION IPC and replicates durable facts over
 the shared CORE and SETU clients. It uses one verification worker and one
-snapshot worker. Certificate, proof-of-work and IPC types live in
-`gnunet-revocation`.
+snapshot worker. `gnunet-revocation` owns the certificate and proof-of-work
+rules; the network owner uses `gnunet-hash` for the SETU application ID and peer
+ordering.
 
-The caller opens a new marked `Namespace::Revocation` store and passes its actual `Loaded` receipt, external CORE/SETU allocation domains, fixed endpoint sources, the same `Arc<dyn RuntimeClock>`, service ACL/Unix credential policy, resource limits, and explicit native ABI profiles to `Server::recover`. That method creates exactly two named workers. `Server::admit` is available for actual `AcceptedConnection` composition; `poll`/`drive` accept canonical listeners. Observations describe original admissions, bytes, statuses, and commits. `shutdown` physically closes all application/CORE/SETU MQs first, then drains the original admitted file job and joins both original workers; first service error, independent storage/verifier/network errors and counters remain available. Drop also closes sources before any worker join.
+`Server::open` opens the marked REVOCATION snapshot and starts recovery using
+the supplied CORE and SETU sources, shared clock, service policy and limits.
+`Server::recover` accepts an already opened store and its recovery receipt.
+`Server::admit` takes an accepted connection; `poll` and `drive` accept
+canonical listeners. `shutdown` closes application, CORE and SETU streams,
+settles the original admitted file job and joins the verification and snapshot
+workers. It returns the service error, independent cleanup results and counters.
+
+`embedded::serve_embedded` binds one owner-only listener and uses the node's
+CORE and SETU sockets in the same private directory. It reports local readiness
+after recovering the committed inventory off the reactor. Keep the future live
+after requesting stop so it can settle recovery and retire the original listener
+and workers.
 
 An unknown certificate is checked in the CPU worker under its original logical
 deadline and native hard bound. The worker validates the signature and nonce

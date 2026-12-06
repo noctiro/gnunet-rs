@@ -188,6 +188,20 @@ mod tests {
     }
 
     #[test]
+    fn nrw_signature_must_be_in_its_own_field() {
+        let mut maker_note = note(b"Data");
+        // Reference the directory link (relative to the embedded TIFF header).
+        maker_note[28..32].copy_from_slice(&22_u32.to_be_bytes());
+        maker_note[32..36].copy_from_slice(b"NRW ");
+        let fields = extract(&file(1, 32803, 12, &maker_note, None));
+        assert!(
+            fields
+                .iter()
+                .any(|(kind, value)| *kind == MIME_TYPE && value == Subtype::Nef.mime())
+        );
+    }
+
+    #[test]
     fn identifies_nrw_by_the_ifd0_jpeg_only_with_qualified_raw_evidence() {
         let note = note(b"Data");
         const JPEG: &[u8] = b"\xff\xd8\xff\xd9";

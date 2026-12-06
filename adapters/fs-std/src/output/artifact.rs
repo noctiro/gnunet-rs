@@ -1,8 +1,11 @@
-//! No-clobber commit of caller-produced artifacts, without a content-authentication claim.
-use super::{CommitStage, OutputDir, components, ensure_absent, invalid_name};
+//! Commit caller-produced artifacts without a content-authentication claim.
+use super::{CommitStage, OutputDir, components, ensure_absent, invalid_name, split_file};
 use crate::Error;
+use gnunet_native::filesystem::{Directory, EntryInfo, file_links, publication};
 use std::{
+    ffi::OsStr,
     fmt,
+    fs::File,
     io::{self, Read, Write},
     path::Path,
 };
@@ -12,7 +15,7 @@ use std::{
 pub struct ArtifactReport {
     /// Bytes actually written to the exclusive temporary, including a partial prefix.
     pub bytes: u64,
-    /// Original final-name link and synchronization phase.
+    /// Original final-name publication and synchronization phase.
     pub stage: CommitStage,
 }
 /// Independent artifact production/commit and exact-temporary cleanup errors.
@@ -61,7 +64,84 @@ impl ArtifactFailure {
         })
     }
 }
+
+/// A single artifact update at a checked name in an owned output directory.
+/// If the name already existed, the original regular file remains held until
+/// the update has finished.
+pub struct ArtifactUpdate<'a> {
+    output: OutputDir,
+    name: &'a OsStr,
+    original: Option<File>,
+}
+
+impl ArtifactUpdate<'_> {
+    /// Stream and synchronize the replacement before changing the output name.
+    /// A target selected as absent is published with no replacement.
+    ///
+    /// # Errors
+    ///
+    /// Reports changed destination, source, and commit errors independently of
+    /// cleanup. A native failure can leave the final name or its barrier unknown.
+    pub fn write(
+        mut self,
+        source: &mut impl Read,
+        length: u64,
+    ) -> Result<ArtifactReport, Box<ArtifactFailure>> {
+        let parent = self
+            .output
+            .root
+            .duplicate()
+            .map_err(Error::from)
+            .map_err(ArtifactFailure::before)?;
+        self.output
+            .write_artifact_at(&parent, self.name, self.original.as_ref(), source, length)
+    }
+}
+
+fn require_original(parent: &Directory, name: &OsStr, original: &File) -> io::Result<()> {
+    if !parent.same_file(name, original)? || file_links(original)? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact destination changed or has multiple links",
+        ));
+    }
+    Ok(())
+}
+
 impl OutputDir {
+    /// Select an explicit artifact name for creation or regular-file replacement.
+    /// Replacement requires a trusted namespace without concurrent administration;
+    /// the original file is checked again before publication.
+    ///
+    /// # Errors
+    ///
+    /// Refuses symlinks, directories, multiply linked files and invalid names.
+    /// Filesystem or namespace admission errors are preserved. Nothing is written here.
+    pub fn plan_artifact_update(self, name: &OsStr) -> crate::Result<ArtifactUpdate<'_>> {
+        if components(Path::new(name))?.nth(1).is_some() {
+            return Err(invalid_name());
+        }
+        let original = match self.root.entry_info(name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+            Ok(EntryInfo::File(info)) => {
+                self.root.validate_namespace()?;
+                let original = self.root.open_file(name)?;
+                if super::FileIdentity::of(&original)? != info.identity {
+                    return Err(io::Error::other("artifact destination changed on open").into());
+                }
+                require_original(&self.root, name, &original)?;
+                Some(original)
+            }
+            Ok(EntryInfo::Directory(_) | EntryInfo::Other) => return Err(invalid_name()),
+        };
+        Ok(ArtifactUpdate {
+            output: self,
+            name,
+            original,
+        })
+    }
+
     /// Stream exactly `length` caller-produced bytes into the existing anchored
     /// temporary/no-clobber commit machinery. Existing ancestors are required;
     /// neither an existing target nor a symlink is replaced. An extra or missing
@@ -77,17 +157,24 @@ impl OutputDir {
         source: &mut impl Read,
         length: u64,
     ) -> Result<ArtifactReport, Box<ArtifactFailure>> {
-        let parts = components(relative.as_ref()).map_err(ArtifactFailure::before)?;
-        let (name, ancestors) = parts
-            .split_last()
-            .ok_or_else(invalid_name)
-            .map_err(ArtifactFailure::before)?;
+        let (name, ancestors) = split_file(relative.as_ref()).map_err(ArtifactFailure::before)?;
         let parent = self
-            .parent_existing(ancestors)
+            .open_parents(ancestors)
             .map_err(ArtifactFailure::before)?;
         ensure_absent(&parent, name).map_err(ArtifactFailure::before)?;
+        self.write_artifact_at(&parent, name, None, source, length)
+    }
+
+    fn write_artifact_at(
+        &mut self,
+        parent: &Directory,
+        name: &OsStr,
+        original: Option<&File>,
+        source: &mut impl Read,
+        length: u64,
+    ) -> Result<ArtifactReport, Box<ArtifactFailure>> {
         let mut temporary = self
-            .temporary(&parent, name)
+            .temporary(parent, name)
             .map_err(ArtifactFailure::before)?;
         let mut report = ArtifactReport {
             bytes: 0,
@@ -144,17 +231,27 @@ impl OutputDir {
                 )
                 .into());
             }
-            temporary.file.sync_all()?;
-            temporary.check_name()?;
-            report.stage = CommitStage::LinkedUnknown;
-            if let Err(source) =
-                parent.link_file_from(temporary.parent, &temporary.name, &temporary.file, name)
-            {
-                return Err(Error::Io(source));
+            if let Some(original) = original {
+                publication::seal_retained(
+                    parent,
+                    &temporary.name,
+                    &mut temporary.file,
+                    report.bytes,
+                )
+                .map_err(io::Error::other)?;
+                parent.validate_namespace()?;
+                require_original(parent, name, original)?;
+                report.stage = CommitStage::LinkedUnknown;
+                parent.replace_file(&temporary.name, &temporary.file, name)?;
+            } else {
+                temporary.file.sync_all()?;
+                temporary.check_name()?;
+                report.stage = CommitStage::LinkedUnknown;
+                parent.link_file_from(temporary.parent, &temporary.name, &temporary.file, name)?;
             }
-            temporary.check_link_at(&parent, name)?;
+            temporary.check_link_at(parent, name)?;
             let directory_sync = parent.sync()?;
-            temporary.check_link_at(&parent, name)?;
+            temporary.check_link_at(parent, name)?;
             report.stage = CommitStage::FileSynchronized(directory_sync);
             Ok(())
         })()

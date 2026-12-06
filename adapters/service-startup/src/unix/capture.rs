@@ -387,10 +387,6 @@ fn invalid(m: &'static str) -> io::Error {
 }
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::unwrap_used,
-        reason = "Pure deterministic component fixtures unwrap only fixed valid local test values"
-    )]
     use super::*;
     #[test]
     fn native_hex_prefix_and_full_unsigned_profiles_are_distinct() {
@@ -414,17 +410,15 @@ mod tests {
         assert_eq!(unsigned(b"-1"), Some(u32::MAX));
     }
     #[test]
-    fn full_count_preflight_rejects_missing_extra_and_preserves_empty_components() {
+    fn full_count_preflight_rejects_missing_extra_and_preserves_empty_components() -> io::Result<()>
+    {
         assert_eq!(
-            declaration(Some(OsStr::new("2")), Some(OsStr::new(":128::160:"))).unwrap(),
+            declaration(Some(OsStr::new("2")), Some(OsStr::new(":128::160:")))?,
             vec![128, 160]
         );
         assert!(declaration(Some(OsStr::new("2")), Some(OsStr::new("128"))).is_err());
         assert!(declaration(Some(OsStr::new("1")), Some(OsStr::new("128:160"))).is_err());
-        assert!(
-            declaration(Some(OsStr::new("bogus")), Some(OsStr::new("128")))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(declaration(Some(OsStr::new("bogus")), Some(OsStr::new("128")))?.is_empty());
+        Ok(())
     }
 }

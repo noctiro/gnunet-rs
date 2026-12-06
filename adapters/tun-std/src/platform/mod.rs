@@ -6,7 +6,7 @@ use std::{ffi::CString, io, os::fd::OwnedFd};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(super) use linux::{apply, open, open_exclusive, verify};
+pub(super) use linux::{allow_asymmetric_ipv4, apply, open, open_exclusive, verify};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

@@ -2,11 +2,11 @@
 
 use std::borrow::Cow;
 
-use hkdf::{GenericHkdf, HmacImpl};
-use ml_kem::{
-    Decapsulate, DecapsulationKey512, DecapsulationKey768, DecapsulationKey1024, KeyExport, Seed,
-    kem::Decapsulator,
+use fips203::{
+    SharedSecretKey, ml_kem_512, ml_kem_768, ml_kem_1024,
+    traits::{Decaps, KeyGen, SerDes},
 };
+use hkdf::{GenericHkdf, HmacImpl};
 use p256::elliptic_curve::pkcs8::{PrivateKeyInfoRef, der::Decode};
 use sha2::{Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
@@ -20,6 +20,9 @@ use super::{
 
 const ML_KEM_OID: &[u8] = b"\x60\x86\x48\x01\x65\x03\x04\x04";
 const HKDF_OID: &[u8] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x03";
+const SEED_PART_BYTES: usize = 32;
+// The encapsulation key in dk is followed by H(ek) and the rejection seed z.
+const EXPANDED_TRAILER_BYTES: usize = 32 + SEED_PART_BYTES;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Algorithm {
@@ -40,9 +43,9 @@ impl Algorithm {
 
     const fn ciphertext_bytes(self) -> usize {
         match self {
-            Self::MlKem512 => 768,
-            Self::MlKem768 => 1088,
-            Self::MlKem1024 => 1568,
+            Self::MlKem512 => ml_kem_512::CT_LEN,
+            Self::MlKem768 => ml_kem_768::CT_LEN,
+            Self::MlKem1024 => ml_kem_1024::CT_LEN,
         }
     }
 
@@ -63,9 +66,9 @@ pub(super) fn supports(oid: &[u8]) -> bool {
 pub(super) struct Key(KeyMaterial);
 
 enum KeyMaterial {
-    MlKem512(Box<DecapsulationKey512>),
-    MlKem768(Box<DecapsulationKey768>),
-    MlKem1024(Box<DecapsulationKey1024>),
+    MlKem512(Box<ml_kem_512::DecapsKey>),
+    MlKem768(Box<ml_kem_768::DecapsKey>),
+    MlKem1024(Box<ml_kem_1024::DecapsKey>),
 }
 
 impl Key {
@@ -89,9 +92,15 @@ impl Key {
         }
         let private = PrivateEncoding::parse(pkcs8.private_key.as_bytes())?;
         let key = match algorithm {
-            Algorithm::MlKem512 => KeyMaterial::MlKem512(Box::new(private.bind(public)?)),
-            Algorithm::MlKem768 => KeyMaterial::MlKem768(Box::new(private.bind(public)?)),
-            Algorithm::MlKem1024 => KeyMaterial::MlKem1024(Box::new(private.bind(public)?)),
+            Algorithm::MlKem512 => {
+                KeyMaterial::MlKem512(private.bind::<ml_kem_512::KG, _, _>(public)?)
+            }
+            Algorithm::MlKem768 => {
+                KeyMaterial::MlKem768(private.bind::<ml_kem_768::KG, _, _>(public)?)
+            }
+            Algorithm::MlKem1024 => {
+                KeyMaterial::MlKem1024(private.bind::<ml_kem_1024::KG, _, _>(public)?)
+            }
         };
         Some(Self(key))
     }
@@ -109,37 +118,63 @@ impl Key {
         ciphertext: &[u8],
         use_secret: impl FnOnce(&[u8]) -> Option<T>,
     ) -> Option<T> {
-        let mut secret = match &self.0 {
-            KeyMaterial::MlKem512(key) => key.decapsulate_slice(ciphertext).ok()?,
-            KeyMaterial::MlKem768(key) => key.decapsulate_slice(ciphertext).ok()?,
-            KeyMaterial::MlKem1024(key) => key.decapsulate_slice(ciphertext).ok()?,
+        let secret = match &self.0 {
+            KeyMaterial::MlKem512(key) => decapsulate(key.as_ref(), ciphertext)?,
+            KeyMaterial::MlKem768(key) => decapsulate(key.as_ref(), ciphertext)?,
+            KeyMaterial::MlKem1024(key) => decapsulate(key.as_ref(), ciphertext)?,
         };
-        let result = use_secret(secret.as_slice());
-        secret.as_mut_slice().zeroize();
-        result
+        let secret = Zeroizing::new(secret.into_bytes());
+        use_secret(secret.as_slice())
+    }
+}
+
+fn decapsulate<D, C>(key: &D, ciphertext: &[u8]) -> Option<SharedSecretKey>
+where
+    D: Decaps<CipherText = C, SharedSecretKey = SharedSecretKey>,
+    C: SerDes,
+    C::ByteArray: for<'a> TryFrom<&'a [u8]>,
+{
+    let ciphertext = C::try_from_bytes(ciphertext.try_into().ok()?).ok()?;
+    key.try_decaps(&ciphertext).ok()
+}
+
+#[derive(Clone, Copy)]
+struct Seed<'a> {
+    d: &'a [u8; SEED_PART_BYTES],
+    z: &'a [u8; SEED_PART_BYTES],
+}
+
+impl<'a> Seed<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (d, z) = bytes.split_first_chunk()?;
+        Some(Self {
+            d,
+            z: z.try_into().ok()?,
+        })
+    }
+
+    fn expand<G: KeyGen>(self) -> (G::EncapsKey, G::DecapsKey) {
+        G::keygen_from_seed(*self.d, *self.z)
     }
 }
 
 enum PrivateEncoding<'a> {
-    Seed(&'a Seed),
+    Seed(Seed<'a>),
     Expanded(&'a [u8]),
-    Both { seed: &'a Seed, expanded: &'a [u8] },
+    Both { seed: Seed<'a>, expanded: &'a [u8] },
 }
 
 impl<'a> PrivateEncoding<'a> {
     fn parse(encoded: &'a [u8]) -> Option<Self> {
         match encoded.first().copied()? {
             IMPLICIT_OCTETS => {
-                let seed = Der::single(encoded, IMPLICIT_OCTETS)?
-                    .data
-                    .try_into()
-                    .ok()?;
+                let seed = Seed::parse(Der::single(encoded, IMPLICIT_OCTETS)?.data)?;
                 Some(Self::Seed(seed))
             }
             OCTETS => Some(Self::Expanded(Der::single(encoded, OCTETS)?.data)),
             SEQUENCE => {
                 let mut fields = Ber::der_sequence(encoded)?;
-                let seed = fields.take(OCTETS)?.data.try_into().ok()?;
+                let seed = Seed::parse(fields.take(OCTETS)?.data)?;
                 let expanded = fields.take(OCTETS)?.data;
                 fields.finish()?;
                 Some(Self::Both { seed, expanded })
@@ -148,30 +183,38 @@ impl<'a> PrivateEncoding<'a> {
         }
     }
 
-    #[expect(
-        deprecated,
-        reason = "RFC 9935 requires importing expanded ML-KEM decapsulation keys"
-    )]
-    fn bind<Key>(self, expected: &[u8]) -> Option<Key>
+    fn bind<G, const EK: usize, const DK: usize>(self, public: &[u8]) -> Option<Box<G::DecapsKey>>
     where
-        Key: Decapsulator + From<Seed> + ml_kem::ExpandedKeyEncoding,
+        G: KeyGen,
+        G::EncapsKey: SerDes<ByteArray = [u8; EK]>,
+        G::DecapsKey: Clone + SerDes<ByteArray = [u8; DK]>,
     {
+        let public: &[u8; EK] = public.try_into().ok()?;
         let key = match self {
-            Self::Seed(seed) => Key::from(*seed),
-            // RustCrypto checks the FIPS 203 public key hash during import.
-            Self::Expanded(expanded) => Key::from_expanded_bytes(expanded.try_into().ok()?).ok()?,
-            Self::Both { seed, expanded } => {
-                let key = Key::from(*seed);
-                let mut actual = key.to_expanded_bytes();
-                let consistent = bool::from(actual.as_slice().ct_eq(expanded));
-                actual.as_mut_slice().zeroize();
-                if !consistent {
+            Self::Expanded(expanded) => {
+                let expanded: &[u8; DK] = expanded.try_into().ok()?;
+                let public_end = DK - EXPANDED_TRAILER_BYTES;
+                if &expanded[public_end - EK..public_end] != public {
                     return None;
+                }
+                // The backend checks the embedded key, its hash, and secret coefficients.
+                G::DecapsKey::try_from_bytes(*expanded).ok()?
+            }
+            Self::Seed(seed) | Self::Both { seed, .. } => {
+                let (generated, key) = seed.expand::<G>();
+                if generated.into_bytes() != *public {
+                    return None;
+                }
+                if let Self::Both { expanded, .. } = self {
+                    let actual = Zeroizing::new(key.clone().into_bytes());
+                    if !bool::from(actual.as_slice().ct_eq(expanded)) {
+                        return None;
+                    }
                 }
                 key
             }
         };
-        (key.encapsulation_key().to_bytes().as_slice() == expected).then_some(key)
+        Some(Box::new(key))
     }
 }
 

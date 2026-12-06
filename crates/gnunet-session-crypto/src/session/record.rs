@@ -6,7 +6,7 @@ use crate::{
 };
 use chacha20::{ChaChaCore, R20, variants::Ietf};
 use cipher::{KeyIvInit, StreamCipherCore};
-use gnunet_crypto::HkdfSha256;
+use gnunet_hash::HkdfSha256;
 use gnunet_types::Error;
 use zeroize::Zeroizing;
 
@@ -34,7 +34,13 @@ impl AeadMaterial {
         &self.nonce
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "cake",
+        feature = "exchange",
+        feature = "tcp",
+        feature = "udp"
+    ))]
     pub(crate) fn test_key(&self) -> &[u8; 32] {
         &self.key
     }

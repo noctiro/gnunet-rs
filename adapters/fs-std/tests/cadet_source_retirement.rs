@@ -1,9 +1,5 @@
 //! Two bounded source-owner models; no native service/worker is started.
 #![cfg(feature = "server")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Owner models distinguish an admitted operation's actual terminal, an unsubmitted continuation and a permanently unavailable dependency"
-)]
 use gnunet_fs_host::server::{
     self,
     cadet_server::source::{

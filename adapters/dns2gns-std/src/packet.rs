@@ -5,7 +5,8 @@
 use gnunet_dns::{
     self as dns, AbsoluteTime, Arena, Header, Name, Packet, PacketScratch, RData, Record,
 };
-use gnunet_gnsrecord::{RecordData, RecordSet, RecordType};
+use gnunet_gns_client_host::AnswerRecords;
+use gnunet_gnsrecord::{RecordData, RecordType};
 use gnunet_types::Error as Fault;
 use std::{
     borrow::Cow,
@@ -352,7 +353,7 @@ impl Response {
     /// the old proxy's C-string consumer, its first label byte is not text.
     pub fn from_gns(
         query: &Query,
-        records: RecordSet<'_>,
+        records: AnswerRecords<'_>,
         now: AbsoluteTime,
         limits: Limits,
     ) -> Result<Self, Failure> {
@@ -596,9 +597,13 @@ impl fmt::Debug for Reply {
 
 /// Validate the actual selected upstream in addition to the native request
 /// token checked by the caller. The expected ID is the stub's actual wire ID,
-/// which may differ from the original client's ID. Restore only that original
-/// ID after source/QR/opcode/complete-question validation. TC can legitimately
+/// which may differ from the original client's ID. Only restore that original
+/// ID after source/QR/opcode/complete-question validation succeeds. TC can
 /// truncate its RR body; a non-TC response must parse all counted records.
+///
+/// # Errors
+/// Returns a mismatch, malformed packet or resource error without modifying
+/// the upstream datagram.
 pub fn validate_upstream(
     query: &Query,
     raw: &[u8],
@@ -607,7 +612,7 @@ pub fn validate_upstream(
     expected_upstream_id: [u8; 2],
     now: AbsoluteTime,
     limits: Limits,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<(), Failure> {
     limits.validate()?;
     if actual_source != expected_source {
         return Err(Failure::Source);
@@ -638,9 +643,7 @@ pub fn validate_upstream(
     if !header.flags.message_truncated() {
         with_packet(raw, now, limits, |_| Ok(()))?;
     }
-    let mut bytes = copy(raw)?;
-    bytes[..2].copy_from_slice(&query.id());
-    Ok(bytes)
+    Ok(())
 }
 
 fn expiration(record: RecordData<'_>, now: AbsoluteTime) -> AbsoluteTime {
@@ -684,14 +687,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Checks the forwarded bytes after matching the expanded question"
-    )]
     fn compressed_query_matches_the_original_upstream_question() -> Result<(), Failure> {
         // The question points forward to its uncompressed name in the tail.
         const RAW: &[u8] = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\xc0\x12\0\x01\0\x01\x01x\0";
-        const REPLY: &[u8] = b"\x56\x78\x81\x80\0\x01\0\0\0\0\0\0\x01X\0\0\x01\0\x01";
+        const REPLY: &[u8; 19] = b"\x56\x78\x81\x80\0\x01\0\0\0\0\0\0\x01X\0\0\x01\0\x01";
         let now = AbsoluteTime::UNIX_EPOCH;
         let limits = Limits::default();
         let mut workspace = gnunet_idna::Workspace::new();
@@ -702,19 +701,28 @@ mod tests {
         );
         let query = Query::parse(RAW, now, limits, &idna)?;
         let endpoint = SocketAddr::from(([127, 0, 0, 1], 53));
-        let reply =
-            validate_upstream(&query, REPLY, endpoint, endpoint, [0x56, 0x78], now, limits)?;
+        let id = [0x56, 0x78];
+        validate_upstream(&query, REPLY, endpoint, endpoint, id, now, limits)?;
         assert_eq!(query.raw(), RAW);
-        assert_eq!(&reply[..2], &RAW[..2]);
-        assert_eq!(&reply[2..], &REPLY[2..]);
+        let other = SocketAddr::from(([127, 0, 0, 1], 5353));
+        assert!(matches!(
+            validate_upstream(&query, REPLY, endpoint, other, id, now, limits),
+            Err(Failure::Source)
+        ));
+        assert!(matches!(
+            validate_upstream(&query, REPLY, endpoint, endpoint, query.id(), now, limits),
+            Err(Failure::Identifier)
+        ));
+        let mut unrelated = *REPLY;
+        unrelated[13] = b'y';
+        assert!(matches!(
+            validate_upstream(&query, &unrelated, endpoint, endpoint, id, now, limits),
+            Err(Failure::Question)
+        ));
         Ok(())
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Checks acceptance and refusal at the exact expanded packet size"
-    )]
     fn parses_query_at_exact_arena_limit() -> Result<(), Failure> {
         const RAW: &[u8] = &[
             0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, // Header.

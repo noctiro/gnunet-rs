@@ -91,5 +91,4 @@ configuration, parent control and diagnostics. `Limits` selects finite resource
 and operation bounds; `Limits.profile` selects the PILS interpretation independently
 of the Unix packet format. Both endpoint selectors must use the same caller-owned
 clock and Resolver context. Native AF_UNIX datagrams are required; this host is
-built on Unix targets. Remaining platform and official-peer qualification is
-tracked in [implementation status](../../IMPLEMENTATION_STATUS.md).
+built on Unix targets.

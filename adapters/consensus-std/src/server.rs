@@ -25,7 +25,7 @@ struct Running {
     future: Pin<Box<dyn Future<Output = SessionReport>>>,
 }
 /// Real ordinary SERVICE owner. Every original local future is polled here;
-/// there is no spawn, hidden runtime, cross-session PILS identity or source reuse.
+/// there is no spawn, hidden runtime, cross-session source reuse.
 pub struct Server {
     sources: Sources,
     limits: ServerLimits,
@@ -43,7 +43,7 @@ pub struct Server {
     report: Report,
 }
 impl Server {
-    /// Reserve only bounded session/registry metadata. No socket, PILS, SET,
+    /// Reserve only bounded session/registry metadata. No socket, SET,
     /// native timer, secret or implicit source is started before actual polling.
     pub fn new(
         sources: Sources,
@@ -108,7 +108,7 @@ impl Server {
     pub fn clock(&self) -> Arc<dyn gnunet_service_runtime::clock::RuntimeClock> {
         self.sources.clock()
     }
-    /// SERVICE IPC admission is active. This does not assert a live PILS/SET
+    /// SERVICE IPC admission is active. This does not assert a live SET
     /// dependency, consensus result, peer acceptance or runtime interop proof.
     #[must_use]
     pub fn ready(&self) -> bool {

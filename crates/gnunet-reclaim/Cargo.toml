@@ -7,12 +7,12 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["zeroize/alloc"]
+alloc = ["gnunet-wire/alloc", "zeroize/alloc"]
 
 [dependencies]
 gnunet-gnsrecord.workspace = true
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
+gnunet-wire = { workspace = true, features = ["namestore"] }
 zeroize.workspace = true
 
 [lints]

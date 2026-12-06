@@ -44,9 +44,32 @@ impl Drop for Lease {
             .set(self.quota.used.get().saturating_sub(self.bytes));
     }
 }
-/// One zeroizing immutable business payload; diagnostics expose only its size.
-/// No Clone/Hash/Serialize or ownership extraction exposes private material.
-pub struct Blob {
+pub(super) fn encode_bytes(
+    quota: &Rc<Quota>,
+    len: usize,
+    metadata: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
+) -> Result<(Zeroizing<Vec<u8>>, Lease), Error> {
+    if len > quota.limits.frame_bytes {
+        return Err(Error::TooLarge);
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes.try_reserve_exact(len).map_err(|_| Error::Capacity)?;
+    let lease = quota.reserve(
+        bytes
+            .capacity()
+            .checked_add(metadata)
+            .ok_or(Error::Overflow)?,
+    )?;
+    bytes.resize(len, 0);
+    if encode(&mut bytes)? != len {
+        return Err(Error::Malformed);
+    }
+    Ok((bytes, lease))
+}
+
+/// Immutable business payload whose diagnostics expose only its size.
+pub(super) struct Blob {
     bytes: Zeroizing<Vec<u8>>,
     _lease: Lease,
 }
@@ -56,21 +79,7 @@ impl Blob {
         len: usize,
         encode: impl FnOnce(&mut [u8]) -> Result<usize, Error>,
     ) -> Result<Self, Error> {
-        if len > quota.limits.frame_bytes {
-            return Err(Error::TooLarge);
-        }
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes.try_reserve_exact(len).map_err(|_| Error::Capacity)?;
-        let lease = quota.reserve(
-            bytes
-                .capacity()
-                .checked_add(mem::size_of::<Self>())
-                .ok_or(Error::Overflow)?,
-        )?;
-        bytes.resize(len, 0);
-        if encode(&mut bytes)? != len {
-            return Err(Error::Malformed);
-        }
+        let (bytes, lease) = encode_bytes(quota, len, mem::size_of::<Self>(), encode)?;
         Ok(Self {
             bytes,
             _lease: lease,
@@ -91,11 +100,6 @@ impl Blob {
     #[must_use]
     pub fn len(&self) -> usize {
         self.bytes.len()
-    }
-    /// Whether the original serialization is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
     }
 }
 impl fmt::Debug for Blob {

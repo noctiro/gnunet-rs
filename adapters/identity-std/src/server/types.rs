@@ -84,7 +84,7 @@ impl Default for Limits {
             output_frames: 2,
             output_bytes: 131070,
             io_slice_bytes: 65535,
-            snapshot_body_bytes: 4 * 1024 * 1024,
+            snapshot_body_bytes: backend::Limits::default().body_bytes,
             retained_versions: 8,
             first_input: Duration::from_secs(30),
             input_lifetime: Duration::from_secs(30),

@@ -1,18 +1,22 @@
 use super::{
-    memory::{Lease, Quota, Table},
+    input::{Checked, Original},
+    memory::{Lease, Quota, Table, encode_bytes},
+    output::{PendingOutput, PreparedResponse},
+    plan::failure_response,
     records::Row,
-    types::{Domain, SourceData, request_key},
+    types::{Domain, SourceData},
     *,
 };
 use crate::{
     Identifier,
+    fixed::Store,
     ipc::{Iteration, Request},
 };
 use alloc::rc::Rc;
 use core::{cell::Cell, mem};
 use gnunet_gnsrecord::ZoneKey;
 use gnunet_types::Error;
-use gnunet_wire::official::namestore::Records;
+use gnunet_wire::official::{OwnedFrame, namestore::Records};
 /// Caller-owned shared bounded business allocation/source domain. Construction
 /// opens no identity, resolver, store, provider, key file or background worker.
 pub struct Factory {
@@ -37,7 +41,10 @@ impl Factory {
         })
     }
     /// Current charged retained bytes, including original jobs/sources outliving
-    /// this Factory. Allocator headers and caller/native buffers are separate.
+    /// this Factory. A queued response remains charged until the original
+    /// write or queue retires, even while its bytes are owned by native I/O.
+    /// This is a quota counter; native I/O may count the same frame toward
+    /// its own limits.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         self.quota.used.get()
@@ -67,79 +74,104 @@ impl Factory {
             _lease: lease,
         })))
     }
-    /// Retain one original complete active request and original finite deadline.
-    /// NEXT/STOP must target the existing Job through next/cancel; they never
-    /// allocate a new iterator generation. No request is automatically replayed.
+    /// Encode and retain a new request built from typed caller values.
+    /// NEXT/STOP must target an existing iterator.
     pub fn start(&self, request: Request<'_>, now: u64, deadline: u64) -> Result<Job, Error> {
+        self.check_start(now, deadline)?;
+        let (bytes, lease) = encode_bytes(
+            &self.quota,
+            request.encoded_len()?,
+            mem::size_of::<Original>(),
+            |out| request.encode(out),
+        )?;
+        let decoded = Request::decode(&bytes)?;
+        let checked = Checked::from_request(&bytes, decoded)?;
+        let seed = self.prepare(&checked, &bytes)?;
+        Ok(self.publish(
+            checked,
+            OwnedFrame::from_zeroizing(bytes),
+            lease,
+            seed,
+            now,
+            deadline,
+        ))
+    }
+
+    /// Admit one checked original start frame and retain its immutable storage.
+    /// Transferable backing moves when it fits the job's frame limit. Borrowed
+    /// input is copied once, preserving the caller's receive cache.
+    ///
+    /// # Errors
+    /// Deadline, quota and initialization refusal leave the original input
+    /// unchanged. An admitted business failure owns its official reply.
+    pub fn start_frame(&self, start: Start<'_>, now: u64, deadline: u64) -> Result<Job, Error> {
+        self.check_start(now, deadline)?;
+        let Start { mut input, checked } = start;
+        let (frame, (lease, seed)) =
+            input.try_retain_with(self.quota.limits.frame_bytes, |bytes, capacity| {
+                let lease = Original::charge(&self.quota, capacity)?;
+                let seed = self.prepare(&checked, bytes)?;
+                Ok((lease, seed))
+            })?;
+        Ok(self.publish(checked, frame, lease, seed, now, deadline))
+    }
+
+    fn check_start(&self, now: u64, deadline: u64) -> Result<(), Error> {
         if deadline <= now || deadline == u64::MAX {
             return Err(Error::Deadline);
         }
-        let mode = match request {
-            Request::StoreAttribute { .. } => Mode::StoreAttribute,
-            Request::StoreCredential { .. } => Mode::StoreCredential,
-            Request::DeleteAttribute { .. } => Mode::DeleteAttribute,
-            Request::DeleteCredential { .. } => Mode::DeleteCredential,
-            Request::IssueTicket { attributes, .. } => {
-                if attributes.len() > self.quota.limits.items {
-                    return Err(Error::Capacity);
-                }
-                Mode::Issue
-            }
-            Request::RevokeTicket { .. } => Mode::Revoke,
-            Request::ConsumeTicket { ticket, .. } => {
-                // The C consumer reads the issuer key before inspecting status.
-                // Refuse a capability without that original public authority
-                // before a job can manufacture a keyless failure response.
-                super::records::capability(ticket)?;
-                Mode::Consume
-            }
-            Request::IterateStart { kind, .. } => Mode::Iterate(kind),
-            _ => return Err(Error::InvalidInput),
-        };
-        if self.quota.jobs.get() == self.quota.limits.jobs {
+        if self.quota.jobs.get() >= self.quota.limits.jobs {
             return Err(Error::Capacity);
         }
-        let original = Blob::encode(&self.quota, request.encoded_len()?, |o| request.encode(o))?;
-        let lease = self.quota.reserve(
+        Ok(())
+    }
+
+    fn prepare(&self, checked: &Checked, bytes: &[u8]) -> Result<Seed, Error> {
+        let quota = &self.quota;
+        checked.validate_limits(quota)?;
+        let limits = quota.limits;
+        let maximum = limits
+            .rows
+            .checked_mul(2)
+            .and_then(|n| limits.items.checked_mul(2).and_then(|x| n.checked_add(x)))
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::Overflow)?;
+        let lease = quota.reserve(
             mem::size_of::<Job>()
                 .checked_add(super::memory::rc_cost::<Domain>()?)
                 .ok_or(Error::Overflow)?,
         )?;
-        let rows = Table::new(&self.quota, self.quota.limits.rows)?;
-        let maximum = self
-            .quota
-            .limits
-            .rows
-            .checked_mul(2)
-            .and_then(|n| {
-                self.quota
-                    .limits
-                    .items
-                    .checked_mul(2)
-                    .and_then(|x| n.checked_add(x))
-            })
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::Overflow)?;
-        let changes = Table::new(&self.quota, maximum)?;
-        let attributes = Table::new(&self.quota, self.quota.limits.items)?;
-        let presentations = Table::new(&self.quota, self.quota.limits.items)?;
-        let references = Table::new(&self.quota, self.quota.limits.items)?;
-        let rotations = Table::new(&self.quota, self.quota.limits.items)?;
-        let removed = Table::new(&self.quota, self.quota.limits.items)?;
-        let mut job = Job {
-            quota: self.quota.clone(),
-            _lease: lease,
-            domain: Rc::new(Domain { _private: 0 }),
-            original,
-            mode,
-            phase: Phase::Idle,
-            deadline,
-            serial: 0,
-            pending: None,
-            attempt: None,
-            output: None,
-            end: None,
-            committed: 0,
+        let rows = Table::new(quota, limits.rows)?;
+        let mut changes = Table::new(quota, maximum)?;
+        let attributes = Table::new(quota, limits.items)?;
+        let presentations = Table::new(quota, limits.items)?;
+        let references = Table::new(quota, limits.items)?;
+        let rotations = Table::new(quota, limits.items)?;
+        let removed = Table::new(quota, limits.items)?;
+        let first = match checked.mode {
+            Mode::StoreAttribute | Mode::StoreCredential => {
+                let store = Store::from_request(Request::decode(bytes)?).ok_or(Error::Conflict)?;
+                if store.requested_id().is_zero() {
+                    First::Effect(Phase::Scan)
+                } else {
+                    match Row::store(quota, store, None).and_then(|row| changes.push(row)) {
+                        Ok(()) => First::Effect(Phase::Writing(0)),
+                        Err(error) => First::Failure(
+                            error,
+                            PreparedResponse::encode(
+                                quota,
+                                failure_response(checked.mode, checked.rid, checked.issuer, error),
+                            )?,
+                        ),
+                    }
+                }
+            }
+            Mode::DeleteAttribute | Mode::DeleteCredential => First::Effect(Phase::Scan),
+            Mode::Issue | Mode::Revoke | Mode::Iterate(_) => First::Effect(Phase::Public),
+            Mode::Consume => First::Effect(Phase::ConsumeAuth),
+        };
+        Ok(Seed {
+            lease,
             rows,
             changes,
             attributes,
@@ -147,8 +179,70 @@ impl Factory {
             references,
             rotations,
             removed,
+            first,
+        })
+    }
+
+    fn publish(
+        &self,
+        checked: Checked,
+        frame: OwnedFrame,
+        frame_lease: Lease,
+        seed: Seed,
+        now: u64,
+        deadline: u64,
+    ) -> Job {
+        // All fallible work completed before the original receive frame moved.
+        let domain = Rc::new(Domain { _private: 0 });
+        let serial = 1;
+        let (phase, pending, output, end) = match seed.first {
+            First::Effect(phase) => (
+                phase,
+                Some(Effect {
+                    domain: domain.clone(),
+                    serial,
+                }),
+                None,
+                None,
+            ),
+            First::Failure(error, response) => (
+                Phase::Idle,
+                None,
+                Some(response.pending(
+                    Output {
+                        domain: domain.clone(),
+                        serial,
+                    },
+                    true,
+                )),
+                Some(End::Failed(error)),
+            ),
+        };
+        let (mode, issuer) = (checked.mode, checked.issuer);
+        self.quota.jobs.set(self.quota.jobs.get() + 1);
+        Job {
+            quota: self.quota.clone(),
+            _lease: seed.lease,
+            domain,
+            original: Original::new(frame, frame_lease, checked),
+            mode,
+            phase,
+            deadline,
+            serial,
+            pending,
+            attempt: None,
+            output,
+            end,
+            committed: 0,
+            rows: seed.rows,
+            changes: seed.changes,
+            attributes: seed.attributes,
+            presentations: seed.presentations,
+            references: seed.references,
+            rotations: seed.rotations,
+            removed: seed.removed,
             snapshot: None,
-            issuer: None,
+            issuer,
             ticket: None,
             last_exposure: Exposure::Unsent,
             last_code: None,
@@ -157,19 +251,27 @@ impl Factory {
             work_left: Cell::new(self.quota.limits.work_units),
             credit: 1,
             cursor: 0,
-        };
-        self.quota.jobs.set(
-            self.quota
-                .jobs
-                .get()
-                .checked_add(1)
-                .ok_or(Error::Overflow)?,
-        );
-        if let Err(error) = job.initialize() {
-            job.fail(error)?;
         }
-        Ok(job)
     }
+}
+
+// The first transition and all capacity checks are prepared while input is
+// still on its original receive cursor.
+struct Seed {
+    lease: Lease,
+    rows: Table<Row>,
+    changes: Table<Row>,
+    attributes: Table<Blob>,
+    presentations: Table<Blob>,
+    references: Table<OwnedId>,
+    rotations: Table<Rotation>,
+    removed: Table<OwnedId>,
+    first: First,
+}
+
+enum First {
+    Effect(Phase),
+    Failure(Error, PreparedResponse),
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Mode {
@@ -217,20 +319,13 @@ pub(super) struct Rotation {
     pub new: Option<OwnedId>,
     pub moves_credential: bool,
 }
-pub(super) struct PendingOutput {
-    pub token: Output,
-    pub bytes: Blob,
-    pub stage: u8,
-    pub exposed: usize,
-    pub final_item: bool,
-}
 /// One original actual business operation. Keep its owner until native provider
 /// and output debts actually retire. Drop never pretends to cancel external IO.
 pub struct Job {
     pub(super) quota: Rc<Quota>,
     _lease: Lease,
     pub(super) domain: Rc<Domain>,
-    pub(super) original: Blob,
+    pub(super) original: Original,
     pub(super) mode: Mode,
     pub(super) phase: Phase,
     pub(super) deadline: u64,
@@ -268,10 +363,10 @@ impl Job {
         consume_work(&self.work_left, units)
     }
     pub(super) fn request(&self) -> Result<Request<'_>, Error> {
-        Request::decode(self.original.expose())
+        self.original.request()
     }
     pub(super) fn key(&self) -> Result<gnunet_wire::official::identity::SecretKeyView<'_>, Error> {
-        request_key(self.request()?).ok_or(Error::InvalidInput)
+        self.original.key()
     }
     pub(super) fn transition(&mut self, phase: Phase) -> Result<(), Error> {
         if self.attempt.is_some() {
@@ -334,8 +429,24 @@ impl Job {
         };
     }
     /// Original request id only; no private effect metadata enters wire.
-    pub fn request_id(&self) -> Result<u32, Error> {
-        Ok(self.request()?.request_id())
+    #[must_use]
+    pub const fn request_id(&self) -> u32 {
+        self.original.request_id()
+    }
+
+    /// Exact iterator family of the original request, if any.
+    #[must_use]
+    pub const fn iteration(&self) -> Option<Iteration> {
+        match self.mode {
+            Mode::Iterate(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// Whether the original request is a read-only ticket consumption.
+    #[must_use]
+    pub const fn is_consume(&self) -> bool {
+        matches!(self.mode, Mode::Consume)
     }
     /// Original deadline, never extended by a retry, completion or late poll.
     #[must_use]
@@ -650,9 +761,7 @@ impl Job {
         if self.attempt.is_none() {
             self.phase = Phase::Idle
         }
-        if self.output.as_ref().is_some_and(|o| o.stage == 0) {
-            self.output = None;
-        }
+        self.discard_prepared_output();
     }
     /// Check the caller's original absolute clock. Source revocation stops new
     /// state immediately, while actual old IO receipts remain independently due.
@@ -676,9 +785,7 @@ impl Job {
             Some(End::Cancelled | End::Deadline | End::SourceLost | End::Unknown)
         ) {
             self.pending = None;
-            if self.output.as_ref().is_some_and(|o| o.stage == 0) {
-                self.output = None;
-            }
+            self.discard_prepared_output();
         }
     }
     /// Actual official NEXT from the original app source, one credit per request.
@@ -699,62 +806,6 @@ impl Job {
             self.iteration_output()?;
         }
         Ok(())
-    }
-    /// Borrow the one exact immutable response, prepared only once. Its bytes
-    /// carry the original official RID and omit all private effect/source IDs.
-    #[must_use]
-    pub fn response(&self) -> Option<ResponseView<'_>> {
-        self.output.as_ref().map(|o| ResponseView {
-            output: &o.token,
-            bytes: &o.bytes,
-        })
-    }
-    /// Actual immutable app-MQ admission, distinct from business provider success.
-    pub fn output_queued(&mut self, token: &Output) -> Result<(), Error> {
-        let o = self.output.as_mut().ok_or(Error::Stale)?;
-        if o.token != *token || o.stage != 0 {
-            return Err(Error::Replay);
-        }
-        o.stage = 1;
-        Ok(())
-    }
-    /// Actual positive original response write exposure.
-    pub fn output_exposed(&mut self, token: &Output, bytes: usize) -> Result<(), Error> {
-        let o = self.output.as_mut().ok_or(Error::Stale)?;
-        if o.token != *token || o.stage == 0 || bytes == 0 {
-            return Err(Error::Stale);
-        }
-        o.exposed = o
-            .exposed
-            .checked_add(bytes)
-            .filter(|n| *n <= o.bytes.len())
-            .ok_or(Error::Overflow)?;
-        o.stage = 2;
-        Ok(())
-    }
-    /// Whole original response actually wrote. This grants no remote consumption
-    /// or extra iterator credit. Natural END finishes only after this receipt.
-    pub fn output_written(&mut self, token: &Output) -> Result<(), Error> {
-        let o = self.output.as_ref().ok_or(Error::Stale)?;
-        if o.token != *token || o.exposed != o.bytes.len() {
-            return Err(Error::Conflict);
-        }
-        let final_item = o.final_item;
-        self.output = None;
-        if final_item {
-            if self.end.is_none() {
-                self.end = Some(End::Complete)
-            }
-        } else if self.end.is_none() && self.phase == Phase::Idle {
-            self.iteration_output()?;
-        }
-        Ok(())
-    }
-    /// Actual original app-MQ physical loss; it erases undelivered output but
-    /// never retires a still-live independent NAMESTORE/GNS provider operation.
-    pub fn output_lost(&mut self) {
-        self.output = None;
-        self.cancel();
     }
 }
 

@@ -4,7 +4,6 @@ use super::{Policy, Stop};
 use crate::{
     Buffers, Control,
     durable::store::{self, Store},
-    ipc,
     network::{self, DownloadOptions},
     probe_task,
     search::{OwnerStamp, ResultId, Session, probe},
@@ -252,10 +251,7 @@ fn field(hash: &mut Hash512State, bytes: &[u8]) -> Result<(), Error> {
     hash.update(bytes);
     Ok(())
 }
-fn context<F, const KNOWN: usize>(session: &Session<'_, F, KNOWN>) -> Result<[u8; 64], Error>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+fn context<const KNOWN: usize>(session: &Session<'_, KNOWN>) -> Result<[u8; 64], Error> {
     let mut hash = Hash512State::new();
     hash.update(b"gnunet-rs/fs/probe-context/1");
     hash.update(&session.options.anonymity.to_be_bytes());
@@ -287,14 +283,11 @@ where
     }
     Ok(hash.finish())
 }
-fn options<F, const KNOWN: usize>(
-    session: &Session<'_, F, KNOWN>,
+fn options<const KNOWN: usize>(
+    session: &Session<'_, KNOWN>,
     uri: Uri<'_>,
     policy: &Policy,
-) -> network::probe::Options
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+) -> network::probe::Options {
     let mut transfer = match uri {
         Uri::Location(loc) => DownloadOptions::location(loc, AbsoluteTime::from_micros(0)),
         _ => DownloadOptions::new(AbsoluteTime::from_micros(0)),
@@ -322,15 +315,12 @@ fn same_options(a: network::probe::Options, b: network::probe::Options) -> bool 
         && a.transfer.limits.max_file_bytes == b.transfer.limits.max_file_bytes
         && a.transfer.limits.max_encoded_bytes == b.transfer.limits.max_encoded_bytes
 }
-pub(super) fn prepare<F, const KNOWN: usize>(
+pub(super) fn prepare<const KNOWN: usize>(
     persistence: Option<&mut Persistence>,
-    session: &Session<'_, F, KNOWN>,
+    session: &Session<'_, KNOWN>,
     result: ResultId,
     policy: &Policy,
-) -> Result<Prepared, Error>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+) -> Result<Prepared, Error> {
     let Some(persistence) = persistence else {
         return Ok(Prepared {
             task: None,
@@ -512,7 +502,7 @@ pub(super) async fn run(
             }
         })
         .await;
-    let wanted = if stop.is_requested() {
+    let wanted = if stop.is_requested() || completion.retirement_requested() {
         probe_task::Control::Pause
     } else {
         probe_task::Control::Continue

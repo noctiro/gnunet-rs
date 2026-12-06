@@ -1,0 +1,27 @@
+name: Desktop profiles
+
+on:
+  workflow_call:
+    outputs:
+      matrix:
+        description: Native verification and packaging targets
+        value: ${{ jobs.profiles.outputs.matrix }}
+
+permissions:
+  contents: read
+
+jobs:
+  profiles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.profiles.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: profiles
+        shell: bash
+        run: |
+          matrix=$(python3 -I -B tools/ci/desktop matrix)
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"

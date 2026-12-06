@@ -1,0 +1,360 @@
+name: GNUnet C and Rust performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      workload:
+        description: Select the workload group to compare
+        type: choice
+        default: base32
+        options:
+          - all
+          - ipc
+          - ipc-allocations
+          - nat
+          - arm-lifecycle
+          - arm-on-demand
+          - base32
+          - ecc
+          - fs-scan
+          - fs-content
+          - fs-publish
+          - fs-download
+          - fs-allocations
+          - gns-local
+          - gns-delegated
+          - dht-cache
+          - dht-put-get
+          - tcp-peers
+          - udp-peers
+          - tcp-mixed
+          - udp-mixed
+          - tcp-paced
+          - udp-paced
+          - peer-allocations
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gnunet-performance-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TMPDIR: /tmp
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      freebsd: ${{ steps.select.outputs.freebsd }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check benchmark controls
+        run: |
+          python3 -B -m unittest discover -s tools/ci/performance
+          python3 -B -m unittest discover -s tools/performance/compare
+      - name: Select benchmark suites
+        id: select
+        shell: bash
+        env:
+          WORKLOAD: ${{ inputs.workload }}
+        run: |
+          python3 -I -B tools/ci/desktop matrix |
+            python3 -B tools/ci/performance/matrix.py plan "$WORKLOAD" >> "$GITHUB_OUTPUT"
+
+  compare-freebsd:
+    name: ${{ matrix.suite }} on FreeBSD ${{ matrix.release }} (${{ matrix.machine }})
+    needs: plan
+    if: needs.plan.outputs.freebsd != ''
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.freebsd) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/freebsd-vm
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.machine }}
+          host: ${{ matrix.target }}
+          workload: performance
+          performance-workload: ${{ inputs.workload }}
+          performance-suite: ${{ matrix.suite }}
+      - name: Show FreeBSD comparisons
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          report=target/ci/freebsd/performance/summary.md
+          if [[ -s "$report" ]]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: gnunet-performance-${{ matrix.suite }}-${{ matrix.name }}
+          path: target/ci/freebsd
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+          retention-days: 14
+
+  compare:
+    name: ${{ matrix.suite }} on ${{ matrix.name }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          host: ${{ matrix.target }}
+      - name: Use a short macOS runtime directory without a symlink
+        if: runner.os == 'macOS'
+        run: printf '%s\n' 'TMPDIR=/private/tmp' >> "$GITHUB_ENV"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.12'
+      - name: Prepare Linux build dependencies and private networking tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential git curl iproute2 python3 python3-venv pkg-config gettext libltdl-dev libunistring-dev libsqlite3-dev libcurl4-gnutls-dev libgcrypt20-dev libgmp-dev libgnutls28-dev libidn2-dev
+      - name: Prepare macOS build dependencies
+        if: runner.os == 'macOS'
+        run: bash tools/ci/reference/macos-build-environment.sh false
+      - name: Bootstrap pinned C build dependencies
+        env: &reference_build_environment
+          PKG_CONFIG_PATH: ${{ env.REFERENCE_PKG_CONFIG_PATH || env.PKG_CONFIG_PATH }}
+          CPPFLAGS: ${{ env.REFERENCE_CPPFLAGS || env.CPPFLAGS }}
+          LDFLAGS: ${{ env.REFERENCE_LDFLAGS || env.LDFLAGS }}
+        run: |
+          python3 -B tools/reference/bootstrap_dependencies.py --output "$RUNNER_TEMP/reference-deps" --jobs 2
+      - name: Fetch the pinned official source
+        run: python3 -B tools/reference/checkout.py --submodules "$RUNNER_TEMP/gnunet-c"
+      - name: Build the official C baseline
+        id: reference
+        uses: ./.github/actions/build-daemon-reference
+        env: *reference_build_environment
+        with:
+          origin: pinned
+          source: ${{ runner.temp }}/gnunet-c
+          scope: ${{ matrix.scope }}
+          reference-options: ${{ matrix.reference_options }}
+          dependencies: ${{ runner.temp }}/reference-deps
+          jobs: '2'
+          build-type: release
+      - name: Record the runner and toolchain
+        run: |
+          mkdir -p target/performance/build
+          git rev-parse HEAD > target/performance/build/rust-revision.txt
+          rustc -vV > target/performance/build/rustc.txt
+          cc --version > target/performance/build/cc.txt
+          uname -a > target/performance/build/host-kernel.txt
+          if [[ $RUNNER_OS == Linux ]]; then
+            LC_ALL=C lscpu > target/performance/build/host-cpu.txt
+            dpkg-query -W > target/performance/build/system-packages.txt
+          else
+            sw_vers > target/performance/build/host-os.txt
+            sysctl hw.model hw.logicalcpu hw.physicalcpu hw.memsize > target/performance/build/host-cpu.txt
+            brew list --versions > target/performance/build/system-packages.txt
+          fi
+      - name: Install the benchmark command timer
+        id: hyperfine
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.hyperfine }}
+        run: sh tools/ci/performance/install-hyperfine.sh "$RUNNER_TEMP/hyperfine"
+      - name: Install Valgrind for allocation profiles
+        id: valgrind
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.heap }}
+        run: sudo apt-get install --no-install-recommends -y valgrind
+      - name: Compare installed standalone commands
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && steps.hyperfine.outcome == 'success' && matrix.suite == 'cli' }}
+        env:
+          C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
+          WORKLOAD: ${{ inputs.workload }}
+        run: |
+          python3 -B tools/ci/performance/cli_cases.py --workload "$WORKLOAD" --reference "$C_REFERENCE_RECEIPT" \
+            --hyperfine "$RUNNER_TEMP/hyperfine/bin/hyperfine" --output target/performance
+      - name: Compare local IPC services and clients
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.suite == 'ipc' && (matrix.native || matrix.nat || steps.valgrind.outcome == 'success') }}
+        env:
+          C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
+          NATIVE: ${{ matrix.native }}
+          NAT: ${{ matrix.nat }}
+          HAVE_HYPERFINE: ${{ steps.hyperfine.outcome == 'success' }}
+          HAVE_VALGRIND: ${{ steps.valgrind.outcome == 'success' }}
+        run: |
+          options=()
+          if [[ $NATIVE == true ]]; then options+=(--native --require-cli); fi
+          if [[ $NAT == true ]]; then options+=(--nat); fi
+          if [[ $HAVE_HYPERFINE == true ]]; then options+=(--hyperfine "$RUNNER_TEMP/hyperfine/bin/hyperfine"); fi
+          if [[ $HAVE_VALGRIND == true ]]; then options+=(--valgrind /usr/bin/valgrind); fi
+          python3 -B tools/ci/performance/local_ipc.py --reference "$C_REFERENCE_RECEIPT" \
+            --output target/performance "${options[@]}"
+      - name: Compare verified ARM service management and socket activation
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.suite == 'arm' }}
+        env:
+          C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
+          PROFILES: ${{ matrix.reports }}
+          HAVE_HYPERFINE: ${{ steps.hyperfine.outcome == 'success' }}
+        run: |
+          actors=target/performance/build/arm
+          python3 -B tools/performance/compare/arm_lifecycle.py build-actors --output "$actors" --jobs "$CARGO_BUILD_JOBS"
+          read -r -a profiles <<< "$PROFILES"
+          failed=0
+          for profile in "${profiles[@]}"; do
+            options=()
+            if [[ $profile == arm-lifecycle ]]; then
+              if [[ $HAVE_HYPERFINE != true ]]; then
+                echo "$profile requires Hyperfine" >&2
+                failed=1
+                continue
+              fi
+              options+=(--hyperfine "$RUNNER_TEMP/hyperfine/bin/hyperfine")
+            fi
+            python3 -B tools/performance/compare/arm_lifecycle.py --reference "$C_REFERENCE_RECEIPT" \
+              --rust-build-dir "$actors" --profile "$profile" --output "target/performance/$profile" \
+              "${options[@]}" || failed=1
+          done
+          exit "$failed"
+      - name: Compare verified FS workloads
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.suite == 'fs' }}
+        env:
+          C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
+          WORKLOAD: ${{ inputs.workload }}
+          HEAP: ${{ matrix.heap }}
+          HAVE_HYPERFINE: ${{ steps.hyperfine.outcome == 'success' }}
+          HAVE_VALGRIND: ${{ steps.valgrind.outcome == 'success' }}
+        run: |
+          options=()
+          if [[ $HEAP == true ]]; then options+=(--heap); fi
+          if [[ $HAVE_HYPERFINE == true ]]; then options+=(--hyperfine "$RUNNER_TEMP/hyperfine/bin/hyperfine"); fi
+          if [[ $HAVE_VALGRIND == true ]]; then options+=(--valgrind /usr/bin/valgrind); fi
+          python3 -B tools/ci/performance/fs_cases.py --workload "$WORKLOAD" --reference "$C_REFERENCE_RECEIPT" \
+            --output target/performance "${options[@]}"
+      - name: Compare RESOLVER hosts lookups and UDP cache misses
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.resolver }}
+        env:
+          C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
+        run: |
+          python3 -B tools/performance/compare/build_actor.py --app gnunet-service-resolver \
+            --output target/performance/build/resolver.json
+          failed=0
+          for profile in resolver resolver-dns; do
+            sh tools/ci/reference/with-private-network.sh resolver /usr/bin/python3 -B tools/performance/compare/run.py \
+              --profile "$profile" --reference "$C_REFERENCE_RECEIPT" --operations 2000 --timeout 90 \
+              --rust-service-build target/performance/build/resolver.json --output "target/performance/$profile" || failed=1
+          done
+          exit "$failed"
+      - name: Build the optimized Rust GNS deployment
+        id: gns_actors
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.suite == 'gns' }}
+        env:
+          WITH_CLI: ${{ matrix.hyperfine && steps.hyperfine.outcome == 'success' }}
+        run: |
+          options=()
+          if [[ $WITH_CLI == true ]]; then options+=(--with-cli); fi
+          python3 -B tools/performance/compare/gns_local.py build-actors \
+            --output target/performance/build/gns --jobs "$CARGO_BUILD_JOBS" "${options[@]}"
+      - name: Compare GNS lookups
+        if: ${{ !cancelled() && steps.gns_actors.outcome == 'success' }}
+        env:
+          C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
+          HAVE_HYPERFINE: ${{ steps.hyperfine.outcome == 'success' }}
+          REPORTS: ${{ matrix.reports }}
+        run: |
+          read -r -a profiles <<< "$REPORTS"
+          failed=0
+          for profile in "${profiles[@]}"; do
+            options=(--profile "$profile")
+            if [[ $profile == gns-local ]]; then
+              if [[ $HAVE_HYPERFINE != true ]]; then
+                echo "gns-local requires Hyperfine" >&2
+                failed=1
+                continue
+              fi
+              options+=(--hyperfine "$RUNNER_TEMP/hyperfine/bin/hyperfine")
+            fi
+            sh tools/ci/reference/with-private-network.sh gns_local /usr/bin/python3 -B \
+              tools/performance/compare/gns_local.py --reference "$C_REFERENCE_RECEIPT" \
+              --rust-build-dir target/performance/build/gns --output "target/performance/$profile" \
+              "${options[@]}" || failed=1
+          done
+          exit "$failed"
+      - name: Build the optimized Rust DHT and PILS services
+        id: dht_actors
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.suite == 'dht' }}
+        run: |
+          python3 -B tools/performance/compare/build_actor.py --app gnunet-service-dht \
+            --output target/performance/build/dht.json --no-default-features --features sqlite
+          python3 -B tools/performance/compare/build_actor.py --app gnunet-service-pils \
+            --output target/performance/build/pils.json
+      - name: Compare verified DHT cache operations
+        if: ${{ !cancelled() && steps.dht_actors.outcome == 'success' }}
+        env:
+          C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
+          WORKLOAD: ${{ inputs.workload }}
+        run: |
+          /usr/bin/python3 -B tools/ci/performance/dht_cases.py --workload "$WORKLOAD" \
+            --reference "$C_REFERENCE_RECEIPT" --rust-service-build target/performance/build/dht.json \
+            --rust-pils-build target/performance/build/pils.json --output target/performance
+      - name: Build the optimized Rust peer actors
+        id: peer_actors
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && matrix.peer_transport }}
+        run: |
+          python3 -B tools/performance/compare/build_actor.py --app gnunet-node \
+            --output target/performance/build/peer-node.json
+          python3 -B tools/performance/compare/build_actor.py --app gnunet-hello \
+            --output target/performance/build/peer-hello.json
+      - name: Compare verified peer traffic over IPv4 and IPv6
+        if: ${{ !cancelled() && steps.peer_actors.outcome == 'success' }}
+        env:
+          C_REFERENCE_RECEIPT: ${{ steps.reference.outputs.receipt }}
+          WORKLOAD: ${{ inputs.workload }}
+          PEER_TRANSPORT: ${{ matrix.peer_transport }}
+          HAVE_VALGRIND: ${{ steps.valgrind.outcome == 'success' }}
+        run: |
+          options=()
+          if [[ $HAVE_VALGRIND == true ]]; then options+=(--valgrind /usr/bin/valgrind); fi
+          /usr/bin/python3 -B tools/ci/performance/peer_cases.py \
+            --workload "$WORKLOAD" --transport "$PEER_TRANSPORT" --reference "$C_REFERENCE_RECEIPT" \
+            --rust-node-build target/performance/build/peer-node.json \
+            --rust-hello-build target/performance/build/peer-hello.json \
+            --output target/performance "${options[@]}"
+      - name: Summarize measurements
+        if: ${{ !cancelled() }}
+        env:
+          REPORTS: ${{ matrix.reports }}
+        run: |
+          read -r -a profiles <<< "$REPORTS"
+          mkdir -p target/performance
+          status=0
+          python3 -B tools/performance/compare/summary.py --require-primary-metrics \
+            "${profiles[@]/#/target/performance/}" > target/performance/summary.md || status=$?
+          cat target/performance/summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gnunet-performance-${{ matrix.suite }}-${{ matrix.name }}
+          path: |
+            target/performance
+            ${{ runner.temp }}/gnunet-c-daemons/**/*.log
+            ${{ runner.temp }}/gnunet-c-daemons/**/build-result.json
+            ${{ runner.temp }}/gnunet-c-daemons/**/meson-log.txt
+            ${{ runner.temp }}/reference-deps/*.log
+            ${{ runner.temp }}/reference-deps/dependency-result.json
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+          retention-days: 14

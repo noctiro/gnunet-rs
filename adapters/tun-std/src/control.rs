@@ -248,7 +248,7 @@ impl OwnedTun {
     /// Issue one bounded original configuration effect. No native change occurs.
     pub fn plan(&mut self, action: Action, until: Instant) -> io::Result<Effect> {
         action.validate()?;
-        if Instant::now() >= until || !self.epoch.current() {
+        if Instant::now() >= until || !self.epoch_ref().current() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "TUN effect deadline/source",
@@ -260,7 +260,7 @@ impl OwnedTun {
             .ok_or_else(|| invalid("effect identity exhausted"))?;
         Ok(Effect {
             id: EffectId {
-                epoch: self.epoch.clone(),
+                epoch: self.epoch(),
                 serial: self.next_effect,
             },
             info: self.info.clone(),

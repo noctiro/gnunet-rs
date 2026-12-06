@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -58,19 +58,4 @@ impl Drop for CreatedPath {
             Ok(()) | Err(_) => {}
         }
     }
-}
-
-fn parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-/// Create missing parent directories with mode 0700; existing directories keep
-/// their permissions. Existing path components follow normal OS path resolution.
-/// A parentless relative path uses the current directory.
-pub fn private_parents(path: &Path) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent(path))
 }

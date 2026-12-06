@@ -14,12 +14,15 @@ use std::{
     },
     time::Duration,
 };
+mod workspace;
+use workspace::MessageWorkspace;
+
 static OWNERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Control<'a> {
-    pub operation: native::Operation<'a>,
-    pub epoch: native::Epoch<'a>,
+    pub operation: ipc::Operation<'a>,
+    pub epoch: ipc::Epoch<'a>,
     pub span: Span,
-    pub kind: native::Kind,
+    pub kind: ipc::Kind,
     pub queued: bool,
     pub exposure: Exposure,
 }
@@ -28,9 +31,9 @@ pub(crate) struct Control<'a> {
 /// bindings. No socket actor, private-key file loader or protocol ACK is hidden.
 /// N bounds caller-selected crypto scratch, not arbitrary native frame policy.
 pub struct Api<'a, E: crypto::Entropy, const N: usize = 65524> {
-    pub(crate) instance: &'a native::Instance,
+    pub(crate) instance: &'a ipc::Instance,
     pub(crate) baseline: EndpointSource,
-    pub(crate) native: native::Client<'a>,
+    pub(crate) native: ipc::Client<'a>,
     pub(crate) records: Option<crate::records::Records<'a>>,
     pub(crate) record_turn: bool,
     pub(crate) core: Core<'a>,
@@ -59,14 +62,14 @@ pub struct Api<'a, E: crypto::Entropy, const N: usize = 65524> {
     pub(crate) held_work: Vec<Work<'a, domain::OwnedBytes>>,
     pub(crate) held_notification: Option<HeldNotification<'a>>,
     pub(crate) pending_loss: Option<Loss<'a>>,
-    pub(crate) epoch: Option<native::Epoch<'a>>,
+    pub(crate) epoch: Option<ipc::Epoch<'a>>,
     pub(crate) ready: bool,
     pub(crate) running: bool,
     pub(crate) closed: bool,
     pub(crate) disconnecting: bool,
     pub(crate) fenced: bool,
     pub(crate) initial: Span,
-    pub(crate) buffers: Vec<SensitiveBuffer<N>>,
+    pub(crate) workspace: MessageWorkspace<N>,
     pub(crate) observations: Vec<domain::Event<'a>>,
     pub(crate) cleanup: Vec<(Room<'a>, domain::Error)>,
     pub(crate) retire_next: Option<Operation<'a>>,
@@ -105,7 +108,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     /// any original branded capability remains live.
     pub fn new(
         core_instance: &'a mut domain::Instance,
-        instance: &'a native::Instance,
+        instance: &'a ipc::Instance,
         endpoint: EndpointSource,
         identity: gnunet_identity::SecretKey,
         entropy: E,
@@ -127,7 +130,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     /// layouts remain an original bounded notification need, never guessed.
     pub fn new_profiled(
         core_instance: &'a mut domain::Instance,
-        instance: &'a native::Instance,
+        instance: &'a ipc::Instance,
         endpoint: EndpointSource,
         identity: gnunet_identity::SecretKey,
         entropy: E,
@@ -148,7 +151,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             clock.sample().map_err(Error::Clock)?,
             limits.native.initial_lifetime,
         )?;
-        let native = native::Client::new(instance, endpoint, limits.native)?;
+        let native = ipc::Client::new(instance, endpoint, limits.native)?;
         if !Arc::ptr_eq(&native.clock(), &clock.source) {
             return Err(Fault::Conflict.into());
         }
@@ -193,9 +196,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                 .ok_or(Fault::Overflow)?,
         )?;
         let held_work = reserve(limits.operations)?;
-        let mut buffers = reserve(2)?;
-        buffers.push(SensitiveBuffer::new());
-        buffers.push(SensitiveBuffer::new());
+        let workspace = MessageWorkspace::new()?;
         let mut api = Self {
             instance,
             baseline,
@@ -238,7 +239,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             disconnecting: false,
             fenced: false,
             initial,
-            buffers,
+            workspace,
             observations,
             cleanup,
             retire_next: None,
@@ -264,7 +265,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     /// This retains the same actual initialization/native bounds as new().
     pub fn anonymous(
         core_instance: &'a mut domain::Instance,
-        instance: &'a native::Instance,
+        instance: &'a ipc::Instance,
         endpoint: EndpointSource,
         entropy: E,
         limits: Limits,
@@ -288,7 +289,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         &self.core
     }
     /// Exact actually attached native epoch, including pre-CREATE attachment.
-    pub const fn epoch(&self) -> Option<native::Epoch<'a>> {
+    pub const fn epoch(&self) -> Option<ipc::Epoch<'a>> {
         self.epoch
     }
     /// Actual local CREATE whole-write fact for the current original epoch.
@@ -387,7 +388,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     pub(crate) fn live_source(
         &self,
         room: Room<'a>,
-    ) -> Result<(usize, Source<'a>, native::Epoch<'a>), Error> {
+    ) -> Result<(usize, Source<'a>, ipc::Epoch<'a>), Error> {
         if !self.ready() {
             return Err(Fault::NotReady.into());
         }
@@ -468,7 +469,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         &mut self,
         room: Room<'a>,
         source: Source<'a>,
-        epoch: native::Epoch<'a>,
+        epoch: ipc::Epoch<'a>,
         operation: Operation<'a>,
         span: Span,
         intent: Intent,
@@ -575,7 +576,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             self.clock.sample().map_err(Error::Clock)?,
             self.limits.native.initial_lifetime,
         )?;
-        let native = native::Client::new(
+        let native = ipc::Client::new(
             self.instance,
             self.baseline.duplicate()?,
             self.limits.native,
@@ -616,7 +617,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     /// Prepare the actual official DESTROY after all room jobs settled. Only a
     /// whole local DESTROY write permits physical close; Loss::control retains
     /// that write fact. No service ACK or remote receipt is manufactured.
-    pub fn disconnect(&mut self, timeout: Duration) -> Result<native::Operation<'a>, Error> {
+    pub fn disconnect(&mut self, timeout: Duration) -> Result<ipc::Operation<'a>, Error> {
         let deadline = self.deadline(timeout)?;
         self.disconnect_bounded(deadline)
     }
@@ -624,7 +625,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     pub fn disconnect_bounded(
         &mut self,
         deadline: crate::Deadline,
-    ) -> Result<native::Operation<'a>, Error> {
+    ) -> Result<ipc::Operation<'a>, Error> {
         let (_, span) = self.admission_bounded(deadline)?;
         if self.control.is_some()
             || !self.held_work.is_empty()
@@ -652,7 +653,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             operation,
             epoch,
             span,
-            kind: native::Kind::Destroy,
+            kind: ipc::Kind::Destroy,
             queued: false,
             exposure: Exposure::Unsent,
         });
@@ -733,7 +734,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                 limits.operations,
                 core::mem::size_of::<Work<'a, domain::OwnedBytes>>(),
             ),
-            (2, core::mem::size_of::<SensitiveBuffer<N>>()),
+            (1, MessageWorkspace::<N>::retained_bytes()),
             (observations, core::mem::size_of::<domain::Event<'a>>()),
             (cleanup, core::mem::size_of::<(Room<'a>, domain::Error)>()),
         ] {
@@ -773,10 +774,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                 self.held_work.capacity(),
                 core::mem::size_of::<Work<'a, domain::OwnedBytes>>(),
             ),
-            (
-                self.buffers.capacity(),
-                core::mem::size_of::<SensitiveBuffer<N>>(),
-            ),
+            (1, MessageWorkspace::<N>::retained_bytes()),
             (
                 self.observations.capacity(),
                 core::mem::size_of::<domain::Event<'a>>(),
@@ -796,7 +794,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         &mut self,
         cause: StopCause<'a>,
         cancelled: bool,
-        original: Option<native::Loss<'a>>,
+        original: Option<ipc::Loss<'a>>,
     ) {
         if self.pending_loss.is_none() {
             let loss = self.stop(cause, cancelled, original);
@@ -809,7 +807,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         &mut self,
         cause: StopCause<'a>,
         cancelled: bool,
-        original: Option<native::Loss<'a>>,
+        original: Option<ipc::Loss<'a>>,
     ) -> Loss<'a> {
         // Physical stop is first and never depends on a usable canonical clock.
         let original = original.unwrap_or_else(|| self.native.close());
@@ -856,8 +854,8 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                 .find(|l| l.native == Some(report.operation))
             {
                 let exposure = match report.submission {
-                    native::Submission::Unsent => Exposure::Unsent,
-                    native::Submission::Partial { bytes, total } => {
+                    ipc::Submission::Unsent => Exposure::Unsent,
+                    ipc::Submission::Partial { bytes, total } => {
                         let observed = l
                             .binding
                             .filter(|_| total == l.frame_len)

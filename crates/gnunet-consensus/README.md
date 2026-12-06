@@ -139,6 +139,4 @@ and resume for actionable effects, results and expiry.
 `failure_context` returns an inline copy captured before failure cleanup changes
 phase metadata. It preserves the first original task association, completed and
 pending grade counts, retained task states and the observed canonical time.
-These diagnostics grant no capability or vote. First-cause/count summaries are
-bounded. Current-source C↔Rust and native recovery qualification remains tracked
-in [implementation status](../../IMPLEMENTATION_STATUS.md).
+These diagnostics carry bounded cause and count summaries.

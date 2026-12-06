@@ -1,7 +1,7 @@
 //! Official clear LAN presence on the original UDP sockets. A signature check
 //! yields only an address hint for the independent TRANSPORT application owner.
 use crate::socket::SocketError;
-use gnunet_crypto::hash512;
+use gnunet_hash::hash512;
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::{Identity, PeerId, wire::Broadcast};
 use gnunet_wire::official::nat::{Address, Endian, Profile};
@@ -9,6 +9,8 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     time::Duration,
 };
+pub(crate) mod validation;
+use validation::Validations;
 /// Actual fixed-C IPv4 LAN discovery destination, independent of the local port.
 pub const IPV4_PORT: u16 = 2086;
 /// Actual fixed-C IPv6 site-local multicast group.
@@ -22,6 +24,9 @@ pub struct Configuration {
     pub interval_us: u64,
     /// Native limit of one actual socket send, captured before signing.
     pub send_lifetime: Duration,
+    /// Local lifetime of a signed discovery observation and any provisional
+    /// inbound-link route created from it. The broadcast has no wire lifetime.
+    pub validation_lifetime: Duration,
 }
 impl Default for Configuration {
     fn default() -> Self {
@@ -29,6 +34,7 @@ impl Default for Configuration {
             interfaces: 64,
             interval_us: 60_000_000,
             send_lifetime: Duration::from_secs(30),
+            validation_lifetime: Duration::from_secs(30),
         }
     }
 }
@@ -137,12 +143,12 @@ pub(crate) struct State {
     pub memberships: Vec<Membership>,
     pub cursor: usize,
     pub sequence: u64,
-    pub hint: Option<Discovered>,
+    pub validations: Validations,
     pub pending: [Option<Pending>; 2],
     pub failures: [Option<(Operation, SocketError)>; 2],
 }
 impl State {
-    pub fn new(configuration: Configuration) -> Result<Self, Error> {
+    pub fn new(configuration: Configuration, routes: usize) -> Result<Self, Error> {
         if configuration.interfaces == 0
             || configuration.interval_us == 0
             || configuration.interval_us == u64::MAX
@@ -165,12 +171,15 @@ impl State {
             memberships,
             cursor: 0,
             sequence: 0,
-            hint: None,
+            validations: Validations::new(routes, configuration.validation_lifetime)?,
             pending: [None, None],
             failures: [None, None],
         })
     }
     pub fn prepare(&self, interfaces: &[Interface], now: u64) -> Result<Vec<Row>, Error> {
+        if interfaces.is_empty() {
+            return Ok(Vec::new());
+        }
         if interfaces.len() > self.configuration.interfaces {
             return Err(Error::Capacity);
         }
@@ -228,21 +237,10 @@ impl State {
             .min()
     }
 }
-fn address_hash(address: SocketAddr, profile: Profile) -> Result<[u8; 64], Error> {
-    let address = match address {
-        SocketAddr::V4(address) => Address::V4 {
-            ip: address.ip().octets(),
-            port: 0,
-        },
-        SocketAddr::V6(address) => Address::V6 {
-            ip: address.ip().octets(),
-            port: 0,
-            flow: address.flowinfo(),
-            scope: address.scope_id(),
-        },
-    };
+fn address_hash(mut address: SocketAddr, profile: Profile) -> Result<[u8; 64], Error> {
+    address.set_port(0);
     let mut bytes = [0; 28];
-    let size = address.encode(profile, &mut bytes)?;
+    let size = Address::from(address).encode(profile, &mut bytes)?;
     Ok(hash512(&bytes[..size]))
 }
 #[cfg(test)]

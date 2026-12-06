@@ -8,7 +8,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
     use gnunet_program_host::{
         logging::Logger,
         policy::Level,
-        program::Environment,
+        program::{Environment, PreparationIo},
         reporting::Reporter,
         service::{self, Preparation},
         shared_clock::SharedClock,
@@ -31,10 +31,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -110,7 +107,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
             );
             startup_check(&reports)?;
         }
-        let bound = runtime.block_on(listeners.finish_with_access(settings.unix.into()))?;
+        let bound = runtime.block_on(listeners.finish_with_access(settings.runtime.unix.into()))?;
         for error in bound.failures() {
             reports.warning(
                 "revocation.listener.alternate",

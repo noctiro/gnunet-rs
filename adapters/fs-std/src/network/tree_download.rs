@@ -1,29 +1,44 @@
 //! Recursive native retrieval over authenticated directory membership.
 pub(crate) mod driver;
-pub(crate) mod inline;
+pub(crate) mod indexed;
 pub(crate) mod namespace;
 mod one_shot;
 mod parallel;
 pub(crate) mod paths;
-use super::DownloadOptions;
+mod suggested_name;
+use super::{DownloadContent, DownloadOptions, DownloadRequest};
 use crate::{Buffers, Control, Error, IncompleteOutput, OutputDir, Repository};
-use gnunet_client_host::EndpointSource;
-use gnunet_fs::{
-    Content,
-    directory::{self as dir, walk},
-};
+use gnunet_fs::directory::{self as dir, walk};
+pub use indexed::IndexedDestination;
 use std::{
     fmt,
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
-/// Explicit bounds for a complete native directory extraction. Each path is
-/// visited separately, including different paths containing the same CHK.
+/// Transfer policy and bounds for a complete native directory extraction.
 #[derive(Clone, Copy, Debug)]
 pub struct TreeDownloadOptions {
     /// One original endpoint-clock deadline and file retrieval policy.
     pub transfer: DownloadOptions,
+    /// Traversal and resource policy, independent of transfer admission.
+    pub limits: TreeDownloadLimits,
+}
+impl TreeDownloadOptions {
+    /// Bounded extraction with no overwrite, no symlink traversal and no cycle.
+    #[must_use]
+    pub fn new(transfer: DownloadOptions) -> Self {
+        Self {
+            transfer,
+            limits: TreeDownloadLimits::default(),
+        }
+    }
+}
+
+/// Bounds for each path in a native directory tree, including distinct paths
+/// containing the same CHK.
+#[derive(Clone, Copy, Debug)]
+pub struct TreeDownloadLimits {
     /// Maximum active files for immediate extraction without a shared repository.
     /// All native file connections also share the transfer's request allowance.
     pub file_parallelism: NonZeroU32,
@@ -44,22 +59,37 @@ pub struct TreeDownloadOptions {
     /// Total admitted hint bytes. Later hints outside this budget are ignored.
     pub max_total_inline_bytes: usize,
     /// Actual namespace search graph, retained result and metadata bounds.
+    /// Managed searches accept 1–64 queries and require a nonzero result limit.
     pub namespace: crate::search::Limits,
 }
-impl TreeDownloadOptions {
-    /// Bounded extraction with no overwrite, no symlink traversal and no cycle.
-    #[must_use]
-    pub fn new(transfer: DownloadOptions) -> Self {
+
+impl TreeDownloadLimits {
+    fn walk(self) -> Result<walk::Limits, Error> {
+        let mut limits = walk::Limits {
+            max_depth: self.max_depth,
+            max_entries: self.max_entries,
+            max_total_bytes: self.max_total_bytes,
+            shared: walk::SharedPolicy::VisitAgain,
+            cycles: walk::CyclePolicy::Reject,
+            ..walk::Limits::default()
+        };
+        limits.max_queued = limits.max_tasks().map_err(|_| Error::Limit)?;
+        Ok(limits)
+    }
+}
+
+impl Default for TreeDownloadLimits {
+    fn default() -> Self {
+        let walk = walk::Limits::default();
         Self {
-            transfer,
             file_parallelism: NonZeroU32::MIN,
             directory: dir::Limits::default(),
-            max_depth: 64,
-            max_entries: 4096,
-            max_total_bytes: 1024 * 1024 * 1024,
+            max_depth: walk.max_depth,
+            max_entries: walk.max_entries,
+            max_total_bytes: walk.max_total_bytes,
             max_path_bytes: 16 * 1024 * 1024,
             max_namespace_bytes: 1024 * 1024,
-            max_inline_bytes: 65536,
+            max_inline_bytes: gnunet_fs::directory::MAX_INLINE_CONTENT_BYTES,
             max_total_inline_bytes: 16 * 1024 * 1024,
             namespace: crate::search::Limits::default(),
         }
@@ -147,28 +177,19 @@ impl OutputDir {
     /// deadline covers the entire tree, including lookup updates and output.
     /// Cancellation/drop leaves previously committed outputs in place, removes
     /// active file temporaries and closes their original native MQs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Output, endpoint, root, buffers, cache, limits and cancellation have independent ownership"
-    )]
-    pub async fn download_tree(
+    pub async fn download_tree<'hint>(
         &mut self,
         relative: impl AsRef<Path>,
-        source: EndpointSource,
-        content: Content,
+        request: DownloadRequest<impl Into<DownloadContent<'hint>>, TreeDownloadOptions>,
         buffers: &mut Buffers,
         cache: Option<&mut Repository>,
-        options: TreeDownloadOptions,
         control: impl FnMut(TreeDownloadProgress) -> Control,
     ) -> std::result::Result<DownloadedTree, Box<TreeDownloadFailure>> {
-        self.download_tree_with(
-            relative.as_ref(),
-            source,
-            content,
+        let relative = relative.as_ref();
+        Self::download_tree_with(
+            one_shot::Target::new(self, relative, one_shot::Mode::Fresh(cache)),
+            request,
             buffers,
-            cache,
-            options,
-            None,
             control,
         )
         .await
@@ -177,70 +198,87 @@ impl OutputDir {
     /// Extract an official directory tree and resume files at their verified
     /// names under an existing output root or a newly created one. Directory
     /// membership is authenticated anew. Completed siblings remain in place.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Recursive output, transfer policy and incomplete retention are independent"
-    )]
-    pub async fn download_tree_resumable(
+    pub async fn download_tree_resumable<'hint>(
         &mut self,
         relative: impl AsRef<Path>,
-        source: EndpointSource,
-        content: Content,
+        request: DownloadRequest<impl Into<DownloadContent<'hint>>, TreeDownloadOptions>,
         buffers: &mut Buffers,
-        options: TreeDownloadOptions,
         incomplete: IncompleteOutput,
         control: impl FnMut(TreeDownloadProgress) -> Control,
     ) -> std::result::Result<DownloadedTree, Box<TreeDownloadFailure>> {
-        self.download_tree_with(
-            relative.as_ref(),
-            source,
-            content,
+        let relative = relative.as_ref();
+        Self::download_tree_with(
+            one_shot::Target::new(self, relative, one_shot::Mode::Resume(incomplete)),
+            request,
             buffers,
-            None,
-            options,
-            Some(incomplete),
             control,
         )
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Both output modes share the same authenticated tree traversal"
-    )]
-    async fn download_tree_with(
-        &mut self,
-        relative: &Path,
-        source: EndpointSource,
-        content: Content,
+    /// Retain the original GNUnet directory files while extracting their members.
+    ///
+    /// The checked destination selects both the root index and the extraction
+    /// directory. Each index is authenticated and parsed before its children
+    /// run. Completed indices and siblings remain available on interruption;
+    /// the retention policy also applies to active index transfers.
+    ///
+    /// # Errors
+    ///
+    /// Reports the original failing output path and the completed prefix on
+    /// storage, transfer, authentication, path, resource or cancellation errors.
+    pub async fn download_tree_indexed_resumable<'hint>(
+        destination: &IndexedDestination<'_>,
+        request: DownloadRequest<impl Into<DownloadContent<'hint>>, TreeDownloadOptions>,
         buffers: &mut Buffers,
-        cache: Option<&mut Repository>,
-        options: TreeDownloadOptions,
-        incomplete: Option<IncompleteOutput>,
+        incomplete: IncompleteOutput,
         control: impl FnMut(TreeDownloadProgress) -> Control,
     ) -> std::result::Result<DownloadedTree, Box<TreeDownloadFailure>> {
-        let mut target = one_shot::Target::new(self, relative, incomplete);
-        driver::run(
-            &mut target,
-            relative,
-            source,
-            content,
+        let mut parent = destination.open_parent().map_err(|cause| {
+            Box::new(TreeDownloadFailure {
+                path: destination.output_path(),
+                progress: TreeDownloadProgress::default(),
+                walk: None,
+                cause,
+                interruption: None,
+                namespace_cleanup: None,
+                file_failures: Vec::new(),
+            })
+        })?;
+        Self::download_tree_with(
+            one_shot::Target::new(
+                &mut parent,
+                &destination.root,
+                one_shot::Mode::Indexed {
+                    policy: incomplete,
+                    index: destination.index.clone(),
+                },
+            ),
+            request,
             buffers,
-            cache,
-            options,
             control,
         )
         .await
-        .map_err(|failure| {
-            Box::new(TreeDownloadFailure {
-                path: failure.path,
-                progress: failure.progress,
-                walk: failure.walk,
-                cause: failure.cause,
-                interruption: failure.interruption,
-                namespace_cleanup: failure.namespace_cleanup,
-                file_failures: failure.file_failures,
+    }
+
+    async fn download_tree_with<'hint>(
+        mut target: one_shot::Target<'_>,
+        request: DownloadRequest<impl Into<DownloadContent<'hint>>, TreeDownloadOptions>,
+        buffers: &mut Buffers,
+        control: impl FnMut(TreeDownloadProgress) -> Control,
+    ) -> std::result::Result<DownloadedTree, Box<TreeDownloadFailure>> {
+        driver::run(&mut target, request, buffers, control)
+            .await
+            .map_err(|failure| {
+                Box::new(TreeDownloadFailure {
+                    path: failure.path,
+                    progress: failure.progress,
+                    walk: failure.walk,
+                    cause: failure.cause,
+                    interruption: failure.interruption,
+                    namespace_cleanup: failure.namespace_cleanup,
+                    file_failures: failure.file_failures,
+                })
             })
-        })
     }
 }

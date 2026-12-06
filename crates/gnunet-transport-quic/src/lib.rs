@@ -11,8 +11,10 @@ use gnunet_types::{Error, MonoInstant};
 pub mod address;
 pub mod frame;
 pub mod h3;
+mod profile;
 pub mod raw;
 pub mod tx;
+pub use profile::Profile;
 /// Stable caller-owned allocation domain; no global or atomics are required.
 #[derive(Default)]
 pub struct Instance {
@@ -108,14 +110,18 @@ pub enum Role {
     /// The original queue request already supplied this expected peer identity.
     Initiator {
         /// Original requested public peer; no remote proof implied.
-        expected: [u8; 32],
+        expected: [u8; ClaimedPeer::WIRE_BYTES],
     },
     /// The remote initiator must submit its raw32 public peer proposal.
     Acceptor,
 }
 /// Public unverified remote peer metadata. Never authorizes a CORE identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ClaimedPeer(pub [u8; 32]);
+pub struct ClaimedPeer(pub [u8; ClaimedPeer::WIRE_BYTES]);
+impl ClaimedPeer {
+    /// Width of the public peer proposal in both QUIC profiles.
+    pub const WIRE_BYTES: usize = 32;
+}
 /// Canonical client-initiated bidirectional QUIC id, bounded to QUIC varint62.
 pub(crate) fn request_stream(id: u64) -> Result<(), Error> {
     if id > ((1u64 << 62) - 1) || id & 3 != 0 {

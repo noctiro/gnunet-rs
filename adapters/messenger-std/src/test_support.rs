@@ -12,7 +12,7 @@ pub(crate) fn retained_peer<'c>(
     room: crate::core::Room<'c>,
 ) -> Result<crate::core::RetainedId<'c>, crate::core::Error> {
     use crate::core::{OriginalLayout, ReceiveMeta, SourceRole, crypto::signature, wire};
-    use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_eddsa::EddsaPrivateKey;
     use gnunet_types::Error as Fault;
     let key = EddsaPrivateKey::from_seed([8; 32]);
     let peer = *key.public_key().as_bytes();

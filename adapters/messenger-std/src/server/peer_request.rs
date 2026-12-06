@@ -4,8 +4,7 @@ use super::{Delivery, Destination, Error, PeerAnswer, Server, Tunnel};
 use crate::core::{
     self, Core, Hash, HistoryWorkspace, ServiceHistoryItem, archive::CommittedRoomHistory,
 };
-use gnunet_crypto::Entropy;
-use gnunet_types::Error as Fault;
+use gnunet_types::{Entropy, Error as Fault};
 use std::collections::VecDeque;
 use tokio::time::Instant;
 

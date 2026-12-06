@@ -1,9 +1,5 @@
 //! PILS epoch binding, not a second PILS protocol/service or native MQ proof.
-#![cfg(feature = "pils-client")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite ownership witnesses assert real signature/derived identity and explicit source loss."
-)]
+#![cfg(feature = "pils-identity")]
 use gnunet_pils::{
     HelloLimits, MasterKey, Profile, Service,
     client::{Client, Instance, LocalKeyStatus},

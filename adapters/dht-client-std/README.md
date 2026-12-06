@@ -2,11 +2,14 @@
 
 `gnunet-dht-client-host` combines the independent DHT logical owner with the
 shared CLIENT `EndpointSource`, `ConnectionAttempt`, canonical `RuntimeClock`
-ports and `Framed` IO. The caller drives one bounded observation at a time. It
-creates no DHT service, Resolver task or hidden scheduler loop. This package is
-not imported by the default SDK.
+ports and `Framed` I/O. The caller drives one bounded observation at a time.
 
 ## Public interface
+
+The default client supports GET, PUT, monitors and reading the DHT service's
+HELLO URL. `hello-offer` adds `offer_hello`, which verifies a URL before
+submitting it. Use `offer_hello_with_limits` to bound the input bytes,
+decoded address bytes and address count for that submission.
 
 Dropping `drive` preserves original connect attempts, partial RX/TX and logical
 intent. Closing or reconnecting first retires native IO; outstanding one-shot
@@ -16,6 +19,9 @@ explicit recovery. A closed client cannot allocate another listener.
 `Progress::Written` and one-shot `Outcome::Written` are local byte-transfer
 observations. Neither proves DHT acceptance, network delivery or persistence. No peer identity is inferred from a connected Unix socket. `Received` owns a
 complete bounded observation and offers borrowed official decoding.
+GET results use frame-sized receive buffers. A matched result moves its
+allocation to the caller so another owner can retain the payload without
+carrying spare capacity from the receive cache.
 
 `poll_with_input(cx, deadline, receive)` exposes the same owner to callers with
 bounded input capacity. With receive=false, it neither reads nor dispatches
@@ -34,13 +40,9 @@ clock refusal and listener release.
 
 ## Checks and examples
 
-The `normal_dht` example is an interoperation probe for an independently started
-normal official v0.29.1 DHT profile and its public C API actor. Its fixture keys,
-payloads and cached Reference029 identity are deliberate assertions. It exercises
-bidirectional data exchange, HELLO metadata verification/offer, monitors,
-GET/known/monitor restoration and STOP. The independent evidence capsule records
-the exact official build, actors, original failures, inputs and runtime images. That single-node TEST-plugin/heap-cache profile is local IPC evidence, not a
-remote-routing or durability claim.
+Build the `normal_dht` example with `--features hello-offer` for the single-node
+C service comparison. It exercises data exchange, HELLO offers, monitors,
+restoring queries and known-result filters, and STOP.
 
 ## Cancellation and recovery
 

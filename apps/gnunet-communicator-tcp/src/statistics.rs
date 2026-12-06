@@ -1,6 +1,6 @@
 //! Concrete native STATISTICS publisher injected by the standard executable.
 //! All source/epoch/Unknown/write/retirement logic stays in the shared Producer.
-use gnunet_ipc_unix::{
+use gnunet_statistics_host::{
     handle,
     producer::{self, Metric, Producer, Snapshot},
 };
@@ -65,17 +65,9 @@ impl Statistics for Native<'_> {
     fn refresh(&mut self, metrics: Metrics) -> Result<bool, Self::Error> {
         self.0.refresh(snapshot(metrics))
     }
-    #[expect(
-        clippy::result_large_err,
-        reason = "Map the original native result without allocating another error wrapper"
-    )]
     fn poll_native_guard(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.0.poll_native_guard(cx).map(|step| step.map(|_| ()))
     }
-    #[expect(
-        clippy::result_large_err,
-        reason = "Map the original native result without allocating another error wrapper"
-    )]
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.0.poll(cx, None).map(|step| step.map(|_| ()))
     }

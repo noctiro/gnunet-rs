@@ -8,19 +8,13 @@ use gnunet_seti as core;
 use gnunet_seti_host::Limits;
 use std::{error::Error, time::Duration};
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Box<dyn Error>> {
-    Ok(c.get(b"seti-rust", key)
-        .map(|_| c.get_number(b"seti-rust", key))
-        .transpose()?
+    Ok(c.get_optional_number(b"seti-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Box<dyn Error>> {
-    let n = c
-        .get(b"seti-rust", key)
-        .map(|_| c.get_time(b"seti-rust", key))
-        .transpose()?
-        .unwrap_or(default);
+    let n = c.get_optional_time(b"seti-rust", key)?.unwrap_or(default);
     if n == 0
         || n == u64::MAX
         || std::time::Instant::now()
@@ -32,10 +26,7 @@ fn duration(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Box
     Ok(Duration::from_micros(n))
 }
 fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Box<dyn Error>> {
-    Ok(c.get(b"seti", key)
-        .map(|_| c.get_yesno(b"seti", key))
-        .transpose()?
-        .unwrap_or(false))
+    Ok(c.get_optional_yesno(b"seti", key)?.unwrap_or(false))
 }
 pub(super) struct Settings {
     pub native: Limits,

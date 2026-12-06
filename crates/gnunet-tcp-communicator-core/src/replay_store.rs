@@ -4,8 +4,8 @@ use crate::{
     session::{Effect, Phase, REPLAY_CAPACITY, ReplayKind, ResultKind, Session, Ticket, Time},
 };
 use core::fmt;
-use gnunet_crypto::{EddsaPublicKey, Entropy};
-use gnunet_types::Error;
+use gnunet_eddsa::EddsaPublicKey;
+use gnunet_types::{Entropy, Error};
 
 /// Verified result of an atomic maximum update.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

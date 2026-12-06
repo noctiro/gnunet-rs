@@ -9,6 +9,9 @@ use crate::{
 use alloc::{rc::Rc, vec::Vec};
 use gnunet_types::Error;
 
+mod key_lookup;
+use key_lookup::KeyLookup;
+
 const SEEN_BITS: usize = u64::BITS as usize;
 
 pub(super) struct Members {
@@ -16,6 +19,7 @@ pub(super) struct Members {
     seen: Vec<u64>,
     received: ElementIndex,
     received_bytes: usize,
+    key_lookup: KeyLookup,
 }
 
 impl Members {
@@ -25,6 +29,7 @@ impl Members {
             seen: Vec::new(),
             received: ElementIndex::new(),
             received_bytes: 0,
+            key_lookup: KeyLookup::new(),
         }
     }
 
@@ -60,17 +65,21 @@ impl Members {
         }
     }
 
-    pub(super) fn by_key(&self, key: Key) -> impl Iterator<Item = &Rc<Element>> {
+    pub(super) fn by_key(&mut self, key: Key) -> impl Iterator<Item = &Rc<Element>> {
+        let local = self.original.elements();
+        let received = self.received.as_slice();
+        let (first, second) = match self.key_lookup.find(key, local, received) {
+            Some(indexed) => (indexed, &[][..]),
+            None => (local, received),
+        };
         ordered(
-            self.original
-                .elements()
-                .iter()
-                .filter(move |element| element.key() == key),
-            self.received
-                .as_slice()
-                .iter()
-                .filter(move |element| element.key() == key),
+            first.iter().filter(move |element| element.key() == key),
+            second.iter().filter(move |element| element.key() == key),
         )
+    }
+
+    pub(super) fn release_key_index(&mut self) {
+        self.key_lookup = KeyLookup::Disabled;
     }
 
     pub(super) fn receive(
@@ -116,6 +125,7 @@ impl Members {
         let owned = Rc::new(Element::from_hash(element, hash, self.original.abi())?);
         slot.insert(owned.clone());
         self.received_bytes = bytes;
+        self.key_lookup.admitted(&owned, limits.elements);
         Ok(Some(owned))
     }
 }
@@ -189,10 +199,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare round contents with independently sorted membership"
-    )]
     fn building_round_keeps_admitted_members_in_original_order() -> Result<(), Error> {
         let abi = Abi::native();
         let limits = Limits::default();

@@ -3,27 +3,15 @@
 //! bytes in the active C producer/echo path, not invented network-order integers.
 use super::{Frame, MessageHeader, MessageType, message_type as mt};
 use gnunet_types::Error;
-/// Internet address family independent of a host's AF_* integer assignments.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum Family {
-    /// IPv4.
-    V4,
-    /// IPv6.
-    V6,
-}
-impl Family {
-    /// Interpret an AF field from any of the four official platform profiles.
-    #[must_use]
-    pub const fn from_official_af(value: u32) -> Option<Self> {
-        if value == AfProfile::LINUX.ipv4 {
-            Some(Self::V4)
-        } else if AfProfile::from_official_ipv6(value).is_some() {
-            Some(Self::V6)
-        } else {
-            None
-        }
-    }
-}
+
+pub use crate::ip::{Address, Family};
+
+/// ICMP type selection and translation for official VPN/EXIT peer messages.
+pub mod icmp;
+
+/// CADET port label for DNS queries to an EXIT, hashed without a trailing NUL.
+pub const DNS_PORT_LABEL: &[u8] = b"exit-dns";
+
 /// Exact native C AF profile used by an IPC/peer endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AfProfile {
@@ -33,6 +21,17 @@ pub struct AfProfile {
     pub ipv6: u32,
 }
 impl AfProfile {
+    /// Interpret an AF field from any of the four official platform profiles.
+    #[must_use]
+    pub const fn official_family(value: u32) -> Option<Family> {
+        if value == Self::LINUX.ipv4 {
+            Some(Family::V4)
+        } else if Self::from_official_ipv6(value).is_some() {
+            Some(Family::V6)
+        } else {
+            None
+        }
+    }
     /// Linux AF values.
     pub const LINUX: Self = Self { ipv4: 2, ipv6: 10 };
     /// Darwin AF values, including the pinned macOS C producer.
@@ -105,45 +104,6 @@ impl core::str::FromStr for AfProfile {
             "freebsd" => Ok(Self::FREEBSD),
             "windows" => Ok(Self::WINDOWS),
             _ => Err(Error::InvalidInput),
-        }
-    }
-}
-/// Complete IP address without a synthetic wire tag.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-pub enum Address {
-    /// Four network-order address bytes.
-    V4([u8; 4]),
-    /// Sixteen network-order address bytes.
-    V6([u8; 16]),
-}
-impl Address {
-    /// Address family.
-    #[must_use]
-    pub const fn family(self) -> Family {
-        match self {
-            Self::V4(_) => Family::V4,
-            Self::V6(_) => Family::V6,
-        }
-    }
-    /// Exact address byte count.
-    #[must_use]
-    pub const fn len(self) -> usize {
-        match self {
-            Self::V4(_) => 4,
-            Self::V6(_) => 16,
-        }
-    }
-    /// Addresses are never empty.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        false
-    }
-    /// Borrow original network-order address bytes.
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
-        match self {
-            Self::V4(v) => v,
-            Self::V6(v) => v,
         }
     }
 }

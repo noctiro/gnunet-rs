@@ -7,10 +7,6 @@ const CHUNKED: &[u8] =
     b"POST /identity HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert observable events at each original byte boundary"
-)]
 fn fragmented_chunk_lines_body_and_trailers_leave_the_next_request_unconsumed() -> Result<(), Error>
 {
     let mut wire = CHUNKED.to_vec();
@@ -51,10 +47,6 @@ fn fragmented_chunk_lines_body_and_trailers_leave_the_next_request_unconsumed() 
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert admission is available before a fully buffered body"
-)]
 fn a_coalesced_body_still_waits_for_the_head_event() -> Result<(), Error> {
     let input =
         b"POST /identity HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\nok";
@@ -76,10 +68,6 @@ fn a_coalesced_body_still_waits_for_the_head_event() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert distinct terminal outcomes for an invalid or incomplete body"
-)]
 fn the_original_wire_limit_and_trailer_policy_apply_to_fragmented_bodies() -> Result<(), Error> {
     let mut truncated = CHUNKED.to_vec();
     truncated.extend_from_slice(b"4\r\nabc");

@@ -1,57 +1,70 @@
 //! Autoconfiguration proposals and finite reachability results.
-use super::{AutoOptions, Failure, Signals, diagnostic, interval, output};
+use super::{Execution, Failure, command, diagnostic, interval};
+mod options;
+mod proposal;
+mod status;
 use crate::{Limits as TestLimits, Outcome, Progress as TestProgress, Test};
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
 use gnunet_config::Configuration;
-use gnunet_nat_client_host::{self as client, AutoProgress, AutoQuery, Deadlines, Instance};
-use gnunet_nat_host::deadline::Bounds;
-use gnunet_program_host::reporting::Reporter;
-use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_nat_client_host::{
+    self as client, AutoProgress, AutoQuery, AutoResult, Deadlines, Instance,
+};
+use gnunet_program_host::{locale::Translations, reporting::Reporter};
+use gnunet_service_runtime::clock::{Bounds, BoundsError};
+use options::{AutoOptions, PortTest, ProposalMode};
 use std::{
     future::{Future, poll_fn},
-    path::{Path, PathBuf},
+    io::{self, Write},
     pin::pin,
-    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 
-pub(super) async fn auto(
-    config: &Configuration,
-    filename: Option<PathBuf>,
-    resolution: SharedResolution,
-    clock: Arc<dyn RuntimeClock>,
-    options: AutoOptions,
-    signals: &mut Signals,
-    reports: &Reporter,
-) -> Result<(), Failure> {
-    if !options.configure && options.section.is_none() {
-        return Err("select --auto and/or --section".into());
-    }
-    if options.write && !options.configure {
-        return Err("--write requires --auto".into());
-    }
-    let request = match (options.section.as_deref(), options.protocol) {
-        (Some(section), Some(protocol @ (6 | 17))) => Some((section, protocol)),
-        (Some(_), _) => return Err("--section test requires exactly --tcp or --udp".into()),
-        (None, _) => None,
+fn write_success(catalog: &dyn Translations, out: &mut impl Write) -> io::Result<()> {
+    let result = status::text(catalog, client::auto_ipc::Status::SUCCESS)?;
+    out.write_all(b"NAT test result: ")?;
+    out.write_all(&result)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// Run the installed NAT autoconfiguration and reachability command.
+///
+/// # Errors
+/// Returns an error if PROGRAM cannot prepare the invocation.
+pub fn run(
+    startup: gnunet_service_startup::ClientStartup,
+) -> Result<std::process::ExitCode, Failure> {
+    command::run::<options::Flags>(startup)
+}
+
+async fn auto(options: AutoOptions, ctx: Execution<'_>) -> Result<(), Failure> {
+    let Execution {
+        config,
+        resolution,
+        signals,
+        reports,
+    } = ctx;
+    let (proposal, test) = match options {
+        AutoOptions::Proposal(proposal) => (Some(proposal), None),
+        AutoOptions::Test(test) => (None, Some(Ok(test))),
+        AutoOptions::Both(proposal, test) => (Some(proposal), Some(test)),
     };
     let instance = Instance::new();
     let timeout = interval(config, b"TEST_TIMEOUT", 30_000_000)?;
-    let proposal = options.configure.then(|| {
-        let resolution = resolution.clone();
-        let instance = &instance;
-        async move {
-            let mode = if options.write {
-                ProposalMode::Write(filename.as_deref())
-            } else {
-                ProposalMode::Preview
-            };
-            autoconfigure(instance, config, mode, resolution, &*clock, timeout).await
-        }
+    let proposal = proposal.map(|mode| {
+        autoconfigure(
+            &instance,
+            config,
+            mode,
+            resolution.clone(),
+            timeout,
+            reports,
+        )
     });
-    let reachability = request.map(|request| {
-        check_reachability(&instance, config, resolution, request, timeout, reports)
+    let reachability = test.map(|test| async {
+        let test = test?;
+        check_reachability(&instance, config, resolution, test, timeout, reports).await
     });
     drive_actions(proposal, reachability, |cx| {
         signals.poll_stop(cx).map_err(Into::into)
@@ -138,39 +151,51 @@ impl std::error::Error for ActionFailures {
     }
 }
 
-enum ProposalMode<'a> {
-    Preview,
-    Write(Option<&'a Path>),
-}
-
 async fn autoconfigure(
     instance: &Instance,
     config: &Configuration,
-    mode: ProposalMode<'_>,
+    mode: ProposalMode,
     resolution: SharedResolution,
-    clock: &dyn RuntimeClock,
     timeout: Duration,
+    reports: &Reporter,
 ) -> Result<(), Failure> {
-    let until = Bounds::after(clock, timeout)?.expires();
-    let mut query = AutoQuery::from_live(
+    let bounds = Bounds::after(&*resolution.clock(), timeout)?;
+    let query = AutoQuery::from_live(
         instance,
         LiveConfiguration::new(config.duplicate()?),
         resolution,
         Deadlines {
-            send_until: until,
+            send_until: bounds.expires(),
             first_input_until: None,
-            until,
+            until: bounds.expires(),
         },
         Default::default(),
     )?;
+    let result = receive_proposal(query, bounds).await?;
+    proposal::show(
+        config,
+        mode,
+        result.response()?,
+        reports,
+        &mut io::stdout().lock(),
+    )
+}
+
+async fn receive_proposal<'id>(
+    mut query: AutoQuery<'id>,
+    bounds: Bounds,
+) -> Result<AutoResult<'id>, Failure> {
+    // The timeout starts before copying and serializing the configuration.
+    bounds.check_native()?;
     loop {
-        match query.drive(None).await? {
+        match query.drive(Some(bounds.hard())).await? {
             AutoProgress::ResultReady(..) => {
-                let result = query
+                bounds.check(&*query.clock())?;
+                return query
                     .take_result()
-                    .ok_or("missing original NAT auto result")?;
-                return show_proposal(config, mode, result.response()?);
+                    .ok_or_else(|| "missing original NAT auto result".into());
             }
+            AutoProgress::WaitDeadline => return Err(BoundsError::Deadline.into()),
             AutoProgress::Ended(end) => {
                 return Err(format!("original source ended: {:?}", end.cause).into());
             }
@@ -180,57 +205,11 @@ async fn autoconfigure(
     }
 }
 
-fn show_proposal(
-    config: &Configuration,
-    mode: ProposalMode<'_>,
-    response: client::auto_ipc::Response<'_>,
-) -> Result<(), Failure> {
-    output(format_args!(
-        "NAT auto actual status={} type={}; proposal does not prove connectivity",
-        response.status.0, response.nat_type.0
-    ))?;
-    if response.status != client::auto_ipc::Status::SUCCESS {
-        return Err(format!("service returned status {}", response.status.0).into());
-    }
-    let mut diff = config.fresh()?;
-    diff.deserialize(response.configuration_diff, None)?;
-    let mut proposed = diff.section_values(b"nat").peekable();
-    let mut update = if let ProposalMode::Write(path) = mode
-        && proposed.peek().is_some()
-    {
-        let path = path.ok_or("no selected configuration filename for --write")?;
-        Some((config.duplicate()?, path))
-    } else {
-        None
-    };
-    for (section, key, value) in proposed {
-        if let Some((updated, _)) = &mut update {
-            updated.set_value(section, key, Some(value))?;
-        }
-        output(format_args!(
-            "suggested NAT {}={}",
-            String::from_utf8_lossy(key),
-            String::from_utf8_lossy(value)
-        ))?;
-    }
-    if let Some((mut updated, path)) = update {
-        updated.set_value(b"ARM", b"CONFIG", None)?;
-        let mut defaults = config.fresh()?;
-        defaults.load(None)?;
-        defaults.write_diffs(&updated, path)?;
-        output(format_args!(
-            "configuration changes actually written to {}",
-            path.display()
-        ))?;
-    }
-    Ok(())
-}
-
 async fn check_reachability(
     instance: &Instance,
     config: &Configuration,
     resolution: SharedResolution,
-    (section, protocol): (&[u8], u8),
+    test: PortTest,
     timeout: Duration,
     reports: &Reporter,
 ) -> Result<(), Failure> {
@@ -238,8 +217,8 @@ async fn check_reachability(
         instance,
         config,
         resolution,
-        section,
-        protocol,
+        &test.section,
+        test.protocol,
         timeout,
         TestLimits::default(),
     )
@@ -254,12 +233,19 @@ async fn check_reachability(
                     );
                 }
                 return match end.outcome {
-                    Outcome::Received(o) => Ok(output(format_args!(
-                        "NAT test received original challenge: target={} transport={:?} address={:?}; unauthenticated network-path observation",
-                        o.target(),
-                        o.transport(),
-                        o.address()
-                    ))?),
+                    Outcome::Received(o) => {
+                        reports.debug(
+                            "nat.auto.test.challenge",
+                            format_args!(
+                                "NAT test received original challenge: target={} transport={:?} address={:?}; unauthenticated network-path observation",
+                                o.target(),
+                                o.transport(),
+                                o.address()
+                            ),
+                        );
+                        write_success(reports.translations()?.as_ref(), &mut io::stdout().lock())?;
+                        Ok(())
+                    }
                     Outcome::Timeout => Err("original deadline elapsed".into()),
                     Outcome::Cancelled => Err("test cancelled".into()),
                     Outcome::Failed(error) => Err(error),

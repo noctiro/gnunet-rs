@@ -1,8 +1,4 @@
 //! Independent literal and pinned upstream-C fixtures for official GNS records.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible tests use assertions against independent official wire vectors."
-)]
 use gnunet_gnsrecord::{
     RecordData, RecordFlags, RecordSet, RecordType, ZoneKey, ZoneKeyType, serialize,
     serialize_to_size, serialized_len,

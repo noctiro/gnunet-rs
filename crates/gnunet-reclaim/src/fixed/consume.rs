@@ -379,10 +379,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "asserts authorization rejection paths"
-    )]
     fn authority_and_exact_rp_are_checked_before_exposing_grant() -> Result<(), Error> {
         let mut ticket = [0; TICKET_NAME_BYTES];
         let op = request(&mut ticket)?;
@@ -436,10 +432,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "asserts unique ticket and original result ID"
-    )]
     fn references_and_attribute_answers_are_bound_to_the_original_scope() -> Result<(), Error> {
         let mut ticket = [0; TICKET_NAME_BYTES];
         let op = request(&mut ticket)?;

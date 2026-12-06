@@ -1106,10 +1106,6 @@ fn jitter(now: u64, interval: u64, random: &mut impl Random) -> Result<u64, Erro
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "test assertions report failed protocol invariants"
-)]
 mod tests {
     use super::*;
     mod deadlines;

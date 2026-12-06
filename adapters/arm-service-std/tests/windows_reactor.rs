@@ -8,20 +8,17 @@ mod windows {
     use gnunet_arm_service_host::{
         addresses::Address,
         listeners::{Failure as ListenerFailure, ManagedListeners, Preparation},
-        process::{ChildRegistry, EnvironmentSnapshot, LaunchContext},
-        reactor::{Activity, Driver, Limits, State, SystemClock},
+        process::{ChildRegistry, EnvironmentSnapshot, LaunchContext, LaunchError},
+        reactor::{Activity, ControlAccess, Diagnostic, Driver, Limits, State, SystemClock},
         registry::{self, Registry},
     };
     use gnunet_config::{BinaryPathCache, Configuration, ProcessEnvironment, ProjectData};
     use gnunet_service_runtime::{
-        Activation, BoundListeners, LocalListenerAccess,
-        connection::Connection,
-        credentials::UnixAccess,
-        local,
-        service::{PeerAddress, ServiceOptions},
+        Activation, BoundListeners, LocalListenerAccess, connection::Connection,
+        credentials::UnixAccess, local, service::PeerAddress,
     };
     use gnunet_service_startup::{
-        CapturedStartup, ReadyStatus, StopSignals, capture_from_environment,
+        CapturedStartup, ParentFailure, ReadyStatus, StopSignals, capture_from_environment,
     };
     use std::{
         error::Error,
@@ -106,8 +103,8 @@ mod windows {
             .iter()
             .position(|service| service.name == b"bad")
             .ok_or("missing service with invalid policy")?;
-        let bad = gnunet_service_runtime::network::shorten_unixpath(&bad)?;
-        let good = gnunet_service_runtime::network::shorten_unixpath(&good)?;
+        let bad = gnunet_service_runtime::network::shorten_unixpath(bad.into())?.into_owned();
+        let good = gnunet_service_runtime::network::shorten_unixpath(good.into())?.into_owned();
         drop(port);
 
         let mut managed = ManagedListeners::new(2);
@@ -158,8 +155,15 @@ mod windows {
     #[derive(Clone, Copy, Debug)]
     enum StopRoute {
         Pipe,
+        Program,
+        ListenerWithoutReady,
         Native,
         BeforeImport,
+    }
+    impl StopRoute {
+        fn uses_control_without_status(self) -> bool {
+            matches!(self, Self::Program | Self::ListenerWithoutReady)
+        }
     }
     async fn drive(
         driver: &mut Driver<'_, '_, '_, '_, '_, SystemClock>,
@@ -178,8 +182,28 @@ mod windows {
         Ok(())
     }
     async fn child(captured: CapturedStartup, activation: Activation) -> Result<(), Failure> {
-        check(activation.len() == 1, "original managed listener was lost")?;
         let role = std::env::var(ROLE)?;
+        if matches!(role.as_str(), "program-child" | "listener-without-ready") {
+            check(
+                activation.len() == usize::from(role == "listener-without-ready"),
+                "child received the wrong listener capabilities",
+            )?;
+            let mut stop = StopSignals::for_client(captured.parent_control)?;
+            fs::write("control-registered", b"control registered")?;
+            poll_fn(|cx| stop.poll_stop(cx)).await?;
+            fs::write("cooperative-stop", b"received original control")?;
+            while !std::path::Path::new("close-control").try_exists()? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(stop);
+            fs::write("control-closed", b"closed original control")?;
+            // Make pipe closure observable before the original process exits.
+            while !std::path::Path::new("release-child").try_exists()? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            return Ok(());
+        }
+        check(activation.len() == 1, "original managed listener was lost")?;
         let owner = UnixAccess {
             match_uid: true,
             match_gid: true,
@@ -234,7 +258,9 @@ mod windows {
             config.set_value(b"arm", key, Some(value))?;
         }
         let filename = match route {
-            StopRoute::Pipe => executable.as_os_str(),
+            StopRoute::Pipe | StopRoute::Program | StopRoute::ListenerWithoutReady => {
+                executable.as_os_str()
+            }
             StopRoute::Native | StopRoute::BeforeImport => executable
                 .file_stem()
                 .ok_or("missing native image basename")?,
@@ -245,16 +271,25 @@ mod windows {
             (b"PREFIX", image.as_ref()),
             (b"BINARY", b"gnunet-arm-native-child"),
             (b"RUN_PER_USER", b"YES"),
-            (b"START_ON_DEMAND", b"YES"),
             (
                 b"PIPECONTROL",
                 match route {
-                    StopRoute::Pipe => b"YES",
+                    StopRoute::Pipe | StopRoute::Program | StopRoute::ListenerWithoutReady => {
+                        b"YES"
+                    }
                     StopRoute::Native | StopRoute::BeforeImport => b"NO",
                 },
             ),
         ] {
             config.set_value(b"native", key, Some(value))?;
+        }
+        if route.uses_control_without_status() {
+            config.set_value(b"native", b"IMMEDIATE_START", Some(b"YES"))?;
+            if matches!(route, StopRoute::Program) {
+                config.set_value(b"native", b"NOARMBIND", Some(b"YES"))?;
+            }
+        } else {
+            config.set_value(b"native", b"START_ON_DEMAND", Some(b"YES"))?;
         }
         let registry = Registry::from_config(
             &config,
@@ -267,6 +302,8 @@ mod windows {
         let mut values: Vec<_> = std::env::vars_os().collect();
         let role = match route {
             StopRoute::Pipe => "owner-child",
+            StopRoute::Program => "program-child",
+            StopRoute::ListenerWithoutReady => "listener-without-ready",
             StopRoute::Native => "group-child",
             StopRoute::BeforeImport => "gated-child",
         };
@@ -291,17 +328,16 @@ mod windows {
             EnvironmentSnapshot::from_values(values, directory.0.clone(), Default::default())?;
         let mut children = Children(ChildRegistry::new(1)?);
         let mut managed = ManagedListeners::new(2);
-        let (address, access) = match route {
-            StopRoute::Pipe | StopRoute::BeforeImport => (
-                Address::Unix(directory.0.join("ipc")),
-                LocalListenerAccess::Owner,
-            ),
-            StopRoute::Native => (
-                Address::Unix(directory.0.join("ipc")),
-                LocalListenerAccess::Group,
-            ),
-        };
-        let _bound = managed.bind_address(0, address, access).await?;
+        if !matches!(route, StopRoute::Program) {
+            let access = if matches!(route, StopRoute::Native) {
+                LocalListenerAccess::Group
+            } else {
+                LocalListenerAccess::Owner
+            };
+            let _bound = managed
+                .bind_address(0, Address::Unix(directory.0.join("ipc")), access)
+                .await?;
+        }
         if matches!(route, StopRoute::BeforeImport) {
             let _second = managed
                 .bind_address(
@@ -311,18 +347,16 @@ mod windows {
                 )
                 .await?;
         }
-        let address = managed
-            .address(0)
-            .ok_or("missing original listener")?
-            .clone();
+        let address = managed.address(0).cloned();
         let mut queued = match &address {
-            Address::Unix(path) => Connection::from_unix(local::Stream::connect(path).await?),
-            Address::Tcp(address) => {
-                Connection::from_tcp(tokio::net::TcpStream::connect(address).await?)
+            Some(Address::Unix(path)) => {
+                let mut stream = Connection::from_unix(local::Stream::connect(path).await?);
+                stream.write_all(b"ARM").await?;
+                Some(stream)
             }
-            Address::Abstract(_) => return Err("listener family changed".into()),
+            None if matches!(route, StopRoute::Program) => None,
+            _ => return Err("local listener family changed".into()),
         };
-        queued.write_all(b"ARM").await?;
         let specs = registry.specs();
         let mut scope = OwnerScope::new();
         let mut services = [ServiceSlot::new()];
@@ -350,6 +384,8 @@ mod windows {
                 },
                 ..Limits::default()
             },
+            &registry,
+            ControlAccess::default(),
         )?;
         let mut rows = [ServiceInfo {
             name: b"",
@@ -360,22 +396,26 @@ mod windows {
             last_started_at: 0,
         }];
         let mut clock = SystemClock;
-        let options = ServiceOptions::default();
         {
             let mut driver = Driver::new(
                 &mut owner,
-                &registry,
                 &mut managed,
                 &mut children.0,
                 &mut state,
                 LaunchContext {
                     environment: &environment,
                 },
-                &options,
                 &mut rows,
                 &mut clock,
             )?;
-            if matches!(route, StopRoute::BeforeImport) {
+            if route.uses_control_without_status() {
+                while !directory.0.join("control-registered").try_exists()? {
+                    tokio::select! {
+                        result = drive(&mut driver, "register child control") => result?,
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+            } else if matches!(route, StopRoute::BeforeImport) {
                 while driver.counters().spawned == 0 {
                     drive(&mut driver, "admit before listener import").await?;
                 }
@@ -385,7 +425,11 @@ mod windows {
                     drive(&mut driver, "observe child startup").await?;
                 }
                 let mut echo = [0; 3];
-                queued.read_exact(&mut echo).await?;
+                queued
+                    .as_mut()
+                    .ok_or("missing accept queue")?
+                    .read_exact(&mut echo)
+                    .await?;
                 check(
                     echo == *b"ARM",
                     "queued listener transfer changed stream bytes",
@@ -425,14 +469,12 @@ mod windows {
                 }
                 let mut driver = Driver::new(
                     &mut owner,
-                    &registry,
                     &mut managed,
                     &mut children.0,
                     &mut state,
                     LaunchContext {
                         environment: &environment,
                     },
-                    &options,
                     &mut rows,
                     &mut clock,
                 )?;
@@ -449,7 +491,7 @@ mod windows {
             )?;
             // Both original endpoints must still serve the accept queues while
             // the target is blocked before provider materialization.
-            let Address::Unix(path) = &address else {
+            let Some(Address::Unix(path)) = &address else {
                 return Err("missing protected local endpoint".into());
             };
             let Some(Address::Tcp(tcp)) = managed.address(1) else {
@@ -461,18 +503,66 @@ mod windows {
         {
             let mut driver = Driver::new(
                 &mut owner,
-                &registry,
                 &mut managed,
                 &mut children.0,
                 &mut state,
                 LaunchContext {
                     environment: &environment,
                 },
-                &options,
                 &mut rows,
                 &mut clock,
             )?;
             driver.shutdown();
+            if route.uses_control_without_status() {
+                while !directory.0.join("cooperative-stop").try_exists()? {
+                    tokio::select! {
+                        result = drive(&mut driver, "deliver child stop") => result?,
+                        () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                }
+                // Close the control pipe while the original child is still live.
+                fs::write(directory.0.join("close-control"), b"close child control")?;
+                let receipt_required = matches!(route, StopRoute::ListenerWithoutReady);
+                if !receipt_required {
+                    while !directory.0.join("control-closed").try_exists()? {
+                        tokio::select! {
+                            result = drive(&mut driver, "close child control") => result?,
+                            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                        }
+                    }
+                }
+                let wait = if receipt_required {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_millis(500)
+                };
+                let result = timeout(wait, async {
+                    while driver.phase() != Phase::Closed {
+                        let _activity = driver.drive().await?;
+                        if let Some(diagnostic) = driver.take_diagnostic() {
+                            return Ok(diagnostic);
+                        }
+                    }
+                    Err::<Diagnostic, Failure>("child exited before release".into())
+                })
+                .await;
+                match result {
+                    Err(_) if !receipt_required => {}
+                    Ok(Ok(Diagnostic::Startup(LaunchError::Io(error))))
+                        if receipt_required
+                            && matches!(
+                                error
+                                    .get_ref()
+                                    .and_then(|cause| cause.downcast_ref::<ParentFailure>()),
+                                Some(ParentFailure::Eof)
+                            ) => {}
+                    other => return Err(format!("unexpected no-receipt result: {other:?}").into()),
+                }
+                if let Some(Address::Unix(path)) = &address {
+                    let _still_owned = local::Stream::connect(path).await?;
+                }
+                fs::write(directory.0.join("release-child"), b"reap original child")?;
+            }
             while driver.phase() != Phase::Closed {
                 drive(&mut driver, "retire supervised child").await?;
             }
@@ -480,7 +570,7 @@ mod windows {
             check(
                 counters.spawned == 1
                     && counters.startup_ready
-                        == u64::from(!matches!(route, StopRoute::BeforeImport))
+                        == u64::from(matches!(route, StopRoute::Pipe | StopRoute::Native))
                     && counters.term_attempts == 1
                     && counters.reaped == 1
                     && counters.preparation_retired == 0,
@@ -488,20 +578,20 @@ mod windows {
             )?;
         }
         check(
-            directory.0.join("cooperative-stop").exists() == matches!(route, StopRoute::Pipe),
+            directory.0.join("cooperative-stop").exists()
+                == (matches!(route, StopRoute::Pipe) || route.uses_control_without_status()),
             "cooperative control was replaced by native termination",
         )?;
         check(
             children.0.pending_children() == 0 && children.0.take_reaped().is_none(),
             "original child or consuming receipt was abandoned",
         )?;
-        let Address::Unix(path) = address else {
-            return Err("missing protected local endpoint".into());
-        };
-        check(
-            !path.try_exists()?,
-            "local endpoint outlived original listener retirement",
-        )?;
+        if let Some(Address::Unix(path)) = address {
+            check(
+                !path.try_exists()?,
+                "local endpoint outlived original listener retirement",
+            )?;
+        }
         Ok(())
     }
     pub fn run() -> Result<(), Failure> {
@@ -527,14 +617,13 @@ mod windows {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                 }
-                let incoming = captured
+                let activation = captured
                     .activation
                     .take()
-                    .ok_or("missing managed activation")?;
-                (
-                    Some(captured),
-                    Activation::from_imported(incoming.materialize()?)?,
-                )
+                    .map(|incoming| incoming.materialize().and_then(Activation::from_imported))
+                    .transpose()?
+                    .unwrap_or_default();
+                (Some(captured), activation)
             }
             None => (None, Activation::default()),
         };
@@ -554,7 +643,13 @@ mod windows {
                 )
                 .await
                 .map_err(|_| "ARM alternate listener fixture timed out")??;
-                for route in [StopRoute::Pipe, StopRoute::Native, StopRoute::BeforeImport] {
+                for route in [
+                    StopRoute::Pipe,
+                    StopRoute::Program,
+                    StopRoute::ListenerWithoutReady,
+                    StopRoute::Native,
+                    StopRoute::BeforeImport,
+                ] {
                     timeout(limit, parent(route))
                         .await
                         .map_err(|_| format!("ARM reactor fixture {route:?} timed out"))?

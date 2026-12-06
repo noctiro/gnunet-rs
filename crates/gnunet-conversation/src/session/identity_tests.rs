@@ -58,16 +58,36 @@ fn incoming_targets(replaced: bool) -> Result<(), Error> {
         let for_a = crypto::SignedRing::sign(&key, &port, a.peer(), 500)?;
         let for_b = crypto::SignedRing::sign(&key, &port, b.peer(), 500)?;
         check(matches!(
-            s.receive(&b, old, source, 0, ring(&for_b), 13, 100),
+            s.receive(
+                &b,
+                PeerDelivery::new(old, source, 0, ring(&for_b)),
+                MonoInstant(13),
+                AbsoluteTime::from_micros(100)
+            ),
             Err(Error::Authentication)
         ))?;
         check(matches!(
-            s.receive(&b, new, source, 0, ring(&for_a), 13, 100),
+            s.receive(
+                &b,
+                PeerDelivery::new(new, source, 0, ring(&for_a)),
+                MonoInstant(13),
+                AbsoluteTime::from_micros(100)
+            ),
             Err(Error::Authentication)
         ))?;
         check(s.pending_effects() == 0)?;
-        s.receive(&b, old, source, 0, ring(&for_a), 14, 100)?;
-        s.receive(&b, new, source, 0, ring(&for_b), 14, 100)?;
+        s.receive(
+            &b,
+            PeerDelivery::new(old, source, 0, ring(&for_a)),
+            MonoInstant(14),
+            AbsoluteTime::from_micros(100),
+        )?;
+        s.receive(
+            &b,
+            PeerDelivery::new(new, source, 0, ring(&for_b)),
+            MonoInstant(14),
+            AbsoluteTime::from_micros(100),
+        )?;
         check(s.phase(old)? == Phase::Ringing && s.phase(new)? == Phase::Ringing)?;
         check(s.cid(old)? != s.cid(new)?)?;
         // Returning to A does not change a channel that was accepted under B.
@@ -79,10 +99,20 @@ fn incoming_targets(replaced: bool) -> Result<(), Error> {
             s.rebind_identity(&b, returned)?;
         }
         check(matches!(
-            s.receive(&returned, awaiting_b, source, 0, ring(&for_a), 16, 100),
+            s.receive(
+                &returned,
+                PeerDelivery::new(awaiting_b, source, 0, ring(&for_a)),
+                MonoInstant(16),
+                AbsoluteTime::from_micros(100)
+            ),
             Err(Error::Authentication)
         ))?;
-        s.receive(&returned, awaiting_b, source, 0, ring(&for_b), 16, 100)?;
+        s.receive(
+            &returned,
+            PeerDelivery::new(awaiting_b, source, 0, ring(&for_b)),
+            MonoInstant(16),
+            AbsoluteTime::from_micros(100),
+        )?;
     }
     Ok(())
 }

@@ -4,10 +4,11 @@ use super::{
     Fault, Peer, PeerId, Reply,
     reply::{CallState, Queued, ReplyPlan},
 };
-use crate::slot_fifo::{Fifo, Links};
 use gnunet_client::gns::WireId;
 use gnunet_gns::{Failure, QueryId, Record};
-use gnunet_resources::{PackedSlot, PackedSlotHeap, PackedSlots, try_reserve_bounded};
+use gnunet_resources::{
+    PackedSlot, PackedSlotHeap, PackedSlots, SlotFifo, SlotLinks, try_reserve_bounded,
+};
 use std::collections::HashMap;
 use tokio::time::Instant;
 
@@ -16,8 +17,8 @@ struct Call<'p, 'q> {
     wire: WireId,
     hard: Instant,
     state: CallState<'q>,
-    owner: Links,
-    offer: Links,
+    owner: SlotLinks<Option<PackedSlot>>,
+    offer: SlotLinks<Option<PackedSlot>>,
 }
 
 impl Call<'_, '_> {
@@ -25,41 +26,49 @@ impl Call<'_, '_> {
         matches!(self.state, CallState::Ready(_)).then_some(self.hard)
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "ownership links only refer to live calls"
-    )]
-    fn owner(rows: &mut PackedSlots<Self>, slot: PackedSlot) -> &mut Links {
-        &mut rows.get_mut(slot).expect("live original call").owner
+    fn owner(&mut self) -> &mut SlotLinks<Option<PackedSlot>> {
+        &mut self.owner
     }
 
-    #[expect(clippy::expect_used, reason = "reply links only refer to live calls")]
-    fn offer(rows: &mut PackedSlots<Self>, slot: PackedSlot) -> &mut Links {
-        &mut rows.get_mut(slot).expect("live pending reply").offer
+    fn offer(&mut self) -> &mut SlotLinks<Option<PackedSlot>> {
+        &mut self.offer
     }
 }
 
-#[derive(Default)]
-pub(super) struct Owned {
-    calls: Fifo,
-    blocked: Fifo,
+pub(super) struct Owned<'p> {
+    peer: PeerId<'p>,
+    calls: SlotFifo<Option<PackedSlot>>,
+    blocked: SlotFifo<Option<PackedSlot>>,
     pub(super) cancel_errors: Vec<Fault>,
 }
 
-impl Owned {
+impl<'p> Owned<'p> {
+    pub(super) fn new(peer: PeerId<'p>) -> Self {
+        Self {
+            peer,
+            calls: SlotFifo::new(Some(peer.slot)),
+            blocked: SlotFifo::new(Some(peer.slot)),
+            cancel_errors: Vec::new(),
+        }
+    }
+
+    pub(super) fn peer(&self) -> PeerId<'p> {
+        self.peer
+    }
+
     pub(super) fn len(&self) -> usize {
         self.calls.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.calls.len() == 0
+        self.calls.is_empty()
     }
 }
 
 pub(super) struct Calls<'p, 'q> {
     rows: PackedSlots<Call<'p, 'q>>,
     resolving: HashMap<u32, PackedSlot>,
-    offers: Fifo,
+    offers: SlotFifo<Option<PackedSlot>>,
     deadlines: PackedSlotHeap,
 }
 
@@ -83,7 +92,7 @@ impl<'p, 'q> Calls<'p, 'q> {
         Ok(Self {
             rows: PackedSlots::new(limit)?,
             resolving: HashMap::new(),
-            offers: Fifo::default(),
+            offers: SlotFifo::new(None),
             deadlines: PackedSlotHeap::default(),
         })
     }
@@ -102,8 +111,7 @@ impl<'p, 'q> Calls<'p, 'q> {
 
     pub(super) fn admit(
         &mut self,
-        owner: &mut Owned,
-        peer: PeerId<'p>,
+        owner: &mut Owned<'p>,
         wire: WireId,
         hard: Instant,
         per_peer: usize,
@@ -115,16 +123,15 @@ impl<'p, 'q> Calls<'p, 'q> {
         self.resolving.try_reserve(1).map_err(|_| Fault::Capacity)?;
         try_reserve_bounded(&mut owner.cancel_errors, per_peer, owner.calls.len() + 1)?;
         let query = start().map_err(AdmissionError::Query)?;
-        let slot = entry.insert(Call {
-            peer: Some(peer),
+        let (slot, rows) = entry.insert_with_table(Call {
+            peer: Some(owner.peer()),
             wire,
             hard,
             state: CallState::Resolving(query),
-            owner: Links::default(),
-            offer: Links::default(),
+            owner: SlotLinks::default(),
+            offer: SlotLinks::default(),
         });
-        self.deadlines.attach(slot);
-        owner.calls.schedule(&mut self.rows, slot, Call::owner);
+        owner.calls.schedule(rows, slot, Call::owner);
         let previous = self.resolving.insert(query_slot(query), slot);
         debug_assert!(previous.is_none(), "one original call owns the query");
         Ok(query)
@@ -178,7 +185,7 @@ impl<'p, 'q> Calls<'p, 'q> {
         peer: &mut Peer<'p>,
     ) -> Result<Option<Queued>, Fault> {
         let call = self.rows.get_mut(slot).ok_or(Fault::Stale)?;
-        if call.peer != Some(peer.id) {
+        if call.peer != Some(peer.id()) {
             return Err(Fault::Stale);
         }
         let origin = Reply {
@@ -205,7 +212,7 @@ impl<'p, 'q> Calls<'p, 'q> {
 
     pub(super) fn written(&mut self, slot: PackedSlot, peer: &mut Peer<'p>) -> Result<(), Fault> {
         let call = self.rows.get(slot).ok_or(Fault::Stale)?;
-        if call.peer != Some(peer.id) || !matches!(call.state, CallState::Queued) {
+        if call.peer != Some(peer.id()) || !matches!(call.state, CallState::Queued) {
             return Err(Fault::Stale);
         }
         peer.calls.calls.remove(&mut self.rows, slot, Call::owner);
@@ -224,7 +231,7 @@ impl<'p, 'q> Calls<'p, 'q> {
 
     pub(super) fn disconnect(
         &mut self,
-        owner: &mut Owned,
+        owner: &mut Owned<'p>,
         mut cancel: impl FnMut(QueryId<'q>) -> Result<(), Fault>,
     ) -> Result<(), Fault> {
         while let Some(slot) = owner.blocked.pop(&mut self.rows, Call::offer) {
@@ -302,14 +309,13 @@ impl<'p, 'q> Calls<'p, 'q> {
         let entry = self.rows.reserve_entry()?;
         self.deadlines.reserve(entry.slot(), limit)?;
         let slot = entry.insert(Call {
-            peer: Some(peer.id),
+            peer: Some(peer.id()),
             wire,
             hard,
             state: CallState::Ready(plan),
-            owner: Links::default(),
-            offer: Links::default(),
+            owner: SlotLinks::default(),
+            offer: SlotLinks::default(),
         });
-        self.deadlines.attach(slot);
         peer.calls.calls.schedule(&mut self.rows, slot, Call::owner);
         self.enqueue_ready(slot);
         Ok(slot)

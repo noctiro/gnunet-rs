@@ -1,4 +1,5 @@
 //! Explicit bounded foreground GAP settings and real entropy; no worker/IO loop.
+use crate::settings::number;
 use gnunet_config::Configuration;
 use gnunet_core_client_host::{ClassOrder, Limits as CoreLimits, SendOutcome};
 use gnunet_fs::gap;
@@ -7,13 +8,14 @@ use gnunet_service_runtime::framing::Budget;
 use gnunet_types::Error as ProtocolError;
 use std::{error::Error, fmt, time::Duration};
 
+mod storage;
+
 pub(super) const CORE_PEERS: usize = 64;
 pub(super) const CORE_SENDS: usize = 1;
 const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_POLICY_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Copy)]
 pub(super) struct Settings {
-    pub enabled: bool,
     pub neighbors: usize,
     pub routes: usize,
     pub paths: usize,
@@ -25,26 +27,18 @@ pub(super) struct Settings {
     pub privacy: gap::privacy::Limits,
     pub cover_classes: usize,
     pub mix_queue: usize,
-    pub storage: gap::storage::Limits,
-    pub cache_slots: usize,
-    pub migration_slots: usize,
-}
-fn number(config: &Configuration, key: &[u8], default: usize) -> Result<usize, Box<dyn Error>> {
-    config
-        .get(b"fs-rust", key)
-        .map(|_| config.get_number(b"fs-rust", key))
-        .transpose()?
-        .map(usize::try_from)
-        .transpose()
-        .map(|n| n.unwrap_or(default))
-        .map_err(Into::into)
+    pub storage: storage::Settings,
 }
 fn interval(config: &Configuration, key: &[u8], default: u64) -> Result<u64, Box<dyn Error>> {
-    let value = config
-        .get(b"fs-rust", key)
-        .map(|_| config.get_time(b"fs-rust", key))
-        .transpose()?
-        .unwrap_or(default);
+    interval_in(config, b"fs-rust", key, default)
+}
+fn interval_in(
+    config: &Configuration,
+    section: &[u8],
+    key: &[u8],
+    default: u64,
+) -> Result<u64, Box<dyn Error>> {
+    let value = config.get_optional_time(section, key)?.unwrap_or(default);
     if value == 0
         || value == u64::MAX
         || std::time::Instant::now()
@@ -60,21 +54,19 @@ impl Settings {
         config: &Configuration,
         queries: usize,
         io_slice_bytes: usize,
-    ) -> Result<Self, Box<dyn Error>> {
-        let explicit_enabled = config
-            .get(b"fs-rust", b"GAP")
-            .map(|_| config.get_yesno(b"fs-rust", b"GAP"))
-            .transpose()?;
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        let explicit_enabled = config.get_optional_yesno(b"fs-rust", b"GAP")?;
         let disabled = config
-            .get(b"fs", b"DISABLE_ANON_TRANSFER")
-            .map(|_| config.get_yesno(b"fs", b"DISABLE_ANON_TRANSFER"))
-            .transpose()?
+            .get_optional_yesno(b"fs", b"DISABLE_ANON_TRANSFER")?
             .unwrap_or(false);
         let enabled = explicit_enabled.unwrap_or(!disabled);
         if enabled && disabled {
             return Err(
                 "[fs-rust] GAP=YES conflicts with official [fs] DISABLE_ANON_TRANSFER=YES".into(),
             );
+        }
+        if !enabled {
+            return Ok(None);
         }
         let neighbors = number(config, b"GAP_NEIGHBORS", CORE_PEERS)?;
         let routes = number(config, b"GAP_ROUTES", queries)?;
@@ -98,11 +90,7 @@ impl Settings {
             .ok_or(ProtocolError::Capacity)?
             .min(16384);
         let mix_queue = number(config, b"GAP_MIX_QUEUE", mix_default)?;
-        let randomized_delays = config
-            .get(b"fs", b"DELAY")
-            .map(|_| config.get_yesno(b"fs", b"DELAY"))
-            .transpose()?
-            .unwrap_or(false);
+        let randomized_delays = config.get_optional_yesno(b"fs", b"DELAY")?.unwrap_or(false);
         let maximum_delay_ms = number(
             config,
             b"GAP_MIX_MAX_DELAY_MS",
@@ -121,24 +109,7 @@ impl Settings {
                     .and_then(|m| n.checked_add(m))
             })
             .ok_or(ProtocolError::Capacity)?;
-        let caching = config
-            .get(b"fs", b"CONTENT_CACHING")
-            .map(|_| config.get_yesno(b"fs", b"CONTENT_CACHING"))
-            .transpose()?
-            .unwrap_or(true);
-        let pushing = config
-            .get(b"fs", b"CONTENT_PUSHING")
-            .map(|_| config.get_yesno(b"fs", b"CONTENT_PUSHING"))
-            .transpose()?
-            .unwrap_or(true);
-        let cache_slots = number(config, b"GAP_CACHE_QUEUE", 4)?;
-        let migration_slots = number(config, b"GAP_MIGRATION_QUEUE", 8)?;
-        let selection_interval = config
-            .get(b"fs", b"MIN_MIGRATION_DELAY")
-            .map(|_| config.get_time(b"fs", b"MIN_MIGRATION_DELAY"))
-            .transpose()?
-            .unwrap_or(100_000);
-        let busy_pause = interval(config, b"GAP_CACHE_BUSY_PAUSE", 5_000_000)?;
+        let storage = storage::Settings::read(config, routes)?;
         let priority = number(config, b"GAP_PRIORITY", 32)?;
         let residence = interval(config, b"GAP_RESIDENCE", 60_000_000)?;
         let query = interval(config, b"GAP_QUERY_TIMEOUT", 30_000_000)?;
@@ -156,9 +127,8 @@ impl Settings {
                     .ok_or(ProtocolError::Capacity)?,
             )
             .ok_or(ProtocolError::Capacity)?;
-        let storage_bytes = (if caching { cache_slots } else { 0 })
-            .checked_add(if pushing { migration_slots } else { 0 })
-            .and_then(|n| n.checked_mul(frame_bytes))
+        let storage_bytes = (storage.cache_len() + storage.migration_len())
+            .checked_mul(frame_bytes)
             .ok_or(ProtocolError::Capacity)?;
         if !(2..=CORE_PEERS).contains(&neighbors)
             || !(1..=4096).contains(&routes)
@@ -183,14 +153,6 @@ impl Settings {
                 && (maximum_delay_ms == 0
                     || cover_window > (maximum_delay_ms as u64).saturating_mul(1000))
             || policy_bytes > MAX_POLICY_BYTES
-            || !(1..=64).contains(&cache_slots)
-            || !(1..=64).contains(&migration_slots)
-            || enabled && pushing && (routes < 2 || paths < 2)
-            || selection_interval == 0
-            || selection_interval == u64::MAX
-            || std::time::Instant::now()
-                .checked_add(Duration::from_micros(selection_interval))
-                .is_none()
             || total
                 .checked_add(storage_bytes)
                 .and_then(|n| n.checked_add(filter_heap_bytes))
@@ -198,8 +160,7 @@ impl Settings {
         {
             return Err("invalid bounded GAP neighbors/routes/paths/block/source/packet/fanout/priority limits".into());
         }
-        Ok(Self {
-            enabled,
+        Ok(Some(Self {
             neighbors,
             routes,
             paths,
@@ -239,38 +200,8 @@ impl Settings {
             },
             cover_classes,
             mix_queue,
-            storage: gap::storage::Limits {
-                caching,
-                pushing,
-                selection_interval_us: selection_interval,
-                busy_pause_us: busy_pause,
-            },
-            cache_slots,
-            migration_slots,
-        })
-    }
-    pub fn enabled_len(self, length: usize) -> usize {
-        if self.enabled { length } else { 0 }
-    }
-    pub fn storage_enabled(self) -> bool {
-        self.enabled && (self.storage.caching || self.storage.pushing)
-    }
-    pub fn storage_len(self, length: usize) -> usize {
-        if self.storage_enabled() { length } else { 0 }
-    }
-    pub fn cache_len(self) -> usize {
-        if self.enabled && self.storage.caching {
-            self.cache_slots
-        } else {
-            0
-        }
-    }
-    pub fn migration_len(self) -> usize {
-        if self.enabled && self.storage.pushing {
-            self.migration_slots
-        } else {
-            0
-        }
+            storage,
+        }))
     }
 }
 pub(super) fn class_order() -> ClassOrder {

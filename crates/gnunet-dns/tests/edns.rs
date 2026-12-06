@@ -1,9 +1,4 @@
 //! EDNS wire fields and packet-level OPT validation.
-#![expect(
-    clippy::unwrap_used,
-    reason = "The independent wire fixtures must decode"
-)]
-
 use gnunet_dns::{AbsoluteTime, Arena, Error, Limits, Opt, Packet, Record};
 
 const NOW: AbsoluteTime = AbsoluteTime::from_micros(u64::MAX - 1);
@@ -19,7 +14,7 @@ fn wire(counts: [u8; 6], records: &[&[u8]]) -> Vec<u8> {
 }
 
 #[test]
-fn preserves_opt_control_and_extended_rcode_near_clock_limit() {
+fn preserves_opt_control_and_extended_rcode_near_clock_limit() -> Result<(), Error> {
     const ANSWER: &[u8] = b"\0\0\x01\0\x01\0\0\0\x09\0\x04\xc0\0\x02\x01";
     let input = wire([0, 1, 0, 0, 0, 1], &[ANSWER, ROOT_OPT]);
     let mut bytes = [0; 16];
@@ -31,11 +26,10 @@ fn preserves_opt_control_and_extended_rcode_near_clock_limit() {
         &mut [],
         &mut records,
         Limits::DNS,
-    )
-    .unwrap();
+    )?;
     assert_eq!(parsed.packet().consumed, input.len());
-    assert_eq!(parsed.response_code().unwrap(), 0x7f3);
-    let opt = parsed.edns().unwrap().unwrap();
+    assert_eq!(parsed.response_code(), Ok(0x7f3));
+    let opt = parsed.edns()?.ok_or(Error::Malformed)?;
     assert_eq!(opt.udp_payload_size, 1232);
     assert_eq!(opt.extended_rcode, 0x7f);
     assert_eq!(opt.version, 2);
@@ -44,13 +38,14 @@ fn preserves_opt_control_and_extended_rcode_near_clock_limit() {
     assert_eq!(opt.options, b"\xfd\xe9\0\x01\xaa");
 
     let mut output = [0xff; 32];
-    let written = opt.encode(&mut output).unwrap();
+    let written = opt.encode(&mut output)?;
     assert_eq!(&output[..written], ROOT_OPT);
     assert!(output[written..].iter().all(|&byte| byte == 0xff));
+    Ok(())
 }
 
 #[test]
-fn rejects_misplaced_nonroot_and_duplicate_opt() {
+fn rejects_misplaced_nonroot_and_duplicate_opt() -> Result<(), Error> {
     let nonroot = [b"\x01x".as_slice(), ROOT_OPT].concat();
     for input in [
         wire([0, 1, 0, 0, 0, 0], &[ROOT_OPT]),
@@ -67,15 +62,15 @@ fn rejects_misplaced_nonroot_and_duplicate_opt() {
             &mut [],
             &mut records,
             Limits::DNS,
-        )
-        .unwrap();
+        )?;
         assert_eq!(parsed.edns(), Err(Error::Malformed));
         assert_eq!(parsed.response_code(), Err(Error::Malformed));
     }
+    Ok(())
 }
 
 #[test]
-fn no_opt_uses_header_code() {
+fn no_opt_uses_header_code() -> Result<(), Error> {
     let input = wire([0; 6], &[]);
     let parsed = Packet::parse_with_edns(
         &input,
@@ -84,10 +79,10 @@ fn no_opt_uses_header_code() {
         &mut [],
         &mut [],
         Limits::DNS,
-    )
-    .unwrap();
+    )?;
     assert_eq!(parsed.edns(), Ok(None));
     assert_eq!(parsed.response_code(), Ok(3));
+    Ok(())
 }
 
 #[test]

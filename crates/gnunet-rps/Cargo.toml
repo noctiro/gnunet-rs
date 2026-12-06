@@ -7,11 +7,13 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["dep:zeroize"]
+alloc = ["dep:gnunet-wire", "dep:zeroize"]
+crypto = ["dep:gnunet-hash"]
 
 [dependencies]
+gnunet-hash = { workspace = true, optional = true }
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
+gnunet-wire = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true, features = ["alloc"] }
 
 [lints]

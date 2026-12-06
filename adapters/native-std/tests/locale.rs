@@ -15,10 +15,6 @@ fn selected_locale() -> std::io::Result<usize> {
     Ok(selected as usize)
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "All byte/C-string-prefix and space-class outcomes are independent literal assertions"
-)]
 fn c_snapshot_reads_bounded_spans_nuls_and_all_byte_classes_without_terminator()
 -> std::io::Result<()> {
     let native = LocaleSnapshot::named(b"C")?;
@@ -37,10 +33,6 @@ fn c_snapshot_reads_bounded_spans_nuls_and_all_byte_classes_without_terminator()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Conversions use the defined native strto* interfaces, never an overflowing scanf oracle"
-)]
 fn defined_native_scan_keeps_consumption_range_and_signed_zero_explicit() -> std::io::Result<()> {
     let native = LocaleSnapshot::named(b"C")?;
     let scan = native.scan_float(b"\x0b1.25 \t")?;
@@ -61,10 +53,6 @@ fn defined_native_scan_keeps_consumption_range_and_signed_zero_explicit() -> std
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "A failed named locale leaves the prior shared selection intact and retained snapshots remain usable after context Drop"
-)]
 fn context_replacement_is_atomic_and_retained_selection_outlives_context() -> std::io::Result<()> {
     fn require<T: Send + Sync>() {}
     require::<LocaleSnapshot>();
@@ -87,10 +75,6 @@ fn context_replacement_is_atomic_and_retained_selection_outlives_context() -> st
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Native selection identity is checked on every result path and a duplicated snapshot survives thread exit"
-)]
 fn current_thread_conversion_restores_selection_and_snapshot_outlives_thread_exit()
 -> std::io::Result<()> {
     fn require<T: Send + Sync>() {}
@@ -140,10 +124,6 @@ fn current_thread_conversion_restores_selection_and_snapshot_outlives_thread_exi
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Scoped conversion remains available during TLS destruction without retaining any selected locale"
-)]
 fn float_failure_during_tls_destructor_has_no_retained_locale_owner() -> std::io::Result<()> {
     use std::sync::{
         Arc,
@@ -193,10 +173,6 @@ fn float_failure_during_tls_destructor_has_no_retained_locale_owner() -> std::io
 
 #[cfg(windows)]
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert real UCRT comma/C conversions, native formatting and original snapshot independence"
-)]
 fn explicit_ucrt_locales_and_configuration_formatting_keep_independent_state() -> std::io::Result<()>
 {
     let comma = LocaleSnapshot::named(b"de-DE")?;

@@ -131,10 +131,7 @@ mod actual {
             std::env::args_os(),
             &Environment::capture(),
             &mut locale,
-            &mut logger,
-            &clock,
-            &mut stdout,
-            &mut stderr,
+            program::PreparationIo::new(&mut logger, &clock, &mut stdout, &mut stderr),
         )?;
         let mut calls = 0;
         let mut task_error = None;

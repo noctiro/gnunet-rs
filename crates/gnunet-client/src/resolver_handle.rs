@@ -992,10 +992,6 @@ fn local_address(hostname: &[u8], family: Family) -> Option<Local> {
 
 #[cfg(test)]
 mod boundaries {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Private exhaustion boundaries must fail without generation or timer reuse."
-    )]
     use super::*;
     #[cfg(feature = "alloc")]
     #[test]

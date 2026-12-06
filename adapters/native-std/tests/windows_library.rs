@@ -34,10 +34,6 @@ fn system_library() -> io::Result<PathBuf> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Known system exports independently check native ABI, original Win32 errors and retained loader ownership"
-)]
 fn owned_native_loader_references_retain_exports_and_original_errors() -> io::Result<()> {
     let path = system_library()?;
     #[expect(

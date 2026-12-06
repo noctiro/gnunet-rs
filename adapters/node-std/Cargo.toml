@@ -5,23 +5,33 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+nat-reversal = ["gnunet-nat-host/reversal"]
+system-dns = ["gnunet-resolver-host/system-dns"]
+
 [dependencies]
 gnunet-cadet-host = { workspace = true, features = ["startup"] }
 gnunet-client-host.workspace = true
 gnunet-config.workspace = true
 gnunet-core-host.workspace = true
 gnunet-dht-service-host = { workspace = true, features = ["startup"] }
-gnunet-nat-client-host.workspace = true
+gnunet-gns-service-host.workspace = true
+gnunet-namecache-host.workspace = true
 gnunet-nat-host = { workspace = true, features = ["service"] }
 gnunet-native.workspace = true
 gnunet-nse-host.workspace = true
+gnunet-pils.workspace = true
 gnunet-pils-host = { workspace = true, features = ["service"] }
 gnunet-quic-communicator-host = { workspace = true, features = ["embedded-config", "h3-profile"] }
 gnunet-regex-server-host.workspace = true
 gnunet-resolver-host.workspace = true
+gnunet-revocation-host.workspace = true
 gnunet-service-runtime.workspace = true
+gnunet-setu-host.workspace = true
 gnunet-tcp-communicator-runtime.workspace = true
-gnunet-transport-runtime.workspace = true
+gnunet-topology-host.workspace = true
+gnunet-transport-peerstore-runtime.workspace = true
 gnunet-udp-communicator-runtime.workspace = true
 gnunet-vpn-host.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

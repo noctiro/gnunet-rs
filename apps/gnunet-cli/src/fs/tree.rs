@@ -5,7 +5,7 @@ use gnunet::{
     fs_host::{
         Buffers, Control, OutputDir,
         ipc::EndpointSource,
-        network::{DownloadOptions, tree_download::TreeDownloadOptions},
+        network::{DownloadOptions, DownloadRequest, tree_download::TreeDownloadOptions},
     },
 };
 use std::{
@@ -77,7 +77,7 @@ pub(super) fn fetch(
         .ok_or("fs fetch-tree requires a new directory name")?;
     let mut output = OutputDir::open(parent)?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        match output.download_tree(name, source, content, &mut Buffers::new(), None, TreeDownloadOptions::new(transfer), |_| Control::Continue).await {
+        match output.download_tree(name, DownloadRequest::new(source, content, TreeDownloadOptions::new(transfer)), &mut Buffers::new(), None, |_| Control::Continue).await {
             Ok(done) => {
                 out.cleanup()?;
                 row(out, &serde_json::json!({

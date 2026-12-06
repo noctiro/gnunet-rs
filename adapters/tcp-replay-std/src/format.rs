@@ -3,7 +3,7 @@
 mod tests;
 
 use super::{LedgerId, Record};
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_snapshot_host::{
     backend::Body,
     fixed_rows::{self, RowEdit},
@@ -165,27 +165,27 @@ impl Image {
     }
 
     pub(crate) fn prepare(&mut self, change: Change) -> Result<(Body, Update), Error> {
-        let mut header = *self.0.header();
-        let edit = match change {
-            Change::Initialize => None,
-            Change::Bind => {
-                header[BOUND] = 1;
-                None
-            }
-            Change::Store(Advance { record, location }) => {
-                let row = encode_row(record);
-                Some(match location {
-                    Location::Present(index) => RowEdit::Replace { index, row },
-                    Location::Vacant(index) => {
-                        let count =
-                            u32::try_from(self.0.rows().len() + 1).map_err(|_| Error::Capacity)?;
-                        header[COUNT].copy_from_slice(&count.to_be_bytes());
-                        RowEdit::Insert { index, row }
-                    }
-                })
-            }
-        };
-        let (body, rows) = self.0.prepare(header, edit)?;
+        let (body, rows) = self.0.prepare(|header, row_count| {
+            Ok(match change {
+                Change::Initialize => None,
+                Change::Bind => {
+                    header[BOUND] = 1;
+                    None
+                }
+                Change::Store(Advance { record, location }) => {
+                    let row = encode_row(record);
+                    Some(match location {
+                        Location::Present(index) => RowEdit::Replace { index, row },
+                        Location::Vacant(index) => {
+                            let count =
+                                u32::try_from(row_count + 1).map_err(|_| Error::Capacity)?;
+                            header[COUNT].copy_from_slice(&count.to_be_bytes());
+                            RowEdit::Insert { index, row }
+                        }
+                    })
+                }
+            })
+        })?;
         Ok((body, Update { change, rows }))
     }
 

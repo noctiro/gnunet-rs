@@ -1,8 +1,4 @@
 //! Native channel row recycling with actual application and peer owner tokens.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the coordinator's observable ownership and retirement transitions"
-)]
 
 use super::*;
 use gnunet_wire::official::cadet::{CLIENT_CHANNEL_BOUNDARY, Request};
@@ -11,8 +7,8 @@ use gnunet_wire::official::cadet::{CLIENT_CHANNEL_BOUNDARY, Request};
 fn original_binding_and_ctn_drain_before_reusing_the_native_row()
 -> Result<(), Box<dyn std::error::Error>> {
     let now = MonoInstant(0);
-    let local = [2; 32];
-    let remote = [1; 32];
+    let local = [1; 32];
+    let remote = [2; 32];
     let port = [3; 64];
     let mut instance = app::Instance::new();
     let mut clients = [app::ClientSlot::new(); 2];
@@ -77,7 +73,6 @@ fn original_binding_and_ctn_drain_before_reusing_the_native_row()
     let mut sends = [peer::SendSlot::new(&mut sent)];
     let mut receives = [peer::ReceiveSlot::new(&mut received)];
     let mut plaintext = [0; 256];
-    let mut outgoing = [0; 256];
     let storage = crate::node::Storage {
         contexts,
         channel_domain: &channel_domain,
@@ -90,7 +85,6 @@ fn original_binding_and_ctn_drain_before_reusing_the_native_row()
             receives: &mut receives,
         }],
         plaintext: &mut plaintext,
-        outgoing_plaintext: &mut outgoing,
     };
     let mut state = State::new(
         &mut server,
@@ -116,26 +110,28 @@ fn original_binding_and_ctn_drain_before_reusing_the_native_row()
         now,
     )?;
     let mut book_domain = connection::Instance::new();
-    let mut neighbors = [connection::NeighborSlot::new(); 1];
-    let mut routes = [connection::RouteSlot::<2>::new(); 1];
-    let mut cid_order = [0; 1];
-    let mut endpoint_order = [0; 1];
-    let mut route_work = [Default::default(); 1];
+    let mut neighbors = [connection::NeighborSlot::new(); 2];
+    let mut routes = [connection::RouteSlot::<2>::new(); 2];
+    let mut cid_order = [0; 2];
+    let mut endpoint_order = [0; 2];
+    let mut route_work = [Default::default(); 2];
     let mut origins = [connection::OriginSlot::new(); 1];
     let mut frame = [0; 512];
     let mut frames = [connection::FrameSlot::new(&mut frame)];
     let mut book = Book::new(
         &mut book_domain,
         local,
-        &mut neighbors,
-        connection::RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        connection::BookStorage {
+            neighbors: &mut neighbors,
+            routes: connection::RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         now,
         connection::Limits::default(),
     )?;
@@ -235,8 +231,62 @@ fn original_binding_and_ctn_drain_before_reusing_the_native_row()
     assert!(state.service_channel(slot, now)?);
     assert_eq!(state.ctns.get(number), None);
     assert_eq!(state.channel_slots.occupied_from(0).next(), None);
+
+    // A replacement has a live direct hop, but two unrelated origins hold
+    // every route slot, and one also holds the only CREATE frame slot.
+    book.neighbor_up(remote)?;
+    book.neighbor_ready(neighbor, true)?;
+    book.open(
+        PathPeers::new(&[local, other]),
+        [15; 32],
+        connection::Authentication::Unsigned,
+        now,
+    )?;
+    let blocker = book
+        .open(
+            PathPeers::new(&[local, other]),
+            [16; 32],
+            connection::Authentication::Monotime(2),
+            now,
+        )?
+        .route;
+    assert_eq!(book.available_routes(), 0);
     assert!(state.outgoing(&mut book, now)?);
     assert_eq!(state.app_index(replacement), Some(slot));
     assert_eq!(state.app_index(original), None);
+    let Some(Endpoint::Opening { expires, hard, .. }) = state.channels[slot].endpoint else {
+        return Err(ProtocolError::NotReady.into());
+    };
+    let tunnel = state.channels[slot]
+        .number
+        .ok_or(ProtocolError::NotReady)?
+        .tunnel;
+    assert!(state.tunnels[tunnel].route.is_none());
+
+    book.receive(
+        neighbor,
+        PeerMessage::ConnectionDestroy {
+            reserved: 0,
+            connection: blocker.connection(),
+        },
+        now,
+    )?;
+    book.release_route(blocker)?;
+    let retry = MonoInstant(1);
+    assert!(state.open_route(tunnel, &mut book, retry)?.is_none());
+    assert!(state.tunnels[tunnel].route.is_none());
+    let frame = book.next_frame().ok_or(ProtocolError::NotReady)?.frame;
+    let attempt = book.start(frame)?;
+    book.exposed(attempt)?;
+    book.settle(attempt, true, retry)?;
+    book.release_frame(frame)?;
+
+    let route = state
+        .open_route(tunnel, &mut book, retry)?
+        .ok_or(ProtocolError::NotReady)?;
+    assert_eq!(book.route_peers(route)?, &[local, remote]);
+    assert!(matches!(state.channels[slot].endpoint,
+        Some(Endpoint::Opening { expires: actual, hard: actual_hard, .. })
+            if actual == expires && actual_hard == hard));
     Ok(())
 }

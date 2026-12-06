@@ -1,9 +1,5 @@
 //! Real native output, complete file identities and independent naming barriers.
 #![cfg(any(unix, windows))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native filesystem regressions assert independent contents, ownership and barrier outcomes"
-)]
 use gnunet_fs_host::{
     Buffers, CommitStage, Control, DirectorySync, FileIdentity, FileIdentityParts, Limits,
     OutputDir, Repository,
@@ -38,6 +34,35 @@ impl Drop for Scratch {
         let _cleanup = fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn explicit_output_creates_missing_parents_and_holds_the_selected_directory() -> Result {
+    let scratch = Scratch::new()?;
+    let selected = scratch.0.join("new").join("output");
+    assert!(OutputDir::open(&selected).is_err());
+    let mut output = OutputDir::open_or_create(&selected)?;
+    let original = scratch.0.join("original");
+    fs::rename(&selected, &original)?;
+    fs::create_dir(&selected)?;
+    drop(output.create_directory("child")?);
+    assert!(original.join("child").is_dir());
+    assert!(!selected.join("child").exists());
+
+    let blocked = scratch.0.join("blocked");
+    fs::write(&blocked, b"still a file")?;
+    assert!(OutputDir::open_or_create(blocked.join("output")).is_err());
+    assert_eq!(fs::read(blocked)?, b"still a file");
+
+    #[cfg(unix)]
+    {
+        let link = scratch.0.join("link");
+        std::os::unix::fs::symlink(&original, &link)?;
+        assert!(OutputDir::open_or_create(link.join("redirected")).is_err());
+        assert!(!original.join("redirected").exists());
+    }
+    Ok(())
+}
+
 #[test]
 fn authenticated_output_keeps_original_root_and_never_publishes_a_cancelled_prefix() -> Result {
     let scratch = Scratch::new()?;

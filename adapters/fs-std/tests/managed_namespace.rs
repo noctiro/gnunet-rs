@@ -1,10 +1,6 @@
 //! Actual managed namespace PUT/status exchanges and independent local graph facts.
 //! These local Rust peers do not grant official-C or remote propagation acceptance.
 #![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible native fixtures assert real signed frames, original replies and graph-only recovery"
-)]
 use gnunet_datastore_host::{
     Client, Instance, Limits as NativeLimits, Outcome, ProtocolClient, ProtocolLimits,
     ReservationSlot, Slot,
@@ -13,11 +9,12 @@ use gnunet_fs::{
     Content, Uri, metadata as md,
     ublock::{Context, Limits as ArtifactLimits},
 };
+use gnunet_fs_codec::Compressor;
 use gnunet_fs_host::{
     Buffers, Control,
     durable::store,
     namespace::{
-        FailureCause,
+        FailureCause, Publication,
         graph::{self, Graph},
         key::KeyFile,
     },
@@ -223,7 +220,7 @@ fn accepted_native_publications_persist_selected_metadata_and_optional_update_di
                 let native=client(&mut identity,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;
                 let update=match index {0=>Some(b"next".as_slice()),1=>Some(b"".as_slice()),_=>None};
                 let metadata=match index {0=>None,1=>Some(&empty),_=>Some(&selected)};
-                let done=buffers.store_managed_namespace(native,&key,&mut graph,label,update,content().uri(),metadata,options,|_|Control::Continue).await?;
+                let done=buffers.store_managed_namespace(native,&key,&mut graph,Publication { identifier: label, update, uri: content().uri(), metadata },options,|_|Control::Continue).await?;
                 assert_eq!(done.publication.progress.accepted,1);
                 assert_eq!(done.publication.last_response_bytes(),Some(acks[index].as_slice()));assert!(done.publication.cleanup.is_none());
                 assert_eq!(done.record.is_some(),index<2);
@@ -266,7 +263,7 @@ fn refused_and_lost_native_puts_never_add_graph_records_or_replay_weighted_write
             for (index,label) in [b"refused".as_slice(),b"lost".as_slice()].iter().enumerate() {
                 let mut identity=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];
                 let native=client(&mut identity,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;
-                let failure=Buffers::new().store_managed_namespace(native,&key,&mut graph,label,Some(b"next"),content().uri(),None,options,|_|Control::Continue)
+                let failure=Buffers::new().store_managed_namespace(native,&key,&mut graph,Publication { identifier: label, update: Some(b"next"), uri: content().uri(), metadata: None },options,|_|Control::Continue)
                     .await.err().ok_or("refused or lost PUT became managed success")?;
                 assert!(failure.accepted.is_none());assert_eq!(graph.record_count(),0);
                 let FailureCause::Publication(ublock)=&failure.cause else {return Err("native refusal was relabeled".into());};
@@ -303,22 +300,27 @@ fn actual_ack_survives_graph_authority_failure_and_explicit_graph_only_recovery_
             )?;
             let (socket, listener) = Socket::bind()?;
             let ack = status_bytes(1)?;
+            let body = [b'a'; 2048];
             let items = [md::Item {
                 kind: 42,
                 format: md::Format::Binary,
-                data: b"kept after actual ACK",
+                data: &body,
                 plugin: None,
                 mime: None,
             }];
             let mut order = [0];
-            let mut scratch = [0; 1024];
-            let plan = md::plan_uncompressed(
+            let mut plain = [0; 4096];
+            let mut coded = [0; 4096];
+            let plan = md::plan(
                 &items,
                 &mut order,
-                &mut scratch,
+                &mut plain,
+                &mut coded,
+                &mut Compressor::new(),
                 md::Limits::default(),
                 md::Options::default(),
             )?;
+            assert!(plan.report().compressed);
             let mut encoded_metadata = vec![0; plan.report().wire_bytes];
             plan.write(&mut encoded_metadata)?;
             let peer = async {
@@ -359,10 +361,12 @@ fn actual_ack_survives_graph_authority_failure_and_explicit_graph_only_recovery_
                         native,
                         &key,
                         &mut graph,
-                        b"accepted",
-                        Some(b"next"),
-                        content().uri(),
-                        Some(&plan),
+                        Publication {
+                            identifier: b"accepted",
+                            update: Some(b"next"),
+                            uri: content().uri(),
+                            metadata: Some(&plan),
+                        },
                         options,
                         |_| Control::Continue,
                     )

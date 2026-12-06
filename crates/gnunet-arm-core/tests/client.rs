@@ -1,8 +1,4 @@
 //! Actual control owner transitions and logical MQ frames; no spawned processes.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Literal lifecycle traces assert exact original callback authority and framing."
-)]
 use gnunet_arm_core::{ConnectionEpoch, FrameSlot, client::*, wire::*};
 use gnunet_types::{AbsoluteTime, Error};
 fn connect(c: &mut Client<'_>) -> Result<ConnectionEpoch, Error> {

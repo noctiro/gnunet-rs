@@ -1,5 +1,9 @@
 //! Unique physical owner; all poll cursors survive canceled wait futures.
-use crate::{BrokerError, ClockSubscription, Context, Limits, mq::Write, shared::Callback};
+use crate::{
+    BrokerError, ClockSubscription, Context, Limits,
+    mq::Write,
+    shared::{Callback, ReceivedName},
+};
 use gnunet_client::resolver_handle::ConnectionEpoch;
 use gnunet_client_host::{ConnectionAttempt, Endpoint};
 use gnunet_service_runtime::framing::{FrameReadError, FrameReader, ReadStep};
@@ -313,7 +317,7 @@ impl<const R: usize, const N: usize> Driver<R, N> {
             Ok(Some(callback)) => {
                 let published = self
                     .context
-                    .publish(callback, || stream.take_cached_frame());
+                    .publish(callback, |length| ReceivedName::retain(stream, length));
                 stream.release();
                 published?;
             }
@@ -549,19 +553,28 @@ impl<const R: usize, const N: usize> Driver<R, N> {
         }
         self.timer(cx, now, budget, false)
     }
+    /// Poll one broker operation in a caller-driven reactor. An empty broker
+    /// waits on the shared admission waker rather than returning Idle.
+    pub fn poll_waiting(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        budget: Option<Instant>,
+        observer: &mut impl FnMut(DriverEvent),
+    ) -> Poll<Result<Progress, BrokerError>> {
+        match self.poll_step(cx, budget, observer) {
+            Poll::Ready(Ok(Progress::Idle)) => Poll::Pending,
+            other => other,
+        }
+    }
+
     /// Wait for real broker work, its original timers, or the supplied real
-    /// budget. An empty broker registers the shared admission waker instead of
-    /// repeatedly returning Idle; suitable for a process reactor with other MQs.
+    /// budget, yielding after a bounded active operation.
     pub async fn drive_waiting(
         &mut self,
         budget: Option<Instant>,
         mut observer: impl FnMut(DriverEvent),
     ) -> Result<Progress, BrokerError> {
-        let progress = poll_fn(|cx| match self.poll_step(cx, budget, &mut observer) {
-            Poll::Ready(Ok(Progress::Idle)) => Poll::Pending,
-            other => other,
-        })
-        .await?;
+        let progress = poll_fn(|cx| self.poll_waiting(cx, budget, &mut observer)).await?;
         if progress == Progress::Activity {
             tokio::task::yield_now().await;
         }

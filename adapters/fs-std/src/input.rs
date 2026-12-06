@@ -8,9 +8,11 @@ pub(crate) use unix::open;
 #[cfg(windows)]
 pub(crate) use windows::open;
 
-#[cfg(feature = "network")]
+#[cfg(any(feature = "network", feature = "server"))]
 mod source;
+#[cfg(any(feature = "network", all(unix, feature = "server")))]
+pub(crate) use source::owned_path;
 #[cfg(feature = "network")]
-pub(crate) use source::{
-    absolute_normalized, file_info, named_info, open_exact, owned_path, protocol_filename,
-};
+pub(crate) use source::{absolute_normalized, named_info, open_exact};
+#[cfg(any(feature = "network", feature = "server"))]
+pub(crate) use source::{file_info, protocol_filename};

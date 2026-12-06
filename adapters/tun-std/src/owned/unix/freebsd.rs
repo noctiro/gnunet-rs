@@ -2,8 +2,10 @@
 use super::*;
 use crate::AsyncTun;
 use std::fmt;
+mod packet;
 mod recreate;
 mod reopen;
+use packet::{PacketCandidate, PacketClose, ParkedTun};
 pub use recreate::{
     FreeBsdRecreate, FreeBsdRecreateStartError, FreeBsdRecreated, FreeBsdRouteKey, FreeBsdVacancy,
 };
@@ -58,14 +60,13 @@ impl std::error::Error for FreeBsdRestartError {
 impl OwnedTun {
     pub(crate) fn has_freebsd_checkpoint(&self) -> bool {
         self.handle
-            .as_ref()
-            .and_then(|handle| handle.interface.as_ref())
+            .interface()
             .is_some_and(|lease| lease.recovery.is_some() && lease.checkpoint.is_some())
     }
 
     pub(crate) fn retain_freebsd(self) -> FreeBsdRecovery {
-        self.epoch.0.alive.set(false);
-        let original = self.epoch.clone();
+        self.epoch.retire();
+        let original = self.epoch();
         FreeBsdRecovery {
             tun: self,
             original,
@@ -101,19 +102,17 @@ impl FreeBsdRecovery {
     /// # Errors
     /// Returns the original owner on qualification or registration refusal.
     pub fn restart(mut self) -> Result<AsyncTun, FreeBsdRestartError> {
-        let Some(handle) = self.tun.handle.as_mut() else {
-            return Err(self.refused(
-                FreeBsdRestartStage::Qualify,
-                io::ErrorKind::NotConnected.into(),
-            ));
-        };
         let route_table = self.original.route_table();
         let info = &self.tun.info;
-        if let Err(error) = platform::recovery::verify_retained_packet(handle, info, route_table) {
+        if let Err(error) =
+            platform::recovery::verify_retained_packet(&mut self.tun.handle, info, route_table)
+        {
             return Err(self.refused(FreeBsdRestartStage::Qualify, error));
         }
+        self.tun.epoch = EpochOwner::new(route_table);
+        self.tun.next_effect = 0;
         let Self { tun, original } = self;
-        match register(tun, &original) {
+        match register(tun) {
             Ok(source) => Ok(source),
             Err(failure) => {
                 let (tun, error) = registration_refusal(*failure);
@@ -131,15 +130,7 @@ impl FreeBsdRecovery {
     }
 }
 
-fn register(
-    mut tun: OwnedTun,
-    original: &Epoch,
-) -> Result<AsyncTun, Box<crate::RegistrationFailure>> {
-    tun.epoch = Epoch(Rc::new(Stamp {
-        alive: Cell::new(true),
-        route_table: original.route_table(),
-    }));
-    tun.next_effect = 0;
+fn register(tun: OwnedTun) -> Result<AsyncTun, Box<crate::RegistrationFailure>> {
     AsyncTun::try_new(tun).map(|mut source| {
         source.freebsd_recovery_enabled = true;
         source
@@ -148,6 +139,6 @@ fn register(
 
 fn registration_refusal(failure: crate::RegistrationFailure) -> (OwnedTun, io::Error) {
     let (tun, error) = failure.into_parts();
-    tun.epoch.0.alive.set(false);
+    tun.epoch.retire();
     (tun, error)
 }

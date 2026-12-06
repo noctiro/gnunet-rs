@@ -1,8 +1,4 @@
 //! Original deadlines remain authoritative across source callbacks and wake races.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Regression assertions distinguish native expiry, source failure and original wake ownership"
-)]
 use super::*;
 use gnunet_types::Error as Fault;
 use std::{
@@ -172,6 +168,45 @@ async fn revision_race_retains_a_registered_native_alarm() -> Result<(), BoundsE
         guard.poll(&mut Context::from_waker(&waker)),
         Poll::Ready(Err(BoundsError::Deadline))
     ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn revision_races_keep_the_earliest_live_alarm() -> Result<(), BoundsError> {
+    let clock = Clock::new();
+    let early = Instant::now() + Duration::from_secs(1);
+    let hard = early + Duration::from_secs(1);
+    let bounds = Bounds::from_targets(AbsoluteTime::from_micros(1_000_000), hard)?;
+    let mut guard = DeadlineGuard::new(clock.clone(), bounds)?;
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(guard.poll(&mut cx), Poll::Ready(Ok(_))));
+
+    clock.0.changed_poll.store(4, Ordering::SeqCst);
+    assert!(guard.poll(&mut cx).is_pending());
+    assert_eq!(
+        guard.alarm.as_ref().map(|alarm| alarm.deadline()),
+        Some(early)
+    );
+    wakes.0.store(0, Ordering::SeqCst);
+    tokio::time::sleep_until(early + Duration::from_millis(5)).await;
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+
+    clock.0.changed_poll.store(6, Ordering::SeqCst);
+    assert!(guard.poll(&mut cx).is_pending());
+    assert_eq!(
+        guard.alarm.as_ref().map(|alarm| alarm.deadline()),
+        Some(hard)
+    );
+    wakes.0.store(0, Ordering::SeqCst);
+    tokio::time::sleep_until(hard + Duration::from_millis(5)).await;
+    assert!(wakes.0.load(Ordering::SeqCst) > 0);
+    assert!(matches!(
+        guard.poll(&mut cx),
+        Poll::Ready(Err(BoundsError::Deadline))
+    ));
+    assert_eq!(clock.0.polls.load(Ordering::SeqCst), 6);
     Ok(())
 }
 

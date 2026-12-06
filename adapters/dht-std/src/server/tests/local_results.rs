@@ -16,10 +16,6 @@ pub(super) fn get(key: &[u8; 64], id: u8, kind: u32) -> Result<[u8; ipc::GET_FIX
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check native wire credit and decode both original replies after expiry"
-)]
 fn cached_replies_keep_the_original_put_body_across_native_writes() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -93,11 +89,14 @@ fn cached_replies_keep_the_original_put_body_across_native_writes() -> TestResul
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert private IPC progress, request correlation and independent write cursors"
-)]
 fn query_and_monitor_stop_prune_only_their_blocked_deliveries() -> TestResult {
+    for monitor_count in [1, 2] {
+        query_and_monitor_stop(monitor_count)?;
+    }
+    Ok(())
+}
+
+fn query_and_monitor_stop(monitor_count: usize) -> TestResult {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -126,7 +125,10 @@ fn query_and_monitor_stop_prune_only_their_blocked_deliveries() -> TestResult {
                     (first_slot, &mut first),
                     (mon1_slot, &mut monitor1),
                     (mon2_slot, &mut monitor2),
-                ] {
+                ]
+                .into_iter()
+                .take(monitor_count + 1)
+                {
                     local_request(&mut server, slot, stream, &start).await?;
                 }
                 for id in [4, 5] {
@@ -174,8 +176,9 @@ fn query_and_monitor_stop_prune_only_their_blocked_deliveries() -> TestResult {
                     "the first monitor still shares the full FIFO"
                 );
                 local_request(&mut server, first_slot, &mut first, &stop_monitor).await?;
-                assert!(server.local_output()?);
-                assert!(server.local_output()?);
+                for _ in 0..monitor_count {
+                    assert!(server.local_output()?);
+                }
                 assert!(!server.local_output()?);
                 let notice = ipc::MonitorResult {
                     block_type: 65000,
@@ -189,7 +192,10 @@ fn query_and_monitor_stop_prune_only_their_blocked_deliveries() -> TestResult {
                 };
                 let mut expected_notice = vec![0; notice.encoded_len()?];
                 notice.encode(&mut expected_notice)?;
-                for (slot, stream) in [(mon1_slot, &mut monitor1), (mon2_slot, &mut monitor2)] {
+                for (slot, stream) in [(mon1_slot, &mut monitor1), (mon2_slot, &mut monitor2)]
+                    .into_iter()
+                    .take(monitor_count)
+                {
                     let mut bytes = vec![0; expected_notice.len()];
                     drain_local(
                         server.locals.get_mut(slot).ok_or(Fault::Stale)?,

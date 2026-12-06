@@ -4,22 +4,44 @@ use super::{Budget, BuildError, Limit, storage::Buffer};
 const NONE: usize = usize::MAX;
 
 #[derive(Clone, Copy)]
-pub(super) struct Node {
-    pub head: usize,
+struct Node {
+    head: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Arc {
     pub byte: Option<u8>,
     pub to: usize,
-    pub next: usize,
+    next: usize,
 }
 
 pub(super) struct Nfa<'a> {
-    pub nodes: &'a [Node],
-    pub arcs: &'a [Arc],
+    nodes: &'a [Node],
+    arcs: &'a [Arc],
     pub start: usize,
     pub end: usize,
+}
+
+impl Nfa<'_> {
+    pub(super) const fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(super) fn labels(&self) -> impl Iterator<Item = Option<u8>> + '_ {
+        self.arcs.iter().map(|arc| arc.byte)
+    }
+
+    pub(super) fn outgoing(&self, node: usize) -> impl Iterator<Item = &Arc> + '_ {
+        let mut next = self.nodes[node].head;
+        core::iter::from_fn(move || {
+            if next == NONE {
+                return None;
+            }
+            let arc = &self.arcs[next];
+            next = arc.next;
+            Some(arc)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]

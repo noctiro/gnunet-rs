@@ -210,10 +210,6 @@ async fn attach<'a>(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Native observer generations and fixed recovery ownership are the regression contract"
-)]
 fn observer_socket_replacement_needs_fresh_identity_and_keeps_the_first_bound()
 -> Result<(), Box<dyn Error>> {
     tokio::runtime::Builder::new_current_thread()

@@ -34,10 +34,6 @@ fn packed<'a, const N: usize>(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact protocol receipt and delivery state"
-)]
 fn matching_overlap_merges_and_conflicting_overlap_has_no_effect() -> Result<(), Error> {
     const TOTAL: u16 = 49;
     const LEN: usize = TOTAL as usize;
@@ -129,10 +125,6 @@ fn matching_overlap_merges_and_conflicting_overlap_has_no_effect() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert retirement and caller buffer extents"
-)]
 fn expired_or_dropped_storage_is_released() -> Result<(), Error> {
     let mut body = [0xa5; 16];
     let mut coverage = [0xff; 2];
@@ -162,10 +154,6 @@ fn expired_or_dropped_storage_is_released() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert queue pressure and actual cumulative admission"
-)]
 fn lower_rejection_does_not_commit_acknowledgements() -> Result<(), Error> {
     let mut body = [0; 8];
     let mut coverage = [0; 1];
@@ -219,10 +207,6 @@ fn lower_rejection_does_not_commit_acknowledgements() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert final invalid bytes cannot yield an ACK"
-)]
 fn malformed_extent_and_nested_box_never_complete() -> Result<(), Error> {
     let mut body = [0; 8];
     let mut coverage = [0; 1];
@@ -249,10 +233,6 @@ fn malformed_extent_and_nested_box_never_complete() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert independent lane state, FIFO delivery and shared ACK causes"
-)]
 fn interleaved_originals_complete_in_fifo_order() -> Result<(), Error> {
     let mut body = [0xff; 18];
     let mut coverage = [0xff; 4];
@@ -328,10 +308,6 @@ fn interleaved_originals_complete_in_fifo_order() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert expiry, failed admission and bounded retired ID protection"
-)]
 fn lanes_expire_independently_and_retain_separate_retired_ids() -> Result<(), Error> {
     let mut body = [0xff; 16];
     let mut coverage = [0xff; 2];
@@ -413,10 +389,6 @@ fn lanes_expire_independently_and_retain_separate_retired_ids() -> Result<(), Er
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert large original delivery through official fragment encoding"
-)]
 fn one_wide_lane_receives_an_fs_sized_dv_box() -> Result<(), Error> {
     use crate::{
         PeerId,
@@ -425,7 +397,8 @@ fn one_wide_lane_receives_an_fs_sized_dv_box() -> Result<(), Error> {
         dv::{BOX_PREFIX, BoxHeader, MAX_HOPS},
     };
     use core::num::NonZeroU16;
-    use gnunet_crypto::{Entropy, fingerprint::Original};
+    use gnunet_hash::fingerprint::Original;
+    use gnunet_types::Entropy;
     use gnunet_types::RelativeTime;
 
     struct EntropyFixture;

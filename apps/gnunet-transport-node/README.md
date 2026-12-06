@@ -31,5 +31,5 @@ snapshot reopening uses the selected local policy and rejects a mismatched
 signature. Public records are retained as public values rather than being
 implicitly promoted to managed records. The Rust snapshot format, original
 writer fence, unknown transaction ownership and identity-epoch retirement
-behavior remain the same. See [the runtime](../../adapters/transport-runtime-std/README.md)
+behavior remain the same. See [the runtime](../../adapters/transport-peerstore-std/README.md)
 for its bounded lifecycle and component evidence scope.

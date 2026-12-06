@@ -5,7 +5,7 @@ pub(super) enum Provenance {
     Created,
     Borrowed,
     Provider,
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     Helper,
 }
 /// One actual native TUN or helper packet owner and its restricted policy.
@@ -187,13 +187,13 @@ pub enum PacketIo {
     /// Original application platform provider, with no descriptor-derived metadata.
     Provider(provider::Application),
     /// Actual official helper child and its original typed packet pipes.
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     Helper(tun::helper::Link),
 }
 impl Device {
     /// Start the actual helper. No process-ready/configuration ACK is invented;
     /// the coordinator still queries native snapshot/routes and IPv6 DAD.
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     pub fn start_helper(options: tun::helper::Options, limits: tun::Limits) -> io::Result<Self> {
         Ok(Self {
             io: PacketIo::Helper(tun::helper::Link::spawn(options, limits)?),
@@ -208,7 +208,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => Some(io.epoch()),
             Self::Provider(_) => None,
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => Some(io.epoch()),
         }
     }
@@ -218,14 +218,14 @@ impl PacketIo {
         match self {
             Self::Native(io) => Some(io.info()),
             Self::Provider(_) => None,
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => Some(io.info()),
         }
     }
     pub(super) fn is_helper(&self) -> bool {
         match self {
             Self::Native(_) | Self::Provider(_) => false,
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(_) => true,
         }
     }
@@ -237,14 +237,14 @@ impl PacketIo {
                     && (!wanted.ipv6 || observed.ip_mtu(tun::Version::V6) == Some(configured))
             }
             Self::Provider(_) => false,
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.accepts_mtu(observed.link_mtu()),
         }
     }
     pub(super) fn initial_deadline(&self) -> Option<Instant> {
         match self {
             Self::Native(_) | Self::Provider(_) => None,
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => Some(io.initial_deadline()),
         }
     }
@@ -252,20 +252,20 @@ impl PacketIo {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), tun::AdminFailure>> {
-        #[cfg(not(unix))]
+        #[cfg(not(all(target_os = "linux", feature = "helper-process")))]
         let _ = cx;
         match self {
             Self::Native(_) | Self::Provider(_) => Poll::Ready(Ok(())),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.poll_prepare(cx),
         }
     }
     pub(super) fn poll_native_guard(&mut self, cx: &mut Context<'_>) -> Option<tun::ReadEvent> {
-        #[cfg(not(unix))]
+        #[cfg(not(all(target_os = "linux", feature = "helper-process")))]
         let _ = cx;
         match self {
             Self::Native(_) | Self::Provider(_) => None,
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.poll_native_guard(cx),
         }
     }
@@ -277,7 +277,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => io.snapshot(until, options),
             Self::Provider(_) => Err(tun::AdminFailure::Kernel(io::ErrorKind::Unsupported.into())),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.snapshot(until, options),
         }
     }
@@ -291,7 +291,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => io.watch_ipv6(address, prefix, until, options),
             Self::Provider(_) => Err(io::ErrorKind::Unsupported.into()),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.watch_ipv6(address, prefix, until, options),
         }
     }
@@ -305,7 +305,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => io.query_route(destination, prefix, gateway, until),
             Self::Provider(_) => Err(tun::AdminFailure::Kernel(io::ErrorKind::Unsupported.into())),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.query_route(destination, prefix, gateway, until),
         }
     }
@@ -313,7 +313,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => io.plan(action, until),
             Self::Provider(_) => Err(io::ErrorKind::Unsupported.into()),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(_) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "helper-owned device is read-only in service",
@@ -331,7 +331,7 @@ impl PacketIo {
                 error: io::ErrorKind::Unsupported.into(),
                 attempted: false,
             }),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(_) => Err(tun::ApplyFailure {
                 effect,
                 error: io::Error::new(
@@ -353,7 +353,7 @@ impl PacketIo {
                 error: io::ErrorKind::Unsupported.into(),
                 attempted: false,
             }),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(_) => Err(tun::ApplyFailure {
                 effect,
                 error: io::Error::new(
@@ -368,7 +368,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => io.queue(raw, until),
             Self::Provider(_) => Err(io::ErrorKind::Unsupported.into()),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.queue(raw, until),
         }
     }
@@ -376,7 +376,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => io.poll_write(cx),
             Self::Provider(_) => Poll::Ready(tun::WriteEvent::Closed),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.poll_write(cx),
         }
     }
@@ -384,7 +384,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => io.poll_read(cx),
             Self::Provider(_) => Poll::Ready(tun::ReadEvent::Closed),
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.poll_read(cx),
         }
     }
@@ -394,7 +394,7 @@ impl PacketIo {
         match self {
             Self::Native(io) => Some(io.close()),
             Self::Provider(_) => None,
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => Some(io.close()),
         }
     }
@@ -415,11 +415,11 @@ impl PacketIo {
         }
     }
     /// Wait the same original helper process after close, never a replacement PID.
-    #[cfg(unix)]
+    #[cfg(all(target_os = "linux", feature = "helper-process"))]
     pub async fn reap_helper(&mut self) -> Option<tun::helper::Report> {
         match self {
             Self::Native(_) | Self::Provider(_) => None,
-            #[cfg(unix)]
+            #[cfg(all(target_os = "linux", feature = "helper-process"))]
             Self::Helper(io) => io.reap().await,
         }
     }

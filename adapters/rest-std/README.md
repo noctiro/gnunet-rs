@@ -12,9 +12,7 @@ Executes owned REST requests through explicit GNUnet service clients. Caller-own
 
 ## Configuration and integration
 
-The [service or application guide](../../apps/gnunet-rest-server/README.md) owns executable configuration
-and startup. The [API reference](API.md) documents constructor inputs, limits,
-cancellation and cleanup requirements.
+[Program configuration](../../apps/gnunet-rest-server/README.md) · [Host API](API.md).
 
 ## API documentation
 

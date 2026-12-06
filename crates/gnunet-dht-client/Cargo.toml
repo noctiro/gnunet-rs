@@ -7,15 +7,19 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["dep:gnunet-crypto", "dep:gnunet-hello", "dep:gnunet-resources", "dep:zeroize", "gnunet-wire/alloc"]
+alloc = ["dep:gnunet-resources", "dep:gnunet-hash", "dep:zeroize", "gnunet-wire/alloc"]
+hello-offer = ["alloc", "dep:gnunet-hello"]
 
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto = { workspace = true, optional = true }
 gnunet-hello = { workspace = true, optional = true }
 gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
+gnunet-hash = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+gnunet-eddsa.workspace = true
 
 [lints]
 workspace = true

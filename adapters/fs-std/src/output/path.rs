@@ -3,9 +3,9 @@ use super::invalid_name;
 use crate::{Error, Result};
 use std::{
     ffi::OsStr,
-    path::{Component, Path},
+    path::{Component, Components, Path},
 };
-const MAX_UNITS: usize = 4096;
+pub(crate) const MAX_UNITS: usize = 4096;
 const MAX_COMPONENTS: usize = 128;
 fn spelling(units: impl Iterator<Item = u32>) -> Result<()> {
     let mut length = 0;
@@ -54,7 +54,7 @@ fn spelling(units: impl Iterator<Item = u32>) -> Result<()> {
     }
     Ok(())
 }
-pub(crate) fn components(path: &Path) -> Result<Vec<&OsStr>> {
+fn check_spelling(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -70,80 +70,51 @@ pub(crate) fn components(path: &Path) -> Result<Vec<&OsStr>> {
         use std::os::windows::ffi::OsStrExt;
         spelling(path.as_os_str().encode_wide().map(u32::from))?;
     }
-    let mut result = Vec::new();
-    for part in path.components() {
-        let Component::Normal(name) = part else {
-            return Err(invalid_name());
-        };
-        #[cfg(windows)]
-        windows_component(name)?;
-        if result.len() == MAX_COMPONENTS {
-            return Err(Error::Limit);
-        }
-        result.try_reserve(1).map_err(|_| Error::Limit)?;
-        result.push(name);
-    }
-    Ok(result)
+    Ok(())
 }
 
-#[cfg(windows)]
-fn windows_component(name: &OsStr) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let mut prefix = [0; 8];
-    let mut length = 0;
-    let mut stem_length = 0;
-    let mut trimmed_stem = 0;
-    let mut extension = false;
-    let mut last = 0;
-    for unit in name.encode_wide() {
-        length += 1;
-        if length > 255 || unit < 32 || matches!(unit, 34 | 42 | 58 | 60 | 62 | 63 | 124) {
-            return Err(invalid_name());
-        }
-        last = unit;
-        if unit == u16::from(b'.') {
-            extension = true;
-        }
-        if !extension {
-            if stem_length < prefix.len() {
-                prefix[stem_length] = if (97..=122).contains(&unit) {
-                    unit - 32
-                } else {
-                    unit
-                };
-            }
-            stem_length += 1;
-            if unit != u16::from(b' ') {
-                trimmed_stem = stem_length;
-            }
-        }
-    }
-    if matches!(last, 32 | 46) {
+fn checked_component(part: Component<'_>) -> Result<&OsStr> {
+    let Component::Normal(name) = part else {
         return Err(invalid_name());
-    }
-    let stem = &prefix[..trimmed_stem.min(prefix.len())];
-    let equals = |wide: &[u16], ascii: &[u8]| {
-        wide.iter()
-            .copied()
-            .eq(ascii.iter().copied().map(u16::from))
     };
-    let reserved = [
-        b"CON".as_slice(),
-        b"PRN",
-        b"AUX",
-        b"NUL",
-        b"CONIN$",
-        b"CONOUT$",
-    ]
-    .iter()
-    .any(|device| equals(stem, device))
-        || stem.len() == 4
-            && (equals(&stem[..3], b"COM") || equals(&stem[..3], b"LPT"))
-            && matches!(stem[3], 49..=57 | 0xb9 | 0xb2 | 0xb3);
-    if trimmed_stem <= prefix.len() && reserved {
-        return Err(invalid_name());
+    #[cfg(windows)]
+    gnunet_native::paths::validate_win32_component(name).map_err(|_| invalid_name())?;
+    Ok(name)
+}
+
+pub(crate) fn components(path: &Path) -> Result<CheckedComponents<'_>> {
+    check_spelling(path)?;
+    let parts = path.components();
+    for (index, part) in parts.clone().enumerate() {
+        checked_component(part)?;
+        if index == MAX_COMPONENTS {
+            return Err(Error::Limit);
+        }
     }
-    Ok(())
+    Ok(CheckedComponents(parts))
+}
+
+/// A borrowed native path, validated in full before any of its parts are used.
+#[derive(Clone)]
+pub(crate) struct CheckedComponents<'a>(Components<'a>);
+
+impl<'a> Iterator for CheckedComponents<'a> {
+    type Item = &'a OsStr;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.0.next()? {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn split_file(path: &Path) -> Result<(&OsStr, CheckedComponents<'_>)> {
+    let mut parts = components(path)?;
+    let Some(Component::Normal(name)) = parts.0.next_back() else {
+        return Err(invalid_name());
+    };
+    Ok((name, parts))
 }
 
 /// Interpret an already validated protocol basename for the native filesystem.

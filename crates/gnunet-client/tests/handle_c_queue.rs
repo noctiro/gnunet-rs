@@ -1,8 +1,4 @@
 //! Actual Rust pending-action trace compared with original pinned C functions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Differential queue test compares independently executed original C action snapshots"
-)]
 use gnunet_client::{
     statistics::Selector,
     statistics_handle::{GetId, OutboundKind, StatisticsHandle},

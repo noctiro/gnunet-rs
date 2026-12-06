@@ -17,7 +17,7 @@ import release as gate
 import statistics_watch_initial as watch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cargo_artifacts import CargoArtifacts
+from rust_build.artifacts import CargoArtifacts
 from reference import published_source
 
 

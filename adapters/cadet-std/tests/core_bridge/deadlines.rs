@@ -37,15 +37,17 @@ fn early_route_retirement_updates_the_deadline_of_the_original_send() -> Result<
         let mut book = Book::new(
             &mut instance,
             LOCAL.0,
-            &mut neighbors,
-            RouteStorage::new(
-                &mut routes,
-                &mut by_connection,
-                &mut by_endpoint,
-                &mut route_work,
-            )?,
-            &mut [],
-            &mut frames,
+            BookStorage {
+                neighbors: &mut neighbors,
+                routes: RouteStorage::new(
+                    &mut routes,
+                    &mut by_connection,
+                    &mut by_endpoint,
+                    &mut route_work,
+                )?,
+                origins: &mut [],
+                frames: &mut frames,
+            },
             time.elapsed()?,
             connection::Limits::default(),
         )?;

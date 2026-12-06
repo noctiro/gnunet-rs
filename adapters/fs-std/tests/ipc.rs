@@ -1,13 +1,9 @@
 //! Native FS driver over local test peers, not official C interoperability.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native operation tests assert original stream and cancellation boundaries"
-)]
 use gnunet_fs::client::Event;
 use gnunet_fs_host::ipc::{
-    BlockType, Client, ClientPut, EndpointSource, Error, Instance, Limits, ProtocolLimits, Request,
-    Search, Step,
+    BlockType, Client, ClientPut, EndpointSource, Error, Instance, Limits, Progress,
+    ProtocolLimits, Request, Search, Step,
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 use gnunet_wire::official::fs::Response;
@@ -126,10 +122,15 @@ fn partial_input_survives_observation_timeout_and_dropped_wait() -> TestResult {
                 },
                 target,
             )?;
-            assert!(matches!(client.drive(None).await?, Step::Connected));
+            assert!(matches!(
+                client.drive(None).await?,
+                Step::Progress(Progress::Connected)
+            ));
             let mut sent = 0;
             loop {
-                if let Step::Written { bytes, complete } = client.drive(None).await? {
+                if let Step::Progress(Progress::Written { bytes, complete }) =
+                    client.drive(None).await?
+                {
                     assert_eq!(bytes, 1);
                     sent += bytes;
                     if complete {
@@ -139,13 +140,16 @@ fn partial_input_survives_observation_timeout_and_dropped_wait() -> TestResult {
             }
             assert_eq!(sent, 112);
             for _ in 0..2 {
-                assert!(matches!(client.drive(None).await?, Step::Read { bytes: 1 }));
+                assert!(matches!(
+                    client.drive(None).await?,
+                    Step::Progress(Progress::Read { bytes: 1 })
+                ));
             }
             assert!(matches!(
                 client
                     .drive(Some(Instant::now() + Duration::from_millis(1)))
                     .await?,
-                Step::WaitDeadline
+                Step::Progress(Progress::WaitDeadline)
             ));
             assert!(
                 timeout(Duration::from_millis(1), client.drive(None))
@@ -168,7 +172,10 @@ fn partial_input_survives_observation_timeout_and_dropped_wait() -> TestResult {
             })
             .await??;
             assert!(client.completed());
-            assert!(matches!(client.drive(None).await?, Step::Finished));
+            assert!(matches!(
+                client.drive(None).await?,
+                Step::Progress(Progress::Finished)
+            ));
             server.await?.map_err(|e| io::Error::other(e.to_string()))?;
             Ok::<_, Box<dyn std::error::Error>>(())
         })
@@ -202,13 +209,16 @@ fn partially_written_unindex_closes_original_mq_with_unknown_outcome() -> TestRe
                 },
                 target,
             )?;
-            assert!(matches!(client.drive(None).await?, Step::Connected));
             assert!(matches!(
                 client.drive(None).await?,
-                Step::Written {
+                Step::Progress(Progress::Connected)
+            ));
+            assert!(matches!(
+                client.drive(None).await?,
+                Step::Progress(Progress::Written {
                     bytes: 1,
                     complete: false
-                }
+                })
             ));
             client.cancel()?;
             let failure = client.failure().ok_or("missing failure")?;
@@ -258,10 +268,10 @@ fn search_loss_reconnects_with_original_query_and_returns_actual_block() -> Test
             timeout(Duration::from_secs(2), async {
                 loop {
                     match client.drive(None).await? {
-                        Step::Retry {
+                        Step::Progress(Progress::Retry {
                             cause: Error::Io(_),
                             ..
-                        } => losses += 1,
+                        }) => losses += 1,
                         Step::Event(received) => {
                             assert!(
                                 matches!(received.event(), Event::Block(put) if put.block == block)
@@ -281,7 +291,6 @@ fn search_loss_reconnects_with_original_query_and_returns_actual_block() -> Test
         })
 }
 
-// Append to adapters/fs-std/tests/ipc.rs; uses its existing Socket/read_frame/deadline helpers.
 #[test]
 fn search_expiry_filter_does_not_remember_before_a_later_valid_ttl() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
@@ -302,7 +311,11 @@ fn search_expiry_filter_does_not_remember_before_a_later_valid_ttl() -> TestResu
                 let (mut stream, _) = listener.accept().await?;
                 let request = read_frame(&mut stream).await?;
                 assert!(matches!(Request::decode(&request)?, Request::Search(s) if s.block_type == BlockType::UBLOCK && s.query == query));
-                for expiration in [AbsoluteTime::from_micros(1), AbsoluteTime::NEVER] {
+                for expiration in [
+                    AbsoluteTime::from_micros(1),
+                    AbsoluteTime::NEVER,
+                    AbsoluteTime::NEVER,
+                ] {
                     let response = Response::Put(ClientPut {
                         block_type: BlockType::UBLOCK, expiration,
                         last_transmission: AbsoluteTime::NEVER,
@@ -324,19 +337,26 @@ fn search_expiry_filter_does_not_remember_before_a_later_valid_ttl() -> TestResu
                 target: [0; 32], query, seen: &[],
             }), source, ProtocolLimits::default(), Limits::default(), target)?;
             client.filter_expired_ublocks_using_source_absolute_time()?;
-            let mut ignored = false;
+            let mut delivered = false;
+            let mut expired = false;
             timeout(Duration::from_secs(2), async {
                 loop {
                     match client.drive(None).await? {
-                        Step::Ignored => {
-                            ignored = true;
+                        Step::Progress(Progress::Ignored) => {
+                            if delivered {
+                                assert_eq!(client.known_results(), &[gnunet_crypto::hash512(&expected)]);
+                                break;
+                            }
+                            assert!(!expired);
+                            expired = true;
                             assert!(client.known_results().is_empty());
                         }
                         Step::Event(received) => {
-                            assert!(ignored);
+                            assert!(expired);
+                            assert!(!delivered);
+                            delivered = true;
                             assert!(matches!(received.event(), Event::Block(put) if put.block == expected));
                             assert_eq!(client.known_results(), &[gnunet_crypto::hash512(&expected)]);
-                            break;
                         }
                         _ => {}
                     }

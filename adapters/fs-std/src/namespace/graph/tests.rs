@@ -1,8 +1,4 @@
 //! Real local WAL/official-artifact functional cases; no native peer claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible graph tests assert exact retained namespace records and source SCCs"
-)]
 use super::*;
 use gnunet_fs::{
     Content,
@@ -129,7 +125,7 @@ fn real_records_restart_preserves_multiedges_empty_labels_metadata_and_source_sc
             identifier,
             update,
             uri: target(size),
-            metadata: Some(&metadata),
+            metadata: Some(RecordMetadata::Encoded(&metadata)),
         })?;
         graph.append_accepted(&prepared)?;
     }
@@ -198,7 +194,7 @@ fn preflight_refuses_before_append_and_original_graph_only_retry_is_idempotent()
             identifier: b"this",
             update: b"next",
             uri: target(1),
-            metadata: Some(b"broken")
+            metadata: Some(RecordMetadata::Encoded(b"broken"))
         }),
         Err(Error::Metadata(_))
     ));
@@ -279,7 +275,7 @@ fn graph_keeps_only_label_metadata_and_propagates_actual_record_corruption() -> 
             identifier: b"source",
             update: b"next",
             uri: target(size),
-            metadata: Some(&metadata),
+            metadata: Some(RecordMetadata::Encoded(&metadata)),
         })?;
         graph.append_accepted(&plan)?;
     }

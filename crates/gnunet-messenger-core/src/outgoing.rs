@@ -2,16 +2,30 @@
 use crate::{
     engine::Core,
     graph::{epoch_kind, peer_kind},
-    operation::OperationDraft,
+    operation::{OperationDraft, OperationPublisher},
     state::*,
     *,
 };
+use gnunet_hash::hash512;
 use gnunet_types::{AbsoluteTime, Error as Fault};
-use wire::{body::Body, message::Message, padding};
+use wire::{
+    body::Body,
+    envelope::{self, Kind, Signature, UnsignedHeader},
+    profile::Profile,
+};
 
 #[cfg(feature = "alloc")]
 mod client;
-mod signing;
+#[cfg(feature = "alloc")]
+pub(crate) use client::ClientAuthor;
+#[cfg(feature = "alloc")]
+pub use client::SendComposer;
+
+#[cfg(feature = "alloc")]
+pub(crate) struct SigningPosition {
+    pub previous: Hash,
+    pub epoch: Hash,
+}
 
 enum DraftAuthority {
     Peer,
@@ -27,11 +41,10 @@ enum DraftAuthority {
     },
 }
 
-struct SigningDraft<'frame> {
+struct SigningDraft {
     authority: DraftAuthority,
     public: PublicKey,
     sender: ShortHash,
-    body: Body<'frame>,
     previous: Hash,
     epoch: Hash,
     now: u64,
@@ -58,25 +71,66 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     fn publish_signing_draft(
         &mut self,
         source: Source<'id>,
-        draft: SigningDraft<'_>,
+        draft: SigningDraft,
+        body: Body<'_>,
+    ) -> Result<(Operation<'id>, Hash), Error> {
+        let profile = self.profile;
+        self.write_signing_draft(
+            source,
+            draft,
+            body.kind(),
+            body.encoded_len(profile)?,
+            |output| {
+                if body.encode(profile, output)? != output.len() {
+                    return Err(Fault::InvalidInput.into());
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn write_signing_draft(
+        &mut self,
+        source: Source<'id>,
+        draft: SigningDraft,
+        kind: Kind,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<(Operation<'id>, Hash), Error> {
+        let profile = self.profile;
+        let (publisher, _) = self.operation_room(source.room)?;
+        draft.write(source.slot, publisher, kind, len, profile, write)
+    }
+}
+
+impl SigningDraft {
+    fn write<'id>(
+        self,
+        source: Slot,
+        publisher: OperationPublisher<'_, 'id>,
+        kind: Kind,
+        len: usize,
+        profile: Profile,
+        write: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<(Operation<'id>, Hash), Error> {
         let SigningDraft {
             authority,
             public,
             sender,
-            body,
             previous,
             epoch,
             now,
             deadline,
-        } = draft;
-        let (is_ipc, member, class) = match authority {
-            DraftAuthority::Peer => (false, None, OperationClass::Ordinary),
+        } = self;
+        let (encoding, member, class) = match authority {
+            DraftAuthority::Peer => (Encoding::PeerMessage, None, OperationClass::Ordinary),
             #[cfg(feature = "alloc")]
-            DraftAuthority::Client { member, .. } => (true, member, OperationClass::Ordinary),
+            DraftAuthority::Client { member, .. } => {
+                (Encoding::Ipc, member, OperationClass::Ordinary)
+            }
             #[cfg(feature = "alloc")]
             DraftAuthority::HistoryRequest { member } => {
-                (true, Some(member), OperationClass::Dependency)
+                (Encoding::Ipc, Some(member), OperationClass::Dependency)
             }
         };
         #[cfg(feature = "alloc")]
@@ -89,40 +143,39 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             } => (group_keys, recipient),
             DraftAuthority::HistoryRequest { .. } => ([None; 2], None),
         };
-        let timestamp = if epoch_kind(body.kind()) { 0 } else { now };
-        let len = body.encoded_len(self.profile)?;
+        let timestamp = if epoch_kind(kind) { 0 } else { now };
         let full = len
             .checked_add(wire::envelope::HEADER_LEN)
             .ok_or(Fault::Overflow)?;
-        let physical = if is_ipc {
-            full.checked_add(wire::SEND_PREFIX).ok_or(Fault::Overflow)?
-        } else {
-            full
-        };
-        if physical > self.limits.frame_bytes || physical > usize::from(u16::MAX) {
+        let offset = message_offset(encoding);
+        let physical = full.checked_add(offset).ok_or(Fault::Overflow)?;
+        let limits = publisher.limits();
+        if physical > limits.frame_bytes {
             return Err(Fault::TooLarge.into());
         }
-        let profile = self.profile;
-        self.write_operation(
-            source.room,
+        let header = UnsignedHeader {
+            timestamp: AbsoluteTime::from_micros(timestamp),
+            sender_id: &sender,
+            previous: &previous,
+            kind,
+        };
+        let key = publisher.room_key;
+        publisher.write(
             class,
-            len,
+            physical,
             |output| {
-                signing::encode(
-                    body,
-                    profile,
-                    crypto::signature::SigningHeader {
-                        timestamp: AbsoluteTime::from_micros(timestamp),
-                        sender_id: &sender,
-                        previous: &previous,
-                    },
-                    output,
-                )
+                let (prefix, frame) = output.split_at_mut(offset);
+                if encoding == Encoding::Ipc {
+                    wire::encode_send_prefix(key, full, prefix)?;
+                }
+                write(&mut frame[envelope::HEADER_LEN..])?;
+                let covered = wire::message::prepare_signing(header, profile, frame)?;
+                Ok(hash512(covered.expose()))
             },
             |draft, hash| {
                 let operation = OperationDraft::new(
                     OperationBinding {
-                        source: source.slot,
+                        source,
                         member,
                         message: *hash,
                         epoch,
@@ -130,22 +183,24 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         epoch_revision: 0,
                     },
                     Job::Sign {
-                        body: Some(draft),
-                        kind: body.kind(),
+                        frame: Some(draft),
+                        encoding,
+                        kind,
                         public,
                         sender,
                         previous,
-                        timestamp,
                     },
                     deadline,
                 );
                 #[cfg(feature = "alloc")]
-                let operation = operation.with_signing(body.kind(), group_keys, recipient);
+                let operation = operation.with_signing(kind, group_keys, recipient);
                 operation
             },
         )
     }
+}
 
+impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Prepare an official raw peer message for the original caller-owned peer
     /// port. It is never encoded as a private invented IPC request.
     pub fn prepare_peer(
@@ -176,94 +231,76 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             authority: DraftAuthority::Peer,
             public,
             sender,
-            body,
             previous: room.last_message,
             epoch: room.current_epoch,
             now,
             deadline,
         };
-        self.publish_signing_draft(source, draft)
+        self.publish_signing_draft(source, draft, body)
             .map(|(operation, _)| operation)
     }
-    /// Consume an actual signed result, rechecking original canonical hash,
-    /// public key and every header/body field. No provider assertion can replace
-    /// cryptographic verification. On rejection original result bytes survive.
-    #[cfg(feature = "alloc")]
+    /// Verify a detached signature against this taken draft and prepare the
+    /// original allocation for transport. No message bytes arrive from the
+    /// signer, and the draft's storage charge remains unchanged.
+    ///
+    /// # Errors
+    /// Refuses stale, expired or unauthorized drafts, invalid signatures, and
+    /// a full event queue. A refusal leaves the original draft available.
     pub fn complete_signature(
         &mut self,
         binding: Binding<'id>,
-        input: OwnedBytes,
-        pad: padding::Decode,
-        now: u64,
-    ) -> Result<(), RejectedInput> {
-        self.complete_signing_input(binding, input, pad, now)
-            .map_err(|(error, input)| RejectedInput { error, input })
-    }
-
-    /// Verify a signer result in caller storage. If refused, the operation
-    /// remains taken and the caller can submit the same bytes again.
-    pub fn complete_signature_from(
-        &mut self,
-        binding: Binding<'id>,
-        input: &[u8],
-        pad: padding::Decode,
+        signature: Signature<'_>,
         now: u64,
     ) -> Result<(), Error> {
-        self.complete_signing_input(binding, input, pad, now)
-            .map_err(|(error, _)| error)
-    }
-
-    fn complete_signing_input<I: IncomingFrame>(
-        &mut self,
-        binding: Binding<'id>,
-        input: I,
-        pad: padding::Decode,
-        now: u64,
-    ) -> Result<(), (Error, I)> {
-        let (encoding, len, used) = match self.check_signing_input(binding, input.bytes(), pad, now)
-        {
-            Ok(checked) => checked,
-            Err(error) => return Err((error, input)),
+        let op = self.check_binding(binding)?;
+        if op.phase != OperationPhase::Taken || op.deadline <= now {
+            return Err(Fault::StaleGeneration.into());
+        }
+        let Job::Sign {
+            encoding,
+            public,
+            kind,
+            frame: Some(_),
+            ..
+        } = &op.job
+        else {
+            return Err(Fault::Conflict.into());
         };
-        let budget = self.limits.total_bytes - used;
-        let event = match self.events.vacant() {
-            Ok(event) => event,
-            Err(error) => return Err((error, input)),
+        let encoding = *encoding;
+        let room = self.rooms.get(binding.source.room)?;
+        match (encoding, room.sources.get(binding.source.slot)?.role) {
+            (Encoding::Ipc, SourceRole::Client) => {}
+            (Encoding::PeerMessage, SourceRole::Peer(_) | SourceRole::ServiceSigner(_))
+                if peer_kind(*kind) && self.local_peer.is_some_and(|peer| public[4..] == peer) => {}
+            _ => return Err(Error::Permission),
+        }
+        let public = *public;
+        let event = self.events.vacant()?;
+        crypto::signature::verify_digest(
+            signature,
+            wire::PublicKey::new(&public)?,
+            binding.message(),
+        )?;
+        let op = self
+            .rooms
+            .get_mut(binding.source.room)?
+            .operations
+            .get_mut(binding.operation.slot)?;
+        let Job::Sign { frame, .. } = &mut op.job else {
+            return Err(Fault::Conflict.into());
         };
-        let room = match self.rooms.get_mut(binding.source.room) {
-            Ok(room) => room,
-            Err(error) => return Err((error, input)),
-        };
-        let op = match room.operations.get_mut(binding.operation.slot) {
-            Ok(op) => op,
-            Err(error) => return Err((error, input)),
-        };
-        let frame = match encoding {
-            Encoding::PeerMessage => self.work.retain(input, None, budget)?,
-            Encoding::Ipc => {
-                let request = wire::Request::Send {
-                    key: &room.key,
-                    message: wire::SensitiveBytes::new(input.bytes()),
-                };
-                match self.work.write(len, budget, |output| {
-                    request.encode(output)?;
-                    Ok(())
-                }) {
-                    Ok((frame, ())) => frame,
-                    Err(error) => return Err((error, input)),
-                }
-            }
-        };
-        let capacity = frame.capacity();
+        let bytes = self
+            .work
+            .expose_mut(frame.as_mut().ok_or(Fault::Conflict)?)?;
+        let length = bytes.len();
+        envelope::write_signature(signature, &mut bytes[message_offset(encoding)..])?;
         op.job = Job::Wire {
             purpose: NativePurpose::Send,
-            frame: Some(frame),
-            length: len,
             encoding,
+            frame: frame.take(),
+            length,
         };
         op.phase = OperationPhase::Prepared;
-        op.charged_bytes = capacity;
-        self.used = used + capacity;
         event.insert(QueuedEvent::OperationChanged {
             room: binding.source.room,
             operation: binding.operation.slot,
@@ -272,63 +309,22 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         Ok(())
     }
 
-    fn check_signing_input(
-        &self,
-        binding: Binding<'id>,
-        input: &[u8],
-        pad: padding::Decode,
-        now: u64,
-    ) -> Result<(Encoding, usize, usize), Error> {
-        let op = self.check_binding(binding)?;
-        if op.phase != OperationPhase::Taken || op.deadline <= now {
-            return Err(Fault::StaleGeneration.into());
-        }
+    #[cfg(all(test, feature = "alloc"))]
+    pub(crate) fn signing_body(&self, binding: Binding<'id>) -> Result<&[u8], Error> {
         let Job::Sign {
-            body: None,
-            kind,
-            public,
-            sender,
-            previous,
-            timestamp,
-        } = &op.job
+            frame: Some(frame),
+            encoding,
+            ..
+        } = &self.check_binding(binding)?.job
         else {
             return Err(Fault::Conflict.into());
         };
-        let room = self.rooms.get(binding.source.room)?;
-        let (encoding, len) = match room.sources.get(binding.source.slot)?.role {
-            SourceRole::Client => {
-                let request = wire::Request::Send {
-                    key: &room.key,
-                    message: wire::SensitiveBytes::new(input),
-                };
-                (Encoding::Ipc, request.encoded_len()?)
-            }
-            SourceRole::Peer(_) | SourceRole::ServiceSigner(_) => {
-                if !peer_kind(*kind) || self.local_peer.is_none_or(|peer| public[4..] != peer) {
-                    return Err(Error::Permission);
-                }
-                (Encoding::PeerMessage, input.len())
-            }
-        };
-        if len > self.limits.frame_bytes || len > usize::from(u16::MAX) {
-            return Err(Fault::TooLarge.into());
-        }
-        let message = Message::decode(input, self.profile, pad)?;
-        let checked = crypto::signature::verify_member(message, wire::PublicKey::new(public)?)?;
-        if *checked.digest() != binding.message
-            || message.header().kind != *kind
-            || message.header().sender_id != sender
-            || message.header().previous != previous
-            || message.header().timestamp.as_micros() != *timestamp
-        {
-            return Err(Error::AttributionConflict);
-        }
-        let used = self
-            .used
-            .checked_sub(op.charged_bytes)
-            .ok_or(Fault::Conflict)?;
-        Ok((encoding, len, used))
+        let bytes = self.work.expose(frame)?;
+        bytes
+            .get(message_offset(*encoding) + envelope::HEADER_LEN..)
+            .ok_or(Fault::Conflict.into())
     }
+
     /// Original pending missing set. No timer silently retries a non-idempotent
     /// operation or swaps a lost source for a new MQ generation.
     pub fn missing_messages(
@@ -550,5 +546,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             }
         }
         Ok(())
+    }
+}
+
+const fn message_offset(encoding: Encoding) -> usize {
+    match encoding {
+        Encoding::Ipc => wire::SEND_PREFIX,
+        Encoding::PeerMessage => 0,
     }
 }

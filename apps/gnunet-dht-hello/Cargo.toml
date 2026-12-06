@@ -1,0 +1,14 @@
+[package]
+name = "gnunet-dht-hello"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gnunet-service-startup.workspace = true
+gnunet-dht-client-host = { workspace = true, features = ["hello-offer"] }
+gnunet-dht-command-host.workspace = true
+
+[lints]
+workspace = true

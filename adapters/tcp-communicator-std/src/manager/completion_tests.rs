@@ -1,6 +1,6 @@
 //! Local completion admission over real loopback streams; no normal/C-peer claim.
 use super::*;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_tcp_communicator_core::session::Role;
 use tokio::io::AsyncReadExt;
 

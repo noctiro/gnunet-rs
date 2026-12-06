@@ -24,8 +24,8 @@ impl<'buf> Slot<'buf> {
         Self(Reservation::Borrowed(buffer))
     }
 
-    /// Reserve one decoder without allocating a slab. A valid first frame header
-    /// triggers one allocation bounded by the decoder's limit.
+    /// Reserve one decoder without allocating a slab. The first frame with a
+    /// body triggers one allocation bounded by the decoder's limit.
     #[cfg(feature = "alloc")]
     pub const fn lazy() -> Self {
         Self(Reservation::Deferred)
@@ -90,8 +90,10 @@ impl<'buf> Storage<'buf> {
     }
 
     #[cfg(feature = "alloc")]
-    pub(super) fn materialize(&mut self, limit: usize) -> Result<(), Error> {
-        if let Self::Header(prefix) = self {
+    pub(super) fn prepare_frame(&mut self, size: usize, limit: usize) -> Result<(), Error> {
+        if let Self::Header(prefix) = self
+            && size > HEADER_LEN
+        {
             *self = Self::Owned(allocate(limit, prefix)?);
         }
         Ok(())

@@ -1,9 +1,11 @@
 //! Native FS local transitions over original owners.
 use super::*;
+use crate::index::OnDemand;
+use gnunet_wire::official::fs::BlockType;
 enum Delivery<'id> {
     Done,
     Reply(PreparedReply<'id>),
-    Resolve(Pending),
+    Resolve(Pending<ResolvedBlock>),
     Cleanup,
 }
 impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
@@ -185,16 +187,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     Poll::Ready(result) => {
                         local.resolve = None;
                         match result {
-                            Ok(Output::Resolved(value)) => local.resolved = Some(value),
-                            Ok(_) => {
-                                self.fault(
-                                    Some(local.lookup.client().value()),
-                                    Arc::new(Error::Protocol(ProtocolError::Malformed)),
-                                    observe,
-                                );
-                                self.close_client(local.lookup.client(), observe);
-                                return Poll::Ready(());
-                            }
+                            Ok(value) => local.resolved = Some(value),
                             Err(error) => {
                                 self.failed_on_demand(local, error, observe);
                                 return Poll::Ready(());
@@ -221,8 +214,8 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             };
             let data = if let Some(value) = &local.resolved {
                 Data {
-                    kind: 1,
-                    value,
+                    kind: BlockType::DBLOCK.value(),
+                    value: value.bytes(),
                     ..original
                 }
             } else {
@@ -241,9 +234,9 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                             query: advance.query_id().value(),
                             reason: advance.reason(),
                         });
-                        let cleanup = data.kind == 6
-                            && data.value.len() != 72
-                            && local.lookup.block_type().value() == 0
+                        let cleanup = data.kind == OnDemand::KIND
+                            && data.value.len() != OnDemand::BYTES
+                            && local.lookup.block_type() == BlockType::ANY
                             && data.key == local.lookup.key()
                             && advance.reason() == SkipReason::Invalid(ProtocolError::Malformed);
                         let query = advance.query_id();
@@ -257,15 +250,10 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                             Delivery::Done
                         })
                     }
-                    LocalResult::OnDemand(_) => {
-                        let record: [u8; 72] = data
-                            .value
-                            .try_into()
-                            .map_err(|_| Arc::new(Error::Protocol(ProtocolError::Malformed)))?;
-                        let job = self.worker.submit(Task::Resolve {
-                            query: *local.lookup.key(),
-                            record,
-                        })?;
+                    LocalResult::OnDemand(record) => {
+                        let job =
+                            self.worker
+                                .resolve(*local.lookup.key(), record, CLIENT_PUT_PREFIX)?;
                         Ok(Delivery::Resolve(job))
                     }
                 }
@@ -274,7 +262,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             let delivered = match result {
                 Ok(Delivery::Reply(reply)) => {
                     let (frame, prefix) = match local.resolved {
-                        Some(block) => (OwnedFrame::new(block), 0),
+                        Some(block) => (block.into_frame(), 0),
                         None => (local.frame, DATA_LEN),
                     };
                     self.queue_reply(reply, frame, prefix).and_then(|()| {

@@ -9,13 +9,13 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::Instant;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 mod provider;
 /// Original standard DNSSTUB owner, used for actual bound socket reservations.
 pub type Standard = gnunet_dnsstub_host::DnsStub<UPSTREAM_SOCKETS, { core::MAX_DNS_BYTES }, 4>;
 
 /// Fixed original native readiness and submitted-send bounds.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 #[derive(Clone, Copy, Debug)]
 pub struct ProviderUpstreamLimits {
     /// Initial readiness and each observed Ready-to-Waiting interval.
@@ -23,7 +23,7 @@ pub struct ProviderUpstreamLimits {
     /// Actual SDK send admission through completion/disposal observation.
     pub send_timeout: std::time::Duration,
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 impl Default for ProviderUpstreamLimits {
     fn default() -> Self {
         Self {
@@ -32,7 +32,7 @@ impl Default for ProviderUpstreamLimits {
         }
     }
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 impl ProviderUpstreamLimits {
     fn validate(self) -> Result<Self, Error> {
         let now = Instant::now();
@@ -46,13 +46,13 @@ impl ProviderUpstreamLimits {
 }
 /// Original send exceeded its fixed deadline; callback retirement is separate.
 /// A present completion retains a late actual SDK result, not a timely success.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 #[derive(Debug)]
 pub struct SendExpired {
     /// None means native acceptance was still unknown at expiry.
     pub completion: Option<io::Result<()>>,
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 impl std::fmt::Display for SendExpired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -62,7 +62,7 @@ impl std::fmt::Display for SendExpired {
         )
     }
 }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(apple_dns_proxy)]
 impl std::error::Error for SendExpired {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.completion
@@ -175,8 +175,8 @@ pub struct UpstreamRetirement {
     /// Failed native retirement receipts.
     pub failures: u64,
     /// First independent native retirement failure, when present.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub first: Option<gnunet_native::dns_proxy::ConnectionRetirement>,
+    #[cfg(apple_dns_proxy)]
+    pub first: Option<gnunet_apple_dns_proxy::ConnectionRetirement>,
 }
 impl UpstreamRetirement {
     /// Whether original connection retirement observed any failure.
@@ -186,7 +186,7 @@ impl UpstreamRetirement {
 }
 enum Backend {
     Standard(Box<Standard>),
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     Provider(Box<provider::Provider>),
 }
 /// Bounded DNSSTUB owner with one shared query/retry/callback state machine.
@@ -210,9 +210,9 @@ impl Upstream {
     /// Refuses invalid bounds or bounded allocation failure; session authority is checked before each lazy connection.
     /// # Panics
     /// Requires an entered Tokio runtime with time enabled.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(apple_dns_proxy)]
     pub fn start_provider(
-        session: gnunet_native::dns_proxy::provider::Session,
+        session: gnunet_apple_dns_proxy::provider::Session,
         slots: usize,
         maximum: usize,
         limits: ProviderUpstreamLimits,
@@ -228,7 +228,7 @@ impl Upstream {
     pub fn is_provider(&self) -> bool {
         match self.backend {
             Backend::Standard(_) => false,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(_) => true,
         }
     }
@@ -236,7 +236,7 @@ impl Upstream {
     pub fn standard_owner(&self) -> Option<&Standard> {
         match &self.backend {
             Backend::Standard(owner) => Some(owner),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(_) => None,
         }
     }
@@ -244,7 +244,7 @@ impl Upstream {
     pub fn standard_owner_mut(&mut self) -> Option<&mut Standard> {
         match &mut self.backend {
             Backend::Standard(owner) => Some(owner),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(_) => None,
         }
     }
@@ -254,7 +254,7 @@ impl Upstream {
     pub fn add_dns_sa(&mut self, address: SocketAddr) -> Result<ServerId, Error> {
         match &mut self.backend {
             Backend::Standard(owner) => owner.add_dns_sa(address),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.add_dns_sa(address),
         }
     }
@@ -264,7 +264,7 @@ impl Upstream {
     pub fn set_retry(&mut self, retry: gnunet_types::Duration) -> Result<(), Error> {
         match &mut self.backend {
             Backend::Standard(owner) => owner.set_retry(retry),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.set_retry(retry),
         }
     }
@@ -272,7 +272,7 @@ impl Upstream {
     pub fn pending_requests(&self) -> usize {
         match &self.backend {
             Backend::Standard(owner) => owner.pending_requests(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.pending_requests(),
         }
     }
@@ -280,7 +280,7 @@ impl Upstream {
     pub fn slot_count(&self) -> usize {
         match &self.backend {
             Backend::Standard(owner) => owner.slot_count(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.slot_count(),
         }
     }
@@ -288,7 +288,7 @@ impl Upstream {
     pub fn is_stopped(&self) -> bool {
         match &self.backend {
             Backend::Standard(owner) => owner.is_stopped(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.is_stopped(),
         }
     }
@@ -298,15 +298,16 @@ impl Upstream {
     pub fn resolve_vacant(&mut self, bytes: &[u8]) -> Result<RequestId, HostError> {
         match &mut self.backend {
             Backend::Standard(owner) => owner.resolve_vacant(bytes),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.resolve_vacant(bytes),
         }
     }
     /// Whether a live request must retire before admission can progress.
+    #[cfg(dns_packet_sources)]
     pub(crate) fn vacant_admission_blocked(&self) -> bool {
         match &self.backend {
             Backend::Standard(owner) => owner.vacant_admission_blocked(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.vacant_admission_blocked(),
         }
     }
@@ -316,7 +317,7 @@ impl Upstream {
     pub fn resolve_cancel(&mut self, request: RequestId) -> Result<(), Error> {
         match &mut self.backend {
             Backend::Standard(owner) => owner.resolve_cancel(request),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.resolve_cancel(request),
         }
     }
@@ -324,7 +325,7 @@ impl Upstream {
     pub fn stop(&mut self) -> Stopped {
         match &mut self.backend {
             Backend::Standard(owner) => owner.stop(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.stop(),
         }
     }
@@ -343,7 +344,7 @@ impl Upstream {
         }
         let result = match &mut self.backend {
             Backend::Standard(_) => Poll::Ready(UpstreamRetirement::default()),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.poll_retirement(cx),
         };
         if result.is_ready() {
@@ -366,7 +367,7 @@ impl Upstream {
                 let _ = (cx, &mut callback);
                 Poll::Pending
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => owner.poll_native_guard(cx, &mut callback),
         }
     }
@@ -386,7 +387,7 @@ impl Upstream {
                     })
                     .await
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             Backend::Provider(owner) => {
                 std::future::poll_fn(|cx| owner.poll(cx, deadline, &mut callback)).await
             }

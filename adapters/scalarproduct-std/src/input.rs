@@ -6,7 +6,7 @@ use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
     framing::{Framed, ReadStep},
 };
-use gnunet_types::Error as Fault;
+use gnunet_types::{AbsoluteTime, Error as Fault};
 use gnunet_wire::official::scalarproduct::{ClientRequest, ELEMENT_BYTES, Element};
 use std::{
     cell::RefCell,
@@ -29,18 +29,55 @@ pub(crate) struct Admission {
     pub started: Instant,
     pub now: u64,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum Participant<A> {
+    Alice(A),
+    Bob,
+}
+
+pub(crate) struct ComputationInput {
+    session: [u8; 64],
+    participant: Participant<[u8; 32]>,
+    values: Vec<Value>,
+    canonical_origin: u64,
+}
+impl ComputationInput {
+    pub(crate) fn into_parts(self) -> ([u8; 64], Participant<[u8; 32]>, Vec<Value>, u64) {
+        (
+            self.session,
+            self.participant,
+            self.values,
+            self.canonical_origin,
+        )
+    }
+}
+
 pub(crate) struct Prepared {
-    pub session: [u8; 64],
-    pub peer: Option<[u8; 32]>,
-    pub values: Vec<Value>,
-    pub canonical_origin: u64,
+    pub computation: ComputationInput,
     pub lease: KeyLease,
-    pub canonical_until: u64,
-    pub native_until: Instant,
+    pub bounds: OperationBounds,
+}
+
+/// The original operation targets, carried unchanged from IPC admission.
+/// The canonical never sentinel still leaves the independent native limit.
+#[derive(Clone, Copy)]
+pub(crate) struct OperationBounds {
+    canonical: AbsoluteTime,
+    native: Instant,
+}
+
+impl OperationBounds {
+    pub(crate) const fn canonical(self) -> AbsoluteTime {
+        self.canonical
+    }
+
+    pub(crate) const fn native(self) -> Instant {
+        self.native
+    }
 }
 struct Builder {
     session: [u8; 64],
-    peer: Option<[u8; 32]>,
+    participant: Participant<[u8; 32]>,
     total: usize,
     values: Vec<Value>,
     lease: KeyLease,
@@ -54,7 +91,7 @@ impl Builder {
         profile: Profile,
         registry: Rc<RefCell<Registry>>,
     ) -> Result<Self, Error> {
-        let (session, peer, total, elements) = match (role, request) {
+        let (session, participant, total, elements) = match (role, request) {
             (
                 Role::Alice,
                 ClientRequest::Alice {
@@ -64,7 +101,7 @@ impl Builder {
                     elements,
                     ..
                 },
-            ) => (*session, Some(*peer), total, elements),
+            ) => (*session, Participant::Alice(*peer), total, elements),
             (
                 Role::Bob,
                 ClientRequest::Bob {
@@ -73,7 +110,7 @@ impl Builder {
                     elements,
                     ..
                 },
-            ) => (*session, None, total, elements),
+            ) => (*session, Participant::Bob, total, elements),
             _ => return Err(Fault::Malformed.into()),
         };
         let total = usize::try_from(total).map_err(|_| Fault::TooLarge)?;
@@ -103,7 +140,7 @@ impl Builder {
         }
         let mut this = Self {
             session,
-            peer,
+            participant,
             total,
             values,
             lease,
@@ -127,15 +164,30 @@ impl Builder {
         }
         Ok(())
     }
-    fn more(&mut self, role: Role, request: ClientRequest<'_>) -> Result<(), Error> {
-        match (role, request) {
-            (Role::Alice, ClientRequest::AlicePart { elements })
-            | (Role::Bob, ClientRequest::BobPart { elements }) => self.append(elements),
+    fn more(&mut self, request: ClientRequest<'_>) -> Result<(), Error> {
+        match (self.participant, request) {
+            (Participant::Alice(_), ClientRequest::AlicePart { elements })
+            | (Participant::Bob, ClientRequest::BobPart { elements }) => self.append(elements),
             _ => Err(Fault::Malformed.into()),
         }
     }
     fn complete(&self) -> bool {
         self.values.len() == self.total
+    }
+
+    fn finish(self, canonical_origin: u64) -> Result<(ComputationInput, KeyLease), Error> {
+        if !self.complete() {
+            return Err(Fault::NotReady.into());
+        }
+        Ok((
+            ComputationInput {
+                session: self.session,
+                participant: self.participant,
+                values: self.values,
+                canonical_origin,
+            },
+            self.lease,
+        ))
     }
 }
 
@@ -165,14 +217,12 @@ pub(crate) async fn read(
     let mut partial = None;
     let canonical_until = now
         .checked_add(u64::try_from(limits.operation.as_micros()).map_err(|_| Fault::Overflow)?)
+        .map(AbsoluteTime::from_micros)
         .ok_or(Fault::Overflow)?;
     if Instant::now() >= native_until || first.is_some_and(|at| Instant::now() >= at) {
         return Err(Fault::Deadline.into());
     }
-    let mut deadline = Deadline::at(
-        clock.clone(),
-        gnunet_types::AbsoluteTime::from_micros(canonical_until),
-    )?;
+    let mut deadline = Deadline::at(clock.clone(), canonical_until)?;
     let mut timer = Box::pin(tokio::time::sleep_until(native_until));
     let mut builder: Option<Builder> = None;
     poll_fn(|cx| {
@@ -186,7 +236,7 @@ pub(crate) async fn read(
         {
             return Poll::Ready(Err(Fault::Deadline.into()));
         }
-        if clock.sample()?.now.as_micros() >= canonical_until {
+        if clock.sample()?.now >= canonical_until {
             return Poll::Ready(Err(Fault::Deadline.into()));
         }
         if let Some(cause) = control.reason() {
@@ -214,7 +264,7 @@ pub(crate) async fn read(
         if let Some(bytes) = io.frame() {
             let request = ClientRequest::decode(bytes)?;
             if let Some(builder) = builder.as_mut() {
-                builder.more(role, request)?;
+                builder.more(request)?;
             } else {
                 builder = Some(Builder::new(
                     id,
@@ -228,17 +278,15 @@ pub(crate) async fn read(
             let _released = io.release_frame();
             first = None;
             partial = None;
-            if builder.as_ref().is_some_and(Builder::complete) {
-                let ready = builder.take().ok_or(Fault::Conflict)?;
-
+            if let Some(ready) = builder.take_if(|builder| builder.complete()) {
+                let (computation, lease) = ready.finish(now)?;
                 return Poll::Ready(Ok(Prepared {
-                    session: ready.session,
-                    peer: ready.peer,
-                    values: ready.values,
-                    canonical_origin: now,
-                    lease: ready.lease,
-                    canonical_until,
-                    native_until,
+                    computation,
+                    lease,
+                    bounds: OperationBounds {
+                        canonical: canonical_until,
+                        native: native_until,
+                    },
                 }));
             }
             cx.waker().wake_by_ref();
@@ -285,4 +333,73 @@ pub(crate) async fn read(
         Poll::Pending
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{Action, Computation, Instance};
+    use gnunet_types::Entropy;
+
+    struct EntropyFixture;
+
+    impl Entropy for EntropyFixture {
+        fn fill(&mut self, destination: &mut [u8]) -> Result<(), Fault> {
+            destination.fill(0);
+            *destination.first_mut().ok_or(Fault::InvalidInput)? = 17;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn multipart_alice_keeps_the_admitted_peer_and_rejects_bob_parts() -> Result<(), Error> {
+        let registry = Rc::new(RefCell::new(Registry::new(1)?));
+        let limits = Limits::default();
+        let peer = [2; 32];
+        let elements = [Element {
+            key: &[3; 64],
+            value: 1,
+        }
+        .encode()];
+        let mut input = Builder::new(
+            1,
+            Role::Alice,
+            ClientRequest::Alice {
+                total: 2,
+                reserved: 0,
+                session: &[1; 64],
+                peer: &peer,
+                elements: &elements,
+            },
+            limits,
+            Profile::Ecc,
+            registry,
+        )?;
+        let tail = [Element {
+            key: &[4; 64],
+            value: 2,
+        }
+        .encode()];
+        assert!(matches!(
+            input.more(ClientRequest::BobPart { elements: &tail }),
+            Err(Error::Protocol(Fault::Malformed))
+        ));
+        assert!(!input.complete());
+        input.more(ClientRequest::AlicePart { elements: &tail })?;
+        let (input, _lease) = input.finish(10)?;
+        let brand = Instance::new();
+        let computation = Computation::new(
+            &brand,
+            Profile::Ecc,
+            input,
+            limits,
+            None,
+            &mut EntropyFixture,
+        )?;
+        assert!(matches!(
+            computation.effect().map(|effect| effect.action),
+            Some(Action::ListenIntersection { peer: selected, .. }) if selected == peer
+        ));
+        Ok(())
+    }
 }

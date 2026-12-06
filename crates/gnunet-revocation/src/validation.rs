@@ -182,10 +182,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "boundary assertions cover qualified admission and resumed clock samples"
-    )]
     fn resumed_admission_rejects_expiry_policy_changes_and_clock_rollback() -> Result<(), Error> {
         let policy = RevocationConfig {
             matching_bits: 2,

@@ -1,31 +1,32 @@
 //! Per-client admission with optional reuse of identical wire bytes.
 
 use super::subscriptions::View;
-use crate::{Limits, client_io::ready::Notifier};
+use crate::Limits;
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    Frame, FrameStorage, OwnedFrame, SharedFrame,
-    core::{ClassOrder, Direction, EncodedResponse, PeerId, Response},
+    Frame, FrameInput, FrameStorage, HEADER_LEN, MAX_MESSAGE_SIZE, MessageHeader, OwnedFrame,
+    SharedFrame,
+    core::{ClassOrder, Direction, EncodedResponse, PeerId, Response, TRAFFIC_PREFIX},
 };
-use std::collections::VecDeque;
+use std::{collections::VecDeque, task::Waker};
 
 pub(super) struct Outbox {
     frames: VecDeque<FrameStorage>,
-    bytes: usize,
-    link: Notifier,
+    retained: usize,
+    link: Waker,
 }
 
 impl Outbox {
-    pub(super) fn new(link: Notifier) -> Self {
+    pub(super) fn new(link: Waker) -> Self {
         Self {
             frames: VecDeque::new(),
-            bytes: 0,
+            retained: 0,
             link,
         }
     }
 
     pub(super) fn schedule_link(&self) {
-        self.link.notify();
+        self.link.wake_by_ref();
     }
 
     pub(super) fn emit(
@@ -34,28 +35,30 @@ impl Outbox {
         order: ClassOrder,
         limits: Limits,
     ) -> Result<(), Error> {
-        self.enqueue(&response.prepare(order)?, limits, &mut Sharing::Direct)
+        let response = response.prepare(order)?;
+        self.enqueue(response.encoded_len(), limits, |capacity| {
+            copy_response(&response, capacity, false)
+        })
     }
 
     pub(super) fn fits(&self, size: usize, limits: Limits) -> bool {
         self.frames.len() < limits.max_pending_frames
-            && size <= limits.max_pending_bytes.saturating_sub(self.bytes)
+            && size <= limits.max_pending_bytes.saturating_sub(self.retained)
     }
 
     fn enqueue(
         &mut self,
-        response: &EncodedResponse<'_>,
+        size: usize,
         limits: Limits,
-        sharing: &mut Sharing,
+        prepare: impl FnOnce(usize) -> Result<FrameStorage, Error>,
     ) -> Result<(), Error> {
-        let size = response.encoded_len();
         if !self.fits(size, limits) {
             return Err(Error::WouldBlock);
         }
         self.frames.try_reserve(1).map_err(|_| Error::Capacity)?;
-        let frame = sharing.frame(response)?;
+        let frame = prepare(limits.max_pending_bytes - self.retained)?;
         let was_empty = self.frames.is_empty();
-        self.bytes += size;
+        self.retained += frame.retained_bytes();
         self.frames.push_back(frame);
         if was_empty {
             self.schedule_link();
@@ -69,9 +72,42 @@ impl Outbox {
 
     pub(super) fn pop(&mut self) -> Option<FrameStorage> {
         let frame = self.frames.pop_front()?;
-        self.bytes -= frame.len();
+        self.retained -= frame.retained_bytes();
         Some(frame)
     }
+}
+
+fn compact(prefix: &[u8], payload: &[u8], capacity: usize) -> Result<OwnedFrame, Error> {
+    let frame = OwnedFrame::copy_from_parts(prefix, payload)?;
+    if frame.retained_bytes() > capacity {
+        return Err(Error::Capacity);
+    }
+    Ok(frame)
+}
+
+fn copy_response(
+    response: &EncodedResponse<'_>,
+    capacity: usize,
+    share: bool,
+) -> Result<FrameStorage, Error> {
+    let (prefix, payload) = response.parts();
+    let frame = compact(prefix, payload, capacity)?;
+    if !share {
+        return Ok(frame.into());
+    }
+    // On allocation failure keep the complete first copy and deliver any later
+    // copies independently.
+    Ok(match SharedFrame::try_new(frame) {
+        Ok(shared) => shared.into(),
+        Err(rejected) => rejected.value.into(),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Build {
+    Move,
+    Share,
+    Copy,
 }
 
 enum Sharing {
@@ -79,106 +115,152 @@ enum Sharing {
     OneRecipient,
     Pending,
     Ready(SharedFrame),
+    Copies,
 }
 
 impl Sharing {
-    fn frame(&mut self, response: &EncodedResponse<'_>) -> Result<FrameStorage, Error> {
-        if let Self::Ready(frame) = self {
-            return Ok(frame.clone().into());
-        }
-        let (prefix, payload) = response.parts();
-        let frame = OwnedFrame::copy_from_parts(prefix, payload)?;
-        if !matches!(self, Self::Pending) {
-            return Ok(frame.into());
-        }
-        match SharedFrame::try_new(frame) {
-            Ok(shared) => {
-                let first = shared.clone().into();
-                *self = Self::Ready(shared);
-                Ok(first)
-            }
-            Err(rejected) => {
-                // The first complete allocation is still usable. Deliver later
-                // copies independently if the sharing metadata cannot be allocated.
-                *self = Self::Direct;
-                Ok(rejected.value.into())
+    fn frame(
+        &mut self,
+        capacity: usize,
+        build: impl FnOnce(Build) -> Result<FrameStorage, Error>,
+    ) -> Result<FrameStorage, Error> {
+        match self {
+            Self::Ready(frame) if frame.retained_bytes() <= capacity => Ok(frame.clone().into()),
+            Self::Ready(frame) => compact(&[], frame.bytes(), capacity).map(Into::into),
+            Self::Copies => build(Build::Copy),
+            Self::Direct | Self::OneRecipient => build(Build::Move),
+            Self::Pending => {
+                let frame = build(Build::Share)?;
+                *self = match &frame {
+                    FrameStorage::Shared(shared) => Self::Ready(shared.clone()),
+                    FrameStorage::Unique(_) => Self::Copies,
+                };
+                Ok(frame)
             }
         }
     }
 }
 
-pub(super) struct Fanout<'a> {
-    response: Result<EncodedResponse<'a>, Error>,
-    sharing: Sharing,
+pub(super) enum TrafficBody<'a> {
+    Borrowed(Frame<'a>),
+    Input {
+        header: MessageHeader,
+        input: FrameInput<'a>,
+    },
 }
 
-impl<'a> Fanout<'a> {
-    fn new(response: Result<EncodedResponse<'a>, Error>) -> Self {
-        Self {
-            response,
-            sharing: Sharing::Direct,
+impl TrafficBody<'_> {
+    pub(super) fn header(&self) -> MessageHeader {
+        match self {
+            Self::Borrowed(frame) => frame.header(),
+            Self::Input { header, .. } => *header,
         }
     }
 
-    pub(super) fn consider(&mut self, outbox: &Outbox, limits: Limits) {
-        let next = match self.sharing {
-            Sharing::Direct => Sharing::OneRecipient,
-            Sharing::OneRecipient => Sharing::Pending,
-            Sharing::Pending | Sharing::Ready(_) => return,
-        };
-        if self
-            .response
-            .as_ref()
-            .is_ok_and(|response| outbox.fits(response.encoded_len(), limits))
-        {
-            self.sharing = next;
+    fn full(
+        &mut self,
+        direction: Direction,
+        peer: PeerId,
+        capacity: usize,
+        build: Build,
+    ) -> Result<FrameStorage, Error> {
+        match self {
+            Self::Borrowed(frame) => copy_response(
+                &EncodedResponse::full_traffic(direction, peer, *frame)?,
+                capacity,
+                matches!(build, Build::Share),
+            ),
+            Self::Input { header, input } => {
+                let prefix = EncodedResponse::full_traffic_prefix(direction, peer, *header)?;
+                if matches!(build, Build::Copy) {
+                    return compact(&prefix, input.bytes(), capacity).map(Into::into);
+                }
+                let share = matches!(build, Build::Share);
+                match FrameStorage::try_prepend(input, &prefix, capacity, share) {
+                    // A failed share does not detach the input. Keep it to
+                    // build copies for other recipients.
+                    Err(Error::Capacity) if share => {
+                        compact(&prefix, input.bytes(), capacity).map(Into::into)
+                    }
+                    result => result,
+                }
+            }
         }
-    }
-
-    pub(super) fn sharing_planned(&self) -> bool {
-        matches!(self.sharing, Sharing::Pending)
-    }
-
-    pub(super) fn emit(&mut self, outbox: &mut Outbox, limits: Limits) -> Result<(), Error> {
-        let response = self.response.as_ref().map_err(|&error| error)?;
-        outbox.enqueue(response, limits, &mut self.sharing)
     }
 }
 
 pub(super) struct TrafficFanout<'a> {
     direction: Direction,
     peer: PeerId,
-    frame: Frame<'a>,
-    full: Option<Fanout<'a>>,
-    header: Option<Fanout<'a>>,
+    body: TrafficBody<'a>,
+    full: Sharing,
+    header: Sharing,
 }
 
 impl<'a> TrafficFanout<'a> {
-    pub(super) fn new(direction: Direction, peer: PeerId, frame: Frame<'a>) -> Self {
+    pub(super) fn new(direction: Direction, peer: PeerId, body: TrafficBody<'a>) -> Self {
         Self {
             direction,
             peer,
-            frame,
-            full: None,
-            header: None,
+            body,
+            full: Sharing::Direct,
+            header: Sharing::Direct,
         }
     }
 
-    pub(super) fn view(&mut self, view: View) -> &mut Fanout<'a> {
+    fn size(&self, view: View) -> usize {
+        TRAFFIC_PREFIX
+            + match view {
+                View::Full => self.body.header().size(),
+                View::Header => HEADER_LEN,
+            }
+    }
+
+    pub(super) fn consider(&mut self, view: View, outbox: &Outbox, limits: Limits) -> bool {
+        let size = self.size(view);
+        if size > MAX_MESSAGE_SIZE || !outbox.fits(size, limits) {
+            return false;
+        }
+        let sharing = match view {
+            View::Full => &mut self.full,
+            View::Header => &mut self.header,
+        };
+        match sharing {
+            Sharing::Direct => *sharing = Sharing::OneRecipient,
+            Sharing::OneRecipient => *sharing = Sharing::Pending,
+            _ => {}
+        }
+        matches!(sharing, Sharing::Pending)
+    }
+
+    pub(super) fn emit(
+        &mut self,
+        view: View,
+        outbox: &mut Outbox,
+        limits: Limits,
+    ) -> Result<(), Error> {
+        let size = self.size(view);
+        if size > MAX_MESSAGE_SIZE {
+            return Err(Error::TooLarge);
+        }
         match view {
-            View::Full => self.full.get_or_insert_with(|| {
-                Fanout::new(EncodedResponse::full_traffic(
-                    self.direction,
-                    self.peer,
-                    self.frame,
-                ))
+            View::Full => outbox.enqueue(size, limits, |capacity| {
+                self.full.frame(capacity, |build| {
+                    self.body.full(self.direction, self.peer, capacity, build)
+                })
             }),
-            View::Header => self.header.get_or_insert_with(|| {
-                Fanout::new(EncodedResponse::header_traffic(
-                    self.direction,
-                    self.peer,
-                    self.frame.header(),
-                ))
+            View::Header => outbox.enqueue(size, limits, |capacity| {
+                self.header.frame(capacity, |build| {
+                    copy_response(
+                        &EncodedResponse::header_traffic(
+                            self.direction,
+                            self.peer,
+                            self.body.header(),
+                        )?,
+                        capacity,
+                        matches!(build, Build::Share),
+                    )
+                })
             }),
         }
     }

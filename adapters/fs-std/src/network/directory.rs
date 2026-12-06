@@ -1,16 +1,13 @@
 //! Streaming native directory publication and parent-authenticated inspection.
-use super::{Download, DownloadOptions, DownloadSink, Error};
-use crate::{Buffers, Control, Progress, Repository};
-use gnunet_client_host::EndpointSource;
+use super::{Download, DownloadContent, DownloadRequest, DownloadSink, Error, Lookup};
+use crate::{Buffers, Control, Progress, Repository, directory::DirectoryContents};
 use gnunet_fs::{
-    Content,
     content::VerifiedChunk,
-    directory::{self as dir, SourceParser, Status, VerifiedDirectory, VerifiedEntry},
+    directory::{self as dir, VerifiedDirectory, VerifiedEntry},
 };
-use gnunet_fs_codec::Inflate;
 #[cfg(feature = "network")]
 use {
-    super::{PublishOptions, StoredFile},
+    super::{PublishOptions, StoredFile, publish::PutProgress},
     gnunet_datastore_host::Client,
     std::{
         io,
@@ -20,59 +17,16 @@ use {
     tokio::io::{AsyncRead, ReadBuf},
 };
 
-// Parser state, one reusable carry arena and one metadata arena. Entry views
-// cannot escape their callback; the parser alone mints parent-bound membership.
-struct DirectorySink<'buffers, Visit> {
-    parser: SourceParser<'buffers>,
-    metadata: &'buffers mut Vec<u8>,
-    replacement: Option<&'buffers mut Vec<u8>>,
-    max_record_bytes: usize,
-    inflater: Inflate,
-    visit: Visit,
-    grown: bool,
-}
-impl<Visit> DownloadSink for DirectorySink<'_, Visit>
+impl<Visit> DownloadSink for DirectoryContents<'_, Visit>
 where
     Visit: FnMut(VerifiedEntry<'_>) -> crate::Result<()>,
 {
     async fn chunk(&mut self, chunk: VerifiedChunk<'_>, _reused: bool) -> Result<(), Error> {
-        let mut local = 0;
-        loop {
-            let progress = self
-                .parser
-                .feed(&chunk, local, self.metadata, &mut self.inflater)
-                .map_err(crate::Error::from)?;
-            local += progress.consumed;
-            if let Some(entry) = progress.entry() {
-                (self.visit)(entry)?;
-            }
-            match progress.status() {
-                Status::Event(_) => {}
-                Status::NeedMore { .. } => break,
-                Status::NeedRecord { required } => {
-                    if *required > self.max_record_bytes {
-                        return Err(crate::Error::Limit.into());
-                    }
-                    let buffer = self.replacement.take().ok_or(crate::Error::Limit)?;
-                    crate::resize(buffer, self.max_record_bytes, 0)?;
-                    self.parser
-                        .replace_buffer(buffer.as_mut_slice())
-                        .map_err(crate::Error::from)?;
-                    self.grown = true;
-                }
-                Status::NeedPlain { required } => {
-                    let required = *required;
-                    crate::resize(self.metadata, required, 0)?;
-                }
-                Status::Complete(_) => break,
-                Status::Partial(_) => return Err(crate::Error::Corrupt.into()),
-            }
-        }
-        Ok(())
+        Ok(self.parse(&chunk)?)
     }
+
     async fn finish(&mut self) -> Result<(), Error> {
-        self.parser.completion().ok_or(crate::Error::Corrupt)?;
-        Ok(())
+        Ok(self.completion().map(|_| ())?)
     }
 }
 
@@ -109,59 +63,39 @@ impl Buffers {
     /// later syntax/transfer failure can leave a valid delivered prefix. The
     /// returned receipt requires both the whole CHK tree and complete strict
     /// directory syntax. It makes no recursive-child or filesystem claim.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Matches the streaming directory API with explicit native lookup, directory policy and lending callbacks"
-    )]
-    pub async fn download_directory(
+    pub async fn download_directory<'hint>(
         &mut self,
-        source: EndpointSource,
-        content: Content,
+        request: DownloadRequest<impl Into<DownloadContent<'hint>>>,
         cache: Option<&mut Repository>,
-        options: DownloadOptions,
         directory_limits: dir::Limits,
-        control: impl FnMut(Progress) -> Control,
+        mut control: impl FnMut(Progress) -> Control,
         visit: impl FnMut(VerifiedEntry<'_>) -> crate::Result<()>,
     ) -> Result<VerifiedDirectory, Error> {
+        let DownloadRequest {
+            source,
+            input,
+            options,
+        } = request;
+        let input = input.into();
+        let content = input.content();
         if content.size > directory_limits.max_extent {
             return Err(crate::Error::from(dir::Error::Limit).into());
         }
         self.prepare(content.size, options.limits)?;
-        self.prepare_record()?;
-        let mut larger = Vec::new();
-        let (result, grown) = {
-            let mut transfer = Download::new(
-                source,
-                content,
-                cache,
-                options,
-                &mut self.keys,
-                &mut self.block,
-            )?;
-            let mut sink = DirectorySink {
-                parser: SourceParser::new(content, &mut self.record, directory_limits)
-                    .map_err(crate::Error::from)?,
-                metadata: &mut self.metadata_plain,
-                replacement: Some(&mut larger),
-                max_record_bytes: directory_limits
-                    .max_record_bytes
-                    .min(usize::try_from(content.size).unwrap_or(usize::MAX)),
-                inflater: Inflate::new(),
-                visit,
-                grown: false,
-            };
-            let result = transfer.run(&mut sink, control).await.and_then(|_| {
-                sink.parser
-                    .completion()
-                    .ok_or_else(|| crate::Error::Corrupt.into())
-            });
-            (result, sink.grown)
-        };
-        // Retain an admitted larger reusable arena even after a transfer error.
-        if grown {
-            self.record = larger;
-        }
-        result
+        let mut lookup = Lookup::new(source, options)?;
+        let inline = lookup.prepare_inline(self, input, &mut control)?;
+        let mut transfer =
+            Download::with_lookup(lookup, content, cache, &mut self.keys, &mut self.block)?;
+        transfer.inline = inline;
+        let mut sink = DirectoryContents::new(
+            content,
+            directory_limits,
+            &mut self.record,
+            &mut self.metadata_plain,
+            visit,
+        )?;
+        transfer.run(&mut sink, control).await?;
+        Ok(sink.completion()?)
     }
 
     /// Stream a checked directory plan through the ordinary real DATASTORE
@@ -177,15 +111,8 @@ impl Buffers {
         options: PublishOptions,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<StoredFile, Error> {
-        self.store_directory_tracked(
-            plan,
-            store,
-            options,
-            &mut Progress::default(),
-            &mut 0,
-            control,
-        )
-        .await
+        self.store_directory_tracked(plan, store, options, &mut PutProgress::default(), control)
+            .await
     }
 
     // The recursive publisher must retain the real acknowledged prefix on an
@@ -196,8 +123,7 @@ impl Buffers {
         plan: &dir::BuildPlan<'_>,
         store: Client<'id, '_>,
         options: PublishOptions,
-        progress: &mut Progress,
-        stored_bytes: &mut u128,
+        puts: &mut PutProgress,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<StoredFile, Error> {
         let mut input = PlannedInput { plan, offset: 0 };
@@ -206,8 +132,7 @@ impl Buffers {
             plan.report().wire_bytes,
             store,
             options,
-            progress,
-            stored_bytes,
+            puts,
             control,
         )
         .await

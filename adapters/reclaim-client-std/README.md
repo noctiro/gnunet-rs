@@ -1,9 +1,9 @@
-# RECLAIM native CLIENT
+# RECLAIM client
 
-caller-driven local IPC adapter for the v0.29.1 active RECLAIM protocol,
-using `gnunet-reclaim`
-`9059e4313c5134a08a37ab341c9a0a180cd80094cc2f58abbe2135b2f35588ec`. It uses existing shared CLIENT `EndpointSource/Channel`, RuntimeClock and
-Framed/OwnedFrame; it creates no Resolver, runtime, background task or service. Both Unix and TCP endpoint sources use the same connection driver.
+Caller-driven Unix or TCP IPC for the official RECLAIM protocol. The client
+uses the shared [CLIENT connection driver](../client-std/README.md) and clock.
+See [gnunet-service-reclaim](../../apps/gnunet-service-reclaim/README.md) for the
+standalone service and its provider configuration.
 
 ## Public interface
 
@@ -21,10 +21,11 @@ replacement. Stable caller-owned Instance allocates checked unique private
 owner/operation/epoch/control serials, so bounded dynamic owners may reuse one
 Instance without leaking allocations or accepting an old token. Original Epoch
 exists only after an attachment. `Queued` is queue admission;
-`Written` means only a whole local write. Completion is either an ACTUAL checked
-family/RID/source reply or an explicitly local outcome. No ACK is invented. Replies retain ONE zeroizing immutable frame copy, immediately releasing RX,
-and expose borrowed typed `view()`. No secret/name/credential/capability Debug,
-ordinary Clone/Hash, unzeroized extraction, or second parsed payload cache exists. Raw service statuses, including GNUNET_OK1 and the pinned C consumed-result
+`Written` means only a whole local write. Completion is either a checked
+family/RID/source reply or an explicitly local outcome. An accepted reply owns
+one zeroizing frame and exposes a borrowed typed `view()`. Large variable
+replies transfer their receive allocation; small replies copy out of the
+reusable receive cache. Raw service statuses, including GNUNET_OK1 and the pinned C consumed-result
 htons→uint32 defect, remain unnormalized. Missing ticket is not promoted to success.
 
 `Iterator::new(..., ipc::Iteration::{Attributes,Credentials,Tickets}, ...)`
@@ -86,15 +87,3 @@ returned by value are subsequently the caller's resource responsibility. The
 shared Rust allocator has its existing allocation-capacity/OOM contracts; no
 allocator overhead or kernel buffering is misrepresented as logical wire quota. Every syscall poll is bounded; the adapter also yields between nonterminal native
 observations to avoid monopolizing a caller executor.
-
-It contains all seven ordinary operations, a
-positive-prefix cancel/drain with late old RID, source EOF/no replay,
-attribute NEXT/natural terminal close, credential STOP, and two ticket pushes
-without NEXT. It has finite outer waits and actor abort/join cleanup. It performs
-no key arithmetic, private-file read/hash, credential/ticket backend, crypto or
-storage operation.
-
-Still missing outside this client: JWT/PABC parsing/verification and presentation
-creation, ticket business implementation, persistence/resolution and a production
-RECLAIM SERVICE/foreground. This adapter cannot make those functions available by
-itself and does not enter any stopped subsystem.

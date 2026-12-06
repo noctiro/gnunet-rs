@@ -2,7 +2,7 @@ use crate::{
     Context, Error, OwnedRequest, Response,
     output::{Json, bytes, copy, decoded, parse, service},
 };
-use gnunet_gnsrecord::{RecordData, RecordFlags, RecordType};
+use gnunet_gnsrecord::RecordData;
 use gnunet_namestore_client_host::{Client, Outcome, Progress, Reply, ZoneIterator, ipc};
 use gnunet_rest::route::Endpoint;
 use gnunet_types::Error as Fault;
@@ -80,7 +80,12 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                     _ => return Err(Fault::Malformed.into()),
                 };
                 let mut json = Json::new(self.limits.output_bytes)?;
-                if !self.record_json(&mut json, actual.bytes(), records, record_type)? {
+                if !self.record_json(
+                    &mut json,
+                    actual.bytes(),
+                    records.records().iter(),
+                    record_type,
+                )? {
                     return Err(service(5003));
                 }
                 return Ok(Response::json(json.bytes));
@@ -110,7 +115,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                                 if self.record_json(
                                     &mut item,
                                     label.bytes(),
-                                    records,
+                                    records.records().iter(),
                                     record_type,
                                 )? {
                                     if emitted != 0 {
@@ -244,129 +249,45 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
         let name = decoded(set.name)?;
         let mut records = Json::new(self.limits.bytes)?;
         let mut count = 0u16;
-        for item in set.records()? {
-            if usize::from(count) >= self.limits.items {
-                return Err(Fault::Capacity.into());
-            }
-            let item = item?;
-            let kind = decoded(item.kind)?;
-            let kind = gnunet_gnsrecord_text::typename_to_number(
-                std::str::from_utf8(&kind).map_err(|_| Fault::Malformed)?,
-            )
-            .ok_or(Fault::Unsupported)?;
-            let text = decoded(item.value)?;
-            let mut data = bytes(self.limits.bytes)?;
-            let n = self.record_value(kind, &text, &mut data, true)?;
-            let record = RecordData {
-                expiration_time: item.expiration,
-                record_type: kind,
-                flags: item.flags,
-                data: &data[..n],
-            };
-            let mut encoded = bytes(record.encoded_len()?)?;
-            record.encode(&mut encoded)?;
-            records.raw(&encoded)?;
-            count = count.checked_add(1).ok_or(Fault::Overflow)?;
+        let mut items = set.records()?.peekable();
+        if items.peek().is_some() {
+            self.with_record_codec(|codec| {
+                let mut data = bytes(self.limits.bytes)?;
+                for item in items {
+                    if usize::from(count) >= self.limits.items {
+                        return Err(Fault::Capacity.into());
+                    }
+                    let item = item?;
+                    let kind = decoded(item.kind)?;
+                    let kind = gnunet_gnsrecord_text::typename_to_number(
+                        std::str::from_utf8(&kind).map_err(|_| Fault::Malformed)?,
+                    )
+                    .ok_or(Fault::Unsupported)?;
+                    let text = decoded(item.value)?;
+                    let n = codec.string_to_value(
+                        kind,
+                        std::str::from_utf8(&text).map_err(|_| Fault::Malformed)?,
+                        &mut data,
+                    )?;
+                    let record = RecordData {
+                        expiration_time: item.expiration,
+                        record_type: kind,
+                        flags: item.flags,
+                        data: &data[..n],
+                    };
+                    let mut encoded = bytes(record.encoded_len()?)?;
+                    record.encode(&mut encoded)?;
+                    records.raw(&encoded)?;
+                    count = count.checked_add(1).ok_or(Fault::Overflow)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(Set {
             name,
             records: records.bytes,
             count,
         })
-    }
-    fn record_value(
-        &self,
-        kind: RecordType,
-        input: &[u8],
-        out: &mut [u8],
-        parse: bool,
-    ) -> Result<usize, Error> {
-        let mut stage = bytes(self.limits.text_bytes)?;
-        let mut names = bytes(510)?;
-        let mut work = bytes(1024)?;
-        let limits = gnunet_gnsrecord_text::Limits {
-            input_bytes: self.limits.bytes.max(self.limits.text_bytes),
-            output_bytes: self.limits.text_bytes,
-            ..Default::default()
-        };
-        let mut codec = gnunet_gnsrecord_text::Codec::new(
-            self.idna,
-            gnunet_gnsrecord_text::Workspace::new(&mut stage, &mut names, &mut work),
-            self.profile,
-            limits,
-        )?;
-        Ok(if parse {
-            codec.string_to_value(
-                kind,
-                std::str::from_utf8(input).map_err(|_| Fault::Malformed)?,
-                out,
-            )?
-        } else {
-            codec.value_to_string(kind, input, out)?
-        })
-    }
-    pub(crate) fn record_json(
-        &self,
-        json: &mut Json,
-        label: &[u8],
-        records: ipc::Records<'_>,
-        filter: Option<RecordType>,
-    ) -> Result<bool, Error> {
-        let mut body = Json::new(self.limits.output_bytes)?;
-        let mut count = 0;
-        for record in records.records().iter() {
-            let record = record?;
-            if filter.is_some_and(|f| f.value() != 0 && f != record.record_type) {
-                continue;
-            }
-            if count >= self.limits.items {
-                return Err(Fault::Capacity.into());
-            }
-            if count != 0 {
-                body.raw(b",")?
-            }
-            let mut value = bytes(self.limits.text_bytes)?;
-            let n = self.record_value(record.record_type, record.data, &mut value, false)?;
-            body.raw(b"{\"value\":")?;
-            body.string(&value[..n])?;
-            body.raw(b",\"record_type\":")?;
-            body.string(
-                gnunet_gnsrecord_text::type_name(record.record_type)
-                    .ok_or(Fault::Unsupported)?
-                    .as_bytes(),
-            )?;
-            let relative = record.flags.contains(RecordFlags::RELATIVE_EXPIRATION);
-            body.raw(if relative {
-                b",\"relative_expiration\":"
-            } else {
-                b",\"absolute_expiration\":"
-            })?;
-            body.number(record.expiration_time)?;
-            for (name, flag) in [
-                (b",\"is_maintenance\":".as_slice(), RecordFlags::MAINTENANCE),
-                (b",\"is_private\":", RecordFlags::PRIVATE),
-                (b",\"is_supplemental\":", RecordFlags::SUPPLEMENTAL),
-                (
-                    b",\"is_relative_expiration\":",
-                    RecordFlags::RELATIVE_EXPIRATION,
-                ),
-                (b",\"is_shadow\":", RecordFlags::SHADOW),
-            ] {
-                body.raw(name)?;
-                body.boolean(record.flags.contains(flag))?;
-            }
-            body.raw(b"}")?;
-            count += 1;
-        }
-        if count == 0 {
-            return Ok(false);
-        }
-        json.raw(b"{\"record_name\":")?;
-        json.string(label)?;
-        json.raw(b",\"data\":[")?;
-        json.raw(&body.bytes)?;
-        json.raw(b"]}")?;
-        Ok(true)
     }
 }
 fn subject(

@@ -1,8 +1,4 @@
 //! Original local storage/replication ownership models, not remote-store proofs.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible models assert exact original storage receipts, metadata, pause generations and isolated push ownership"
-)]
 use gnunet_fs::{
     content::encode_data,
     gap::{self, Entropy, NeighborSlot, PathSlot, RouteSlot, storage},
@@ -248,7 +244,16 @@ fn selected_uid_score_and_anonymity_survive_push_pause_without_closing_queries()
     assert_eq!(gap.reply_requirement(queued.path)?.level(), Some(3));
     assert_eq!(gap.prepare_reply(queued.path), Err(Error::NotReady));
     // A genuine ordinary consumer is separately owned and is still serviceable.
-    let ordinary = gap.start(gap::Selection::new(BlockType::DBLOCK, key)?, 9, 1, 1, 60, 1)?;
+    let ordinary = gap.start(
+        gap::LocalQuery {
+            selection: &gap::Selection::new(BlockType::DBLOCK, key)?,
+            tag: 9,
+            anonymity: 1,
+            priority: 1,
+            ttl_seconds: 60,
+        },
+        1,
+    )?;
     let lookup = gap.next_lookup().ok_or(Error::NotReady)?;
     assert_eq!(lookup.route, ordinary.route);
     let mut wire = [0; 256];

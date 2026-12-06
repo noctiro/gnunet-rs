@@ -1,7 +1,7 @@
 //! Private embedded listening on the same native REGEX driver as the daemon.
 use crate::{
     Ports, Server, core,
-    dht::{Native, Provider},
+    dht::{IpcProvider, Provider},
     driver::{ConstructionFailure, Driver, Failure, Progress},
     pils::Signer,
 };
@@ -223,7 +223,7 @@ async fn drive(
         },
     )?;
     let mut dht_instance = gnunet_dht_client_host::Instance::new();
-    let dht = Native::new(
+    let dht = IpcProvider::new(
         &mut dht_instance,
         dht,
         dht_limits(settings.core, settings.host, settings.driver)?,

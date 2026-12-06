@@ -5,7 +5,7 @@ use gnunet_program_host::{
     helpers::{self, Target},
     logging::Logger,
     program::{
-        self, Defaults, Environment, Failure, Invocation, NlsDisabled, Preparation,
+        self, Defaults, Environment, Failure, Invocation, NlsDisabled, Preparation, PreparationIo,
         ResolverConnect, StoppedReason,
     },
     shared_clock::SharedClock,
@@ -22,10 +22,6 @@ use std::{
 };
 static NEXT: AtomicU64 = AtomicU64::new(1);
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Regression checks retain typed causes while setup and reporting remain fallible"
-)]
 fn preparation_errors_preserve_typed_native_and_state_causes() -> std::io::Result<()> {
     use std::error::Error;
     let native = Failure::Io(std::io::Error::from_raw_os_error(13));
@@ -48,10 +44,6 @@ fn preparation_errors_preserve_typed_native_and_state_causes() -> std::io::Resul
 #[expect(
     unsafe_code,
     reason = "The provider is absent from a newly created directory; no native code or exports can execute"
-)]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Regression checks native diagnostic retention while directory setup remains fallible"
 )]
 fn absent_gettext_provider_preserves_native_loader_diagnostics() -> std::io::Result<()> {
     let directory = Directory::new()?;
@@ -115,10 +107,6 @@ fn invocation(defaults: Option<&Path>) -> Invocation<'_> {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions validate source stop semantics; fallible setup remains Result"
-)]
 fn exclusive_help_outputs_before_any_log_setup_or_configuration_io() -> Result<(), Failure> {
     let root = Directory::new()?;
     let log = root.0.join("never-created/log");
@@ -138,10 +126,7 @@ fn exclusive_help_outputs_before_any_log_setup_or_configuration_io() -> Result<(
         ],
         &env(None),
         &mut NlsDisabled,
-        &mut logger,
-        &clock,
-        &mut out,
-        &mut err,
+        program::PreparationIo::new(&mut logger, &clock, &mut out, &mut err),
     )?;
     let Preparation::Stopped(result) = result else {
         return Err(gnunet_types::Error::Conflict.into());
@@ -155,10 +140,6 @@ fn exclusive_help_outputs_before_any_log_setup_or_configuration_io() -> Result<(
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions validate default suppression and owned callback invocation"
-)]
 fn caller_short_name_suppresses_default_help_without_inventing_exclusivity() -> Result<(), Failure>
 {
     let selected = Target::new(0);
@@ -180,10 +161,7 @@ fn caller_short_name_suppresses_default_help_without_inventing_exclusivity() -> 
         [OsString::from("argv-name"), OsString::from("-h")],
         &env(None),
         &mut NlsDisabled,
-        &mut logger,
-        &clock,
-        &mut out,
-        &mut err,
+        program::PreparationIo::new(&mut logger, &clock, &mut out, &mut err),
     )?;
     assert!(matches!(result, Preparation::Ready(_)));
     assert_eq!(selected.get()?, 1);
@@ -191,10 +169,6 @@ fn caller_short_name_suppresses_default_help_without_inventing_exclusivity() -> 
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions preserve positive PROGRAM logging-failure return without granting main authority"
-)]
 fn log_setup_failure_preserves_positive_index_and_cannot_be_used_as_main_authority()
 -> Result<(), Failure> {
     let root = Directory::new()?;
@@ -215,10 +189,7 @@ fn log_setup_failure_preserves_positive_index_and_cannot_be_used_as_main_authori
         ],
         &env(None),
         &mut NlsDisabled,
-        &mut logger,
-        &clock,
-        &mut out,
-        &mut err,
+        program::PreparationIo::new(&mut logger, &clock, &mut out, &mut err),
     )?;
     let Preparation::Stopped(result) = result else {
         return Err(gnunet_types::Error::Conflict.into());
@@ -238,10 +209,6 @@ impl ResolverConnect for Record {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions validate source load order, native bytes, GNUNET_ARGS and exact connect-before-main"
-)]
 fn loads_defaults_then_main_sets_arm_config_preserves_bytes_and_connects_before_main()
 -> Result<(), Failure> {
     let root = Directory::new()?;
@@ -269,10 +236,7 @@ fn loads_defaults_then_main_sets_arm_config_preserves_bytes_and_connects_before_
         ],
         &env(Some(b"'two words' \ttab")),
         &mut NlsDisabled,
-        &mut logger,
-        &clock,
-        &mut out,
-        &mut err,
+        program::PreparationIo::new(&mut logger, &clock, &mut out, &mut err),
     )?;
     let Preparation::Ready(prepared) = result else {
         return Err(gnunet_types::Error::Conflict.into());
@@ -306,10 +270,6 @@ fn loads_defaults_then_main_sets_arm_config_preserves_bytes_and_connects_before_
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions distinguish unreadable and malformed source exits with no main authority"
-)]
 fn malformed_and_missing_entrypoints_stop_and_preserve_existing_arm_value() -> Result<(), Failure> {
     let root = Directory::new()?;
     let malformed = root.0.join("bad.conf");
@@ -330,10 +290,7 @@ fn malformed_and_missing_entrypoints_stop_and_preserve_existing_arm_value() -> R
             ],
             &env(None),
             &mut NlsDisabled,
-            &mut logger,
-            &clock,
-            &mut out,
-            &mut err,
+            program::PreparationIo::new(&mut logger, &clock, &mut out, &mut err),
         )?;
         let Preparation::Stopped(result) = result else {
             return Err(gnunet_types::Error::Conflict.into());
@@ -358,10 +315,7 @@ fn malformed_and_missing_entrypoints_stop_and_preserve_existing_arm_value() -> R
         [OsString::from("argv0")],
         &env(None),
         &mut NlsDisabled,
-        &mut logger,
-        &clock,
-        &mut out,
-        &mut err,
+        program::PreparationIo::new(&mut logger, &clock, &mut out, &mut err),
     )?
     else {
         return Err(gnunet_types::Error::Conflict.into());
@@ -373,10 +327,6 @@ fn malformed_and_missing_entrypoints_stop_and_preserve_existing_arm_value() -> R
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions preserve the distinct conf_and_options source lifecycle"
-)]
 fn conf_and_options_ignores_gnunet_args_keeps_provided_cfg_and_forces_debug() -> Result<(), Failure>
 {
     let root = Directory::new()?;
@@ -400,10 +350,7 @@ fn conf_and_options_ignores_gnunet_args_keeps_provided_cfg_and_forces_debug() ->
         arguments,
         Defaults::Explicit(None),
         &env(Some(b"--help")),
-        &mut logger,
-        &clock,
-        &mut out,
-        &mut err,
+        PreparationIo::new(&mut logger, &clock, &mut out, &mut err),
     )?;
     let program::ConfigurationPreparation::Ready(ready) = result else {
         return Err(gnunet_types::Error::Conflict.into());
@@ -427,10 +374,6 @@ fn conf_and_options_ignores_gnunet_args_keeps_provided_cfg_and_forces_debug() ->
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "conf_and_options converts help/version zero to SYSERR rather than claiming task execution"
-)]
 fn conf_and_options_help_consumes_error_cfg_and_retains_zero_as_source_parser_observation()
 -> Result<(), Failure> {
     let mut logger = Logger::new(b"old", 7, true)?;
@@ -443,10 +386,7 @@ fn conf_and_options_help_consumes_error_cfg_and_retains_zero_as_source_parser_ob
         [OsString::from("argv0"), OsString::from("--version")],
         Defaults::Explicit(None),
         &env(None),
-        &mut logger,
-        &clock,
-        &mut out,
-        &mut err,
+        PreparationIo::new(&mut logger, &clock, &mut out, &mut err),
     )?;
     let program::ConfigurationPreparation::Stopped(stopped) = result else {
         return Err(gnunet_types::Error::Conflict.into());

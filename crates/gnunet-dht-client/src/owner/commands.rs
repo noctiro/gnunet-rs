@@ -13,6 +13,7 @@ use gnunet_wire::official::OwnedFrame;
 #[derive(Clone, Copy)]
 pub(super) enum CommandKind {
     Put,
+    #[cfg(feature = "hello-offer")]
     Offer,
 }
 
@@ -106,6 +107,7 @@ impl<'a> Commands<'a> {
         };
         let action = match kind {
             CommandKind::Put => Action::Put(id),
+            #[cfg(feature = "hello-offer")]
             CommandKind::Offer => Action::Offer(id),
         };
         Ok((action, frame))

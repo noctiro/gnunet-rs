@@ -2,6 +2,7 @@
 //! Local PUT writing is not publication/availability. Failure returns to the
 //! ordinary bounded publisher; retry creates a new epoch/expiry/signature.
 use crate::Failure;
+use gnunet_block::dns::{self as wire, Advertisement};
 use gnunet_client_host::EndpointSource;
 use gnunet_dht_client_host as dht;
 use gnunet_pils::{
@@ -9,7 +10,6 @@ use gnunet_pils::{
     client::{self as pc, Completion, Identity, Inbound, KeyTarget},
 };
 use gnunet_pils_host::client as pils;
-use gnunet_pt::exit::{self as wire, Advertisement};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::AbsoluteTime;
@@ -212,7 +212,6 @@ impl<'id> Owner<'id> {
         limits.output.frames = 1;
         limits.output.bytes = 256;
         limits.io_slice_bytes = 256;
-        limits.hello.maximum_address_bytes = 0;
         let dht = dht::Client::new(dht_id, dht_source, limits)?;
         Ok(Self {
             pils,

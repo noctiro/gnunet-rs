@@ -5,7 +5,7 @@ use super::{
     service::{duration, target},
 };
 use gnunet::{
-    fs::{Limits as UriLimits, Uri, ublock},
+    fs::{Keywords, Limits as UriLimits, Uri, ublock},
     fs_host::{
         durable::store,
         ipc,
@@ -127,6 +127,7 @@ fn observed(
             record: restored,
             query: source,
             continuation,
+            ..
         } => row(
             out,
             &json!({
@@ -139,6 +140,7 @@ fn observed(
             record: current,
             query: source,
             continuation,
+            ..
         } => match step {
             Step::Result { result } | Step::Update { result } | Step::Pending { result } => {
                 let event = match step {
@@ -165,7 +167,7 @@ fn observed(
             ),
             Step::Native {
                 query: id,
-                step: ipc::Step::Retry { cause, retry_after },
+                progress: ipc::Progress::Retry { cause, retry_after },
             } => row(
                 out,
                 &json!({"event":"fs_search_task_retry","query_id":id.index(),
@@ -173,7 +175,7 @@ fn observed(
             ),
             Step::Native {
                 query: id,
-                step: ipc::Step::Unavailable(cause),
+                progress: ipc::Progress::Unavailable(cause),
             } => row(
                 out,
                 &json!({"event":"fs_search_task_unavailable","query_id":id.index(),"cause":cause.to_string()}),
@@ -278,13 +280,18 @@ impl Error for RunFailure {
 }
 struct CreateArguments<'a> {
     path: &'a OsStr,
-    query: &'a OsStr,
+    query: CreateQuery<'a>,
     anonymity: u32,
 }
+enum CreateQuery<'a> {
+    Uri(&'a OsStr),
+    Keywords(Vec<&'a OsStr>),
+}
 fn create_arguments<T: AsRef<OsStr>>(args: &[T]) -> Result<CreateArguments<'_>, Box<dyn Error>> {
-    let mut positional = Vec::new();
-    positional.try_reserve_exact(2)?;
+    let mut path = None;
+    let mut terms = Vec::new();
     let mut anonymity = None;
+    let mut keywords = false;
     let mut literal = false;
     let mut at = 0;
     while at < args.len() {
@@ -298,21 +305,43 @@ fn create_arguments<T: AsRef<OsStr>>(args: &[T]) -> Result<CreateArguments<'_>, 
         if !literal && anonymity_option(args, &mut at, &mut anonymity)? {
             continue;
         }
+        if !literal && raw == b"--keywords" {
+            if keywords {
+                return Err("--keywords was specified more than once".into());
+            }
+            keywords = true;
+            at += 1;
+            continue;
+        }
         if !literal && raw.starts_with(b"-") {
             return Err("unknown search-task-create option".into());
         }
-        if positional.len() == 2 {
-            return Err("search-task-create requires exactly task directory and URI".into());
+        if path.is_none() {
+            path = Some(value);
+        } else {
+            if terms.len() >= UriLimits::default().max_keywords {
+                return Err("search-task-create received too many search terms".into());
+            }
+            terms.try_reserve(1)?;
+            terms.push(value);
         }
-        positional.push(value);
         at += 1;
     }
-    if positional.len() != 2 {
-        return Err("search-task-create requires task directory and URI".into());
-    }
+    let path = path.ok_or("search-task-create requires a task directory")?;
+    let query = if keywords {
+        if terms.is_empty() {
+            return Err("--keywords requires one or more search terms".into());
+        }
+        CreateQuery::Keywords(terms)
+    } else {
+        let [uri] = terms.as_slice() else {
+            return Err("search-task-create requires one KSK or SKS URI, or --keywords".into());
+        };
+        CreateQuery::Uri(uri)
+    };
     Ok(CreateArguments {
-        path: positional[0],
-        query: positional[1],
+        path,
+        query,
         anonymity: anonymity.unwrap_or(1),
     })
 }
@@ -321,13 +350,21 @@ pub(super) fn create(
     out: &mut super::Output<'_, impl Write>,
 ) -> Result<(), Box<dyn Error>> {
     let selected = create_arguments(args)?;
-    let query = Uri::parse(
-        crate::argument::wire_bytes(selected.query)?,
-        UriLimits::default(),
-    )?;
-    if !matches!(query, Uri::Keywords(_) | Uri::Namespace(_)) {
-        return Err("search-task-create requires a KSK or SKS URI".into());
-    }
+    let limits = UriLimits::default();
+    let mut encoded_terms = Vec::new();
+    let query = match selected.query {
+        CreateQuery::Uri(raw) => match Uri::parse(crate::argument::wire_bytes(raw)?, limits)? {
+            uri @ (Uri::Keywords(_) | Uri::Namespace(_)) => uri,
+            _ => return Err("search-task-create requires a KSK or SKS URI".into()),
+        },
+        CreateQuery::Keywords(terms) => {
+            encoded_terms.try_reserve_exact(terms.len())?;
+            for raw in terms {
+                encoded_terms.push(crate::argument::wire_bytes(raw)?);
+            }
+            Uri::Keywords(Keywords::from_user_args(&encoded_terms, limits)?)
+        }
+    };
     let options = search::Options {
         anonymity: selected.anonymity,
         local_only: false,
@@ -339,11 +376,13 @@ pub(super) fn create(
     };
     let task = Task::create(Path::new(selected.path), query, options, Limits::default())
         .map_err(|error| failed(out, error))?;
+    let manifest = task.manifest();
+    let uri = manifest.canonical_uri()?;
     row(
         out,
         &json!({"event":"fs_search_task_created","task_id":hex(task.task_id()),"status":status(task.status()),
-        "query_uri":std::str::from_utf8(&task.manifest().query_uri).ok(),"query_uri_bytes":task.manifest().query_uri,
-        "anonymity":task.manifest().options.anonymity}),
+        "query_uri":uri.as_deref().and_then(|bytes| std::str::from_utf8(bytes).ok()),"query_uri_bytes":uri,
+        "keywords":manifest.keyword_labels().map(super::keyword_rows),"anonymity":manifest.options.anonymity}),
     )?;
     Ok(())
 }
@@ -354,10 +393,12 @@ pub(super) fn status_command(
     let task = Task::open(Path::new(args[0].as_ref()), store::Limits::default())
         .map_err(|error| failed(out, error))?;
     let manifest = task.manifest();
+    let uri = manifest.canonical_uri()?;
     row(
         out,
         &json!({"event":"fs_search_task_status","task_id":hex(task.task_id()),"status":status(task.status()),
-        "query_uri":std::str::from_utf8(&manifest.query_uri).ok(),"query_uri_bytes":manifest.query_uri,
+        "query_uri":uri.as_deref().and_then(|bytes| std::str::from_utf8(bytes).ok()),"query_uri_bytes":uri,
+        "keywords":manifest.keyword_labels().map(super::keyword_rows),
         "max_observations":manifest.max_observations,"anonymity":manifest.options.anonymity}),
     )?;
     Ok(())
@@ -535,6 +576,52 @@ mod anonymity_tests {
             let row: Value = serde_json::from_slice(&out)?;
             if row.get("anonymity").and_then(Value::as_u64) != Some(u64::from(level)) {
                 return Err("search task creation output lost the persisted level".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn create_and_status_report_literal_keyword_args_without_changing_them_to_a_uri()
+    -> Result<(), Box<dyn Error>> {
+        let root = std::env::temp_dir().join(format!(
+            "gnunet-fs-search-keywords-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root)?;
+        let root = Directory(root);
+        let path = root.0.join("literal");
+        let mut created = Vec::new();
+        super::super::run(
+            &[
+                OsStr::new("search-task-create"),
+                path.as_os_str(),
+                OsStr::new("--keywords"),
+                OsStr::new("--"),
+                OsStr::new("\"+literal\""),
+                OsStr::new("++literal"),
+                OsStr::new(""),
+            ],
+            &mut created,
+        )?;
+        let mut reopened = Vec::new();
+        super::super::run(
+            &[OsStr::new("search-task-status"), path.as_os_str()],
+            &mut reopened,
+        )?;
+        let keywords = json!([
+            {"label":"+literal","label_bytes":b"+literal","mandatory":false},
+            {"label":"+literal","label_bytes":b"+literal","mandatory":true},
+            {"label":"","label_bytes":[],"mandatory":false},
+        ]);
+        for message in [&created, &reopened] {
+            let fields: Value = serde_json::from_slice(message)?;
+            if fields.get("query_uri") != Some(&Value::Null)
+                || fields.get("query_uri_bytes") != Some(&Value::Null)
+                || fields.get("keywords") != Some(&keywords)
+            {
+                return Err("durable keyword output changed a literal operand or its flag".into());
             }
         }
         Ok(())

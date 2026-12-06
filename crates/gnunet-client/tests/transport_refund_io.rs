@@ -1,9 +1,5 @@
 //! Actual Unix FIFO witnesses for the production SDK owner; not a C daemon test.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Real byte-stream assertions identify incorrect credit ownership"
-)]
 use gnunet_client::transport::{
     Event, Instance, PeerId, Request, Response, SendId, SendOutcome, Start, TransportClient,
 };

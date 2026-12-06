@@ -1,8 +1,4 @@
 //! Original connection/generation send-refund ownership regressions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Ownership assertions identify protocol regressions"
-)]
 use gnunet_client::transport::{
     Event, Instance, PeerId, Request, Response, SendOutcome, Start, TransportClient,
 };

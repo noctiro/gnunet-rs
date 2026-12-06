@@ -18,11 +18,13 @@ for rendering requests.
 | GET route | Behavior |
 | --- | --- |
 | `/`, `/full` | Simple/full contact forms |
-| `/submit/simple`, `/submit/full` | Validate typed GNS zone key and generate a card |
+| `/submit/simple`, `/submit/full` | Validate typed GNS zone key and generate a print sheet |
 
-Presence of `gnspng` selects QR PNG conversion regardless of its value. HEAD
-serves simple-form headers without rendering. Other methods return 501, unknown
-GET routes 404 and malformed typed forms 400. Missing tools and failed rendering
+PDFs contain ten copies of the card on one A4 page. The simple sheet includes
+cutting borders; the full sheet adds contact details and the optional OpenPGP
+fingerprint. Presence of `gnspng` selects QR PNG conversion regardless of its
+value. HEAD serves simple-form headers without rendering. Other methods return
+501, unknown GET routes 404 and malformed typed forms 400. Missing tools and failed rendering
 return 500; PDF-only requests do not require Ghostscript. Attachments are
 `gns-business-card.pdf` (`application/pdf`) or `gns-qr-code.png` (`image/png`).
 

@@ -1,6 +1,6 @@
 # Name-based GNS client API
 
-`gnunet-gns-host::tld::Lookup` composes the existing GNS and IDENTITY native clients. The low-level `gnunet-gns-client-host` keeps its original isolated dependency graph and exposes caller-driven polling. Configuration and name selection belong to this API layer; the standard `gnunet-gns` PROGRAM is a consumer.
+`gnunet-gns-api-host::lookup::Lookup` composes the existing GNS and IDENTITY native clients. The low-level `gnunet-gns-client-host` keeps its original isolated dependency graph and exposes caller-driven polling. Configuration and name selection belong to this API layer; the standard `gnunet-gns` PROGRAM is a consumer.
 
 ## Name selection
 
@@ -8,7 +8,12 @@ Selection follows the pinned public contract: a typed public-key final label fir
 
 ## Request lifecycle
 
-The caller supplies the two original Instance brands, EndpointSources sharing one clock, a configuration snapshot, request, limits and bounds. A bounded request retains one logical deadline and native hard target across identity selection and GNS lookup. `Bounds::forever()` has no native MAX timer; the original native clients retain their connection/frame/IO budgets. No resolver or task is created implicitly. `poll`/`drive`, `cancel`/`close`, typed terminal reports and consuming diagnostic projections preserve original operations, causes and cleanup ownership. Diagnostic summaries grant no reusable operation authority.
+The caller supplies the GNS and IDENTITY instances, endpoints sharing one clock,
+a configuration snapshot, request, limits and bounds. `Bounds::Bounded` carries
+the caller's validated logical and native deadline pair through both lookup
+phases. `Bounds::Forever` has no overall timer; both clients still enforce their
+connection, frame and I/O budgets. The caller drives or cancels the lookup and
+receives the actual outcome and cleanup report.
 
 After a recoverable GNS MQ loss, the API continues driving its private raw client only when that client still owns the same original live query. The raw client has already retired the old MQ and scheduled its retry before returning this event. The API transfers the loss cause as existing nonterminal progress; its fixed-size report retains the last epoch/count. It creates no new lookup and renews neither deadline. Cancellation, lost-query, unavailable-source, clock and timeout failures retain their terminal cleanup. The standard command, DNS2GNS and proxy consumers continue the same lookup on this event; an MQ loss does not select ordinary DNS fallback.
 

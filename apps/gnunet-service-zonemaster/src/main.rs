@@ -60,7 +60,7 @@ fn run() -> Result<(), Failure> {
         Default::default(),
     )?;
     let mut logger = Logger::new(b"gnunet-service-zonemaster", std::process::id(), false)?;
-    let prepared=program::prepare_installed(config,Invocation{binary_name:b"gnunet-service-zonemaster",help:Some(b"Official ZONEMASTER background monitor/inventory, real Rust GNS workers, public-only DHT publishing and private NAMECACHE. No domain IPC requests. Uses one bounded actual DHT client sharing this PROGRAM Resolver/clock. No positional arguments."),select_default_filename:true,defaults:Defaults::Native},Default::default(),std::env::args_os(),&program::Environment::capture(),&mut logger,&clock,&mut io::stdout().lock(),&mut io::stderr().lock())?;
+    let prepared=program::prepare_installed(config,Invocation{binary_name:b"gnunet-service-zonemaster",help:Some(b"Official ZONEMASTER background monitor/inventory, real Rust GNS workers, public-only DHT publishing and private NAMECACHE. No domain IPC requests. Uses one bounded actual DHT client sharing this PROGRAM Resolver/clock. No positional arguments."),select_default_filename:true,defaults:Defaults::Native},Default::default(),std::env::args_os(),&program::Environment::capture(),program::PreparationIo::stdio(&mut logger, &clock))?;
     let prepared = match prepared {
         Preparation::Ready(p) => *p,
         Preparation::Stopped(s) => {

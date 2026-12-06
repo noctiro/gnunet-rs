@@ -1,7 +1,7 @@
 //! Persistent ordered AES-CTR and source32-byte truncated ratcheting HMAC.
 //! This component does not grant a key/record any session or peerstore authority.
 use crate::{
-    storage::RecordStorage,
+    storage::RecordBacking,
     wire::{self, Shape},
 };
 use gnunet_session_crypto::{
@@ -9,7 +9,7 @@ use gnunet_session_crypto::{
     session::{TcpStream, tcp_material},
 };
 use gnunet_types::{Error, Rejected};
-use gnunet_wire::official::FrameParts;
+use gnunet_wire::official::{FrameParts, HEADER_LEN};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
@@ -31,10 +31,19 @@ impl Direction {
         })
     }
     fn crypt(&mut self, bytes: &mut [u8]) -> Result<(), Error> {
+        self.apply_cipher(|cipher| cipher.crypt(bytes))
+    }
+    fn crypt_into(&mut self, input: &[u8], output: &mut [u8]) -> Result<(), Error> {
+        self.apply_cipher(|cipher| cipher.crypt_into(input, output))
+    }
+    fn apply_cipher(
+        &mut self,
+        apply: impl FnOnce(&mut TcpStream) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Closed);
         }
-        if let Err(e) = self.cipher.crypt(bytes) {
+        if let Err(e) = apply(&mut self.cipher) {
             self.failed = true;
             return Err(e);
         }
@@ -75,8 +84,8 @@ impl Direction {
         let (header, body) = record.split_at_mut(wire::BOX_PREFIX);
         payload.encode(body)?;
         header[..2].copy_from_slice(&(body.len() as u16).to_be_bytes());
-        header[2..4].copy_from_slice(&wire::BOX_TYPE.to_be_bytes());
-        header[4..].copy_from_slice(&self.authenticate(&[body]));
+        header[2..HEADER_LEN].copy_from_slice(&wire::BOX_TYPE.to_be_bytes());
+        header[HEADER_LEN..].copy_from_slice(&self.authenticate(&[body]));
         Ok(size)
     }
     /// Encrypt the next MAC-prepared BOX in its existing storage.
@@ -99,9 +108,9 @@ impl Direction {
         }
         let mut fin = [0; wire::BOX_PREFIX];
         fin[..2].copy_from_slice(&(wire::BOX_PREFIX as u16).to_be_bytes());
-        fin[2..4].copy_from_slice(&wire::FINISH_TYPE.to_be_bytes());
+        fin[2..HEADER_LEN].copy_from_slice(&wire::FINISH_TYPE.to_be_bytes());
         let tag = self.authenticate(&[&fin]);
-        fin[4..].copy_from_slice(&tag);
+        fin[HEADER_LEN..].copy_from_slice(&tag);
         out[..wire::BOX_PREFIX].copy_from_slice(&fin);
         Ok(wire::BOX_PREFIX)
     }
@@ -124,10 +133,13 @@ impl Direction {
             return Err(Error::Capacity);
         }
         let next = Self::new(new_prk)?;
-        let zero = [0; 32];
-        let tag = self.authenticate(&[&plaintext[..4], &zero, &plaintext[36..]]);
+        let tag = self.authenticate(&[
+            &plaintext[..HEADER_LEN],
+            &[0; wire::MAC_BYTES],
+            &plaintext[wire::BOX_PREFIX..],
+        ]);
         out[..wire::REKEY].copy_from_slice(plaintext);
-        out[4..36].copy_from_slice(&tag);
+        out[HEADER_LEN..wire::BOX_PREFIX].copy_from_slice(&tag);
         self.crypt(&mut out[..wire::REKEY])?;
         *self = next;
         Ok(wire::REKEY)
@@ -146,26 +158,48 @@ pub enum Record<'a> {
     /// Authenticated source request to destroy the queue.
     Finish,
 }
+
+/// Exclusive backing admitted for any complete TCP record.
+pub(crate) struct RecordStorage<'a>(RecordBacking<'a>);
+
+impl<'a> RecordStorage<'a> {
+    pub(crate) fn check(backing: RecordBacking<'a>) -> Result<Self, Rejected<RecordBacking<'a>>> {
+        if backing.limit() < wire::MAX_RECORD {
+            return Err(Rejected {
+                reason: Error::Capacity,
+                value: backing,
+            });
+        }
+        Ok(Self(backing))
+    }
+
+    pub(crate) fn into_backing(self) -> RecordBacking<'a> {
+        self.0
+    }
+
+    pub(crate) fn trim_erased(&mut self) {
+        self.0.trim_erased();
+    }
+}
+
 /// Caller-buffered record decoder that never decrypts past a record boundary.
 /// This avoids advancing the old CTR context over ciphertext after a rekey.
 /// It holds exclusive backing and erases plaintext on failure or drop.
 pub struct Receiver<'a> {
     direction: Direction,
-    buffer: RecordStorage<'a>,
+    buffer: RecordBacking<'a>,
     filled: usize,
     shape: Option<Shape>,
     verified: bool,
     terminal: bool,
 }
 impl<'a> Receiver<'a> {
-    /// Reserve enough caller storage for a full65535-byte payload plus prefix.
+    /// Reserve enough caller storage for a full 65,535-byte payload plus prefix.
     pub fn new(prk: &Prk, buffer: &'a mut [u8]) -> Result<Self, Error> {
-        if buffer.len() < wire::MAX_RECORD {
-            return Err(Error::Capacity);
-        }
-        Self::with_direction(Direction::new(prk)?, buffer).map_err(|r| r.reason)
+        let buffer = RecordStorage::check(RecordBacking::Borrowed(buffer)).map_err(|r| r.reason)?;
+        Ok(Self::with_storage(Direction::new(prk)?, buffer))
     }
-    /// Continue the exact unique CTR/MAC owner after the initial136-byte
+    /// Continue the unique CTR/MAC owner after the initial 136-byte
     /// confirmation has consumed stream position. No cipher context is cloned.
     /// Capacity rejection returns the original consumed-position Direction.
     #[expect(
@@ -176,35 +210,29 @@ impl<'a> Receiver<'a> {
         direction: Direction,
         buffer: &'a mut [u8],
     ) -> Result<Self, Rejected<Direction>> {
-        Self::with_storage(direction, RecordStorage::Borrowed(buffer))
-    }
-    #[expect(
-        clippy::result_large_err,
-        reason = "The original cipher must survive a backing capacity refusal"
-    )]
-    pub(crate) fn with_storage(
-        direction: Direction,
-        buffer: RecordStorage<'a>,
-    ) -> Result<Self, Rejected<Direction>> {
-        if buffer.limit() < wire::MAX_RECORD {
-            return Err(Rejected {
+        match RecordStorage::check(RecordBacking::Borrowed(buffer)) {
+            Ok(buffer) => Ok(Self::with_storage(direction, buffer)),
+            Err(rejection) => Err(Rejected {
                 value: direction,
-                reason: Error::Capacity,
-            });
+                reason: rejection.reason,
+            }),
         }
-        Ok(Self {
+    }
+
+    pub(crate) fn with_storage(direction: Direction, buffer: RecordStorage<'a>) -> Self {
+        Self {
             direction,
-            buffer,
+            buffer: buffer.into_backing(),
             filled: 0,
             shape: None,
             verified: false,
             terminal: false,
-        })
+        }
     }
     pub(crate) fn into_storage(mut self) -> RecordStorage<'a> {
         self.buffer[..self.filled].zeroize();
         self.filled = 0;
-        core::mem::take(&mut self.buffer)
+        RecordStorage(core::mem::take(&mut self.buffer))
     }
     pub(crate) fn trim_idle_storage(&mut self) {
         if self.filled == 0 {
@@ -230,23 +258,19 @@ impl<'a> Receiver<'a> {
         }
         let mut taken = 0;
         while taken < input.len() {
-            let end = self.shape.map_or(4, Shape::length);
+            let end = self.shape.map_or(HEADER_LEN, Shape::length);
             let n = core::cmp::min(end - self.filled, input.len() - taken);
             if let Err(error) = self.buffer.ensure_len(self.filled + n) {
                 return self.fail(error);
             }
-            self.buffer[self.filled..self.filled + n].copy_from_slice(&input[taken..taken + n]);
-            if let Err(e) = self
-                .direction
-                .crypt(&mut self.buffer[self.filled..self.filled + n])
-            {
-                self.filled += n;
+            let output = &mut self.buffer[self.filled..self.filled + n];
+            self.filled += n;
+            if let Err(e) = self.direction.crypt_into(&input[taken..taken + n], output) {
                 return self.fail(e);
             }
-            self.filled += n;
             taken += n;
-            if self.filled == 4 && self.shape.is_none() {
-                match Shape::decode(&self.buffer[..4]) {
+            if self.filled == HEADER_LEN && self.shape.is_none() {
+                match Shape::decode(&self.buffer[..HEADER_LEN]) {
                     Ok(shape) => self.shape = Some(shape),
                     Err(e) => return self.fail(e),
                 }
@@ -280,26 +304,23 @@ impl<'a> Receiver<'a> {
             let tag = match shape {
                 Shape::Box(_) => Some(
                     self.direction
-                        .authenticate(&[&self.buffer[36..self.filled]]),
+                        .authenticate(&[&self.buffer[wire::BOX_PREFIX..self.filled]]),
                 ),
                 Shape::Rekey | Shape::Finish => Some(self.direction.authenticate(&[
-                    &self.buffer[..4],
-                    &[0; 32],
-                    &self.buffer[36..self.filled],
+                    &self.buffer[..HEADER_LEN],
+                    &[0; wire::MAC_BYTES],
+                    &self.buffer[wire::BOX_PREFIX..self.filled],
                 ])),
                 Shape::Ack => None,
             };
-            if tag.is_some_and(|tag| !bool::from(tag.ct_eq(&self.buffer[4..36]))) {
+            if tag.is_some_and(|tag| {
+                !bool::from(tag.ct_eq(&self.buffer[HEADER_LEN..wire::BOX_PREFIX]))
+            }) {
                 return self.fail(Error::Authentication);
             }
             self.verified = true;
         }
-        Ok(match shape {
-            Shape::Box(_) => Record::Box(&self.buffer[36..self.filled]),
-            Shape::Ack => Record::Ack(&self.buffer[..self.filled]),
-            Shape::Rekey => Record::Rekey(&self.buffer[..self.filled]),
-            Shape::Finish => Record::Finish,
-        })
+        Ok(self.record_view(shape))
     }
     /// Borrow an already authenticated record without repeating its ratchet.
     pub(crate) fn verified_record(&self) -> Result<Record<'_>, Error> {
@@ -309,13 +330,18 @@ impl<'a> Receiver<'a> {
         if !self.verified {
             return Err(Error::NotReady);
         }
-        let shape = self.shape.ok_or(Error::NotReady)?;
-        Ok(match shape {
-            Shape::Box(_) => Record::Box(&self.buffer[36..self.filled]),
+        self.shape
+            .map(|shape| self.record_view(shape))
+            .ok_or(Error::NotReady)
+    }
+
+    fn record_view(&self, shape: Shape) -> Record<'_> {
+        match shape {
+            Shape::Box(_) => Record::Box(&self.buffer[wire::BOX_PREFIX..self.filled]),
             Shape::Ack => Record::Ack(&self.buffer[..self.filled]),
             Shape::Rekey => Record::Rekey(&self.buffer[..self.filled]),
             Shape::Finish => Record::Finish,
-        })
+        }
     }
     /// Length from the authenticated BOX cursor, even after consuming its bytes.
     pub(crate) fn verified_box_len(&self) -> Result<usize, Error> {
@@ -386,15 +412,11 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check owned receive capacity, retained bytes and the same cipher across idle"
-    )]
     fn idle_receive_releases_large_storage_only_after_original_box_settles() -> Result<(), Error> {
         let prk = Prk::from_bytes([42; 32]);
         let mut sender = Direction::new(&prk)?;
-        let mut receiver = Receiver::with_storage(Direction::new(&prk)?, RecordStorage::growable())
-            .map_err(|rejection| rejection.reason)?;
+        let storage = RecordStorage::check(RecordBacking::growable()).map_err(|r| r.reason)?;
+        let mut receiver = Receiver::with_storage(Direction::new(&prk)?, storage);
         let mut payload = alloc::vec![0xa5; wire::MAX_RECORD - wire::BOX_PREFIX];
         payload[..2].copy_from_slice(&u16::MAX.to_be_bytes());
         let mut ciphertext = alloc::vec![0; wire::MAX_RECORD];
@@ -412,10 +434,10 @@ mod tests {
 
         receiver.release()?;
         assert!(
-            matches!(&receiver.buffer, RecordStorage::Owned(bytes) if bytes.capacity() == wire::MAX_RECORD)
+            matches!(&receiver.buffer, RecordBacking::Owned(bytes) if bytes.capacity() == wire::MAX_RECORD)
         );
         receiver.trim_idle_storage();
-        assert!(matches!(&receiver.buffer, RecordStorage::Owned(bytes) if bytes.capacity() == 0));
+        assert!(matches!(&receiver.buffer, RecordBacking::Owned(bytes) if bytes.capacity() == 0));
 
         let payload = [0, 4, 0x12, 0x34];
         let size = sender.seal_box(&payload, &mut ciphertext)?;

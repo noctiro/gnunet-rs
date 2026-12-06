@@ -131,9 +131,8 @@ impl Written {
         self.exposure().is_some_and(Exposure::may_have_exposed)
     }
 }
-/// Concrete original exchange using an explicitly owned standard verified TLS
-/// config. SOAP POST never follows redirects/retries, including307/308. GET also
-/// preserves the previous NAT no-redirect policy and its descriptor base target.
+/// GET or SOAP exchange using an explicit HTTPS trust policy.
+/// Neither method follows redirects or retries the request.
 pub async fn exchange_with_tls(
     resolver: &SharedResolution,
     gate: &mut Gate,
@@ -251,21 +250,18 @@ pub(crate) async fn exchange_observed(
     limits: Limits,
     observe: &mut impl FnMut(&Response),
 ) -> Result<ObservedResponse, Error> {
-    gate.check()?;
     observed_with_tls(
         resolver,
         gate,
         Exchange { url, soap },
         written,
         limits,
-        Tls::new()?,
+        Tls::mozilla(),
         observe,
     )
     .await
 }
-/// Actual GET/SOAP exchange with a fresh owned normal wall-clock TLS config.
-/// The caller may reuse an explicit config through exchange_with_tls; neither
-/// entry installs global providers, client keys, tasks, pools or default DNS.
+/// GET or SOAP exchange using Mozilla trust for HTTPS device URLs.
 pub async fn exchange(
     resolver: &SharedResolution,
     gate: &mut Gate,
@@ -274,6 +270,5 @@ pub async fn exchange(
     written: &Written,
     limits: Limits,
 ) -> Result<Response, Error> {
-    gate.check()?;
-    exchange_with_tls(resolver, gate, url, soap, written, limits, Tls::new()?).await
+    exchange_with_tls(resolver, gate, url, soap, written, limits, Tls::mozilla()).await
 }

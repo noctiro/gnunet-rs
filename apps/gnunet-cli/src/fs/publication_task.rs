@@ -11,6 +11,7 @@ use gnunet::{
         durable::store,
         ipc::EndpointSource,
         namespace::{
+            Publication,
             graph::{Graph, Limits as GraphLimits},
             key::KeyFile,
         },
@@ -19,7 +20,7 @@ use gnunet::{
             self as task, Attempt, Control, Counts, Disposition, GraphProgress, GraphRecorded,
             GraphResult, IndexDisposition, IndexPending, IndexProgress, Limits, Manifest,
             NativeIndexResult, NativeResult, Pending, Phase, Progress, Status, StopReason, Task,
-            plan::Artifact,
+            plan::{Artifact, tree::Source as TreeSource},
         },
     },
     wire::{datastore::Response, fs::Response as FsResponse},
@@ -287,12 +288,17 @@ fn artifact(value: &Artifact) -> Result<Value, Box<dyn Error>> {
                 "indexed_sources_required_for_resume_and_serving":!tree.sources.is_empty()})
         }
         Artifact::Keywords {
-            query_uri,
+            keywords,
             target_uri,
             metadata,
-        } => json!({"kind":"keywords",
-            "query_uri":std::str::from_utf8(query_uri).ok(),"query_uri_bytes":query_uri,
-            "target_uri":std::str::from_utf8(target_uri).ok(),"target_uri_bytes":target_uri,"selected_metadata_wire_hex":metadata.as_deref().map(hex)}),
+        } => {
+            let query_uri = keywords.uri_bytes()?;
+            json!({"kind":"keywords",
+                "keywords":super::keyword_rows(keywords.iter()),
+                "query_uri":query_uri.as_deref().and_then(|bytes|std::str::from_utf8(bytes).ok()),
+                "query_uri_bytes":query_uri,
+                "target_uri":std::str::from_utf8(target_uri).ok(),"target_uri_bytes":target_uri,"selected_metadata_wire_hex":metadata.as_deref().map(hex)})
+        }
         Artifact::Namespace {
             public,
             identifier,
@@ -301,7 +307,7 @@ fn artifact(value: &Artifact) -> Result<Value, Box<dyn Error>> {
             metadata,
         } => {
             let uri = uri_bytes(Uri::Namespace(Namespace::new(
-                gnunet::crypto::EddsaPublicKey::from_bytes(*public),
+                gnunet_crypto::EddsaPublicKey::from_bytes(*public),
                 identifier,
             )?))?;
             json!({"kind":"namespace","public_key_hex":hex(public),"identifier_hex":hex(identifier),"update_hex":hex(update),
@@ -482,49 +488,34 @@ pub(super) fn create_indexed_file(
     .map_err(|error| failed(out, error, None))?;
     prepared(task, out)
 }
+pub(super) enum TreeMode {
+    Full,
+    Indexed,
+}
 pub(super) fn create_tree(
     args: &[impl AsRef<OsStr>],
     out: &mut super::Output<'_, impl Write>,
-) -> Result<(), Box<dyn Error>> {
-    prepare_tree(args, out, false)
-}
-pub(super) fn create_indexed_tree(
-    args: &[impl AsRef<OsStr>],
-    out: &mut super::Output<'_, impl Write>,
-) -> Result<(), Box<dyn Error>> {
-    prepare_tree(args, out, true)
-}
-fn prepare_tree(
-    args: &[impl AsRef<OsStr>],
-    out: &mut super::Output<'_, impl Write>,
-    indexed: bool,
+    mode: TreeMode,
 ) -> Result<(), Box<dyn Error>> {
     let parsed = super::publish::settings::content_arguments(args)?;
     let args = parsed.positional;
     let named_root = Path::new(args[1]);
     let input = gnunet::fs_host::input_tree::InputDir::open(named_root)?;
-    let mut buffers = Buffers::new();
-    let blocks = preparation_blocks(parsed.publication)?;
-    let task = if indexed {
-        Task::create_indexed_tree(
-            Path::new(args[0]),
-            &input,
+    let source = match mode {
+        TreeMode::Full => TreeSource::Full(&input),
+        TreeMode::Indexed => TreeSource::Indexed {
+            input: &input,
             named_root,
-            &mut buffers,
-            blocks,
-            Limits::default(),
-            |_| gnunet::fs_host::Control::Continue,
-        )
-    } else {
-        Task::create_tree(
-            Path::new(args[0]),
-            &input,
-            &mut buffers,
-            blocks,
-            Limits::default(),
-            |_| gnunet::fs_host::Control::Continue,
-        )
-    }
+        },
+    };
+    let task = Task::create_tree(
+        Path::new(args[0]),
+        source,
+        &mut Buffers::new(),
+        preparation_blocks(parsed.publication)?,
+        Limits::default(),
+        |_| gnunet::fs_host::Control::Continue,
+    )
     .map_err(|error| failed(out, error, None))?;
     prepared(task, out)
 }
@@ -568,10 +559,12 @@ pub(super) fn create_namespace(
     let task = Task::create_namespace(
         Path::new(args[0]),
         &key,
-        crate::argument::wire_bytes(args[2])?,
-        crate::argument::wire_bytes(args[3])?,
-        target,
-        metadata.as_ref(),
+        Publication {
+            identifier: crate::argument::wire_bytes(args[2])?,
+            update: crate::argument::wire_bytes(args[3])?,
+            uri: target,
+            metadata: metadata.as_ref(),
+        },
         preparation_blocks(parsed.publication)?,
         Limits::default(),
     )
@@ -603,10 +596,12 @@ pub(super) fn create_managed_namespace(
         Path::new(args[0]),
         &key,
         &mut graph,
-        crate::argument::wire_bytes(args[3])?,
-        update,
-        target,
-        metadata.as_ref(),
+        Publication {
+            identifier: crate::argument::wire_bytes(args[3])?,
+            update,
+            uri: target,
+            metadata: metadata.as_ref(),
+        },
         preparation_blocks(parsed.publication)?,
         Limits::default(),
     )

@@ -1,15 +1,12 @@
 //! Signed service ingress through caller-owned frame storage.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert public fixed-history admission, retention and reclamation outcomes"
-)]
 
 use gnunet_identity::SecretKey;
 use gnunet_messenger_core::{
-    CommittedArchive, Core, Error, HistoryMaintenanceCell, HistoryNodeCell, HistorySlotCell,
-    Instance, Limits, Mode, OriginalLayout, OriginalPool, OriginalPoolInstance, OriginalSigner,
-    OriginalSlot, ReceiveMeta, RoomHistoryStorage, SensitiveBuffer, SourceRole, carrier,
+    CommittedArchive, Core, Error, FixedHistoryBuffers, HistoryMaintenanceCell, HistoryNodeCell,
+    HistorySlotCell, Instance, Limits, Mode, OriginalLayout, OriginalPool, OriginalPoolInstance,
+    OriginalSigner, OriginalSlot, ReceiveMeta, RoomHistoryStorage, SensitiveBuffer, SourceRole,
+    carrier,
     crypto::signature::{SigningHeader, message_hash},
     wire::{
         KeyType, SensitiveBytes, body::Body, envelope, message::Message, padding, profile::Profile,
@@ -186,9 +183,7 @@ fn fixed_history_reuses_room_storage_after_forgetting_queued_input() -> Result<(
             &mut instance,
             limits,
             PROFILE,
-            pool,
-            &mut workspace,
-            arena.storage(),
+            FixedHistoryBuffers::new(pool, &mut workspace, arena.storage()),
         )?;
         let initial_bytes = core.charged_bytes();
         let room = core.room([1; 64], None)?;
@@ -241,9 +236,7 @@ fn fixed_history_reuses_room_storage_after_forgetting_queued_input() -> Result<(
         &mut instance,
         limits,
         PROFILE,
-        pool,
-        &mut workspace,
-        arena.storage(),
+        FixedHistoryBuffers::new(pool, &mut workspace, arena.storage()),
     )?;
     let room = core.room([2; 64], None)?;
     assert!(matches!(
@@ -321,13 +314,11 @@ fn fixed_history_recovery_keeps_sparse_room_partitions_independent() -> Result<(
     let mut instance = Instance::new();
     let (mut restored, generation, historical_peer) = Core::recover_archive_with_fixed_history(
         &mut instance,
+        &TestArchive(&image),
         limits,
         PROFILE,
-        pool,
-        &mut workspace,
-        arena.storage(),
-        &TestArchive(&image),
         MAX_ARCHIVE,
+        FixedHistoryBuffers::new(pool, &mut workspace, arena.storage()),
     )?
     .into_parts();
     assert_eq!((generation, historical_peer), (7, Some(local_peer)));

@@ -79,25 +79,32 @@ pub fn datagram_size_error(error: &io::Error) -> bool {
     let size_error = windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
     error.raw_os_error() == Some(size_error)
 }
-/// A genuine unavailable socket family/protocol/option, permitting another family.
-pub fn socket_family_unavailable(error: &io::Error) -> bool {
+/// The native address family or protocol is unavailable for socket creation.
+pub fn socket_creation_family_unavailable(error: &io::Error) -> bool {
     #[cfg(unix)]
     {
         matches!(
             error.raw_os_error(),
-            Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENOPROTOOPT)
+            Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
         )
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Networking::WinSock::{
-            WSAEAFNOSUPPORT, WSAENOPROTOOPT, WSAEPROTONOSUPPORT,
-        };
+        use windows_sys::Win32::Networking::WinSock::{WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT};
         matches!(
             error.raw_os_error(),
-            Some(WSAEAFNOSUPPORT | WSAEPROTONOSUPPORT | WSAENOPROTOOPT)
+            Some(WSAEAFNOSUPPORT | WSAEPROTONOSUPPORT)
         )
     }
+}
+
+/// A native family, protocol or option is unavailable for a capability probe.
+pub fn socket_family_unavailable(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let unavailable_option = libc::ENOPROTOOPT;
+    #[cfg(windows)]
+    let unavailable_option = windows_sys::Win32::Networking::WinSock::WSAENOPROTOOPT;
+    error.raw_os_error() == Some(unavailable_option) || socket_creation_family_unavailable(error)
 }
 /// Configure this borrowed UDP socket so ICMP port-unreachable messages do not
 /// turn unrelated receives into Winsock connection-reset errors. No owner or

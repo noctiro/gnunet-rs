@@ -1,27 +1,34 @@
 //! Explicit original client/Resolver ownership, finite stdio and signal waits.
-use super::{Failure, Failures, Mode, Reporter, Settings, diagnostic};
+use super::{Action, Failure, Failures, PilsAction, Reporter, Settings, diagnostic};
 use crate::lifecycle::{Cleanup, Resolver};
-use crate::stdio::Io;
+use crate::stdio::Output;
 use gnunet_client_host::EndpointSource;
-use gnunet_hello::Limits as HelloLimits;
+#[cfg(feature = "hello")]
 use gnunet_peerstore_client_host as ps;
+use gnunet_pils::HelloLimits;
 use gnunet_pils_host::client as pils;
-use gnunet_program_host::logging::base32;
-use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_service_runtime::clock::{Bounds, RuntimeClock};
 use gnunet_service_startup::StopSignals as Signals;
 use std::{
     future::{Future, poll_fn},
     io,
     sync::Arc,
     task::Poll,
-    time::Duration,
 };
 use tokio::time::Instant;
+#[cfg(feature = "hello")]
 use zeroize::Zeroizing;
+#[cfg(feature = "hello")]
 mod hello;
+mod identity;
+#[cfg(test)]
+mod tests;
+#[cfg(feature = "hello")]
 const MESSAGE_BYTES: usize = 65535;
 const ADDRESS_BYTES: usize = 65423;
 const URL_BYTES: usize = 3 * 65535 + 256;
+#[cfg(feature = "hello")]
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 enum Wake<T> {
     Provider(T),
     Resolver,
@@ -32,15 +39,13 @@ async fn choose<P: Future>(
     provider: P,
     resolver: &mut Resolver,
     mut signals: Option<&mut Signals>,
-    until: Instant,
+    until: Option<Instant>,
     resolver_first: bool,
 ) -> Result<Wake<P::Output>, Failure> {
     let mut provider = std::pin::pin!(provider);
     let reports = resolver.reports.clone();
-    let mut resolving = std::pin::pin!(resolver.driver.drive_waiting(Some(until), |event| {
-        let _actual = event;
-    }));
-    let mut alarm = std::pin::pin!(tokio::time::sleep_until(until));
+    let mut resolving = std::pin::pin!(resolver.driver.drive_waiting(until, |_| {}));
+    let mut alarm = std::pin::pin!(until.map(tokio::time::sleep_until));
     poll_fn(|cx| {
         reports.register(cx);
         if reports.failed() {
@@ -51,7 +56,11 @@ async fn choose<P: Future>(
         {
             return Poll::Ready(signal.map(|()| Wake::Signal).map_err(Into::into));
         }
-        if alarm.as_mut().poll(cx).is_ready() {
+        if alarm
+            .as_mut()
+            .as_pin_mut()
+            .is_some_and(|alarm| alarm.poll(cx).is_ready())
+        {
             return Poll::Ready(Ok(Wake::Deadline));
         }
         for i in 0..2 {
@@ -70,6 +79,7 @@ async fn choose<P: Future>(
     })
     .await
 }
+#[cfg(feature = "hello")]
 fn buffer(size: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
     let mut b = Vec::new();
     b.try_reserve_exact(size)?;
@@ -77,21 +87,21 @@ fn buffer(size: usize) -> Result<Zeroizing<Vec<u8>>, Failure> {
     Ok(Zeroizing::new(b))
 }
 async fn output(
-    io: &mut Io,
+    io: &mut Output,
     bytes: &[u8],
     resolver: &mut Resolver,
     signals: &mut Signals,
-    until: Instant,
+    until: Option<Instant>,
 ) -> Result<(), Failure> {
     let mut at = 0;
     let mut first = false;
     loop {
         let flushing = at == bytes.len();
-        let operation = poll_fn(|cx| {
+        let operation = poll_fn(|_| {
             if flushing {
                 Poll::Ready(io.flush().map(|()| 0))
             } else {
-                io.write(cx, &bytes[at..bytes.len().min(at + 4096)])
+                Poll::Ready(io.write(&bytes[at..bytes.len().min(at + 4096)]))
             }
         });
         match choose(operation, resolver, Some(signals), until, first).await? {
@@ -107,7 +117,7 @@ async fn output(
                         .filter(|at| *at <= bytes.len())
                         .ok_or("invalid public output byte count")?;
                 }
-                if Instant::now() >= until || resolver.reports.failed() {
+                if until.is_some_and(|at| Instant::now() >= at) || resolver.reports.failed() {
                     return Err(format!("public output guard failed after {at}/{} stdio-accepted bytes; flush-completed={flushing}", bytes.len()).into());
                 }
                 if flushing {
@@ -135,12 +145,14 @@ async fn output(
     }
 }
 
+#[cfg(feature = "hello")]
 async fn input(
     resolver: &mut Resolver,
     signals: &mut Signals,
-    until: Instant,
+    until: Option<Instant>,
 ) -> Result<Zeroizing<Vec<u8>>, Failure> {
-    let mut io = Io::input();
+    use std::io::Read as _;
+    let mut io = std::io::stdin();
     let mut bytes = buffer(4096)?;
     let mut at = 0;
     let mut first = false;
@@ -161,7 +173,7 @@ async fn input(
             bytes.resize(length, 0);
         }
         match choose(
-            poll_fn(|cx| io.read(cx, &mut bytes[at..end])),
+            poll_fn(|_| Poll::Ready(io.read(&mut bytes[at..end]))),
             resolver,
             Some(signals),
             until,
@@ -170,7 +182,7 @@ async fn input(
         .await?
         {
             Wake::Provider(Ok(0)) => {
-                if Instant::now() >= until || resolver.reports.failed() {
+                if until.is_some_and(|at| Instant::now() >= at) || resolver.reports.failed() {
                     return Err(format!("public input guard failed after {at} stdio bytes").into());
                 }
                 bytes.truncate(at);
@@ -181,7 +193,7 @@ async fn input(
                 if at > limit {
                     return Err("public HELLO input exceeds its binary/URL bound".into());
                 }
-                if Instant::now() >= until || resolver.reports.failed() {
+                if until.is_some_and(|at| Instant::now() >= at) || resolver.reports.failed() {
                     return Err(format!("public input guard failed after {at} stdio bytes").into());
                 }
             }
@@ -201,12 +213,6 @@ fn hello_limits() -> HelloLimits {
         maximum_address_bytes: ADDRESS_BYTES,
         maximum_addresses: 1024,
     }
-}
-fn peer_text(peer: &[u8; 32]) -> Result<Vec<u8>, Failure> {
-    let mut text = base32(peer);
-    text.try_reserve_exact(1)?;
-    text.push(b'\n');
-    Ok(text)
 }
 fn print_pils(reports: &Reporter, progress: &pils::Progress<'_, 2>) {
     match progress {
@@ -256,6 +262,7 @@ fn print_pils(reports: &Reporter, progress: &pils::Progress<'_, 2>) {
         pils::Progress::Inbound(_) | pils::Progress::WaitDeadline | pils::Progress::Closed => {}
     }
 }
+#[cfg(feature = "hello")]
 fn print_ps(reports: &Reporter, progress: &ps::Progress<'_>) {
     match progress {
         ps::Progress::Connected(epoch) => diagnostic(
@@ -322,43 +329,69 @@ fn print_ps(reports: &Reporter, progress: &ps::Progress<'_>) {
         ps::Progress::Record(_) | ps::Progress::WaitDeadline | ps::Progress::Closed => {}
     }
 }
-struct Owners<'id> {
-    pils: Option<pils::Client<'id, 2>>,
-    peerstore: Option<ps::Client<'id>>,
-    resolver: Resolver,
-    closed: bool,
-    cleanup: Cleanup,
+trait Retire {
+    fn retire(&mut self, reports: &Reporter) -> Result<(), Failure>;
 }
-impl Owners<'_> {
+impl Retire for pils::Client<'_, 2> {
+    fn retire(&mut self, reports: &Reporter) -> Result<(), Failure> {
+        let retired = self.close();
+        diagnostic(
+            reports,
+            format_args!(
+                "closed PILS, retired operations={}",
+                retired.iter().flatten().count()
+            ),
+        );
+        Ok(())
+    }
+}
+#[cfg(feature = "hello")]
+impl Retire for ps::Client<'_> {
+    fn retire(&mut self, reports: &Reporter) -> Result<(), Failure> {
+        if let Some(event) = self.close()? {
+            print_ps(reports, &event);
+        }
+        Ok(())
+    }
+}
+
+struct Owners<C: Retire> {
+    client: C,
+    resolver: Resolver,
+    cleanup: Cleanup,
+    closed: bool,
+}
+impl<C: Retire> Owners<C> {
+    fn new(client: C, resolver: Resolver, cleanup: Cleanup) -> Self {
+        Self {
+            client,
+            resolver,
+            cleanup,
+            closed: false,
+        }
+    }
+
     fn close(&mut self) -> (Option<Failure>, Option<Failure>) {
-        if self.closed {
+        if std::mem::replace(&mut self.closed, true) {
             return (None, None);
         }
-        self.closed = true;
-        let reports = &self.resolver.reports;
-        if let Some(pils) = self.pils.as_mut() {
-            let retired = pils.close();
-            diagnostic(
-                reports,
-                format_args!(
-                    "actual PILS physical close, original retired operations={}",
-                    retired.iter().flatten().count()
-                ),
-            );
-        }
-        let client = match self.peerstore.as_mut().map(ps::Client::close) {
-            Some(Ok(Some(event))) => {
-                print_ps(reports, &event);
-                None
-            }
-            Some(Err(e)) => Some(Box::new(e) as Failure),
-            _ => None,
-        };
+        let client = self.client.retire(&self.resolver.reports).err();
         let resolver = self.resolver.close().err().map(|e| Box::new(e) as Failure);
         (client, resolver)
     }
+
+    fn finish(mut self, result: Result<(), Failure>) -> Result<(), Failure> {
+        let (client, resolver) = self.close();
+        Failures {
+            task: result.err(),
+            client,
+            resolver,
+            ..Default::default()
+        }
+        .finish()
+    }
 }
-impl Drop for Owners<'_> {
+impl<C: Retire> Drop for Owners<C> {
     fn drop(&mut self) {
         let (client, resolver) = self.close();
         if let Some(error) = client {
@@ -369,6 +402,7 @@ impl Drop for Owners<'_> {
         }
     }
 }
+
 pub(super) async fn run(
     source: EndpointSource,
     resolver: Resolver,
@@ -377,93 +411,87 @@ pub(super) async fn run(
     mut signals: Signals,
     cleanup: Cleanup,
 ) -> Result<(), Failure> {
-    let mut pi = pils_instance();
-    let mut ps = ps::Instance::new();
-    // Clients retire first; canceled output retains its unconfirmed flush fact.
-    let mut stdout = Io::output(cleanup.clone());
-    let mut owners = Owners {
-        pils: None,
-        peerstore: None,
-        resolver,
-        closed: false,
-        cleanup,
-    };
-    let result = async {
-        let until = Instant::now() + settings.duration;
-        match settings.mode {
-            Mode::Export | Mode::Identity => {
-                owners.pils = Some(pils::Client::new(
-                    &mut pi,
-                    source,
-                    settings.profile,
-                    pils::Limits {
-                        pending_operations: 2,
-                        frame_bytes: 65535,
-                        io_slice_bytes: settings.slice,
+    let mut stdout = Output::new(cleanup.clone());
+    let bounds = settings
+        .duration
+        .map(|duration| Bounds::after(clock.as_ref(), duration))
+        .transpose()?;
+    let until = bounds.map(Bounds::hard);
+    match settings.action {
+        Action::Pils(action) => {
+            let mut instance = gnunet_pils::client::Instance::new();
+            let client = pils::Client::new(
+                &mut instance,
+                source,
+                settings.profile,
+                pils::Limits {
+                    pending_operations: 2,
+                    frame_bytes: 65535,
+                    io_slice_bytes: settings.slice,
+                },
+                hello_limits(),
+            )?;
+            let mut owners = Owners::new(client, resolver, cleanup);
+            let result = match action {
+                PilsAction::Identity { once } => {
+                    identity::observe(&mut owners, &mut signals, &mut stdout, once, until).await
+                }
+                #[cfg(feature = "hello")]
+                PilsAction::Export { binary, expiry } => {
+                    hello::export(
+                        &mut owners,
+                        &mut signals,
+                        &mut stdout,
+                        &clock,
+                        binary,
+                        expiry,
+                        until,
+                    )
+                    .await
+                }
+            };
+            owners.finish(result)
+        }
+        #[cfg(feature = "hello")]
+        Action::Import | Action::Dump => {
+            let mut instance = ps::Instance::new();
+            let client = ps::Client::new(
+                &mut instance,
+                source,
+                ps::Limits {
+                    operations: 4,
+                    source_bytes: 256 * 1024,
+                    output: gnunet_service_runtime::framing::Budget {
+                        frames: 4,
+                        bytes: 256 * 1024,
                     },
-                    hello_limits(),
-                )?);
-                hello::observe_pils(
+                    io_slice_bytes: settings.slice,
+                    ..Default::default()
+                },
+            )?;
+            let mut owners = Owners::new(client, resolver, cleanup);
+            let result = if settings.action == Action::Import {
+                hello::import(
                     &mut owners,
                     &mut signals,
                     &mut stdout,
                     &clock,
                     &settings,
-                    until,
+                    bounds,
                 )
                 .await
-            }
-            Mode::Import | Mode::Dump => {
-                owners.peerstore = Some(ps::Client::new(
-                    &mut ps,
-                    source,
-                    ps::Limits {
-                        operations: 4,
-                        source_bytes: 256 * 1024,
-                        output: gnunet_service_runtime::framing::Budget {
-                            frames: 4,
-                            bytes: 256 * 1024,
-                        },
-                        io_slice_bytes: settings.slice,
-                        ..Default::default()
-                    },
-                )?);
-                if settings.mode == Mode::Import {
-                    hello::import(
-                        &mut owners,
-                        &mut signals,
-                        &mut stdout,
-                        &clock,
-                        &settings,
-                        until,
-                    )
-                    .await
-                } else {
-                    hello::dump(
-                        &mut owners,
-                        &mut signals,
-                        &mut stdout,
-                        &clock,
-                        &settings,
-                        until,
-                    )
-                    .await
-                }
-            }
+            } else {
+                hello::dump(
+                    &mut owners,
+                    &mut signals,
+                    &mut stdout,
+                    &clock,
+                    &settings,
+                    bounds,
+                )
+                .await
+            };
+            owners.finish(result)
         }
     }
-    .await;
-    let (client, resolver) = owners.close();
-    drop(owners);
-    drop(stdout);
-    Failures {
-        task: result.err(),
-        client,
-        resolver,
-        ..Default::default()
-    }
-    .finish()
-}
-fn pils_instance() -> gnunet_pils::client::Instance {
-    gnunet_pils::client::Instance::new()
 }

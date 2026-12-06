@@ -1,10 +1,6 @@
 //! Public integer ownership model only. No sockets/files/processes/keys/crypto.
 use super::*;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "This pure integer ownership model reports assertions through the test harness while propagating state errors."
-)]
 fn original_probe_release_path_and_replacement_scope() -> Result<(), Error> {
     let domain = Instance::new();
     let mut slots = [PortSlot::empty(), PortSlot::empty()];

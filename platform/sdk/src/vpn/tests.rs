@@ -1,5 +1,13 @@
-use super::protection::gnunet_node_start_with_protected_vpn;
-use super::*;
+use super::{
+    GnSocketProtection, GnVpn, GnVpnCommand, GnVpnOptions, GnVpnToken,
+    ffi::{
+        gnunet_node_start_with_vpn, gnunet_vpn_destroy, gnunet_vpn_next, gnunet_vpn_receive,
+        gnunet_vpn_route_complete,
+    },
+    protection::gnunet_node_start_with_protected_vpn,
+};
+use crate::{GnBytes, GnNode, GnNodeOptions, INVALID, OK};
+use gnunet_vpn::Address;
 use gnunet_wire::official::{
     RelativeTime,
     dht::ipc as dht,
@@ -8,16 +16,18 @@ use gnunet_wire::official::{
 use std::{
     ffi::c_void,
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt},
         net::UnixStream,
     },
     path::{Path, PathBuf},
+    ptr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 struct Scratch(PathBuf);
@@ -170,12 +180,16 @@ fn run_embedded_worker(probe: Option<&Arc<Probe>>) -> Result<(), Box<dyn std::er
         config_file: bytes(config),
         tcp_bind: probe.map_or_else(GnBytes::default, |_| bytes("127.0.0.1:0")),
         udp4_bind: probe.map_or_else(GnBytes::default, |_| bytes("127.0.0.1:0")),
+        peer_mode: if probe.is_some() {
+            crate::config::PEERS_LISTENING
+        } else {
+            crate::config::PEERS_OUTBOUND_TCP
+        },
         startup_timeout_ms: 6000,
         drain_timeout_ms: 1000,
         ..GnNodeOptions::default()
     };
     let vpn_options = GnVpnOptions {
-        peer_mode: if probe.is_some() { 1 } else { 2 },
         packet_source: 1,
         maximum_packet: 1500,
         ingress_packets: 2,
@@ -216,7 +230,9 @@ fn run_embedded_worker(probe: Option<&Arc<Probe>>) -> Result<(), Box<dyn std::er
         let install = command.token;
         let mut snapshot = crate::GnNodeSnapshot::default();
         check(crate::gnunet_node_snapshot(handles.node, &mut snapshot))?;
-        if snapshot.has_ready != 0 {
+        if snapshot.has_ready != 0
+            || crate::gnunet_node_listeners(handles.node, ptr::null_mut(), 0) != crate::INVALID
+        {
             return Err("node reported readiness before the original route receipt".into());
         }
         let wrong = GnVpnToken {
@@ -249,20 +265,27 @@ fn run_embedded_worker(probe: Option<&Arc<Probe>>) -> Result<(), Box<dyn std::er
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        use crate::readiness::Transport;
+        let listeners = crate::tests::listener_inventory(&*handles.node, snapshot.listener_count)?;
+        let expected = [
+            Transport::Tcp,
+            Transport::Udp,
+            Transport::Quic,
+            Transport::Http3,
+        ];
+        if (probe.is_none() && !listeners.is_empty())
+            || (probe.is_some()
+                && (listeners.len() != expected.len()
+                    || listeners.iter().zip(expected).any(|(listener, transport)| {
+                        listener.family != 4
+                            || listener.port == 0
+                            || listener.transport != transport as u8
+                    })))
+        {
+            return Err("protected worker exposed the wrong set of communicator ports".into());
+        }
         if probe.is_some() {
-            if [
-                snapshot.tcp_port,
-                snapshot.udp4_port,
-                snapshot.quic_port,
-                snapshot.http3_port,
-            ]
-            .contains(&0)
-            {
-                return Err("protected listening worker missed a configured communicator".into());
-            }
             check_regex_exit_lookup(&root.0, &*handles.vpn, snapshot.peer)?;
-        } else if snapshot.tcp_port != 0 || snapshot.udp4_port != 0 || snapshot.udp6_port != 0 {
-            return Err("outbound TCP mode exposed a network listener".into());
         }
         check(crate::gnunet_node_stop(handles.node))?;
         check(gnunet_vpn_next(
@@ -358,10 +381,10 @@ fn check_regex_exit_lookup(
         .address
         .ok_or("VPN did not allocate a redirect address")?;
     let mut packet = [0; 128];
-    let size = gnunet_vpn::packet::build(
+    let size = gnunet_wire::ip::build(
         Address::V4([198, 51, 100, 7]),
         lease,
-        gnunet_vpn::packet::UDP,
+        gnunet_wire::ip::UDP,
         &[0x1f, 0x90, 0x01, 0xbb, 0, 0, 0, 0, 42],
         &mut packet,
     )?;

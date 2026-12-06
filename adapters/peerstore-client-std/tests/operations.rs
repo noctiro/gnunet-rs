@@ -4,12 +4,14 @@ use gnunet_peerstore_client_host::{
     Cancel, Client, EndpointSource, Error, Filter, Instance, Limits, LossCause, Outcome, Progress,
     Reason, Submission,
     clock::{AbsoluteTime, ClockSample, ClockSubscription, RuntimeClock, SystemClock},
+    hello::{AddOutcome, AddProgress, HelloAdd, Options as HelloOptions},
 };
 use gnunet_types::Error as ProtocolError;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error>;
 const FILTER: Filter<'static> = Filter {
@@ -17,16 +19,26 @@ const FILTER: Filter<'static> = Filter {
     subsystem: Some(b"peerstore"),
     key: None,
 };
+const HELLO: &[u8] = include_bytes!("../../../crates/gnunet-hello/tests/fixtures/normal.message");
+fn hello_options(now: AbsoluteTime) -> HelloOptions {
+    HelloOptions {
+        profile: gnunet_hello::SignatureProfile::Gnunet029,
+        hello: gnunet_hello::Limits {
+            maximum_addresses: 16,
+            maximum_input_bytes: HELLO.len(),
+            maximum_address_bytes: HELLO.len(),
+        },
+        now,
+        bounds: None,
+        grace: Duration::from_secs(1),
+    }
+}
 
 fn source(clock: Arc<dyn RuntimeClock>) -> EndpointSource {
     EndpointSource::unix_with_clock("unused.sock".into(), clock)
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Asserts public operation identity, capacity, and preserved completion order"
-)]
 fn retired_and_foreign_tokens_cannot_control_a_reused_slot() -> Result<(), Failure> {
     let clock = Arc::new(SystemClock);
     let expires = clock.sample()?.now.as_micros() + 5_000_000;
@@ -114,14 +126,12 @@ impl RuntimeClock for ManualClock {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert exact operation identities and deadlines after index eviction"
-)]
 fn earliest_expired_request_is_settled_before_earlier_admissions() -> Result<(), Failure> {
     let clock = Arc::new(ManualClock(AtomicU64::new(10)));
     let mut instance = Instance::new();
     let mut client = Client::new(&mut instance, source(clock.clone()), Limits::default())?;
+    let unbounded = client.iterate(FILTER, None)?;
+    assert_eq!(client.next_deadline(), None);
     let later = client.iterate(FILTER, 30)?;
     let earlier = client.iterate(FILTER, 20)?;
     assert_eq!(client.next_deadline(), Some(20));
@@ -146,9 +156,43 @@ fn earliest_expired_request_is_settled_before_earlier_admissions() -> Result<(),
                 ));
                 assert_eq!(client.next_deadline(), next);
             }
+            assert!(client.live(unbounded));
+            assert_eq!(client.cancel(unbounded)?, Cancel::Unsent);
+            assert!(matches!(client.next_event(), Some(Progress::Completed { operation, .. }) if operation == unbounded));
             assert!(client.is_idle());
             Ok(())
         })
+}
+
+#[test]
+fn never_expiring_c_hello_without_caller_deadline_remains_cancellable() -> Result<(), Failure> {
+    let clock = Arc::new(ManualClock(AtomicU64::new(10)));
+    let mut instance = Instance::new();
+    let mut client = Client::new(&mut instance, source(clock.clone()), Limits::default())?;
+    let mut scratch = [0; HELLO.len()];
+    let mut add = HelloAdd::start(
+        &mut client,
+        HELLO,
+        &mut scratch,
+        hello_options(clock.sample()?.now),
+    )?;
+    assert_eq!(add.retirement_deadline(), None);
+    clock.0.store(9_000_000_000, Ordering::Relaxed);
+    assert_eq!(add.cancel()?, Some(Cancel::Unsent));
+    let until = add
+        .retirement_deadline()
+        .ok_or("missing cancellation bound")?;
+    assert_eq!(add.cancel()?, Some(Cancel::Unsent));
+    assert_eq!(add.retirement_deadline(), Some(until));
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        assert!(matches!(add.drive(None).await?, AddProgress::Native(Progress::Completed { .. })));
+        assert!(matches!(add.drive(None).await?, AddProgress::Finished(ref done) if matches!(done.outcome,
+            AddOutcome::Interrupted { reason: Some(ProtocolError::Cancelled), actual: Outcome::Local { reason: Reason::Cancelled, submission: Submission::Unsent }})));
+        Ok::<_, Failure>(())
+    })?;
+    drop(add);
+    assert!(client.is_idle());
+    Ok(())
 }
 
 #[derive(Default)]
@@ -168,10 +212,30 @@ impl RuntimeClock for FaultClock {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Asserts delivery of every original completion before the deferred clock fault"
-)]
+fn cancelling_after_hello_source_loss_preserves_original_result() -> Result<(), Failure> {
+    let clock = Arc::new(FaultClock::default());
+    let mut instance = Instance::new();
+    let mut client = Client::new(&mut instance, source(clock.clone()), Limits::default())?;
+    let mut scratch = [0; HELLO.len()];
+    let mut add = HelloAdd::start(
+        &mut client,
+        HELLO,
+        &mut scratch,
+        hello_options(clock.sample()?.now),
+    )?;
+    let scan = add.scan();
+    clock.0.store(true, Ordering::Relaxed);
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+        assert!(matches!(add.drive(None).await?, AddProgress::Native(Progress::Lost { .. })));
+        assert_eq!(add.cancel()?, None);
+        assert!(matches!(add.drive(None).await?, AddProgress::Native(Progress::Completed { operation, .. }) if operation == scan));
+        assert!(matches!(add.drive(None).await?, AddProgress::Finished(ref done) if matches!(done.outcome,
+            AddOutcome::Interrupted { reason: None, actual: Outcome::Local { reason: Reason::Lost, submission: Submission::Unsent }})));
+        Ok::<_, Failure>(())
+    })
+}
+
+#[test]
 fn admission_clock_fault_retains_loss_with_or_without_live_rows() -> Result<(), Failure> {
     for count in [0, 3] {
         let clock = Arc::new(FaultClock::default());

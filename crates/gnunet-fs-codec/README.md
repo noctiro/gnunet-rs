@@ -21,8 +21,3 @@ Both providers treat output as scratch on failure. They never receive or write
 outside the caller-supplied slice, but its written prefix is not a validated
 artifact after an error. The metadata core applies its separate wipe/validation
 and final-output atomicity policies.
-
-The tests distinguish default-feature inflation of independent stored/fixed
-fixtures from allocation-enabled compression roundtrips and reset/retry
-checks. Those Rust tests are not official C interoperability receipts, physical
-MCU memory measurements or a complete FS/Node acceptance claim.

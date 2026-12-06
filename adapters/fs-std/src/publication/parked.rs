@@ -1,4 +1,4 @@
-use super::{Failure, Manifest, PersistedTask, Task, codec, empty_failure, model};
+use super::{Failure, PersistedTask, Task, codec, empty_failure, model};
 use crate::durable::store::{RecordView, Store};
 
 /// An original publication journal kept exclusively locked without its
@@ -33,6 +33,21 @@ impl ParkedTask {
         self.store.task_id()
     }
 
+    #[cfg(feature = "auto-share")]
+    pub(crate) fn manifest_binding(&self) -> Option<crate::durable::store::ManifestBinding> {
+        self.store.manifest_binding()
+    }
+
+    #[cfg(feature = "auto-share")]
+    pub(crate) const fn wal_capacity(&self) -> u64 {
+        self.store.wal_capacity()
+    }
+
+    #[cfg(feature = "auto-share")]
+    pub(crate) fn directory_sync(&self) -> Option<gnunet_native::DirectorySync> {
+        self.store.directory_sync()
+    }
+
     /// Reload the original checked records through the retained descriptors.
     /// No pathname reopen, tail recovery, payload read or native request occurs.
     /// On failure the store and lock are released.
@@ -47,8 +62,9 @@ impl PersistedTask {
         activate(self.store)
     }
 
-    pub(super) fn park(self) -> (ParkedTask, Manifest) {
-        (ParkedTask::new(self.store), self.manifest.into_inner())
+    #[cfg(feature = "extraction")]
+    pub(super) fn park(self) -> ParkedTask {
+        ParkedTask::new(self.store)
     }
 }
 

@@ -1,13 +1,17 @@
 //! Native Windows identity, listener and parent-readiness startup composition.
 use super::{Failure, foreground, reporting, retain_cleanup, retain_diagnostic, settings};
+use gnunet_config::ProjectData;
 use gnunet_program_host::{logging::Logger, service as lifecycle, shared_clock::SharedClock};
 use gnunet_service_runtime::{Activation, BoundListeners};
-use gnunet_service_startup::{ParentControl, ReadyStatus};
+use gnunet_service_startup::ParentControl;
+use std::sync::Arc;
 
 /// Native owners captured by the fresh process before runtime/provider setup.
 pub struct Startup<'a, 'log> {
     /// Standard selected SERVICE options and configuration location.
     pub selected: &'a lifecycle::Selected,
+    /// Project configuration used for the original SERVICE option selection.
+    pub project: Arc<ProjectData>,
     /// Imported original listeners; recipient gains no creator cleanup lease.
     pub activation: Activation,
     /// Original supervisor or detached-launcher endpoint declaration.
@@ -26,6 +30,7 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
     }
     let Startup {
         selected,
+        project,
         activation,
         parent,
         clock,
@@ -51,7 +56,7 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
     };
     let result = (|| -> Result<(), Failure> {
         reports.startup_check()?;
-        let config = settings::configuration(selected.configuration())?;
+        let config = lifecycle::load_configuration(project, selected.configuration())?;
         clock.testing_skew(&config)?;
         let settings = settings::Settings::read(&config)?;
         gnunet_service_startup::verify_configured_identity(&config, b"arm")?;
@@ -59,11 +64,11 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
             runtime.block_on(BoundListeners::bind_configured(
                 &config,
                 b"arm",
-                Default::default(),
+                settings.local_listener_access(),
             ))?
         } else {
             let _entered = runtime.enter();
-            BoundListeners::from_activation_with_access(activation, settings.access)?
+            BoundListeners::from_activation_with_access(activation, settings.unix_access())?
         };
         for error in bound.failures() {
             reports.warning(
@@ -75,24 +80,19 @@ pub fn run(input: Startup<'_, '_>) -> Result<(), Failure> {
         runtime.block_on(foreground::run(foreground::Inputs {
             bound,
             parent,
-            settings: &settings,
+            settings,
             config: &config,
             clock,
             reports: &reports,
             ready: &mut ready,
         }))
     })();
-    let result = match result {
-        Err(original) => match ready.as_mut().filter(|writer| writer.intent().is_none()) {
-            Some(writer) => {
-                match runtime.block_on(writer.signal(ReadyStatus::InitializationFailed)) {
-                    Ok(_) => Err(original),
-                    Err(error) => Err(retain_cleanup(original, Box::new(error))),
-                }
-            }
-            None => Err(original),
+    let result = retain_diagnostic(result, reports.take_failure());
+    match result {
+        Err(original) => match runtime.block_on(lifecycle::notify_startup_failure(ready)) {
+            Ok(()) => Err(original),
+            Err(notification) => Err(retain_cleanup(original, notification)),
         },
         result => result,
-    };
-    retain_diagnostic(result, reports.take_failure())
+    }
 }

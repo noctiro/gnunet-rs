@@ -2,12 +2,10 @@
 
 use crate::Application;
 use core::num::NonZeroU64;
-use gnunet_crypto::{
-    Entropy,
-    fingerprint::{Digest, View},
-};
+use gnunet_hash::fingerprint::{Digest, View};
 use gnunet_tcp_communicator_core::firmware::Outgoing;
 use gnunet_transport::direct::{Link, SendProgress, SendSpan};
+use gnunet_types::Entropy;
 use gnunet_types::{Error, MonoInstant};
 
 /// The receipts requested for an original routed frame.

@@ -6,7 +6,7 @@ use super::{
     plan::{self, Artifact, Payload, Plan, Position, Put},
     registration,
 };
-use crate::network::BlockOptions;
+use crate::{OwnedKeywords, network::BlockOptions};
 use gnunet_datastore_host::{Interruption, Outcome};
 use gnunet_fs::{Content, metadata, ublock};
 use gnunet_wire::official::AbsoluteTime;
@@ -14,7 +14,7 @@ use gnunet_wire::official::AbsoluteTime;
 pub const MAX_EVENT_BYTES: usize = 64 * 1024 * 1024;
 /// One actual complete native response/diagnostic frame.
 pub const MAX_RESPONSE_BYTES: usize = u16::MAX as usize;
-pub(super) const VERSION: u16 = 5;
+pub(super) const VERSION: u16 = 6;
 const MANIFEST: u16 = 1;
 const INTENT: u16 = 2;
 const ACCEPTED: u16 = 3;
@@ -23,7 +23,7 @@ const REFUSED: u16 = 5;
 const UNKNOWN: u16 = 6;
 const RETRY_REFUSED: u16 = 7;
 const PHASE: u16 = 8;
-const MAGIC: &[u8; 8] = b"GFSPU005";
+const MAGIC: &[u8; 8] = b"GFSPU006";
 const GRAPH_RECORDED: u16 = 0x200;
 
 pub(super) struct CheckedManifest(Manifest);
@@ -272,12 +272,15 @@ fn put_plan(w: &mut Writer, plan: &Plan, limits: plan::Limits) -> Result<(), Mod
             w.u64(content.size)?;
         }
         Artifact::Keywords {
-            query_uri,
+            keywords,
             target_uri,
             metadata,
         } => {
             w.u8(1)?;
-            w.blob(query_uri, limits.ublock.uri.max_input_bytes)?;
+            w.blob(
+                keywords.as_encoded(),
+                limits.keyword_limits().max_encoded_bytes(),
+            )?;
             w.blob(target_uri, limits.ublock.uri.max_input_bytes)?;
             w.optional_blob(metadata.as_deref(), limits.ublock.metadata.max_coded_bytes)?;
         }
@@ -343,7 +346,10 @@ fn get_plan(r: &mut Reader<'_>, limits: plan::Limits) -> Result<Plan, ModelError
             size: r.u64()?,
         }),
         1 => Artifact::Keywords {
-            query_uri: copy(r.blob(limits.ublock.uri.max_input_bytes)?)?,
+            keywords: OwnedKeywords::from_encoded(
+                r.blob(limits.keyword_limits().max_encoded_bytes())?,
+                limits.keyword_limits(),
+            )?,
             target_uri: copy(r.blob(limits.ublock.uri.max_input_bytes)?)?,
             metadata: r
                 .optional_blob(limits.ublock.metadata.max_coded_bytes)?
@@ -580,10 +586,7 @@ fn get_source(
         stamp,
     })
 }
-fn put_tree_limits(
-    w: &mut Writer,
-    l: crate::network::tree_publish::TreeLimits,
-) -> Result<(), ModelError> {
+fn put_tree_limits(w: &mut Writer, l: crate::TreeLimits) -> Result<(), ModelError> {
     w.usize(l.max_depth)?;
     w.u64(l.max_entries)?;
     for n in [
@@ -610,10 +613,8 @@ fn put_tree_limits(
     w.u128(l.max_encoded_bytes)?;
     w.u128(l.max_stored_bytes)
 }
-fn get_tree_limits(
-    r: &mut Reader<'_>,
-) -> Result<crate::network::tree_publish::TreeLimits, ModelError> {
-    Ok(crate::network::tree_publish::TreeLimits {
+fn get_tree_limits(r: &mut Reader<'_>) -> Result<crate::TreeLimits, ModelError> {
+    Ok(crate::TreeLimits {
         max_depth: r.usize()?,
         max_entries: r.u64()?,
         max_children: r.usize()?,

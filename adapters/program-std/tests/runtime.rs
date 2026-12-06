@@ -50,10 +50,7 @@ fn ready(clock: &SharedClock, interval: &[u8], delta: Option<&[u8]>) -> Result<P
             logging: Default::default(),
         },
         &mut NlsDisabled,
-        &mut logger,
-        clock,
-        &mut out,
-        &mut err,
+        program::PreparationIo::new(&mut logger, clock, &mut out, &mut err),
     )? {
         Preparation::Ready(v) => Ok(*v),
         Preparation::Stopped(_) => Err(Error::Conflict.into()),
@@ -71,10 +68,6 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions validate the actual PROGRAM source lifecycle; all setup remains fallible"
-)]
 fn source_ready_tick_shutdown_disabled_missing_and_repeat_offsets() -> Result<(), Failure> {
     let rt = runtime()?;
     for (interval, delta, shutdown, expected) in [
@@ -125,10 +118,6 @@ fn source_ready_tick_shutdown_disabled_missing_and_repeat_offsets() -> Result<()
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual real timer witnesses that source SPEEDUP advances an existing logical deadline"
-)]
 fn speedup_revises_already_pending_logical_timer_instead_of_only_changing_log_text()
 -> Result<(), Failure> {
     let rt = runtime()?;
@@ -163,10 +152,6 @@ fn speedup_revises_already_pending_logical_timer_instead_of_only_changing_log_te
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "An actual timer checks the separately parsed PROGRAM entry's shared speedup and retained deadline"
-)]
 fn configured_entry_advances_the_original_standalone_logical_timer() -> Result<(), Failure> {
     let rt = runtime()?;
     let clock = SharedClock::native(4)?;
@@ -203,10 +188,6 @@ fn configured_entry_advances_the_original_standalone_logical_timer() -> Result<(
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Capacity must remain reserved while the future is temporarily leased for callback polling"
-)]
 fn leased_callback_cannot_overadmit_and_cancelled_original_ticket_cannot_retire_replacement()
 -> Result<(), Failure> {
     let rt = runtime()?;
@@ -243,10 +224,6 @@ impl Drop for Marker {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Dropping a polled run must break captured Scope cycles and retire its clock task"
-)]
 fn cancelling_run_releases_pending_futures_and_exact_speedup_ticket_without_callback()
 -> Result<(), Failure> {
     let rt = runtime()?;

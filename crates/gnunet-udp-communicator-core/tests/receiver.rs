@@ -1,16 +1,11 @@
 //! Volatile replay ports exercise ordering only, never claim durable file evidence.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite public replay/window assertions with fallible setup"
-)]
-use gnunet_crypto::Entropy;
 use gnunet_session_crypto::udp::DatagramKey;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
     Identity, handshake,
     receive::{Policy, Receiver, ReplayStore, SelectorChanges},
-    send::{Policy as TxPolicy, Sender},
+    send::{DatagramLayout, Policy as TxPolicy, Sender},
     wire::Body,
 };
 struct Random(u64);
@@ -60,8 +55,8 @@ fn tx(a: &Identity, b: &Identity) -> Result<Sender, Error> {
     Sender::new(
         a.peer(),
         b.peer(),
+        DatagramLayout::new(192)?,
         TxPolicy {
-            datagram_bytes: 192,
             secrets: 4,
             ..TxPolicy::default()
         },
@@ -422,8 +417,8 @@ fn authenticated_rekey_preflight_installs_only_cached_new_secret_and_keeps_old_w
     let mut sender = Sender::new(
         a.peer(),
         b.peer(),
+        DatagramLayout::new(192)?,
         TxPolicy {
-            datagram_bytes: 192,
             secrets: 2,
             maximum_secret_bytes: 800,
             rekey_after_bytes: 192,
@@ -534,8 +529,8 @@ fn a_duplicate_rekey_ack_cannot_publish_keys_evicted_by_the_same_new_initial_adm
     let mut sender = Sender::new(
         a.peer(),
         b.peer(),
+        DatagramLayout::new(192)?,
         TxPolicy {
-            datagram_bytes: 192,
             secrets: 4,
             maximum_secret_bytes: 800,
             rekey_after_bytes: 192,

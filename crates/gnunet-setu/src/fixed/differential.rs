@@ -5,13 +5,12 @@ use crate::{
     ibf::{
         BUCKET_WIRE_BYTES, Decode, Ibf, Key, Order,
         peel::{self, PeelIndex},
+        slice_capacity,
     },
-    wire::{Element, Peer},
+    mode::MIN_FILTER_BUCKETS,
+    wire::{Element, IbfSliceHeader, Peer},
 };
 use gnunet_types::Error;
-
-const MIN_BUCKETS: usize = 37;
-const IBF_PREFIX: usize = 16;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Offer {
@@ -137,7 +136,7 @@ impl Differential {
 
     pub(super) fn reset(&mut self, cells: usize, raw_bytes: usize) -> Result<(), Error> {
         let buckets = u32::try_from(self.max_buckets).map_err(|_| Error::Capacity)?;
-        if self.max_buckets < MIN_BUCKETS
+        if self.max_buckets < MIN_FILTER_BUCKETS
             || self.max_buckets > cells
             || Self::peel_index_bytes(buckets) > raw_bytes
             || self.max_rounds == 0
@@ -157,7 +156,7 @@ impl Differential {
     }
 
     fn start_round(&mut self, size: usize, hashes: u8) -> Result<(), Error> {
-        if !(MIN_BUCKETS..=self.max_buckets).contains(&size) || size < usize::from(hashes) {
+        if !(MIN_FILTER_BUCKETS..=self.max_buckets).contains(&size) || size < usize::from(hashes) {
             return Err(Error::Capacity);
         }
         self.rounds = self.rounds.checked_add(1).ok_or(Error::Overflow)?;
@@ -508,38 +507,25 @@ impl Differential {
         io: &mut Io<'_>,
         output: &mut Output<'_>,
     ) -> Result<(usize, Phase), Error> {
-        let available = output
-            .frame
-            .len()
-            .min(usize::from(u16::MAX))
-            .saturating_sub(IBF_PREFIX)
-            .min(output.raw.len());
-        let count = (self.filter.size - self.filter.cursor).min(available / BUCKET_WIRE_BYTES);
+        let count = (self.filter.size - self.filter.cursor).min(slice_capacity(output.frame.len()));
         if count == 0 {
             return Err(Error::Capacity);
         }
         let width = Ibf::wire_len(count)?;
         let hashes = io.hashes();
         let filter = Ibf::view(&mut io.cells[..self.filter.size], hashes, io.order)?;
-        filter.encode_slice(
-            self.filter.cursor,
-            count,
-            self.filter.bits,
-            &mut output.raw[..width],
-        )?;
-        let message = Peer::Ibf {
+        let header = IbfSliceHeader {
             size: u32::try_from(self.filter.size).map_err(|_| Error::Capacity)?,
             offset: u32::try_from(self.filter.cursor).map_err(|_| Error::Capacity)?,
             salt_field: io.config.abi.salt_field(self.filter.salt),
             counter_bits: u16::from(self.filter.bits),
-            data: &output.raw[..width],
         };
-        self.stage(
-            io,
-            output.frame,
-            message,
-            Admit::Slice(self.filter.cursor + count),
-        )
+        let bytes = header.encode_with(io.config.abi, width, output.frame, |out| {
+            filter
+                .encode_slice(self.filter.cursor, count, self.filter.bits, out)
+                .map(drop)
+        })?;
+        Ok(self.stage_written(bytes, Admit::Slice(self.filter.cursor + count)))
     }
 
     fn stage(
@@ -550,6 +536,10 @@ impl Differential {
         after: Admit,
     ) -> Result<(usize, Phase), Error> {
         let bytes = message.encode(io.config.abi, frame)?;
+        Ok(self.stage_written(bytes, after))
+    }
+
+    fn stage_written(&mut self, bytes: usize, after: Admit) -> (usize, Phase) {
         self.pending = Some(after);
         let next = if matches!(after, Admit::Over) {
             Phase::Complete {
@@ -558,7 +548,7 @@ impl Differential {
         } else {
             Phase::Differential
         };
-        Ok((bytes, next))
+        (bytes, next)
     }
 
     fn admitted(&mut self, io: &mut Io<'_>) -> Result<(), Error> {

@@ -2,11 +2,9 @@
 use super::*;
 use gnunet_wire::official::FrameBuffer;
 use std::{
-    cell::Cell,
     error::Error,
     io,
     os::unix::net::UnixDatagram,
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,29 +14,21 @@ use std::{
 };
 use tokio::time::Instant;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "A controlled descriptor proves registration refusal preserves its owner and queued teardown admits no packet"
-)]
 fn refused_registration_keeps_the_original_source() -> Result<(), Box<dyn Error>> {
     let (left, right) = UnixDatagram::pair()?;
     right.set_nonblocking(true)?;
     let handle = DeviceHandle::from_fd(left.into());
-    platform::nonblocking(handle.fd()?)?;
-    let owned = OwnedTun {
-        handle: Some(handle),
-        info: Info {
+    platform::nonblocking(handle.fd())?;
+    let owned = OwnedTun::verified(
+        handle,
+        Info {
             name: "registration-model".to_owned(),
             index: 0,
             mode: Mode::Utun,
         },
-        limits: Limits { packet_bytes: 1400 },
-        epoch: Epoch(Rc::new(Stamp {
-            alive: Cell::new(true),
-            route_table: None,
-        })),
-        next_effect: 0,
-    };
+        Limits { packet_bytes: 1400 },
+        None,
+    );
     let original = owned.epoch();
     let refusal = match AsyncTun::try_new(owned) {
         Err(refusal) => refusal,
@@ -89,10 +79,6 @@ fn refused_registration_keeps_the_original_source() -> Result<(), Box<dyn Error>
         })
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Checks controlled packet boundaries, buffer ownership and cancellation without a TUN device"
-)]
 fn controlled_fd_preserves_packet_owner_without_claiming_tun() -> Result<(), Box<dyn Error>> {
     struct WakeFlag(AtomicBool);
     impl Wake for WakeFlag {
@@ -111,14 +97,13 @@ fn controlled_fd_preserves_packet_owner_without_claiming_tun() -> Result<(), Box
             let info = Info { name: "controlled-model".to_owned(), index: 0, mode: Mode::Utun };
             // Public adoption still requires actual kernel device evidence.
             let handle = DeviceHandle::from_fd(left.into());
-            platform::nonblocking(handle.fd()?)?;
-            let owned = OwnedTun {
-                handle: Some(handle),
+            platform::nonblocking(handle.fd())?;
+            let owned = OwnedTun::verified(
+                handle,
                 info,
-                limits: Limits { packet_bytes: usize::from(MAXIMUM) },
-                epoch: Epoch(Rc::new(Stamp { alive: Cell::new(true), route_table: None })),
-                next_effect: 0,
-            };
+                Limits { packet_bytes: usize::from(MAXIMUM) },
+                None,
+            );
             let mut tun = AsyncTun::new(owned)?;
             let original = tun.epoch();
             let until = Instant::now() + Duration::from_secs(1);

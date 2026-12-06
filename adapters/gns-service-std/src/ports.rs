@@ -1,9 +1,9 @@
 //! Explicit owned native work. These contracts do not manufacture a provider.
-use gnunet_gns::{BoxSelector, EffectKind, OwnedSignedFrame, Record};
+use gnunet_gns::{BoxSelector, EffectKind, OwnedSignedFrame, Record, SignedFrame};
 use gnunet_types::{AbsoluteTime, Error};
 use gnunet_wire::official::OwnedFrame;
 use std::{
-    fmt::Debug,
+    fmt::{self, Debug},
     net::IpAddr,
     task::{Context, Poll},
 };
@@ -176,4 +176,39 @@ pub trait Provider {
     fn begin_close(&mut self) -> Option<<Self::Operation as Operation>::Error>;
     /// True only after this provider's own shared resources actually retired.
     fn is_closed(&self) -> bool;
+}
+
+/// A background refresh can only read from DHT and store in NAMECACHE.
+pub enum RefreshEffect<'a> {
+    /// Read the original key from DHT.
+    Get(&'a [u8; 64]),
+    /// Store the authenticated candidate in NAMECACHE.
+    Store(&'a SignedFrame),
+}
+
+impl Debug for RefreshEffect<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Get(_) => f.write_str("Get([QUERY REDACTED])"),
+            Self::Store(frame) => f.debug_tuple("Store").field(frame).finish(),
+        }
+    }
+}
+
+/// A provider with a separate retained operation type for background refresh.
+pub trait RefreshProvider: Provider {
+    /// Original refresh owner with the same diagnostics as foreground work.
+    type RefreshOperation: Operation<
+            Error = <Self::Operation as Operation>::Error,
+            Report = <Self::Operation as Operation>::Report,
+        >;
+
+    /// Admit the exact refresh effect under its original bounds.
+    ///
+    /// The admission and retirement contract is the same as [`Provider::start`].
+    fn start_refresh(
+        &mut self,
+        effect: RefreshEffect<'_>,
+        bounds: Bounds,
+    ) -> Result<Self::RefreshOperation, <Self::Operation as Operation>::Error>;
 }

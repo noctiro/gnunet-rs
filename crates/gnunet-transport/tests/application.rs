@@ -1,14 +1,13 @@
 //! Actual official application hint and original communicator-MQ request ownership.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify external protocol and owner boundaries"
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
-use gnunet_transport::{
-    ClientId, Engine, Limits, Output, PeerId, Signer, application::ValidateAddress,
-};
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_transport::application::DiscoveryCursor;
+use gnunet_transport::{ClientId, Engine, Limits, Output, PeerId, Signer};
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 use gnunet_wire::official::FrameStorage;
+use gnunet_wire::official::transport_application::{
+    PREFERENCE_BYTES, Preference, Request as ApplicationRequest, ValidateAddress,
+};
 struct Key(EddsaPrivateKey);
 impl Signer for Key {
     fn identity(&self) -> PeerId {
@@ -23,6 +22,12 @@ impl Entropy for Random {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), Error> {
         out.fill(7);
         Ok(())
+    }
+}
+struct FailingEntropy;
+impl Entropy for FailingEntropy {
+    fn fill(&mut self, _: &mut [u8]) -> Result<(), Error> {
+        Err(Error::Capacity)
     }
 }
 fn frame(kind: u16, size: usize) -> Vec<u8> {
@@ -69,9 +74,14 @@ fn official_hint_preserves_opaque_address_and_checks_terminator() -> Result<(), 
     let peer = PeerId([9; 32]);
     let original = hint(peer, b"tcp-127.0.0.1:42");
     let parsed = ValidateAddress::decode(&original)?;
-    assert_eq!(parsed.peer, peer);
+    assert_eq!(parsed.peer, peer.0);
     assert_eq!(parsed.network, 1);
     assert_eq!(parsed.address, b"tcp-127.0.0.1:42");
+    let mut encoded = [0xff; 64];
+    let size =
+        ValidateAddress::encode_parts(1, peer.0, &[b"tcp", b"-", b"127.0.0.1:42"], &mut encoded)?;
+    assert_eq!(&encoded[..size], original.as_slice());
+    assert_eq!(encoded[size], 0xff);
     let empty = hint(peer, b"");
     assert!(ValidateAddress::decode(&empty)?.address.is_empty());
     let mut missing = original.clone();
@@ -131,6 +141,14 @@ fn positive_create_is_not_authentication_and_original_app_eof_does_not_retract_h
     queue[44..48].copy_from_slice(&u32::MAX.to_be_bytes());
     queue[48..56].copy_from_slice(&8_u64.to_be_bytes());
     queue[64..].copy_from_slice(b"tcp-127.0.0.1:42\0");
+    let retained = e.snapshot().address_create_bytes;
+    assert_eq!(
+        e.receive(&comm, &queue, 104, &mut key, &mut FailingEntropy),
+        Err(Error::Capacity)
+    );
+    assert_eq!(e.snapshot().pending_address_creates, 1);
+    assert_eq!(e.snapshot().address_create_bytes, retained);
+    assert_eq!(e.snapshot().queues, 0);
     e.receive(&comm, &queue, 104, &mut key, &mut rng)?;
     assert_eq!(e.snapshot().pending_address_creates, 0);
     assert_eq!(e.snapshot().address_create_bytes, 0);
@@ -272,7 +290,7 @@ fn official1300_keeps_original_application_mq_usable() -> Result<(), Error> {
 
 #[test]
 fn suggestion_leases_follow_original_mq_cancel_and_independent_client() -> Result<(), Error> {
-    use gnunet_transport::application::{AddressAdmission, Preference};
+    use gnunet_transport::application::AddressAdmission;
     let mut key = Key(EddsaPrivateKey::from_seed([1; 32]));
     let mut rng = Random;
     let mut e = Engine::new(key.identity(), Limits::default())?;
@@ -282,18 +300,21 @@ fn suggestion_leases_follow_original_mq_cancel_and_independent_client() -> Resul
     let p = Preference {
         priority: 0x800000ff,
         bandwidth: u32::MAX,
-        peer: PeerId([9; 32]),
+        peer: [9; 32],
     };
-    let mut wire = [0; 44];
-    p.encode(false, &mut wire)?;
+    let mut wire = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(p).encode(&mut wire)?;
     e.receive(&a, &wire, 100, &mut key, &mut rng)?;
     e.receive(&b, &wire, 100, &mut key, &mut rng)?;
-    assert_eq!(Preference::decode(&wire)?, (p, false));
+    assert_eq!(
+        ApplicationRequest::decode(&wire)?,
+        ApplicationRequest::Suggest(p)
+    );
     assert_eq!(e.snapshot().application_suggestions, 2);
     let first = e.discovery(100)?.ok_or(Error::NotFound)?;
     let second = e.discovery(100)?.ok_or(Error::NotFound)?;
     assert_ne!(first, second);
-    p.encode(true, &mut wire)?;
+    ApplicationRequest::Cancel(p).encode(&mut wire)?;
     e.receive(&a, &wire, 101, &mut key, &mut rng)?;
     assert!(!e.discovery_live(&first));
     assert!(e.discovery_live(&second));
@@ -306,7 +327,7 @@ fn suggestion_leases_follow_original_mq_cancel_and_independent_client() -> Resul
         AddressAdmission::Issued
     );
     let original = create(&mut e, &comm)?;
-    assert_eq!(&original[8..40], &p.peer.0);
+    assert_eq!(&original[8..40], &p.peer);
     // Closing the demand does not retract an already admitted service-owned CREATE.
     e.close(&b)?;
     assert_eq!(e.snapshot().application_suggestions, 0);
@@ -315,7 +336,7 @@ fn suggestion_leases_follow_original_mq_cancel_and_independent_client() -> Resul
         e.discovered_address(&second, b"tcp-127.0.0.1:43", 101),
         Err(Error::Stale)
     );
-    p.encode(false, &mut wire)?;
+    ApplicationRequest::Suggest(p).encode(&mut wire)?;
     e.receive(&a, &wire, 102, &mut key, &mut rng)?;
     let fresh = e.discovery(102)?.ok_or(Error::NotFound)?;
     assert_ne!(fresh, first);
@@ -329,7 +350,6 @@ fn suggestion_leases_follow_original_mq_cancel_and_independent_client() -> Resul
 
 #[test]
 fn due_retries_preserve_cursor_fairness_and_no_scalar_foreign_authority() -> Result<(), Error> {
-    use gnunet_transport::application::Preference;
     let mut key = Key(EddsaPrivateKey::from_seed([1; 32]));
     let mut rng = Random;
     let mut e = Engine::new(key.identity(), Limits::default())?;
@@ -337,20 +357,20 @@ fn due_retries_preserve_cursor_fairness_and_no_scalar_foreign_authority() -> Res
     let p = Preference {
         priority: 0,
         bandwidth: 0,
-        peer: PeerId([9; 32]),
+        peer: [9; 32],
     };
-    let mut raw = [0; 44];
-    p.encode(false, &mut raw)?;
+    let mut raw = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(p).encode(&mut raw)?;
     e.receive(&app, &raw, 10, &mut key, &mut rng)?;
     let one = e.discovery(10)?.ok_or(Error::NotFound)?;
     assert!(e.discovery(10)?.is_none());
-    e.discovery_complete(&one, 10, 37, false)?;
+    e.discovery_complete(&one, 10, Some(DiscoveryCursor::from_position(37, 5)))?;
     assert!(e.discovery(1_000_009)?.is_none());
     let two = e.discovery(1_000_010)?.ok_or(Error::NotFound)?;
-    assert_eq!(two.cursor(), 37);
+    assert_eq!(two.cursor(), DiscoveryCursor::from_position(37, 5));
     assert_ne!(one, two);
     assert_eq!(
-        e.discovery_complete(&one, 1_000_010, 0, true),
+        e.discovery_complete(&one, 1_000_010, None),
         Err(Error::Stale)
     );
     let mut other = Engine::new(key.identity(), Limits::default())?;
@@ -361,15 +381,15 @@ fn due_retries_preserve_cursor_fairness_and_no_scalar_foreign_authority() -> Res
         other.discovered_address(&two, b"tcp-x", 1_000_010),
         Err(Error::Stale)
     );
-    e.discovery_complete(&two, 1_000_010, 99, true)?;
+    e.discovery_complete(&two, 1_000_010, None)?;
     let three = e.discovery(2_000_010)?.ok_or(Error::NotFound)?;
-    assert_eq!(three.cursor(), 0);
+    assert_eq!(three.cursor(), DiscoveryCursor::START);
     Ok(())
 }
 
 #[test]
 fn virtual_path_suspends_new_leases_and_restarts_after_the_original_settles() -> Result<(), Error> {
-    use gnunet_transport::{Times, application::Preference, dv::BoxMtu};
+    use gnunet_transport::{Times, dv::BoxMtu};
     use gnunet_types::Duration;
 
     let mut key = Key(EddsaPrivateKey::from_seed([1; 32]));
@@ -382,17 +402,17 @@ fn virtual_path_suspends_new_leases_and_restarts_after_the_original_settles() ->
     let other = PeerId([8; 32]);
     let preference = Preference {
         priority: 0,
-        peer,
+        peer: peer.0,
         bandwidth: 0,
     };
-    let mut frame = [0; 44];
-    preference.encode(false, &mut frame)?;
+    let mut frame = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(preference).encode(&mut frame)?;
     engine.receive(&first, &frame, 100, &mut key, &mut rng)?;
     let initial = engine.discovery(100)?.ok_or(Error::NotFound)?;
-    engine.discovery_complete(&initial, 100, 23, false)?;
+    engine.discovery_complete(&initial, 100, Some(DiscoveryCursor::from_position(23, 5)))?;
     let now = 1_000_100;
     let active = engine.discovery(now)?.ok_or(Error::NotFound)?;
-    assert_eq!(active.cursor(), 23);
+    assert_eq!(active.cursor(), DiscoveryCursor::from_position(23, 5));
 
     let mtu = BoxMtu::new(512, 1)?;
     let path = engine.dv_install_path(
@@ -403,11 +423,11 @@ fn virtual_path_suspends_new_leases_and_restarts_after_the_original_settles() ->
         Times::shared_coordinate(now),
     )?;
     engine.receive(&second, &frame, now, &mut key, &mut rng)?;
-    Preference {
-        peer: other,
+    ApplicationRequest::Suggest(Preference {
+        peer: other.0,
         ..preference
-    }
-    .encode(false, &mut frame)?;
+    })
+    .encode(&mut frame)?;
     engine.receive(&first, &frame, now, &mut key, &mut rng)?;
     let unrelated = engine.discovery(now)?.ok_or(Error::NotFound)?;
     assert_eq!(unrelated.peer(), other);
@@ -416,17 +436,17 @@ fn virtual_path_suspends_new_leases_and_restarts_after_the_original_settles() ->
     engine.dv_withdraw_path(&path)?;
     let resumed_second = engine.discovery(now)?.ok_or(Error::NotFound)?;
     assert_eq!(resumed_second.peer(), peer);
-    assert_eq!(resumed_second.cursor(), 0);
+    assert_eq!(resumed_second.cursor(), DiscoveryCursor::START);
     assert!(engine.discovery(now)?.is_none());
     engine.close(&second)?;
     assert!(!engine.discovery_live(&resumed_second));
     assert!(engine.discovery_live(&active));
     assert!(engine.discovery_live(&unrelated));
 
-    engine.discovery_complete(&active, now, 37, false)?;
+    engine.discovery_complete(&active, now, Some(DiscoveryCursor::from_position(37, 5)))?;
     let restarted = engine.discovery(now)?.ok_or(Error::NotFound)?;
     assert_eq!(restarted.peer(), peer);
-    assert_eq!(restarted.cursor(), 0);
+    assert_eq!(restarted.cursor(), DiscoveryCursor::START);
     let path = engine.dv_install_path(
         &source,
         peer,
@@ -434,48 +454,46 @@ fn virtual_path_suspends_new_leases_and_restarts_after_the_original_settles() ->
         Duration(1_000),
         Times::shared_coordinate(now),
     )?;
-    engine.discovery_complete(&restarted, now, 45, false)?;
+    engine.discovery_complete(&restarted, now, Some(DiscoveryCursor::from_position(45, 5)))?;
     assert!(engine.discovery(now)?.is_none());
     engine.dv_withdraw_path(&path)?;
-    assert_eq!(engine.discovery(now)?.ok_or(Error::NotFound)?.cursor(), 0);
+    assert_eq!(
+        engine.discovery(now)?.ok_or(Error::NotFound)?.cursor(),
+        DiscoveryCursor::START
+    );
     Ok(())
 }
 
 #[test]
 fn a_replacement_does_not_jump_a_waiting_suggestion_with_the_same_deadline() -> Result<(), Error> {
-    use gnunet_transport::application::Preference;
-
     let mut key = Key(EddsaPrivateKey::from_seed([1; 32]));
     let mut rng = Random;
     let mut engine = Engine::new(key.identity(), Limits::default())?;
     let app = engine.accept()?;
     let a = Preference {
         priority: 0,
-        peer: PeerId([9; 32]),
+        peer: [9; 32],
         bandwidth: 0,
     };
-    let b = Preference {
-        peer: PeerId([8; 32]),
-        ..a
-    };
-    let mut frame = [0; 44];
-    a.encode(false, &mut frame)?;
+    let b = Preference { peer: [8; 32], ..a };
+    let mut frame = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(a).encode(&mut frame)?;
     engine.receive(&app, &frame, 100, &mut key, &mut rng)?;
-    b.encode(false, &mut frame)?;
+    ApplicationRequest::Suggest(b).encode(&mut frame)?;
     engine.receive(&app, &frame, 100, &mut key, &mut rng)?;
     let original = engine.discovery(100)?.ok_or(Error::NotFound)?;
-    assert_eq!(original.peer(), a.peer);
-    a.encode(true, &mut frame)?;
+    assert_eq!(original.peer(), PeerId(a.peer));
+    ApplicationRequest::Cancel(a).encode(&mut frame)?;
     engine.receive(&app, &frame, 100, &mut key, &mut rng)?;
-    a.encode(false, &mut frame)?;
+    ApplicationRequest::Suggest(a).encode(&mut frame)?;
     engine.receive(&app, &frame, 100, &mut key, &mut rng)?;
     assert_eq!(
         engine.discovery(100)?.ok_or(Error::NotFound)?.peer(),
-        b.peer
+        PeerId(b.peer)
     );
     assert_eq!(
         engine.discovery(100)?.ok_or(Error::NotFound)?.peer(),
-        a.peer
+        PeerId(a.peer)
     );
     assert!(!engine.discovery_live(&original));
     Ok(())
@@ -483,7 +501,6 @@ fn a_replacement_does_not_jump_a_waiting_suggestion_with_the_same_deadline() -> 
 
 #[test]
 fn full_demand_pool_and_malformed_preferences_are_atomic() -> Result<(), Error> {
-    use gnunet_transport::application::Preference;
     let mut key = Key(EddsaPrivateKey::from_seed([1; 32]));
     let mut rng = Random;
     let mut e = Engine::new(
@@ -497,10 +514,10 @@ fn full_demand_pool_and_malformed_preferences_are_atomic() -> Result<(), Error> 
     let p = Preference {
         priority: 0,
         bandwidth: 0,
-        peer: PeerId([9; 32]),
+        peer: [9; 32],
     };
-    let mut raw = [0; 44];
-    p.encode(false, &mut raw)?;
+    let mut raw = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(p).encode(&mut raw)?;
     e.receive(&app, &raw, 10, &mut key, &mut rng)?;
     assert_eq!(
         e.receive(&app, &raw, 10, &mut key, &mut rng),
@@ -515,9 +532,12 @@ fn full_demand_pool_and_malformed_preferences_are_atomic() -> Result<(), Error> 
     let mut too_long = raw.to_vec();
     too_long.push(0);
     too_long[..2].copy_from_slice(&45_u16.to_be_bytes());
-    assert_eq!(Preference::decode(&too_long), Err(Error::Malformed));
+    assert_eq!(ApplicationRequest::decode(&too_long), Err(Error::Malformed));
     let mut output = [0x77; 43];
-    assert_eq!(p.encode(false, &mut output), Err(Error::Capacity));
+    assert_eq!(
+        ApplicationRequest::Suggest(p).encode(&mut output),
+        Err(Error::Capacity)
+    );
     assert_eq!(output, [0x77; 43]);
     Ok(())
 }
@@ -525,7 +545,6 @@ fn full_demand_pool_and_malformed_preferences_are_atomic() -> Result<(), Error> 
 #[test]
 fn impossible_address_is_declined_so_it_cannot_hold_the_discovery_cursor_forever()
 -> Result<(), Error> {
-    use gnunet_transport::application::Preference;
     let mut key = Key(EddsaPrivateKey::from_seed([1; 32]));
     let mut rng = Random;
     let mut e = Engine::new(
@@ -540,10 +559,10 @@ fn impossible_address_is_declined_so_it_cannot_hold_the_discovery_cursor_forever
     let p = Preference {
         priority: 0,
         bandwidth: 0,
-        peer: PeerId([9; 32]),
+        peer: [9; 32],
     };
-    let mut raw = [0; 44];
-    p.encode(false, &mut raw)?;
+    let mut raw = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(p).encode(&mut raw)?;
     e.receive(&app, &raw, 100, &mut key, &mut rng)?;
     let original = e.discovery(100)?.ok_or(Error::NotFound)?;
     let mut huge = b"tcp-".to_vec();

@@ -1,8 +1,4 @@
 //! Preserve native Unix/TCP round selection and the original live lookup timeout.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Real private sockets assert endpoint and original deadline ownership"
-)]
 #[expect(
     dead_code,
     reason = "Shared IO helper module includes assertions exercised by the other integration targets"

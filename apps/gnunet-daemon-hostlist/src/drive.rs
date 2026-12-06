@@ -214,7 +214,7 @@ pub(super) async fn run(
         Options {
             listeners,
             advertised,
-            tls: Tls::new()?,
+            tls: Tls::mozilla(),
             proxy: settings.proxy,
         },
         settings.limits,

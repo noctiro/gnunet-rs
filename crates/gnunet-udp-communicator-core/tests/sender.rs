@@ -1,16 +1,11 @@
 //! Public nonce/ACK ownership; no native send or C-session proof.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite key-window and immutable datagram assertions with fallible setup"
-)]
-use gnunet_crypto::Entropy;
 use gnunet_session_crypto::{Prk, udp::DatagramKey};
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
     Identity, handshake,
-    send::{Grant, Mode, Policy, Sender},
-    wire::{Ack, Body, Control},
+    send::{DatagramLayout, Grant, Mode, Policy, Sender},
+    wire::{self, Ack, Body, Control},
 };
 struct Random(u64);
 impl Entropy for Random {
@@ -34,7 +29,6 @@ fn message(n: u32) -> [u8; 8] {
 }
 fn policy() -> Policy {
     Policy {
-        datagram_bytes: 192,
         secrets: 2,
         ..Policy::default()
     }
@@ -47,13 +41,47 @@ fn inspect(b: &Identity, packet: &[u8]) -> Result<(Ack, Prk), Error> {
     assert!(scratch.iter().all(|v| *v == 0));
     Ok((Ack { allowed: 128, cmac }, master))
 }
+
+#[test]
+fn sender_initial_preserves_the_padded_wire_packet_in_both_families() -> Result<(), Error> {
+    let a = Identity::from_seed([3; 32]);
+    let b = Identity::from_seed([5; 32]);
+    let message = message(42);
+    let policy = policy();
+    for layout in [DatagramLayout::IPV4, DatagramLayout::IPV6] {
+        let mut sender = Sender::new(a.peer(), b.peer(), layout, policy, 100)?;
+        let actual = sender.initial(&a, &message, 1, 100, &mut Random(5))?;
+
+        let mut entropy = Random(5);
+        let mut plain = vec![0; layout.initial_mtu()];
+        let (payload, padding) = plain.split_at_mut(message.len());
+        payload.copy_from_slice(&message);
+        entropy.fill(padding)?;
+        let padding_len = u16::try_from(padding.len()).map_err(|_| Error::Overflow)?;
+        padding[..2].copy_from_slice(&padding_len.to_be_bytes());
+        padding[2..4].copy_from_slice(&wire::PAD.to_be_bytes());
+        let mut expected = vec![0; layout.datagram_bytes()];
+        let (written, _) = handshake::seal(
+            &a,
+            b.peer(),
+            1,
+            &plain,
+            &mut expected,
+            &mut entropy,
+            policy.kem_attempts,
+        )?;
+        assert_eq!(written, expected.len());
+        assert_eq!(actual.bytes(), expected);
+    }
+    Ok(())
+}
 #[test]
 fn actual_ack_limit_consumes_unique_sequences_and_packet_cancellation_burns_the_original_nonce()
 -> Result<(), Error> {
     let a = Identity::from_seed([3; 32]);
     let b = Identity::from_seed([5; 32]);
     let mut random = Random(1);
-    let mut sender = Sender::new(a.peer(), b.peer(), policy(), 100)?;
+    let mut sender = Sender::new(a.peer(), b.peer(), DatagramLayout::new(192)?, policy(), 100)?;
     let initial = sender.initial(&a, &message(1), 1, 100, &mut random)?;
     assert_eq!(initial.mode(), Mode::Initial);
     assert_eq!(sender.available(), 0);
@@ -99,7 +127,7 @@ fn wrong_peer_lower_duplicate_unknown_and_closed_owner_ack_cannot_mint_new_key_c
     let a = Identity::from_seed([3; 32]);
     let b = Identity::from_seed([5; 32]);
     let mut random = Random(1);
-    let mut sender = Sender::new(a.peer(), b.peer(), policy(), 100)?;
+    let mut sender = Sender::new(a.peer(), b.peer(), DatagramLayout::new(192)?, policy(), 100)?;
     let packet = sender.initial(&a, &message(1), 1, 100, &mut random)?;
     let (ack, _) = inspect(&b, packet.bytes())?;
     assert_eq!(
@@ -146,7 +174,7 @@ fn entropy_clock_and_monotime_refusal_preserve_admission_and_the_original_packet
     let a = Identity::from_seed([3; 32]);
     let b = Identity::from_seed([5; 32]);
     let mut random = Random(1);
-    let mut sender = Sender::new(a.peer(), b.peer(), policy(), 100)?;
+    let mut sender = Sender::new(a.peer(), b.peer(), DatagramLayout::new(192)?, policy(), 100)?;
     assert!(matches!(
         sender.initial(&a, &message(1), 1, 99, &mut random),
         Err(Error::TimeUncertain)
@@ -194,7 +222,7 @@ fn authenticated_rekey_selects_newest_confirmed_master_and_preserves_original_in
         rekey_after_us: u64::MAX,
         ..policy()
     };
-    let mut sender = Sender::new(a.peer(), b.peer(), p, 100)?;
+    let mut sender = Sender::new(a.peer(), b.peer(), DatagramLayout::new(192)?, p, 100)?;
     let initial = sender.initial(&a, &message(1), 1, 100, &mut random)?;
     let (ack, old_master) = inspect(&b, initial.bytes())?;
     sender.acknowledge(b.peer(), ack, 100)?;
@@ -249,7 +277,7 @@ fn bounded_master_eviction_and_old_ack_never_refill_a_new_generation() -> Result
     let a = Identity::from_seed([3; 32]);
     let b = Identity::from_seed([5; 32]);
     let mut random = Random(1);
-    let mut sender = Sender::new(a.peer(), b.peer(), policy(), 100)?;
+    let mut sender = Sender::new(a.peer(), b.peer(), DatagramLayout::new(192)?, policy(), 100)?;
     let first = sender.initial(&a, &message(1), 1, 100, &mut random)?;
     let (old, _) = inspect(&b, first.bytes())?;
     sender.initial(&a, &message(2), 2, 101, &mut random)?;
@@ -258,7 +286,8 @@ fn bounded_master_eviction_and_old_ack_never_refill_a_new_generation() -> Result
     assert_eq!(sender.acknowledge(b.peer(), old, 102)?, Grant::Unknown);
     assert_eq!(sender.available(), 0);
     sender.close();
-    let mut replacement = Sender::new(a.peer(), b.peer(), policy(), 103)?;
+    let mut replacement =
+        Sender::new(a.peer(), b.peer(), DatagramLayout::new(192)?, policy(), 103)?;
     replacement.initial(&a, &message(4), 4, 103, &mut random)?;
     assert_eq!(replacement.acknowledge(b.peer(), old, 103)?, Grant::Unknown);
     Ok(())

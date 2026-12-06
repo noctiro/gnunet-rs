@@ -20,34 +20,22 @@ fn text<'a>(c: &'a Configuration, section: &[u8], key: &[u8]) -> Result<Option<&
         .map_err(Into::into)
 }
 fn flag(c: &Configuration, section: &[u8], key: &[u8], default: bool) -> Result<bool, Failure> {
-    Ok(if c.get(section, key).is_some() {
-        c.get_yesno(section, key)?
-    } else {
-        default
-    })
+    Ok(c.get_optional_yesno(section, key)?.unwrap_or(default))
 }
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_number(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_number(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_size(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_size(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn micros(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Failure> {
-    let v = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .unwrap_or(default);
+    let v = c.get_optional_time(LOCAL, key)?.unwrap_or(default);
     if v == 0
         || v == u64::MAX
         || std::time::Instant::now()
@@ -426,7 +414,7 @@ impl Settings {
             #[cfg(windows)]
             wintun: crate::network::device::windows::Settings::read(c, mode != TunMode::None)?,
             #[cfg(target_os = "linux")]
-            helper: if cfg!(target_os = "linux") && mode == TunMode::Fresh {
+            helper: if mode == TunMode::Fresh {
                 Some(c.suid_binary_path(b"gnunet-helper-exit")?)
             } else {
                 None
@@ -440,9 +428,7 @@ impl Settings {
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned),
             unit: c
-                .get(LOCAL, b"UTUN_UNIT")
-                .map(|_| c.get_number(LOCAL, b"UTUN_UNIT"))
-                .transpose()?
+                .get_optional_number(LOCAL, b"UTUN_UNIT")?
                 .map(u32::try_from)
                 .transpose()?,
             packet_information: flag(c, LOCAL, b"LINUX_TUN_PI", false)?,
@@ -573,10 +559,6 @@ mod profile_tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare actual EXIT startup selection independently of AF layout"
-    )]
     fn dns_advertisement_inherits_node_profile_before_native_setup() -> Result<(), Failure> {
         let mut config = Configuration::default();
         config.set_value(b"exit", b"EXIT_DNS", Some(b"YES"))?;

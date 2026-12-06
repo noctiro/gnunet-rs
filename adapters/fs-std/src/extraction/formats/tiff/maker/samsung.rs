@@ -98,24 +98,23 @@ impl Note {
         let Some(directory) = maker.directory(0)? else {
             return Ok(());
         };
-        let values_start = directory.encoded_end();
-        let Some(selection) = Selection::read_directory(&mut maker, directory, |tag| match tag {
-            ISO => !observed.iso,
-            FOCAL_LENGTH_35MM_TAG => needs_focal,
-            DEVICE_TYPE | MODEL_ID | RAW_VERSION | FIRMWARE_NAME => candidate.is_some(),
-            EXPOSURE_BIAS => needs_external && !observed.exposure_bias,
-            EXPOSURE_TIME => needs_external && !observed.exposure,
-            F_NUMBER => needs_external && !observed.aperture,
-            _ => false,
-        })?
+        let Some(selection) = Selection::read_directory(
+            &mut maker,
+            directory.with_trailing_values(),
+            |tag| match tag {
+                ISO => !observed.iso,
+                FOCAL_LENGTH_35MM_TAG => needs_focal,
+                DEVICE_TYPE | MODEL_ID | RAW_VERSION | FIRMWARE_NAME => candidate.is_some(),
+                EXPOSURE_BIAS => needs_external && !observed.exposure_bias,
+                EXPOSURE_TIME => needs_external && !observed.exposure,
+                F_NUMBER => needs_external && !observed.aperture,
+                _ => false,
+            },
+        )?
         else {
             return Ok(());
         };
-        let mut note = NoteFields {
-            maker,
-            selection,
-            values_start,
-        };
+        let mut note = NoteFields { maker, selection };
         if let Some(iso) = note.inline_long(ISO)?.filter(|&iso| iso != 0) {
             emit_text(camera::ISO_SPEED, &iso.to_string(), limit, emit)?;
         }
@@ -131,7 +130,6 @@ impl Note {
 struct NoteFields<'input, Read> {
     maker: Tiff<'input, Read>,
     selection: Selection,
-    values_start: u64,
 }
 
 impl<'input, E, Read> NoteFields<'input, Read>
@@ -142,11 +140,6 @@ where
         self.selection
             .unique_complete(tag)
             .filter(|row| row.kind() == kind)
-    }
-
-    fn external(&self, tag: u16, kind: Kind) -> Option<Row> {
-        self.at(tag, kind)
-            .filter(|row| row.external_at_or_after(self.values_start))
     }
 
     fn inline_long(&mut self, tag: u16) -> Result<Option<u64>, E> {
@@ -181,7 +174,7 @@ where
             return Ok(None);
         }
         let Some(firmware) = self
-            .external(FIRMWARE_NAME, Kind::Ascii)
+            .at(FIRMWARE_NAME, Kind::Ascii)
             .filter(|row| row.count() == 30)
         else {
             return Ok(None);
@@ -213,7 +206,7 @@ where
             }
             RawVersion::Rational100 => {
                 let Some(row) = self
-                    .external(RAW_VERSION, Kind::Rational)
+                    .at(RAW_VERSION, Kind::Rational)
                     .filter(|row| row.count() == 1)
                 else {
                     return Ok(false);
@@ -270,7 +263,7 @@ where
         // to this tag; the second can overlap the following tag's first value.
         let Some(row) = self
             .note
-            .external(tag, kind)
+            .at(tag, kind)
             .filter(|row| matches!(row.count(), 1 | 2))
         else {
             return Ok(None);

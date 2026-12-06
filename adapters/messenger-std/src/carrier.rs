@@ -1,6 +1,6 @@
 //! Prepare the shared Messenger carrier using the original producer layout.
 
-use gnunet_messenger_core::wire::{self, padding, profile::Profile};
+use gnunet_messenger_core::wire::{message::MessageContent, padding, profile::Profile};
 use gnunet_types::Error;
 
 use gnunet_messenger_core::carrier::{MAX_FRAME_BYTES, Prepared};
@@ -12,9 +12,9 @@ pub(crate) fn prepare(
     decode: padding::Decode,
     output_profile: Profile,
 ) -> Result<Prepared<'_>, Error> {
-    let kind = wire::envelope::Envelope::decode(raw)?.header()?.kind;
+    let content = MessageContent::decode(raw, layout.padding, decode)?;
+    let kind = content.header().kind;
     let profile = layout.body_profile(kind).map_err(|_| Error::Unsupported)?;
-    let message =
-        wire::message::Message::decode_with_profiles(raw, profile, layout.padding, decode)?;
+    let message = content.decode_body(profile)?;
     Prepared::new(message, output_profile, MAX_FRAME_BYTES)
 }

@@ -3,6 +3,7 @@ mod budget;
 mod image;
 mod labels;
 mod read;
+mod retire;
 mod store;
 pub(crate) use budget::{Budget, Lease, Shared};
 use image::{ImageRows, RowIndex};
@@ -15,7 +16,7 @@ use crate::{
     policy::{ReadPolicy, RecordView},
 };
 use alloc::{boxed::Box, rc::Rc, vec::Vec};
-use core::{alloc::Layout, fmt, mem};
+use core::{alloc::Layout, fmt, mem, num::NonZeroU64};
 use gnunet_gnsrecord::{RecordEncoding, RecordSet, validate_authoritative_iter};
 use gnunet_types::Error;
 use gnunet_wire::official::namestore::Records;
@@ -236,6 +237,7 @@ pub struct Row {
     pub(crate) records: OwnedRecords,
     pub(crate) hint: Option<SharedBytes>,
     pub(crate) serial: u64,
+    pub(crate) withdrawal: Option<NonZeroU64>,
 }
 impl Row {
     /// Construct recovery input. Core::new additionally validates canonical NFC,
@@ -247,7 +249,22 @@ impl Row {
         hint: Option<Zeroizing<Vec<u8>>>,
         serial: u64,
     ) -> Result<Self, Error> {
-        if serial == 0 || label.contains(&0) || hint.as_ref().is_some_and(|h| h.contains(&0)) {
+        Self::restore(zone, label, records, hint, serial, None)
+    }
+    /// Recover a durable row and any local private withdrawal horizon.
+    pub fn restore(
+        zone: Zone,
+        label: Vec<u8>,
+        records: OwnedRecords,
+        hint: Option<Zeroizing<Vec<u8>>>,
+        serial: u64,
+        withdrawal: Option<NonZeroU64>,
+    ) -> Result<Self, Error> {
+        if serial == 0
+            || label.contains(&0)
+            || hint.as_ref().is_some_and(|h| h.contains(&0))
+            || records.count() == 0 && (withdrawal.is_none() || hint.is_some())
+        {
             return Err(Error::InvalidInput);
         }
         Ok(Self {
@@ -256,6 +273,7 @@ impl Row {
             records,
             hint: hint.map(Shared::new),
             serial,
+            withdrawal,
         })
     }
     /// Explicit opaque original authority.
@@ -283,6 +301,11 @@ impl Row {
     pub const fn serial(&self) -> u64 {
         self.serial
     }
+    /// Local retention deadline for records a prior version could still cache.
+    #[must_use]
+    pub const fn withdrawal(&self) -> Option<NonZeroU64> {
+        self.withdrawal
+    }
     fn shared(&self) -> Self {
         Self {
             zone: self.zone.clone(),
@@ -290,6 +313,7 @@ impl Row {
             records: self.records.shared(),
             hint: self.hint.clone(),
             serial: self.serial,
+            withdrawal: self.withdrawal,
         }
     }
     fn payload_cost(&self) -> Result<usize, Error> {
@@ -317,6 +341,7 @@ impl fmt::Debug for Row {
 struct SnapshotData {
     image: ImageRows,
     revision: u64,
+    next_withdrawal_retirement: Option<NonZeroU64>,
     _lease: Lease,
 }
 /// Immutable original authority image and its retention credit. Clone never
@@ -379,14 +404,18 @@ fn hint_cost(hint: Option<&SharedBytes>) -> Result<usize, Error> {
             .ok_or(Error::Overflow)
     })
 }
-fn image_cost(image: &ImageRows) -> Result<usize, Error> {
+fn image_metadata(image: &ImageRows) -> Result<(usize, Option<NonZeroU64>), Error> {
     let mut cost = retained_cost([rc_cost::<SnapshotData>()?, image.storage_cost()?])?;
+    let mut retirement = None;
     for row in image.rows() {
         cost = cost
             .checked_add(row.payload_cost()?)
             .ok_or(Error::Overflow)?;
+        if let Some(at) = row.withdrawal_retirement()? {
+            retirement = Some(retirement.map_or(at, |current: NonZeroU64| current.min(at)));
+        }
     }
-    Ok(cost)
+    Ok((cost, retirement))
 }
 fn snapshot(
     image: ImageRows,
@@ -394,7 +423,7 @@ fn snapshot(
     mut lease: Lease,
     maximum: usize,
 ) -> Result<Snapshot, Error> {
-    let cost = image_cost(&image)?;
+    let (cost, next_withdrawal_retirement) = image_metadata(&image)?;
     if cost > maximum {
         return Err(Error::Capacity);
     }
@@ -402,6 +431,7 @@ fn snapshot(
     Ok(Snapshot(Shared::new(SnapshotData {
         image,
         revision,
+        next_withdrawal_retirement,
         _lease: lease,
     })))
 }
@@ -559,10 +589,53 @@ pub enum ChangeKind {
     EditBegin,
     /// Conditional advisory hint replacement.
     EditCancel,
+    /// Physical removal of expired withdrawal-only rows.
+    RetireWithdrawals,
 }
+
+enum Mutation {
+    Store(Code),
+    EditBegin(Query),
+    EditCancel,
+    RetireWithdrawals,
+}
+
+impl Mutation {
+    fn into_outcome(self) -> (ChangeKind, Option<Reply>) {
+        match self {
+            Self::Store(code) => (ChangeKind::Store, Some(Reply::Generic { code })),
+            Self::EditBegin(query) => (
+                ChangeKind::EditBegin,
+                Some(Reply::Edit {
+                    code: Code::NONE,
+                    query,
+                }),
+            ),
+            Self::EditCancel => (
+                ChangeKind::EditCancel,
+                Some(Reply::Generic { code: Code::NONE }),
+            ),
+            Self::RetireWithdrawals => (ChangeKind::RetireWithdrawals, None),
+        }
+    }
+}
+
 struct Delta {
     before: Option<RowIndex>,
     after: Option<RowIndex>,
+}
+impl Delta {
+    fn hint(row: RowIndex) -> Result<Vec<Self>, Error> {
+        let mut mutations = Vec::new();
+        mutations
+            .try_reserve_exact(1)
+            .map_err(|_| Error::Capacity)?;
+        mutations.push(Self {
+            before: Some(row),
+            after: Some(row),
+        });
+        Ok(mutations)
+    }
 }
 struct ChangeData {
     before: Snapshot,
@@ -574,7 +647,7 @@ struct ChangeData {
 /// Committed record change shared with bounded monitor owners. Clone retains
 /// immutable state; it never duplicates secrets or record payloads.
 #[derive(Clone)]
-pub struct Change(Rc<ChangeData>);
+pub struct Change(Shared<ChangeData>);
 impl Change {
     /// Original image before this actual commit.
     #[must_use]
@@ -594,15 +667,24 @@ impl Change {
     /// Actual complete changed-label count; a batch coalesces repeated labels.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.deltas.len()
+        match self.kind() {
+            ChangeKind::Store => self.0.deltas.len(),
+            ChangeKind::EditBegin | ChangeKind::EditCancel | ChangeKind::RetireWithdrawals => 0,
+        }
     }
     /// No record payload changed (e.g. hint-only mutation).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.deltas.is_empty()
+        self.len() == 0
     }
     /// Borrow original before/after rows by changed-label position.
     pub fn changed(&self, index: usize) -> Result<Changed<'_>, Error> {
+        if index >= self.len() {
+            return Err(Error::InvalidInput);
+        }
+        self.mutated(index)
+    }
+    fn mutated(&self, index: usize) -> Result<Changed<'_>, Error> {
         let d = self.0.deltas.get(index).ok_or(Error::InvalidInput)?;
         let before = d.before.map(|row| self.0.before.row(row)).transpose()?;
         let after = d.after.map(|row| self.0.after.row(row)).transpose()?;
@@ -638,7 +720,7 @@ pub struct Changed<'a> {
 struct Staged {
     transaction: Transaction,
     change: Change,
-    reply: Reply,
+    reply: Option<Reply>,
     next_record: u64,
     queued: bool,
 }
@@ -655,6 +737,29 @@ pub struct StageView<'a> {
     pub kind: ChangeKind,
     /// Actual original worker admission recorded.
     pub queued: bool,
+    change: &'a Change,
+}
+impl StageView<'_> {
+    /// Original bounded physical writes, including editor hints which remain
+    /// invisible to record monitors. Retains both images and their credits.
+    #[must_use]
+    pub fn persistence(&self) -> Persistence {
+        Persistence(self.change.clone())
+    }
+}
+/// Immutable physical row mutations of one prepared authority transaction.
+pub struct Persistence(Change);
+impl Persistence {
+    /// Kind of original mutation naming the columns to write.
+    #[must_use]
+    pub fn kind(&self) -> ChangeKind {
+        self.0.kind()
+    }
+
+    /// Borrow each touched row without copying record bytes, keys or hints.
+    pub fn rows_to_persist(&self) -> impl ExactSizeIterator<Item = Result<Changed<'_>, Error>> {
+        (0..self.0.0.deltas.len()).map(|index| self.0.mutated(index))
+    }
 }
 /// No provider effect, or one complete immutable provider plan.
 #[derive(Debug)]
@@ -668,8 +773,8 @@ pub enum Decision {
 /// value contains its prepared reply and immutable changes, with no new copies.
 #[derive(Debug)]
 pub struct Committed {
-    /// Actual original business reply.
-    pub reply: Reply,
+    /// Actual business reply, if the transaction came from a client command.
+    pub reply: Option<Reply>,
     /// Immutable committed changes for original monitors.
     pub change: Change,
 }
@@ -793,6 +898,7 @@ impl Core {
             after: s.change.after(),
             kind: s.change.kind(),
             queued: s.queued,
+            change: &s.change,
         })
     }
     fn zone(&self, key: SecretKeyView<'_>) -> Result<Zone, Error> {
@@ -805,11 +911,10 @@ impl Core {
         &mut self,
         image: ImageRows,
         deltas: Vec<Delta>,
-        kind: ChangeKind,
-        reply: Reply,
+        mutation: Mutation,
         next_record: u64,
         leases: (Lease, Lease),
-    ) -> Result<Decision, Error> {
+    ) -> Result<Transaction, Error> {
         let (lease, meta) = leases;
         let revision = self
             .current
@@ -818,7 +923,8 @@ impl Core {
             .ok_or(Error::Overflow)?;
         let next_tx = self.next_tx.checked_add(1).ok_or(Error::Overflow)?;
         let after = snapshot(image, revision, lease, self.limits.image_bytes)?;
-        let change = Change(Rc::new(ChangeData {
+        let (kind, reply) = mutation.into_outcome();
+        let change = Change(Shared::new(ChangeData {
             before: self.current.clone(),
             after,
             kind,
@@ -837,7 +943,7 @@ impl Core {
             queued: false,
         });
         self.next_tx = next_tx;
-        Ok(Decision::Prepared(transaction))
+        Ok(transaction)
     }
     fn reservation(&self, changed: usize) -> Result<(Lease, Lease), Error> {
         let image = self.budget.reserve(self.limits.image_bytes)?;
@@ -949,11 +1055,17 @@ impl Core {
             let (records, expires) = row.records.project(
                 name,
                 policy,
+                row.withdrawal,
                 snapshot.nickname(&zone, name)?,
                 self.critical,
                 self.limits.record_bytes,
             )?;
-            (true, records, row.hint.clone(), expires)
+            (
+                row.records.count() != 0 || records.count() != 0,
+                records,
+                row.hint.clone(),
+                expires,
+            )
         } else {
             (
                 false,
@@ -1004,7 +1116,7 @@ impl Core {
                 view: RecordView::Edit,
             },
         )?;
-        let Some(i) = index else {
+        let Some(i) = index.filter(|_| query.found()) else {
             return Ok(Decision::Immediate(Reply::Edit {
                 code: Code::NO_RESULTS,
                 query,
@@ -1017,7 +1129,7 @@ impl Core {
                 query,
             }));
         }
-        let (image, meta) = self.reservation(0)?;
+        let (image, meta) = self.reservation(1)?;
         let hint = if hint.is_empty() {
             None
         } else {
@@ -1026,15 +1138,12 @@ impl Core {
         let rows = self.current.0.image.with_hint(i, hint)?;
         self.plan(
             rows,
-            Vec::new(),
-            ChangeKind::EditBegin,
-            Reply::Edit {
-                code: Code::NONE,
-                query,
-            },
+            Delta::hint(i)?,
+            Mutation::EditBegin(query),
             self.next_record,
             (image, meta),
         )
+        .map(Decision::Prepared)
     }
     /// Conditionally replace the matching hint. Missing/mismatching values are
     /// actual no-ops; this is never treated as cancellation of another RPC.
@@ -1054,10 +1163,14 @@ impl Core {
         let Some(i) = self.current.0.image.label(&zone, name) else {
             return Ok(Decision::Immediate(Reply::Generic { code: Code::NONE }));
         };
-        if self.current.row(i)?.hint().unwrap_or(&[]) != expected || expected == replacement {
+        let row = self.current.row(i)?;
+        if row.records.count() == 0
+            || row.hint().unwrap_or(&[]) != expected
+            || expected == replacement
+        {
             return Ok(Decision::Immediate(Reply::Generic { code: Code::NONE }));
         }
-        let (image, meta) = self.reservation(0)?;
+        let (image, meta) = self.reservation(1)?;
         let hint = if replacement.is_empty() {
             None
         } else {
@@ -1066,12 +1179,12 @@ impl Core {
         let rows = self.current.0.image.with_hint(i, hint)?;
         self.plan(
             rows,
-            Vec::new(),
-            ChangeKind::EditCancel,
-            Reply::Generic { code: Code::NONE },
+            Delta::hint(i)?,
+            Mutation::EditCancel,
             self.next_record,
             (image, meta),
         )
+        .map(Decision::Prepared)
     }
     fn check_hint(&self, h: &[u8]) -> Result<(), Error> {
         if h.len() > self.limits.hint_bytes {

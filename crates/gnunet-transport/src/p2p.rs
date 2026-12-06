@@ -1,7 +1,7 @@
 //! Exact active TNG network framing from v0.29.1 production TRANSPORT handlers.
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
-use gnunet_wire::official::{Frame, MessageHeader, MessageType, message_type as mt};
+use gnunet_wire::official::{Frame, HEADER_LEN, MessageHeader, MessageType, message_type as mt};
 
 /// Validation signature purpose in the official GANA purpose registry.
 pub const CHALLENGE_PURPOSE: u32 = 35;
@@ -74,6 +74,12 @@ fn exact(input: &[u8], kind: u16, size: usize) -> Result<(), Error> {
     Ok(())
 }
 
+const fn fixed_header(kind: MessageType, size: u16) -> [u8; HEADER_LEN] {
+    let [size_hi, size_lo] = size.to_be_bytes();
+    let [kind_hi, kind_lo] = kind.value().to_be_bytes();
+    [size_hi, size_lo, kind_hi, kind_lo]
+}
+
 /// Current 48-byte unicast address challenge (1303), with no private fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Challenge {
@@ -83,9 +89,15 @@ pub struct Challenge {
     pub origin: u64,
 }
 impl Challenge {
+    pub(crate) const WIRE_LEN: usize = 48;
+
     /// Check the complete exact frame and reserved field.
     pub fn decode(input: &[u8]) -> Result<Self, Error> {
-        exact(input, 1303, 48)?;
+        exact(
+            input,
+            mt::TRANSPORT_ADDRESS_VALIDATION_CHALLENGE.value(),
+            Self::WIRE_LEN,
+        )?;
         if u32_at(input, 4)? != 0 {
             return Err(Error::Malformed);
         }
@@ -95,9 +107,12 @@ impl Challenge {
         })
     }
     /// Encode exactly the official network representation.
-    pub fn encode(self) -> [u8; 48] {
-        let mut out = [0; 48];
-        out[..4].copy_from_slice(&[0, 48, 5, 23]);
+    pub fn encode(self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0; Self::WIRE_LEN];
+        out[..HEADER_LEN].copy_from_slice(&fixed_header(
+            mt::TRANSPORT_ADDRESS_VALIDATION_CHALLENGE,
+            Self::WIRE_LEN as u16,
+        ));
         out[8..40].copy_from_slice(&self.nonce);
         out[40..48].copy_from_slice(&self.origin.to_be_bytes());
         out
@@ -116,9 +131,15 @@ pub struct Validation {
     pub validity: u64,
 }
 impl Validation {
+    pub(crate) const WIRE_LEN: usize = 120;
+
     /// Decode one exact response, rejecting a nonzero reserved field.
     pub fn decode(input: &[u8]) -> Result<Self, Error> {
-        exact(input, 1304, 120)?;
+        exact(
+            input,
+            mt::TRANSPORT_ADDRESS_VALIDATION_RESPONSE.value(),
+            Self::WIRE_LEN,
+        )?;
         if u32_at(input, 4)? != 0 {
             return Err(Error::Malformed);
         }
@@ -147,9 +168,12 @@ impl Validation {
         )
     }
     /// Encode exactly the official response.
-    pub fn encode(self) -> [u8; 120] {
-        let mut out = [0; 120];
-        out[..4].copy_from_slice(&[0, 120, 5, 24]);
+    pub fn encode(self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0; Self::WIRE_LEN];
+        out[..HEADER_LEN].copy_from_slice(&fixed_header(
+            mt::TRANSPORT_ADDRESS_VALIDATION_RESPONSE,
+            Self::WIRE_LEN as u16,
+        ));
         out[8..72].copy_from_slice(&self.signature);
         out[72..104].copy_from_slice(&self.nonce);
         out[104..112].copy_from_slice(&self.origin.to_be_bytes());
@@ -176,15 +200,24 @@ pub struct Flow {
     pub sync_ready: bool,
 }
 impl Flow {
+    pub(crate) const PREFIX_LEN: usize = 60;
+
+    // Only the official 32-bit wire counter wraps. Its sender stamp keeps
+    // increasing, allowing the receiver to distinguish rollover from replay.
+    pub(crate) const fn following_sequence(&self) -> u32 {
+        self.sequence.wrapping_add(1)
+    }
+
     /// Parse fixed fields and every variable address entry before accepting any.
     pub fn decode(input: &[u8]) -> Result<Self, Error> {
         let f = Frame::decode(input)?;
-        if f.header().message_type().value() != 1221 || input.len() < 60 {
+        if f.header().message_type() != mt::TRANSPORT_FLOW_CONTROL || input.len() < Self::PREFIX_LEN
+        {
             return Err(Error::Malformed);
         }
         let count = u32_at(input, 52)?;
         let total = u32_at(input, 56)? as usize;
-        let mut offset = 60usize;
+        let mut offset = Self::PREFIX_LEN;
         let mut actual = 0usize;
         for _ in 0..count {
             let length = u32_at(input, offset)? as usize;
@@ -211,9 +244,12 @@ impl Flow {
         })
     }
     /// Encode a flow update without address advertisements.
-    pub fn encode(self) -> [u8; 60] {
-        let mut out = [0; 60];
-        out[..4].copy_from_slice(&[0, 60, 4, 197]);
+    pub fn encode(self) -> [u8; Self::PREFIX_LEN] {
+        let mut out = [0; Self::PREFIX_LEN];
+        out[..HEADER_LEN].copy_from_slice(&fixed_header(
+            mt::TRANSPORT_FLOW_CONTROL,
+            Self::PREFIX_LEN as u16,
+        ));
         out[4..8].copy_from_slice(&self.sequence.to_be_bytes());
         for (offset, value) in [
             (8, self.inbound_window),
@@ -448,34 +484,59 @@ pub(crate) fn backchannel_fields(input: &[u8], offset: usize) -> Result<Backchan
 impl<'a> Backchannel<'a> {
     /// Decode one complete official network envelope, with no private fields.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
-        if Frame::decode(input)?.header().message_type().value() != 1213 {
+        if Frame::decode(input)?.header().message_type() != mt::TRANSPORT_BACKCHANNEL_ENCAPSULATION
+        {
             return Err(Error::Malformed);
         }
-        backchannel_fields(input, 4)
+        backchannel_fields(input, HEADER_LEN)
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn message_range(self) -> core::ops::Range<usize> {
+        HEADER_LEN..HEADER_LEN + self.message.len()
     }
     /// Emit exactly header4, nested frame and terminated target prefix.
     /// All structure/length/capacity checks precede output mutation.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        self.prepare()?.encode(out)
+    }
+
+    pub(crate) fn prepare(&self) -> Result<PreparedBackchannel<'a>, Error> {
         Frame::decode(self.message)?;
         if self.communicator.contains(&0) {
             return Err(Error::Malformed);
         }
-        let n = 4usize
-            .checked_add(self.message.len())
-            .and_then(|n| n.checked_add(self.communicator.len()))
+        let length = self
+            .message
+            .len()
+            .checked_add(self.communicator.len())
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::Overflow)?;
-        if n > u16::MAX as usize {
-            return Err(Error::TooLarge);
-        }
-        if out.len() < n {
-            return Err(Error::Capacity);
-        }
-        header(out, 1213, n)?;
-        let end = 4 + self.message.len();
-        out[4..end].copy_from_slice(self.message);
-        out[end..n - 1].copy_from_slice(self.communicator);
-        out[n - 1] = 0;
-        Ok(n)
+        Ok(PreparedBackchannel {
+            header: MessageHeader::new(mt::TRANSPORT_BACKCHANNEL_ENCAPSULATION, length)?,
+            body: *self,
+        })
+    }
+}
+
+pub(crate) struct PreparedBackchannel<'a> {
+    header: MessageHeader,
+    body: Backchannel<'a>,
+}
+
+impl PreparedBackchannel<'_> {
+    pub(crate) const fn encoded_len(&self) -> usize {
+        self.header.size()
+    }
+
+    pub(crate) fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        let length = self.encoded_len();
+        let out = out.get_mut(..length).ok_or(Error::Capacity)?;
+        self.header.encode(out)?;
+        let end = HEADER_LEN + self.body.message.len();
+        out[HEADER_LEN..end].copy_from_slice(self.body.message);
+        out[end..length - 1].copy_from_slice(self.body.communicator);
+        out[length - 1] = 0;
+        Ok(length)
     }
 }

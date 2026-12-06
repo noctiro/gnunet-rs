@@ -1,8 +1,4 @@
 //! Actual generated raw32 namespace signing and native refusal boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible key-file tests assert actual file preservation and official signature/decryption"
-)]
 use super::{Cause, KeyFile, Stage};
 use gnunet_fs::{
     Content, Uri, metadata,

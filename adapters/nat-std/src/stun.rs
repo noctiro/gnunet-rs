@@ -4,7 +4,6 @@
 use crate::{
     Error,
     deadline::{Bounds, Gate},
-    interfaces::{native, portable},
     resolve::Lookup,
 };
 use gnunet_client_host::resolution::SharedResolution;
@@ -63,7 +62,7 @@ impl Servers {
     }
 
     /// Iterate over the configured hosts and ports in deployment order.
-    pub fn iter(&self) -> impl Iterator<Item = (&[u8], u16)> + '_ {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], u16)> + '_ {
         self.0.iter().map(|(host, port)| (host.as_slice(), *port))
     }
 }
@@ -73,17 +72,12 @@ pub const DEFAULT_FREQUENCY_MICROS: u64 = 300_000_000;
 /// Explicit bounded request policy; no socket is created by this type.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Maximum actual Resolver addresses/transactions.
+    /// Maximum distinct server addresses and transactions in the socket family.
     pub addresses: usize,
-    /// Enable standard IPv6 STUN when the caller socket isIPv6.
-    pub ipv6: bool,
 }
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            addresses: 32,
-            ipv6: false,
-        }
+        Self { addresses: 32 }
     }
 }
 /// Actual local send facts, never a mapped address/reachability receipt.
@@ -123,7 +117,6 @@ pub struct Request {
     socket: Arc<UdpSocket>,
     gate: Gate,
     lookup: Lookup,
-    limits: Limits,
     port: u16,
     index: usize,
     pending: Option<Attempt>,
@@ -134,7 +127,7 @@ pub struct Request {
 }
 impl Request {
     /// Start real selected-Resolver DNS and reserve the original bounded clock
-    /// listener. The UDP socket has already been actually bound by the caller.
+    /// listener. The caller's bound UDP socket selects the address family.
     pub fn start(
         resolver: SharedResolution,
         clock: Arc<dyn RuntimeClock>,
@@ -151,7 +144,13 @@ impl Request {
             return Err(Fault::InvalidInput.into());
         }
         let gate = Gate::new(clock, bounds)?;
-        let lookup = Lookup::start(&resolver, &gate, server, limits.addresses)?;
+        let lookup = Lookup::start_for_socket(
+            &resolver,
+            &gate,
+            server,
+            limits.addresses,
+            socket.local_addr()?,
+        )?;
         let mut transactions = Vec::new();
         transactions
             .try_reserve_exact(limits.addresses)
@@ -160,7 +159,6 @@ impl Request {
             socket,
             gate,
             lookup,
-            limits,
             port,
             index: 0,
             pending: None,
@@ -201,10 +199,7 @@ impl Request {
         }
         if let Some(attempt) = &mut self.pending {
             let server = attempt.transaction.server();
-            let n = match self
-                .socket
-                .poll_send_to(cx, &attempt.packet, native(server))
-            {
+            let n = match self.socket.poll_send_to(cx, &attempt.packet, server.into()) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     self.pending = None;
@@ -256,14 +251,10 @@ impl Request {
         }
         if let Some(&ip) = self.lookup.addresses().get(self.index) {
             self.index += 1;
-            let local = self.socket.local_addr()?;
-            if ip.is_ipv6() != local.is_ipv6() || ip.is_ipv6() && !self.limits.ipv6 {
-                return Poll::Ready(Ok(Event::Activity));
-            }
-            let server = portable(SocketAddr::new(ip, self.port));
+            let server = SocketAddress::from(SocketAddr::new(ip, self.port));
             let now = self.gate.check()?;
             let mut id = [0; 12];
-            getrandom::fill(&mut id).map_err(Error::Entropy)?;
+            gnunet_native::entropy::fill_native(&mut id).map_err(Error::Entropy)?;
             let transaction = Transaction::new(id, server, self.gate.bounds().expires(), now)?;
             let mut packet = [0; 20];
             stun::binding_request(&id, &mut packet)?;
@@ -303,7 +294,7 @@ impl Request {
             return Err(Fault::StaleGeneration.into());
         }
         let now = self.gate.check()?;
-        let sender = portable(sender);
+        let sender = SocketAddress::from(sender);
         for transaction in &mut self.transactions {
             if transaction.server() != sender {
                 continue;
@@ -373,3 +364,6 @@ pub fn parse_server(input: &str) -> Result<(&str, u16), Fault> {
     }
     Ok((host, port))
 }
+
+#[cfg(test)]
+mod tests;

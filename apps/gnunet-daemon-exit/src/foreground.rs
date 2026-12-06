@@ -355,7 +355,7 @@ pub(super) async fn scheduled(
         None => (None, None),
     };
     #[cfg(windows)]
-    let (mut readiness, notification) = crate::readiness::prepare(ready);
+    let (readiness, notification) = crate::readiness::prepare(ready);
     #[cfg(unix)]
     let notification = async { Ok::<(), Failure>(()) };
     let result = async {
@@ -393,18 +393,11 @@ pub(super) async fn scheduled(
     }
     .await;
     #[cfg(windows)]
-    if result.is_err() {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), readiness.failure()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => cleanup.retain(Stage::Readiness, error),
-            Err(_) => cleanup.retain(
-                Stage::Readiness,
-                Box::new(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "EXIT failure notification deadline",
-                )),
-            ),
-        }
+    if result.is_err()
+        && let Err(error) =
+            gnunet_program_host::service::notify_startup_failure(readiness.into_writer()).await
+    {
+        cleanup.retain(Stage::Readiness, error);
     }
     result
 }
@@ -929,7 +922,7 @@ async fn run(
                         Box::new(crate::lifecycle::TunLoss(loss)),
                     );
                 }
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 if let Some(report) = source.reap_helper().await {
                     cleanup.helper(report);
                 }
@@ -1062,7 +1055,7 @@ async fn run(
         );
     }
     owners.shutdown();
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     if let Some(report) = owners.exit.reap_helper().await {
         cleanup.helper(report);
     }

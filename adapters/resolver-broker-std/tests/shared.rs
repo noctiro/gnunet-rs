@@ -1,8 +1,4 @@
 //! Real owned native local peers for the one shared Resolver MQ and callback authority.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible OS tests assert real original-connection and callback invariants"
-)]
 use gnunet_client::resolver::{FamilyProfile, Reply as WireReply, Request, encode_response};
 use gnunet_config::Configuration;
 use gnunet_resolver_broker::{
@@ -503,9 +499,8 @@ fn existing_mq_admission_owns_frame_before_immediate_cancel_or_another_drive() -
     })
 }
 
-#[path = "../../ipc-unix/tests/support/clock_source.rs"]
-pub mod clock_source;
-use clock_source::Adjustable as SourceClock;
+use clock::AdjustableClock as SourceClock;
+use gnunet_test_fixtures::clock;
 #[test]
 fn callback_stack_survives_source_clock_backwards_before_other_due_timeout() -> Result {
     runtime()?.block_on(async {

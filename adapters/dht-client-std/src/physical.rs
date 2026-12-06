@@ -3,22 +3,11 @@ use gnunet_service_runtime::framing::{ReceiveLayout, ReceiveStorage};
 use gnunet_wire::official::message_type;
 
 const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
-    ReceiveLayout {
-        message_type: message_type::DHT_CLIENT_RESULT,
-        headroom: 0,
-    },
-    ReceiveLayout {
-        message_type: message_type::DHT_MONITOR_GET_RESP,
-        headroom: 0,
-    },
-    ReceiveLayout {
-        message_type: message_type::DHT_MONITOR_PUT,
-        headroom: 0,
-    },
-    ReceiveLayout {
-        message_type: message_type::DHT_CLIENT_HELLO_URL,
-        headroom: 0,
-    },
+    // GNS and FS may keep the payload within a budget that excludes spare capacity.
+    ReceiveLayout::exact(message_type::DHT_CLIENT_RESULT),
+    ReceiveLayout::large(message_type::DHT_MONITOR_GET_RESP, 0),
+    ReceiveLayout::large(message_type::DHT_MONITOR_PUT, 0),
+    ReceiveLayout::large(message_type::DHT_CLIENT_HELLO_URL, 0),
 ]);
 
 // Native CLIENT lifecycle only; the pure DHT client owns protocol/epoch authority.
@@ -37,7 +26,7 @@ pub(super) struct Physical<'a> {
     pub(super) port_error: Option<PortError>,
     pub(super) clock_refused: bool,
     pub(super) wait: Option<Pin<Box<Sleep>>>,
-    pub(super) limits: Limits,
+    framing: FrameLimits,
 }
 pub(super) enum ConnectionStep {
     Attached,
@@ -48,8 +37,7 @@ fn clock_error(error: ProtocolError) -> Error {
     Error::Io(PortError::mark(io::Error::other(error)))
 }
 impl<'a> Physical<'a> {
-    pub(super) fn new(source: EndpointSource, limits: Limits) -> Result<Self, Error> {
-        limits.validate()?;
+    pub(super) fn new(source: EndpointSource, framing: FrameLimits) -> Result<Self, Error> {
         let clock = source.clock();
         let subscription = clock.subscribe().map_err(clock_error)?;
         Ok(Self {
@@ -67,7 +55,7 @@ impl<'a> Physical<'a> {
             port_error: None,
             clock_refused: false,
             wait: None,
-            limits,
+            framing,
         })
     }
     pub(super) fn detach(&mut self) {
@@ -196,7 +184,7 @@ impl<'a> Physical<'a> {
                 self.attempt = None;
                 self.framed = Some(Framed::with_receive_storage(
                     connection,
-                    self.limits.framing(),
+                    self.framing,
                     RECEIVE_STORAGE,
                 )?);
                 Poll::Ready(Ok(ConnectionStep::Attached))

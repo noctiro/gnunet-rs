@@ -1,11 +1,12 @@
 //! One explicit management transaction driven on the application's main thread.
 use super::arguments::{Command, Options};
-use crate::{Failure, settings::Settings};
-use gnunet_native::dns_proxy::{
+use crate::Failure;
+use gnunet_apple_dns_proxy::{
     application::{Application, Identity},
     extension::{self, Finished, ReplacementPolicy},
     management::{Configuration, Manager, Mode, Operation},
 };
+use gnunet_dns_config::configuration::provider::Provider;
 use std::{
     io::{self, Write},
     task::{Context, Poll, Waker},
@@ -86,12 +87,11 @@ impl Driver {
                 .join("Contents/Library/SystemExtensions")
                 .join(format!("{}.systemextension", identity.provider_identifier))
                 .join("Contents");
-            let config = crate::provider::configuration::load(
+            Provider::load(
                 configuration,
                 &contents.join("Resources"),
                 &contents.join("MacOS"),
             )?;
-            Settings::read_provider(&config)?.statistics.validate()?;
         }
         Ok(Self {
             identity,

@@ -8,6 +8,7 @@
 pub mod channel;
 /// Caller-owned configuration that is sampled only at documented CLIENT effects.
 mod client_transport;
+pub use client_transport::ConnectionAttempt;
 mod live_configuration;
 /// Shared local operation and end observation ownership.
 pub mod operations;
@@ -16,15 +17,8 @@ pub mod presence;
 /// Typed process Resolver effects, independent of the broker implementation.
 pub mod resolution;
 use gnunet_config::Configuration;
-use gnunet_service_runtime::connection::Connection;
 pub use live_configuration::LiveConfiguration;
-use std::{
-    future::Future,
-    io,
-    path::PathBuf,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use std::{io, path::PathBuf};
 
 /// Owned poll-time gate for a retained Send connection attempt. The callback
 /// reads original caller cancellation/time/known-source state only; it must not
@@ -43,13 +37,7 @@ impl Endpoint {
         service: &'static [u8],
         resolution: crate::resolution::SharedResolution,
     ) -> Result<Self, ConnectError> {
-        client_transport::Source::Configuration {
-            config: Box::new(config),
-            service,
-            resolution,
-        }
-        .resolve()
-        .map(Self)
+        client_transport::configured_endpoint(&config, service, resolution).map(Self)
     }
     /// Cache TCP for this MQ; reread live service UNIXPATH only at later attempts.
     /// Resolver selection is owned independently by the supplied shared context.
@@ -74,29 +62,13 @@ impl Endpoint {
     }
     /// Own the original partial socket/DNS attempt across canceled wait futures.
     pub fn attempt(&self, round: u64) -> ConnectionAttempt {
-        ConnectionAttempt(client_transport::attempt(self.0.clone(), round))
+        self.0.attempt(round, None)
     }
     /// Retain an owned original gate through actual Resolver/probe/connect
     /// callbacks, including each native connect poll and socket option phase.
     /// No borrowed poll callback escapes into the Send connection future.
     pub fn attempt_guarded(&self, round: u64, guard: ConnectGuard) -> ConnectionAttempt {
-        ConnectionAttempt(client_transport::attempt_guarded(
-            self.0.clone(),
-            round,
-            Some(guard),
-        ))
-    }
-}
-
-/// One owned connection attempt; no application frames are submitted by it.
-#[must_use = "the connection attempt must be polled or explicitly dropped"]
-pub struct ConnectionAttempt(Pin<Box<dyn Future<Output = io::Result<Connection>> + Send>>);
-
-impl Future for ConnectionAttempt {
-    type Output = io::Result<Connection>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.get_mut().0.as_mut().poll(cx)
+        self.0.attempt(round, Some(guard))
     }
 }
 
@@ -116,12 +88,22 @@ impl EndpointSource {
         Ok(fixed)
     }
     /// Freeze only the selected Unix/TCP endpoint and share its immutable names
-    /// across later logical MQs. Live configuration is first actually snapshotted;
-    /// its future replacement cannot retarget this explicit fixed profile. This
-    /// performs configuration selection only, never DNS/socket/timer/native IO.
+    /// across later logical MQs. A live source is read once; later replacement
+    /// cannot retarget this fixed profile. Selection starts no DNS lookup,
+    /// socket connection or timer.
     /// The same original clock and explicit process Resolver remain selected.
     pub fn fixed_endpoint(&self) -> Result<Self, ConnectError> {
         self.0.fixed_endpoint().map(Self)
+    }
+    /// Select and own the fixed Unix/TCP endpoint from one configuration section.
+    /// Retains only the endpoint, caller's Resolver and its clock. Creating the
+    /// selection never opens a socket or starts DNS resolution.
+    pub fn fixed_configuration(
+        config: &Configuration,
+        service: &[u8],
+        resolution: resolution::SharedResolution,
+    ) -> Result<Self, ConnectError> {
+        client_transport::Source::fixed_configuration(config, service, resolution).map(Self)
     }
     /// Dynamic storage shared by one fixed endpoint selection: original path and
     /// hostname capacities plus its two Arc payloads/control words. Duplicates
@@ -133,8 +115,8 @@ impl EndpointSource {
         self.0.fixed_storage_bytes()
     }
     /// Freeze a bounded caller group. Sources sharing the same LiveConfiguration
-    /// all derive from one coherent configuration copy, even when that live object
-    /// is concurrently replaced. Separate domains remain separate. No socket opens.
+    /// retain one coherent configuration copy, even if it is concurrently replaced.
+    /// This opens no socket.
     pub fn snapshot_all<const N: usize>(sources: [&Self; N]) -> Result<[Self; N], ConnectError> {
         client_transport::Source::snapshots(sources.map(|s| &s.0)).map(|fixed| fixed.map(Self))
     }
@@ -163,7 +145,7 @@ impl EndpointSource {
         resolution: resolution::SharedResolution,
     ) -> Self {
         Self(client_transport::Source::Configuration {
-            config: Box::new(config),
+            config: std::sync::Arc::new(config),
             service,
             resolution,
         })
@@ -193,6 +175,26 @@ impl EndpointSource {
         self.0.resolve().map(Endpoint)
     }
 }
+/// Whether a native stream I/O failure indicates a lost connection. A clock or
+/// resolver refusal retains its own meaning even when it reports the same errno.
+#[must_use]
+pub fn is_stream_loss(error: &io::Error) -> bool {
+    use io::ErrorKind;
+    resolution::PortError::from_io(error).is_none()
+        && matches!(
+            error.kind(),
+            ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::NotConnected
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+                | ErrorKind::NetworkDown
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+        )
+}
+
 /// Boundary failures from the OS, original deadline or official message validation.
 #[derive(Debug)]
 pub enum ConnectError {

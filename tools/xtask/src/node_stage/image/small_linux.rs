@@ -5,7 +5,7 @@ use super::{ImagePaths, NodePolicy, Result, format_json};
 use serde_json::json;
 use std::path::Path;
 
-pub(super) const TARGET: &str = "armv7-unknown-linux-musleabi";
+pub(super) use crate::profiles::node::SMALL_LINUX_TARGET as TARGET;
 pub(super) const PATHS: ImagePaths = ImagePaths {
     executable: "/bin/gnunet-node",
     runtime_root: "/storage/data/",

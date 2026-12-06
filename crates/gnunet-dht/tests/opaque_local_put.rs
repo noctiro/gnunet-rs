@@ -1,11 +1,7 @@
 //! Local validation, cache placement and original forwarding boundaries.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions inspect actual fallible owner transitions; this source does not claim an execution result"
-)]
+use core::num::NonZeroUsize;
 use gnunet_block::ReplyEvaluation;
-use gnunet_crypto::{EddsaPrivateKey, Entropy, hash512};
 use gnunet_dht::{
     network::{
         Filter, Job, JobKind, KeyedValidity, NetworkBlocks, NetworkOwner, Peer, Policy, Work,
@@ -13,10 +9,13 @@ use gnunet_dht::{
     path,
     routing::{Estimate, PeerBloom, peer_key},
     service::{
-        Blocks, Instance, Limits, LocalOwner, Outcome, TypeCapability, ValidatedReply, Validity,
+        Blocks, CacheAction, CacheQueueLimits, Instance, Limits, LocalOwner, Outcome,
+        TypeCapability, ValidatedReply, Validity,
     },
 };
-use gnunet_types::Error;
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_hash::hash512;
+use gnunet_types::{Entropy, Error};
 use gnunet_wire::official::{
     AbsoluteTime, FrameBuffer,
     dht::{PUT_FIXED_LEN, Path, PutMessage, RouteOptions, ipc},
@@ -130,6 +129,38 @@ fn large_put(marker: u8) -> Result<FrameBuffer, Error> {
     }
     .encode(frame.bytes_mut())?;
     Ok(frame)
+}
+
+#[test]
+fn local_put_rejects_excess_replication_before_block_or_routing_work() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut owner = owner(&mut instance)?;
+    let client = owner.connect_client()?;
+    let options = u32::from(RouteOptions::DEMULTIPLEX_EVERYWHERE.bits());
+    let mut blocks = Registry {
+        capability: Ok(TypeCapability::Installed),
+        validity: Validity::Valid,
+        validations: 0,
+    };
+    let (local, network) = (owner.local_snapshot(), owner.snapshot());
+    for replication in [17, u32::MAX] {
+        let frame = frame_with_replication(KIND, options, replication)?;
+        assert_eq!(
+            owner.ingest_client(client, &frame, 10, &mut blocks, &mut NoEntropy),
+            Err(Error::InvalidInput)
+        );
+        assert_eq!(blocks.validations, 0);
+        assert_eq!((owner.local_snapshot(), owner.snapshot()), (local, network));
+    }
+    let frame = frame_with_replication(KIND, options, 16)?;
+    assert_eq!(
+        owner.ingest_client(client, &frame, 10, &mut blocks, &mut ZeroEntropy)?,
+        Outcome::Cached
+    );
+    assert_eq!(blocks.validations, 1);
+    assert_eq!(owner.local_snapshot().cache_records, 1);
+    assert_eq!(owner.snapshot().unrouted_puts, 1);
+    Ok(())
 }
 
 #[test]
@@ -308,6 +339,75 @@ fn owned_put_keeps_exact_fit_in_each_retention_budget() -> Result<(), Error> {
     assert_eq!(owner.local_snapshot().cache_bytes, 2 * payload_len);
     Ok(())
 }
+
+#[test]
+fn external_cache_counts_receive_backing_independently_of_forwarding() -> Result<(), Error> {
+    const VALUE: u8 = 0x5d;
+    for (fits_cache_queue, fits_full_backing) in [(true, true), (true, false), (false, false)] {
+        let mut input = large_put(VALUE)?;
+        let payload_len = input.len() - ipc::PUT_FIXED_LEN;
+        let original = input[ipc::PUT_FIXED_LEN..].as_ptr();
+        let capacity = input.retained_bytes();
+        let queue_bytes = if fits_full_backing {
+            capacity
+        } else {
+            payload_len - usize::from(!fits_cache_queue)
+        };
+        let mut instance = Instance::new();
+        let local = LocalOwner::with_external_cache(
+            &mut instance,
+            Limits {
+                cache_bytes: payload_len,
+                ..Limits::default()
+            },
+            CacheQueueLimits {
+                requests: NonZeroUsize::MIN,
+                bytes: NonZeroUsize::new(queue_bytes).ok_or(Error::InvalidInput)?,
+            },
+        )?;
+        let mut owner = NetworkOwner::new(
+            local,
+            [1; 32],
+            gnunet_dht::network::Limits {
+                unrouted_put_bytes: capacity,
+                ..gnunet_dht::network::Limits::default()
+            },
+            Policy {
+                estimate: Estimate::new(1.0)?,
+            },
+        )?;
+        let mut blocks = Registry {
+            capability: Ok(TypeCapability::Installed),
+            validity: Validity::Valid,
+            ..Registry::absent()
+        };
+        let client = owner.connect_client()?;
+        assert_eq!(
+            owner.ingest_client_frame(client, input.input(), 10, &mut blocks, &mut NoEntropy)?,
+            Outcome::UncachedPut
+        );
+        assert!(input.is_empty());
+        assert_eq!(owner.put_stats().payload_bytes, capacity);
+        assert_eq!(owner.local_snapshot().cache_records, 0);
+        match (fits_cache_queue, owner.take_cache_action()) {
+            (true, Some(CacheAction::Store(row))) => {
+                let bytes = row.payload.bytes();
+                let shared = fits_full_backing && cfg!(feature = "shared-frame");
+                assert_eq!(bytes.len(), payload_len);
+                assert!(bytes.iter().all(|byte| *byte == VALUE));
+                assert_eq!(bytes.as_ptr() == original, shared);
+                assert_eq!(
+                    row.payload.retained_bytes(),
+                    if shared { capacity } else { payload_len }
+                );
+            }
+            (false, None) => {}
+            _ => return Err(Error::Conflict),
+        }
+    }
+    Ok(())
+}
+
 fn outgoing<'id>(owner: &NetworkOwner<'id>) -> Result<(Job<'id>, Peer<'id>), Error> {
     for work in owner.work() {
         if let Work::Send {

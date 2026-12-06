@@ -3,10 +3,11 @@
 use super::{
     Blocks, LocalOwner, Outcome, Query, Reply, TypeCapability, ValidatedBlock, Validity,
     output::{Prepared, Queue, Stage},
-    replies::{BlockNotice, PreparedUpdates, QueryUpdates},
+    replies::{BlockNotice, PreparedUpdates, QueryUpdates, ReplyContext},
 };
+use crate::routing::MAX_REPLICATION;
 use alloc::vec::Vec;
-use gnunet_crypto::hash512;
+use gnunet_hash::hash512;
 use gnunet_types::Error;
 use gnunet_wire::official::dht::{RouteOptions, ipc};
 
@@ -22,8 +23,9 @@ impl<'data> LocalPut<'data> {
         block_bytes: usize,
         blocks: &mut impl Blocks,
     ) -> Result<Option<Self>, Error> {
-        // ANY is a query wildcard. Local PUT has no predecessor/path field.
-        if message.block_type == 0 {
+        // The C service rejects oversized local PUT replication before block processing.
+        // ANY is a query wildcard, and a local PUT has no predecessor/path field.
+        if message.replication > MAX_REPLICATION as u32 || message.block_type == 0 {
             return Err(Error::InvalidInput);
         }
         if message.options & u32::from(RouteOptions::TRUNCATED.bits()) != 0 {
@@ -46,6 +48,14 @@ impl<'data> LocalPut<'data> {
             }
         };
         Ok(Some(Self { message, hash }))
+    }
+
+    pub(super) const fn request(&self) -> &ipc::Put<'data> {
+        &self.message
+    }
+
+    pub(super) const fn replication(&self) -> u16 {
+        self.message.replication as u16
     }
 
     fn reply(&self) -> Reply<'data> {
@@ -80,7 +90,17 @@ impl<'data> LocalPut<'data> {
             replication: self.message.replication,
         };
         let queries = if let Some(block) = self.block() {
-            Some(owner.stage_block_replies(&mut stage, &block, None, Some(notice), now, blocks)?)
+            Some(owner.stage_block_replies(
+                &mut stage,
+                &block,
+                ReplyContext {
+                    query_key: block.reply.key,
+                    notice: Some(notice),
+                    prepared: None,
+                },
+                now,
+                blocks,
+            )?)
         } else {
             // An absent handler permits forwarding and observation, but
             // confers no authority to feed a query or the validated cache.
@@ -152,7 +172,13 @@ impl<'id> LocalOwner<'id> {
         )?;
         let cached = put
             .block()
-            .is_some_and(|block| self.cache.store(&block, now, &mut self.payloads, None));
+            .is_some_and(|block| match &mut self.external_cache {
+                Some(cache) => {
+                    cache.offer(&block);
+                    false
+                }
+                None => self.cache.store(&block, now, &mut self.payloads, None),
+            });
         Ok(delivery.commit(cached))
     }
 }

@@ -2,6 +2,65 @@
 use super::*;
 
 #[tokio::test(flavor = "current_thread")]
+async fn sequential_send_results_reuse_storage_after_partial_ipc_writes() -> Test {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let local = Identity::from_seed([3; 32]);
+        let (mut owner, mut service) = owner(&local).await?;
+        let scratch = Scratch::new()?;
+        let mut journal = Journal::open(&scratch.0, local.peer(), 2)?;
+        drain(&mut owner).await?;
+        check(matches!(
+            Request::decode(&read_frame(&mut service).await?)?,
+            Request::Register { .. }
+        ))?;
+
+        let peer = Identity::from_seed([5; 32]).peer();
+        let queue = 1;
+        let reject_entropy = Cell::new(true);
+        let mut first = None;
+        for bytes in [1, 2] {
+            let mid = [bytes; 8];
+            service
+                .write_all(&send(peer, queue, mid, &[0, 4, 0, 0])?)
+                .await?;
+            while owner.effects.is_empty() {
+                poll_fn(|cx| {
+                    owner.poll_step(
+                        cx,
+                        &local,
+                        &mut journal,
+                        100,
+                        &mut Random(&reject_entropy),
+                        &mut |_| Ok(1),
+                    )
+                })
+                .await?;
+            }
+            let frame = &owner.effects.front().ok_or(Error::Stale)?.frame;
+            let ptr = frame.bytes().as_ptr().addr();
+            if let Some(first) = first {
+                check(ptr == first)?;
+            } else {
+                first = Some(ptr);
+            }
+
+            check(matches!(owner.admit_effect()?, Some(Activity::Admitted)))?;
+            poll_fn(|cx| owner.write(cx)).await?;
+            check(
+                owner
+                    .pending_mq
+                    .as_ref()
+                    .is_some_and(|pending| pending.written_bytes == IPC_SLICE),
+            )?;
+            drain(&mut owner).await?;
+            ack(&read_frame(&mut service).await?, peer, queue, mid, false)?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn native_destination_failure_keeps_the_shared_socket_and_other_endpoint() -> Test {
     tokio::time::timeout(Duration::from_secs(5), native_failure()).await?
 }

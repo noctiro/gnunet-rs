@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -24,8 +23,11 @@ PIN='346358e26d4dcc2dc4f51bef5d52dca29c7d8165'
 BASE=Path(__file__).resolve().parents[1]
 TOOLS=BASE.parents[1]/"tools"
 sys.path.insert(0,str(TOOLS))
-from rust_toolchain import rust_channel
-PACKAGE=BASE/'candidate' if (BASE/'candidate/Cargo.toml.in').is_file() else BASE
+from rust_build.lints import LINTS_SOURCE
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
+from rust_build.sources import package_sources
+from candidate import check_full_suite, all_features_manifest, dependency_contract, noalloc_graph, prepare_candidate
+PACKAGE=BASE
 TEST='gcm::tests::normal_c_gcrypt_and_exact_udp_source_components_accept_actual_rust_ciphertexts'
 NIST_SHA='c77264d9042f947a5f64a14f8e429a18b789e24ac88da2703a63d99448b50e9a'
 APPROVED={('ghash','0.6.0'):'2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5',('polyval','0.7.3'):'f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd'}
@@ -60,21 +62,6 @@ def registry(lock):
         if fields.get('source','').startswith('registry+'):
             result[(fields['name'],fields['version'])]=(fields['source'],fields['checksum'])
     return result
-
-def noalloc(metadata,manifest):
-    packages={p['id']:p for p in metadata['packages']};nodes={n['id']:n for n in metadata['resolve']['nodes']};root=next(p['id'] for p in metadata['packages'] if Path(p['manifest_path']).resolve()==manifest)
-    pending=[root];observed={}
-    while pending:
-        ident=pending.pop()
-        if ident in observed:continue
-        package=packages[ident];features=nodes[ident]['features']
-        if {'alloc','std'}&set(features):raise ValueError('normal dependency graph enabled alloc/std: '+package['name'])
-        observed[ident]={'name':package['name'],'features':features}
-        for dep in nodes[ident]['deps']:
-            if not any(item['kind'] is None for item in dep['dep_kinds']):continue
-            if any('proc-macro' in target['kind'] for target in packages[dep['pkg']]['targets']):continue
-            pending.append(dep['pkg'])
-    return observed
 
 def approved_sources(metadata,out):
     nodes={row['id']:row for row in metadata['resolve']['nodes']};records=[];paths=[]
@@ -157,25 +144,22 @@ def run(args,out):
     ownership_path=baseline/'tools/ownership.py';ownership_helpers=load('gcm_ownership_helpers',ownership_path)
     def discover_paths():
         cpaths=[source/line for line in subprocess.check_output(['git','ls-files'],cwd=source,text=True).splitlines() if (source/line).is_file()]
-        paths=files(PACKAGE)+files(BASE/'reference')+files(BASE/'tools')+cpaths+list(linked)+[TOOLS/'rust_toolchain.py',repo/'rust-toolchain.toml',helper,ref,build/'gnunet_private_config.h',build/'src/include/gnunet_config.h',build/'compile_commands.json',repo/'Cargo.toml',repo/'Cargo.lock',repo/'rust-toolchain.toml',ownership_path,baseline/'Cargo.toml']
+        paths=files(PACKAGE)+files(BASE/'reference')+files(BASE/'tools')+cpaths+list(linked)+[LINTS_SOURCE,TOOLCHAIN_SOURCE,repo/'rust-toolchain.toml',helper,ref,build/'gnunet_private_config.h',build/'src/include/gnunet_config.h',build/'compile_commands.json',repo/'Cargo.toml',repo/'Cargo.lock',repo/'rust-toolchain.toml',ownership_path,baseline/'Cargo.toml']
         paths += [Path(item['path']) for item in receipt['libraries']]
-        for name in ('gnunet-types','gnunet-wire','gnunet-crypto'):paths+=files(repo/'crates'/name)
+        paths+=package_sources(repo,cargo,'gnunet-session-crypto','gnunet-wire')
         paths+=[BASE/name for name in ('GCM.md','GCM_API.md','DEPENDENCIES.md','gcm-inventory.json') if (BASE/name).is_file()]
         return paths
     before=snapshot(discover_paths());dump(out/'inputs-before.json',before)
     registry_inputs=[]
-    rust=out/'rust';rust.mkdir()
-    for directory in ('src','tests','examples'):shutil.copytree(PACKAGE/directory,rust/directory)
-    (rust/'Cargo.toml').write_text((PACKAGE/'Cargo.toml.in').read_text().replace('@REPOSITORY@',str(repo)));shutil.copy2(repo/'Cargo.lock',rust/'Cargo.lock')
-    metadata=json.loads(command(cargo+['metadata','--manifest-path',rust/'Cargo.toml','--offline','--format-version','1'],repo,env,out,'metadata'))
-    dump(out/'normal-noalloc-graph.json',noalloc(metadata,(rust/'Cargo.toml').resolve()))
+    rust=out/'rust'
+    prepare_candidate(PACKAGE,repo,rust)
+    metadata=json.loads(command(cargo+['metadata',*all_features_manifest(rust/'Cargo.toml'),'--offline','--format-version','1'],repo,env,out,'metadata'))
+    dump(out/'normal-noalloc-graph.json',noalloc_graph(metadata,(rust/'Cargo.toml').resolve()))
     registry_inputs=approved_sources(metadata,out)
     registry_before=snapshot(registry_inputs);dump(out/'approved-registry-before.json',registry_before)
     baseline_meta=json.loads(command(cargo+['metadata','--manifest-path',baseline/'Cargo.toml','--offline','--locked','--format-version','1','--no-deps'],repo,env,out,'baseline-metadata'))
-    def contract(meta,manifest,exclude):
-        p=next(p for p in meta['packages'] if Path(p['manifest_path']).resolve()==manifest)
-        return p['features'],sorted([d for d in p['dependencies'] if d['name'] not in exclude],key=lambda d:json.dumps(d,sort_keys=True))
-    if contract(metadata,(rust/'Cargo.toml').resolve(),{'ghash','polyval'})!=contract(baseline_meta,(baseline/'Cargo.toml').resolve(),{'ghash','polyval'}):raise ValueError('unapproved baseline dependency/feature changes')
+    if dependency_contract(metadata,rust/'Cargo.toml')!=dependency_contract(baseline_meta,repo/'crates/gnunet-session-crypto/Cargo.toml'):
+        raise ValueError('standalone template differs from production dependency/feature contract')
     baseline_registry=registry(repo/'Cargo.lock');candidate_registry=registry(rust/'Cargo.lock');added={}
     for key,value in candidate_registry.items():
         if key in APPROVED:
@@ -186,16 +170,14 @@ def run(args,out):
     dump(out/'registry-contract.json',{'approved_new_registry_packages':added,'candidate_registry_package_count':len(candidate_registry),'root_integration_policy_rustsec_review_separate':True})
     generated_before=snapshot(files(rust));dump(out/'generated-before.json',generated_before)
     command(cargo+['fmt','--manifest-path',rust/'Cargo.toml','--package','gnunet-session-crypto','--','--check'],repo,env,out,'fmt')
-    tested=command(cargo+['test','--manifest-path',rust/'Cargo.toml','--offline','--locked'],repo,env,out,'unit-doc')
-    names=re.findall(r'#\[test\]\s*fn\s+(\w+)',(PACKAGE/'src/gcm/tests.rs').read_text())
-    if len(names)!=6 or any('test gcm::tests::'+name+' ... ok' not in tested for name in names):raise ValueError('new GCM test omitted')
-    results=re.findall(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;',tested)
-    if len(results)!=3 or any(int(row[1]) for row in results) or int(results[0][0])<24 or int(results[0][2])!=3 or int(results[1][0])<7 or int(results[2][0])<2:raise ValueError('actual unit/public/doc test scope differs')
-    command(cargo+['clippy','--manifest-path',rust/'Cargo.toml','--all-targets','--offline','--locked'],repo,env,out,'clippy')
-    command(cargo+['doc','--manifest-path',rust/'Cargo.toml','--no-deps','--offline','--locked'],repo,env,out,'doc')
-    command(cargo+['check','--manifest-path',rust/'Cargo.toml','--lib','--target','thumbv6m-none-eabi','--offline','--locked'],repo,env,out,'embedded-thumbv6m')
+    tested=command(cargo+['test',*all_features_manifest(rust/'Cargo.toml'),'--offline','--locked'],repo,env,out,'unit-doc')
+    test_scope=check_full_suite(tested,PACKAGE)
+    names=test_scope['suites']['src/gcm/tests.rs']
+    command(cargo+['clippy',*all_features_manifest(rust/'Cargo.toml'),'--all-targets','--offline','--locked'],repo,env,out,'clippy')
+    command(cargo+['doc',*all_features_manifest(rust/'Cargo.toml'),'--no-deps','--offline','--locked'],repo,env,out,'doc')
+    command(cargo+['check',*all_features_manifest(rust/'Cargo.toml'),'--lib','--target','thumbv6m-none-eabi','--offline','--locked'],repo,env,out,'embedded-thumbv6m')
     soft=env.copy();soft['CARGO_TARGET_DIR']=str(out/'soft-target');soft['CARGO_ENCODED_RUSTFLAGS']='--cfg\x1fpolyval_backend="soft"'
-    soft_tested=command(cargo+['test','--manifest-path',rust/'Cargo.toml','--offline','--locked','gcm::tests'],repo,soft,out,'software-ghash')
+    soft_tested=command(cargo+['test',*all_features_manifest(rust/'Cargo.toml'),'--offline','--locked','gcm::tests'],repo,soft,out,'software-ghash')
     if any('test gcm::tests::'+name+' ... ok' not in soft_tested for name in names):raise ValueError('software GHASH omitted new test')
     command([sys.executable,ownership_path,'--manifest',rust/'Cargo.toml','--target-dir',out/'ownership-target','--output',out/'ownership','--toolchain',args.toolchain],repo,env,out,'ownership-run')
     ownership=json.loads((out/'ownership/result.json').read_text());uipath=out/'gcm-ui';uipath.mkdir();ui_result=ui(args,repo,env,uipath,ownership,ownership_helpers)
@@ -213,7 +195,7 @@ def run(args,out):
         normal=command([binary],build,env,dest,'normal',casepath.read_text())
         if len(normal.splitlines())!=len(rows):raise ValueError('actual C row count differs')
         renv=env.copy();renv.update({'GNUNET_GCM_INPUTS':str(casepath),'GNUNET_GCM_OUTPUTS':str(dest/'normal.stdout'),'GNUNET_GCM_ACCEPT':str(dest/'rust-accept.txt')})
-        tested=command(cargo+['test','--manifest-path',rust/'Cargo.toml','--offline','--locked',TEST,'--','--ignored','--nocapture'],repo,renv,dest,'rust-compare')
+        tested=command(cargo+['test',*all_features_manifest(rust/'Cargo.toml'),'--offline','--locked',TEST,'--','--ignored','--nocapture'],repo,renv,dest,'rust-compare')
         if 'test '+TEST+' ... ok' not in tested or 'test result: ok. 1 passed; 0 failed; 0 ignored;' not in tested:raise ValueError('actual named comparator did not run')
         accepted=command([binary],build,env,dest,'c-accept-rust',(dest/'rust-accept.txt').read_text())
         if not accepted.splitlines() or accepted!=(dest/'rust-accept.expected').read_text():raise ValueError('normal C did not accept actual Rust ciphertexts')
@@ -226,7 +208,7 @@ def run(args,out):
             index=next(i for i,line in enumerate(altered) if line.startswith('UDP 1 '));parts=altered[index].split();value=parts[column];parts[column]=('0' if value[0]!='0' else '1')+value[1:];altered[index]=' '.join(parts)
         casepath=control/(name+'.cases');expected=control/(name+'.results');casepath.write_text(source_rows);expected.write_text('\n'.join(altered)+'\n')
         cenv=env.copy();cenv.update({'GNUNET_GCM_INPUTS':str(casepath),'GNUNET_GCM_OUTPUTS':str(expected),'GNUNET_GCM_ACCEPT':str(control/(name+'.accept'))})
-        failed=command(cargo+['test','--manifest-path',rust/'Cargo.toml','--offline','--locked',TEST,'--','--ignored'],repo,cenv,control,name,expected=101)
+        failed=command(cargo+['test',*all_features_manifest(rust/'Cargo.toml'),'--offline','--locked',TEST,'--','--ignored'],repo,cenv,control,name,expected=101)
         if 'test '+TEST+' ... FAILED' not in failed or 'test result: FAILED. 0 passed; 1 failed;' not in failed:raise ValueError('negative control failed for unrelated reason')
         controls.append({'name':name,'actual_named_comparator_rejected':True,'exit_code':101})
     registry_after=snapshot(approved_sources(metadata,out));dump(out/'approved-registry-after.json',registry_after)
@@ -238,7 +220,7 @@ def run(args,out):
         if sha(Path(item['path']))!=item['sha256']:raise ValueError('normal library changed')
     generated_after=snapshot(files(rust));dump(out/'generated-after.json',generated_after)
     if generated_before!=generated_after:raise ValueError('generated candidate changed')
-    result={'status':'passed','revision':PIN,'scope':'AES256-GCM nonce12/tag16 and exact unchanged UDP static crypto/layout components; no complete communicator handshake/peer owner','profiles':profiles,'inputs_unchanged':True,'generated_inputs_unchanged':True,'rust_tests':{'actual_summary_rows':re.findall(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;',(out/'unit-doc.stdout').read_text()),'new_test_names':names,'nist_literal_vectors':50,'nist_shapes':25,'software_backend_executed':True,'embedded_noalloc_check':True},'ownership':{'old_negative_cases':ownership['negative_case_count'],'new_negative_cases':len(ui_result['cases']),'positive_controls':2},'negative_controls':controls,'normal_libraries':snapshot(linked),'approved_dependency_additions':added,'approved_archives_and_expanded_sources_unchanged':True,'production_c_ffi':False,'pending':['Elligator0x0022 initial KEM and purpose-signed confirmation owner','peer/KID replay cache consumption, ACK credit, rekey lifecycle and timers','network MTU/random padding admission and actual communicator transport','generic other GCM nonce/tag widths and other suites','root dependency policy/RustSec integration review'],'differences':['Rust authentication failure erases caller plaintext range; failed C plaintext is never accepted or compared','explicit finite primitive length bounds before mutation; no enormous C-buffer equivalence claim','opaque key owners refuse Clone/Debug; caller nonce/serial uniqueness remains explicit authority'],'erasure_limit':'Explicit local key/H/counter/keystream/tag-mask owners and dependency enabled Drops erase their memory; GHash::new anonymous FieldElement-to-Array conversion temporary and registers have no all-copies erasure guarantee.'}
+    result={'status':'passed','revision':PIN,'scope':'AES256-GCM nonce12/tag16 and exact unchanged UDP static crypto/layout components; no complete communicator handshake/peer owner','profiles':profiles,'inputs_unchanged':True,'generated_inputs_unchanged':True,'rust_tests':{'full_suite':test_scope,'nist_literal_vectors':50,'nist_shapes':25,'software_backend_executed':True,'embedded_noalloc_check':True},'ownership':{'old_negative_cases':ownership['negative_case_count'],'new_negative_cases':len(ui_result['cases']),'positive_controls':2},'negative_controls':controls,'normal_libraries':snapshot(linked),'approved_dependency_additions':added,'approved_archives_and_expanded_sources_unchanged':True,'production_c_ffi':False,'differences':['Rust authentication failure erases caller plaintext range; failed C plaintext is never accepted or compared','explicit finite primitive length bounds before mutation; no enormous C-buffer equivalence claim','opaque key owners refuse Clone/Debug; caller nonce/serial uniqueness remains explicit authority'],'erasure_limit':'Explicit local key/H/counter/keystream/tag-mask owners and dependency enabled Drops erase their memory; GHash::new anonymous FieldElement-to-Array conversion temporary and registers have no all-copies erasure guarantee.'}
     dump(out/'result.json',result);return result
 
 def main():

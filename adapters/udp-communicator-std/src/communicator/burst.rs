@@ -27,8 +27,7 @@ fn local_order() -> Endian {
 }
 pub(super) enum Probe {
     Unrelated,
-    /// Same original default receipt is retained until the original initial
-    /// probe actually writes, never copied or treated as a completed callback.
+    /// The default socket retains the same receipt until the initial probe writes.
     Pending,
     Selected,
 }
@@ -102,7 +101,7 @@ impl<'id> Communicator<'id> {
         {
             return Err(Error::InvalidInput.into());
         }
-        let scans = super::sockets::Scans::new(self.configuration.endpoints)?;
+        let scans = super::sockets::Scans::new(self.endpoints.limit())?;
         let frame = frozen(16, |out| transport::register(true, out))?;
         // Same original registration envelope/sequence, still wholly unexposed.
         self.effects.front_mut().ok_or(Error::Stale)?.frame = frame;
@@ -168,7 +167,7 @@ impl<'id> Communicator<'id> {
                 return Err(Error::Conflict.into());
             }
         } else {
-            if peer == self.configuration.local || rtt == u64::MAX {
+            if peer == self.local || rtt == u64::MAX {
                 return Err(Error::InvalidInput.into());
             }
             let defaults = self.sockets.defaults();
@@ -216,6 +215,11 @@ impl<'id> Communicator<'id> {
         if Instant::now() >= command.hard {
             return self.burst_retired(Some(Error::Deadline));
         }
+        // START_BURST supplies only an IP; its native port scan cannot choose
+        // a link. Discovery and authenticated ingress own scoped paths.
+        if let Err(error) = super::PortableEndpoint::new(command.remote) {
+            return self.burst_retired(Some(error));
+        }
         let sample = port.clock.sample()?;
         if Instant::now() >= command.hard {
             return self.burst_retired(Some(Error::Deadline));
@@ -237,7 +241,7 @@ impl<'id> Communicator<'id> {
         );
         let parameters = ReadyParameters {
             remote: command.remote,
-            public_peer: self.configuration.local,
+            public_peer: self.local,
             local_order: local_order(),
             remote_order: port.policy.remote_order,
             until,

@@ -337,7 +337,7 @@ async fn run(input: Inputs) -> Result<Report, Failure> {
     // Declared after Owner so cancellation of this foreground future drops all
     // accepted service clients before Owner's final actual CPU join.
     let mut server = service::Server::new(settings.service, settings.options, settings.unix)?;
-    let mut stats_instance = gnunet_ipc_unix::handle::Instance::new();
+    let mut stats_instance = gnunet_statistics_host::handle::Instance::new();
     let mut stats = crate::statistics::Publisher::new(&mut stats_instance, live, resolution)?;
     let mut stats_errors = Vec::new();
     stats_errors

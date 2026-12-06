@@ -1,5 +1,6 @@
 //! Service Control Manager entry to the shared foreground node driver.
 use crate::{Result, lifecycle_output, options::Options, reactor, run_node};
+use gnunet_node_host::{Failure, FailureCause};
 use std::{
     ffi::c_void,
     fmt::Display,
@@ -94,8 +95,11 @@ fn serve(status: &Status, argc: u32) -> Result<()> {
         return Err("configure node options in the installed ImagePath".into());
     }
     let options = Options::parse(std::env::args_os().skip(2))?;
-    let startup = options.timing().startup();
-    let drain = options.timing().transport_drain();
+    let timing = options.timing();
+    let drain = timing.transport_drain();
+    let startup = timing
+        .startup_remaining()
+        .ok_or_else(|| Failure::from(FailureCause::Deadline))?;
     status.publish(State::Starting(startup))?;
     let mut stop = pin!(STOP.notified());
     let exit = reactor()?.block_on(run_node(
@@ -186,7 +190,7 @@ impl Status {
             },
             dwServiceSpecificExitCode: exit,
             dwCheckPoint: u32::from(!wait.is_zero()),
-            dwWaitHint: u32::try_from(wait.as_millis()).unwrap_or(u32::MAX),
+            dwWaitHint: u32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX),
         };
         // SAFETY: status is fully initialized and borrowed until the call returns.
         if unsafe { SetServiceStatus(self.0.as_ptr(), &status) } == 0 {

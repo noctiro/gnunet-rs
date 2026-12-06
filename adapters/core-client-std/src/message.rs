@@ -11,14 +11,8 @@ use gnunet_wire::official::{
 };
 
 pub(super) const TRAFFIC_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
-    ReceiveLayout {
-        message_type: CORE_NOTIFY_INBOUND,
-        headroom: 0,
-    },
-    ReceiveLayout {
-        message_type: CORE_NOTIFY_OUTBOUND,
-        headroom: 0,
-    },
+    ReceiveLayout::large(CORE_NOTIFY_INBOUND, 0),
+    ReceiveLayout::large(CORE_NOTIFY_OUTBOUND, 0),
 ]);
 
 // Keep small sends on one allocation and a single-buffer socket write.

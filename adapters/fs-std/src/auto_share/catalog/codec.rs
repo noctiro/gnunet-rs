@@ -1,4 +1,4 @@
-//! Stream the bounded FSASHR03 image without a second copy of its rows.
+//! Stream the bounded automatic-sharing catalog without duplicating its rows.
 
 mod read;
 #[cfg(test)]

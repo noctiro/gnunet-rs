@@ -1,9 +1,10 @@
 //! Exact private TCP communicator wire layouts; BOX length excludes its prefix.
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
-use gnunet_wire::official::message_type as mt;
+use gnunet_wire::official::{HEADER_LEN, message_type as mt};
+pub(crate) const MAC_BYTES: usize = 32;
 /// Source `TCPBox`, also fixed FINISH size.
-pub const BOX_PREFIX: usize = 36;
+pub const BOX_PREFIX: usize = HEADER_LEN + MAC_BYTES;
 /// Maximum full BOX: payload65535 plus prefix36.
 pub const MAX_RECORD: usize = gnunet_wire::official::MAX_MESSAGE_SIZE + BOX_PREFIX;
 /// Source `TCPConfirmation`, without its representative prefix.
@@ -46,8 +47,8 @@ pub enum Shape {
 impl Shape {
     /// Read four decrypted bytes, checking fixed record sizes.
     pub fn decode(header: &[u8]) -> Result<Self, Error> {
-        let h: &[u8; 4] = header
-            .get(..4)
+        let h: &[u8; HEADER_LEN] = header
+            .get(..HEADER_LEN)
             .ok_or(Error::Truncated)?
             .try_into()
             .map_err(|_| Error::Truncated)?;

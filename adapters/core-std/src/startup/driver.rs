@@ -85,6 +85,9 @@ fn accumulate(total: &mut Report, one: Report) {
         rejected_malformed,
         rejected_invalid_input,
         rejected_unsupported,
+        peer_refusals,
+        unadmitted_records,
+        congested_records,
         transport_losses,
         transport_disconnections,
         association_expirations,
@@ -92,6 +95,9 @@ fn accumulate(total: &mut Report, one: Report) {
     );
     if total.first_peer_loss.is_none() {
         total.first_peer_loss = one.first_peer_loss;
+    }
+    if one.last_protocol_loss.is_some() {
+        total.last_protocol_loss = one.last_protocol_loss;
     }
 }
 
@@ -312,7 +318,7 @@ pub(super) async fn run_foreground(
         return Ok(Report::default());
     }
     let key_path = config.get_filename(b"PEER", b"PRIVATE_KEY", &ProcessEnvironment)?;
-    let master = gnunet_pils_host::identity::load_existing(&key_path)?;
+    let master = gnunet_pils_host::identity::load_existing(&key_path)?.into_master_key();
     let native = gnunet_resolver_broker::native_profile()?;
     let family = FamilyProfile::new(
         native.encode(gnunet_resolver_broker::Family::V4),

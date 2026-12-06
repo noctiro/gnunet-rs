@@ -8,13 +8,13 @@ license.workspace = true
 [dependencies]
 gnunet-scalarproduct-client-host.workspace = true
 gnunet-config.workspace = true
-gnunet-crypto.workspace = true
-gnunet-program-host = { workspace = true, features = ["runtime", "resolver-broker", "service-runtime"] }
+gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
 gnunet-service-startup.workspace = true
 gnunet-client-host.workspace = true
 gnunet-resolver-broker.workspace = true
 gnunet-service-runtime.workspace = true
 num-bigint = { workspace = true, features = ["std"] }
+sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "net", "signal"] }
 
 [lints]

@@ -3,7 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 use base64ct::{Base64UrlUnpadded, Encoding};
-use gnunet_gnsrecord::{RecordData, RecordSet, RecordType, ZONE_TEXT_LEN, ZoneKey, ZoneKeyType};
+use gnunet_gnsrecord::{RecordData, RecordType, ZONE_TEXT_LEN, ZoneKey, ZoneKeyType};
 use gnunet_json::{ValueKind, Workspace};
 use gnunet_types::Error;
 /// Exact active GNUnet DID method prefix.
@@ -224,22 +224,18 @@ pub fn managed<'a>(
 }
 /// Choose one bound actual document from one original ANY lookup. Authoritative
 /// records take precedence; conflicting authoritative or matching TXT documents
-/// are refused rather than picking an arbitrary result. No second lookup occurs.
+/// are refused rather than picking an arbitrary result. Iterator clones must
+/// traverse the same original sequence for TXT fallback.
 pub fn select<'a>(
-    records: RecordSet<'a>,
+    records: impl Iterator<Item = Result<RecordData<'a>, Error>> + Clone,
     did: Did,
     workspace: &mut Workspace<'_>,
     limits: gnunet_json::Limits,
 ) -> Result<Option<Document<'a>>, Error> {
-    for form in [RecordForm::Authoritative, RecordForm::CurrentProducerTxt] {
+    for wanted in [RecordType::DID_DOCUMENT, RecordType::TXT] {
         let mut selected: Option<Document<'a>> = None;
-        for record in records.iter() {
+        for record in records.clone() {
             let record = record?;
-            let wanted = if form == RecordForm::Authoritative {
-                RecordType::DID_DOCUMENT
-            } else {
-                RecordType::TXT
-            };
             if record.record_type != wanted {
                 continue;
             }

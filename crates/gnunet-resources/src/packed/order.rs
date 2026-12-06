@@ -101,12 +101,6 @@ impl Order {
         self.reserved_extent = self.reserved_extent.min(capacity);
     }
 
-    pub(super) fn reset_inline(&mut self) {
-        debug_assert!(self.reserved_extent as usize <= WIDTH);
-        self.index = Index::Inline(0);
-        self.marked_until = 0;
-    }
-
     fn rebuild(&self, words: usize) -> Result<Index, Error> {
         if words == 1 {
             let marked = match &self.index {

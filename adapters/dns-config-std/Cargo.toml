@@ -1,0 +1,22 @@
+[package]
+name = "gnunet-dns-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+apple-provider = ["configuration", "dep:gnunet-apple-dns-proxy"]
+configuration = ["dep:gnunet-config", "dep:gnunet-service-runtime", "gnunet-dns-interception/alloc"]
+
+[dependencies]
+gnunet-config = { workspace = true, optional = true }
+gnunet-dns-interception.workspace = true
+gnunet-service-runtime = { workspace = true, optional = true }
+gnunet-types.workspace = true
+
+[target.'cfg(any(target_os = "macos", all(target_os = "ios", not(target_abi = "macabi")), target_os = "visionos"))'.dependencies]
+gnunet-apple-dns-proxy = { workspace = true, optional = true }
+
+[lints]
+workspace = true

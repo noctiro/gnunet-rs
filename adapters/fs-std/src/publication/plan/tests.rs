@@ -1,8 +1,4 @@
 //! Real prepared content and signed immutable artifact verification.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible artifact cases assert real reader receipts and no metadata-only acceptance"
-)]
 use super::*;
 use crate::namespace::key::KeyFile;
 use gnunet_fs::{Keyword, Keywords, metadata as md};
@@ -77,6 +73,17 @@ fn full_file_verification_reaches_every_real_merkle_node_and_refuses_spool_chang
     assert_eq!(checked.puts(), 5);
     assert_eq!(checked.bytes(), plan.stored_bytes()?);
     let mut reordered = plan.clone();
+    reordered.puts.swap(0, 1);
+    let checked = reordered.verify(&mut repo, &mut Buffers::new(), Limits::default(), |_| {
+        Control::Continue
+    })?;
+    assert_eq!(checked.puts(), plan.puts.len());
+    let mut duplicate = plan.clone();
+    duplicate.puts[1] = duplicate.puts[0];
+    assert!(matches!(
+        duplicate.validate(Limits::default()),
+        Err(Error::Binding)
+    ));
     let last = reordered.puts.len() - 1;
     reordered.puts.swap(0, last);
     assert!(reordered.validate(Limits::default()).is_err());

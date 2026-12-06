@@ -16,13 +16,13 @@ impl OwnedTun {
         })
     }
     pub(crate) fn admin_source(&self, until: Instant) -> Result<(), AdminFailure> {
-        if !self.epoch.current() || self.handle.is_none() {
+        if !self.epoch_ref().current() {
             return Err(AdminFailure::SourceRetired);
         }
         if Instant::now() >= until {
             return Err(AdminFailure::Deadline);
         }
-        let actual = platform::verify(self.native_fd()?)?;
+        let actual = platform::verify(self.native_fd())?;
         if actual.name != self.info.name || actual.index != self.info.index {
             return Err(AdminFailure::SourceRetired);
         }
@@ -185,10 +185,6 @@ mod tests {
 
     // Actual unprivileged kernel getter ABI, not TUN qualification or mutation.
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The read-only kernel ABI test asserts actual observations while propagating native query errors to the test runner"
-    )]
     fn ipv6_control_socket_preserves_link_getters_and_unrequested_ipv4() -> Result<(), AdminFailure>
     {
         #[cfg(target_os = "linux")]

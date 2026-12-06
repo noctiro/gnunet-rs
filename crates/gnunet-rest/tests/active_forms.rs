@@ -7,10 +7,6 @@ use gnunet_rest::{
 };
 use gnunet_types::Error;
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Public format assertions with fallible setup"
-)]
 fn forms_and_active_routes_remain_original_and_bounded() -> Result<(), Error> {
     let mut key = [0u8; 128];
     let mut out = [0u8; 128];

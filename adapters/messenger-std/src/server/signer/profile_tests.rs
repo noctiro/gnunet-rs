@@ -64,10 +64,8 @@ async fn original_identity(source_profile: Profile, selected: Profile) -> Result
     };
     let mut server = Server::<_, 1>::new(
         &mut core_instance,
-        &mut cadet_instance,
+        crate::server::CadetStorage::new(&mut cadet_instance, &mut ports, &mut channels),
         &mut pils_instance,
-        &mut ports,
-        &mut channels,
         core::Limits::default(),
         limits,
         Ports {

@@ -1,7 +1,7 @@
 //! Bounded zeroizing buffers for encoders emitting many small slices.
 
 use super::{Body, CHUNK_BYTES, ReadbackDigest};
-use gnunet_crypto::Hash512State;
+use sha2::{Digest, Sha512};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -26,7 +26,7 @@ fn encode_buffered<const N: usize>(
     body: &Body,
 ) -> io::Result<[u8; 64]> {
     let mut buffer = Zeroizing::new([0; N]);
-    let mut checksum = Hash512State::new();
+    let mut checksum = Sha512::new();
     checksum.update(prefix);
     let mut encoder = Encode {
         file,
@@ -41,7 +41,7 @@ fn encode_buffered<const N: usize>(
 
 struct Encode<'a> {
     file: &'a mut File,
-    checksum: Hash512State,
+    checksum: Sha512,
     buffer: &'a mut [u8],
     used: usize,
     remaining: usize,
@@ -56,7 +56,7 @@ impl Encode<'_> {
             ));
         }
         self.flush()?;
-        Ok(self.checksum.finish())
+        Ok(self.checksum.finalize().into())
     }
 
     fn flush_buffer(&mut self) -> io::Result<()> {
@@ -68,7 +68,7 @@ impl Encode<'_> {
     }
 }
 
-fn write_hashed(file: &mut File, checksum: &mut Hash512State, bytes: &[u8]) -> io::Result<()> {
+fn write_hashed(file: &mut File, checksum: &mut Sha512, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     checksum.update(bytes);
     Ok(())
@@ -136,8 +136,8 @@ impl<'a> Readback<'a> {
         self.mismatch
     }
 
-    pub(super) fn complete(mut self) -> io::Result<bool> {
-        Ok(self.remaining == 0 && self.file.read(&mut self.buffer[..1])? == 0)
+    pub(super) fn complete(self) -> bool {
+        self.remaining == 0
     }
 
     fn refuse(&mut self) -> io::Error {

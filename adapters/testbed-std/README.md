@@ -110,7 +110,9 @@ a nested subnet's network boundary. The native path retains the subnet's mask
 and directed broadcast and retires its obsolete lowest-address broadcast route
 on older kernels. One deadline covers provisioning and command execution.
 Drop releases the original namespace leases and Linux retires their interfaces
-when the last holder closes. [Installed launcher](../../apps/gnunet-testbed/README.md#linux-netjail-launcher)
+when the last holder closes. TESTBED owns provisioning; the [native adapter](../native-std/README.md)
+validates the namespace descriptors and provides bounded kernel Netlink I/O.
+[Installed launcher](../../apps/gnunet-testbed/README.md#linux-netjail-launcher)
 
 The selected C helper uses the default `TESTBED_PLUGIN`. Its older topology
 parser looks up carrier and subnet overrides with zero-based indices, so it

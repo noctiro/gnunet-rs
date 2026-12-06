@@ -14,6 +14,10 @@ from that original CADET client. The standard foreground uses a single explicitl
 owned process Resolver and drives it alongside this server; neither dependency
 is implicitly spawned by this adapter.
 
+`startup::Settings` and `startup::Owners` construct this server for both hosts.
+The embedded node binds its private SETU endpoint and uses its original private
+CADET endpoint directly on the shared clock. SETU retires before CADET.
+
 `admit` accepts only a canonically initialized AcceptedConnection. Native
 socket diagnostics are forwarded. TCP ACL and kernel Unix UID/GID policy run
 before core.connect; UID priority comes from shared UnixAccess. `poll`/`drive`

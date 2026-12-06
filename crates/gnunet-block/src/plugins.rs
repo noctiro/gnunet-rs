@@ -2,8 +2,10 @@
 use crate::{
     BlockType, Hash, Reply, ReplyEvaluation, ReturnValue,
     bloom::{BloomGroup, NativeEndian, compute_size},
+    fields::{be32, be64},
     regex, revocation,
 };
+pub use crate::{Clock, KeyResult, revocation::RevocationConfig};
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature, gns, hash512};
 use gnunet_types::Error;
 
@@ -22,36 +24,6 @@ pub(crate) fn consensus_body(bytes: &[u8]) -> Option<(u16, u8, &[u8])> {
         prefix[2],
         &bytes[3..],
     ))
-}
-/// One operation-time clock port; called at the original validation readpoint.
-pub trait Clock {
-    /// Absolute UTC microseconds, with u64::MAX as the official never value.
-    fn now(&mut self) -> u64;
-}
-impl<F: FnMut() -> u64> Clock for F {
-    fn now(&mut self) -> u64 {
-        self()
-    }
-}
-/// Snapshot of the revocation plugin's two required configuration values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RevocationConfig {
-    /// Original unsigned32 WORKBITS; host parsing narrows the configured u64.
-    pub matching_bits: u32,
-    /// Original EPOCH_DURATION microseconds, including FOREVER.
-    pub epoch_duration: u64,
-}
-impl RevocationConfig {
-    /// The native plugin reads WORKBITS as unsigned64 and assigns it to its
-    /// unsigned32 internal field. Retain that defined modulo conversion rather
-    /// than silently rejecting a valid configuration number.
-    #[must_use]
-    pub const fn from_native_values(workbits: u64, epoch_duration: u64) -> Self {
-        Self {
-            matching_bits: workbits as u32,
-            epoch_duration,
-        }
-    }
 }
 /// Current installed default plugin implementations. Order fixes first match.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,15 +82,6 @@ pub enum GroupSizing {
     FilterBytes(u32),
     /// Unknown guard: source emits a diagnostic and uses8 bytes.
     Fallback,
-}
-/// Exact key callback effect. None leaves an existing caller key unchanged;
-/// this occurs even with YES for GNS unknown zone type (helper result ignored).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct KeyResult {
-    /// Source return code, never inferred from whether key bytes exist.
-    pub status: ReturnValue,
-    /// Bytes actually written by the callback, if any.
-    pub key: Option<Hash>,
 }
 /// Explicit scratch/capability profile, no global allocator or weaker fallback.
 pub struct Work<'a> {
@@ -478,24 +441,6 @@ fn truth(value: bool) -> ReturnValue {
         ReturnValue::No
     }
 }
-pub(crate) fn be32(bytes: &[u8], offset: usize) -> Result<u32, Error> {
-    Ok(u32::from_be_bytes(
-        bytes
-            .get(offset..offset + 4)
-            .ok_or(Error::Truncated)?
-            .try_into()
-            .map_err(|_| Error::Truncated)?,
-    ))
-}
-pub(crate) fn be64(bytes: &[u8], offset: usize) -> Result<u64, Error> {
-    Ok(u64::from_be_bytes(
-        bytes
-            .get(offset..offset + 8)
-            .ok_or(Error::Truncated)?
-            .try_into()
-            .map_err(|_| Error::Truncated)?,
-    ))
-}
 fn signature(public: &[u8], purpose: u32, region: &[u8], sig: &[u8]) -> bool {
     let Ok(public) = public.try_into() else {
         return false;
@@ -513,10 +458,8 @@ fn fs_valid(block: &[u8]) -> bool {
         && signature(&block[72..104], 17, &block[64..], &block[..64])
 }
 fn dns_valid(block: &[u8], clock: &mut (impl Clock + ?Sized)) -> bool {
-    block.len() == 112
-        && be32(block, 64) == Ok(48)
-        && be64(block, 72).is_ok_and(|expiration| expiration >= clock.now())
-        && signature(&block[80..112], 11, &block[64..], &block[..64])
+    crate::dns::SignedAdvertisement::decode(block)
+        .is_ok_and(|ad| ad.expires() >= clock.now() && ad.verify().is_ok())
 }
 fn regex_accept_valid(block: &[u8], clock: &mut (impl Clock + ?Sized)) -> bool {
     block.len() == 176

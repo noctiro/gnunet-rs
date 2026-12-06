@@ -1,0 +1,20 @@
+[package]
+name = "gnunet-apple-dns-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+provider = ["dep:block2", "dep:objc2", "dep:objc2-foundation", "dep:zeroize"]
+control = ["dep:block2", "dep:objc2", "objc2-foundation/NSObject"]
+
+[target.'cfg(any(target_os = "macos", all(target_os = "ios", not(target_abi = "macabi")), target_os = "visionos"))'.dependencies]
+block2 = { workspace = true, optional = true }
+libc.workspace = true
+objc2 = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true, features = ["alloc"] }
+
+[lints]
+workspace = true

@@ -51,9 +51,6 @@ pub struct Storage<'node, 'store, 'bytes> {
     pub channels: Vec<ChannelBuffers<'store, 'bytes>>,
     /// One retained decrypted packet, reused only after consume/drop.
     pub plaintext: &'store mut [u8],
-    /// Outgoing channel plaintext scratch, independent of inbound plaintext.
-    /// Must fit the larger of a CHANNEL_OPEN and a full CHANNEL_APP_DATA.
-    pub outgoing_plaintext: &'store mut [u8],
 }
 /// Explicit local policy. All protocol layouts remain the official layouts.
 #[derive(Clone, Copy, Debug)]

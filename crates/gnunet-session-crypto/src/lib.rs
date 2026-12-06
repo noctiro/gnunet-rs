@@ -2,22 +2,38 @@
 //! This crate has no network, clock, allocator, handshake admission or hidden RNG.
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(any(feature = "aead", feature = "gcm"))]
 pub mod aead;
 /// Official Elligator2 public mapping and 0x0022 KEM with explicit entropy.
+#[cfg(feature = "elligator")]
 pub mod elligator;
+#[cfg(feature = "exchange")]
 pub mod exchange;
+#[cfg(feature = "gcm")]
 pub mod gcm;
+#[cfg(feature = "hpke")]
 pub mod hpke;
+#[cfg(feature = "kdf")]
 mod kdf;
+#[cfg(any(feature = "cake", feature = "tcp", feature = "udp"))]
 pub mod session;
+#[cfg(feature = "transcript")]
 pub mod transcript;
+#[cfg(feature = "udp")]
 pub mod udp;
+#[cfg(feature = "kdf")]
 pub use kdf::{Prk, hkdf_expand, hkdf_extract};
 #[cfg(test)]
 extern crate std;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "cake",
+    feature = "exchange",
+    feature = "tcp",
+    feature = "udp"
+))]
 mod oracle_tests;
-#[cfg(test)]
+#[cfg(all(test, any(feature = "hpke", feature = "gcm")))]
 pub(crate) mod test_support {
     pub(crate) fn hex<const N: usize>(text: &str) -> Result<[u8; N], gnunet_types::Error> {
         if text.len() != N * 2 {

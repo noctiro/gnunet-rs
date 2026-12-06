@@ -14,7 +14,7 @@ pub mod helpers;
 pub mod locale;
 pub mod logging;
 mod native;
-#[cfg(feature = "service-runtime")]
+#[cfg(feature = "output")]
 pub mod output;
 pub mod policy;
 pub mod process_stderr;
@@ -24,13 +24,13 @@ pub mod service;
 
 pub mod shared_clock;
 
-#[cfg(feature = "service-runtime")]
+#[cfg(feature = "runtime-clock")]
 mod service_clock;
 
 #[cfg(feature = "resolver-broker")]
 pub mod broker;
 
-#[cfg(feature = "resolver-broker")]
+#[cfg(any(feature = "parent-stop", feature = "resolver-broker"))]
 pub mod foreground;
 
 #[cfg(feature = "runtime")]

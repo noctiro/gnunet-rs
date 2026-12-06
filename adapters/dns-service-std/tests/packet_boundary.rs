@@ -1,11 +1,7 @@
 //! Public DNS payload and actual IP/UDP/helper envelope boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Public codec regressions assert original bytes, checksums and atomic resource refusal"
-)]
 use gnunet_dns_service_host::{core, packet};
 use gnunet_types::Error;
-use gnunet_vpn::packet::{Packet, UDP};
+use gnunet_wire::ip::{Packet, UDP};
 use packet::{Address, Framing};
 
 const QUERY: [u8; 12] = [0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -30,8 +26,7 @@ fn query_packet(source: Address, destination: Address) -> Result<Vec<u8>, Error>
     udp[..2].copy_from_slice(&5555u16.to_be_bytes());
     udp[2..4].copy_from_slice(&53u16.to_be_bytes());
     let mut bytes = vec![0; 128];
-    let count =
-        gnunet_vpn::packet::build_parts(source, destination, UDP, &udp, &QUERY, &mut bytes)?;
+    let count = gnunet_wire::ip::build_parts(source, destination, UDP, &udp, &QUERY, &mut bytes)?;
     bytes.truncate(count);
     Ok(bytes)
 }

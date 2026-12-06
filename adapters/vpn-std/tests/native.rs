@@ -1,9 +1,5 @@
 //! One actual native local IPC model, with real AF_UNSPEC allocation failure because no
 //! TUN/route was attached. No TUN qualification, exit or VPN data-path is faked.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "One focused native IPC model checks exact original frames, source retirement and finite cleanup"
-)]
 use gnunet_service_runtime::{
     clock::{ClockSample, ClockSubscription, RuntimeClock},
     credentials::UnixAccess,

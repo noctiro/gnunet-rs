@@ -76,13 +76,13 @@ sample is needed to acknowledge that existing fact. Stop/drain retains the same
 original owners and independent errors; physical host close, signer close and
 provider retirement remain distinct.
 
-`dht::Native` implements the explicit Provider contract with one existing DHT
+`dht::IpcProvider` implements the explicit Provider contract with one existing DHT
 client and a caller-owned Instance. It grows its tracking table on admission
 and keeps the original job available for quiescence and release if admission
 fails. Both tables reuse storage while running and free it after shutdown once
 their operations have settled. The standard SERVICE frontend
 and official STATISTICS publisher live in `adapters/regex-program-std`;
-its production `NativeFactory` is installed by `gnunet-service-regex`.
+its production `IpcFactory` is installed by `gnunet-service-regex`.
 Embedded callers use `startup::serve_embedded` with private REGEX, DHT and
 PILS paths and the same clock as those dependencies. Ready means the original
 DHT connection is attached and PILS supplied the current peer identity.
@@ -91,8 +91,11 @@ Keep both dependencies active through REGEX retirement.
 Persistent GETs keep their original JobId/GetId across readonly MQ replacement. GET registration/STOP, queued PUT, source connection and partial-input phases
 have fixed native bounds; those bounds never invent a full-search TTL. A new
 physical GET registration gets a new phase bound only after the preceding
-registration genuinely completed. An unfinished original phase is not renewed. PUT bodies waiting for an epoch retain their original data, expiry and
-native target; admitted or uncertain PUTs are never reconstructed/replayed.
+registration genuinely completed. An unfinished phase keeps its deadline. PUTs
+waiting for a connection retain their original expiry and one owned body with
+space for the official header. The body budget counts retained capacity; the job
+limit bounds header space. The DHT client moves a fitting allocation into its
+send queue. Admitted or uncertain PUTs are never replayed.
 
 local whole PUT writing is reported independently, including when its
 Core target was already retiring. Source/connect/guard failures remain separate

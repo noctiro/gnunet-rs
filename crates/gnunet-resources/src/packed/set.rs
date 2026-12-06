@@ -130,10 +130,6 @@ mod tests {
     use gnunet_types::Error;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "check externally visible member order"
-    )]
     fn first_crosses_empty_words_and_survives_reclaim() -> Result<(), Error> {
         let near = PackedSlot::from_offset(1).ok_or(Error::Capacity)?;
         let middle = PackedSlot::from_offset(WIDTH + 1).ok_or(Error::Capacity)?;

@@ -1,6 +1,6 @@
 use crate::{BlockHeader, Hello, Limits, binary::Binary};
 use core::cmp::Ordering;
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 use gnunet_wire::official::AbsoluteTime;
 
@@ -138,6 +138,31 @@ impl<'a> AddressSet<'a> {
             header,
             addresses: self,
         }
+    }
+
+    /// Compute the address hash for the selected official signature profile.
+    #[must_use]
+    pub fn address_hash(self, profile: crate::SignatureProfile) -> [u8; 64] {
+        profile.hash(self.as_bytes())
+    }
+
+    /// Sign the official HELLO purpose region while borrowing these addresses.
+    ///
+    /// # Errors
+    /// Propagates signature construction or signing failure.
+    pub fn sign(
+        self,
+        key: &EddsaPrivateKey,
+        expiration: AbsoluteTime,
+        profile: crate::SignatureProfile,
+    ) -> Result<Hello<'a>, Error> {
+        let region = crate::signed_payload(expiration, &self.address_hash(profile))?;
+        let signature = key.sign(crate::SIGNATURE_PURPOSE, &region)?;
+        Ok(self.with_header(BlockHeader {
+            peer: key.public_key(),
+            signature,
+            expiration,
+        }))
     }
 }
 
@@ -307,7 +332,7 @@ impl<'a> HelloBuilder<'a> {
     /// Hash according to an explicitly selected official compilation profile.
     #[must_use]
     pub fn address_hash(&self, profile: crate::SignatureProfile) -> [u8; 64] {
-        profile.hash(self.address_bytes())
+        self.address_set().address_hash(profile)
     }
     /// Attach externally supplied public metadata without claiming signature validity.
     #[must_use]
@@ -336,9 +361,7 @@ impl<'a> HelloBuilder<'a> {
         expiration: AbsoluteTime,
         profile: crate::SignatureProfile,
     ) -> Result<Hello<'_>, Error> {
-        let region = crate::signed_payload(expiration, &self.address_hash(profile))?;
-        let signature = key.sign(crate::SIGNATURE_PURPOSE, &region)?;
-        Ok(self.with_signature(key.public_key(), signature, expiration))
+        self.address_set().sign(key, expiration, profile)
     }
     fn preflight(&self, length: usize) -> Result<usize, Error> {
         if self.count >= self.limits.maximum_addresses {
@@ -460,9 +483,6 @@ pub(super) fn checked_records(
 /// The public C helper extracts bytes before the first `-`, rather than the URI scheme.
 #[must_use]
 pub fn address_to_prefix(address: &[u8]) -> Option<&[u8]> {
-    let effective = address.split(|b| *b == 0).next()?;
-    effective
-        .iter()
-        .position(|b| *b == b'-')
-        .map(|end| &effective[..end])
+    let end = address.iter().position(|&byte| matches!(byte, 0 | b'-'))?;
+    (address[end] == b'-').then_some(&address[..end])
 }

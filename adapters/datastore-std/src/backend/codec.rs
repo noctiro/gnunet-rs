@@ -5,9 +5,9 @@
 //! a digest and distinct final footer seal each record. Only an incomplete last
 //! WAL record is recoverable as Torn. A complete bad record is corruption.
 use super::{Limits, Stored, rows::Rows};
-use gnunet_crypto::Hash256State;
 use gnunet_datastore::backend::{Meta, Usage};
 use gnunet_wire::official::AbsoluteTime;
+use sha2::{Digest, Sha256};
 use std::{
     fmt,
     io::{self, Read, Write},
@@ -115,7 +115,7 @@ pub(super) fn write_snapshot<'rows, W: Write>(
     put64(&mut header, 16, hwm);
     put64(&mut header, 24, count);
     put64(&mut header, 32, value_bytes);
-    let mut hash = Hash256State::new();
+    let mut hash = Sha256::new();
     hashed_write(&mut writer, &mut hash, &header)?;
     let mut raw = [[0; STORED_BYTES]; SNAPSHOT_BATCH_ROWS];
     let mut filled = 0;
@@ -130,7 +130,7 @@ pub(super) fn write_snapshot<'rows, W: Write>(
     if filled != 0 {
         hashed_write(&mut writer, &mut hash, raw[..filled].as_flattened())?;
     }
-    writer.write_all(&hash.finish())?;
+    writer.write_all(&hash.finalize())?;
     writer.write_all(&SNAP_FOOTER)?;
     Ok(bytes)
 }
@@ -160,8 +160,7 @@ pub(super) fn read_snapshot<R: Read>(
         return Err(CodecError::Limit);
     }
     let mut rows = Rows::default();
-    let mut hash = Hash256State::new();
-    hash.update(&header);
+    let mut hash = Sha256::new_with_prefix(header);
     let mut value_bytes = 0_u64;
     let mut last_uid = 0;
     let mut raw = [[0; STORED_BYTES]; SNAPSHOT_BATCH_ROWS];
@@ -193,7 +192,7 @@ pub(super) fn read_snapshot<R: Read>(
     {
         return Err(CodecError::Corrupt);
     }
-    if digest != hash.finish()
+    if digest != hash.finalize().as_slice()
         || footer != SNAP_FOOTER
         || value_bytes != expected_values
         || consumed != bytes
@@ -282,11 +281,7 @@ fn get64(raw: &[u8], offset: usize) -> u64 {
         raw[offset + 7],
     ])
 }
-fn hashed_write<W: Write>(
-    writer: &mut W,
-    hash: &mut Hash256State,
-    raw: &[u8],
-) -> Result<(), CodecError> {
+fn hashed_write<W: Write>(writer: &mut W, hash: &mut Sha256, raw: &[u8]) -> Result<(), CodecError> {
     writer.write_all(raw)?;
     hash.update(raw);
     Ok(())

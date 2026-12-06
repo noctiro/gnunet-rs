@@ -2,13 +2,10 @@
 //! Local Rust service peers exercise original wire requests and encrypted blocks;
 //! these fixtures are not original-C or whole-network interoperability acceptance.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Focused integration cases assert real signed advertisements, native outcomes and scoped settlement"
-)]
 
+use gnunet_crypto::EddsaPrivateKey;
 use gnunet_fs::{
-    Content, Keyword, Keywords, Uri,
+    Content, Keyword, Keywords, Location, Uri,
     client::Instance,
     content::{BLOCK_BYTES, EncodedNode, Layout},
     ublock,
@@ -68,15 +65,12 @@ fn session<'id>(
     identities: &'id mut [Instance],
     source: ipc::EndpointSource,
     deadline: AbsoluteTime,
-) -> Result<Session<'id, impl FnMut() -> Result<ipc::EndpointSource, ipc::Error>, 4>, search::Error>
-{
+) -> Result<Session<'id, 4>, search::Error> {
     let terms = [Keyword::new(KEYWORD, true)?];
     Session::new(
         Uri::Keywords(Keywords::new(&terms)?),
         identities,
-        // duplicate retains the same original Arc clock for the search and
-        // every detached native probe without opening another service socket.
-        move || source.duplicate(),
+        source,
         search::Options {
             anonymity: ANONYMITY,
             local_only: true,
@@ -88,10 +82,7 @@ fn session<'id>(
         },
     )
 }
-async fn choose<'id, F>(session: &mut Session<'id, F, 4>) -> Result<ResultId, search::Error>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+async fn choose(session: &mut Session<'_, 4>) -> Result<ResultId, search::Error> {
     loop {
         match session.drive(None).await? {
             Step::Result { result } | Step::Update { result } => return Ok(result),
@@ -143,11 +134,15 @@ fn tree(data: &[u8]) -> gnunet_fs_host::Result<Tree> {
     })
 }
 fn advertisement(content: Content) -> TestResult<([u8; 64], Vec<u8>)> {
+    advertisement_uri(content.uri())
+}
+
+fn advertisement_uri(uri: Uri<'_>) -> TestResult<([u8; 64], Vec<u8>)> {
     let publisher = ublock::Publisher::keyword(KEYWORD, ublock::Limits::default())?;
     let query = *publisher.context().query();
     let mut output = vec![0; 2048];
     let block = publisher
-        .seal(b"", content.uri(), None, &mut output)?
+        .seal(b"", uri, None, &mut output)?
         .bytes()
         .to_vec();
     Ok((query, block))
@@ -198,6 +193,106 @@ async fn closed(stream: &mut UnixStream) -> io::Result<()> {
     let mut extra = [0];
     assert_eq!(stream.read(&mut extra).await?, 0);
     Ok(())
+}
+
+#[test]
+fn associated_signed_download_outlives_the_original_search_connection() -> TestResult {
+    runtime()?.block_on(async {
+        let (socket, listener) = Socket::bind()?;
+        let plain = b"selected result with signed placement";
+        let tree = tree(plain)?;
+        let location = Location::sign(
+            tree.content,
+            &EddsaPrivateKey::from_seed([49; 32]),
+            AbsoluteTime::from_micros(5_000_000_000_000_000),
+        )?;
+        let placement = *location.peer().as_bytes();
+        let (query, signed) = advertisement_uri(Uri::Location(location))?;
+        let source = ipc::EndpointSource::unix(socket.0.clone());
+        let search_deadline = deadline(&source, 4_000_000)?;
+        let transfer = network::DownloadOptions {
+            anonymity: 2,
+            local_only: true,
+            ..network::DownloadOptions::new(deadline(&source, 4_000_000)?)
+        };
+        let (requested, request_seen) = tokio::sync::oneshot::channel();
+        let peer = async {
+            let (mut search, _) = listener.accept().await?;
+            advertise(&mut search, query, &signed).await?;
+            let (mut native, _) = listener.accept().await?;
+            let frame = request(&mut native).await?;
+            let Request::Search(request) = Request::decode(&frame)? else {
+                return Err("expected native file SEARCH".into());
+            };
+            let (kind, block) = tree.blocks.get(&tree.content.query).ok_or("missing root")?;
+            assert_eq!(request.query, tree.content.query);
+            assert_eq!(request.block_type, *kind);
+            assert_eq!(request.anonymity, 2);
+            assert_eq!(request.options, SEARCH_LOOPBACK_ONLY);
+            assert_eq!(request.target, placement);
+            requested
+                .send(())
+                .map_err(|()| "transfer receiver closed")?;
+            closed(&mut search).await?;
+            native.write_all(&reply(*kind, block)?).await?;
+            closed(&mut native).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let client = async {
+            let mut identities = [Instance::new()];
+            let mut search = session(&mut identities, source, search_deadline)?;
+            let result = choose(&mut search).await?;
+            assert!(matches!(
+                search.begin_download(
+                    result,
+                    network::DownloadOptions {
+                        target: [0xa5; 32],
+                        ..transfer
+                    }
+                ),
+                Err(search::Error::Protocol(ProtocolError::InvalidInput))
+            ));
+            let ticket = search.begin_download(result, transfer)?;
+            assert!(ticket.is_attached());
+            assert_eq!(ticket.location(), Some(location));
+            assert!(matches!(
+                search.begin_download(result, transfer),
+                Err(search::Error::Protocol(ProtocolError::Conflict))
+            ));
+            drop(ticket);
+            let ticket = search.begin_download(result, transfer)?;
+            let mut buffers = Buffers::new();
+            let mut bytes = Vec::new();
+            let write = async {
+                ticket
+                    .write_to(&mut buffers, &mut bytes, None, |_| Control::Continue)
+                    .await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let detach = async {
+                request_seen.await?;
+                assert!(
+                    search
+                        .result(result)
+                        .ok_or("missing result")?
+                        .download_active()
+                );
+                search.cancel()?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            tokio::try_join!(write, detach)?;
+            assert_eq!(bytes, plain);
+            assert!(
+                !search
+                    .result(result)
+                    .ok_or("missing result")?
+                    .download_active()
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        timeout(WAIT, async { tokio::try_join!(client, peer) }).await??;
+        Ok(())
+    })
 }
 
 #[test]

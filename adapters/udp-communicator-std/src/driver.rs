@@ -1,23 +1,24 @@
 //! One explicit peer/address native UDP session on one original TRANSPORT MQ.
 //! Shared multi-peer routing, endpoint acquisition and NAT discovery belong to an
 //! enclosing communicator. No substitute TRANSPORT, PILS or service is created.
+pub use crate::ipc::Capacity;
 use crate::{
+    address::PeerTarget,
+    ipc::{CheckedCapacity, RECEIVE_EFFECT_FRAMES, incoming_frame_bound},
     plaintext,
     replay::{Journal, JournalError},
     socket::{DatagramSocket, Receipt, SocketError},
     transport::{self, Event, Queue},
 };
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::{
     connection::Connection,
-    framing::{Accounting, Budget, Class, Framed, Limits, OwnedFrame, ReadStep},
+    framing::{Class, Framed, OwnedFrame, ReadStep},
 };
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
     Identity, PeerId,
     receive::{Policy as RxPolicy, ReceiveLayout, Receiver},
     send::{Grant, Mode, Policy as TxPolicy, Sender},
-    wire,
 };
 use std::{
     collections::VecDeque,
@@ -58,26 +59,6 @@ impl std::fmt::Display for DriverError {
     }
 }
 impl std::error::Error for DriverError {}
-/// Explicit persistent resources. These are local policy, not wire negotiation.
-#[derive(Clone, Copy, Debug)]
-pub struct Capacity {
-    /// Retained domain-effect frames, excluding one original MQ write cursor.
-    pub frames: usize,
-    /// Retained domain-effect wire bytes, including both preallocated alternatives
-    /// of a held local send receipt. Native RX/scratch and staging are separate.
-    pub bytes: usize,
-    /// Maximum bytes offered by each native IPC read/write.
-    pub io_slice: usize,
-}
-impl Default for Capacity {
-    fn default() -> Self {
-        Self {
-            frames: 32,
-            bytes: 128 * 1024,
-            io_slice: 65535,
-        }
-    }
-}
 /// One actual progress observation. Neither native IO nor a physical IPC write
 /// supplies remote delivery, service admission, KID or queue credit.
 #[derive(Debug)]
@@ -177,14 +158,15 @@ fn freeze(
 pub struct Driver {
     local: PeerId,
     peer: PeerId,
-    target: SocketAddr,
+    target: PeerTarget,
     address: String,
     network: u32,
     socket: DatagramSocket,
     io: Framed<()>,
+    send_results: transport::SendResults,
     sender: Sender,
     receiver: Receiver,
-    capacity: Capacity,
+    capacity: CheckedCapacity,
     effects: VecDeque<OwnedFrame>,
     effect_bytes: usize,
     completion: Option<Completion>,
@@ -215,15 +197,12 @@ impl Driver {
             capacity,
             transmit: policy,
         } = configuration;
-        if capacity.frames < 4
-            || capacity.bytes < 65535
-            || capacity.io_slice == 0
-            || socket.local_address().is_ipv4() != target.is_ipv4()
-            || policy.datagram_bytes != socket.profile().datagram_bytes()
-        {
+        let target = PeerTarget::new(target)?;
+        if !target.matches_bound(socket.local_address()) {
             return Err(Error::InvalidInput.into());
         }
-        let sender = Sender::new(local, peer, policy, now)?;
+        let capacity = capacity.validate()?;
+        let sender = Sender::new(local, peer, socket.layout(), policy, now)?;
         let receiver = Receiver::new(
             local,
             peer,
@@ -232,32 +211,21 @@ impl Driver {
                 maximum_secret_bytes: policy.maximum_secret_bytes,
             },
         )?;
-        let io = Framed::new(
-            connection,
-            Limits {
-                frame_bytes: 65535,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: 65535,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: capacity.io_slice,
-            },
-        )?;
+        let io = capacity.frame_transport(connection)?;
         let mut effects = VecDeque::new();
         effects
-            .try_reserve_exact(capacity.frames)
+            .try_reserve_exact(capacity.frames())
             .map_err(|_| Error::Capacity)?;
-        let scratch = plaintext::Scratch::new([socket.profile()]);
+        let scratch = plaintext::Scratch::new([socket.layout()]);
         let mut owner = Self {
             local,
             peer,
             target,
-            address: transport::address(target),
+            address: transport::address(target.address()),
             network,
             socket,
             io,
+            send_results: transport::SendResults::default(),
             sender,
             receiver,
             capacity,
@@ -301,12 +269,12 @@ impl Driver {
             .len()
             .checked_add(held)
             .and_then(|n| n.checked_add(frames))
-            .is_some_and(|n| n <= self.capacity.frames)
+            .is_some_and(|n| n <= self.capacity.frames())
             && self
                 .effect_bytes
                 .checked_add(held * transport::SEND_RESULT_BYTES)
                 .and_then(|n| n.checked_add(bytes))
-                .is_some_and(|n| n <= self.capacity.bytes)
+                .is_some_and(|n| n <= self.capacity.bytes())
     }
     fn push(&mut self, frame: OwnedFrame) -> Result<(), Error> {
         if !self.room(1, frame.len()) {
@@ -340,7 +308,7 @@ impl Driver {
         Ok(Some(Activity::Admitted))
     }
     fn write(&mut self, cx: &mut Context<'_>) -> Poll<Result<Activity, DriverError>> {
-        match self.io.poll_write(cx) {
+        match self.send_results.poll_write(&mut self.io, cx) {
             Poll::Ready(Ok(_)) => Poll::Ready(Ok(Activity::Io)),
             Poll::Ready(Err(error)) => {
                 self.close();
@@ -384,7 +352,7 @@ impl Driver {
                 }
                 Poll::Ready(Ok(())) => {}
             }
-            self.io.retire();
+            self.send_results.retire(&mut self.io);
             self.lifecycle = Lifecycle::Closed;
             return Poll::Ready(Ok(Activity::Closed));
         }
@@ -450,7 +418,9 @@ impl Driver {
                 address,
             } => {
                 let accepted = peer == self.peer
-                    && transport::parse_address(address).is_ok_and(|target| target == self.target);
+                    && transport::parse_address(address).is_ok_and(|target| {
+                        target == crate::address::unscoped(self.target.address())
+                    });
                 self.push(frozen(8, |out| transport::created(request, accepted, out))?)?;
             }
             Event::Send {
@@ -459,7 +429,7 @@ impl Driver {
                 peer,
                 message,
             } => {
-                let result = transport::SendResult::reserve(qid, mid, peer)?;
+                let result = self.send_results.reserve(qid, mid, peer)?;
                 if peer != self.peer || (qid != 1 && Some(qid) != self.box_queue) {
                     self.push(result.finish(false)?)?;
                 } else {
@@ -478,7 +448,7 @@ impl Driver {
                     match prepared {
                         Ok(packet) => {
                             let mode = packet.mode();
-                            match self.socket.queue(self.target, packet) {
+                            match self.socket.queue(self.target.address(), packet) {
                                 Ok(()) => self.completion = Some(Completion { mode, result }),
                                 Err(rejected) => {
                                     drop(rejected.value);
@@ -524,19 +494,17 @@ impl Driver {
     ) -> Result<Option<Activity>, DriverError> {
         // Every accepted payload must also fit its official incoming88 wrapper.
         // Reject impossible extents before authentication/replay/KID consumption.
-        let payload_bound = receipt.len().saturating_sub(wire::PREFIX);
-        let incoming_bound = transport::INCOMING_PREFIX_BYTES + payload_bound;
-        if incoming_bound > usize::from(u16::MAX) {
+        let Some(incoming_bound) = incoming_frame_bound(receipt.len()) else {
             self.socket.consume(receipt)?;
             return Ok(Some(Activity::Discarded(Error::TooLarge)));
-        }
-        let frames = 4;
+        };
+        let frames = RECEIVE_EFFECT_FRAMES;
         let grant_size = self.grant_size();
         let bytes = incoming_bound + 2 * transport::ACK_NOTIFY_BYTES + grant_size;
         // A datagram that cannot fit even an empty configured effect budget
         // must not occupy the original RX slot forever. Only transient pressure
         // retains that receipt while existing original effects drain.
-        if frames > self.capacity.frames || bytes > self.capacity.bytes {
+        if frames > self.capacity.frames() || bytes > self.capacity.bytes() {
             self.socket.consume(receipt)?;
             return Ok(Some(Activity::Discarded(Error::Capacity)));
         }
@@ -730,17 +698,16 @@ impl Driver {
     /// Drive through the actual matched native PILS key guard. Identity loss,
     /// revision replacement, key disable or expiration retires this original MQ
     /// and native socket before any further use of cached keys or output bytes.
-    #[cfg(feature = "pils-client")]
-    pub fn poll_bound<'a, const O: usize>(
+    #[cfg(feature = "pils-identity")]
+    pub fn poll_bound<const O: usize>(
         &mut self,
         cx: &mut Context<'_>,
-        binding: &crate::identity::IdentityEpoch<'a>,
-        source: &gnunet_pils_host::client::Client<'a, O>,
+        source: crate::identity::NativeIdentity<'_, '_, O>,
         journal: &mut Journal,
         time: Time,
         entropy: &mut impl Entropy,
     ) -> Poll<Result<Activity, DriverError>> {
-        let identity = match binding.current_native(source, time.utc) {
+        let identity = match source.current(time.utc) {
             Ok(key) => key,
             Err(error) => {
                 self.close();
@@ -795,7 +762,7 @@ impl Driver {
     /// Retire this exact physical MQ/native owner immediately. This is loss, never
     /// successful draining, local send completion or a cryptographic ACK refund.
     pub fn close(&mut self) {
-        self.io.retire();
+        self.send_results.retire(&mut self.io);
         self.socket.close();
         self.sender.close();
         self.receiver.close();

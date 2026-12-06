@@ -6,6 +6,8 @@ use crate::test_support::Directory;
 use gnunet_pils::{Action, HelloLimits, MasterKey, Profile, Service};
 use gnunet_service_runtime::clock::SystemClock;
 use gnunet_service_runtime::local::{Listener, Stream};
+use gnunet_wire::official::pils as wire_pils;
+use zeroize::Zeroizing;
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -219,10 +221,8 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
     };
     let mut server = Server::<_, 3>::new(
         &mut core_instance,
-        &mut cadet_instance,
+        crate::server::CadetStorage::new(&mut cadet_instance, &mut ports, &mut channels),
         &mut pils_instance,
-        &mut ports,
-        &mut channels,
         core::Limits::default(),
         limits,
         Ports {
@@ -292,16 +292,21 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
         }
         let slot = server.signs.iter().position(Option::is_some).ok_or(Fault::NotFound)?;
         let original_sign = server.signs[slot].as_ref().ok_or(Fault::Stale)?;
-        let operation = original_sign.original().ok_or(Fault::NotReady)?.operation;
-        let SignState::Pending { frame, .. } = &original_sign.state else {
-            return Err("admitted SIGN did not retain its draft frame".into());
+        let SignState::Pending(admitted) = &original_sign.state else {
+            return Err("original SIGN was not pending".into());
         };
-        let draft_storage = frame.as_ptr();
+        let operation = admitted.operation;
         let binding = original_sign.binding;
         let hash = *binding.message();
         let original_until = original_sign.until;
         let original_hard = original_sign.hard;
         let request = written_request(&mut server, &stream, operation).await?;
+        let wire_pils::Request::Sign { request: request_number, region } = wire_pils::Request::decode(&request)? else {
+            return Err("original PILS request was not SIGN".into());
+        };
+        if region != core::crypto::signature::signing_payload(&hash)?.as_slice() {
+            return Err("original PILS SIGN carried the wrong purpose or digest".into());
+        }
         let mut scratch = [0; 2048];
         let mut output = [0; 104];
         let Action::Reply { len, crypto_error: None } = service.receive(&request, &mut scratch, now, &mut output)? else {
@@ -310,6 +315,12 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
         // This is the real old-key result, retained separately from the later
         // verified announcement to exercise an outstanding original callback.
         let old_reply = output[..len].to_vec();
+        let wire_pils::Response::Signature { request: reply_number, peer, signature: old_signature } = wire_pils::Response::decode(&old_reply)? else {
+            return Err("original PILS response did not carry a signature".into());
+        };
+        if reply_number != request_number || peer != *original.peer().as_bytes() {
+            return Err("original PILS result changed the request or signing identity".into());
+        }
         if profile == Profile::ReferenceDeterministic {
             server.queue_peer_control(room, Body::Connection { amount: 1, flags: 0 })?;
             if !server.signing_work()? { return Err("unadmitted draft absent".into()) }
@@ -361,10 +372,17 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
         for _ in 0..2 {
             if server.apply_signature(&mut |_| {})?
                 || server.core.operation_phase(binding.operation())? != core::OperationPhase::Taken
-                || !matches!(&server.signs[slot], Some(Sign { state: SignState::Verified { frame, .. }, .. })
-                    if frame.expose().as_ptr() == draft_storage)
             {
-                return Err("signature backpressure did not return the original allocation".into());
+                return Err("signature backpressure advanced the taken operation".into());
+            }
+            let Some(Sign { state: SignState::Received { original: attempt, signature }, .. }) = &server.signs[slot] else {
+                return Err("signature backpressure discarded the original PILS result".into());
+            };
+            let retained = wire::envelope::Signature::new(signature)?;
+            if attempt.operation != operation || attempt.identity != original
+                || retained.key_type() != wire::KeyType::Eddsa || retained.bytes() != old_signature.as_slice()
+            {
+                return Err("signature backpressure changed the original PILS result".into());
             }
         }
         server.drain_events();
@@ -373,10 +391,17 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
                 return Err("real original signature did not advance its retained phase".into());
             }
         }
-        if server.core.message(room, &hash)?.original().map(<[u8]>::as_ptr) != Some(draft_storage) {
-            return Err("locally committed signature did not adopt the original allocation".into());
+        let frame = server.core.message(room, &hash)?.original().ok_or(Fault::NotFound)?;
+        let message = wire::message::Message::decode(frame, limits.profile, padding::Decode::Absent)?;
+        let header = message.header();
+        let verified = core::crypto::signature::verify_peer(message, original.peer().as_bytes())?;
+        if verified.digest() != &hash || header.timestamp.as_micros() != now
+            || header.sender_id != original.peer().as_bytes() || header.signature.bytes() != old_signature.as_slice()
+            || !matches!(message.body(), Body::Peer { peer } if peer == original.peer().as_bytes())
+        {
+            return Err("committed PEER changed the original signed content or signature".into());
         }
-        if server.core.service_attribution(room, &hash, server.room_history(room)?)?.sender != gnunet_crypto::hash512(original.peer().as_bytes()) {
+        if server.core.service_attribution(room, &hash, server.room_history(room)?)?.sender != gnunet_hash::hash512(original.peer().as_bytes()) {
             return Err("original signed message was relabelled as the new author".into());
         }
         if rotating && !server.identity_step()? {
@@ -398,7 +423,7 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
                 return Err("new identity did not start its PEER announcement".into());
             }
             let peer_hash = complete_control(&mut server, &mut service, &stream, now, false).await?;
-            if server.core.service_attribution(room, &peer_hash, server.room_history(room)?)?.sender != gnunet_crypto::hash512(latest.peer().as_bytes())
+            if server.core.service_attribution(room, &peer_hash, server.room_history(room)?)?.sender != gnunet_hash::hash512(latest.peer().as_bytes())
                 || !server.core.peers(room)?.any(|(peer, announced, _, _)| peer == original.peer().as_bytes() && announced)
                 || !server.core.peers(room)?.any(|(peer, announced, _, _)| peer == latest.peer().as_bytes() && announced)
             {
@@ -454,7 +479,7 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
                 return Err("restored PEER did not retain old own routing debt".into());
             }
             let miss_hash = complete_control(&mut server, &mut service, &stream, now, false).await?;
-            if server.core.service_attribution(room, &miss_hash, server.room_history(room)?)?.sender != gnunet_crypto::hash512(original.peer().as_bytes())
+            if server.core.service_attribution(room, &miss_hash, server.room_history(room)?)?.sender != gnunet_hash::hash512(original.peer().as_bytes())
                 || server.core.peers(room)?.any(|(peer, announced, _, _)| peer == latest.peer().as_bytes() && announced)
                 || !server.core.peers(room)?.any(|(peer, announced, _, _)| peer == original.peer().as_bytes() && announced)
             {

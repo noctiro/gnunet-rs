@@ -2,7 +2,7 @@
 //! Clock. The production implementation retains private ledger/frontier receipts;
 //! no public u64, bool or queue count is a successful persistence constructor.
 use crate::SessionId;
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_tcp_communicator_core::session::ReplayKind;
 use gnunet_types::Error;
 use std::{

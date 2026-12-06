@@ -1,8 +1,4 @@
 //! Deterministic codec/ownership models; no CORE/socket/native service.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Models assert exact official shapes and original bounded query/source/send generations"
-)]
 use gnunet_fs::{
     content::encode_data,
     gap::{
@@ -49,7 +45,16 @@ fn complete_query_write_retries_on_the_original_neighbor_within_distinct_fanout(
     let peer = router.attach([1; 32])?;
     let other = router.attach([2; 32])?;
     let selection = Selection::new(BlockType::DBLOCK, [3; 64])?;
-    let admitted = router.start(selection, 1, 1, 0, 30, 0)?;
+    let admitted = router.start(
+        gap::LocalQuery {
+            selection: &selection,
+            tag: 1,
+            anonymity: 1,
+            priority: 0,
+            ttl_seconds: 30,
+        },
+        0,
+    )?;
     let job = router.next_lookup().ok_or(Error::NotFound)?;
     assert_eq!(
         router.source_finished(job.route, None)?,
@@ -338,6 +343,7 @@ fn routed_content_return_path_elapsed_ttl_and_original_loss_are_bounded() -> Res
     router.admitted(back)?;
     router.exposed(back)?;
     router.retire_neighbor_paths(reverse)?;
+    assert_eq!(router.collect_ready(61_000_000)?, 0);
     assert_eq!(router.pending_send(), Some(back));
     assert_eq!(router.send_bytes(back)?.1, &reply[..size]);
     let loss = router.disconnect(reverse)?;
@@ -353,11 +359,13 @@ fn routed_content_return_path_elapsed_ttl_and_original_loss_are_bounded() -> Res
     // Negative signed TTL is still forwardable. A real source failure is
     // explicitly distinct from an original no-transferable-block terminal.
     let negative = router.start(
-        Selection::new(BlockType::DBLOCK, [9; 64])?,
-        90,
-        1,
-        1,
-        -1,
+        gap::LocalQuery {
+            selection: &Selection::new(BlockType::DBLOCK, [9; 64])?,
+            tag: 90,
+            anonymity: 1,
+            priority: 1,
+            ttl_seconds: -1,
+        },
         3_000_000,
     )?;
     let failed_source = router.next_lookup().ok_or(Error::NotFound)?;
@@ -371,13 +379,16 @@ fn routed_content_return_path_elapsed_ttl_and_original_loss_are_bounded() -> Res
     let refused = router.send_failed(unsent)?;
     assert!(!refused.admitted && !refused.exposed && !refused.written);
     router.cancel(negative.path)?;
+    assert_eq!(router.collect_ready(5_000_000)?, 0);
 
     let local = router.start(
-        Selection::new(BlockType::IBLOCK, selection.query)?,
-        77,
-        1,
-        1,
-        -1,
+        gap::LocalQuery {
+            selection: &Selection::new(BlockType::IBLOCK, selection.query)?,
+            tag: 77,
+            anonymity: 1,
+            priority: 1,
+            ttl_seconds: -1,
+        },
         5_000_000,
     )?;
     let source = router.next_lookup().ok_or(Error::NotFound)?;
@@ -387,6 +398,8 @@ fn routed_content_return_path_elapsed_ttl_and_original_loss_are_bounded() -> Res
         router.collect(local.route, 65_000_001),
         Err(Error::WouldBlock)
     );
+    assert_eq!(router.collect_ready(65_000_001)?, 2);
+    assert!(router.routes().eq([local.route]));
     let size = Put {
         block_type: BlockType::IBLOCK,
         ..put
@@ -396,16 +409,120 @@ fn routed_content_return_path_elapsed_ttl_and_original_loss_are_bounded() -> Res
         router.source_finished(source.route, Some(&reply[..size]))?,
         ResultState::Retired
     );
-    router.collect(local.route, 65_000_001)?;
+    assert_eq!(router.collect_ready(65_000_001)?, 1);
     assert_eq!(
         router.source_finished(source.route, None),
         Err(Error::StaleGeneration)
     );
-    assert!(router.start(selection, 88, 2, 1, 0, 65_000_001).is_err());
+    assert!(matches!(
+        router.start(
+            gap::LocalQuery {
+                selection: &selection,
+                tag: 88,
+                anonymity: 2,
+                priority: 1,
+                ttl_seconds: 0,
+            },
+            65_000_001,
+        ),
+        Err(Error::Unsupported)
+    ));
     router.request_shutdown();
     assert!(router.quiesced());
-    router.collect(original.route, 65_000_001)?;
-    router.collect(negative.route, 65_000_001)?;
+    assert_eq!(router.collect_ready(65_000_001)?, 0);
+    Ok(())
+}
+
+#[test]
+fn rotation_slot_boundaries_survive_cancellation_until_collection() -> Result<(), Error> {
+    let mut instance = gap::Instance::new();
+    let mut neighbors = [NeighborSlot::default(); 1];
+    let mut data = [[0; 512]; 2];
+    let mut routes = data.each_mut().map(|bytes| RouteSlot::new(bytes));
+    let mut paths = [PathSlot::default(); 4];
+    let mut output = [0; 512];
+    let mut router = Router::new(
+        &mut instance,
+        &mut neighbors,
+        &mut routes,
+        &mut paths,
+        &mut output,
+        gap::Limits::default(),
+    )?;
+    let mut ciphertext = [0; 128];
+    let encoded = encode_data(b"shared ready return", &mut ciphertext)?;
+    let selection = Selection::new(BlockType::DBLOCK, encoded.key().query)?;
+    let pending = Selection::new(BlockType::DBLOCK, [7; 64])?;
+    let query = gap::LocalQuery {
+        selection: &selection,
+        tag: 1,
+        anonymity: 1,
+        priority: 1,
+        ttl_seconds: 0,
+    };
+    let first = router.start(query, 0)?;
+    let middle = router.start(
+        gap::LocalQuery {
+            selection: &pending,
+            tag: 2,
+            ..query
+        },
+        0,
+    )?;
+    let last = router.start(gap::LocalQuery { tag: 3, ..query }, 0)?;
+    assert_eq!(first.route, last.route);
+    assert_eq!(router.previous_ready_return(None)?, None);
+
+    let mut reply = [0; 256];
+    let size = Put {
+        block_type: selection.kind(),
+        expiration: AbsoluteTime::NEVER,
+        block: encoded.bytes(),
+    }
+    .encode(&mut reply)?;
+    let source = router.next_lookup().ok_or(Error::NotReady)?;
+    assert_eq!(source.route, first.route);
+    assert_eq!(
+        router.source_finished(source.route, Some(&reply[..size]))?,
+        ResultState::Retained
+    );
+    assert_eq!(router.next_forwarding_route(first.route)?, None);
+    let source = router.next_lookup().ok_or(Error::NotReady)?;
+    assert_eq!(source.route, middle.route);
+    assert_eq!(
+        router.source_finished(source.route, None)?,
+        ResultState::NoBlock
+    );
+    assert_eq!(
+        router.next_forwarding_route(first.route)?,
+        Some(middle.route)
+    );
+    assert_eq!(router.next_ready_return(first.path)?, Some(last.path));
+    assert_eq!(router.previous_ready_return(None)?, Some(last.path));
+    router.cancel(last.path)?;
+    assert_eq!(router.next_ready_return(first.path)?, None);
+    assert_eq!(
+        router.previous_ready_return(Some(last.path))?,
+        Some(first.path)
+    );
+    assert_eq!(router.local_result(first.path)?, Some((1, &reply[..size])));
+    router.cancel(first.path)?;
+    assert_eq!(router.previous_ready_return(Some(first.path))?, None);
+    assert!(router.retiring(first.route)?);
+    assert!(router.ready_returns().next().is_none());
+    router.collect(first.route, router.residence_deadline(first.route)?)?;
+    assert_eq!(
+        router.previous_ready_return(Some(first.path)),
+        Err(Error::StaleGeneration)
+    );
+    assert_eq!(
+        router.next_ready_return(first.path),
+        Err(Error::StaleGeneration)
+    );
+    assert_eq!(
+        router.next_forwarding_route(first.route),
+        Err(Error::StaleGeneration)
+    );
     Ok(())
 }
 
@@ -433,7 +550,14 @@ fn repeated_content_get_uses_a_fresh_local_owner_before_old_residence_ends() -> 
     let mut ciphertext = [0; 128];
     let encoded = encode_data(b"the same file block at two positions", &mut ciphertext)?;
     let selection = Selection::new(BlockType::DBLOCK, encoded.key().query)?;
-    let first = router.start_with_seen(selection, 1, 0, 1, 0, 0, &[], &mut Zero)?;
+    let query = gap::LocalQuery {
+        selection: &selection,
+        tag: 1,
+        anonymity: 0,
+        priority: 1,
+        ttl_seconds: 0,
+    };
+    let first = router.start_with_seen(query, 0, &[], &mut Zero)?;
     let source = router.next_lookup().ok_or(Error::NotFound)?;
     assert_eq!(source.route, first.route);
     assert_eq!(
@@ -466,7 +590,7 @@ fn repeated_content_get_uses_a_fresh_local_owner_before_old_residence_ends() -> 
     // Reusing the old identity or receiving a neighbor replay still cannot
     // revive its terminal path, even though a new local identity may proceed.
     assert!(matches!(
-        router.start_with_seen(selection, 1, 0, 1, 0, 0, &[], &mut Zero),
+        router.start_with_seen(query, 0, &[], &mut Zero),
         Err(Error::Closed)
     ));
     let mut request = [0; 128];
@@ -485,11 +609,12 @@ fn repeated_content_get_uses_a_fresh_local_owner_before_old_residence_ends() -> 
         router.receive_get(peer, &request[..qsize], 0, &mut Zero),
         Err(Error::Closed)
     ));
-    let second = router.start_with_seen(selection, 2, 0, 1, 0, 0, &[], &mut Zero)?;
+    let second = router.start_with_seen(gap::LocalQuery { tag: 2, ..query }, 0, &[], &mut Zero)?;
     assert!(!second.joined);
     assert_ne!(second.route, first.route);
     assert_eq!(router.pending_send(), Some(old_send));
-    let concurrent = router.start_with_seen(selection, 3, 0, 1, 0, 0, &[], &mut Zero)?;
+    let concurrent =
+        router.start_with_seen(gap::LocalQuery { tag: 3, ..query }, 0, &[], &mut Zero)?;
     assert!(concurrent.joined);
     assert_eq!(concurrent.route, second.route);
     let source = router.next_lookup().ok_or(Error::NotFound)?;
@@ -530,5 +655,103 @@ fn repeated_content_get_uses_a_fresh_local_owner_before_old_residence_ends() -> 
     assert!(!router.positive_pending(second.route)?);
     assert!(router.local_result(concurrent.path)?.is_none());
     assert!(router.retiring(first.route)?);
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn local_delivery_moves_only_the_last_consumer_with_owned_storage() -> Result<(), Error> {
+    use gnunet_wire::official::{
+        MAX_MESSAGE_SIZE,
+        fs::{CLIENT_PUT_PREFIX, ClientPut, Response},
+        fs_gap::PUT_PREFIX,
+    };
+
+    let put = Put {
+        block_type: BlockType::DBLOCK,
+        expiration: AbsoluteTime::from_micros(1234),
+        block: b"one block for multiple local return paths",
+    };
+    let selection = Selection::new(put.block_type, gap::validate_put(put)?)?;
+    let mut wire = [0; 128];
+    let len = put.encode(&mut wire)?;
+    let wire = &wire[..len];
+    let with_headroom = len + CLIENT_PUT_PREFIX - PUT_PREFIX;
+    let mut fixed = [0; 128];
+    for (route, transfers, preserves_payload) in [
+        (RouteSlot::with_result_limit(with_headroom), true, true),
+        (RouteSlot::with_result_limit(len), true, false),
+        (RouteSlot::new(&mut fixed[..len]), false, false),
+    ] {
+        let mut instance = gap::Instance::new();
+        let mut neighbors = [NeighborSlot::default()];
+        let mut routes = [route];
+        let mut paths = [PathSlot::default(); 2];
+        let mut out = [0; 128];
+        let mut router = Router::new(
+            &mut instance,
+            &mut neighbors,
+            &mut routes,
+            &mut paths,
+            &mut out,
+            gap::Limits::default(),
+        )?;
+        let peer = router.attach([1; 32])?;
+        let query = gap::LocalQuery {
+            selection: &selection,
+            tag: 1,
+            anonymity: 1,
+            priority: 0,
+            ttl_seconds: 30,
+        };
+        let first = router.start(query, 0)?;
+        let last = router.start(gap::LocalQuery { tag: 2, ..query }, 0)?;
+        assert_eq!(first.route, last.route);
+        assert_eq!(router.receive_put(peer, wire)?, ResultState::Retained);
+        let (_, original) = router.local_result(first.path)?.ok_or(Error::NotReady)?;
+        let payload = Put::decode(original)?.block.as_ptr();
+
+        let copied = router.take_local_result(first.path)?;
+        assert_eq!(copied.bytes(), wire);
+        assert_ne!(Put::decode(copied.bytes())?.block.as_ptr(), payload);
+        assert!(router.local_result(first.path)?.is_none());
+        let (tag, held) = router.local_result(last.path)?.ok_or(Error::NotReady)?;
+        assert_eq!(tag, 2);
+        assert_eq!(Put::decode(held)?.block.as_ptr(), payload);
+
+        let mut moved = router.take_local_result(last.path)?;
+        assert_eq!(moved.bytes(), wire);
+        assert_eq!(
+            Put::decode(moved.bytes())?.block.as_ptr() == payload,
+            transfers
+        );
+        if transfers {
+            let limit = if preserves_payload {
+                with_headroom
+            } else {
+                len
+            };
+            assert!(moved.retained_bytes() <= limit);
+        }
+        assert!(!router.positive_pending(last.route)?);
+        assert!(router.retiring(last.route)?);
+
+        let local_put = ClientPut {
+            block_type: put.block_type,
+            expiration: put.expiration,
+            last_transmission: AbsoluteTime::from_micros(4321),
+            num_transmissions: 3,
+            respect_offered: 4,
+            block: put.block,
+        };
+        let mut prefix = [0; CLIENT_PUT_PREFIX];
+        local_put.encode_prefix(&mut prefix)?;
+        moved.replace_prefix(PUT_PREFIX, &prefix, MAX_MESSAGE_SIZE)?;
+        assert_eq!(Response::decode(moved.bytes())?, Response::Put(local_put));
+        assert_eq!(
+            moved.bytes()[CLIENT_PUT_PREFIX..].as_ptr() == payload,
+            preserves_payload
+        );
+    }
     Ok(())
 }

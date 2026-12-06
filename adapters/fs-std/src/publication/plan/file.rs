@@ -1,12 +1,12 @@
 //! Streaming file preparation and root-bound verification of every planned node.
-use super::{Artifact, Error, Limits, Payload, Plan, Position, Put};
+use super::{Artifact, Error, Limits, Payload, Plan, Position, Put, positions::Positions};
 use crate::{BlockSink, BlockSource, Buffers, Control, Insert, Progress, ReadFile, Repository};
 use gnunet_fs::{
     Content,
-    content::{EncodedNode, Layout, NodeRef, TAG_BYTES},
+    content::{EncodedNode, Layout, NodeRef},
 };
+use gnunet_wire::official::{datastore::MAX_VALUE_BYTES, fs::BlockType};
 use std::{
-    collections::HashMap,
     fs::File,
     io::{self, Seek},
     mem::size_of,
@@ -32,10 +32,8 @@ fn preflight(layout: Layout, limits: Limits) -> Result<usize, Error> {
         return Err(Error::Limit);
     }
     for level in 0..layout.levels() {
-        let bytes = layout.node(level, 0)?.plaintext_bytes() + TAG_BYTES;
-        if bytes > limits.max_payload_bytes
-            || bytes > gnunet_wire::official::datastore::MAX_VALUE_BYTES
-        {
+        let bytes = layout.node(level, 0)?.encoded_bytes();
+        if bytes > limits.max_payload_bytes || bytes > MAX_VALUE_BYTES {
             return Err(Error::Limit);
         }
     }
@@ -53,26 +51,33 @@ pub(super) struct Sink<'a> {
 }
 impl BlockSink for Sink<'_> {
     fn insert_block(&mut self, encoded: EncodedNode<'_>) -> crate::Result<Insert> {
-        let node = encoded.node();
-        let block = encoded.block();
-        let (hash, insert) = self.repo.insert_payload(block.bytes())?;
-        if hash != block.key().query {
-            return Err(crate::Error::Corrupt);
-        }
-        self.rows.push(Put {
-            kind: if node.level() == 0 { 1 } else { 2 },
-            key: block.key().query,
-            payload: Payload {
-                hash,
-                bytes: block.bytes().len(),
-            },
-            position: Some(Position {
-                level: node.level(),
-                index: node.ordinal(),
-            }),
-        });
+        let (put, insert) = stage_block(self.repo, encoded)?;
+        self.rows.push(put);
         Ok(insert)
     }
+}
+
+/// Stage an encoder-owned block under the query of these exact bytes.
+pub(super) fn stage_block(
+    repo: &mut Repository,
+    encoded: EncodedNode<'_>,
+) -> crate::Result<(Put, Insert)> {
+    let node = encoded.node();
+    let block = encoded.block();
+    let key = block.key().query;
+    let insert = repo.insert_block(encoded)?;
+    Ok((
+        Put {
+            kind: full_kind(node.level()),
+            key,
+            payload: Payload {
+                hash: key,
+                bytes: block.bytes().len(),
+            },
+            position: Some(Position::from_node(node)),
+        },
+        insert,
+    ))
 }
 /// Prepare every real full D/I block without collecting the file plaintext or
 /// ciphertext. Original source FD stamps and exact EOF must remain consistent.
@@ -101,53 +106,20 @@ pub fn prepare_file(
     plan.validate(limits)?;
     Ok(plan)
 }
-fn positions(
-    puts: &[Put],
-    content: Content,
-    limits: Limits,
-) -> Result<HashMap<Position, usize>, Error> {
-    let layout = Layout::new(content.size);
-    let nodes = preflight(layout, limits)?;
-    if puts.len() != nodes {
-        return Err(Error::Binding);
+fn positions(puts: &[Put], content: Content, limits: Limits) -> Result<Positions, Error> {
+    preflight(Layout::new(content.size), limits)?;
+    Positions::check(puts, content, |put, node| {
+        put.kind == full_kind(node.level())
+            && put.payload.bytes == node.encoded_bytes()
+            && put.payload.hash == put.key
+    })
+}
+fn full_kind(level: u8) -> u32 {
+    if level == 0 {
+        BlockType::DBLOCK.value()
+    } else {
+        BlockType::IBLOCK.value()
     }
-    let mut map = HashMap::new();
-    map.try_reserve(nodes).map_err(|_| Error::Limit)?;
-    for (index, put) in puts.iter().enumerate() {
-        let position = put.position.ok_or(Error::Binding)?;
-        let node = layout.node(position.level, position.index)?;
-        if put.kind != (if position.level == 0 { 1 } else { 2 })
-            || put.payload.bytes != node.plaintext_bytes() + TAG_BYTES
-            || put.payload.hash != put.key
-            || map.insert(position, index).is_some()
-        {
-            return Err(Error::Binding);
-        }
-        // Parents are submitted only after every actual child position. A
-        // declared geometry alone cannot add an unrelated final root.
-        for child in 0..node.child_count() {
-            let child = node.child(child)?;
-            let key = Position {
-                level: child.level(),
-                index: child.ordinal(),
-            };
-            if !map.contains_key(&key) {
-                return Err(Error::Binding);
-            }
-        }
-    }
-    let root = layout.root();
-    let last = puts.last().ok_or(Error::Binding)?;
-    if last.position
-        != Some(Position {
-            level: root.level(),
-            index: 0,
-        })
-        || last.key != content.query
-    {
-        return Err(Error::Binding);
-    }
-    Ok(map)
 }
 pub(super) fn validate(plan: &Plan, content: Content, limits: Limits) -> Result<(), Error> {
     validate_puts(&plan.puts, content, limits)
@@ -155,24 +127,20 @@ pub(super) fn validate(plan: &Plan, content: Content, limits: Limits) -> Result<
 struct Source<'a> {
     repo: &'a mut Repository,
     puts: &'a [Put],
-    map: HashMap<Position, usize>,
+    positions: Positions,
     seen: Vec<bool>,
     failure: Option<Error>,
 }
 impl BlockSource for Source<'_> {
     fn read_block(&mut self, request: NodeRef, output: &mut [u8]) -> crate::Result<usize> {
-        let position = Position {
-            level: request.node().level(),
-            index: request.node().ordinal(),
-        };
-        let Some(&index) = self.map.get(&position) else {
+        let Some(index) = self.positions.get(request.node()) else {
             self.failure = Some(Error::Binding);
             return Err(crate::Error::Corrupt);
         };
         let put = self.puts.get(index).ok_or(crate::Error::Corrupt)?;
         if put.key != request.key().query
             || put.payload.hash != put.key
-            || put.payload.bytes != request.node().plaintext_bytes() + TAG_BYTES
+            || put.payload.bytes != request.node().encoded_bytes()
         {
             self.failure = Some(Error::Binding);
             return Err(crate::Error::Corrupt);
@@ -207,7 +175,7 @@ pub(super) fn verify_puts(
     limits: Limits,
     control: &mut impl FnMut(Progress) -> Control,
 ) -> Result<ReadFile, Error> {
-    let map = positions(puts, content, limits)?;
+    let positions = positions(puts, content, limits)?;
     let mut seen = Vec::new();
     seen.try_reserve_exact(puts.len())
         .map_err(|_| Error::Limit)?;
@@ -215,7 +183,7 @@ pub(super) fn verify_puts(
     let mut source = Source {
         repo,
         puts,
-        map,
+        positions,
         seen,
         failure: None,
     };

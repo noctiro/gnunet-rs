@@ -374,10 +374,6 @@ fn syntax(errors: &mut Vec<u8>, remaining: &[u8]) {
 mod boundary_tests {
     use super::CallSiteCache;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Resource failure is not a cached callsite decision and the following successful observation is independently asserted"
-    )]
     fn native_failure_leaves_original_callsite_cache_uninitialized() -> std::io::Result<()> {
         let mut cache = CallSiteCache::new();
         let mut calls = 0;

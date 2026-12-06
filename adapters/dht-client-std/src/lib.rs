@@ -21,6 +21,8 @@ pub use gnunet_dht_client::{
     Action, Attempt, AttemptId, Cancel, Completion, Epoch, Event, Get, GetId, HelloId, Ignored,
     Instance, Monitor, MonitorId, MonitorKind, OperationId, Outcome, Received, Snapshot, ipc,
 };
+#[cfg(feature = "hello-offer")]
+pub use gnunet_hello::{Limits as HelloOfferLimits, SignatureCoverage};
 /// Canonical process clock traits.
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::{
@@ -28,7 +30,6 @@ use gnunet_service_runtime::{
     framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
 };
 use gnunet_types::{Error as ProtocolError, Rejected};
-use gnunet_wire::official::AbsoluteTime;
 use std::{
     future::{Future, poll_fn},
     io,
@@ -40,6 +41,14 @@ use std::{
 use tokio::time::{Instant, Sleep};
 mod physical;
 use physical::{ConnectionStep, Physical};
+/// Parser limits used by [`Client::offer_hello`].
+#[cfg(feature = "hello-offer")]
+pub const DEFAULT_HELLO_OFFER_LIMITS: HelloOfferLimits = HelloOfferLimits {
+    maximum_input_bytes: gnunet_wire::official::MAX_MESSAGE_SIZE,
+    maximum_address_bytes: 8192,
+    maximum_addresses: 128,
+};
+
 /// Explicit independent protocol/source and native wire budgets.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -49,8 +58,6 @@ pub struct Limits {
     pub output: Budget,
     /// Maximum actual bytes in one native read/write; nonzero.
     pub io_slice_bytes: usize,
-    /// HELLO parser resource limits; addresses are not authenticated in029.
-    pub hello: gnunet_hello::Limits,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -60,33 +67,25 @@ impl Default for Limits {
                 frames: 64,
                 bytes: 1024 * 1024,
             },
-            io_slice_bytes: 65535,
-            hello: gnunet_hello::Limits {
-                maximum_input_bytes: 65535,
-                maximum_address_bytes: 8192,
-                maximum_addresses: 128,
-            },
+            io_slice_bytes: gnunet_wire::official::MAX_MESSAGE_SIZE,
         }
     }
 }
 impl Limits {
-    fn validate(self) -> Result<(), ProtocolError> {
+    fn framing(self) -> Result<FrameLimits, ProtocolError> {
         if self.output.frames == 0
             || self.output.bytes < self.protocol.frame_bytes
             || self.io_slice_bytes == 0
         {
             return Err(ProtocolError::Capacity);
         }
-        Ok(())
-    }
-    fn framing(self) -> FrameLimits {
-        FrameLimits {
+        Ok(FrameLimits {
             frame_bytes: self.protocol.frame_bytes,
             ordinary: self.output,
             reserved: Budget::default(),
             accounting: Accounting::Retained,
             io_slice_bytes: self.io_slice_bytes,
-        }
+        })
     }
 }
 /// Actual cause for retirement of the original physical stream.
@@ -169,9 +168,9 @@ impl<'a> Client<'a> {
         source: EndpointSource,
         limits: Limits,
     ) -> Result<Self, Error> {
-        limits.validate()?;
+        let framing = limits.framing()?;
         let core = Core::new(instance, limits.protocol)?;
-        let physical = Physical::new(source, limits)?;
+        let physical = Physical::new(source, framing)?;
         Ok(Self {
             physical,
             core,
@@ -229,16 +228,28 @@ impl<'a> Client<'a> {
     }
     /// Validate metadata signature/expiry at explicit UTC and offer the original
     /// URL. Coverage remains MetadataOnly; completion is only local writing.
+    #[cfg(feature = "hello-offer")]
     pub fn offer_hello(
         &mut self,
         url: &[u8],
-        now: AbsoluteTime,
-    ) -> Result<(OperationId<'a>, gnunet_hello::SignatureCoverage), Error> {
+        now: gnunet_types::AbsoluteTime,
+    ) -> Result<(OperationId<'a>, SignatureCoverage), Error> {
+        self.offer_hello_with_limits(url, now, DEFAULT_HELLO_OFFER_LIMITS)
+    }
+
+    /// Offer a URL under caller-selected bounds for the parser's input and address storage.
+    #[cfg(feature = "hello-offer")]
+    pub fn offer_hello_with_limits(
+        &mut self,
+        url: &[u8],
+        now: gnunet_types::AbsoluteTime,
+        limits: HelloOfferLimits,
+    ) -> Result<(OperationId<'a>, SignatureCoverage), Error> {
         let mut workspace = gnunet_hello::Workspace::default();
         Ok(self.core.offer_hello(
             url,
             gnunet_hello::Scratch::Growable(&mut workspace),
-            self.physical.limits.hello,
+            limits,
             now,
         )?)
     }
@@ -544,6 +555,7 @@ impl<'a> Client<'a> {
         poll_fn(|cx| self.poll_with_input(cx, deadline, true)).await
     }
 }
+
 impl Drop for Client<'_> {
     fn drop(&mut self) {
         self.physical.stop();

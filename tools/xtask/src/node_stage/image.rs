@@ -1,12 +1,10 @@
 //! Stage the foreground executable and the selected system-image recipe.
 mod small_linux;
 
-use super::{
-    OperatingSystem, Result, RustTarget,
-    build::{IMAGE_NAT_HELPERS, Plan},
-    compiler_target,
-    prefix::copy_new,
-    publication::Output,
+use super::{Result, build::Plan, prefix::copy_new, publication::Output};
+use crate::profiles::{
+    image_targets::StandardSystem,
+    node::{IMAGE_NAT_HELPERS, NatHelpers},
 };
 use serde_json::{Map, Value};
 use std::{
@@ -29,7 +27,7 @@ struct Arguments {
     policy: Option<PathBuf>,
     small_linux: bool,
     jobs: NonZeroUsize,
-    include_nat_helpers: bool,
+    nat_helpers: NatHelpers,
 }
 
 impl Arguments {
@@ -39,13 +37,13 @@ impl Arguments {
         let mut policy = None;
         let mut small_linux = false;
         let mut jobs = None;
-        let mut include_nat_helpers = false;
+        let mut nat_helpers = NatHelpers::Omit;
         while let Some(option) = args.next() {
             if option == "--include-nat-helpers" {
-                if include_nat_helpers {
+                if nat_helpers.included() {
                     return Err("duplicate image option --include-nat-helpers".into());
                 }
-                include_nat_helpers = true;
+                nat_helpers = NatHelpers::Include;
                 continue;
             }
             let value = args
@@ -76,33 +74,44 @@ impl Arguments {
             policy,
             small_linux,
             jobs: jobs.unwrap_or(NonZeroUsize::MIN),
-            include_nat_helpers,
+            nat_helpers,
         })
     }
 }
 
 enum ImageProfile {
-    Android,
-    OpenHarmonySdk,
+    Android(NatHelpers),
+    OpenHarmonySdk(NatHelpers),
     OpenHarmonySmallLinux,
 }
 
 impl ImageProfile {
-    fn select(target: RustTarget, triple: &str, small_linux: bool) -> Result<Self> {
+    fn select(triple: &str, small_linux: bool, nat_helpers: NatHelpers) -> Result<Self> {
         if small_linux {
-            if target.os != OperatingSystem::Linux || triple != small_linux::TARGET {
+            if triple != small_linux::TARGET {
                 return Err(format!(
                     "OpenHarmony small-system Linux image requires Rust target {}",
                     small_linux::TARGET
                 )
                 .into());
             }
+            if nat_helpers.included() {
+                return Err(
+                    "OpenHarmony small-system Linux image does not install raw ICMP helpers".into(),
+                );
+            }
             return Ok(Self::OpenHarmonySmallLinux);
         }
-        match target.os {
-            OperatingSystem::Android => Ok(Self::Android),
-            OperatingSystem::OpenHarmony => Ok(Self::OpenHarmonySdk),
-            os => Err(format!("no system-image GNUnet recipe for {}", os.name()).into()),
+        match StandardSystem::for_target(triple)? {
+            Some(StandardSystem::Android) => Ok(Self::Android(nat_helpers)),
+            Some(StandardSystem::OpenHarmony) => Ok(Self::OpenHarmonySdk(nat_helpers)),
+            None => Err(format!("no standard system image ABI for Rust target {triple}").into()),
+        }
+    }
+    fn nat_helpers(&self) -> NatHelpers {
+        match self {
+            Self::Android(helpers) | Self::OpenHarmonySdk(helpers) => *helpers,
+            Self::OpenHarmonySmallLinux => NatHelpers::Omit,
         }
     }
 }
@@ -110,15 +119,10 @@ impl ImageProfile {
 struct Recipe(Vec<(&'static str, Vec<u8>)>);
 
 impl Recipe {
-    fn load(
-        root: &Path,
-        profile: &ImageProfile,
-        policy: Option<&Path>,
-        include_nat_helpers: bool,
-    ) -> Result<Self> {
+    fn load(root: &Path, profile: &ImageProfile, policy: Option<&Path>) -> Result<Self> {
         let mut files = Vec::new();
         match profile {
-            ImageProfile::Android => {
+            ImageProfile::Android(nat_helpers) => {
                 if policy.is_some() {
                     return Err(
                         "Android service accounts and labels are assigned by the board build"
@@ -126,17 +130,16 @@ impl Recipe {
                     );
                 }
                 let root = root.join("platform/android/system");
-                let (build, init) = android_recipe(&root, include_nat_helpers)?;
+                let (build, init) = android_recipe(&root, *nat_helpers)?;
                 files.push(("Android.bp", build.into_bytes()));
                 files.push(("gnunet-node.rc", init.into_bytes()));
                 files.push(("README.md", fs::read(root.join("README.md"))?));
             }
-            ImageProfile::OpenHarmonySdk => {
+            ImageProfile::OpenHarmonySdk(nat_helpers) => {
                 let policy = policy.ok_or("OpenHarmony system images require --policy")?;
-                let policy =
-                    HarmonyPolicy::parse(read_json(policy, 16 * 1024)?, include_nat_helpers)?;
+                let policy = HarmonyPolicy::parse(read_json(policy, 16 * 1024)?, *nat_helpers)?;
                 let root = root.join("platform/openharmony/system");
-                let build = harmony_build(&root, &policy, include_nat_helpers)?;
+                let build = harmony_build(&root, &policy, *nat_helpers)?;
                 let config = fs::read_to_string(root.join("gnunet-node.cfg.in"))?
                     .replace("@UID@", &policy.node.uid.to_string())
                     .replace("@GID@", &policy.node.gid.to_string())
@@ -153,16 +156,13 @@ impl Recipe {
                 files.push(("README.md", fs::read(root.join("README.md"))?));
             }
             ImageProfile::OpenHarmonySmallLinux => {
-                if include_nat_helpers {
-                    return Err(
-                        "OpenHarmony small-system Linux image does not install raw ICMP helpers"
-                            .into(),
-                    );
-                }
                 let policy = policy.ok_or("OpenHarmony system images require --policy")?;
                 let mut policy = read_json(policy, 16 * 1024)?;
-                let policy =
-                    NodePolicy::parse(policy_fields(&mut policy)?, small_linux::PATHS, false)?;
+                let policy = NodePolicy::parse(
+                    policy_fields(&mut policy)?,
+                    small_linux::PATHS,
+                    NatHelpers::Omit,
+                )?;
                 let assets = root.join("platform/openharmony/system/small-linux");
                 files.push(("BUILD.gn", fs::read(assets.join("BUILD.gn"))?));
                 files.push(("gnunet-node.cfg", small_linux::init(&policy)?));
@@ -188,10 +188,10 @@ fn format_json(value: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn android_recipe(root: &Path, include_nat_helpers: bool) -> Result<(String, String)> {
-    let required = if include_nat_helpers {
+fn android_recipe(root: &Path, nat_helpers: NatHelpers) -> Result<(String, String)> {
+    let required = if nat_helpers.included() {
         let names = IMAGE_NAT_HELPERS
-            .map(|(_, name)| format!("\"{name}\""))
+            .map(|(_, helper)| format!("\"{}\"", helper.package))
             .join(", ");
         format!("    required: [{names}],\n")
     } else {
@@ -199,11 +199,11 @@ fn android_recipe(root: &Path, include_nat_helpers: bool) -> Result<(String, Str
     };
     let mut build =
         fs::read_to_string(root.join("Android.bp.in"))?.replace("@NAT_HELPER_REQUIRED@", &required);
-    let arguments = if include_nat_helpers {
+    let arguments = if nat_helpers.included() {
         let helper = fs::read_to_string(root.join("nat-helper.bp.in"))?;
-        for (_, name) in IMAGE_NAT_HELPERS {
+        for (_, binary) in IMAGE_NAT_HELPERS {
             build.push('\n');
-            build.push_str(&helper.replace("@NAME@", name));
+            build.push_str(&helper.replace("@NAME@", binary.package));
         }
         format!(" {HELPER_DIRECTORY_OPTION} {ANDROID_BIN}")
     } else {
@@ -214,12 +214,13 @@ fn android_recipe(root: &Path, include_nat_helpers: bool) -> Result<(String, Str
     Ok((build, init))
 }
 
-fn harmony_build(root: &Path, policy: &HarmonyPolicy, include_nat_helpers: bool) -> Result<String> {
+fn harmony_build(root: &Path, policy: &HarmonyPolicy, nat_helpers: NatHelpers) -> Result<String> {
     let mut dependencies = String::new();
     let mut targets = String::new();
-    if include_nat_helpers {
+    if nat_helpers.included() {
         let helper = fs::read_to_string(root.join("nat-helper.gn.in"))?;
-        for (_, name) in IMAGE_NAT_HELPERS {
+        for (_, binary) in IMAGE_NAT_HELPERS {
+            let name = binary.package;
             dependencies.push_str(&format!("    \":{name}\",\n"));
             targets.push_str("\n\n");
             targets.push_str(helper.replace("@NAME@", name).trim_end());
@@ -240,7 +241,7 @@ struct HarmonyPolicy {
 }
 
 impl HarmonyPolicy {
-    fn parse(mut input: Value, include_nat_helpers: bool) -> Result<Self> {
+    fn parse(mut input: Value, nat_helpers: NatHelpers) -> Result<Self> {
         let fields = policy_fields(&mut input)?;
         let part = policy_text(fields, "part")?;
         let subsystem = policy_text(fields, "subsystem")?;
@@ -263,7 +264,7 @@ impl HarmonyPolicy {
                 config_root: "/system/",
                 required_mount: None,
             },
-            include_nat_helpers,
+            nat_helpers,
         )?;
         Ok(Self {
             domain,
@@ -293,7 +294,7 @@ impl NodePolicy {
     fn parse(
         fields: &mut Map<String, Value>,
         paths: ImagePaths,
-        include_nat_helpers: bool,
+        nat_helpers: NatHelpers,
     ) -> Result<Self> {
         let uid = policy_number(fields, "uid")?;
         let gid = policy_number(fields, "gid")?;
@@ -335,20 +336,31 @@ impl NodePolicy {
                 };
                 let udp4 = fields
                     .remove("udp4_bind")
-                    .and_then(|value| value.as_str()?.parse::<SocketAddrV4>().ok())
-                    .ok_or("listening requires a numeric IPv4 udp4_bind")?;
-                arguments.extend([
-                    tcp_flag.into(),
-                    address,
-                    "--udp4-bind".into(),
-                    udp4.to_string(),
-                ]);
-                if let Some(udp6) = fields.remove("udp6_bind") {
-                    let udp6 = udp6
-                        .as_str()
-                        .and_then(|value| value.parse::<SocketAddrV6>().ok())
-                        .filter(|address| address.ip().to_ipv4_mapped().is_none())
-                        .ok_or("udp6_bind must be a native numeric IPv6 address")?;
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .and_then(|value| value.parse::<SocketAddrV4>().ok())
+                            .ok_or("udp4_bind must be a numeric IPv4 address")
+                    })
+                    .transpose()?;
+                let udp6 = fields
+                    .remove("udp6_bind")
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .and_then(|value| value.parse::<SocketAddrV6>().ok())
+                            .filter(|address| address.ip().to_ipv4_mapped().is_none())
+                            .ok_or("udp6_bind must be a native numeric IPv6 address")
+                    })
+                    .transpose()?;
+                if udp4.is_none() && udp6.is_none() {
+                    return Err("listening requires udp4_bind or udp6_bind".into());
+                }
+                arguments.extend([tcp_flag.into(), address]);
+                if let Some(udp4) = udp4 {
+                    arguments.extend(["--udp4-bind".into(), udp4.to_string()]);
+                }
+                if let Some(udp6) = udp6 {
                     arguments.extend(["--udp6-bind".into(), udp6.to_string()]);
                 }
             }
@@ -385,7 +397,7 @@ impl NodePolicy {
         if let Some(key) = fields.keys().next() {
             return Err(format!("unknown or conflicting OpenHarmony policy field {key}").into());
         }
-        if include_nat_helpers {
+        if nat_helpers.included() {
             arguments.extend([HELPER_DIRECTORY_OPTION.into(), HARMONY_BIN.into()]);
         }
         if arguments.len() > 20 || arguments.iter().any(|arg| arg.len() > 64) {
@@ -452,19 +464,16 @@ fn image_path(path: String, prefix: &str) -> Result<String> {
 
 pub(crate) fn run(root: &Path, args: impl Iterator<Item = OsString>) -> Result<()> {
     let options = Arguments::parse(args)?;
-    let (triple, cfg) = compiler_target(Some(options.target))?;
-    let target = RustTarget::from_cfg(&cfg).ok_or("unsupported system-image Rust target")?;
-    let profile = ImageProfile::select(target, &triple, options.small_linux)?;
-    let Recipe(files) = Recipe::load(
-        root,
-        &profile,
-        options.policy.as_deref(),
-        options.include_nat_helpers,
-    )?;
+    let triple = options
+        .target
+        .to_str()
+        .ok_or("expected a Rust target triple")?;
+    let profile = ImageProfile::select(triple, options.small_linux, options.nat_helpers)?;
+    let Recipe(files) = Recipe::load(root, &profile, options.policy.as_deref())?;
     let output = Output::resolve(&options.output)?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let plan = Plan::resolve_image(&cargo, root, options.include_nat_helpers)?;
-    let artifacts = plan.build(&cargo, root, &triple, "", Some(options.jobs))?;
+    let plan = Plan::resolve_image(&cargo, root, profile.nat_helpers())?;
+    let artifacts = plan.build(&cargo, root, triple, "", Some(options.jobs))?;
     let image = output.begin()?;
     for artifact in artifacts.iter() {
         let staged = image.path().join(artifact.name);
@@ -476,13 +485,7 @@ pub(crate) fn run(root: &Path, args: impl Iterator<Item = OsString>) -> Result<(
     for (name, contents) in files {
         fs::write(image.path().join(name), contents)?;
     }
-    crate::licenses::stage(
-        root,
-        &cargo,
-        [triple.as_str()],
-        &plan.cargo_selection(),
-        image.path(),
-    )?;
+    crate::licenses::stage(root, &cargo, [triple], &plan.selections(), image.path())?;
     image.publish()?;
     writeln!(
         io::stdout().lock(),
@@ -508,6 +511,37 @@ mod tests {
     }
 
     #[test]
+    fn standard_image_uses_only_registered_platform_abis() -> Result<()> {
+        for system in [StandardSystem::Android, StandardSystem::OpenHarmony] {
+            for triple in system.targets()? {
+                let profile = ImageProfile::select(triple, false, NatHelpers::Include)?;
+                if !matches!(
+                    (system, profile),
+                    (
+                        StandardSystem::Android,
+                        ImageProfile::Android(NatHelpers::Include)
+                    ) | (
+                        StandardSystem::OpenHarmony,
+                        ImageProfile::OpenHarmonySdk(NatHelpers::Include)
+                    )
+                ) {
+                    return Err(format!("wrong image profile for {triple}").into());
+                }
+            }
+        }
+        for triple in [
+            "i686-linux-android",
+            "i686-unknown-linux-ohos",
+            small_linux::TARGET,
+        ] {
+            if ImageProfile::select(triple, false, NatHelpers::Omit).is_ok() {
+                return Err(format!("unexpected standard image for {triple}").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn taurus_image_requires_the_static_arm_target_and_lite_init_paths() -> Result<()> {
         let args = [
             "--output",
@@ -519,13 +553,17 @@ mod tests {
         ]
         .map(OsString::from);
         let options = Arguments::parse(args.into_iter())?;
-        let linux = RustTarget::from_cfg("target_os=\"linux\"\ntarget_env=\"musl\"")
-            .ok_or("invalid Linux test configuration")?;
         if !matches!(
-            ImageProfile::select(linux, small_linux::TARGET, options.small_linux)?,
+            ImageProfile::select(
+                small_linux::TARGET,
+                options.small_linux,
+                options.nat_helpers
+            )?,
             ImageProfile::OpenHarmonySmallLinux
-        ) || ImageProfile::select(linux, "armv7-unknown-linux-musleabihf", true).is_ok()
-            || ImageProfile::select(linux, small_linux::TARGET, false).is_ok()
+        ) || ImageProfile::select("armv7-unknown-linux-musleabihf", true, NatHelpers::Omit)
+            .is_ok()
+            || ImageProfile::select(small_linux::TARGET, false, NatHelpers::Omit).is_ok()
+            || ImageProfile::select(small_linux::TARGET, true, NatHelpers::Include).is_ok()
         {
             return Err("image profile did not select the exact ARM soft-float target".into());
         }
@@ -535,7 +573,11 @@ mod tests {
             "state_directory": "/storage/data/gnunet-state",
             "ipc_directory": "/storage/data/gnunet-ipc",
         });
-        let config = NodePolicy::parse(policy_fields(&mut input)?, small_linux::PATHS, false)?;
+        let config = NodePolicy::parse(
+            policy_fields(&mut input)?,
+            small_linux::PATHS,
+            NatHelpers::Omit,
+        )?;
         let init: Value = serde_json::from_slice(&small_linux::init(&config)?)?;
         if init["jobs"]
             != json!([{
@@ -561,7 +603,7 @@ mod tests {
 
     #[test]
     fn image_policy_supplies_one_privilege_and_argument_profile() -> Result<()> {
-        let base = HarmonyPolicy::parse(policy(), false)?;
+        let base = HarmonyPolicy::parse(policy(), NatHelpers::Omit)?;
         if base.node.arguments
             != [
                 "/system/bin/gnunet-node",
@@ -577,12 +619,16 @@ mod tests {
         }
         let mut empty = policy();
         empty["dns_servers"] = json!([]);
-        if HarmonyPolicy::parse(empty, false)?.node.arguments != base.node.arguments {
+        if HarmonyPolicy::parse(empty, NatHelpers::Omit)?
+            .node
+            .arguments
+            != base.node.arguments
+        {
             return Err("an empty list must use the same DNS policy as an omitted list".into());
         }
         let mut configured = policy();
         configured["dns_servers"] = json!(["127.0.0.1:5353", "[fe80::1%4]:53"]);
-        let configured = HarmonyPolicy::parse(configured, false)?;
+        let configured = HarmonyPolicy::parse(configured, NatHelpers::Omit)?;
         if configured.node.arguments[..base.node.arguments.len() - 1]
             != base.node.arguments[..base.node.arguments.len() - 1]
             || !configured.node.arguments.ends_with(&[
@@ -604,8 +650,66 @@ mod tests {
         ] {
             let mut input = policy();
             input[field] = invalid;
-            if HarmonyPolicy::parse(input, false).is_ok() {
+            if HarmonyPolicy::parse(input, NatHelpers::Omit).is_ok() {
                 return Err(format!("system image accepted invalid field {field}").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn image_listening_selects_only_the_requested_udp_families() -> Result<()> {
+        let mut input = policy();
+        input["peer_mode"] = json!("listening");
+        input["tcp_bind"] = json!("[::1]:0");
+        if HarmonyPolicy::parse(input.clone(), NatHelpers::Omit).is_ok() {
+            return Err("image listening accepted no UDP bind".into());
+        }
+        let common = [
+            "/system/bin/gnunet-node",
+            "--state-directory",
+            "/data/gnunet/state",
+            "--ipc-directory",
+            "/data/gnunet/ipc",
+            "--tcp-bind",
+            "[::1]:0",
+        ];
+        for (configured, expected) in [
+            (
+                &[("udp4_bind", "127.0.0.1:0")][..],
+                &["--udp4-bind", "127.0.0.1:0", "--no-dns"][..],
+            ),
+            (
+                &[("udp6_bind", "[::1]:0")][..],
+                &["--udp6-bind", "[::1]:0", "--no-dns"][..],
+            ),
+            (
+                &[("udp4_bind", "127.0.0.1:0"), ("udp6_bind", "[::1]:0")][..],
+                &[
+                    "--udp4-bind",
+                    "127.0.0.1:0",
+                    "--udp6-bind",
+                    "[::1]:0",
+                    "--no-dns",
+                ][..],
+            ),
+        ] {
+            let mut input = input.clone();
+            for (field, address) in configured {
+                input[*field] = json!(address);
+            }
+            let arguments = HarmonyPolicy::parse(input, NatHelpers::Omit)?
+                .node
+                .arguments;
+            if !arguments
+                .iter()
+                .map(String::as_str)
+                .eq(common.into_iter().chain(expected.iter().copied()))
+            {
+                return Err(format!(
+                    "image did not preserve the UDP bind selection: {arguments:?}"
+                )
+                .into());
             }
         }
         Ok(())
@@ -622,7 +726,7 @@ mod tests {
         ]
         .map(OsString::from);
         let options = Arguments::parse(args.clone().into_iter())?;
-        if !options.include_nat_helpers
+        if !options.nat_helpers.included()
             || Arguments::parse(
                 args.into_iter()
                     .chain([OsString::from("--include-nat-helpers")]),
@@ -634,7 +738,7 @@ mod tests {
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let android = root.join("platform/android/system");
-        let (default_build, default_init) = android_recipe(&android, false)?;
+        let (default_build, default_init) = android_recipe(&android, NatHelpers::Omit)?;
         if default_build.contains("gnunet-helper-nat")
             || default_build.contains("@NAT_")
             || default_init.contains(HELPER_DIRECTORY_OPTION)
@@ -646,7 +750,7 @@ mod tests {
         {
             return Err("default Android recipe selected optional NAT helpers".into());
         }
-        let (build, init) = android_recipe(&android, options.include_nat_helpers)?;
+        let (build, init) = android_recipe(&android, options.nat_helpers)?;
         if !init
             .lines()
             .next()
@@ -658,8 +762,8 @@ mod tests {
         }
 
         let harmony = root.join("platform/openharmony/system");
-        let home = HarmonyPolicy::parse(policy(), true)?;
-        let harmony_build = harmony_build(&harmony, &home, true)?;
+        let home = HarmonyPolicy::parse(policy(), NatHelpers::Include)?;
+        let harmony_build = harmony_build(&harmony, &home, NatHelpers::Include)?;
         if !home
             .node
             .arguments
@@ -671,7 +775,8 @@ mod tests {
         {
             return Err("OpenHarmony helper targets do not match their command path".into());
         }
-        for (_, name) in IMAGE_NAT_HELPERS {
+        for (_, binary) in IMAGE_NAT_HELPERS {
+            let name = binary.package;
             if !build.contains(&format!("name: \"{name}\""))
                 || !build.contains(&format!("srcs: [\"{name}\"]"))
                 || !harmony_build.contains(&format!("\":{name}\""))
@@ -682,8 +787,8 @@ mod tests {
         }
         let mut at_limit = policy();
         at_limit["dns_servers"] = json!(vec!["127.0.0.1:53"; 7]);
-        if HarmonyPolicy::parse(at_limit.clone(), false).is_err()
-            || HarmonyPolicy::parse(at_limit, true).is_ok()
+        if HarmonyPolicy::parse(at_limit.clone(), NatHelpers::Omit).is_err()
+            || HarmonyPolicy::parse(at_limit, NatHelpers::Include).is_ok()
         {
             return Err("helper arguments do not count against the init limit".into());
         }

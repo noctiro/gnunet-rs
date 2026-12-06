@@ -1,9 +1,5 @@
 //! Actual service processes, independent official IPC and durable restarts.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible process tests assert actual IPC, persisted bytes and failure cleanup"
-)]
 
 use std::{
     error::Error,

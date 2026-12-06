@@ -2,7 +2,7 @@
 mod retirement;
 
 use super::{PacketExposure, PendingOutput, Retirement, Route, SourceEvent, Write, raw};
-use crate::{Error, Upstream, core};
+use crate::{Error, Upstream, core, packet::DNS_PORT};
 use gnunet_dnsstub_host::SocketReservations;
 use gnunet_native::windivert::{Completion, Driver, Limits, Request, Session};
 use gnunet_service_runtime::framing::OwnedFrame;
@@ -279,7 +279,7 @@ impl<'id> Capture<'id> {
         reservations: SocketReservations,
         limits: Limits,
     ) -> io::Result<Self> {
-        let mut filter = String::from("outbound and udp.DstPort == 53 and not (");
+        let mut filter = format!("outbound and udp.DstPort == {DNS_PORT} and not (");
         for (at, (socket, endpoint)) in reservations.endpoints().enumerate() {
             if endpoint.port() == 0 {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -553,35 +553,32 @@ impl<'id> Capture<'id> {
                     Ok(Completion::Received { packet, address }) => {
                         let received_at = Instant::now();
                         let mut packet = zeroize::Zeroizing::new(packet);
-                        let parsed = match gnunet_vpn::packet::Packet::parse(&packet) {
+                        let parsed = match gnunet_wire::ip::Packet::parse(&packet) {
                             Ok(parsed) => parsed,
                             Err(_) => return Poll::Ready(SourceEvent::Activity),
                         };
-                        if parsed.protocol() != gnunet_vpn::packet::UDP
-                            || !parsed.ports().is_ok_and(|ports| ports.1 == 53)
-                        {
-                            return Poll::Ready(SourceEvent::Activity);
-                        }
-                        let segment = parsed.segment();
-                        if segment.len() < 8
-                            || usize::from(u16::from_be_bytes([segment[4], segment[5]]))
-                                != segment.len()
+                        if parsed.protocol() != gnunet_wire::ip::UDP
+                            || !parsed.ports().is_ok_and(|ports| ports.1 == DNS_PORT)
                         {
                             return Poll::Ready(SourceEvent::Activity);
                         }
                         let (source, destination) = (parsed.source(), parsed.destination());
-                        if (source.family() == gnunet_vpn::packet::Family::V6) != address.ipv6() {
+                        if (source.family() == gnunet_wire::ip::Family::V6) != address.ipv6() {
                             return Poll::Ready(SourceEvent::Failed(io::Error::other(
                                 "capture packet/metadata family mismatch",
                             )));
                         }
                         let (ip_valid, udp_valid) = address.checksums();
-                        if ((!address.ipv6() && !ip_valid) || !udp_valid)
-                            && let Err(error) =
-                                gnunet_vpn::packet::rewrite(&mut packet, source, destination, None)
-                        {
-                            return Poll::Ready(SourceEvent::Failed(io::Error::other(error)));
-                        }
+                        let parsed = if (!address.ipv6() && !ip_valid) || !udp_valid {
+                            if let Err(error) =
+                                gnunet_wire::ip::rewrite(&mut packet, source, destination, None)
+                            {
+                                return Poll::Ready(SourceEvent::Failed(io::Error::other(error)));
+                            }
+                            gnunet_wire::ip::Packet::parse(&packet)
+                        } else {
+                            Ok(parsed)
+                        };
                         let route = match address.reply() {
                             Ok(route) => route,
                             Err(error) => {
@@ -595,11 +592,11 @@ impl<'id> Capture<'id> {
                                 ));
                             }
                         };
-                        Poll::Ready(SourceEvent::Input(raw::captured(
-                            std::mem::take(&mut *packet),
-                            route,
-                            received_at,
-                        )))
+                        Poll::Ready(SourceEvent::Input(
+                            parsed
+                                .map_err(Into::into)
+                                .and_then(|packet| raw::captured(packet, route, received_at)),
+                        ))
                     }
                     Ok(_) => Poll::Ready(SourceEvent::Failed(io::Error::other(
                         "capture receive returned an injection receipt",

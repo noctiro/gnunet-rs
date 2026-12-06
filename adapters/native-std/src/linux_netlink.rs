@@ -8,19 +8,30 @@ use std::{
 
 const ADDRESS_SIZE: libc::socklen_t = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
 
+/// A Linux Netlink header. Encoded messages use the kernel's native byte order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Header {
+pub struct Header {
+    /// Unpadded length of the header and its payload.
     pub length: u32,
+    /// Operation or reply type in the socket's Netlink protocol.
     pub kind: u16,
+    /// Operation or reply flags.
     pub flags: u16,
+    /// Request sequence number used to correlate replies.
     pub sequence: u32,
+    /// Original Netlink port identifier carried by the message.
     pub port: u32,
 }
 
 impl Header {
-    pub(super) const SIZE: usize = size_of::<libc::nlmsghdr>();
+    /// Width of the kernel header.
+    pub const SIZE: usize = size_of::<libc::nlmsghdr>();
 
-    pub(super) fn write(self, bytes: &mut [u8]) -> io::Result<()> {
+    /// Write the header without modifying the caller's payload.
+    ///
+    /// # Errors
+    /// Returns an error if the destination is too short for the header.
+    pub fn write(self, bytes: &mut [u8]) -> io::Result<()> {
         let bytes = bytes
             .get_mut(..Self::SIZE)
             .ok_or_else(|| invalid("short Netlink header destination"))?;
@@ -32,7 +43,11 @@ impl Header {
         Ok(())
     }
 
-    pub(super) fn read(bytes: &[u8]) -> io::Result<Self> {
+    /// Read only the header, for example from the echoed request in a reply.
+    ///
+    /// # Errors
+    /// Refuses an incomplete header or an encoded length smaller than the header.
+    pub fn read(bytes: &[u8]) -> io::Result<Self> {
         let Some(
             &[
                 len0,
@@ -69,7 +84,11 @@ impl Header {
         })
     }
 
-    pub(super) fn take<'a>(bytes: &mut &'a [u8]) -> io::Result<(Self, &'a [u8])> {
+    /// Borrow one complete record's payload and advance to the next aligned header.
+    ///
+    /// # Errors
+    /// Refuses invalid headers, truncated records and missing inter-record padding.
+    pub fn take<'a>(bytes: &mut &'a [u8]) -> io::Result<(Self, &'a [u8])> {
         let packet = *bytes;
         let header = Self::read(packet)?;
         let length = header.length as usize;
@@ -87,16 +106,30 @@ impl Header {
     }
 }
 
-pub(super) fn aligned(length: usize) -> io::Result<usize> {
+/// Round a native message or attribute width to Netlink's four-byte alignment.
+///
+/// # Errors
+/// Returns an error if rounding would overflow `usize`.
+pub fn aligned(length: usize) -> io::Result<usize> {
     length
         .checked_next_multiple_of(4)
         .ok_or_else(|| invalid("native Netlink alignment overflow"))
 }
 
+/// A nonblocking Netlink socket connected to the original namespace's kernel.
 #[derive(Debug)]
-pub(super) struct Socket {
+pub struct Socket {
     descriptor: OwnedFd,
     port: u32,
+}
+
+/// Kernel Netlink protocols used by the native adapters.
+#[derive(Clone, Copy, Debug)]
+pub enum Protocol {
+    /// Link, address and route observations or updates.
+    Route,
+    /// Packet filter operations.
+    Netfilter,
 }
 
 impl AsFd for Socket {
@@ -114,11 +147,19 @@ impl Socket {
         }
     }
 
+    /// Allocate a port in the calling thread's original namespace for a Linux Netlink protocol.
+    ///
+    /// # Errors
+    /// Preserves socket, bind and connect errors and refuses an invalid local address.
     #[expect(
         unsafe_code,
         reason = "Create, bind, and connect a privately owned native Netlink descriptor"
     )]
-    pub(super) fn open(protocol: libc::c_int) -> io::Result<Self> {
+    pub fn open(protocol: Protocol) -> io::Result<Self> {
+        let protocol = match protocol {
+            Protocol::Route => libc::NETLINK_ROUTE,
+            Protocol::Netfilter => libc::NETLINK_NETFILTER,
+        };
         // SAFETY: socket receives only scalar Linux UAPI values.
         let fd = unsafe {
             libc::socket(
@@ -160,7 +201,9 @@ impl Socket {
         })
     }
 
-    pub(super) const fn port(&self) -> u32 {
+    /// The port allocated by the kernel for this socket.
+    #[must_use]
+    pub const fn port(&self) -> u32 {
         self.port
     }
 
@@ -190,11 +233,15 @@ impl Socket {
         Err(error)
     }
 
+    /// Send one complete datagram to the kernel before the absolute deadline.
+    ///
+    /// # Errors
+    /// Refuses empty or partially sent datagrams and preserves deadline and syscall errors.
     #[expect(
         unsafe_code,
         reason = "Send one initialized datagram through the connected native descriptor"
     )]
-    pub(super) fn send(&self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    pub fn send(&self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
         if bytes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -226,11 +273,15 @@ impl Socket {
         }
     }
 
+    /// Receive one unicast kernel datagram into the caller's bounded buffer.
+    ///
+    /// # Errors
+    /// Refuses truncated or unexpected datagrams and preserves deadline and syscall errors.
     #[expect(
         unsafe_code,
         reason = "Receive one bounded datagram and its original kernel source address"
     )]
-    pub(super) fn receive(&self, bytes: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    pub fn receive(&self, bytes: &mut [u8], deadline: Instant) -> io::Result<usize> {
         let mut peer = unicast_address();
         let mut vector = libc::iovec {
             iov_base: bytes.as_mut_ptr().cast(),

@@ -24,9 +24,10 @@ clock without opening a socket or allocating operation rows.
   explicitly handles any remainder as a separate request. Both batch methods
   return `Stored` with the original operation, the number of sets sent in that
   frame, and its complete wire length.
-- `lookup` sends the original private zone, label and raw16-bit record filter.
-  The actual `found`1/0/-1 and records stay in the returned checked response.
-  A miss is separate from source loss, timeout or backend failure.
+- `lookup` sends the original private zone, UTF-8 label and 16-bit record filter.
+  The reply must echo the zone and case-preserving NFC label. A found label can
+  have no records after filtering. An absent label and a backend failure have
+  separate statuses and both carry no records.
 - `zone_to_name` sends an typed public target zone. It accepts the real
   header-only no-results response (code5010) with no echoed zone key, and never
   fabricates a key or successful result to work around the C consumer assertion.
@@ -44,7 +45,7 @@ request write. Returned zone keys are compared to the original opaque zone key
 where one was specified. All-zone streams accept checked typed returned keys. Record counts, labels and hints have explicit bounds. Raw response/error
 codes are retained; code0 does not independently prove disk fsync, monitor
 consumption, publication or a GNS naming/authentication result. The service owns
-name normalization, record filtering/nick/tombstone policy and database effects.
+record filtering, nick and tombstone policy, and database effects.
 
 ## Independent credited iterator and monitor
 
@@ -78,6 +79,7 @@ not require a synthetic negative record or END for live monitoring.
 Zone inputs are borrowed `gnunet_identity::SecretKey` owners: zeroizing, no
 ordinary Clone/Hash/Serialize and redacted Debug. An explicit fixed-size secret
 copy is retained only while the original request/stream needs to check its zone.
+LOOKUP retains the normalized label until the request completes or retires.
 STORE writes directly into the final immutable frame after checking its size.
 Queued frames, partial reads and writes, and returned replies use zeroizing
 storage. `Reply` owns the exact checked response; `view`
@@ -93,10 +95,10 @@ pending/physical bytes,65535-byte complete frames, one physical output frame,
 Operation storage grows on admission up to the configured limit. Overlapping
 operations use a RID index, original allocation order for sends and ready
 completions, and independent logical and native deadline indexes. A dedicated
-stream uses one operation row plus one optional NEXT/STOP control. A large
-checked reply takes ownership of the receive buffer; a small reply copies from
-reusable receive storage. Capacity refusals are explicit; invalid input stops
-its source.
+stream uses one operation row plus one optional NEXT/STOP control. Stream
+records take ownership of their frame-sized receive buffer; general replies
+reuse or move bounded receive storage. Capacity refusals are explicit; invalid
+input stops its source.
 
 A stable caller-owned Instance supplies checked unique local allocation IDs for
 owners, epochs, requests and controls. None enter wire. Official general RIDs are

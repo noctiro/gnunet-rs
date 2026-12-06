@@ -5,7 +5,10 @@ credited to the owned Rust diagnostic port. All files/children belong to output.
 """
 import argparse,calendar,datetime,hashlib,json,os,re,subprocess,time
 from pathlib import Path
-from normal_reference import load,compile_probe
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/reference"))
+from arm_reference import load_with_builder_identity as load, compile_probe
 from _common import sha,require_disjoint_output
 BASE=Path(__file__).resolve().parents[1]
 def save(path,value):path.write_text(json.dumps(value,indent=2)+'\n')

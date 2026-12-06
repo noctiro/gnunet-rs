@@ -1,5 +1,13 @@
 //! Real volatile DHT local IPC state. Native IO and network routes are separate.
+#[cfg(feature = "builtin-blocks")]
+mod builtin_blocks;
+#[cfg(feature = "builtin-blocks")]
+pub use builtin_blocks::BuiltinBlocks;
 mod cache;
+pub use cache::CACHE_PROXIMITY_BUCKETS;
+mod external_cache;
+pub use external_cache::{CacheAction, CacheLookup, CacheQueueLimits, CacheRequest, CacheRow};
+use external_cache::{CacheRecipient, ExternalCache};
 mod local_put;
 /// Bounded R5N GET/PUT/RESULT owner over original peer capabilities.
 pub mod network;
@@ -9,12 +17,8 @@ mod replies;
 mod storage;
 use alloc::vec::Vec;
 use cache::Cache;
-use core::{fmt, ptr};
-use gnunet_block::{
-    BlockType, Reply as BlockReply, ReplyEvaluation, ReturnValue,
-    bloom::BloomGroup,
-    plugins::{Context, Work},
-};
+use core::{fmt, ops::ControlFlow, ptr};
+use gnunet_block::{Reply as BlockReply, ReplyEvaluation};
 use gnunet_resources::{reclaim_sparse, try_reserve_bounded, validate_array_capacity};
 use gnunet_types::Error;
 use gnunet_wire::official::dht::{
@@ -207,144 +211,6 @@ pub trait Blocks {
         candidate: ValidatedReply<'_>,
     ) -> Result<ReplyEvaluation, Error>;
 }
-/// Adapter to the existing real BLOCK plugins with caller-owned work memory.
-pub struct BuiltinBlocks<'a, 'w> {
-    /// Immutable configured registry, not a filesystem plugin loader.
-    pub context: Context<'a>,
-    /// Exact HELLO/PoW scratch and compilation profile.
-    pub work: Work<'w>,
-}
-impl BuiltinBlocks<'_, '_> {
-    // ANY itself has no concrete query validation. Check applicability only
-    // for this installed concrete candidate, before invoking its reply codec.
-    // NO is precise query rejection; never catch generic reply/crypto errors.
-    fn candidate_query_applies(
-        &self,
-        requested: u32,
-        key: &[u8; 64],
-        xquery: &[u8],
-        kind: u32,
-    ) -> Result<bool, Error> {
-        if requested != 0 {
-            return Ok(true);
-        }
-        match self.context.check_query(BlockType(kind), key, xquery) {
-            ReturnValue::Yes => Ok(true),
-            ReturnValue::No => Ok(false),
-            ReturnValue::SysErr => Err(Error::Unsupported),
-        }
-    }
-
-    fn classify_reply(
-        &mut self,
-        requested: u32,
-        candidate: ValidatedReply<'_>,
-        group: Option<&mut BloomGroup<'_>>,
-    ) -> Result<ReplyEvaluation, Error> {
-        let input = candidate.input();
-        let kind = candidate.kind();
-        if !self.candidate_query_applies(
-            requested,
-            input.query,
-            input.xquery.unwrap_or_default(),
-            kind,
-        )? {
-            return Ok(ReplyEvaluation::Irrelevant);
-        }
-        if BlockType(kind) == BlockType::DHT_HELLO {
-            if !self.context.has_type(BlockType::DHT_HELLO) {
-                return Ok(ReplyEvaluation::Unsupported);
-            }
-            // HELLO filters by validated peer key, not the payload digest or
-            // the routed query key. Signature and expiry were checked above
-            // this boundary for the same operation time.
-            return Ok(if group.is_some_and(|g| g.test_and_set(input.query)) {
-                ReplyEvaluation::Duplicate
-            } else {
-                ReplyEvaluation::More
-            });
-        }
-        let mut clock = || candidate.now();
-        let result =
-            self.context
-                .check_reply(BlockType(kind), group, input, &mut self.work, &mut clock)?;
-        Ok(if requested == 0 && result == ReplyEvaluation::Last {
-            ReplyEvaluation::More
-        } else {
-            result
-        })
-    }
-}
-impl Blocks for BuiltinBlocks<'_, '_> {
-    fn type_capability(&self, kind: u32) -> Result<TypeCapability, Error> {
-        if kind == 0 {
-            return Err(Error::InvalidInput);
-        }
-        Ok(if self.context.has_type(BlockType(kind)) {
-            TypeCapability::Installed
-        } else {
-            TypeCapability::Absent
-        })
-    }
-    fn query(&mut self, kind: u32, key: &[u8; 64], xquery: &[u8]) -> Result<(), Error> {
-        if kind == 0 {
-            return if xquery.is_empty() {
-                Ok(())
-            } else {
-                Err(Error::Unsupported)
-            };
-        }
-        match self.context.check_query(BlockType(kind), key, xquery) {
-            ReturnValue::Yes => Ok(()),
-            ReturnValue::No => Err(Error::InvalidInput),
-            ReturnValue::SysErr => Err(Error::Unsupported),
-        }
-    }
-    fn validate(
-        &mut self,
-        kind: u32,
-        key: &[u8; 64],
-        payload: &[u8],
-        now: u64,
-    ) -> Result<Validity, Error> {
-        let mut clock = || now;
-        if BlockType(kind) == BlockType::DHT_HELLO {
-            return match self
-                .context
-                .check_hello(payload, &mut self.work, &mut clock)
-            {
-                Ok(Some(actual)) if actual == *key => Ok(Validity::Valid),
-                Ok(_) => Ok(Validity::Invalid),
-                Err(Error::Unsupported) => Ok(Validity::Unsupported),
-                Err(error) => Err(error),
-            };
-        }
-        match self
-            .context
-            .check_block(BlockType(kind), payload, &mut self.work, &mut clock)?
-        {
-            ReturnValue::Yes => {}
-            ReturnValue::No => return Ok(Validity::Invalid),
-            ReturnValue::SysErr => return Ok(Validity::Unsupported),
-        }
-        let derived = self
-            .context
-            .get_key(BlockType(kind), payload, &mut self.work, &mut clock)?;
-        Ok(match (derived.status, derived.key) {
-            (ReturnValue::No, _) => Validity::Valid,
-            (ReturnValue::Yes, Some(actual)) if actual == *key => Validity::Valid,
-            (ReturnValue::Yes, Some(_)) => Validity::Invalid,
-            _ => Validity::Unsupported,
-        })
-    }
-    fn reply(
-        &mut self,
-        requested: u32,
-        candidate: ValidatedReply<'_>,
-    ) -> Result<ReplyEvaluation, Error> {
-        self.classify_reply(requested, candidate, None)
-    }
-}
 struct Query<'id> {
     token: QueryId<'id>,
     client: ClientId<'id>,
@@ -389,37 +255,28 @@ impl<'a, Body> Reply<'a, Body> {
             truncated: None,
         }
     }
-}
-
-impl<'a> ValidatedBlock<'a> {
-    fn metadata(&self) -> ValidatedBlock<'a, ()> {
-        let Reply {
-            key,
-            kind,
-            options,
-            expiration,
-            put,
-            get,
-            truncated,
-            ..
-        } = self.reply;
-        ValidatedBlock {
-            reply: Reply {
-                key,
-                kind,
-                options,
-                expiration,
-                put,
-                get,
-                truncated,
-                payload: (),
-            },
-            hash: self.hash,
+    fn with_payload<Next>(&self, payload: Next) -> Reply<'a, Next> {
+        Reply {
+            key: self.key,
+            kind: self.kind,
+            options: self.options,
+            expiration: self.expiration,
+            put: self.put,
+            get: self.get,
+            truncated: self.truncated,
+            payload,
         }
     }
 }
 
-impl<Body> ValidatedBlock<'_, Body> {
+impl<'a, Body> ValidatedBlock<'a, Body> {
+    fn metadata(&self) -> ValidatedBlock<'a, ()> {
+        ValidatedBlock {
+            reply: self.reply.with_payload(()),
+            hash: self.hash,
+        }
+    }
+
     fn retain_path(&self) -> Result<Vec<u8>, Error> {
         let put = self.reply.put.as_bytes();
         let get = self.reply.get.as_bytes();
@@ -427,6 +284,15 @@ impl<Body> ValidatedBlock<'_, Body> {
         path.extend_from_slice(put);
         path.extend_from_slice(get);
         Ok(path)
+    }
+}
+
+impl<Body: AsRef<[u8]>> ValidatedBlock<'_, Body> {
+    fn borrow_payload(&self) -> ValidatedBlock<'_> {
+        ValidatedBlock {
+            reply: self.reply.with_payload(self.reply.payload.as_ref()),
+            hash: self.hash,
+        }
     }
 }
 
@@ -533,9 +399,7 @@ pub struct Snapshot {
     /// Closed owners refuse all new operations.
     pub closed: bool,
 }
-/// Bounded local IPC/cache owner. It does not pretend to be a complete R5N host.
-/// No external store completion or network packet can be injected through an
-/// unchecked successful callback; those original ports are separate next work.
+/// Bounded local IPC/cache owner. Native resources stay with their hosts.
 pub struct LocalOwner<'id> {
     brand: Brand<'id>,
     limits: Limits,
@@ -545,6 +409,7 @@ pub struct LocalOwner<'id> {
     queries: Vec<Query<'id>>,
     monitors: Vec<Monitor<'id>>,
     cache: Cache,
+    external_cache: Option<ExternalCache<'id>>,
     payloads: Payloads,
     // Only NetworkOwner can install an actual validated local-peer HELLO.
     // It cannot consume ordinary cache records or their payload quota.
@@ -556,10 +421,36 @@ pub struct LocalOwner<'id> {
 impl<'id> LocalOwner<'id> {
     /// Validate metadata bounds; grow backing as clients and work are admitted.
     pub fn new(instance: &'id mut Instance, limits: Limits) -> Result<Self, Error> {
+        Self::with_cache(instance, limits, None)
+    }
+
+    /// Use only the host-owned volatile cache for ordinary cached blocks.
+    pub fn with_external_cache(
+        instance: &'id mut Instance,
+        limits: Limits,
+        queue: CacheQueueLimits,
+    ) -> Result<Self, Error> {
+        Self::with_cache(instance, limits, Some(ExternalCache::new(queue, limits)?))
+    }
+
+    fn with_cache(
+        instance: &'id mut Instance,
+        limits: Limits,
+        external_cache: Option<ExternalCache<'id>>,
+    ) -> Result<Self, Error> {
         validate_array_capacity::<ClientId<'id>>(limits.clients)?;
         validate_array_capacity::<Query<'id>>(limits.queries)?;
         validate_array_capacity::<Monitor<'id>>(limits.monitors)?;
-        let cache = Cache::new(limits)?;
+        let heap_limits = if external_cache.is_some() {
+            Limits {
+                cache_records: 0,
+                cache_bytes: 0,
+                ..limits
+            }
+        } else {
+            limits
+        };
+        let cache = Cache::new(heap_limits)?;
         Ok(Self {
             brand: Brand(instance),
             limits,
@@ -568,6 +459,7 @@ impl<'id> LocalOwner<'id> {
             queries: Vec::new(),
             monitors: Vec::new(),
             cache,
+            external_cache,
             payloads: Payloads::default(),
             own_hello: None,
             output: OutputQueue::new(limits.output_frames, limits.output_bytes)?,
@@ -746,6 +638,7 @@ impl<'id> LocalOwner<'id> {
         self.queries = Vec::new();
         self.monitors = Vec::new();
         self.cache.clear(&mut self.payloads);
+        self.external_cache = None;
         self.replace_own_hello(None);
         self.output.clear();
     }
@@ -771,14 +664,16 @@ impl<'id> LocalOwner<'id> {
             .map_err(|_| Error::Stale)
     }
     fn query(&self, id: QueryId<'id>) -> Option<&Query<'id>> {
+        self.query_index(id)
+            .and_then(|index| self.queries.get(index))
+    }
+    fn query_index(&self, id: QueryId<'id>) -> Option<usize> {
         if id.brand != self.brand {
             return None;
         }
-        let index = self
-            .queries
+        self.queries
             .binary_search_by_key(&id.serial, |query| query.token.serial)
-            .ok()?;
-        self.queries.get(index)
+            .ok()
     }
     fn prune_monitor_targets(&mut self) {
         self.output
@@ -852,35 +747,7 @@ impl<'id> LocalOwner<'id> {
             seen: Vec::new(),
         };
         let mut stage = Stage::default();
-        let mut credit = self.output_credit(&stage);
-        let mut complete = false;
-        let cache_eligible = installed || q.kind == 0;
-        if cache_eligible {
-            self.cache.select(&q.key, q.kind, q.options, now);
-        }
-        // Retain local GET access to the actual self announcement without
-        // placing another copy in the ordinary volatile cache. The existing
-        // deliver gate keeps exact/approximate IPC query-key semantics.
-        let own_hello = self
-            .own_hello
-            .iter()
-            .filter(|_| cache_eligible && matches!(q.kind, 0 | 13));
-        let cached = cache_eligible
-            .then(|| self.cache.selected())
-            .into_iter()
-            .flatten();
-        for e in own_hello.chain(cached) {
-            if let Some(disposition) =
-                e.stage_local_reply(&mut self.payloads, &q, now, blocks, &mut stage, &mut credit)?
-            {
-                if let Disposition::Last = disposition {
-                    complete = true;
-                    break;
-                }
-                try_reserve_bounded(&mut q.seen, self.limits.seen_hashes, 1)?;
-                q.seen.push(e.hash);
-            }
-        }
+        // A client monitoring its own GET must see the request before its cache replies.
         self.stage_monitor(
             &mut stage,
             Observation::Get(ipc::MonitorGet {
@@ -891,9 +758,40 @@ impl<'id> LocalOwner<'id> {
                 key: &q.key,
             }),
         )?;
+        let mut credit = self.output_credit(&stage);
+        let cache_eligible = installed || q.kind == 0;
+        // The IPC option applies to the routed request and its replies. The
+        // local DATACACHE lookup always starts with the exact original key.
+        let lookup = CacheLookup::exact(q.key, q.kind, now);
+        let complete = if cache_eligible && self.external_cache.is_none() {
+            self.cache
+                .visit(lookup, |entry| {
+                    if let Some(disposition) = entry.stage_local_reply(
+                        &mut self.payloads,
+                        &q,
+                        now,
+                        blocks,
+                        &mut stage,
+                        &mut credit,
+                    )? {
+                        if let Disposition::Last = disposition {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        try_reserve_bounded(&mut q.seen, self.limits.seen_hashes, 1)?;
+                        q.seen.push(entry.hash);
+                    }
+                    Ok(ControlFlow::Continue(()))
+                })?
+                .is_break()
+        } else {
+            false
+        };
         let output = self.output.prepare(stage)?;
         if !complete {
             try_reserve_bounded(&mut self.queries, self.limits.queries, 1)?;
+            if cache_eligible && let Some(cache) = self.external_cache.as_mut() {
+                cache.lookup(lookup, CacheRecipient::Client(token));
+            }
             self.queries.push(q);
         }
         self.serial = next;

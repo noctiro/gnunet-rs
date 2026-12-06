@@ -4,8 +4,8 @@ use crate::routing::{Estimate, peer_key};
 use alloc::vec::Vec;
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    FrameParts, HEADER_LEN, core as core_wire,
-    dht::{PUT_FIXED_LEN, RouteOptions},
+    FrameParts, core as core_wire,
+    dht::{CoreEnvelope, PUT_FIXED_LEN, RouteOptions},
 };
 
 /// An original authenticated underlay source admitted by its native owner.
@@ -226,7 +226,7 @@ impl PutFrameLimit {
     /// Default CORE profile: one `DHT_CORE` header inside one strictly smaller
     /// than `REMOTE_REQUEST_LIMIT` remote session message. Default IPC framing
     /// permits this size; smaller configured IPC bounds are applied separately.
-    pub const CORE: Self = Self(core_wire::REMOTE_REQUEST_LIMIT - 1 - HEADER_LEN);
+    pub const CORE: Self = Self(core_wire::REMOTE_REQUEST_LIMIT - 1 - CoreEnvelope::PREFIX_LEN);
     /// Select a complete underlay PUT-frame bound representable on the wire.
     pub fn new(bytes: usize) -> Result<Self, Error> {
         if !(PUT_FIXED_LEN..=usize::from(u16::MAX)).contains(&bytes) {
@@ -236,7 +236,7 @@ impl PutFrameLimit {
     }
     /// Derive the actual DHT PUT limit from a native CORE client's individual
     /// IPC-frame bound, not its aggregate queue/source budgets. `CORE_SEND` adds
-    /// `SEND_PREFIX`, and its single `DHT_CORE` inner message adds `HEADER_LEN`.
+    /// `SEND_PREFIX`; the single wrapped DHT message adds `CoreEnvelope::PREFIX_LEN`.
     /// The remote session requires that single inner message to be strictly
     /// smaller than `REMOTE_REQUEST_LIMIT` even though its aggregate may equal it.
     pub fn from_core_frame_bytes(frame_bytes: usize) -> Result<Self, Error> {
@@ -248,7 +248,9 @@ impl PutFrameLimit {
             .ok_or(Error::TooLarge)?
             .min(core_wire::MAX_SEND_BYTES)
             .min(core_wire::REMOTE_REQUEST_LIMIT - 1);
-        let bytes = messages.checked_sub(HEADER_LEN).ok_or(Error::TooLarge)?;
+        let bytes = messages
+            .checked_sub(CoreEnvelope::PREFIX_LEN)
+            .ok_or(Error::TooLarge)?;
         if bytes < PUT_FIXED_LEN {
             return Err(Error::TooLarge);
         }

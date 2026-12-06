@@ -1,8 +1,4 @@
 //! Private WAL and genuine zero-I/O native refusal tests; no native success or C acceptance claim.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Focused fallible tests assert original source binding, real setup outcomes and historical replay refusal"
-)]
 use super::*;
 use std::{
     path::PathBuf,

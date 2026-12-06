@@ -26,6 +26,24 @@ pub enum BodyLayout {
     /// This does not claim knowledge of the original machine's native byte order.
     Portable,
 }
+
+impl BodyLayout {
+    /// Resolve the declared body grammar for this kind. Portable layout
+    /// cannot specify a FILE producer's native name width.
+    pub fn profile(self, kind: wire::envelope::Kind) -> Result<Profile, Error> {
+        match self {
+            Self::Explicit(profile) => {
+                profile.validate()?;
+                Ok(profile)
+            }
+            Self::Portable if kind != wire::envelope::Kind::FILE && kind.is_known() => {
+                Ok(Profile::LITTLE_255)
+            }
+            Self::Portable => Err(Fault::Unavailable.into()),
+        }
+    }
+}
+
 /// Explicit signed-body versus this envelope's padding encoder profiles.
 /// Both must originate in a configured/retained producer policy, never Detect
 /// inference or the claim that every relay socket originated every message.
@@ -68,16 +86,7 @@ impl OriginalLayout {
     }
     /// Resolve only a declared grammar, never infer original layout from bytes.
     pub fn body_profile(self, kind: wire::envelope::Kind) -> Result<Profile, Error> {
-        match self.body {
-            BodyLayout::Explicit(profile) => {
-                profile.validate()?;
-                Ok(profile)
-            }
-            BodyLayout::Portable if kind != wire::envelope::Kind::FILE && kind.is_known() => {
-                Ok(Profile::LITTLE_255)
-            }
-            BodyLayout::Portable => Err(Fault::Unavailable.into()),
-        }
+        self.body.profile(kind)
     }
     pub(crate) fn check_signer(
         self,

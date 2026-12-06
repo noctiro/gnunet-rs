@@ -10,6 +10,16 @@ use tokio::net::windows::named_pipe::NamedPipeServer;
 #[derive(Debug)]
 pub struct OutputReader(NamedPipeServer);
 impl OutputReader {
+    /// Create a registered parent reader and the synchronous writer for child stdout.
+    /// Both original ends are returned only after successful reactor registration.
+    ///
+    /// # Errors
+    /// Returns the native creation or registration error.
+    pub fn pair() -> io::Result<(Self, std::fs::File)> {
+        let (parent, child) = gnunet_native::pipe::output_pair()?;
+        Ok((Self::new(parent)?, child))
+    }
+
     /// Register only a freshly qualified native output reader in this runtime.
     /// Call under an entered Tokio runtime with I/O enabled. A runtime without
     /// I/O can panic during reactor registration.

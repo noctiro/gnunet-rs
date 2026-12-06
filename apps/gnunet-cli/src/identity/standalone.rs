@@ -4,19 +4,16 @@ mod protected;
 mod service;
 
 use super::{Display, KeyType, Limits, Result, SecretKey, keys, messages, validate_name};
+use crate::configured;
 use gnunet::gnsrecord::ZoneKey;
-use gnunet_config::{Configuration, ProjectData};
 use gnunet_program_host::{
     getopt::Options,
     helpers::{self, Target},
-    logging::Logger,
-    program::{self, Defaults, Invocation, Preparation},
-    shared_clock::SharedClock,
+    program,
 };
 use protected::Protected;
 use std::{
     io::{self, Write},
-    sync::Arc,
     time::Duration,
 };
 use zeroize::Zeroizing;
@@ -248,39 +245,17 @@ pub(crate) fn run() -> Result<()> {
     let arguments = Arguments::new();
     let options = arguments.options();
     let protected = Protected::take(&mut argv, environment.posixly_correct, options.specs())?;
-    let clock = SharedClock::native(64)?;
-    let config = Configuration::create(Arc::new(ProjectData::default()), Default::default())?;
-    let mut logger = Logger::new(b"gnunet-identity", std::process::id(), false)?;
-    let prepared = program::prepare_installed(
-        config,
-        Invocation {
-            binary_name: b"gnunet-identity",
-            help: Some(b"Maintain GNUnet egos, display keys, or encrypt a message."),
-            select_default_filename: true,
-            defaults: Defaults::Native,
-        },
+    let Some((prepared, clock)) = configured::prepare(
+        b"gnunet-identity",
+        b"Maintain GNUnet egos, display keys, or encrypt a message.",
         options,
-        argv,
-        &environment,
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-    )?;
-    let prepared = match prepared {
-        Preparation::Ready(prepared) => prepared,
-        Preparation::Stopped(stopped)
-            if stopped.code == 0 && matches!(stopped.reason, program::StoppedReason::Options) =>
-        {
-            return Ok(());
-        }
-        Preparation::Stopped(stopped) => {
-            return Err(format!(
-                "PROGRAM stopped: {:?}, code {}",
-                stopped.reason, stopped.code
-            )
-            .into());
-        }
+        configured::Startup {
+            clock_subscriptions: 64,
+            arguments: move || (argv, environment),
+        },
+    )?
+    else {
+        return Ok(());
     };
     let main = prepared.main();
     if !main.arguments.is_empty() {
@@ -298,7 +273,7 @@ pub(crate) fn run() -> Result<()> {
     }
     let out = &mut out;
     let diagnostics = &mut diagnostics;
-    let result = crate::configured::run(main.config, clock, [b"identity"], move |[source]| {
+    let result = configured::run(main.config, clock, [b"identity"], move |[source]| {
         service.run(source, out, diagnostics)
     });
     result.and(encryption)

@@ -6,14 +6,14 @@ use crate::{
 };
 use gnunet_program_host::{
     logging::Logger,
-    program::Environment,
+    program::{Environment, PreparationIo},
     reporting::Reporter,
     service::{self, Preparation},
     shared_clock::SharedClock,
 };
 use gnunet_service_runtime::{Activation, BoundListeners};
 use gnunet_service_startup::{ParentRole, ReadyStatus};
-use std::{io, process::ExitCode, sync::Arc, time::Duration};
+use std::{io, process::ExitCode, sync::Arc};
 pub(super) fn run() -> Result<ExitCode, Failure> {
     #[expect(
         unsafe_code,
@@ -34,10 +34,7 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         &gnunet_config::ProjectData::default(),
         std::env::args_os(),
         &Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        PreparationIo::stdio(&mut logger, &clock),
     )? {
         Preparation::Ready(selected) => selected,
         Preparation::Stopped { successful } => {
@@ -133,27 +130,10 @@ pub(super) fn run() -> Result<ExitCode, Failure> {
         ))
     })();
     let result = service::retain_diagnostic(result, reports.take_error());
-    if result.is_err()
-        && let Some(writer) = ready.as_mut().filter(|writer| writer.intent().is_none())
+    if (result.is_err() || cleanup.failed())
+        && let Err(error) = runtime.block_on(service::notify_startup_failure(ready))
     {
-        let notification = runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                writer.signal(ReadyStatus::InitializationFailed),
-            )
-            .await
-        });
-        match notification {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => cleanup.retain(Stage::Readiness, Box::new(error)),
-            Err(_) => cleanup.retain(
-                Stage::Readiness,
-                Box::new(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "VPN failure notification deadline",
-                )),
-            ),
-        }
+        cleanup.retain(Stage::Readiness, error);
     }
     finish(cleanup.finish(result), &reports)
 }

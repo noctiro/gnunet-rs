@@ -1,8 +1,4 @@
 //! Real pure DNS/IPC types plus literal state fixtures; no OS/network/C execution.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "State-machine witnesses assert original identities, exact bytes, deadlines and full-state atomic errors."
-)]
 use gnunet_client::resolver::{Family, Request, WireId};
 use gnunet_dns::{AbsoluteTime, Error, Idna, Name, Packet, RData, Record, Type};
 use gnunet_dnsstub::{Admission, DnsStub};
@@ -404,7 +400,7 @@ fn empty_response<'a>(
 }
 
 #[test]
-fn first_any_zero_records_still_awaits_aaaa_without_negative_cache() -> Result<(), Error> {
+fn first_any_zero_records_ends_without_aaaa_or_negative_cache() -> Result<(), Error> {
     let (mut memory, mut stub) = setup()?;
     let (mut c, mut s, _baseline) = memory.views(1)?;
     let client = c.connect()?;
@@ -424,23 +420,10 @@ fn first_any_zero_records_still_awaits_aaaa_without_negative_cache() -> Result<(
     let token = bind(&mut c, &mut stub, q, 0)?;
     assert_eq!(
         empty_response(&mut c, &mut s, q, token, 0)?,
-        Disposition::AwaitingAaaa
-    );
-    assert!(c.owns_lookup(id));
-    assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(t)) if t == token));
-    stub.resolve_cancel(token)?;
-    let aaaa = query(&mut c)?;
-    assert_eq!(
-        (aaaa.lookup, aaaa.client, aaaa.kind, aaaa.deadline),
-        (id, client, 28, MonoInstant(DNS_TIMEOUT))
-    );
-    assert_eq!(c.effect_count(), 0);
-    assert_eq!(c.cache().bucket_count(), 0);
-    let token2 = bind(&mut c, &mut stub, aaaa, 0)?;
-    assert_eq!(
-        empty_response(&mut c, &mut s, aaaa, token2, 1)?,
         Disposition::Completed
     );
+    assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(t)) if t == token));
+    stub.resolve_cancel(token)?;
     let out = rows(&mut c)?;
     assert_eq!(out.len(), 1);
     assert_eq!(
@@ -449,11 +432,25 @@ fn first_any_zero_records_still_awaits_aaaa_without_negative_cache() -> Result<(
     );
     assert!(!c.owns_lookup(id));
     assert_eq!(c.cache().bucket_count(), 0);
+    let retry = c
+        .request(
+            &mut s,
+            client,
+            Request::forward(wire_id, Family::Any, b"q")?,
+            MonoInstant(1),
+            utc(1),
+            |_| Ok(3),
+            &TEXT,
+        )?
+        .ok_or(Error::NotReady)?;
+    let a = query(&mut c)?;
+    assert_eq!((a.lookup, a.kind), (retry, Type::A.0));
+    assert_ne!(retry, id);
     Ok(())
 }
 
 #[test]
-fn any_empty_a_can_return_ipv6_under_original_request_and_deadline() -> Result<(), Error> {
+fn any_authority_only_a_can_return_ipv6_under_original_request_and_deadline() -> Result<(), Error> {
     let (mut memory, mut stub) = setup()?;
     let (mut c, mut s, _baseline) = memory.views(1)?;
     let client = c.connect()?;
@@ -473,7 +470,23 @@ fn any_empty_a_can_return_ipv6_under_original_request_and_deadline() -> Result<(
     assert_eq!(q.kind, 1);
     let token = bind(&mut c, &mut stub, q, 0)?;
     assert_eq!(
-        empty_response(&mut c, &mut s, q, token, 100)?,
+        c.dns_result(
+            &mut s,
+            q.lookup,
+            token,
+            Packet::new(
+                q.bytes()[..2].try_into().map_err(|_| Error::Malformed)?,
+                0x8000,
+                &[],
+                &[],
+                &[ptr(b"\x01q\0", b"\x02ns\0", Type::NS.0)?],
+                &[]
+            ),
+            MonoInstant(100),
+            utc(0),
+            |_| Ok(2),
+            &TEXT,
+        )?,
         Disposition::AwaitingAaaa
     );
     assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(t)) if t == token));
@@ -571,6 +584,7 @@ fn network_change_retries_the_original_expanded_name_after_cname() -> Result<(),
     use gnunet_resolver_service_core::storage::TextScratch;
 
     let (mut memory, mut stub) = setup()?;
+    memory.limits.cname_hops = 1;
     let (mut c, mut s, _baseline) = memory.views(1)?;
     c.set_search(&mut s, Some(b"lan.example"))?;
     let client = c.connect()?;
@@ -598,6 +612,7 @@ fn network_change_retries_the_original_expanded_name_after_cname() -> Result<(),
     let continued = query(&mut c)?;
     let continued_token = bind(&mut c, &mut stub, continued, 1)?;
 
+    let used = c.cache().live_bytes();
     c.request(
         &mut s,
         client,
@@ -611,6 +626,11 @@ fn network_change_retries_the_original_expanded_name_after_cname() -> Result<(),
     let cached_token = bind(&mut c, &mut stub, cached, 2)?;
     assert_eq!(continued.hostname.bytes(), b"target.private");
     assert_eq!(cached.hostname.bytes(), b"target.private");
+    assert_eq!(
+        c.cache().live_bytes() - used,
+        original.hostname.bytes().len(),
+        "the second lookup stores its original name and takes the cache's existing target pin"
+    );
 
     c.inner.replace_upstreams(&mut s.inner, true)?;
     stub.replace_servers(&["127.0.0.2:53".parse().map_err(|_| Error::Malformed)?])?;
@@ -639,7 +659,26 @@ fn network_change_retries_the_original_expanded_name_after_cname() -> Result<(),
         assert_eq!(retried.deadline, old.deadline);
         assert_eq!(retried.hostname.bytes(), b"q.lan.example");
         assert_ne!(retried.bytes()[..2], old.bytes()[..2]);
-        bind(&mut c, &mut stub, retried, slot as u32)?;
+        let token = bind(&mut c, &mut stub, retried, slot as u32)?;
+        assert_eq!(
+            send(
+                &mut c,
+                &mut s,
+                retried,
+                token,
+                &[ptr(b"\x01q\0", b"\x03new\0", Type::CNAME.0)?],
+                3_000_000,
+            )?,
+            Disposition::Completed
+        );
+        assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(t)) if t == token));
+        stub.resolve_cancel(token)?;
+        let out = rows(&mut c)?;
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].client, out[0].wire_id, out[0].payload),
+            (client, WireId([4 + slot as u8; 4]), Payload::End)
+        );
     }
     Ok(())
 }
@@ -1132,6 +1171,84 @@ fn malformed_query_content_ends_but_aaaa_pack_failure_returns_previously_cached_
     assert!(matches!(out[0].payload, Payload::Raw { len: 4, .. }));
     Ok(())
 }
+
+#[test]
+fn aaaa_content_failure_finishes_staged_expiry_without_replaying_input() -> Result<(), Error> {
+    use core::cell::RefCell;
+
+    struct RejectAscii<'a>(&'a RefCell<Vec<&'static str>>);
+
+    impl Idna for RejectAscii<'_> {
+        fn to_ascii(&self, _: &[u8], _: &mut [u8]) -> Result<usize, Error> {
+            self.0.borrow_mut().push("encode AAAA name");
+            Err(Error::Malformed)
+        }
+
+        fn to_unicode_label(&self, label: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+            self.0.borrow_mut().push("project row");
+            TEXT.to_unicode_label(label, out)
+        }
+    }
+
+    let (mut memory, mut stub) = setup()?;
+    let (mut c, mut s, _) = memory.views(1)?;
+    let client = c.connect()?;
+    let wire = WireId([2; 4]);
+    c.request(
+        &mut s,
+        client,
+        Request::forward(wire, Family::Any, b"q")?,
+        MonoInstant(0),
+        utc(0),
+        |_| Ok(1),
+        &TEXT,
+    )?;
+    let q = query(&mut c)?;
+    let token = bind(&mut c, &mut stub, q, 0)?;
+    let records = [
+        raw(b"\x01q\0", Type::A.0, &[6; 4])?,
+        Record {
+            expiration: utc(0),
+            ..raw(b"\x01q\0", Type::A.0, &[7; 4])?
+        },
+    ];
+    let calls = RefCell::new(Vec::new());
+    assert_eq!(
+        c.dns_result(
+            &mut s,
+            q.lookup,
+            token,
+            Packet::new([0, 1], 0, &[], &records, &[], &[]),
+            MonoInstant(1),
+            utc(1),
+            |_| {
+                calls.borrow_mut().push("draw AAAA id");
+                Ok(2)
+            },
+            &RejectAscii(&calls)
+        )?,
+        Disposition::Completed
+    );
+    assert_eq!(
+        *calls.borrow(),
+        [
+            "project row",
+            "project row",
+            "draw AAAA id",
+            "encode AAAA name"
+        ]
+    );
+    assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(t)) if t == token));
+    assert!(!c.owns_lookup(q.lookup));
+    assert_eq!(c.cache().record_count(), 1);
+    let out = rows(&mut c)?;
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].wire_id, wire);
+    assert!(matches!(out[0].payload, Payload::Raw { bytes, len: 4 } if bytes[..4] == [6; 4]));
+    assert_eq!(out[1].payload, Payload::End);
+    Ok(())
+}
+
 #[test]
 fn packet_arena_input_can_be_reused_and_utc_expiry_equality_remains_valid() -> Result<(), Error> {
     let (mut memory, mut stub) = setup()?;
@@ -1207,14 +1324,17 @@ fn packet_arena_input_can_be_reused_and_utc_expiry_equality_remains_valid() -> R
     Ok(())
 }
 #[test]
-fn bounded_cname_cycle_rejects_without_partial_cache_or_result_success() -> Result<(), Error> {
-    let (mut memory, mut stub) = setup()?;
-    let (mut c, mut s, _baseline) = memory.views(1)?;
+fn cname_cycle_ends_only_its_request_and_end_queue_exhaustion_rolls_back() -> Result<(), Error> {
+    let (_, mut stub) = setup()?;
+    let mut memory = Memory::new([3, 8, 8, 8, 32, 1], 2, 65536)?;
+    let (mut c, mut s, mut before) = memory.views(1)?;
     let client = c.connect()?;
+    let other = c.connect()?;
+    let wire = WireId([1; 4]);
     c.request(
         &mut s,
         client,
-        Request::forward(WireId([1; 4]), Family::V4, b"q")?,
+        Request::forward(wire, Family::V4, b"q")?,
         MonoInstant(0),
         utc(0),
         |_| Ok(1),
@@ -1222,22 +1342,150 @@ fn bounded_cname_cycle_rejects_without_partial_cache_or_result_success() -> Resu
     )?;
     let q = query(&mut c)?;
     let token = bind(&mut c, &mut stub, q, 0)?;
-    let mut before = _baseline;
+    c.request(
+        &mut s,
+        other,
+        Request::forward(wire, Family::V4, b"live")?,
+        MonoInstant(0),
+        utc(0),
+        |_| Ok(3),
+        &TEXT,
+    )?;
+    let unrelated = query(&mut c)?;
+    let unrelated_token = bind(&mut c, &mut stub, unrelated, 1)?;
+    c.inner.request_system(
+        &mut s.inner,
+        other,
+        Request::forward(WireId([2; 4]), Family::V4, b"")?,
+        MonoInstant(0),
+    )?;
+    let cycle = [ptr(b"\x07foreign\0", b"\x01q\0", Type::CNAME.0)?];
     c.copy_logical_state_to(&mut before)?;
     assert_eq!(
-        send(
-            &mut c,
-            &mut s,
-            q,
-            token,
-            &[ptr(b"\x07foreign\0", b"\x01q\0", 5)?],
-            1
-        ),
+        send(&mut c, &mut s, q, token, &cycle, 1),
         Err(Error::Capacity)
     );
     assert!(c == before);
     assert!(c.owns_lookup(q.lookup));
     assert_eq!(c.cache().record_count(), 0);
+    assert_eq!(rows(&mut c)?.len(), 1);
+    assert_eq!(
+        send(&mut c, &mut s, q, token, &cycle, 1)?,
+        Disposition::Completed
+    );
+    assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(t)) if t == token));
+    stub.resolve_cancel(token)?;
+    let out = rows(&mut c)?;
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].client, out[0].wire_id, out[0].payload),
+        (client, wire, Payload::End)
+    );
+    assert_eq!(c.cache().record_count(), 1);
+    assert!(!c.owns_lookup(q.lookup));
+    assert!(c.owns_lookup(unrelated.lookup));
+
+    // The original client remains usable, including when the loop is cached.
+    assert_eq!(
+        c.request(
+            &mut s,
+            client,
+            Request::forward(wire, Family::V4, b"q")?,
+            MonoInstant(2),
+            utc(0),
+            |_| Err(Error::Unavailable),
+            &TEXT,
+        )?,
+        None
+    );
+    let out = rows(&mut c)?;
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].client, out[0].wire_id, out[0].payload),
+        (client, wire, Payload::End)
+    );
+    assert_eq!(
+        empty_response(&mut c, &mut s, unrelated, unrelated_token, 2)?,
+        Disposition::Completed
+    );
+    let out = rows(&mut c)?;
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].client, out[0].wire_id, out[0].payload),
+        (other, wire, Payload::End)
+    );
+    Ok(())
+}
+
+#[test]
+fn cname_budget_crosses_dns_exchanges_and_allows_a_direct_answer_at_zero() -> Result<(), Error> {
+    let (mut memory, mut stub) = setup()?;
+    memory.limits.cname_hops = 1;
+    let (mut c, mut s, _) = memory.views(1)?;
+    let client = c.connect()?;
+    for (original, target, reply, success) in [
+        (
+            b"a.example".as_slice(),
+            b"b.example".as_slice(),
+            ptr(b"\x01b\x07example\0", b"\x01c\x07example\0", Type::CNAME.0)?,
+            false,
+        ),
+        (
+            b"d.example".as_slice(),
+            b"e.example".as_slice(),
+            raw(b"\x01e\x07example\0", Type::A.0, &[192, 0, 2, 1])?,
+            true,
+        ),
+    ] {
+        let wire = WireId([original[0]; 4]);
+        c.request(
+            &mut s,
+            client,
+            Request::forward(wire, Family::V4, original)?,
+            MonoInstant(0),
+            utc(0),
+            |_| Ok(1),
+            &TEXT,
+        )?;
+        let first = query(&mut c)?;
+        let token = bind(&mut c, &mut stub, first, 0)?;
+        let target_wire = if success {
+            b"\x01e\x07example\0"
+        } else {
+            b"\x01b\x07example\0"
+        };
+        send(
+            &mut c,
+            &mut s,
+            first,
+            token,
+            &[ptr(b"\x07foreign\0", target_wire, Type::CNAME.0)?],
+            1,
+        )?;
+        assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(t)) if t == token));
+        stub.resolve_cancel(token)?;
+        let second = query(&mut c)?;
+        assert_eq!(second.hostname.bytes(), target);
+        assert_eq!(second.deadline, MonoInstant(1 + DNS_TIMEOUT));
+        let token = bind(&mut c, &mut stub, second, 0)?;
+        assert_eq!(
+            send(&mut c, &mut s, second, token, &[reply], 2)?,
+            Disposition::Completed
+        );
+        assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(t)) if t == token));
+        stub.resolve_cancel(token)?;
+        let out = rows(&mut c)?;
+        assert_eq!(out.len(), if success { 2 } else { 1 });
+        for output in &out {
+            assert_eq!((output.client, output.wire_id), (client, wire));
+        }
+        assert_eq!(out.last().map(|o| o.payload), Some(Payload::End));
+        if success {
+            assert!(matches!(out[0].payload, Payload::Raw { bytes, len: 4 }
+                if bytes[..4] == [192, 0, 2, 1]));
+        }
+        assert!(!c.owns_lookup(second.lookup));
+    }
     Ok(())
 }
 #[test]
@@ -1668,7 +1916,9 @@ fn nonempty_aaaa_yields_newest_v6_before_old_v4_and_any_cname_waits_for_second_p
     assert!(matches!(out[1].payload, Payload::Raw { len: 4, .. }));
     assert!(matches!(out[2].payload, Payload::End));
     let (mut memory, mut stub) = setup()?;
-    let (mut c, mut s, _baseline) = memory.views(1)?;
+    let (mut c, mut s, mut baseline) = memory.views(1)?;
+    c.copy_logical_state_to(&mut s)?;
+    c.copy_logical_state_to(&mut baseline)?;
     let client = c.connect()?;
     c.request(
         &mut s,
@@ -1681,19 +1931,47 @@ fn nonempty_aaaa_yields_newest_v6_before_old_v4_and_any_cname_waits_for_second_p
     )?;
     let q = query(&mut c)?;
     let t = bind(&mut c, &mut stub, q, 0)?;
-    send(
-        &mut c,
-        &mut s,
-        q,
-        t,
-        &[ptr(b"\x07foreign\0", b"\x06target\0", 5)?],
-        1,
-    )?;
-    c.take_effect();
+    let records = [
+        ptr(b"\x07foreign\0", b"\x06target\0", Type::CNAME.0)?,
+        Record {
+            expiration: utc(0),
+            ..raw(b"\x01q\0", Type::A.0, &[4; 4])?
+        },
+    ];
+    assert!(s == baseline);
+    assert_eq!(
+        c.dns_result(
+            &mut s,
+            q.lookup,
+            t,
+            Packet::new([0, 1], 0, &[], &records, &[], &[]),
+            MonoInstant(1),
+            utc(1),
+            |_| Ok(2),
+            &TEXT
+        )?,
+        Disposition::AwaitingAaaa
+    );
+    assert!(s == baseline);
+    assert_eq!(c.cache().record_count(), 2);
+    assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(token)) if token == t));
     let q2 = query(&mut c)?;
-    assert_eq!((q2.lookup, q2.kind), (q.lookup, 28));
+    assert_eq!(
+        (q2.lookup, q2.kind, q2.deadline),
+        (q.lookup, Type::AAAA.0, q.deadline)
+    );
     let t2 = bind(&mut c, &mut stub, q2, 1)?;
-    send(&mut c, &mut s, q2, t2, &[], 1_000_000)?;
+    c.dns_result(
+        &mut s,
+        q2.lookup,
+        t2,
+        Packet::new([0, 2], 0, &[], &[], &[], &[]),
+        MonoInstant(1_000_000),
+        utc(1),
+        |_| Ok(2),
+        &TEXT,
+    )?;
+    assert_eq!(c.cache().record_count(), 1);
     assert!(matches!(c.take_effect(), Some(Effect::CancelQuery(_))));
     let target = query(&mut c)?;
     assert_ne!(target.lookup, q.lookup);

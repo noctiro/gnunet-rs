@@ -2,15 +2,15 @@
 //! and one independent durable DV worker, not a per-peer crypto connection. It
 //! never sends raw TRANSPORT_DV_LEARN/BOX into CORE or fabricates write/FC results.
 #![forbid(unsafe_code)]
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, Entropy};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_pils::client::{Completion, Identity, Inbound, KeyTarget, OperationId};
 use gnunet_pils_host::client::{Client, Progress};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_transport::{PeerId, dv};
 use gnunet_transport_dv_crypto::{Source, Task, cache, replay};
-use gnunet_transport_dv_crypto_host::cache::{OperationBounds, ReceiveJob, SealJob};
+use gnunet_transport_dv_pils_host::cache::{OperationBounds, ReceiveJob, SealJob};
 use gnunet_transport_dv_store_host::{self as store, box_admission};
-use gnunet_types::{Duration, Error as Protocol};
+use gnunet_types::{Duration, Entropy, Error as Protocol};
 use gnunet_wire::official::{Frame, FrameBuffer, FrameInput};
 use std::{
     cell::Cell,
@@ -583,7 +583,7 @@ fn signature<'a>(
             Ok(signature)
         }
         Completion::Failed { reason, .. } => Err(Error::Crypto(
-            gnunet_transport_dv_crypto_host::Error::Rejected(*reason),
+            gnunet_transport_dv_pils_host::Error::Rejected(*reason),
         )),
         _ => Err(Protocol::Authentication.into()),
     }

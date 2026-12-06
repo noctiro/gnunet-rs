@@ -11,7 +11,8 @@ pub const POST_RESOLUTION: u32 = 4;
 /// Monitor the final response.
 pub const RESPONSE_MONITOR: u32 = 8;
 
-const REPLY_HEADER_BYTES: usize = 16;
+/// The fixed client request/reply prefix, including the official frame header.
+pub const CLIENT_MESSAGE_PREFIX_BYTES: usize = super::HEADER_LEN + size_of::<u32>() + 8;
 
 /// Maximum answer payload within one official DNS client reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,7 +20,7 @@ pub struct ReplyLimit(usize);
 
 impl ReplyLimit {
     /// The largest answer representable in an official DNS client frame.
-    pub const MAXIMUM: Self = Self(u16::MAX as usize - REPLY_HEADER_BYTES);
+    pub const MAXIMUM: Self = Self(u16::MAX as usize - CLIENT_MESSAGE_PREFIX_BYTES);
 
     /// Derive the payload limit from the allowed complete reply frame size.
     ///
@@ -27,10 +28,10 @@ impl ReplyLimit {
     /// Refuses a frame cap outside the wire range or a budget too small to send
     /// a drop or forward decision.
     pub fn from_frame_bytes(frame_bytes: usize) -> Result<Self, Error> {
-        if !(REPLY_HEADER_BYTES..=usize::from(u16::MAX)).contains(&frame_bytes) {
+        if !(CLIENT_MESSAGE_PREFIX_BYTES..=usize::from(u16::MAX)).contains(&frame_bytes) {
             return Err(Error::InvalidInput);
         }
-        Ok(Self(frame_bytes - REPLY_HEADER_BYTES))
+        Ok(Self(frame_bytes - CLIENT_MESSAGE_PREFIX_BYTES))
     }
 
     /// Maximum DNS payload bytes without the fixed reply header.
@@ -74,14 +75,16 @@ impl<'a> Request<'a> {
                 flags: u32::from_be_bytes(input[4..8].try_into().map_err(|_| Error::Truncated)?),
             }),
             mt::DNS_CLIENT_RESPONSE => {
-                let fixed = input.get(..REPLY_HEADER_BYTES).ok_or(Error::Truncated)?;
+                let fixed = input
+                    .get(..CLIENT_MESSAGE_PREFIX_BYTES)
+                    .ok_or(Error::Truncated)?;
                 let id = fixed[8..].try_into().map_err(|_| Error::Truncated)?;
                 let decision =
                     match u32::from_be_bytes(fixed[4..8].try_into().map_err(|_| Error::Truncated)?)
                     {
-                        0 if input.len() == REPLY_HEADER_BYTES => Decision::Drop,
-                        1 if input.len() == REPLY_HEADER_BYTES => Decision::Forward,
-                        2 => Decision::Answer(&input[REPLY_HEADER_BYTES..]),
+                        0 if input.len() == CLIENT_MESSAGE_PREFIX_BYTES => Decision::Drop,
+                        1 if input.len() == CLIENT_MESSAGE_PREFIX_BYTES => Decision::Forward,
+                        2 => Decision::Answer(&input[CLIENT_MESSAGE_PREFIX_BYTES..]),
                         _ => return Err(Error::Malformed),
                     };
                 Ok(Self::Reply { id, decision })
@@ -97,10 +100,10 @@ impl<'a> Request<'a> {
             Self::Reply {
                 decision: Decision::Answer(dns),
                 ..
-            } => REPLY_HEADER_BYTES
+            } => CLIENT_MESSAGE_PREFIX_BYTES
                 .checked_add(dns.len())
                 .ok_or(Error::Overflow)?,
-            Self::Reply { .. } => REPLY_HEADER_BYTES,
+            Self::Reply { .. } => CLIENT_MESSAGE_PREFIX_BYTES,
         };
         MessageHeader::from_total_size(
             match self {
@@ -131,9 +134,9 @@ impl<'a> Request<'a> {
                     Decision::Answer(_) => 2,
                 };
                 out[4..8].copy_from_slice(&code.to_be_bytes());
-                out[8..REPLY_HEADER_BYTES].copy_from_slice(&id);
+                out[8..CLIENT_MESSAGE_PREFIX_BYTES].copy_from_slice(&id);
                 if let Decision::Answer(dns) = decision {
-                    out[REPLY_HEADER_BYTES..n].copy_from_slice(dns)
+                    out[CLIENT_MESSAGE_PREFIX_BYTES..n].copy_from_slice(dns)
                 }
             }
         }
@@ -155,18 +158,22 @@ impl<'a> Response<'a> {
         if frame.header().message_type() != mt::DNS_CLIENT_REQUEST {
             return Err(Error::Unsupported);
         }
-        let fixed = input.get(..16).ok_or(Error::Truncated)?;
+        let fixed = input
+            .get(..CLIENT_MESSAGE_PREFIX_BYTES)
+            .ok_or(Error::Truncated)?;
         if fixed[4..8] != [0; 4] {
             return Err(Error::Malformed);
         }
         Ok(Self {
-            id: fixed[8..16].try_into().map_err(|_| Error::Truncated)?,
-            dns: &input[16..],
+            id: fixed[8..].try_into().map_err(|_| Error::Truncated)?,
+            dns: &input[CLIENT_MESSAGE_PREFIX_BYTES..],
         })
     }
     /// Complete official frame size.
     pub fn encoded_len(self) -> Result<usize, Error> {
-        let n = 16usize.checked_add(self.dns.len()).ok_or(Error::Overflow)?;
+        let n = CLIENT_MESSAGE_PREFIX_BYTES
+            .checked_add(self.dns.len())
+            .ok_or(Error::Overflow)?;
         MessageHeader::from_total_size(mt::DNS_CLIENT_REQUEST, n)?;
         Ok(n)
     }
@@ -178,8 +185,8 @@ impl<'a> Response<'a> {
         }
         MessageHeader::from_total_size(mt::DNS_CLIENT_REQUEST, n)?.encode(out)?;
         out[4..8].fill(0);
-        out[8..16].copy_from_slice(&self.id);
-        out[16..n].copy_from_slice(self.dns);
+        out[8..CLIENT_MESSAGE_PREFIX_BYTES].copy_from_slice(&self.id);
+        out[CLIENT_MESSAGE_PREFIX_BYTES..n].copy_from_slice(self.dns);
         Ok(n)
     }
 }

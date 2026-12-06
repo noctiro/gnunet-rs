@@ -1,13 +1,13 @@
 //! Owned frames for external storage workers and native send queues.
 
 use super::{
-    Client, Envelope, Output, Pending, ReplyBody, Request, Response, Row, Scan, Service, Store,
+    Client, Envelope, Output, Pending, ReplyBody, Request, Row, Scan, Service, Store,
     record_envelope,
 };
 use gnunet_types::Error;
 use gnunet_wire::official::{
     FrameInput, FrameParts, FrameView, OwnedFrame, SharedFrame, SharedFrameTail,
-    peerstore::RECORD_PREFIX,
+    peerstore::{RECORD_PREFIX, RecordEncoding},
 };
 
 /// The original validated STORE bytes that a worker can retain after MQ loss.
@@ -73,8 +73,21 @@ pub(super) struct SharedRecordFrame {
 }
 
 impl SharedRecordFrame {
-    fn from_store(envelope: Envelope<'_>, store: &SharedFrame) -> Result<Self, Error> {
-        let prefix = envelope.record_prefix()?;
+    pub(super) fn fits(store: &SharedFrame, limit: usize) -> bool {
+        store.retained_bytes().saturating_add(RECORD_PREFIX) <= limit
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.prefix
+            .retained_bytes()
+            .saturating_add(self.tail.retained_bytes())
+    }
+
+    pub(super) fn from_store(
+        record: &RecordEncoding<'_>,
+        store: &SharedFrame,
+    ) -> Result<Self, Error> {
+        let prefix = record.prefix()?;
         let tail = store.tail(RECORD_PREFIX).ok_or(Error::Truncated)?;
         FrameParts::new(&prefix, tail.bytes())?;
         let prefix = SharedFrame::try_new(OwnedFrame::copy_from(&prefix)?)
@@ -84,32 +97,6 @@ impl SharedRecordFrame {
 
     pub(super) fn parts(&self) -> Result<FrameParts<'_>, Error> {
         FrameParts::new(self.prefix.bytes(), self.tail.bytes())
-    }
-}
-
-struct StoreBackedReply<'a> {
-    source: &'a SharedFrame,
-    envelope: Envelope<'a>,
-    shared: Option<SharedRecordFrame>,
-}
-
-impl<'a> StoreBackedReply<'a> {
-    fn new(rid: u32, source: &'a SharedFrame) -> Result<Self, Error> {
-        Ok(Self {
-            source,
-            envelope: record_envelope(rid, decode_store(source)?.record),
-            shared: None,
-        })
-    }
-
-    fn share(&mut self) -> Result<SharedRecordFrame, Error> {
-        let frame = match &mut self.shared {
-            Some(frame) => frame,
-            None => self
-                .shared
-                .insert(SharedRecordFrame::from_store(self.envelope, self.source)?),
-        };
-        Ok(frame.clone())
     }
 }
 
@@ -131,25 +118,27 @@ impl<'id> Service<'id, '_, '_> {
     fn stage_store_record(
         &mut self,
         index: usize,
-        reply: &mut StoreBackedReply<'_>,
+        record: &RecordEncoding<'_>,
+        source: &SharedFrame,
     ) -> Result<(), Error> {
         if !self.clients.row(index)?.bytes.is_growing()
-            || reply.source.retained_bytes() > self.record_capacity()
+            || !SharedRecordFrame::fits(source, self.record_capacity())
         {
-            return self.enqueue(index, Response::Record(reply.envelope));
+            return self.enqueue_record(index, record);
         }
-        let serial = self.output_serial(index, reply.source.bytes().len())?;
-        self.publish_reply(index, serial, ReplyBody::SharedRecord(reply.share()?))
+        let serial = self.output_serial(index, record.encoded_len())?;
+        let shared = SharedRecordFrame::from_store(record, source)?;
+        self.publish_reply(index, serial, ReplyBody::SharedRecord(shared))
     }
 
     fn notify_store_frame(&mut self, frame: &StoreFrame) -> Result<(), Error> {
-        let mut reply = StoreBackedReply::new(0, frame.backing())?;
-        let record = reply.envelope.record;
-        if !frame.canonical_tail || frame.backing().retained_bytes() > self.record_capacity() {
-            return self.notify(record);
-        }
-        self.notify_with(record, |service, index| {
-            service.stage_store_record(index, &mut reply)
+        let record = frame.envelope()?.record;
+        self.notify_with(record, |notice| {
+            if frame.canonical_tail {
+                notice.with_backing(frame.backing())
+            } else {
+                notice
+            }
         })
     }
 }
@@ -180,7 +169,8 @@ impl<'id> Service<'id, '_, '_> {
         let Request::Store(envelope) = Request::decode(input.bytes())? else {
             return Err(Error::InvalidInput);
         };
-        let (effect, canonical_len) = self.validate_store(client, envelope)?;
+        let (effect, record) = self.validate_store(client, envelope)?;
+        let canonical_tail = input.bytes().len() == record.encoded_len();
         let limit = self.record_capacity();
         let length = input.bytes().len();
         if length > limit {
@@ -191,7 +181,7 @@ impl<'id> Service<'id, '_, '_> {
             effect,
             StoreFrame {
                 bytes,
-                canonical_tail: length == canonical_len,
+                canonical_tail,
             },
         ))
     }
@@ -242,13 +232,13 @@ impl<'id> Service<'id, '_, '_> {
         result: Result<Option<&ScanRow>, Error>,
     ) -> Result<(), Error> {
         self.apply_scan(scan, result, |service, op, row| {
-            let mut reply = StoreBackedReply::new(op.record_id(), &row.store)?;
             let record = Row {
                 sequence: row.sequence,
-                record: reply.envelope.record,
+                record: decode_store(&row.store)?.record,
             };
             service.validate_scan_row(scan, record)?;
-            service.stage_store_record(op.client, &mut reply)?;
+            let reply = record_envelope(op.record_id(), record.record).prepare_record()?;
+            service.stage_store_record(op.client, &reply, &row.store)?;
             Ok(record.sequence)
         })
     }

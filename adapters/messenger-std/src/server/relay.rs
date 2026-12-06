@@ -1,5 +1,6 @@
 use super::*;
 use super::{delivery::frame::ApplicationFrame, peer_request::Decision, replay::ReplayTarget};
+use gnunet_service_runtime::framing::FrameParts;
 #[cfg(test)]
 #[path = "relay/recovery_tests.rs"]
 mod recovery_tests;
@@ -12,6 +13,7 @@ pub(super) enum LiveStep {
 
 enum PeerDelivery<'raw, 'c> {
     Discard(TaskId),
+    Unencodable(TaskId, u64),
     Read(TaskId, core::archive::GraphPageIdentity),
     Send {
         id: TaskId,
@@ -257,6 +259,9 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
         let app = self.apps[row].as_ref().ok_or(Fault::Stale)?;
+        if app.output.is_some() {
+            return Ok(false);
+        }
         let serial = app.client.serial;
         let Some((id, t)) = self.tasks.lane(Lane::App(row)).next() else {
             return Ok(false);
@@ -327,9 +332,21 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             self.tasks.discard(id);
             return Ok(true);
         };
-        let flags = u32::from(sent)
-            | if attribution.peer { 4 } else { 0 }
-            | if delivery.is_recent() { 8 } else { 0 };
+        if !self.app_framing.fits_delivery(raw.len()) {
+            self.discard_unencodable(id, sequence, observe);
+            return Ok(true);
+        }
+        let flags = if sent { wire::receive_flag::SENT } else { 0 }
+            | if attribution.peer {
+                wire::receive_flag::PEER
+            } else {
+                0
+            }
+            | if delivery.is_recent() {
+                wire::receive_flag::RECENT
+            } else {
+                0
+            };
         let response = Response::Receive {
             key,
             sender: &attribution.sender,
@@ -341,41 +358,17 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         };
         let mut prefix = [0; wire::RECV_PREFIX];
         let used = response.encode_prefix(self.limits.profile, &mut prefix)?;
-        let prefix = &prefix[..used];
-        let total = prefix.len() + raw.len();
-        let (earlier, rest) = self.apps.split_at_mut(row);
-        let (app, later) = rest.split_first_mut().ok_or(Fault::Stale)?;
-        let app = app.as_mut().ok_or(Fault::Stale)?;
-        app.io.reserve(total, Class::Ordinary)?;
-        let shared = earlier
-            .iter_mut()
-            .chain(later)
-            .flatten()
-            .filter(|other| {
-                other
-                    .output
-                    .as_ref()
-                    .is_some_and(|out| out.task.is_some() && out.total == total)
-            })
-            .find_map(|other| other.io.try_share_front(prefix, raw).ok().flatten());
-        // Sharing is optional. If its metadata allocation failed, admit a unique frame.
-        let frame = match shared {
-            Some(frame) => frame.into(),
-            None => OwnedFrame::copy_from_parts(prefix, raw)?.into(),
+        let frame = FrameParts::new(&prefix[..used], raw)?;
+        let origin = Origin {
+            client: serial,
+            sequence,
         };
-        app.io
-            .enqueue_frame(
-                frame,
-                Origin {
-                    client: serial,
-                    sequence,
-                },
-                Class::Ordinary,
-            )
-            .map_err(|r| r.reason)?;
+        self.app_frames
+            .enqueue(&mut self.apps, row, origin, frame)?;
+        let app = self.apps[row].as_mut().ok_or(Fault::Stale)?;
         app.output = Some(Output {
             sequence,
-            total,
+            total: frame.encoded_len(),
             sent: 0,
             until,
             action: WrittenAction::None,
@@ -515,12 +508,18 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     }
                     Delivery::Get { .. } => return Err(Fault::Conflict.into()),
                 };
-                let frame = carrier::prepare(
+                let frame = match carrier::prepare(
                     raw,
                     layout,
                     padding,
                     self.layouts.transport(&tunnel.peer).outgoing_padding,
-                )?;
+                ) {
+                    Ok(frame) => frame,
+                    Err(Fault::TooLarge) => {
+                        break 'select PeerDelivery::Unencodable(id, task.sequence);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 break 'select PeerDelivery::Send {
                     id,
                     channel,
@@ -533,6 +532,9 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         };
         match delivery {
             PeerDelivery::Discard(id) => self.tasks.discard(id),
+            PeerDelivery::Unencodable(id, sequence) => {
+                self.discard_unencodable(id, sequence, observe)
+            }
             PeerDelivery::Read(id, page) => {
                 self.request_delivery_page(id, page)?;
                 return Ok(false);
@@ -565,6 +567,14 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             }
         }
         Ok(true)
+    }
+
+    fn discard_unencodable(&mut self, id: TaskId, sequence: u64, observe: &mut impl FnMut(Event)) {
+        self.tasks.discard(id);
+        observe(Event::OutputLost {
+            sequence,
+            exposed: Some(false),
+        });
     }
     fn receive_packet(&mut self, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
         let start = self.receive_cursor;
@@ -652,40 +662,21 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         };
         let key = self.core.room_key(room)?;
         let archive = self.history.as_ref().and_then(|history| history.room(key));
-        let layout = self.layouts.incoming(
-            &self.core,
-            room,
+        let prepared = self.core.prepare_peer_receive(
+            source,
             raw,
-            peer,
-            padding::Decode::Required,
-            archive,
+            self.layouts.transport(&peer).incoming_padding,
+            archive.as_ref(),
+            |room, content| self.layouts.incoming_body(&self.core, room, content),
         )?;
-        let kind = wire::envelope::Envelope::decode(raw)?.header()?.kind;
-        let parsed = wire::message::Message::decode_with_profiles(
-            raw,
-            layout.body_profile(kind)?,
-            layout.padding,
-            padding::Decode::Required,
-        )?;
-        let hash = core::crypto::signature::message_hash(parsed);
-        if !kind.is_known() {
-            return Err(Fault::Unsupported.into());
-        }
-        if let Body::Info { version } = parsed.body()
-            && version != carrier::VERSION
-        {
-            return Err(Fault::Unsupported.into());
-        }
+        let hash = *prepared.hash();
+        let kind = prepared.kind();
+        let archived = prepared.is_archived();
         let requested = self
             .retrievals
             .iter()
             .flatten()
             .any(|r| r.room == room && r.hash == hash);
-        let archived = archive
-            .map(|view| view.detached_layout(&hash))
-            .transpose()?
-            .flatten()
-            .is_some();
         let pending = if kind == Kind::INFO
             || archived
             || self.core.service_attribution(room, &hash, archive).is_ok()
@@ -701,19 +692,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             )?
         };
         // The enclosing DATA and its credit stay on this channel through retries.
-        let meta = ReceiveMeta {
-            epoch: self.core.service_state(room)?.epoch,
-            flags: 4,
-            requested,
-            sender_hash: None,
-            context: None,
-        };
-        match archive {
-            Some(archive) => self
-                .core
-                .receive_borrowed_with_history(source, meta, layout, raw, archive)?,
-            None => self.core.receive_borrowed(source, meta, layout, raw)?,
-        };
+        self.core.receive_peer(prepared, requested)?;
         let original = self.core.retained_id(room, &hash)?;
         if let (Some(pending), Some(original)) = (pending, original) {
             pending.commit(original);

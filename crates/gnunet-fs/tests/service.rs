@@ -1,8 +1,4 @@
 //! Pure FS service leases and official result bytes over bounded caller storage.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible owner tests assert exact wire output, no partial state and original lease lifetime"
-)]
 use gnunet_crypto::hash512;
 use gnunet_fs::service::*;
 use gnunet_types::Error;

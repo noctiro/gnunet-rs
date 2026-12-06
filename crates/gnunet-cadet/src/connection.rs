@@ -4,7 +4,8 @@
 //! neighbor generation must authorize every input direction before CID lookup
 //! can grant endpoint/forwarding authority. Tunnel KX/AEAD remains a separate port.
 use core::{fmt, num::NonZeroU64, ptr};
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, Entropy};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
+use gnunet_types::Entropy;
 use gnunet_types::{Error, MonoInstant};
 #[cfg(feature = "shared-frame")]
 use gnunet_wire::official::SharedFrame;
@@ -40,6 +41,12 @@ pub use routes::{RouteStorage, RouteWorkSlot};
 use routes::{Routes, Vacancy};
 
 const UNMEASURED_LATENCY_MICROS: u64 = 1_000_000;
+
+fn encrypted_size(plaintext_len: usize) -> Result<usize, Error> {
+    plaintext_len
+        .checked_add(ENCRYPTED_PREFIX + MAC_LEN)
+        .ok_or(Error::Overflow)
+}
 
 /// Distinct exclusively borrowed identity for one original routing book.
 #[derive(Default)]
@@ -659,6 +666,29 @@ enum RouteOutput {
     Retired,
 }
 
+/// Caller-owned storage for the neighbors, routes, replay records and frames of a [`Book`].
+pub struct BookStorage<'slots, 'bytes, const P: usize = 16> {
+    /// Empty slots for active CORE neighbor generations.
+    pub neighbors: &'slots mut [NeighborSlot],
+    /// Empty route slots and their lookup and work indexes.
+    pub routes: RouteStorage<'slots, P>,
+    /// Slots for replay observations, optionally preloaded from persistence.
+    pub origins: &'slots mut [OriginSlot],
+    /// Empty frame slots with fixed or lazy payload storage.
+    pub frames: &'slots mut [FrameSlot<'bytes>],
+}
+
+impl<const P: usize> fmt::Debug for BookStorage<'_, '_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BookStorage")
+            .field("neighbors", &self.neighbors.len())
+            .field("routes", &self.routes)
+            .field("origins", &self.origins.len())
+            .field("frames", &self.frames.len())
+            .finish()
+    }
+}
+
 /// One bounded routing/path book, borrowing all metadata and immutable-frame buffers.
 /// Fixed buffers need no allocation; lazy slots allocate only for admitted frames.
 /// The book has no resolver, DHT client, native CORE connection or hidden task.
@@ -678,28 +708,30 @@ pub struct Book<'id, 'slots, 'bytes, const P: usize = 16> {
     output_backoff: OutputBackoff,
     statistics: OwnedStore,
     // Diagnostic causality only: a native consumed input may settle this once.
+    #[cfg(feature = "shared-frame")]
     frame_capacity_refused: bool,
-    refused_input: Option<(NeighborRef, [u8; 32], FrameType)>,
 }
 impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
-    /// Bind an actual local identity and empty caller metadata. Persisted OriginSlot
-    /// observations may be preloaded; a local identity alone grants no CORE peer.
-    /// [`RouteStorage`] supplies the routing slots and their fixed indexes.
-    /// The frame and neighbor pools can each contain up to `u32::MAX` slots.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "All actual identity, bounded storage and time resources are supplied explicitly"
-    )]
+    /// Bind a local identity, caller storage and initial monotonic time.
+    /// A local identity alone grants no CORE peer.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for invalid limits or insufficient storage,
+    /// `Capacity` if the frame or neighbor pool exceeds `u32::MAX` slots, or
+    /// `Conflict` for occupied neighbor or frame slots or duplicate origins.
     pub fn new(
         instance: &'id mut Instance,
         local: [u8; 32],
-        neighbors: &'slots mut [NeighborSlot],
-        routes: RouteStorage<'slots, P>,
-        origins: &'slots mut [OriginSlot],
-        frames: &'slots mut [FrameSlot<'bytes>],
+        storage: BookStorage<'slots, 'bytes, P>,
         now: MonoInstant,
         limits: Limits,
     ) -> Result<Self, Error> {
+        let BookStorage {
+            neighbors,
+            routes,
+            origins,
+            frames,
+        } = storage;
         let frame_capacity = frames
             .iter()
             .map(|slot| slot.bytes.limit())
@@ -743,8 +775,8 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             last_now: now,
             output_backoff: OutputBackoff::None,
             statistics: OwnedStore::new(),
+            #[cfg(feature = "shared-frame")]
             frame_capacity_refused: false,
-            refused_input: None,
         })
     }
     fn time(&mut self, now: MonoInstant) -> Result<(), Error> {
@@ -1007,7 +1039,10 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         let slot = match stage(&mut self.frames) {
             Ok(slot) => slot,
             Err(StageError::Storage(error)) => {
-                self.frame_capacity_refused |= error == Error::Capacity;
+                #[cfg(feature = "shared-frame")]
+                {
+                    self.frame_capacity_refused |= error == Error::Capacity;
+                }
                 return Err(error);
             }
             Err(StageError::Write(error)) => return Err(error),
@@ -1193,19 +1228,34 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         Ok(self.frames.can_stage(bytes))
     }
 
+    /// Check whether one exact plaintext length can fit an encrypted frame.
+    pub fn encrypted_capacity(
+        &self,
+        route: Route<'id>,
+        plaintext_len: usize,
+    ) -> Result<bool, Error> {
+        self.payload_capacity(route, encrypted_size(plaintext_len)?)
+    }
+
     // Reserve the actual final slot before the tunnel can advance its send key.
     // Successful sealing commits the original immutable frame infallibly.
     pub(crate) fn queue_encrypted(
         &mut self,
         route: Route<'id>,
+        peer: &[u8; 32],
         now: MonoInstant,
         plaintext_len: usize,
         seal: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<Frame<'id>, Error> {
-        let length = plaintext_len
-            .checked_add(ENCRYPTED_PREFIX + MAC_LEN)
-            .ok_or(Error::Overflow)?;
-        let target = self.payload_target(route, now)?;
+        let length = encrypted_size(plaintext_len)?;
+        self.time(now)?;
+        let record = self.route_record(route)?;
+        if record.endpoint_peer() != Some(peer) {
+            return Err(Error::StaleGeneration);
+        }
+        let target = self
+            .ready_endpoint_target(record, &self.routes[route.reference.slot].frames)
+            .ok_or(Error::WouldBlock)?;
         let frame = self.stage_frame(target, FrameType::Payload(Kind::Encrypted), length, seal)?;
         Ok(self.commit_frame(frame, Some(route.reference)))
     }
@@ -1878,16 +1928,23 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             && self.endpoint_output_ready(record, frames)
     }
     fn endpoint_output_ready(&self, record: &RouteRecord<P>, frames: &RouteFrames) -> bool {
+        self.ready_endpoint_target(record, frames).is_some()
+    }
+
+    fn ready_endpoint_target(
+        &self,
+        record: &RouteRecord<P>,
+        frames: &RouteFrames,
+    ) -> Option<NeighborRef> {
         if !matches!(record.state, RouteState::Ready)
             || record.role == Role::Relay
             || frames.has_pending()
         {
-            return false;
+            return None;
         }
-        let Some(target) = record.outgoing_neighbor() else {
-            return false;
-        };
-        self.neighbors.can_start(target).unwrap_or(false)
+        record
+            .outgoing_neighbor()
+            .filter(|target| self.neighbors.can_start(*target).unwrap_or(false))
     }
     /// The next retired route whose notices and retained frames have drained.
     /// Repeated observation returns the same route until it is released.

@@ -5,7 +5,8 @@ use crate::{
 use alloc::{collections::VecDeque, vec::Vec};
 use core::{marker::PhantomData, mem::size_of};
 use gnunet_identity::SecretKey;
-use gnunet_types::Error;
+use gnunet_types::{AbsoluteTime, Error, MonoInstant};
+use gnunet_wire::official::OwnedFrame;
 #[cfg(test)]
 mod identity_tests;
 mod retirement;
@@ -330,7 +331,12 @@ impl<'id> Session<'id> {
     }
     fn frame_extent(&self, message: &Message<'_>, peer: bool) -> Result<usize, Error> {
         let n = message.encoded_len()?;
-        if n > self.limits.frame_bytes || (peer && n > 64348) {
+        let max = if peer {
+            self.limits.max_peer_frame_bytes()
+        } else {
+            self.limits.frame_bytes
+        };
+        if n > max {
             return Err(Error::TooLarge);
         }
         Ok(n)
@@ -367,9 +373,19 @@ impl<'id> Session<'id> {
         Ok(frame)
     }
     fn client_frame(&self, call: CallId<'id>, message: Message<'_>) -> Result<Action<'id>, Error> {
+        #[cfg(feature = "shared-frame")]
+        let audio = matches!(message, Message::Audio { .. });
+        let frame = OwnedFrame::new(self.frame(message, false)?);
+        #[cfg(feature = "shared-frame")]
+        if audio {
+            return Ok(Action::ClientFrame {
+                call,
+                frame: ClientFrame::shareable(frame)?,
+            });
+        }
         Ok(Action::ClientFrame {
             call,
-            frame: self.frame(message, false)?,
+            frame: ClientFrame::unique(frame),
         })
     }
     fn peer_frame(&self, call: CallId<'id>, message: Message<'_>) -> Result<Action<'id>, Error> {
@@ -655,20 +671,23 @@ impl<'id> Session<'id> {
     /// Classify one complete frame from exactly the original native channel and
     /// delivery. The native owner keeps its real input credit until ReceiveDone
     /// is actually applied or that original Channel is physically retired.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Every receive carries its original identity, call, source, delivery and message plus independent monotonic and UTC observations; no raw CID or ambient authority replaces these bindings"
-    )]
+    ///
+    /// Use the monotonic observation for local deadlines and UTC for the
+    /// signed ring expiration.
     pub fn receive(
         &mut self,
         current: &Identity,
-        id: CallId<'id>,
-        source: Source,
-        delivery: u64,
-        message: Message<'_>,
-        now: u64,
-        utc: u64,
+        delivery: PeerDelivery<'id, '_>,
+        now: MonoInstant,
+        utc: AbsoluteTime,
     ) -> Result<(), Error> {
+        let PeerDelivery {
+            call: id,
+            source,
+            serial: delivery,
+            message,
+        } = delivery;
+        let MonoInstant(now) = now;
         self.live(current)?;
         let c = self.call(id)?;
         if c.source != Some(source) || c.gone {
@@ -693,6 +712,7 @@ impl<'id> Session<'id> {
                     return Err(Error::Malformed);
                 }
                 let port = self.port.as_ref().ok_or(Error::NotReady)?;
+                let utc = utc.as_micros();
                 let checked =
                     crypto::verify(public_key, signature, port, &c.local_peer, expiration, utc)?;
                 let remaining = expiration.checked_sub(utc).ok_or(Error::Timeout)?;

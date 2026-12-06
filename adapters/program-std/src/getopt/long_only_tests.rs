@@ -5,10 +5,6 @@ use crate::helpers::{self, Target};
 use std::{error::Error, ffi::OsString};
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check public option results; fallible target reads preserve their errors"
-)]
 fn sorted_long_only_does_not_erase_registered_short_options() -> Result<(), Box<dyn Error>> {
     let timeout = Target::new(None);
     let config = Target::new(None);
@@ -67,10 +63,6 @@ fn sorted_long_only_does_not_erase_registered_short_options() -> Result<(), Box<
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check two independent long-only callbacks and the real short callback"
-)]
 fn separate_long_only_names_keep_their_actual_descriptor() -> Result<(), Box<dyn Error>> {
     let first = Target::new(None);
     let second = Target::new(None);
@@ -106,10 +98,6 @@ fn separate_long_only_names_keep_their_actual_descriptor() -> Result<(), Box<dyn
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify both GNU W forms dispatch matched long-only callbacks"
-)]
 fn w_long_uses_the_matched_long_only_descriptor() -> Result<(), Box<dyn Error>> {
     let first = Target::new(None);
     let second = Target::new(None);
@@ -150,4 +138,71 @@ fn w_long_uses_the_matched_long_only_descriptor() -> Result<(), Box<dyn Error>> 
     assert_eq!(w.get()?, 0);
     assert_eq!(separator.get()?, 0);
     Ok(())
+}
+
+#[test]
+fn option_values_follow_the_original_argv_during_permutation() {
+    use super::{Argument, Context, Output, Spec};
+    use std::cell::RefCell;
+
+    let callbacks = RefCell::new(Vec::new());
+    let mut options = Options::new();
+    for name in [b"output-more".as_slice(), b"output"] {
+        options.push(
+            Spec {
+                short: if name == b"output" { b'o' } else { 0 },
+                name,
+                argument_help: None,
+                description: None,
+                argument: Argument::Required,
+                mandatory: false,
+                exclusive: false,
+            },
+            |ctx: Context<'_>, name: &[u8], value: Option<&[u8]>, _: &mut Output| {
+                match (name, value) {
+                    (b"output", Some(b"attached")) => {
+                        assert_eq!(ctx.argv[ctx.current_argument], b"-oattached");
+                    }
+                    (b"output", Some(b"")) => {
+                        assert_eq!(ctx.argv[ctx.current_argument], b"--output=");
+                    }
+                    (b"output-more", Some(b"separate")) => {
+                        assert_eq!(ctx.argv[ctx.current_argument], b"separate");
+                    }
+                    _ => return -1,
+                }
+                callbacks.borrow_mut().push(ctx.current_argument);
+                1
+            },
+        );
+    }
+    let run = options.run(
+        b"tool",
+        [
+            "tool",
+            "first",
+            "-oattached",
+            "second",
+            "--output=",
+            "--output-m",
+            "separate",
+            "--",
+            "--output=positional",
+        ]
+        .map(OsString::from),
+        false,
+    );
+    assert_eq!(callbacks.into_inner(), [2, 4, 6]);
+    assert_eq!(run.code, 6);
+    assert_eq!(
+        run.into_remaining().map(|(arguments, output)| {
+            assert!(output.stderr.is_empty());
+            arguments
+        }),
+        Some(vec![
+            b"first".to_vec(),
+            b"second".to_vec(),
+            b"--output=positional".to_vec(),
+        ]),
+    );
 }

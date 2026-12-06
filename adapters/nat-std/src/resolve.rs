@@ -4,7 +4,7 @@ use crate::{Error, deadline::Gate};
 use gnunet_client_host::resolution::{AddressLookup, SharedResolution};
 use gnunet_types::Error as Fault;
 use std::{
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
@@ -15,8 +15,26 @@ pub struct Lookup {
     lookup: Option<Box<dyn AddressLookup>>,
     addresses: Vec<IpAddr>,
     limit: usize,
+    family: Family,
     done: bool,
 }
+
+enum Family {
+    Any,
+    Ipv4,
+    Ipv6,
+}
+
+impl Family {
+    fn accepts(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Ipv4 => ip.is_ipv4(),
+            Self::Ipv6 => ip.is_ipv6(),
+        }
+    }
+}
+
 impl Lookup {
     /// Start the actual shared Resolver lookup, with the remaining original
     /// absolute lifetime. A missing native handle is explicit NotReady.
@@ -25,6 +43,31 @@ impl Lookup {
         gate: &Gate,
         hostname: &[u8],
         limit: usize,
+    ) -> Result<Self, Error> {
+        Self::start_selected(resolver, gate, hostname, limit, Family::Any)
+    }
+
+    /// Retain only addresses that match the original bound socket family.
+    pub(crate) fn start_for_socket(
+        resolver: &SharedResolution,
+        gate: &Gate,
+        hostname: &[u8],
+        limit: usize,
+        local: SocketAddr,
+    ) -> Result<Self, Error> {
+        let family = match local {
+            SocketAddr::V4(_) => Family::Ipv4,
+            SocketAddr::V6(_) => Family::Ipv6,
+        };
+        Self::start_selected(resolver, gate, hostname, limit, family)
+    }
+
+    fn start_selected(
+        resolver: &SharedResolution,
+        gate: &Gate,
+        hostname: &[u8],
+        limit: usize,
+        family: Family,
     ) -> Result<Self, Error> {
         if !Arc::ptr_eq(&resolver.clock(), gate.clock()) {
             return Err(Fault::InvalidInput.into());
@@ -43,6 +86,7 @@ impl Lookup {
             lookup: Some(lookup),
             addresses: Vec::new(),
             limit,
+            family,
             done: false,
         })
     }
@@ -73,11 +117,13 @@ impl Lookup {
                 Poll::Ready(Ok(true))
             }
             Poll::Ready(Ok(Some(address))) => {
-                if self.addresses.len() >= self.limit {
-                    self.lookup = None;
-                    return Poll::Ready(Err(Fault::Capacity.into()));
-                }
-                if !self.addresses.contains(&address) {
+                // Filter before charging capacity and return the callback so
+                // the original lookup can continue to END.
+                if self.family.accepts(address) && !self.addresses.contains(&address) {
+                    if self.addresses.len() >= self.limit {
+                        self.lookup = None;
+                        return Poll::Ready(Err(Fault::Capacity.into()));
+                    }
                     self.addresses.try_reserve(1).map_err(|_| Fault::Capacity)?;
                     self.addresses.push(address);
                 }

@@ -21,7 +21,7 @@ pub(super) fn join_epoch<'id>(
         hpke_key: wire::keys::HpkePublicKey::new(&public)?,
     };
     let bytes = signed(signer, id, parent, body, 0)?;
-    let expected = gnunet_crypto::hash512(&bytes.expose()[68..]);
+    let expected = gnunet_hash::hash512(&bytes.expose()[68..]);
     let source = core
         .rooms
         .get(address.1.room)?
@@ -133,7 +133,6 @@ fn late_parent(depth: usize, bad_child_mac: bool) -> Result<(), Error> {
             text: Text::new(b"late parent actual secret")?,
         },
         PROFILE,
-        &mut SensitiveBuffer::<8192>::new(),
         &mut Entropy(7),
     )?;
     let body = wire::body::Body::decode(wire::envelope::Kind::SECRET, encrypted.expose(), PROFILE)?;
@@ -309,7 +308,12 @@ fn group_fixture<'id>(
     core.complete_ephemeral_key(binding, crypto::EcdheSecret::from_bytes([62; 32]), 100)?;
     core.retire_operation(ephemeral)?;
     let partner = announce(core, address, remote, &REMOTE, &epoch, &key, 63)?;
-    let own = core.prepare_announcement(source, member, IDENTIFIER, 9_000, entropy, 100, 1_000)?;
+    let timing = AnnouncementTiming::new(
+        gnunet_types::AbsoluteTime::from_micros(100),
+        gnunet_types::AbsoluteTime::from_micros(1_000),
+        gnunet_types::RelativeTime::from_micros(9_000),
+    )?;
+    let own = core.prepare_announcement(source, member, IDENTIFIER, timing, entropy)?;
     let initiator = submit(core, room, source, local, epoch)?;
     core.retire_operation(own)?;
     Ok(GroupFixture {
@@ -319,6 +323,142 @@ fn group_fixture<'id>(
         epoch,
         parents: [initiator, partner],
     })
+}
+
+#[test]
+fn secret_send_admits_before_entropy_and_publishes_only_a_sealed_draft() -> Result<(), Error> {
+    struct FailingFiller(usize);
+    impl crypto::Entropy for FailingFiller {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), Fault> {
+            self.0 += 1;
+            out.fill(0x7a);
+            if self.0 == 1 {
+                Ok(())
+            } else {
+                Err(Fault::Entropy)
+            }
+        }
+    }
+
+    let local = identity(11)?;
+    let remote = identity(22)?;
+    let mut instance = Instance::new();
+    let limits = Limits {
+        frame_bytes: wire::SEND_PREFIX
+            + wire::envelope::HEADER_LEN
+            + wire::body::SECRET_PREFIX_LEN
+            + 512,
+        name_bytes: 512,
+        ..limits()
+    };
+    let mut core = Core::new(&mut instance, Mode::Client, limits, PROFILE)?;
+    let GroupFixture {
+        room,
+        source,
+        member,
+        epoch,
+        ..
+    } = group_fixture(&mut core, &local, &remote, &mut Entropy(9))?;
+    while core.pop_event().is_some() {}
+
+    let body = Body::Text {
+        text: Text::new(b"direct secret draft")?,
+    };
+    let oversized = Body::Text {
+        text: Text::new(&[b'x'; 513])?,
+    };
+    let layout = ShortLayout::same(PROFILE);
+    let bytes_before = core.charged_bytes();
+    let operations_before = core.operations(room)?.count();
+    let mut failing = FailingFiller(0);
+    assert_eq!(
+        core.compose_send(source, member, 100, 10_000)?
+            .secret(oversized, layout, &mut failing)
+            .err(),
+        Some(Fault::TooLarge.into())
+    );
+    assert_eq!(failing.0, 0);
+    assert_eq!(
+        core.compose_send(source, member, 100, 10_000)?
+            .secret(body, layout, &mut failing)
+            .err(),
+        Some(Error::Crypto(crypto::Error::Protocol(Fault::Entropy)))
+    );
+    assert_eq!(failing.0, 2);
+    assert_eq!(core.charged_bytes(), bytes_before);
+    assert_eq!(core.operations(room)?.count(), operations_before);
+    assert!(core.pop_event().is_none());
+
+    let operation =
+        core.compose_send(source, member, 100, 10_000)?
+            .secret(body, layout, &mut Entropy(57))?;
+    let hash = submit(&mut core, room, source, &local, epoch)?;
+    assert_eq!(core.operation_phase(operation)?, OperationPhase::Complete);
+    let mut scratch = SensitiveBuffer::<1024>::new();
+    core.decrypt_message(room, &hash, &mut scratch)?;
+    assert!(matches!(
+        core.message(room, &hash)?.body()?,
+        Body::Text { text } if text.content().expose() == b"direct secret draft"
+    ));
+
+    let mut entropy = Entropy(81);
+    while core.ordinary_operation_capacity(room)? > 0 {
+        core.compose_send(source, member, 100, 10_000)?
+            .secret(body, layout, &mut entropy)?;
+    }
+    assert_eq!(
+        core.compose_send(source, member, 100, 10_000)?
+            .secret(body, layout, &mut failing)
+            .err(),
+        Some(Fault::WouldBlock.into())
+    );
+    assert_eq!(failing.0, 2);
+    Ok(())
+}
+
+#[test]
+fn announcement_uses_key_lifetime_on_wire_and_the_shorter_local_deadline() -> Result<(), Error> {
+    use gnunet_types::{AbsoluteTime, RelativeTime};
+
+    let mut instance = Instance::new();
+    let mut core = Core::new(&mut instance, Mode::Client, limits(), PROFILE)?;
+    let mut entropy = Entropy(9);
+    let GroupFixture {
+        room,
+        source,
+        member,
+        ..
+    } = group_fixture(&mut core, &identity(11)?, &identity(22)?, &mut entropy)?;
+
+    let expired = AnnouncementTiming::new(
+        AbsoluteTime::from_micros(10_000),
+        AbsoluteTime::NEVER,
+        RelativeTime::FOREVER,
+    )?;
+    let before = entropy.0;
+    assert_eq!(
+        core.prepare_announcement(source, member, IDENTIFIER, expired, &mut entropy)
+            .err(),
+        Some(Fault::Timeout.into())
+    );
+    assert_eq!(entropy.0, before);
+
+    let timing = AnnouncementTiming::new(
+        AbsoluteTime::from_micros(100),
+        AbsoluteTime::from_micros(200),
+        RelativeTime::FOREVER,
+    )?;
+    let operation = core.prepare_announcement(source, member, IDENTIFIER, timing, &mut entropy)?;
+    assert_eq!(core.operation_deadline(operation)?, 200);
+    let Work::Sign { binding, kind, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
+        return Err(Fault::Conflict.into());
+    };
+    assert_eq!(binding.operation, operation);
+    assert!(
+        matches!(Body::decode(kind, core.signing_body(binding)?, PROFILE)?,
+        Body::Announcement { timeout, .. } if timeout.as_micros() == 9_900)
+    );
+    Ok(())
 }
 
 #[test]
@@ -355,17 +495,11 @@ fn epoch_refreshes_the_original_announcement_after_recipient_rotation() -> Resul
     let refresh = core
         .drive_epoch_with_group_keys(source, member, &mut entropy, now, hard, true)?
         .ok_or(Fault::NotReady)?;
-    let Work::Sign {
-        binding,
-        kind,
-        body,
-        ..
-    } = core.take_work(room)?.ok_or(Fault::NotReady)?
-    else {
+    let Work::Sign { binding, kind, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
         return Err(Fault::Conflict.into());
     };
     assert_eq!(binding.epoch, epoch);
-    let announcement = Body::decode(kind, body.expose(), PROFILE)?;
+    let announcement = Body::decode(kind, core.signing_body(binding)?, PROFILE)?;
     assert!(
         matches!(announcement, Body::Announcement { identifier, public_key, timeout, .. }
         if *identifier == IDENTIFIER && public_key == public.as_bytes() && timeout.as_micros() == 60_000_000)
@@ -420,11 +554,11 @@ fn automatic_private_group_uses_echoed_announcements_and_advances_its_original_p
     core.retire_operation(generated)?;
     core.drive_epoch_with_group_keys(source, member, &mut entropy, 100, 1_000, true)?
         .ok_or(Fault::NotReady)?;
-    let Work::Sign { kind, body, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
+    let Work::Sign { binding, kind, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
         return Err(Fault::Conflict.into());
     };
     assert!(
-        matches!(Body::decode(kind, body.expose(), PROFILE)?, Body::Access { event: reference, .. } if *reference == event)
+        matches!(Body::decode(kind, core.signing_body(binding)?, PROFILE)?, Body::Access { event: reference, .. } if *reference == event)
     );
     Ok(())
 }

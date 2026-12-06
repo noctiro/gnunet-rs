@@ -1,10 +1,6 @@
 //! One meaningful pure forwarding/ownership model. Native completion calls here
 //! are explicit model premises, never executed OS/TUN/CADET interoperability.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "One focused pure model asserts NAT checksums, real response matching and original cleanup debt"
-)]
 use gnunet_exit::{
     Address, AfProfile, Family, PeerProfiles,
     engine::{Config, Effect, Engine, Limits, Service, Target},
@@ -12,7 +8,7 @@ use gnunet_exit::{
     policy::{Endpoint, Policy, Prefix, Protocol},
 };
 use gnunet_types::{Error, MonoInstant};
-use gnunet_vpn::packet::{self, Packet};
+use gnunet_wire::ip::{self as packet, Packet};
 use gnunet_wire::official::vpn::PeerMessage;
 struct ModelEntropy(u8);
 impl Entropy for ModelEntropy {

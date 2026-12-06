@@ -1,9 +1,5 @@
 //! Real signed keyword results routed through two actual local CLIENT MQs.
 #![cfg(all(unix, feature = "service"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Native search asserts authenticated per-query intersection"
-)]
 use gnunet_fs::{Content, Keyword, Keywords, Uri, client::Instance, ublock};
 use gnunet_fs_host::{
     ipc,
@@ -63,8 +59,8 @@ fn actual_keyword_connections_emit_a_result_only_after_both_mandatory_hits() -> 
         let path=socket.0.clone();
         let terms=[Keyword::new(b"alpha",true)?,Keyword::new(b"beta",true)?];
         let mut instances=[Instance::new(),Instance::new()];
-        let mut session=Session::<_,4>::new(Uri::Keywords(Keywords::new(&terms)?),&mut instances,
-            move||Ok(ipc::EndpointSource::unix(path.clone())),Options{anonymity:1,local_only:true,deadline,limits:Limits::default(),block:ublock::Limits::default(),protocol:ipc::ProtocolLimits::default(),native:ipc::Limits::default()})?;
+        let mut session=Session::<4>::new(Uri::Keywords(Keywords::new(&terms)?),&mut instances,
+            ipc::EndpointSource::unix(path.clone()),Options{anonymity:1,local_only:true,deadline,limits:Limits::default(),block:ublock::Limits::default(),protocol:ipc::ProtocolLimits::default(),native:ipc::Limits::default()})?;
         let mut pending=0;
         timeout(Duration::from_secs(2),async{
             loop {match session.drive(None).await? {

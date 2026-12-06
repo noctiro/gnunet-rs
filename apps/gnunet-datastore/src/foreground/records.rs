@@ -1,6 +1,5 @@
 //! Sequential official backup traversal and validated one-shot insertion.
 use super::{
-    buffer,
     driver::Driver,
     outcome::{Diagnostic, RejectedStatus},
 };
@@ -89,7 +88,7 @@ pub(super) async fn work(
         if magic != format::MAGIC {
             return Err("input is not GNUNETDATASTORE1".into());
         }
-        let mut value = buffer(MAX_VALUE_BYTES)?;
+        let mut scratch = Zeroizing::new(Vec::new());
         loop {
             let mut budget = driver.budget()?;
             let mut header = [0; format::HEADER];
@@ -106,22 +105,22 @@ pub(super) async fn work(
                 break;
             }
             let record = Record::decode(&header)?;
-            value.as_mut_slice().zeroize();
+            let value_bytes = record.value_bytes();
+            if value_bytes > scratch.len() {
+                let capacity = value_bytes.next_power_of_two().min(MAX_VALUE_BYTES);
+                let additional = capacity - scratch.len();
+                scratch.try_reserve_exact(additional)?;
+                scratch.resize(value_bytes, 0);
+            }
+            let value = &mut scratch[..value_bytes];
             input
-                .read_exact(
-                    driver,
-                    &mut budget,
-                    &mut value[..record.size],
-                    false,
-                    "input record body",
-                )
+                .read_exact(driver, &mut budget, value, false, "input record body")
                 .await?;
             let taken = driver
-                .operation(
-                    Request::Put(record.put(&value[..record.size])?),
-                    &mut budget,
-                )
+                .operation(Request::Put(record.put(value)?), &mut budget)
                 .await?;
+            // The scratch owner wipes partial input on error or cancellation.
+            value.zeroize();
             match (taken.completion.outcome, taken.response()?) {
                 (
                     Outcome::Status {
@@ -159,7 +158,6 @@ pub(super) async fn work(
                     .into());
                 }
             }
-            value.as_mut_slice().zeroize();
         }
         input.finish().await?;
         driver.reports.message(

@@ -7,12 +7,12 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["dep:gnunet-crypto", "dep:gnunet-block"]
+alloc = ["dep:gnunet-hash", "dep:gnunet-block"]
 
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-crypto = { workspace = true, optional = true }
+gnunet-hash = { workspace = true, optional = true }
 gnunet-block = { workspace = true, optional = true }
 
 [lints]

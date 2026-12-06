@@ -1,4 +1,4 @@
-//! Native IPC receipts and original Source lifetime, without peer authentication.
+//! Native IPC receipts, peer admission and original source lifetime.
 use super::*;
 use crate::test_support::{Directory, retained_peer};
 use gnunet_service_runtime::{
@@ -8,6 +8,7 @@ use gnunet_service_runtime::{
 use gnunet_wire::official::cadet::{Request as CadetRequest, Response as CadetResponse};
 
 mod history;
+mod ingress;
 
 type Failure = Box<dyn std::error::Error>;
 struct FixtureEntropy;
@@ -73,10 +74,14 @@ async fn read_exact(stream: &Stream, bytes: &mut [u8]) -> io::Result<()> {
 async fn response(stream: &Stream, response: CadetResponse<'_>) -> Result<(), Failure> {
     let mut bytes = [0; 8];
     let length = response.encode(&mut bytes)?;
+    write_all(stream, &bytes[..length]).await
+}
+
+async fn write_all(stream: &Stream, bytes: &[u8]) -> Result<(), Failure> {
     let mut offset = 0;
-    while offset < length {
+    while offset < bytes.len() {
         stream.writable().await?;
-        match stream.try_write(&bytes[offset..length]) {
+        match stream.try_write(&bytes[offset..]) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
             Ok(n) => offset += n,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -175,10 +180,8 @@ async fn unwritten() -> Result<(), Failure> {
     };
     let mut server = Server::<_, 1>::new(
         &mut domain,
-        &mut cadet_domain,
+        crate::server::CadetStorage::new(&mut cadet_domain, &mut ports, &mut channels),
         &mut pils_domain,
-        &mut ports,
-        &mut channels,
         core::Limits {
             rooms: 1,
             sources_per_room: 4,

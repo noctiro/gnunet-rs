@@ -1,14 +1,11 @@
 //! Official unreliable communicator operations; no C or UDP execution claims.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Public wire/owner assertions accompany fallible setup"
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
     Engine, Limits, Output, PeerId, Signer,
     p2p::{Challenge, Validation},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 use gnunet_wire::official::FrameStorage;
 

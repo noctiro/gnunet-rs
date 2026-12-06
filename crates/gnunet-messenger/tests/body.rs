@@ -17,10 +17,6 @@ use gnunet_messenger::{
 use gnunet_types::Error;
 use gnunet_wire::official::{AbsoluteTime, RelativeTime};
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "The public noncrypto structural model asserts its protocol field boundaries"
-)]
 fn all_body_fields_record_bytes_and_padding_coverage() -> Result<(), Error> {
     let profile = Profile::LITTLE_255;
     let h64 = [0; 64];

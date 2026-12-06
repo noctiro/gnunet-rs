@@ -100,9 +100,7 @@ fn number(
     default: usize,
 ) -> Result<usize, Failure> {
     Ok(config
-        .get(section, key)
-        .map(|_| config.get_number(section, key))
-        .transpose()?
+        .get_optional_number(section, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
@@ -110,9 +108,7 @@ fn number(
 
 fn duration(config: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
     let micros = config
-        .get(RUST_SECTION, key)
-        .map(|_| config.get_time(RUST_SECTION, key))
-        .transpose()?
+        .get_optional_time(RUST_SECTION, key)?
         .unwrap_or(u64::try_from(default.as_micros())?);
     if micros == 0 || micros == u64::MAX {
         return Err("UNIX communicator time bounds must be finite and positive".into());
@@ -125,10 +121,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare actual startup settings and its typed refusal"
-    )]
     fn node_profile_reaches_native_limits_and_local_conflict_refuses_startup() -> Result<(), Failure>
     {
         let mut config = Configuration::default();

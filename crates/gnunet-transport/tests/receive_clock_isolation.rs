@@ -1,15 +1,15 @@
 //! Rejected old/foreign client or signing identity must not move another live owner's clock.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Public API noninterference uses a valid control and rejected authority sequence."
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
     Engine, Limits, PeerId, Signer,
-    application::{AddressAdmission, Discovery, Preference},
+    application::{AddressAdmission, Discovery},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
+use gnunet_wire::official::transport_application::{
+    PREFERENCE_BYTES, Preference, Request as ApplicationRequest,
+};
 struct Key(EddsaPrivateKey);
 impl Signer for Key {
     fn identity(&self) -> PeerId {
@@ -38,13 +38,13 @@ fn setup() -> Result<(Engine, Discovery), Error> {
     wire[12..].copy_from_slice(b"tcp\0");
     e.receive(&comm, &wire, 100, &mut key, &mut random)?;
     let app = e.accept()?;
-    let mut wire = [0; 44];
-    Preference {
+    let mut wire = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(Preference {
         priority: 0,
         bandwidth: 0,
-        peer: PeerId([9; 32]),
-    }
-    .encode(false, &mut wire)?;
+        peer: [9; 32],
+    })
+    .encode(&mut wire)?;
     e.receive(&app, &wire, 100, &mut key, &mut random)?;
     let lease = e.discovery(100)?.ok_or(Error::NotFound)?;
     Ok((e, lease))
@@ -58,13 +58,13 @@ fn scenario(mode: u8) -> Result<(), Error> {
     let (mut victim, current) = setup()?;
     let mut signer = Key(EddsaPrivateKey::from_seed([1; 32]));
     let mut rng = Random;
-    let mut wire = [0; 44];
-    Preference {
+    let mut wire = [0; PREFERENCE_BYTES];
+    ApplicationRequest::Suggest(Preference {
         priority: 0,
         bandwidth: 0,
-        peer: PeerId([10; 32]),
-    }
-    .encode(false, &mut wire)?;
+        peer: [10; 32],
+    })
+    .encode(&mut wire)?;
     let (mut foreign, _) = setup()?;
     let source = if mode == 1 {
         foreign.accept()?

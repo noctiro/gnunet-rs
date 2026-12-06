@@ -101,14 +101,23 @@ impl<const R: usize, const D: usize, const N: usize> ZoneTransform<'_, R, D, N> 
                     self.now,
                     &mut self.stage.indices,
                 )?;
+                let withdrawal = policy::private_horizon(
+                    original.label,
+                    original.records.records(),
+                    original.withdrawal,
+                    self.now,
+                )?;
                 let retirement = take_serial(self.next)?;
                 let mut retired = store::Retired {
                     label: row.label,
-                    serial: (floor != 0).then_some(retirement),
-                    floor: [0; RECORD_HEADER_LEN],
+                    serial: (floor != 0 || withdrawal.is_some()).then_some(retirement),
+                    floor: None,
+                    withdrawal,
                 };
                 if floor != 0 {
-                    policy::tombstone(floor).encode_header(&mut retired.floor)?;
+                    let mut header = [0; RECORD_HEADER_LEN];
+                    policy::tombstone(floor).encode_header(&mut header)?;
+                    retired.floor = Some(header);
                 }
                 delta.original = Some(slot);
                 delta.label = destination;
@@ -136,9 +145,16 @@ impl<const R: usize, const D: usize, const N: usize> ZoneTransform<'_, R, D, N> 
                 continue;
             }
             let serial = take_serial(self.next)?;
+            let withdrawal = policy::private_horizon(
+                original.label,
+                original.records.records(),
+                original.withdrawal,
+                self.now,
+            )?;
             delta.original = Some(slot);
             delta.label = row.label;
-            delta.serial = (delta.records.count != 0).then_some(serial);
+            delta.serial = (delta.records.count != 0 || withdrawal.is_some()).then_some(serial);
+            delta.withdrawal = withdrawal;
         }
         Ok(())
     }

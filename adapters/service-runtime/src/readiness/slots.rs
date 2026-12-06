@@ -3,6 +3,7 @@
 use gnunet_types::Error;
 use std::{
     alloc::Layout,
+    mem::size_of,
     num::NonZeroU32,
     sync::{Arc, Mutex, MutexGuard, Weak},
     task::{Wake, Waker},
@@ -44,6 +45,26 @@ struct State {
 }
 
 impl State {
+    fn begin_turn(&mut self) -> bool {
+        self.ready.end = self.ready.last;
+        self.ready.end.is_some()
+    }
+
+    fn reserve(&mut self, required: usize, limit: usize) -> Result<(), Error> {
+        let entries = &mut self.entries;
+        if entries.capacity() < required {
+            let capacity = entries
+                .capacity()
+                .saturating_mul(2)
+                .max(required)
+                .min(limit);
+            entries
+                .try_reserve_exact(capacity - entries.len())
+                .map_err(|_| Error::Capacity)?;
+        }
+        Ok(())
+    }
+
     fn contains(&self, index: Index) -> bool {
         let entry = &self.entries[index.offset()];
         entry.before.is_some() || self.ready.first == Some(index)
@@ -100,7 +121,10 @@ impl State {
 struct Inbox(Mutex<State>);
 
 impl Inbox {
-    #[expect(clippy::expect_used, reason = "readiness state must remain consistent")]
+    #[expect(
+        clippy::expect_used,
+        reason = "an interrupted update may leave the linked FIFO invalid; poison recovery cannot resume it"
+    )]
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().expect("readiness queue poisoned")
     }
@@ -164,30 +188,61 @@ impl ReadySlots {
         })
     }
 
+    /// Heap storage budget at the configured limit, excluding this value and
+    /// retired registrations still held by external wakers.
+    ///
+    /// # Errors
+    /// Returns overflow if the requested storage cannot be represented.
+    pub fn storage_commitment_bytes(limit: usize) -> Result<usize, Error> {
+        // The two Arc counters precede the value in each allocation.
+        fn shared<T>() -> Result<usize, Error> {
+            let (layout, _) = Layout::new::<[usize; 2]>()
+                .extend(Layout::new::<T>())
+                .map_err(|_| Error::Overflow)?;
+            Ok(layout.pad_to_align().size())
+        }
+
+        let inbox = shared::<Inbox>()?;
+        let entry = size_of::<Entry>() + shared::<Signal>()?;
+        limit
+            .checked_mul(entry)
+            .and_then(|bytes| bytes.checked_add(inbox))
+            .ok_or(Error::Overflow)
+    }
+
     /// Reserve storage for a slot before adopting its owner.
     ///
     /// # Errors
     /// Returns capacity errors for unrepresentable offsets, exceeded limits,
     /// or failed reservations.
     pub fn reserve(&self, offset: usize) -> Result<(), Error> {
-        let index = Index::new(offset).ok_or(Error::Capacity)?;
-        let required = index.offset() + 1;
-        if required > self.limit {
-            return Err(Error::Capacity);
-        }
+        let index = self.index(offset)?;
+        self.inbox.lock().reserve(index.offset() + 1, self.limit)
+    }
+
+    /// Reserve and install a slot in one operation, ready for its initial poll.
+    ///
+    /// # Errors
+    /// Returns a capacity error if the slot cannot be reserved, or a conflict
+    /// if the slot already belongs to a live source.
+    pub fn register(&self, offset: usize) -> Result<Waker, Error> {
+        self.register_with_readiness(offset, true)
+    }
+
+    /// Reserve and install a slot without scheduling its first poll.
+    ///
+    /// # Errors
+    /// Returns a capacity error if the slot cannot be reserved, or a conflict
+    /// if the slot already belongs to a live source.
+    pub fn register_parked(&self, offset: usize) -> Result<Waker, Error> {
+        self.register_with_readiness(offset, false)
+    }
+
+    fn register_with_readiness(&self, offset: usize, ready: bool) -> Result<Waker, Error> {
+        let index = self.index(offset)?;
         let mut state = self.inbox.lock();
-        let entries = &mut state.entries;
-        if entries.capacity() < required {
-            let capacity = entries
-                .capacity()
-                .saturating_mul(2)
-                .max(required)
-                .min(self.limit);
-            entries
-                .try_reserve_exact(capacity - entries.len())
-                .map_err(|_| Error::Capacity)?;
-        }
-        Ok(())
+        state.reserve(offset + 1, self.limit)?;
+        self.install_in(&mut state, index, ready)
     }
 
     /// Install a reserved slot and mark its owner ready for an initial poll.
@@ -208,15 +263,23 @@ impl ReadySlots {
     }
 
     fn install_with_readiness(&self, offset: usize, ready: bool) -> Result<Waker, Error> {
-        let index = Index::new(offset).ok_or(Error::Capacity)?;
-        let signal = Arc::new(Signal {
-            inbox: Arc::downgrade(&self.inbox),
-            index,
-        });
+        let index = self.index(offset)?;
         let mut state = self.inbox.lock();
-        if offset >= self.limit || offset >= state.entries.capacity() {
+        if offset >= state.entries.capacity() {
             return Err(Error::Capacity);
         }
+        self.install_in(&mut state, index, ready)
+    }
+
+    fn index(&self, offset: usize) -> Result<Index, Error> {
+        if offset >= self.limit {
+            return Err(Error::Capacity);
+        }
+        Index::new(offset).ok_or(Error::Capacity)
+    }
+
+    fn install_in(&self, state: &mut State, index: Index, ready: bool) -> Result<Waker, Error> {
+        let offset = index.offset();
         if offset >= state.entries.len() {
             state.entries.resize_with(offset + 1, Entry::default);
         }
@@ -224,6 +287,10 @@ impl ReadySlots {
         if entry.signal.is_some() {
             return Err(Error::Conflict);
         }
+        let signal = Arc::new(Signal {
+            inbox: Arc::downgrade(&self.inbox),
+            index,
+        });
         entry.signal = Some(Arc::clone(&signal));
         if ready {
             state.schedule(index);
@@ -258,16 +325,27 @@ impl ReadySlots {
     /// Returns whether this turn contains any ready slots. Later wakes remain
     /// queued for the next turn and can wake the owner even if this returns false.
     pub fn begin(&self, owner: &Waker) -> bool {
+        {
+            let mut state = self.inbox.lock();
+            if state.entries.is_empty()
+                || state
+                    .owner
+                    .as_ref()
+                    .is_some_and(|registered| registered.will_wake(owner))
+            {
+                return state.begin_turn();
+            }
+        }
+        // Clone and drop outside the lock: custom wakers can call into the inbox.
         let owner = owner.clone();
         let (previous, ready) = {
             let mut state = self.inbox.lock();
-            state.ready.end = state.ready.last;
             let previous = if state.entries.is_empty() {
-                state.owner.take()
+                None
             } else {
                 state.owner.replace(owner)
             };
-            (previous, state.ready.end.is_some())
+            (previous, state.begin_turn())
         };
         drop(previous);
         ready
@@ -352,10 +430,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert the delivered wake order and count"
-    )]
     fn wakes_are_coalesced_and_deferred_to_the_current_owner() -> Result<(), gnunet_types::Error> {
         let ready = ReadySlots::new(2)?;
         ready.reserve(1)?;
@@ -390,17 +464,13 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert stale waker isolation across slot reuse"
-    )]
     fn retired_wakers_never_schedule_the_successor() -> Result<(), gnunet_types::Error> {
         let ready = ReadySlots::new(1)?;
-        ready.reserve(0)?;
-        let retired = ready.install(0)?;
+        assert_eq!(ready.register(1).err(), Some(gnunet_types::Error::Capacity));
+        let retired = ready.register(0)?;
+        assert_eq!(ready.register(0).err(), Some(gnunet_types::Error::Conflict));
         ready.remove(0);
-        ready.reserve(0)?;
-        drop(ready.install(0)?);
+        drop(ready.register(0)?);
         ready.begin(Waker::noop());
         let (slot, successor) = ready
             .pop_with_waker()

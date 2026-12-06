@@ -10,33 +10,22 @@ use gnunet_service_runtime::{
 use std::{path::PathBuf, time::Duration};
 const LOCAL: &[u8] = b"identity-rust";
 fn n(c: &Configuration, key: &[u8], d: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_number(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_number(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(d))
 }
 fn size(c: &Configuration, key: &[u8], d: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_size(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_size(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(d))
 }
 fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
-    Ok(c.get(b"identity", key)
-        .map(|_| c.get_yesno(b"identity", key))
-        .transpose()?
-        .unwrap_or(false))
+    Ok(c.get_optional_yesno(b"identity", key)?.unwrap_or(false))
 }
 fn duration(c: &Configuration, key: &[u8], d: u64) -> Result<Duration, Failure> {
-    let n = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .unwrap_or(d);
+    let n = c.get_optional_time(LOCAL, key)?.unwrap_or(d);
     if n == 0
         || n == u64::MAX
         || std::time::Instant::now()
@@ -100,7 +89,7 @@ impl Settings {
             || core.snapshot_bytes < 4096
             || core.snapshot_bytes > 64 * 1024 * 1024
             || largest_body > native.snapshot_body_bytes
-            || native.snapshot_body_bytes > 64 * 1024 * 1024
+            || native.snapshot_body_bytes > backend::Limits::MAX_BODY_BYTES
             || core
                 .name_bytes
                 .checked_add(49)

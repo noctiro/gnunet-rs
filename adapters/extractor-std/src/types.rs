@@ -80,10 +80,7 @@ impl Limits {
             || self.value_bytes >= isize::MAX as usize
             || self.name_bytes >= isize::MAX as usize
             || self.output_bytes >= isize::MAX as usize
-            || self
-                .items
-                .checked_mul(std::mem::size_of::<Item>())
-                .is_none_or(|bytes| bytes > self.output_bytes)
+            || self.output_bytes < size_of::<Item>()
         {
             return Err(NativeError::Invalid("extractor resource policy"));
         }

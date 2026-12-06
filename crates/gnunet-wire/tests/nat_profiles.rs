@@ -1,18 +1,26 @@
 //! Native producer ABIs remain explicit; wrong-family bytes are never normalized.
+use core::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use gnunet_wire::official::nat::{Address, Endian, Profile, RawAddress, Request};
 type Result<T = ()> = std::result::Result<T, gnunet_types::Error>;
+
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Wire assertions follow fallible native-profile fixture encoding"
-)]
+fn ipv4_socket_preserves_the_address_and_port_zero() {
+    let ip = [192, 0, 2, 7];
+    let socket = SocketAddr::from((ip, 0));
+    let address = Address::V4 { ip, port: 0 };
+    assert_eq!(Address::from(socket), address);
+    assert_eq!(address.socket_addr(), Some(socket));
+}
+
+#[test]
 fn windows_ipv6_retains_native_fields_and_refuses_unix_producer_profiles() -> Result {
-    let address = Address::V6 {
-        ip: [0x21; 16],
-        port: 2086,
-        flow: 0x1234_5678,
-        scope: 9,
-    };
+    let socket = SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::from_octets([0x21; 16]),
+        2086,
+        0x1234_5678,
+        9,
+    ));
+    let address = Address::from(socket);
     let mut bytes = [0; 28];
     address.encode(Profile::windows(Endian::Little), &mut bytes)?;
     assert_eq!(&bytes[..4], &[23, 0, 8, 38]);
@@ -20,8 +28,10 @@ fn windows_ipv6_retains_native_fields_and_refuses_unix_producer_profiles() -> Re
     assert_eq!(&bytes[8..24], &[0x21; 16]);
     assert_eq!(&bytes[24..], &[9, 0, 0, 0]);
     assert_eq!(
-        RawAddress::decode(&bytes, Profile::windows(Endian::Little))?.address(),
-        address
+        RawAddress::decode(&bytes, Profile::windows(Endian::Little))?
+            .address()
+            .socket_addr(),
+        Some(socket)
     );
     for profile in [
         Profile::linux(Endian::Little),
@@ -33,10 +43,6 @@ fn windows_ipv6_retains_native_fields_and_refuses_unix_producer_profiles() -> Re
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Wire assertions follow fallible native-profile fixture encoding"
-)]
 fn windows_local_address_preserves_every_native_path_byte() -> Result {
     let mut path = [0; 108];
     path[..4].copy_from_slice(b"C:\\s");
@@ -46,18 +52,13 @@ fn windows_local_address_preserves_every_native_path_byte() -> Result {
     address.encode(Profile::windows(Endian::Little), &mut bytes)?;
     assert_eq!(&bytes[..2], &[1, 0]);
     assert_eq!(&bytes[2..], &path);
-    assert_eq!(
-        RawAddress::decode(&bytes, Profile::windows(Endian::Little))?.address(),
-        address
-    );
+    let decoded = RawAddress::decode(&bytes, Profile::windows(Endian::Little))?.address();
+    assert_eq!(decoded, address);
+    assert_eq!(decoded.socket_addr(), None);
     Ok(())
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "check both C native length layouts and opaque address bytes"
-)]
 fn global_hint_preserves_ipv6_text_and_checks_the_native_length() -> Result {
     let address: &[u8; 21] = b"2001:db8:1010:2020::7";
     let [high, low] = 21u16.to_be_bytes();

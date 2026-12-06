@@ -54,13 +54,9 @@ Outbound routes retain the original compartment, since WinDivert ignores their
 interface indices. Wintun shares the same native identity observation primitive,
 while retaining its separate adapter ownership and permanent retirement gate.
 
-`Session::refresh_routes` prepares and validates a complete snapshot before
-publishing it under the shared observation lock. Old allocations are released
-outside that lock. The DNS source refreshes once per second and expedites a scan
-after a route refusal, with at least 100 ms between attempts. Refresh does not
-replace the filter, upstream socket reservations or original overlapped loans.
-Refresh failures have their own diagnostic event and counter; they do not count
-as packet refusals or clear the last complete observation.
+`Session::refresh_routes` validates a complete snapshot before publishing it.
+Refresh leaves the filter and its pending I/O in place. The caller schedules
+refreshes and handles any refusal.
 
 Injection through another session is refused even if Windows reused a numeric
 handle. The caller supplies a complete packet with valid checksums. A successful
@@ -69,11 +65,8 @@ injection receipt requires the complete original byte length. An
 short or failed injections are never continued as a suffix or replayed.
 
 The provider's NETWORK metadata contains indices and a timestamp, without an
-interface LUID/GUID or packet compartment ID. Identity observation does not lock
-the kernel interface or prove uninterrupted identity between snapshots. Driver
-classification and observation races, transient replacements, final-check to
-injection changes, subinterface replacement and non-default compartment behavior
-remain native qualification work.
+interface LUID/GUID or packet compartment ID. Observing identity cannot lock the
+interface against replacement between capture, revalidation and injection.
 
 ## Shutdown and uncertain exposure
 
@@ -97,31 +90,10 @@ result or injection exposure. Recovering a still-pending operation's result afte
 original handle close remains separate work. No API turns that uncertainty into
 an unsent-packet claim.
 
-The DNS host isolates a refused original route to its own query. Its prestarted
-worker requests cancellation on the original injection. Packet admission and
-route refresh pause while that call is pending. The observation deadline is
-five seconds after the earlier of the cancellation request and the original
-hard deadline. Expiry closes the source. Completion is observed before
-canonical-clock work. A whole injection observed after expiry is recorded as
-accepted late. An error retains the original cause and uncertain exposure.
-
-At shutdown the DNS host transfers the original session, upstream socket
-reservations and pending requests to its prestarted worker. The worker runs
-native shutdown, cancellation and close off the reactor. The host uses one
-five-second observation window for native call results and completions. Expiry
-records unconfirmed shutdown, close or I/O separately. The worker retains its
-original owners through a delayed close. After detaching a request observer,
-the native wait retains its loans until the event signals completion.
-
-The DNS integration holds exclusive original upstream-port reservations until
-the filter is closed. An unconfirmed filter close quarantines that finite port
-lease until process exit, including failure during post-open setup. No retry or
-replacement filter is started by that owner. See the [DNS host](../dns-service-std/README.md)
-and [service configuration](../../apps/gnunet-service-dns/README.md).
+The [DNS host](../dns-service-std/README.md#windows-automatic-capture) owns query
+retirement deadlines, native shutdown off the reactor and upstream-port leases.
 
 ## Reference interfaces
 
 The boundary follows the official [WinDivert header](https://github.com/basil00/WinDivert/blob/master/include/windivert.h)
 and [WinDivert API documentation](https://reqrypt.org/windivert-doc.html).
-Native driver execution and platform qualification remain tracked in
-[implementation status](../../IMPLEMENTATION_STATUS.md).

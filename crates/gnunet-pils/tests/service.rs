@@ -1,9 +1,5 @@
 //! Actual identity, profile, cryptographic-response and atomicity regressions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible protocol and real resource regressions assert independent expected outcomes"
-)]
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_hello::{HelloBuilder, Limits};
 use gnunet_pils::{Action, HELLO_LIFETIME, MasterKey, Profile, Service};
 use gnunet_session_crypto::exchange::{EcdhePublic, EcdheSecret, kem_encapsulate};
@@ -162,6 +158,44 @@ fn deterministic_rotation_is_reversible_and_unchanged_feed_is_atomic() -> Result
     assert_eq!(service.identity().public_key(), original);
     Ok(())
 }
+
+#[test]
+fn renewal_preserves_address_set_and_key_without_scratch() -> Result<(), Error> {
+    let addresses: &[&[u8]] = &[b"tcp://127.0.0.1:1234", b"udp://127.0.0.1:4321"];
+    let mut feed_bytes = [0; 2400];
+    let len = feed(addresses, &mut feed_bytes)?;
+    for profile in [Profile::Reference029, Profile::ReferenceDeterministic] {
+        let mut service = service::<4096>(profile)?;
+        let now = 200;
+        let mut scratch = [0; 2048];
+        service.receive(&feed_bytes[..len], &mut [], now, &mut [])?;
+        let previous = service.announcement().to_vec();
+        let original = service.verify_update(&previous, &mut scratch, now)?;
+        let peer = original.peer();
+        let addresses = original.address_bytes().to_vec();
+        let hash = service.address_hash();
+        let due = service.renewal_at();
+        assert_eq!(due.as_micros(), now + HELLO_LIFETIME / 2);
+        assert!(!service.renew_if_due(AbsoluteTime::from_micros(due.as_micros() - 1))?);
+        assert_eq!(service.announcement(), previous);
+        assert_eq!(service.renewal_at(), due);
+
+        let late = now + HELLO_LIFETIME + 1;
+        assert_eq!(
+            service.verify_update(&previous, &mut scratch, late),
+            Err(Error::Timeout)
+        );
+        assert!(service.renew_if_due(AbsoluteTime::from_micros(late))?);
+        let renewed = service.verify_update(service.announcement(), &mut scratch, late)?;
+        assert_eq!(renewed.peer(), peer);
+        assert_eq!(renewed.address_bytes(), addresses);
+        assert_eq!(service.address_hash(), hash);
+        assert_eq!(renewed.expiration().as_micros(), late + HELLO_LIFETIME);
+        assert_eq!(service.renewal_at().as_micros(), late + HELLO_LIFETIME / 2);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "alloc")]
 #[test]
 fn heap_announcements_match_inline_wire_and_capacity_semantics() -> Result<(), Error> {

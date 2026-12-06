@@ -1,8 +1,4 @@
 //! Deterministic source MQ/scheduler continuations for the shared host adapter.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure boundary tests assert exact original request/timer state"
-)]
 use gnunet_client::{
     resolver::{Family, FamilyProfile, Reply, encode_response},
     resolver_handle::{Completion, Event, ResolverHandle},

@@ -2,7 +2,16 @@
 use super::{Address, address, helper};
 use crate::core::Query;
 use gnunet_types::Error;
-use gnunet_vpn::packet::{Packet, UDP};
+use gnunet_wire::ip::{Packet, UDP, UDP_HEADER_LEN};
+
+pub(crate) const DNS_PORT: u16 = 53;
+
+#[cfg(any(dns_raw_sources, all(test, dns_packet_sources)))]
+pub(crate) fn is_non_dns_udp(packet: Packet<'_>) -> bool {
+    packet.protocol() == UDP
+        && (packet.segment().len() < UDP_HEADER_LEN + Query::MIN_BYTES
+            || packet.ports().is_ok_and(|(_, port)| port != DNS_PORT))
+}
 
 /// Original query endpoints retained outside the DNS engine for reply framing.
 /// A tuple alone cannot select a native socket, interface or original request.
@@ -22,6 +31,7 @@ impl ReplyTuple {
             .any(|ip| address::scope(address::numeric(ip)) != address::Scope::Unscoped)
     }
     /// An original interface can supply link scope, but never a legacy site zone.
+    #[cfg(any(dns_raw_sources, all(test, dns_packet_sources)))]
     pub(crate) fn raw_scope_supported(self, interface_scope: bool) -> bool {
         [self.source, self.destination].into_iter().all(|ip| {
             match address::scope(address::numeric(ip)) {
@@ -56,7 +66,7 @@ pub(crate) fn decode_parsed_query(packet: Packet<'_>) -> Result<(Query<'_>, Repl
         return Err(Error::Unsupported);
     }
     let (source_port, destination_port) = packet.ports()?;
-    if destination_port != 53 {
+    if destination_port != DNS_PORT {
         return Err(Error::Unsupported);
     }
     // A raw reply reverses these endpoints. Group delivery and wildcard/broadcast
@@ -67,7 +77,12 @@ pub(crate) fn decode_parsed_query(packet: Packet<'_>) -> Result<(Query<'_>, Repl
     {
         return Err(Error::Unsupported);
     }
-    let query = Query::decode(packet.segment().get(8..).ok_or(Error::Truncated)?)?;
+    let query = Query::decode(
+        packet
+            .segment()
+            .get(UDP_HEADER_LEN..)
+            .ok_or(Error::Truncated)?,
+    )?;
     Ok((
         query,
         ReplyTuple {

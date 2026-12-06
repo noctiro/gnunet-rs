@@ -1,16 +1,20 @@
 //! Explicit persistent search tasks over original authenticated observations.
 //! Reopening loads history; running revalidates it through the same Session.
+mod association;
 mod codec;
 mod model;
 mod runner;
+mod selection;
 use super::{Options, QueryId, QueryInfo, ResultId, ResultRecord, Step};
 use crate::{
     durable::store::{self, Store},
     ipc,
 };
+pub use association::{AssociationError, DownloadLink, DownloadPlan, Downloads};
 use gnunet_fs::Uri;
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 pub use model::{Counts, Manifest, ModelError, Phase};
+pub use selection::{DownloadKey, DownloadOffer, DownloadSelection};
 use std::{fmt, path::Path};
 
 /// Explicit raw-observation and physical journal bounds.
@@ -86,6 +90,8 @@ pub enum Event<'a> {
         query: Option<QueryInfo<'a>>,
         /// Actual followed namespace update query, when present.
         continuation: Option<QueryInfo<'a>>,
+        /// Verified selection for a durable download, if the result is CHK or LOC.
+        download: Option<DownloadOffer<'a>>,
     },
     /// Actual native or high-level live Session step.
     Live {
@@ -97,7 +103,19 @@ pub enum Event<'a> {
         query: Option<QueryInfo<'a>>,
         /// Actual followed update, when present.
         continuation: Option<QueryInfo<'a>>,
+        /// Verified selection after the original observation is durable and accepted.
+        download: Option<DownloadOffer<'a>>,
     },
+}
+impl<'a> Event<'a> {
+    /// Borrow the verified downloadable result, when this event exposes one.
+    #[must_use]
+    pub fn download_offer(&self) -> Option<&DownloadOffer<'a>> {
+        match self {
+            Self::Restored { download, .. } | Self::Live { download, .. } => download.as_ref(),
+            Self::Tick => None,
+        }
+    }
 }
 /// One actual terminal query error. Other queries may continue independently.
 #[derive(Debug)]
@@ -251,11 +269,12 @@ pub struct Task {
     active: bool,
 }
 impl Task {
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(crate) fn directory_identity(&self) -> std::io::Result<crate::FileIdentity> {
         crate::FileIdentity::of(self.store.directory())
     }
     /// Persist immutable KSK/SKS inputs. No search query or runtime is started.
+    /// Managed searches accept 1–64 queries and require a nonzero result limit.
     pub fn create(
         path: impl AsRef<Path>,
         query: Uri<'_>,
@@ -264,24 +283,9 @@ impl Task {
     ) -> Result<Self, Box<Failure>> {
         let result = (|| -> Result<Self, Cause> {
             options.deadline = AbsoluteTime::from_micros(0);
-            let length = query.encoded_len()?;
-            if length > codec::MAX_URI_BYTES {
-                return Err(ModelError::Limit.into());
-            }
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(length)
-                .map_err(|_| ProtocolError::Capacity)?;
-            bytes.resize(length, 0);
-            query.encode(&mut bytes)?;
-            let manifest = Manifest {
-                query_uri: bytes,
-                options,
-                max_observations: limits.max_observations,
-            };
-            manifest.validate()?;
-            let mut store = Store::create(path, limits.storage)?;
+            let manifest = Manifest::new(query, options, limits.max_observations)?;
             let (kind, body) = codec::encode_event(&model::Event::Manifest(manifest))?;
+            let mut store = Store::create(path, limits.storage)?;
             store.append(kind, &body)?;
             let state = model::State::load(&mut store)?;
             Ok(Self {
@@ -298,7 +302,7 @@ impl Task {
     }
     /// Open only the catalog's original directory before journal recovery can
     /// touch any replacement. The original typed history is then loaded normally.
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(crate) fn open_registered(
         path: impl AsRef<Path>,
         limits: store::Limits,
@@ -403,6 +407,14 @@ impl Task {
             deadline_observation: None,
         })
     }
+    /// Access the association journal between runs. A result key is available
+    /// only from an authenticated offer emitted by this search.
+    pub fn downloads(&mut self) -> Downloads<'_> {
+        Downloads {
+            store: &mut self.store,
+            state: &mut self.state,
+        }
+    }
     fn fail(&self, cause: Cause) -> Box<Failure> {
         Box::new(Failure {
             cause: Some(cause),
@@ -421,9 +433,24 @@ impl Task {
         &mut self,
         source: ipc::EndpointSource,
         deadline: AbsoluteTime,
-        control: impl FnMut(Progress, Event<'_>) -> Control,
+        mut control: impl FnMut(Progress, Event<'_>) -> Control,
     ) -> Result<Outcome, Box<Failure>> {
-        if self.active || matches!(self.state.phase, Phase::Cancelled | Phase::CancelRequested) {
+        self.run_with_downloads(source, deadline, |progress, event, _| {
+            control(progress, event)
+        })
+        .await
+    }
+
+    /// Run the search and lend its association journal at each checkpoint.
+    /// Callers can open or prepare an associated download without ending the
+    /// run. Start the returned task separately with fresh runtime authority.
+    pub async fn run_with_downloads(
+        &mut self,
+        source: ipc::EndpointSource,
+        deadline: AbsoluteTime,
+        control: impl FnMut(Progress, Event<'_>, &mut Downloads<'_>) -> Control,
+    ) -> Result<Outcome, Box<Failure>> {
+        if self.active || self.state.phase.detaches_downloads() {
             return Err(self.fail(Cause::State("search cancellation cannot resume fresh work")));
         }
         if deadline.as_micros() == u64::MAX {
@@ -465,17 +492,22 @@ fn append(
     state: &mut model::State,
     event: model::Event<'_>,
 ) -> Result<(), Cause> {
-    if state.applied() != store.record_count() as u64 {
+    let index = store.record_count();
+    if u64::try_from(index).ok() != Some(state.applied()) {
         return Err(Cause::State("unapplied original search task prefix"));
     }
     state.prepare(&event)?;
-    let (kind, bytes) = codec::encode_event(&event)?;
-    let sequence = store.append(kind, &bytes)?;
-    let index = store
-        .record_count()
-        .checked_sub(1)
-        .ok_or(Cause::State("missing original appended record"))?;
-    state.apply(sequence, index, kind, &bytes)?;
+    let sequence = match &event {
+        model::Event::Observation(observation) => {
+            let body = codec::observation_parts(*observation)?;
+            store.append_parts(body.kind(), &body.parts())?
+        }
+        _ => {
+            let (kind, bytes) = codec::encode_event(&event)?;
+            store.append(kind, &bytes)?
+        }
+    };
+    state.apply_prepared(sequence, index, event)?;
     Ok(())
 }
 fn historical_progress(store: &Store, state: &model::State) -> Progress {

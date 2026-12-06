@@ -1,9 +1,5 @@
 //! Actual bidirectional Unix order for a retained old request after peer reconnect.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The witness asserts original permit authority and exact physical ordering."
-)]
 use gnunet_client::core::{
     ClassOrder, ConnectionEpoch, CoreClient, Event, Instance, PeerClass, PeerId, Request, Response,
     SendOutcome,

@@ -32,7 +32,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             .position(Option::is_none)
             .ok_or(Fault::Capacity)?;
         let serial = self.next_client.checked_add(1).ok_or(Fault::Overflow)?;
-        let io = Framed::new(connection, self.limits.framing())?;
+        let io = self.app_framing.connect(connection)?;
         let mut rooms = Vec::new();
         rooms
             .try_reserve_exact(self.limits.client_rooms)
@@ -432,22 +432,19 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                         let bytes = send.encoded().expose();
                         let key = self.core.room_key(room)?;
                         let archive = self.history.as_ref().and_then(|history| history.room(key));
-                        let layout = self
-                            .layouts
-                            .application(&self.core, source, bytes, archive)?;
-                        let send = send.decode(layout)?;
+                        let send =
+                            self.layouts
+                                .application(&self.core, source, send, archive.as_ref())?;
                         let kind = send.kind();
                         if kind == Kind::GROUP && !self.limits.group_keys {
                             return Ok(true);
                         }
-                        let parsed = send.for_carrier(core::carrier::MAX_FRAME_BYTES)?;
+                        if !self.app_framing.fits_delivery(bytes.len()) {
+                            return Err(Fault::TooLarge.into());
+                        }
                         let until = app.input_until.ok_or(Fault::Conflict)?;
-                        let hash = core::crypto::signature::message_hash(parsed);
-                        let archived = archive
-                            .map(|view| view.detached_layout(&hash))
-                            .transpose()?
-                            .flatten()
-                            .is_some();
+                        let hash = *send.hash();
+                        let archived = send.is_archived();
                         let pending = if archived
                             || self.core.service_attribution(room, &hash, archive).is_ok()
                         {
@@ -461,19 +458,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                                 },
                             )?
                         };
-                        let meta = ReceiveMeta {
-                            epoch: self.core.service_state(room)?.epoch,
-                            flags: 0,
-                            requested: false,
-                            sender_hash: None,
-                            context: None,
-                        };
-                        match archive {
-                            Some(archive) => self.core.receive_borrowed_with_history(
-                                source, meta, layout, bytes, archive,
-                            )?,
-                            None => self.core.receive_borrowed(source, meta, layout, bytes)?,
-                        };
+                        self.core.receive_client_send(send)?;
                         if let Some(original) = self.core.retained_id(room, &hash)? {
                             if let Some(pending) = pending {
                                 pending.commit(original);
@@ -792,7 +777,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gnunet_service_runtime::{clock::SystemClock, connection::Connection};
+    use gnunet_service_runtime::clock::SystemClock;
     use tokio::io::AsyncWriteExt;
 
     // Public member IDs only. No key, signature or authenticated peer fixture.
@@ -806,10 +791,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual host entry/lease/hosting transitions assert the official private-feed contract with fallible setup"
-    )]
     fn private_feed_entry_preserves_membership_without_hosting()
     -> Result<(), Box<dyn std::error::Error>> {
         tokio::runtime::Builder::new_current_thread()
@@ -837,10 +818,12 @@ mod tests {
                 };
                 let mut server = Server::<_, 1>::new(
                     &mut core_instance,
-                    &mut cadet_instance,
+                    crate::server::CadetStorage::new(
+                        &mut cadet_instance,
+                        &mut ports,
+                        &mut channels,
+                    ),
                     &mut pils_instance,
-                    &mut ports,
-                    &mut channels,
                     core::Limits::default(),
                     limits,
                     Ports {
@@ -902,7 +885,7 @@ mod tests {
                             domain: server.domain.clone(),
                             serial: row as u64 + 1,
                         },
-                        io: Framed::new(Connection::from_tcp(stream), limits.framing())?,
+                        io: server.app_framing.connect(Connection::from_tcp(stream))?,
                         has_request: false,
                         public: None,
                         rooms: Vec::new(),

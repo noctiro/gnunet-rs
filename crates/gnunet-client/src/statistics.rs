@@ -1,191 +1,12 @@
-//! Official STATISTICS IPC, GNUnet v0.29.1.
+//! Client sessions for official STATISTICS GET and WATCH operations.
 //!
-//! Sources: `src/service/statistics/statistics.h`, `statistics_api.c`, and
-//! `gnunet-service-statistics.c:321-455`. Names are two NUL-terminated byte
-//! strings. GET has no request ID, so one connection has one outstanding GET.
+//! GET has no request ID, so one connection has one outstanding GET.
+
 use gnunet_types::Error;
-use gnunet_wire::official::{Frame, HEADER_LEN, MessageHeader, MessageType, message_type};
-
-/// Persistence flag in VALUE's UID; different from SET's persistence flag.
-pub const PERSIST_BIT: u32 = 1 << 31;
-/// SET changes the value by a signed delta when this bit is present.
-pub const SET_RELATIVE: u32 = 1;
-/// SET requests persistence when this bit is present.
-pub const SET_PERSISTENT: u32 = 2;
-
-/// A GET or WATCH selector. Empty subsystem/name means a wildcard for GET.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Selector<'a> {
-    /// Original subsystem bytes, without a terminator.
-    pub subsystem: &'a [u8],
-    /// Original statistic name bytes, without a terminator.
-    pub name: &'a [u8],
-}
-impl Selector<'_> {
-    fn payload_len(self) -> Result<usize, Error> {
-        if self.subsystem.contains(&0) || self.name.contains(&0) {
-            return Err(Error::InvalidInput);
-        }
-        self.subsystem
-            .len()
-            .checked_add(self.name.len())
-            .and_then(|n| n.checked_add(2))
-            .ok_or(Error::Overflow)
-    }
-    fn encode_as(self, kind: MessageType, output: &mut [u8]) -> Result<usize, Error> {
-        let header = MessageHeader::new(kind, self.payload_len()?)?;
-        if output.len() < header.size() {
-            return Err(Error::Capacity);
-        }
-        header.encode(output)?;
-        write_names(self, &mut output[4..header.size()]);
-        Ok(header.size())
-    }
-    /// Encode an official GET, preserving the destination on rejected input.
-    pub fn encode_get(self, output: &mut [u8]) -> Result<usize, Error> {
-        self.encode_as(message_type::STATISTICS_GET, output)
-    }
-    /// Encode an official WATCH request; watch IDs follow connection request order.
-    pub fn encode_watch(self, output: &mut [u8]) -> Result<usize, Error> {
-        self.encode_as(message_type::STATISTICS_WATCH, output)
-    }
-}
-fn write_names(selector: Selector<'_>, output: &mut [u8]) {
-    let first = selector.subsystem.len();
-    output[..first].copy_from_slice(selector.subsystem);
-    output[first] = 0;
-    output[first + 1..first + 1 + selector.name.len()].copy_from_slice(selector.name);
-    output[first + 1 + selector.name.len()] = 0;
-}
-fn read_names(bytes: &[u8]) -> Result<Selector<'_>, Error> {
-    let first = bytes
-        .iter()
-        .position(|b| *b == 0)
-        .ok_or(Error::InvalidInput)?;
-    let rest = bytes.get(first + 1..).ok_or(Error::Truncated)?;
-    let second = rest
-        .iter()
-        .position(|b| *b == 0)
-        .ok_or(Error::InvalidInput)?;
-    if second + 1 != rest.len() {
-        return Err(Error::InvalidInput);
-    }
-    Ok(Selector {
-        subsystem: &bytes[..first],
-        name: &rest[..second],
-    })
-}
-
-/// One official VALUE response, borrowing its two names.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Statistic<'a> {
-    /// UID including its persistence bit, as sent by the service.
-    pub raw_uid: u32,
-    /// Unsigned stored value. Relative SET deltas use two's-complement encoding.
-    pub value: u64,
-    /// Subsystem/name owned by the input frame.
-    pub selector: Selector<'a>,
-}
-impl Statistic<'_> {
-    /// Stable connection-local UID without the persistence marker.
-    #[must_use]
-    pub const fn uid(self) -> u32 {
-        self.raw_uid & !PERSIST_BIT
-    }
-    /// Whether this value is marked persistent.
-    #[must_use]
-    pub const fn persistent(self) -> bool {
-        self.raw_uid & PERSIST_BIT != 0
-    }
-}
-
-/// A GET response; END is the only successful completion indication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Response<'a> {
-    /// One selected statistic.
-    Value(Statistic<'a>),
-    /// Exact, header-only STATISTICS_END.
-    End,
-}
-impl<'a> Response<'a> {
-    /// Decode one complete frame, rejecting invalid strings, trailing bytes and foreign types.
-    pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
-        let frame = Frame::decode(bytes)?;
-        let body = frame.payload();
-        match frame.header().message_type() {
-            message_type::STATISTICS_END if body.is_empty() => Ok(Self::End),
-            message_type::STATISTICS_VALUE => {
-                let fixed = body.get(..12).ok_or(Error::Truncated)?;
-                Ok(Self::Value(Statistic {
-                    raw_uid: u32::from_be_bytes(
-                        fixed[..4].try_into().map_err(|_| Error::Truncated)?,
-                    ),
-                    value: u64::from_be_bytes(fixed[4..].try_into().map_err(|_| Error::Truncated)?),
-                    selector: read_names(&body[12..])?,
-                }))
-            }
-            message_type::STATISTICS_END => Err(Error::InvalidInput),
-            _ => Err(Error::Unsupported),
-        }
-    }
-}
-
-/// Official SET message. Unknown flag bits are preserved as upstream does.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Set<'a> {
-    /// Statistic to change; SET does not use GET wildcard semantics.
-    pub selector: Selector<'a>,
-    /// SET_RELATIVE and/or SET_PERSISTENT.
-    pub flags: u32,
-    /// Absolute value or the two's-complement bit pattern of a signed delta.
-    pub value: u64,
-}
-impl Set<'_> {
-    /// Size of the header, flags and value before the two terminated names.
-    pub const FIXED_SIZE: usize = HEADER_LEN + 4 + 8;
-
-    fn header(self) -> Result<MessageHeader, Error> {
-        let body_len = self
-            .selector
-            .payload_len()?
-            .checked_add(Self::FIXED_SIZE - HEADER_LEN)
-            .ok_or(Error::Overflow)?;
-        MessageHeader::new(message_type::STATISTICS_SET, body_len)
-    }
-
-    /// Validate the names and return the complete SET size without encoding it.
-    pub fn encoded_len(self) -> Result<usize, Error> {
-        Ok(self.header()?.size())
-    }
-
-    /// Encode the exact upstream SET layout, with preflight capacity validation.
-    pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
-        let header = self.header()?;
-        if output.len() < header.size() {
-            return Err(Error::Capacity);
-        }
-        header.encode(output)?;
-        output[4..8].copy_from_slice(&self.flags.to_be_bytes());
-        output[8..16].copy_from_slice(&self.value.to_be_bytes());
-        write_names(self.selector, &mut output[Self::FIXED_SIZE..header.size()]);
-        Ok(header.size())
-    }
-}
-
-/// Encode the official disconnect/flush request. Its confirmation is a separate frame.
-pub fn encode_disconnect(output: &mut [u8]) -> Result<usize, Error> {
-    Frame::new(message_type::STATISTICS_DISCONNECT, &[])?.encode(output)
-}
-/// Validate the exact, header-only official disconnect confirmation.
-pub fn confirm_disconnect(input: &[u8]) -> Result<(), Error> {
-    let frame = Frame::decode(input)?;
-    if frame.header().message_type() != message_type::STATISTICS_DISCONNECT_CONFIRM
-        || !frame.payload().is_empty()
-    {
-        return Err(Error::InvalidInput);
-    }
-    Ok(())
-}
+pub use gnunet_wire::official::statistics::{
+    PERSIST_BIT, Response, SET_PERSISTENT, SET_RELATIVE, Selector, Set, Statistic, WatchValue,
+    confirm_disconnect, encode_disconnect,
+};
 
 /// Connection-local WATCH token with a borrowed owner brand. Its numeric wire
 /// WID is diagnostic data and cannot authorize operations on another session.
@@ -200,49 +21,6 @@ impl WatchId<'_> {
 }
 /// Stable caller storage shared by the short and long-lived STATISTICS owners.
 pub use crate::statistics_owner::Instance;
-
-/// Exact official WATCH_VALUE fields; no names or terminators follow this frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WatchValue {
-    /// Raw server flags, including unknown future bits.
-    pub flags: u32,
-    /// Watch request number in this connection.
-    pub wid: u32,
-    /// Reserved upstream field. Normally zero; preserved on decode as the C
-    /// client only diagnoses, rather than rejects, a nonzero value.
-    pub reserved: u32,
-    /// Current absolute unsigned statistic value.
-    pub value: u64,
-}
-impl WatchValue {
-    /// Decode exactly the 24-byte WATCH_VALUE frame. This does not establish
-    /// that its WID belongs to this client; [`WatchSession::receive`] does that.
-    pub fn decode(input: &[u8]) -> Result<Self, Error> {
-        let frame = Frame::decode(input)?;
-        if frame.header().message_type() != message_type::STATISTICS_WATCH_VALUE {
-            return Err(Error::Unsupported);
-        }
-        let body = frame.payload();
-        if body.len() != 20 {
-            return Err(Error::InvalidInput);
-        }
-        Ok(Self {
-            flags: u32::from_be_bytes(body[..4].try_into().map_err(|_| Error::Truncated)?),
-            wid: u32::from_be_bytes(body[4..8].try_into().map_err(|_| Error::Truncated)?),
-            reserved: u32::from_be_bytes(body[8..12].try_into().map_err(|_| Error::Truncated)?),
-            value: u64::from_be_bytes(body[12..].try_into().map_err(|_| Error::Truncated)?),
-        })
-    }
-    /// Persistence according to the pinned service's `notify_change`: bit 2.
-    ///
-    /// The v0.29.1 C client checks VALUE's high UID bit here instead, a source
-    /// discrepancy. This method follows the bytes actually emitted by the
-    /// official service, retaining raw flags for callers needing either view.
-    #[must_use]
-    pub const fn persistent(self) -> bool {
-        self.flags & SET_PERSISTENT != 0
-    }
-}
 
 /// A WATCH notification bound to the original selector and connection WID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -416,10 +194,6 @@ impl GetSession {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible tests assert independent official bytes and original operation boundaries"
-    )]
     use super::*;
     #[test]
     fn independent_get_and_value_bytes() -> Result<(), Error> {

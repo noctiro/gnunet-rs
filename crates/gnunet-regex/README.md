@@ -31,7 +31,8 @@ fn compile_example() -> Result<(), BuildError> {
 
 The `alloc` feature adds `Automaton::compile` for owned, heap-backed results.
 Both interfaces use the same compiler and expose the same borrowed record
-format.
+format. `Automaton::retained_bytes` reports the capacity of its packed records,
+edges, and text so a service can charge the allocation without re-encoding it.
 
 ## Byte language
 

@@ -44,15 +44,22 @@ commit can publish its after-image and response. Known abort and unknown
 outcome remain distinct; unknown outcome permanently stops that core source. `single_tx` applies to one complete Store frame. Non-atomic validation errors can
 commit a valid prefix; atomic validation failures publish nothing.
 
+The allocated core retains private withdrawal deadlines separately from
+record sets. Once the supplied time passes both the deadline and any retained
+tombstone's expiry, the core can stage bounded removal for a row with no
+records or hint to preserve. A committed removal releases row capacity and
+advances the monitor revision without emitting a record.
+
 Iterators and monitors retain original source/cursor/write identities. NEXT
 supplies credit, SYNC consumes none, and queued/written/remote processing are
 separate facts. A stopped stream retains already queued debt until whole
 write completion or physical source loss.
 
-The wire codecs live in `gnunet-wire::official::namestore`; native clients live in
-`gnunet-namestore-client-host`. This core does not itself persist records or start
-a service. Native durable service source is supplied by `gnunet-namestore-host`; current
-official C interoperability qualification remains open. Pure models use published mock bytes only.
+Enable `gnunet-wire/namestore` to use the `gnunet_wire::official::namestore`
+codecs. Native clients live in `gnunet-namestore-client-host`. The core does
+not persist records or start a service. The `gnunet-namestore-host` adapter owns
+native service and storage integration; official C interoperability qualification
+remains open.
 
 Allocated snapshots keep durable rows in serial order and index both labels
 and serial positions by zone. An incoming private key is compared against one

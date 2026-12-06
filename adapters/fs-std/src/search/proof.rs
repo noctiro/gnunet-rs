@@ -191,6 +191,20 @@ impl NamespaceProof {
         limits: Limits,
         block: ublock::Limits,
     ) -> Result<(), Error> {
+        self.verify_with_metadata(original, selected, location, limits, block, |_| ())
+    }
+
+    // The final metadata is borrowed only after replay of the complete
+    // authenticated lineage and comparison with the original selected URI.
+    pub(crate) fn verify_with_metadata<T>(
+        &self,
+        original: Namespace<'_>,
+        selected: Content,
+        location: Option<Location>,
+        limits: Limits,
+        block: ublock::Limits,
+        project: impl FnOnce(Option<md::Metadata<'_>>) -> T,
+    ) -> Result<T, Error> {
         if self.namespace != *original.key().as_bytes()
             || self
                 .steps
@@ -254,17 +268,15 @@ impl NamespaceProof {
                         if actual == expected && actual.content() == selected => {}
                     _ => return Err(ProtocolError::Authentication.into()),
                 }
+                return Ok(project(record.metadata()));
             }
         }
-        Ok(())
+        Err(ProtocolError::Authentication.into())
     }
-    pub(super) fn from_session<'id, F, const KNOWN: usize>(
-        session: &mut super::Session<'id, F, KNOWN>,
+    pub(super) fn from_session<const KNOWN: usize>(
+        session: &mut super::Session<'_, KNOWN>,
         chosen: ResultId,
-    ) -> Result<(Self, Content, Option<Location>), Error>
-    where
-        F: FnMut() -> Result<crate::ipc::EndpointSource, crate::ipc::Error>,
-    {
+    ) -> Result<(Self, Content, Option<Location>), Error> {
         if !session.owns_result(chosen) {
             return Err(ProtocolError::Stale.into());
         }

@@ -1,10 +1,12 @@
 //! Actual bounded HTTP/3 application IO on the original established Quinn
 //! connection. No background task, self-borrowing future, protocol retry or
 //! authenticated peer constructor is hidden in this owner.
-use crate::raw::{SendId, Step};
+use crate::{SendId, application::Step, ipc::SendBody};
 use bytes::Bytes;
+use gnunet_resources::PackedSlot;
 use gnunet_transport_quic::{Instance, Role, Stream, h3 as profile};
 use gnunet_types::{Error as Protocol, MonoInstant};
+use gnunet_wire::official::OwnedFrame;
 use std::{
     cell::Cell,
     fmt,
@@ -15,7 +17,6 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroizing;
 
 mod deadline;
 mod headers;
@@ -45,22 +46,8 @@ type CloseTask = Pin<Box<dyn Future<Output = quinn::ConnectionError> + 'static>>
 // Keep our original immutable payload allocation erased even when h3/Quinn
 // retain Bytes slices/clones after a local future completes or is cancelled.
 // This does not make claims about independent copies in the mature backend.
-struct Erased(Zeroizing<Vec<u8>>);
-impl AsRef<[u8]> for Erased {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_slice()
-    }
-}
-fn owned_bytes(bytes: Vec<u8>) -> Bytes {
-    Bytes::from_owner(Erased(Zeroizing::new(bytes)))
-}
 fn copy_body(bytes: &[u8]) -> Result<Bytes, Failure> {
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(bytes.len())
-        .map_err(|_| Protocol::Capacity)?;
-    owned.extend_from_slice(bytes);
-    Ok(owned_bytes(owned))
+    Ok(Bytes::from_owner(OwnedFrame::copy_from(bytes)?))
 }
 
 /// Actual original HTTP/QUIC/protocol refusal, without body/key diagnostics.
@@ -286,7 +273,7 @@ pub(crate) struct Link<'id, 'slots, 'buf> {
     options: Options,
     mode: Option<Mode>,
     requests: Requests<Row<'id>>,
-    cursor: usize,
+    request_cursor: usize,
     alarm: Pin<Box<Sleep>>,
     tx: Option<Sending>,
     identity: Rc<Acceptance>,
@@ -402,7 +389,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
             options,
             mode: Some(mode),
             requests,
-            cursor: 0,
+            request_cursor: 0,
             alarm,
             tx: None,
             identity,
@@ -482,7 +469,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
     pub(crate) fn queue(
         &mut self,
         id: SendId,
-        bytes: Zeroizing<Vec<u8>>,
+        bytes: SendBody,
         hard: Instant,
         now: MonoInstant,
     ) -> Result<(), Failure> {
@@ -495,7 +482,6 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         if self.tx.is_some() {
             return Err(Protocol::Capacity.into());
         }
-        gnunet_wire::official::Frame::decode(&bytes)?;
         if bytes.len() > profile::ADVERTISED_MTU
             || bytes.len() > self.options.profile.limits.max_body
         {
@@ -515,10 +501,9 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         } else {
             None
         };
-        // Move the MQ admission allocation into immutable backend storage;
-        // retained h3/Quinn clones share its final zeroizing owner.
+        // H3 owns the admitted body while it writes into Quinn's send window.
         let total = bytes.len();
-        let owned = Bytes::from_owner(Erased(bytes));
+        let owned = bytes.into_bytes();
         let marks = Rc::new(Acceptance::default());
         if let Some((mut sender, request)) = outbound {
             self.requests.reserve()?.insert(Row {
@@ -587,7 +572,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         }
         let session = self.profile.as_ref().ok_or(Protocol::Closed)?;
         session.check_live(now)?;
-        for row in self.requests.values() {
+        for row in self.requests.ordered_values() {
             if matches!(row.receive, Receive::Ready)
                 && let Some(token) = row.token
             {
@@ -742,23 +727,22 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         }
         let advanced = match self.poll_mode(cx, now)? {
             ModeStep::Waiting => false,
-            ModeStep::Built => return Ok(Step::StreamsReady),
+            ModeStep::Built => return Ok(Step::LinkReady),
             ModeStep::Advanced => true,
         };
         let scheduled = self.start_client(now)? || self.start_server_response(now)?;
         let mut frame = false;
-        let extent = self.requests.extent();
-        for _ in 0..extent {
-            let index = self.cursor % extent;
-            self.cursor = self.cursor.wrapping_add(1);
-            if self.requests.get(index).is_some()
-                && let Some(step) = self.poll_row(index, cx, now)?
-            {
+        let mut round = self.requests.round_from(self.request_cursor);
+        while let Some(slot) = self.requests.next_in(&mut round) {
+            if let Some(step) = self.poll_row(slot, cx, now)? {
                 // A body held for TRANSPORT does not prevent other HTTP
                 // streams from registering readiness on this connection.
                 if matches!(step, Step::Frame) {
                     frame = true;
                 } else {
+                    // A turn that ends early resumes after the row that made
+                    // progress, even if that action retired the row.
+                    self.request_cursor = slot.after();
                     return Ok(step);
                 }
             }
@@ -945,7 +929,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 .values_mut()
                 .find(|row| row.token == Some(token))
         } else {
-            self.requests.values_mut().find(|row| {
+            self.requests.first_matching_mut(|row| {
                 matches!(row.receive, Receive::Consumed)
                     && matches!(row.send, Send::Server(_))
                     && (row.kind != Some(profile::Kind::Get) || now >= row.bounds.until)
@@ -1001,11 +985,11 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
     }
     fn poll_row(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         cx: &mut Context<'_>,
         now: MonoInstant,
     ) -> Result<Option<Step>, Failure> {
-        let row = self.requests.get_mut(index).ok_or(Protocol::Stale)?;
+        let row = self.requests.get_mut(slot).ok_or(Protocol::Stale)?;
         if row
             .deadline(self.options.profile.role)
             .expired(Instant::now(), now, row.bounds.until)
@@ -1040,17 +1024,13 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         }
         // Futures own their HTTP stream/sender by value. The borrow of Link
         // ends after each bounded poll; no future refers into this row/session.
-        #[expect(
-            clippy::large_enum_variant,
-            reason = "This transient poll result moves the original HTTP stream on the stack without a heap allocation"
-        )]
         enum Head {
             Client(ClientRequest),
             Server(http::Request<()>, ServerRequest),
             Response(http::Response<()>, ClientReceive),
             Trailers(Option<http::HeaderMap>),
         }
-        let row = self.requests.get_mut(index).ok_or(Protocol::Stale)?;
+        let row = self.requests.get_mut(slot).ok_or(Protocol::Stale)?;
         let hard = row.hard();
         if Instant::now() >= self.options.hard || Instant::now() >= hard {
             return Err(Protocol::Deadline.into());
@@ -1195,7 +1175,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         }
         if matches!(row.receive, Receive::Consumed) && matches!(row.send, Send::Done) {
             session.release(row.token.ok_or(Protocol::Stale)?)?;
-            self.requests.remove(index)?;
+            self.requests.remove(slot)?;
             return Ok(Some(Step::Activity { read: 0 }));
         }
         Ok(None)

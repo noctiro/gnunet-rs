@@ -134,10 +134,11 @@ fn winsock_packet_truncation_reaches_the_original_receive_policy() -> io::Result
         .block_on(async {
             let hard = Instant::now() + Duration::from_secs(5);
             tokio::time::timeout_at(hard, async {
-                let native = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-                native.set_nonblocking(true)?;
+                use gnunet_service_runtime::network::listener_socket::{BindAddress, udp};
+                let address = BindAddress::new((Ipv4Addr::LOCALHOST, 0).into())?;
+                let (native, bound) = udp(address, &Default::default())?;
                 let gate = Gate::new(hard);
-                let socket = Socket::from_std(native, gate.clone())?;
+                let socket = Socket::from_bound(native, Listener::new(bound), gate.clone())?;
                 let destination = socket.local_addr()?;
                 let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
                 let mut data = [0];

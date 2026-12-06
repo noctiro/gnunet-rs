@@ -15,13 +15,10 @@ Peer, tunnel and path queries return empty lists in this mode.
 The service accepts standard `-c`, `-d`, `-h`, `-L`, `-l` and `-v` options.
 Listeners use `[cadet] UNIXPATH/PORT/BINDTO/DISABLEV6`, activation descriptors,
 ACL/TOLERANT and `UNIX_MATCH_UID/GID`. UID policy takes precedence over GID.
-The shared [native SERVICE driver](../../adapters/program-std/README.md#service-startup)
-owns inherited listeners, selected diagnostics, process identity, detachment and
-the current-thread runtime. Unix prepares inherited/TCP endpoints before privilege
-changes, then completes local endpoints under the configured identity. Windows
-verifies the configured process token, imports native activation, and selects
-managed console detachment or qualified standalone re-exec. Explicit Unix UID/GID
-checks remain unsupported on Windows; endpoint ACLs retain their native policy.
+See [SERVICE startup](../../adapters/program-std/README.md#service-startup)
+for shared command options and native process setup.
+Explicit Unix UID/GID checks are unsupported on Windows; native endpoint ACLs
+apply.
 
 `[PILS] PROFILE` selects `reference029` by default or the official conditional
 `deterministic` profile. A local `PILS_PROFILE` assertion must agree. The same
@@ -30,8 +27,9 @@ falls back to another profile.
 
 Startup waits for verified PILS identity and, in peer mode, matching DH/signing
 providers and durable monotime reservation. The separate
-[readiness owner](../../adapters/cadet-std/src/startup/readiness.rs) writes stdout READY and consumes the original
-parent capability once after local construction. Its finite wait observes logging
+[process readiness owner](../../adapters/cadet-std/src/startup/program.rs) writes
+stdout READY and consumes the original parent capability once after local
+construction. Its finite wait observes logging
 and the same sticky stop subscription used by identity and node work. A failed or
 canceled submission cannot start another readiness attempt. Readiness does not
 promise remote connectivity.

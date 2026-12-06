@@ -1,7 +1,7 @@
 //! One caller-owned SERVICE future, original Server/Worker and shared Resolver.
 use crate::{
     Failure,
-    lifecycle::{Grace, Notes, Resolver, Terminal},
+    lifecycle::{Diagnostics, Grace, Resolver, Terminal},
     settings::Settings,
 };
 use gnunet_config::Configuration;
@@ -22,7 +22,8 @@ use std::{
     future::{Future, poll_fn},
     io::{self, Write},
     sync::Arc,
-    task::Poll,
+    task::{Context, Poll},
+    time::Duration,
 };
 
 /// Observe already-installed signals without waiting or creating a new task.
@@ -56,77 +57,138 @@ enum Turn {
     Server(Progress),
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "One original Server, Resolver, stop, native grace, Logger and listener owners are polled explicitly"
-)]
-async fn turn(
-    server: &mut Server<'_>,
-    resolver: &mut Resolver,
-    signals: &mut Signals,
-    listeners: &[Listener<'_>],
-    grace: &mut Option<Grace>,
-    resolver_first: bool,
-    reports: &Reporter,
-    notes: &Notes,
-) -> Result<Turn, Failure> {
-    poll_fn(|cx| {
-        reports.register(cx);
+struct Serving<'a, 'worker> {
+    server: Server<'worker>,
+    resolver: &'a mut Resolver,
+    signals: &'a mut Signals,
+    reports: &'a Reporter,
+    shutdown: ShutdownMode,
+    grace_period: Duration,
+    grace: Option<Grace>,
+}
+
+impl Serving<'_, '_> {
+    async fn run(
+        mut self,
+        bound: &BoundListeners,
+        readiness: InventoryReadiness,
+        notify_ready: impl Future<Output = Result<(), Failure>>,
+        terminal: &mut Terminal,
+    ) {
+        terminal.operation = self
+            .drive(bound, &mut terminal.diagnostics, readiness, notify_ready)
+            .await
+            .err();
+        self.retire(terminal).await;
+    }
+
+    fn poll_turn(
+        &mut self,
+        cx: &mut Context<'_>,
+        listeners: &[Listener<'_>],
+        diagnostics: &mut Diagnostics,
+        resolver_first: bool,
+    ) -> Poll<Result<Turn, Failure>> {
+        self.reports.register(cx);
         // Original native target is checked before either provider can sample
         // the canonical clock or start another socket/worker effect.
-        if grace.as_mut().is_some_and(|guard| guard.poll(cx)) {
+        if self.grace.as_mut().is_some_and(|guard| guard.poll(cx)) {
             return Poll::Ready(Ok(Turn::Deadline));
         }
-        if reports.failed() {
+        if self.reports.failed() {
             return Poll::Ready(Ok(Turn::DiagnosticStop));
         }
-        if let Poll::Ready(signal) = signals.poll_stop(cx) {
+        if let Poll::Ready(signal) = self.signals.poll_stop(cx) {
             return Poll::Ready(signal.map(|()| Turn::Signal).map_err(Into::into));
         }
         for n in 0..2 {
-            if grace.as_mut().is_some_and(|guard| guard.poll(cx)) {
+            if self.grace.as_mut().is_some_and(|guard| guard.poll(cx)) {
                 return Poll::Ready(Ok(Turn::Deadline));
             }
             // Resolver diagnostics may fail while that class returns Pending.
             // Do not admit new Server IO later in the same turn after failure.
-            if reports.failed() {
+            if self.reports.failed() {
                 return Poll::Ready(Ok(Turn::DiagnosticStop));
             }
-            let until = grace.as_ref().map(|guard| guard.hard);
+            let until = self.grace.as_ref().map(|guard| guard.hard);
             if (n == 0) == resolver_first {
-                if let Poll::Ready(result) = resolver.poll(cx, until, reports) {
+                if let Poll::Ready(result) = self.resolver.poll(cx, until, self.reports) {
                     return Poll::Ready(result.map(|_| Turn::Resolver).map_err(Into::into));
                 }
             } else if let Poll::Ready(result) =
-                server.poll(cx, listeners, until, &mut |event| notes.observe(event))
+                self.server.poll(cx, listeners, until, &mut |event| {
+                    diagnostics.observe(self.reports, event);
+                })
             {
                 return Poll::Ready(result.map(Turn::Server).map_err(Into::into));
             }
         }
         Poll::Pending
-    })
-    .await
+    }
+
+    async fn drive(
+        &mut self,
+        bound: &BoundListeners,
+        diagnostics: &mut Diagnostics,
+        readiness: InventoryReadiness,
+        notify_ready: impl Future<Output = Result<(), Failure>>,
+    ) -> Result<(), Failure> {
+        before_start(self.signals, self.reports).await?;
+        readiness.publish(self.reports)?;
+        // The native parent may acknowledge startup only after output flush.
+        notify_ready.await?;
+
+        let listeners = bound.listeners();
+        let mut resolver_first = false;
+        loop {
+            let next =
+                poll_fn(|cx| self.poll_turn(cx, &listeners, diagnostics, resolver_first)).await;
+            resolver_first = !resolver_first;
+            match next? {
+                Turn::Signal if self.grace.is_none() && self.shutdown == ShutdownMode::Soft => {
+                    self.server.request_shutdown(ShutdownMode::Soft);
+                    self.grace = Some(Grace::new(self.grace_period)?);
+                }
+                Turn::Signal
+                | Turn::DiagnosticStop
+                | Turn::Deadline
+                | Turn::Server(Progress::Stopped | Progress::WaitDeadline) => return Ok(()),
+                Turn::Resolver | Turn::Server(Progress::Activity) => {}
+            }
+        }
+    }
+
+    async fn retire(&mut self, terminal: &mut Terminal) {
+        cleanup_grace(&mut self.grace, terminal, self.grace_period);
+        // Close the original physical sources before waiting for the worker.
+        let mut observe = |event| terminal.diagnostics.observe(self.reports, event);
+        self.server.close_all(&mut observe);
+        retire_resolver(self.resolver, terminal);
+        let stopped = wait_original(
+            self.server
+                .shutdown(|event| terminal.diagnostics.observe(self.reports, event)),
+            &mut self.grace,
+            &mut terminal.grace_elapsed,
+            self.reports,
+        )
+        .await;
+        terminal.server = Some(stopped);
+    }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Readiness and stop retain the original native/Server/listener/Logger owners without another runtime"
-)]
-async fn serve(
-    server: &mut Server<'_>,
-    resolver: &mut Resolver,
-    signals: &mut Signals,
-    bound: &BoundListeners,
-    settings: &Settings,
-    reports: &Reporter,
-    notes: &Notes,
-    notify_ready: impl Future<Output = Result<(), Failure>>,
+struct InventoryReadiness {
     generation: u64,
     egos: usize,
     recovered: usize,
-) -> (Result<(), Failure>, Option<Grace>) {
-    let ready = async {
-        before_start(signals, reports).await?;
+}
+
+impl InventoryReadiness {
+    fn publish(self, reports: &Reporter) -> Result<(), Failure> {
+        let Self {
+            generation,
+            egos,
+            recovered,
+        } = self;
         reports.message(
             Level::INFO,
             "identity.ready",
@@ -140,60 +202,13 @@ async fn serve(
             )
             .into());
         }
-        {
-            let mut out = io::stdout().lock();
-            writeln!(
-                out,
-                "READY identity wire=0.29.1 store=rust-marked-snapshot-v1 generation={generation} egos={egos} recovered-pending={recovered} disk-workers=1"
-            )?;
-            out.flush()?;
-        }
-        // Only after real readiness and successful output flush may the native
-        // parent receive its startup acknowledgement.
-        notify_ready.await?;
-        Ok::<(), Failure>(())
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "READY identity wire=0.29.1 store=rust-marked-snapshot-v1 generation={generation} egos={egos} recovered-pending={recovered} disk-workers=1"
+        )?;
+        out.flush().map_err(Into::into)
     }
-    .await;
-    if let Err(error) = ready {
-        return (Err(error), None);
-    }
-    let listeners = bound.listeners();
-    let mut grace = None;
-    let mut resolver_first = false;
-    let outcome = loop {
-        let next = turn(
-            server,
-            resolver,
-            signals,
-            &listeners,
-            &mut grace,
-            resolver_first,
-            reports,
-            notes,
-        )
-        .await;
-        resolver_first = !resolver_first;
-        match next {
-            Ok(Turn::Signal)
-                if grace.is_none() && settings.options.shutdown == ShutdownMode::Soft =>
-            {
-                server.request_shutdown(ShutdownMode::Soft);
-                match Grace::new(settings.grace) {
-                    Ok(original) => grace = Some(original),
-                    Err(error) => break Err(error.into()),
-                }
-            }
-            Ok(
-                Turn::Signal
-                | Turn::DiagnosticStop
-                | Turn::Deadline
-                | Turn::Server(Progress::Stopped | Progress::WaitDeadline),
-            ) => break Ok(()),
-            Ok(Turn::Resolver | Turn::Server(Progress::Activity)) => {}
-            Err(error) => break Err(error),
-        }
-    };
-    (outcome, grace)
 }
 
 fn retire_resolver(resolver: &mut Resolver, terminal: &mut Terminal) {
@@ -207,14 +222,14 @@ fn retire_resolver(resolver: &mut Resolver, terminal: &mut Terminal) {
 async fn wait_original<F: Future>(
     original: F,
     grace: &mut Option<Grace>,
-    terminal: &mut Terminal,
+    grace_elapsed: &mut bool,
     reports: &Reporter,
 ) -> F::Output {
     let mut original = std::pin::pin!(original);
     poll_fn(|cx| {
         reports.register(cx);
-        if !terminal.grace_elapsed && grace.as_mut().is_some_and(|guard| guard.poll(cx)) {
-            terminal.grace_elapsed = true;
+        if !*grace_elapsed && grace.as_mut().is_some_and(|guard| guard.poll(cx)) {
+            *grace_elapsed = true;
             reports.warning(
                 "identity.shutdown.wait",
                 format_args!(
@@ -227,9 +242,9 @@ async fn wait_original<F: Future>(
     .await
 }
 
-fn cleanup_grace(grace: &mut Option<Grace>, terminal: &mut Terminal, settings: &Settings) {
+fn cleanup_grace(grace: &mut Option<Grace>, terminal: &mut Terminal, period: Duration) {
     if grace.is_none() {
-        match Grace::new(settings.grace) {
+        match Grace::new(period) {
             Ok(original) => *grace = Some(original),
             Err(error) => terminal.deadline = Some(error),
         }
@@ -273,7 +288,6 @@ pub(super) async fn run(
         clock.clone(),
     )?;
     let mut resolver = Resolver::new(original_resolver);
-    let notes = Notes::new(reports.clone());
     let mut terminal = Terminal::default();
     // All fallible work after the original Resolver is inside this finally
     // boundary. All fallible work after Worker::start has a second boundary.
@@ -283,54 +297,39 @@ pub(super) async fn run(
         let database = database::recover(&settings.directory, settings.backend, settings.core)?;
         let recovered = database.recovered_temporaries();
         let (core, store) = database.into_parts();
-        let generation = store.generation();
-        let egos = core.snapshot().egos().len();
+        let readiness = InventoryReadiness {
+            generation: store.generation(),
+            egos: core.snapshot().egos().len(),
+            recovered,
+        };
         before_start(&mut signals, &reports).await?;
         let mut worker = Worker::start(store)?;
-        let mut grace = None;
         let hosted = async {
             before_start(&mut signals, &reports).await?;
             // Construction only borrows this same explicitly started worker.
-            let mut server = Server::new(
+            let shutdown = settings.options.shutdown;
+            let server = Server::new(
                 core,
                 &mut worker,
-                generation,
+                readiness.generation,
                 settings.native,
                 server::Ports {
-                    options: settings.options.clone(),
+                    options: settings.options,
                     unix: settings.unix,
                     clock,
                 },
             )?;
-            let (operation, original_grace) = serve(
-                &mut server,
-                &mut resolver,
-                &mut signals,
-                &bound,
-                &settings,
-                &reports,
-                &notes,
-                notify_ready,
-                generation,
-                egos,
-                recovered,
-            )
+            Serving {
+                server,
+                resolver: &mut resolver,
+                signals: &mut signals,
+                reports: &reports,
+                shutdown,
+                grace_period: settings.grace,
+                grace: None,
+            }
+            .run(&bound, readiness, notify_ready, &mut terminal)
             .await;
-            terminal.operation = operation.err();
-            grace = original_grace;
-            cleanup_grace(&mut grace, &mut terminal, &settings);
-            // Physical source closure precedes any wait, even with a failed
-            // canonical clock or selected Logger. No callback is reconstructed.
-            server.close_all(&mut |event| notes.observe(event));
-            retire_resolver(&mut resolver, &mut terminal);
-            let stopped = wait_original(
-                server.shutdown(|event| notes.observe(event)),
-                &mut grace,
-                &mut terminal,
-                &reports,
-            )
-            .await;
-            terminal.server = Some(stopped);
             Ok::<(), Failure>(())
         }
         .await;
@@ -339,7 +338,8 @@ pub(super) async fn run(
         if let Err(error) = hosted {
             terminal.operation = Some(error);
             retire_resolver(&mut resolver, &mut terminal);
-            cleanup_grace(&mut grace, &mut terminal, &settings);
+            let mut grace = None;
+            cleanup_grace(&mut grace, &mut terminal, settings.grace);
             let stopped = wait_original(
                 worker.shutdown(|completion| {
                     let (job, actual) = completion.into_parts();
@@ -352,11 +352,13 @@ pub(super) async fn run(
                         ),
                     );
                     if let Err(error) = actual {
-                        notes.observe(server::Event::StorageFailed(error));
+                        terminal
+                            .diagnostics
+                            .observe(&reports, server::Event::StorageFailed(error));
                     }
                 }),
                 &mut grace,
-                &mut terminal,
+                &mut terminal.grace_elapsed,
                 &reports,
             )
             .await;
@@ -372,7 +374,6 @@ pub(super) async fn run(
     drop(resolver);
     // Same actual listeners close before their original owned paths unlink.
     drop(bound);
-    terminal.diagnostics = notes.take();
     if terminal.server.is_some() || terminal.constructor_worker.is_some() {
         reports.debug(
             "identity.stopped",

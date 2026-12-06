@@ -4,7 +4,7 @@ use super::{
     ArchiveSink, CheckpointSink, Core, Error, Fault, Hash, Mode, Node, ResidentOriginal,
     RetainedFrame, Selection, SliceSink,
 };
-use gnunet_crypto::hash256;
+use gnunet_hash::hash256;
 
 /// The exact original bytes at one position in the prepared archive. The
 /// digest covers the whole frame, including its signature and outer padding.

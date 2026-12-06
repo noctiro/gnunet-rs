@@ -6,12 +6,12 @@ mod state;
 mod types;
 use crate::{connection, identity_dh, server, signing, time::Timebase};
 use gnunet_cadet::{connection::Book, service, tunnel::controller};
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::{
     clock::{ClockSubscription, RuntimeClock},
     service::{Listener, ShutdownMode},
 };
-use gnunet_types::{Error as ProtocolError, MonoInstant};
+use gnunet_types::{Entropy, Error as ProtocolError, MonoInstant};
+use gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE;
 use gnunet_wire::official::cadet_peer::{
     CHANNEL_DATA_PREFIX, CHANNEL_OPEN_LEN, ENCRYPTED_PREFIX, MAC_LEN,
 };
@@ -150,7 +150,7 @@ impl<
             || storage.tunnels.is_empty()
             || storage.channels.is_empty()
             || !(1..=4).contains(&limits.channel.window)
-            || !(4..=64348).contains(&limits.channel.payload_bytes)
+            || !(4..=MAX_APPLICATION_MESSAGE_SIZE).contains(&limits.channel.payload_bytes)
             || limits.channel.retry_micros == 0
             || limits.channel.maximum_retry_micros < limits.channel.retry_micros
             || limits.tunnel.retry_micros == 0
@@ -169,7 +169,6 @@ impl<
             || frame > connection::MAX_PEER_FRAME
             || limits.tunnel.crypto.plaintext_bytes < plain
             || storage.plaintext.len() < plain
-            || storage.outgoing_plaintext.len() < plain
         {
             return Err(ProtocolError::TooLarge.into());
         }
@@ -422,15 +421,15 @@ impl<
     /// Admit a caller-verified public DHT routing candidate. Book still requires a
     /// current real first-hop neighbor and performs the normal CREATE/signing/KX.
     /// true means an actual route opening was admitted, never an established channel.
-    /// `now` and `attempt_until` use this Node's shared native timebase. The
-    /// opening attempt cannot outlive the ticket's original deadline.
+    /// `attempt_until` uses this Node's shared native timebase. Admission samples
+    /// that clock again so a candidate cannot become a route after its bound.
     pub fn admit_discovery(
         &mut self,
         wanted: Discovery<'node, 'app>,
         path: &[[u8; 32]],
-        now: MonoInstant,
         attempt_until: MonoInstant,
     ) -> Result<bool, Error> {
+        let now = self.timebase.elapsed()?;
         let admitted =
             self.state
                 .admit_discovery(wanted, path, &mut self.book, now, attempt_until)?;

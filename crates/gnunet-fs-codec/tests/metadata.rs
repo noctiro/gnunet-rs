@@ -1,9 +1,5 @@
 //! Actual pure Rust zlib/metadata composition; original C acceptance is separate.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare actual codec and metadata boundaries"
-)]
 use gnunet_fs::metadata::{
     self as md, CodecError, Compression, Decoded, Deflater, EntryIssue, Error, Format, Inclusion,
     Item, Limits, Mode, Options, Recovery,

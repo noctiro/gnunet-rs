@@ -3,10 +3,10 @@ use super::{Result, bytes, row, text};
 use crate::{configured, control::Control};
 use gnunet::{
     clients::{identity, namestore as ns},
-    crypto::Entropy,
     gnsrecord::{self, RecordData, RecordFlags, RecordType},
     gnsrecord_text::{self, Codec, Profile, Workspace, zonefile},
     idna,
+    types::Entropy,
     types::Error as Fault,
 };
 use gnunet_program_host::{
@@ -971,6 +971,7 @@ pub(crate) fn run_standalone() -> Result<()> {
         b"gnunet-namestore-zonefile",
         b"Import a public zonefile from stdin into the configured NAMESTORE service. Use -z EGO to select an existing initial zone.",
         options,
+        Default::default(),
     )? else { return Ok(()); };
     let main = prepared.main();
     if !main.arguments.is_empty() {

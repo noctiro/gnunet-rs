@@ -2,7 +2,7 @@
 
 use super::{Fault, SessionId, SessionReport, Stop};
 use crate::types::SessionInput;
-use gnunet_resources::{PackedSlot, PackedSlotHeap, PackedSlots};
+use gnunet_resources::{PackedEntry, PackedSlot, PackedSlotHeap, PackedSlots};
 use gnunet_service_runtime::readiness::ReadySlots;
 use std::{
     future::Future,
@@ -30,8 +30,9 @@ impl Session {
 }
 
 pub(super) struct Reservation<'a> {
-    sessions: &'a mut Sessions,
-    slot: PackedSlot,
+    entry: PackedEntry<'a, Session>,
+    ready: &'a ReadySlots,
+    deadlines: &'a mut PackedSlotHeap,
 }
 
 impl Reservation<'_> {
@@ -48,22 +49,15 @@ impl Reservation<'_> {
         stop: Stop,
         make_future: impl FnOnce() -> F,
     ) -> Result<(), Fault> {
-        let sessions = self.sessions;
-        let slot = sessions.rows.insert_reserved_with(|slot| {
-            debug_assert_eq!(slot, self.slot);
-            let wake = sessions.ready.install(slot.offset())?;
-            Ok::<_, Fault>(Session {
-                id,
-                stop,
-                hard: Some(hard),
-                wake,
-                future: Box::pin(make_future()),
-            })
-        })?;
-        sessions.deadlines.attach(slot);
-        sessions
-            .deadlines
-            .update(&sessions.rows, slot, Session::deadline);
+        let wake = self.ready.install(self.entry.slot().offset())?;
+        let (slot, rows) = self.entry.insert_with_table(Session {
+            id,
+            stop,
+            hard: Some(hard),
+            wake,
+            future: Box::pin(make_future()),
+        });
+        self.deadlines.update(rows, slot, Session::deadline);
         Ok(())
     }
 }
@@ -86,12 +80,14 @@ impl Sessions {
     }
 
     pub(super) fn reserve(&mut self) -> Result<Reservation<'_>, Fault> {
-        let slot = self.rows.reserve_slot()?;
-        self.ready.reserve(slot.offset())?;
-        self.deadlines.reserve(slot, self.rows.limit())?;
+        let limit = self.rows.limit();
+        let entry = self.rows.reserve_entry()?;
+        self.ready.reserve(entry.slot().offset())?;
+        self.deadlines.reserve(entry.slot(), limit)?;
         Ok(Reservation {
-            sessions: self,
-            slot,
+            entry,
+            ready: &self.ready,
+            deadlines: &mut self.deadlines,
         })
     }
 

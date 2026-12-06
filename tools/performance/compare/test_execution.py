@@ -1,0 +1,66 @@
+"""Exercise report completion without starting benchmark actors."""
+
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+TOOLS = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(TOOLS / "reference"), str(TOOLS)]
+
+from execution import recording
+
+
+class RecordingTests(unittest.TestCase):
+    def record(self, *, bind_inputs=True, complete=None, workload_error=None, input_error=None):
+        inputs = Mock()
+        inputs.verify.side_effect = input_error
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "test-result"
+            # Completion claims must come from this run.
+            report = {"status": "passed", "inputs_verified": True}
+            with (patch("execution.Inputs.load", return_value=inputs), redirect_stdout(StringIO()),
+                  recording(output, report, complete=complete) as bind):
+                if bind_inputs:
+                    bind(Path("reference"), "sample")
+                if workload_error is not None:
+                    raise workload_error
+            stored = json.loads((output / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored, report)
+        if bind_inputs:
+            inputs.verify.assert_called_once_with()
+        else:
+            inputs.verify.assert_not_called()
+        return stored
+
+    def test_missing_inputs_cannot_pass(self):
+        report = self.record(bind_inputs=False)
+        self.assertEqual(report["status"], "failed")
+        self.assertNotIn("inputs_verified", report)
+        self.assertEqual(report["input_failure"], "Benchmark inputs were not bound")
+
+    def test_incomplete_workload_can_retain_verified_inputs(self):
+        report = self.record(complete=lambda: False)
+        self.assertEqual(report, {"status": "failed", "inputs_verified": True})
+
+    def test_verified_complete_workload_passes(self):
+        report = self.record()
+        self.assertEqual(report, {"status": "passed", "inputs_verified": True})
+
+    def test_reports_workload_and_input_errors_independently(self):
+        report = self.record(workload_error=TimeoutError("listener did not start"),
+                             input_error=ValueError("artifact digest changed"))
+        self.assertEqual(report, {"status": "failed", "failure": "TimeoutError: listener did not start",
+                                  "input_failure": "ValueError: artifact digest changed"})
+
+    def test_completed_workload_does_not_pass_if_inputs_changed(self):
+        report = self.record(input_error=ValueError("artifact digest changed"))
+        self.assertEqual(report, {"status": "failed", "input_failure": "ValueError: artifact digest changed"})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,12 +3,11 @@
     clippy::print_stdout,
     reason = "Finite public endpoint/packet count observations are the test harness output."
 )]
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 use gnunet_udp_communicator_core::{
     Identity,
     receive::{Policy as RxPolicy, Receiver},
-    send::{Policy as TxPolicy, Sender},
+    send::{DatagramLayout, Policy as TxPolicy, Sender},
 };
 use gnunet_udp_communicator_host::{replay::Journal, socket::DatagramSocket};
 use std::{io::Write as _, net::SocketAddr, path::Path, time::Duration};
@@ -91,8 +90,8 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         let mut sender = Sender::new(
             a.peer(),
             b.peer(),
+            DatagramLayout::new(192)?,
             TxPolicy {
-                datagram_bytes: 192,
                 secrets: 4,
                 ..TxPolicy::default()
             },

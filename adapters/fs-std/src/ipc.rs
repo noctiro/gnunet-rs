@@ -4,13 +4,14 @@
 //! regression is an explicit TimeUncertain refusal. An observation deadline or
 //! dropping `drive()` only stops that wait: the original connection, request,
 //! partial input/output and operation deadline remain in this owner.
+mod received;
+
+pub use received::Received;
+
 use gnunet_client_host::channel::{Channel, ConnectionStep};
 pub use gnunet_client_host::{ConnectError as Error, EndpointSource};
+use gnunet_fs::client::{Client as PureClient, Epoch, Failure, Transmission};
 pub use gnunet_fs::client::{Instance, Limits as ProtocolLimits, SeenReplay};
-use gnunet_fs::{
-    Location,
-    client::{Client as PureClient, Epoch, Event, Failure, Transmission},
-};
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
     framing::{
@@ -18,8 +19,8 @@ use gnunet_service_runtime::{
     },
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
-use gnunet_wire::official::fs::SEARCH_PREFIX;
 pub use gnunet_wire::official::fs::{BlockType, ClientPut, Request, Search};
+use gnunet_wire::official::{MAX_MESSAGE_SIZE, fs::SEARCH_PREFIX};
 use std::{
     future::{Future, poll_fn},
     io,
@@ -41,8 +42,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -61,98 +62,23 @@ impl Limits {
     }
 }
 
-enum Kind {
-    Block {
-        block_type: BlockType,
-        expiration: AbsoluteTime,
-        last_transmission: AbsoluteTime,
-        num_transmissions: u32,
-        respect_offered: u32,
-    },
-    Location(Location),
-    IndexStarted,
-    IndexFailed(usize),
-    IndexEntry {
-        file_id: [u8; 64],
-        length: usize,
-    },
-    IndexEnd,
-    Unindexed,
-}
-impl Kind {
-    fn from_event(event: Event<'_>) -> Option<Self> {
-        Some(match event {
-            Event::Ignored => return None,
-            Event::Block(result) => Self::Block {
-                block_type: result.block_type,
-                expiration: result.expiration,
-                last_transmission: result.last_transmission,
-                num_transmissions: result.num_transmissions,
-                respect_offered: result.respect_offered,
-            },
-            Event::Location(location) => Self::Location(location),
-            Event::IndexStarted => Self::IndexStarted,
-            Event::IndexFailed(message) => Self::IndexFailed(message.len()),
-            Event::IndexEntry { file_id, filename } => Self::IndexEntry {
-                file_id,
-                length: filename.len(),
-            },
-            Event::IndexEnd => Self::IndexEnd,
-            Event::Unindexed => Self::Unindexed,
-        })
-    }
-}
-
-/// One accepted service event with its bounded owned original frame. The client
-/// reserves any needed backing before protocol acceptance.
-/// A D/I event authenticates the encrypted block's query, not a whole file tree.
-pub struct Received {
-    frame: OwnedFrame,
-    kind: Kind,
-}
-impl Received {
-    #[cfg(feature = "network")]
-    /// Exact original accepted service frame, without re-encoding or copying.
-    pub(crate) fn bytes(&self) -> &[u8] {
-        self.frame.bytes()
-    }
-    /// Borrow the accepted event without copying its block or raw path bytes.
-    #[must_use]
-    pub fn event(&self) -> Event<'_> {
-        match self.kind {
-            Kind::Block {
-                block_type,
-                expiration,
-                last_transmission,
-                num_transmissions,
-                respect_offered,
-            } => Event::Block(ClientPut {
-                block_type,
-                expiration,
-                last_transmission,
-                num_transmissions,
-                respect_offered,
-                block: &self.frame.bytes()[gnunet_wire::official::fs::CLIENT_PUT_PREFIX..],
-            }),
-            Kind::Location(location) => Event::Location(location),
-            Kind::IndexStarted => Event::IndexStarted,
-            Kind::IndexFailed(length) => Event::IndexFailed(&self.frame.bytes()[4..4 + length]),
-            Kind::IndexEntry { file_id, length } => Event::IndexEntry {
-                file_id,
-                filename: &self.frame.bytes()[72..72 + length],
-            },
-            Kind::IndexEnd => Event::IndexEnd,
-            Kind::Unindexed => Event::Unindexed,
-        }
-    }
-}
-
 /// One actual native step or accepted service event. Call drive again to proceed.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "One bounded inline event avoids another fallible allocation after protocol acceptance"
-)]
 pub enum Step {
+    /// Connection, I/O or wait state that carries no delivered event.
+    Progress(Progress),
+    /// Accepted query-bound block, verified LOC, or actual management reply.
+    Event(Received),
+}
+
+impl From<Progress> for Step {
+    fn from(progress: Progress) -> Self {
+        Self::Progress(progress)
+    }
+}
+
+/// One operation observation without an owned service reply.
+#[derive(Debug)]
+pub enum Progress {
     /// The original native connection attached; no service reply is implied.
     Connected,
     /// Actual request bytes written on their original MQ.
@@ -167,9 +93,7 @@ pub enum Step {
         /// Positive byte count in this physical step.
         bytes: usize,
     },
-    /// Accepted query-bound block, verified LOC, or actual management reply.
-    Event(Received),
-    /// An unknown well-framed message or previously accepted duplicate result.
+    /// An unknown well-framed message, duplicate result or filtered expired UBLOCK.
     Ignored,
     /// Actual connection selection/loss; a search retains its original deadline.
     Retry {
@@ -200,8 +124,6 @@ pub struct Client<'id, 'request, const KNOWN: usize> {
     deadline: AbsoluteTime,
     prepare_bytes: usize,
     searching: bool,
-    ublock_results: bool,
-    filter_expired_ublocks: bool,
     closed: bool,
 }
 impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
@@ -257,8 +179,6 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
             }
         }
         let searching = matches!(request, Request::Search(_));
-        let ublock_results = matches!(request, Request::Search(search)
-            if search.block_type == BlockType::UBLOCK || search.block_type == BlockType::ANY);
         let prepare_bytes = if searching {
             let slots = native
                 .frame_bytes
@@ -295,8 +215,6 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
             deadline,
             prepare_bytes,
             searching,
-            ublock_results,
-            filter_expired_ublocks: false,
             closed: false,
         })
     }
@@ -310,18 +228,12 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
     pub fn filter_expired_ublocks_using_source_absolute_time(
         &mut self,
     ) -> Result<(), ProtocolError> {
-        if !self.ublock_results {
-            return Err(ProtocolError::InvalidInput);
-        }
-        if self.epoch.is_some() || self.closed {
-            return Err(ProtocolError::NotReady);
-        }
-        self.filter_expired_ublocks = true;
-        Ok(())
+        self.core
+            .filter_expired_ublocks_using_source_absolute_time()
     }
 
     /// Exact native time most recently sampled by this owner, including the
-    /// acceptance time used by its outer UBLOCK freshness filter. Reading this
+    /// acceptance time used by its UBLOCK freshness filter. Reading this
     /// does not sample a different clock or progress/replay the operation.
     pub(crate) fn observed_time(&self) -> AbsoluteTime {
         self.now
@@ -467,37 +379,24 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
             return Poll::Ready(Err(failure.outcome.into()));
         }
         let retry_after = self.channel.schedule_retry()?;
-        Poll::Ready(Ok(Step::Retry {
+        Poll::Ready(Ok(Progress::Retry {
             cause: cause.into(),
             retry_after,
-        }))
+        }
+        .into()))
     }
 
     fn dispatch(&mut self) -> Result<Option<Received>, Error> {
-        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
-        let bytes = framed.frame().ok_or(ProtocolError::NotReady)?;
-        if self.filter_expired_ublocks
-            && let Ok(gnunet_wire::official::fs::Response::Put(result)) =
-                gnunet_wire::official::fs::Response::decode(bytes)
-            && result.block_type == BlockType::UBLOCK
-            && !result.expiration.is_never()
-            && result.expiration.as_micros() < self.now.as_micros()
-        {
-            framed.release_frame();
-            return Ok(None);
-        }
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
+        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
         let core = &mut self.core;
-        // Reserve storage before accepting a terminal reply or updating the seen set.
-        let (frame, kind) = framed
-            .try_retain_frame(bytes.len(), |wire| {
-                Ok(Kind::from_event(core.receive(epoch, self.now, wire)?))
-            })?
-            .ok_or(ProtocolError::NotReady)?;
-        if matches!(kind, Some(Kind::Block { .. })) {
+        let result = framed
+            .with_frame_input(|input| Received::prepare(input, core, epoch, self.now))
+            .ok_or(ProtocolError::NotReady)??;
+        framed.release_frame();
+        if result.as_ref().is_some_and(Received::is_block) {
             self.channel.reset_backoff();
         }
-        let result = kind.map(|kind| Received { frame, kind });
         if self.core.retirement_needed() {
             self.close()?;
         }
@@ -512,7 +411,7 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
         if self.closed {
             return match self.core.failure() {
                 Some(failure) => Poll::Ready(Err(failure.outcome.into())),
-                None => Poll::Ready(Ok(Step::Finished)),
+                None => Poll::Ready(Ok(Progress::Finished.into())),
             };
         }
         match self.channel.poll_clock(cx) {
@@ -575,16 +474,17 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
                             return Poll::Ready(Err(cause.into()));
                         }
                     }
-                    return Poll::Ready(Ok(Step::Connected));
+                    return Poll::Ready(Ok(Progress::Connected.into()));
                 }
                 Poll::Ready(Ok(ConnectionStep::Retry { error, retry_after })) => {
-                    return Poll::Ready(Ok(Step::Retry {
+                    return Poll::Ready(Ok(Progress::Retry {
                         cause: error.into(),
                         retry_after,
-                    }));
+                    }
+                    .into()));
                 }
                 Poll::Ready(Ok(ConnectionStep::Unavailable(cause))) => {
-                    return Poll::Ready(Ok(Step::Unavailable(cause)));
+                    return Poll::Ready(Ok(Progress::Unavailable(cause).into()));
                 }
             }
         }
@@ -609,10 +509,11 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
                 {
                     return self.protocol_error(cause);
                 }
-                return Poll::Ready(Ok(Step::Written {
+                return Poll::Ready(Ok(Progress::Written {
                     bytes: progress.bytes,
                     complete: progress.complete,
-                }));
+                }
+                .into()));
             }
             Poll::Pending => {}
         }
@@ -624,7 +525,7 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
         if framed.frame().is_some() {
             return match self.dispatch() {
                 Ok(Some(event)) => Poll::Ready(Ok(Step::Event(event))),
-                Ok(None) => Poll::Ready(Ok(Step::Ignored)),
+                Ok(None) => Poll::Ready(Ok(Progress::Ignored.into())),
                 Err(Error::Protocol(cause)) => self.protocol_error(cause),
                 Err(cause) => Poll::Ready(Err(cause)),
             };
@@ -636,7 +537,7 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
                 "FS service MQ closed",
             )),
             Poll::Ready(Ok(ReadStep::Progress { bytes, .. })) => {
-                Poll::Ready(Ok(Step::Read { bytes }))
+                Poll::Ready(Ok(Progress::Read { bytes }.into()))
             }
             Poll::Pending => self.wait(cx, observation_deadline),
         }
@@ -648,6 +549,6 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
     ) -> Poll<Result<Step, Error>> {
         self.channel
             .poll_wait(cx, observation_deadline)
-            .map(|result| result.map(|()| Step::WaitDeadline))
+            .map(|result| result.map(|()| Progress::WaitDeadline.into()))
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_support::Directory;
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_snapshot_host::backend::{SnapshotCut, Store};
 use std::fs;
 use zeroize::Zeroizing;
@@ -8,10 +8,6 @@ use zeroize::Zeroizing;
 mod cuts;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check the selected archive facts and the resident successor after reopening"
-)]
 fn selected_root_reopens_without_loading_page_originals_into_the_working_room()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::core::{
@@ -136,14 +132,12 @@ fn selected_root_reopens_without_loading_page_originals_into_the_working_room()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Check committed generation and authenticated original recovery"
-)]
 fn streamed_checkpoint_checks_envelope_and_retained_signature()
 -> Result<(), Box<dyn std::error::Error>> {
-    use gnunet_messenger_core::wire::{SensitiveBytes, body::Body, padding, profile::Profile};
-    use gnunet_types::AbsoluteTime;
+    use gnunet_messenger_core::{
+        crypto::signature::signing_payload,
+        wire::{KeyType, body::Body, envelope, padding, profile::Profile},
+    };
 
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -174,32 +168,23 @@ fn streamed_checkpoint_checks_envelope_and_retained_signature()
                 None,
             )?;
             state.prepare_peer(source, peer, Body::Peer { peer: &peer }, 10, 100)?;
-            let mut draft = [0; 32];
-            let slot = core::ByteSlot::new(&mut draft);
-            let work = state
-                .take_service_signing_work_into(room, &slot)?
-                .ok_or(Fault::NotReady)?;
-            let mut raw = Zeroizing::new([0; 512]);
-            let used = core::crypto::signature::encode_signed_peer(
-                &key,
-                core::crypto::signature::SigningHeader {
-                    timestamp: AbsoluteTime::from_micros(work.timestamp),
-                    sender_id: &work.sender,
-                    previous: &work.previous,
-                },
-                work.kind,
-                SensitiveBytes::new(work.body.expose()),
-                profile,
-                padding::Encode::Absent,
-                &mut raw[..],
-            )?;
-            let binding = work.binding;
-            drop(work);
-            state.complete_signature_from(binding, &raw[..used], padding::Decode::Absent, 11)?;
+            let binding = state
+                .take_service_signing_work(room)?
+                .ok_or(Fault::NotReady)?
+                .binding;
+            let payload = signing_payload(binding.message())?;
+            let signature = key.sign(envelope::SIGNATURE_PURPOSE, &payload)?;
+            let mut tagged = [0; envelope::SIGNATURE_LEN];
+            tagged[..4].copy_from_slice(&KeyType::Eddsa.value().to_be_bytes());
+            tagged[4..].copy_from_slice(signature.as_bytes());
+            state.complete_signature(binding, envelope::Signature::new(&tagged)?, 11)?;
             let hash = state.service_commit_signature(binding, 11)?;
             state.retire_operation(binding.operation())?;
             while state.pop_event().is_some() {}
             assert!(state.advance(room, 11)? > 0);
+            let original = state.message(room, &hash)?.original().ok_or(Fault::NotFound)?;
+            assert_eq!(original.get(..envelope::SIGNATURE_LEN), Some(tagged.as_slice()));
+            let original = Zeroizing::new(original.to_vec());
             let charged = state.charged_bytes();
             history.flush(&mut state, &mut |_| {}).await?;
             let generation = history.generation();
@@ -219,7 +204,7 @@ fn streamed_checkpoint_checks_envelope_and_retained_signature()
             let state = restored.into_core();
             let room = state.retained_rooms().next().ok_or(Fault::NotFound)?;
             assert_eq!(state.room_key(room)?, &room_key);
-            assert_eq!(state.message(room, &hash)?.original(), Some(&raw[..used]));
+            assert_eq!(state.message(room, &hash)?.original(), Some(original.as_slice()));
             assert_eq!(history.shutdown().await?.generation, generation);
             drop((history, state));
 
@@ -237,8 +222,11 @@ fn streamed_checkpoint_checks_envelope_and_retained_signature()
                 },
             )?;
             let mut body = loaded.into_body().ok_or(Fault::NotFound)?;
-            let start = body.windows(used).position(|value| value == &raw[..used]).ok_or(Fault::NotFound)?;
-            body[start + core::wire::envelope::SIGNATURE_LEN - 1] ^= 1;
+            let start = body
+                .windows(original.len())
+                .position(|value| value == original.as_slice())
+                .ok_or(Fault::NotFound)?;
+            body[start + envelope::SIGNATURE_LEN - 1] ^= 1;
             let body_len = body.len();
             store.commit(generation, body)?;
             drop(store);
@@ -266,10 +254,6 @@ fn streamed_checkpoint_checks_envelope_and_retained_signature()
 // Actual owned storage/worker receipts. There is no simulated network or
 // claim that these test-owned keys establish a live PILS source.
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Compare committed identity cuts and historical-only restoration using the actual worker"
-)]
 fn identity_cuts_reopen_as_history_and_fresh_authority_requires_a_new_commit()
 -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_current_thread()

@@ -1,4 +1,5 @@
 //! Explicit durable task creation, history inspection and resumed execution.
+use super::output_destination;
 use super::publication::hex;
 use super::service::{duration, target};
 use gnunet::{
@@ -226,7 +227,7 @@ pub(super) fn create_file(
     if start > end || end > content.size {
         return Err("selected file range lies outside original content".into());
     }
-    let (parent, name) = destination(Path::new(args[2].as_ref()))?;
+    let (parent, name) = output_destination(Path::new(args[2].as_ref()))?;
     let mut parent = OutputDir::open(parent)?;
     let mut download = DownloadOptions::new(AbsoluteTime::from_micros(0));
     download.anonymity = anonymity.unwrap_or(1);
@@ -250,17 +251,6 @@ pub(super) fn create_file(
     )?;
     Ok(())
 }
-pub(super) fn destination(path: &Path) -> Result<(&Path, &OsStr), Box<dyn Error>> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or("task output requires a name beneath an existing parent")?;
-    Ok((parent, name))
-}
-
 pub(super) fn create(
     args: &[impl AsRef<OsStr>],
     out: &mut super::Output<'_, impl Write>,
@@ -272,7 +262,7 @@ pub(super) fn create(
     if !matches!(root, Uri::Content(_) | Uri::Location(_)) {
         return Err("task-create requires a directory CHK or LOC URI".into());
     }
-    let (parent, name) = destination(Path::new(args[2].as_ref()))?;
+    let (parent, name) = output_destination(Path::new(args[2].as_ref()))?;
     let mut parent = OutputDir::open(parent)?;
     // Deadline zero is a manifest placeholder; every run supplies a new deadline.
     let options = TreeDownloadOptions::new(DownloadOptions::new(AbsoluteTime::from_micros(0)));
@@ -339,7 +329,7 @@ pub(super) fn run(
     let mut task =
         Task::open(task_path, store::Limits::default()).map_err(|error| failed(out, error))?;
     let manifest = task.manifest()?;
-    let (parent, name) = destination(Path::new(args[2].as_ref()))?;
+    let (parent, name) = output_destination(Path::new(args[2].as_ref()))?;
     if manifest.relative != Path::new(name) {
         return Err("selected output name differs from the original task manifest".into());
     }
@@ -444,7 +434,7 @@ pub(super) fn cancel(
     let mut task =
         Task::open(path, store::Limits::default()).map_err(|error| failed(out, error))?;
     let manifest = task.manifest()?;
-    let (parent, name) = destination(Path::new(args[1].as_ref()))?;
+    let (parent, name) = output_destination(Path::new(args[1].as_ref()))?;
     if manifest.relative != Path::new(name) {
         return Err("selected output name differs from the original task manifest".into());
     }
@@ -487,10 +477,6 @@ mod tests {
         }
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Normal CLI dispatch is checked against its actual persisted file-task selection"
-    )]
     fn normal_file_task_creation_freezes_selection_and_lookup_policy() -> Result<(), Box<dyn Error>>
     {
         static NEXT: AtomicU64 = AtomicU64::new(0);

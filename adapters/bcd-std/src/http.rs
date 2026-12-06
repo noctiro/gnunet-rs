@@ -1,8 +1,11 @@
+mod connections;
+
 use crate::{
     provider::{self, Artifact, Bounds, RenderFailure, RenderRequest, Retirement, Stop},
     request,
 };
 use bytes::Bytes;
+use connections::Connections;
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_types::AbsoluteTime;
 use http_body_util::Full;
@@ -165,7 +168,7 @@ pub enum ConnectionCause {
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
-    reason = "Bounded events retain original cleanup ownership without an allocation during failure handoff"
+    reason = "Poll returns one diagnostic at a time and moves the original render failure without allocating"
 )]
 /// One bounded original transition, without card payload fields.
 pub enum Event {
@@ -427,13 +430,31 @@ struct Waiting(Rc<RefCell<Ticket>>);
 impl Future for Waiting {
     type Output = Result<Vec<u8>, ()>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut t = self.0.borrow_mut();
-        if let Some(r) = t.result.take() {
-            Poll::Ready(r)
-        } else {
-            t.waiter = Some(cx.waker().clone());
-            Poll::Pending
+        {
+            let mut ticket = self.0.borrow_mut();
+            if let Some(result) = ticket.result.take() {
+                return Poll::Ready(result);
+            }
+            if ticket
+                .waiter
+                .as_ref()
+                .is_some_and(|waiter| waiter.will_wake(cx.waker()))
+            {
+                return Poll::Pending;
+            }
         }
+
+        // Waker callbacks can reenter. Clone and drop outside the ticket borrow.
+        let waiter = cx.waker().clone();
+        let previous = {
+            let mut ticket = self.0.borrow_mut();
+            if let Some(result) = ticket.result.take() {
+                return Poll::Ready(result);
+            }
+            ticket.waiter.replace(waiter)
+        };
+        drop(previous);
+        Poll::Pending
     }
 }
 impl Drop for Waiting {
@@ -467,17 +488,6 @@ struct Job {
     stop: Stop,
     ticket: Rc<RefCell<Ticket>>,
     work: Work,
-}
-type ConnectionFuture = Pin<Box<dyn Future<Output = Result<(), hyper::Error>>>>;
-struct Connection {
-    id: u64,
-    alarm: Rc<RefCell<Alarm>>,
-    future: ConnectionFuture,
-}
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.alarm.borrow().stop.request_stop();
-    }
 }
 
 fn response(
@@ -636,10 +646,8 @@ pub struct Server {
     clock: Arc<dyn RuntimeClock>,
     limits: Limits,
     shared: Rc<RefCell<Shared>>,
-    connections: Vec<Connection>,
+    connections: Connections,
     jobs: Vec<Job>,
-    events: VecDeque<Event>,
-    cursor: usize,
     next: u64,
     stopping: bool,
     report: Report,
@@ -653,20 +661,13 @@ impl Server {
         limits: Limits,
     ) -> io::Result<Self> {
         limits.validate(&renderer)?;
-        let mut connections = Vec::new();
-        connections
-            .try_reserve_exact(limits.connections)
-            .map_err(io::Error::other)?;
+        let connections = Connections::new(limits.connections)?;
         let mut jobs = Vec::new();
         jobs.try_reserve_exact(limits.jobs)
             .map_err(io::Error::other)?;
         let mut queue = VecDeque::new();
         queue
             .try_reserve_exact(limits.jobs)
-            .map_err(io::Error::other)?;
-        let mut events = VecDeque::new();
-        events
-            .try_reserve_exact(limits.connections)
             .map_err(io::Error::other)?;
         Ok(Self {
             listener: Some(listener),
@@ -681,8 +682,6 @@ impl Server {
             })),
             connections,
             jobs,
-            events,
-            cursor: 0,
             next: 1,
             stopping: false,
             report: Report::default(),
@@ -695,23 +694,7 @@ impl Server {
         }
         self.stopping = true;
         self.listener = None;
-        for c in self.connections.drain(..) {
-            let mut a = c.alarm.borrow_mut();
-            let cause = a
-                .failure
-                .take()
-                .map_or(ConnectionCause::Requested, ConnectionCause::Guard);
-            self.report.cancelled_connections = self.report.cancelled_connections.saturating_add(1);
-            self.report.read_bytes = self.report.read_bytes.saturating_add(a.read);
-            self.report.written_bytes = self.report.written_bytes.saturating_add(a.written);
-            self.events.push_back(Event::ConnectionClosed {
-                connection: c.id,
-                complete: false,
-                read_bytes: a.read,
-                written_bytes: a.written,
-                cause: Some(cause),
-            });
-        }
+        self.connections.shutdown(&mut self.report);
         for job in &self.jobs {
             job.stop.request_stop();
         }
@@ -729,13 +712,13 @@ impl Server {
     /// Whether explicit stop has no remaining waitable owner; unconfirmed cleanup stays in Report.
     pub fn is_stopped(&self) -> bool {
         self.stopping
-            && self.connections.is_empty()
+            && self.connections.len() == 0
             && self.jobs.is_empty()
             && self.shared.borrow().queue.is_empty()
     }
     /// Drive original jobs/streams without spawning; dropping only a wait preserves ownership.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Event>> {
-        if let Some(event) = self.events.pop_front() {
+        if let Some(event) = self.connections.next_shutdown() {
             return Poll::Ready(Ok(event));
         }
         while let Some(q) = self.shared.borrow_mut().queue.pop_front() {
@@ -815,65 +798,23 @@ impl Server {
                         Event::RenderFailed { job: job.id, error }
                     }
                 };
-                if let Some(w) = t.waiter.take() {
-                    w.wake();
-                }
-                // Closing HTTP futures can drop Waiting and borrow this ticket.
-                // Release the original borrow before physically closing sockets.
+                let waiter = t.waiter.take();
+                // Waking a waiter or closing a socket can reenter this ticket.
                 drop(t);
+                if let Some(waiter) = waiter {
+                    waiter.wake();
+                }
                 if self.report.undrained != 0 {
                     self.request_shutdown();
                 }
                 return Poll::Ready(Ok(event));
             }
         }
-        for _ in 0..self.connections.len() {
-            self.cursor %= self.connections.len();
-            let i = self.cursor;
-            self.cursor += 1;
-            let permitted = self.connections[i].alarm.borrow_mut().check(cx);
-            let mut result = match permitted {
-                Ok(()) => self.connections[i]
-                    .future
-                    .as_mut()
-                    .poll(cx)
-                    .map(|r| r.map_err(ConnectionCause::Http)),
-                Err(error) => Poll::Ready(Err(ConnectionCause::Guard(error))),
-            };
-            // The service may have replaced the head alarm with its original
-            // whole/output cap while this HTTP future became pending. Register
-            // that new earliest alarm now, without a second socket operation.
-            if result.is_pending()
-                && let Err(error) = self.connections[i].alarm.borrow_mut().check(cx)
-            {
-                result = Poll::Ready(Err(ConnectionCause::Guard(error)));
-            }
-            if let Poll::Ready(result) = result {
-                let result = match self.connections[i].alarm.borrow_mut().failure.take() {
-                    Some(error) => Err(ConnectionCause::Guard(error)),
-                    None => result,
-                };
-                let complete = result.is_ok();
-                let c = self.connections.swap_remove(i);
-                let a = c.alarm.borrow();
-                self.report.completed = self.report.completed.saturating_add(u64::from(complete));
-                self.report.connection_errors = self
-                    .report
-                    .connection_errors
-                    .saturating_add(u64::from(!complete));
-                self.report.read_bytes = self.report.read_bytes.saturating_add(a.read);
-                self.report.written_bytes = self.report.written_bytes.saturating_add(a.written);
-                return Poll::Ready(Ok(Event::ConnectionClosed {
-                    connection: c.id,
-                    complete,
-                    read_bytes: a.read,
-                    written_bytes: a.written,
-                    cause: result.err(),
-                }));
-            }
+        if let Poll::Ready(event) = self.connections.poll(cx, &mut self.report) {
+            return Poll::Ready(Ok(event));
         }
         if !self.stopping
-            && self.connections.len() < self.limits.connections
+            && self.connections.has_space()
             && let Some(listener) = &self.listener
         {
             match listener.poll_accept(cx) {
@@ -902,11 +843,7 @@ impl Server {
                         }),
                         service,
                     );
-                    self.connections.push(Connection {
-                        id,
-                        alarm,
-                        future: Box::pin(connection),
-                    });
+                    self.connections.push(id, alarm, connection)?;
                     self.report.accepted = self.report.accepted.saturating_add(1);
                     return Poll::Ready(Ok(Event::Accepted { connection: id }));
                 }
@@ -926,5 +863,73 @@ impl Server {
             return Poll::Ready(Ok(Event::Stopped));
         }
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ticket, Waiting};
+    use crate::provider::Stop;
+    use std::{
+        cell::RefCell,
+        future::Future,
+        pin::Pin,
+        rc::{Rc, Weak},
+        sync::Arc,
+        task::{Context, Wake, Waker},
+    };
+
+    #[test]
+    fn replacing_waiter_releases_ticket_before_dropping_old_waker() {
+        struct Probe {
+            ticket: Weak<RefCell<Ticket>>,
+            dropped_outside_borrow: bool,
+            woken: bool,
+        }
+        thread_local! {
+            static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+        }
+
+        struct CheckDrop;
+        impl Wake for CheckDrop {
+            fn wake(self: Arc<Self>) {
+                PROBE.with_borrow_mut(|probe| {
+                    if let Some(probe) = probe {
+                        probe.woken = true;
+                    }
+                });
+            }
+        }
+        impl Drop for CheckDrop {
+            fn drop(&mut self) {
+                PROBE.with_borrow_mut(|probe| {
+                    if let Some(probe) = probe {
+                        probe.dropped_outside_borrow = probe
+                            .ticket
+                            .upgrade()
+                            .is_some_and(|ticket| ticket.try_borrow().is_ok());
+                    }
+                });
+            }
+        }
+
+        let ticket = Rc::new(RefCell::new(Ticket {
+            stop: Stop::new(),
+            result: None,
+            waiter: Some(Waker::from(Arc::new(CheckDrop))),
+        }));
+        PROBE.set(Some(Probe {
+            ticket: Rc::downgrade(&ticket),
+            dropped_outside_borrow: false,
+            woken: false,
+        }));
+        let mut waiting = Waiting(ticket);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut waiting).poll(&mut cx).is_pending());
+        assert!(
+            PROBE
+                .take()
+                .is_some_and(|probe| probe.dropped_outside_borrow && !probe.woken)
+        );
     }
 }

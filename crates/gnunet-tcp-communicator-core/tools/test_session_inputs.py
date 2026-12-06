@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from session_inputs import (TOOLS, CRYPTO, HOST, CORE, copy_workspace, disjoint_output,
-                            CORE_PATH,PIN,Reference,historical_builder,metadata_contract, registry_contract, require_processes, role_contract, same, sha, tree)
+                            CORE_PATH,PIN,Reference,historical_builder,metadata_contract, registry_contract, require_processes, same, sha, tree)
 
 LABELS = [
     'test_nonzero_original_process_is_rejected',
@@ -18,7 +18,7 @@ LABELS = [
     'test_empty_or_duplicate_processes_are_rejected',
     'test_new_and_removed_files_are_both_detected',
     'test_normal_dev_build_target_rename_optional_default_and_features_survive_contract',
-    'test_complete_roles_include_unselected_workspace_members',
+    'test_snapshot_covers_unselected_workspace_packages',
     'test_registry_name_version_source_and_checksum_changes_are_rejected',
     'test_both_lock_files_and_settings_are_copied_verbatim',
     'test_real_optimized_python_rejects_nonzero_json_and_accepts_control',
@@ -173,21 +173,13 @@ class Controls(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=field + '/' + str(index)):
                     same(metadata_contract(changed, '/fixture'), before, 'dependency contract')
 
-    def test_complete_roles_include_unselected_workspace_members(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            target = root / 'tools/xtask/src/checks.rs'
-            target.parent.mkdir(parents=True)
-            entries = [(CORE, 'crates/core', True), (HOST, 'adapters/host', False),
-                       (CRYPTO, 'crates/crypto', True), ('unselected-owner', 'crates/other', True)]
-            text = '\n'.join('Policy {\n name: "' + n + '",\n directory: "' + p
-                             + '",\n core: ' + str(c).lower() + ',\n dependencies: &[],\n}' for n, p, c in entries)
-            target.write_text(text)
-            before = role_contract(root)
-            self.assertEqual(set(before), {e[0] for e in entries})
-            target.write_text(text.replace('directory: "crates/other"', 'directory: "adapters/other"'))
-            with self.assertRaises(ValueError):
-                same(role_contract(root), before, 'unselected full workspace role')
+    def test_snapshot_covers_unselected_workspace_packages(self):
+        value = metadata()
+        before = metadata_contract(value, '/fixture')
+        unselected = next(p for p in value['packages'] if p['name'] == 'unselected-owner')
+        unselected['manifest_path'] = '/fixture/adapters/other/Cargo.toml'
+        with self.assertRaises(ValueError):
+            same(metadata_contract(value, '/fixture'), before, 'unselected workspace package')
 
     def test_registry_name_version_source_and_checksum_changes_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -295,7 +287,10 @@ class Controls(unittest.TestCase):
             self.assertFalse(any(isinstance(node, ast.Assert) for node in ast.walk(ast.parse(path.read_bytes()))), path.name)
 
 
-if __name__ == '__main__':
+def setUpModule():
     names = sorted(n for n in dir(Controls) if n.startswith('test_'))
     same(names, sorted(LABELS), 'exact nonempty17 negative/control names')
+
+
+if __name__ == '__main__':
     unittest.main(verbosity=2)

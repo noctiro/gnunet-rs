@@ -65,7 +65,8 @@ fn entry() -> Result<(), Failure> {
     )?;
     let arguments = settings::Arguments::new();
     let mut logger = Logger::new(b"gnunet-qr", std::process::id(), false)?;
-    let help: &[u8] = b"Decode a PNG (--png FILE) or scan with a ZBar camera (--device DEVICE), then run the configured GNUnet URI action. --no-display disables the camera window; --timeout bounds scanning and handler exit. [qr-rust] selects provider paths, device and resource limits. Linux defaults to /dev/video0; elsewhere camera input requires a device selection. Windows requires explicit provider DLL paths. See the QR configuration guide.";
+    let help: &[u8] =
+        b"Scan a QR code from a PNG file or camera, then run the configured GNUnet URI action.";
     let prepared = program::prepare_installed(
         config,
         Invocation {
@@ -77,10 +78,7 @@ fn entry() -> Result<(), Failure> {
         arguments.options(),
         std::env::args_os(),
         &program::Environment::capture(),
-        &mut logger,
-        &clock,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
+        program::PreparationIo::stdio(&mut logger, &clock),
     );
     let reporter = Reporter::new(logger, clock.clone());
     #[cfg(unix)]

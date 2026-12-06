@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert the durable bytes and selector response"
-)]
 use super::*;
 use gnunet_peerstore::{Instance, Iteration, Limits, Monitor, OutputFrame, Response, Service};
 
@@ -37,7 +33,7 @@ fn exact_peer_queries_preserve_uid_order_across_replacement_and_expiry() -> Resu
                 first_uid + u64::from(peer),
                 Input::Record(unrelated, Mode::Multiple),
             )?
-            .commit(|_, _| Ok(()))?;
+            .commit(|_, _, _| Ok(()))?;
     }
     let original = first_uid + 33;
     for (sequence, record) in [
@@ -47,7 +43,7 @@ fn exact_peer_queries_preserve_uid_order_across_replacement_and_expiry() -> Resu
     ] {
         catalog
             .prepare(sequence, Input::Record(record, Mode::Multiple))?
-            .commit(|_, _| Ok(()))?;
+            .commit(|_, _, _| Ok(()))?;
     }
     let selector = Filter {
         peer: Some(row.peer),
@@ -65,13 +61,13 @@ fn exact_peer_queries_preserve_uid_order_across_replacement_and_expiry() -> Resu
     assert_eq!(
         catalog
             .prepare(new, Input::Record(replacement, Mode::Replace))?
-            .commit(|_, _| Err(Error::Storage)),
+            .commit(|_, _, _| Err(Error::Storage)),
         Err(Error::Storage)
     );
     assert_eq!(sequence(&catalog, selector, 0), Some(original));
     catalog
         .prepare(new, Input::Record(replacement, Mode::Replace))?
-        .commit(|_, _| Ok(()))?;
+        .commit(|_, _, _| Ok(()))?;
     assert_eq!(sequence(&catalog, selector, 0), Some(new));
     assert!(!catalog.contains(row));
     assert!(catalog.contains(other_key));
@@ -110,7 +106,7 @@ fn exact_peer_queries_preserve_uid_order_across_replacement_and_expiry() -> Resu
     assert!(catalog.rows().is_empty());
     catalog
         .prepare(new + 1, Input::Record(row, Mode::Multiple))?
-        .commit(|_, _| Ok(()))?;
+        .commit(|_, _, _| Ok(()))?;
     assert_eq!(sequence(&catalog, selector, new), Some(new + 1));
     Ok(())
 }
@@ -173,7 +169,7 @@ fn padded_ipc_store_is_normalized_before_the_durable_quota_is_charged() -> Resul
     let mut catalog = Catalog::new(1, durable.len());
     catalog
         .prepare(1, Input::Frame(&original))?
-        .commit(|_, stored| {
+        .commit(|_, stored, _| {
             let body = stored.journal_record()?;
             assert_eq!(body.parts().concat(), durable);
             Ok(())
@@ -223,7 +219,7 @@ fn partially_written_scan_retains_the_original_row_after_replacement()
                 let mut catalog = Catalog::new(1, 256);
                 catalog
                     .prepare(1, Input::Record(old, Mode::Multiple))?
-                    .commit(|_, _| Ok(()))?;
+                    .commit(|_, _, _| Ok(()))?;
                 let mut instance = Instance::new();
                 let mut service = Service::new_growing(&mut instance, 1, 1, 32, Limits::default())?;
                 let client = service.attach()?;
@@ -282,7 +278,7 @@ fn partially_written_scan_retains_the_original_row_after_replacement()
                 };
                 catalog
                     .prepare(2, Input::Record(replacement, Mode::Replace))?
-                    .commit(|_, _| Ok(()))?;
+                    .commit(|_, _, _| Ok(()))?;
                 assert_eq!(
                     catalog.next(filter, 0).map(|row| row.record),
                     Some(replacement)

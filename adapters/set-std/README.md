@@ -14,8 +14,8 @@ not a SET processing receipt, remote acceptance, delivery or durability claim.
 
 ## Wire and native ownership
 
-The pure core selects an explicit old SET native ABI. The host copies each
-already encoded immutable core response/peer frame unchanged to its original
+The pure core selects an explicit old SET native ABI. The host sends each
+already encoded immutable core response or peer frame unchanged to its original
 bounded sink. It does not use SETI/SETU envelopes or rewrite the declared peer
 application ID. Incoming authority is the typed CADET Port and sender;
 normal C union/intersection operation requests may leave the payload application
@@ -48,10 +48,12 @@ can open a new channel; a transport reconnect cannot make the old one successful
 Configured clients/ports/channels and peer/output queues are finite and fallibly
 allocated. Output pressure retains the original unadmitted core action while the
 oldest admitted write keeps its hard deadline. Count limits do not promise that
-all maxima fit simultaneously. Peer queue bytes count payload capacity;
-there is additionally at most one native pending frame, native bounded receive
-buffers, fixed metadata and the independently bounded pure core. Temporary copy
-space for admission is bounded by one frame. These are resource bounds,
+all maxima fit simultaneously. The peer queue charges allocated capacity,
+including space for the CADET header when the budget permits it. CADET can
+then write that header in place and take the same buffer. Tighter queue limits
+keep the payload compact until CADET admits it. One native pending frame,
+bounded receive buffers, fixed metadata and the pure core have separate budgets.
+These are resource bounds,
 not an RSS or performance measurement. NativePorts supplies original getrandom
 errors and bounded shared complete-member zlib compression; no entropy fallback
 or foreign C runtime is used.

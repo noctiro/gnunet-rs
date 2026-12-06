@@ -1,7 +1,7 @@
 //! A task owns its cancellation until the provider acknowledges quiescence.
 
 use crate::types::{Brand, Key};
-use crate::{ClientId, DHT_REPLICATION, Error, JobId, SearchQuery, Work};
+use crate::{ClientId, DHT_REPLICATION, Error, JobId, QueryKind, SearchQuery, Work};
 use alloc::{sync::Arc, vec::Vec};
 use gnunet_regex::{Hash, accept::AcceptMaterial};
 
@@ -64,7 +64,7 @@ pub(super) enum Role {
 pub(super) enum Kind {
     Put {
         key: Hash,
-        kind: u32,
+        kind: QueryKind,
         expires: u64,
         body: Vec<u8>,
         counted: bool,
@@ -83,11 +83,11 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    pub(super) fn retained_bytes(&self) -> usize {
+    pub(super) fn unreserved_bytes(&self) -> usize {
         match self {
-            Self::Put { body, .. } => body.len(),
             Self::Get { xquery, .. } => xquery.len(),
-            Self::Sign { .. } => 0,
+            // The live announcement owns capacity for its single publication job.
+            Self::Put { .. } | Self::Sign { .. } => 0,
         }
     }
 }
@@ -234,8 +234,8 @@ impl Job {
                 job,
                 client,
                 key: *key,
-                kind: *kind,
-                options: if *kind == 23 { 3 } else { 1 },
+                kind: kind.block_type(),
+                options: kind.options(),
                 replication: DHT_REPLICATION,
                 expires: *expires,
                 block: body,

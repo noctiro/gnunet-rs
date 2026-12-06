@@ -1,6 +1,7 @@
 //! Official IPC payload ceiling and actual retained-capacity refusal/reuse.
 use super::*;
-use alloc::vec;
+use alloc::{vec, vec::Vec};
+use zeroize::Zeroizing;
 
 #[test]
 fn maximum_dns_body_fits_both_official_ipc_directions_without_transport_assumptions()
@@ -86,5 +87,76 @@ fn owner_payload_limit_refuses_before_allocating_a_request() -> Result<(), Error
         Err(Error::Deadline)
     );
     assert_eq!(engine.requests().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn owned_ingress_moves_the_allocation_and_charges_its_capacity() -> Result<(), Error> {
+    let mut storage = Zeroizing::new(Vec::with_capacity(64));
+    storage.extend_from_slice(&QUERY);
+    let start = storage.as_ptr();
+    let capacity = storage.capacity();
+    let domain = Instance::new();
+    let mut engine = Engine::new(
+        &domain,
+        Limits {
+            clients: 1,
+            requests: 2,
+            bytes: capacity,
+            payload_bytes: QUERY.len(),
+        },
+    )?;
+    let source = engine.attach_source()?;
+    let request =
+        engine.intercept_owned_with(source, OwnedQuery::new(storage)?, 1, 100, |_| Ok(()))?;
+    assert_eq!(engine.payload(request)?, QUERY);
+    assert_eq!(engine.payload(request)?.as_ptr(), start);
+    assert_eq!(engine.payload_bytes(), capacity);
+
+    let copy = || OwnedQuery::copy_from(Query::decode(&QUERY)?);
+    assert_eq!(
+        engine.intercept_owned_with(source, copy()?, 1, 100, |_| Ok(())),
+        Err(Error::Capacity)
+    );
+    assert_eq!(engine.requests().count(), 1);
+    assert_eq!(engine.payload_bytes(), capacity);
+
+    engine.abort(request)?;
+    engine.retire(request)?;
+    assert_eq!(engine.payload_bytes(), 0);
+    assert_eq!(
+        engine.intercept_owned_with(source, copy()?, 1, 100, |_| Err(Error::WouldBlock)),
+        Err(Error::WouldBlock)
+    );
+    assert_eq!(engine.requests().count(), 0);
+    assert_eq!(engine.payload_bytes(), 0);
+    let next = engine.intercept_owned_with(source, copy()?, 1, 100, |_| Ok(()))?;
+    assert_eq!(engine.payload(next)?, QUERY);
+    assert!(matches!(
+        OwnedQuery::new(Zeroizing::new(answer().to_vec())),
+        Err(Error::Malformed)
+    ));
+    Ok(())
+}
+
+#[test]
+fn owned_ingress_uses_the_original_fixed_lane_and_its_byte_budget() -> Result<(), Error> {
+    let domain = Instance::new();
+    let mut arena = [0; QUERY.len()];
+    let lane = arena.as_ptr();
+    let mut engine = FixedEngine::<1, 1>::with_storage(&domain, QUERY.len(), &mut arena)?;
+    let source = engine.attach_source()?;
+    let mut storage = Zeroizing::new(Vec::with_capacity(64));
+    storage.extend_from_slice(&QUERY);
+    let request =
+        engine.intercept_owned_with(source, OwnedQuery::new(storage)?, 1, 100, |_| Ok(()))?;
+    assert_eq!(engine.payload(request)?, QUERY);
+    assert_eq!(engine.payload(request)?.as_ptr(), lane);
+    assert_eq!(engine.payload_bytes(), QUERY.len());
+    engine.abort(request)?;
+    engine.retire(request)?;
+    assert_eq!(engine.payload_bytes(), 0);
+    drop(engine);
+    assert_eq!(arena, [0; QUERY.len()]);
     Ok(())
 }

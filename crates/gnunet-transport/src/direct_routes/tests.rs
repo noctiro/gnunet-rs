@@ -1,8 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify authenticated routes and original receipt state."
-)]
-
 use super::*;
 
 fn identity(key: &EddsaPrivateKey) -> PeerId {

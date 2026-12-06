@@ -9,7 +9,7 @@ use crate::{
     time::Bounds,
     writer::{self, Writer},
 };
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
 use gnunet_hello::{AbsoluteTime, Limits as HelloLimits, SignatureProfile, Workspace};
 use gnunet_peerstore_client_host as ps;
 use gnunet_pils::client::{Announcement, Identity, OperationId};
@@ -19,8 +19,9 @@ use gnunet_transport::{
     own::{Authority, Certificate, OfferId, PublicationBounds},
     signing::ValidationId,
 };
-use gnunet_transport_host::Server;
+use gnunet_transport_ipc_host::Server;
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::peerstore::HELLO_RECORD_OVERHEAD;
 use std::time::Duration;
 /// Original caller tags on the one actual PILS source.
 #[derive(Clone)]
@@ -107,6 +108,7 @@ pub struct Publications<'id> {
     feed: Option<Feed<'id>>,
     hello: Option<HelloIntent<'id>>,
     hello_running: bool,
+    hello_checked_revision: Option<u64>,
     hello_until: Option<u64>,
     hello_publication: Option<PublicationId>,
     refresh_feed: Option<u64>,
@@ -145,6 +147,7 @@ impl<'id> Publications<'id> {
             feed: None,
             hello: None,
             hello_running: false,
+            hello_checked_revision: None,
             hello_until: None,
             hello_publication: None,
             refresh_feed: None,
@@ -197,17 +200,7 @@ impl<'id> Publications<'id> {
                 break;
             }
             try_reserve_bounded(&mut self.rows, self.limits.addresses, 1)?;
-            let prefix = 60usize
-                + gnunet_transport::own_wire::SUBSYSTEM.len()
-                + 1
-                + gnunet_transport::own_wire::KEY.len()
-                + 1;
-            let maximum = self
-                .limits
-                .output
-                .own_record_bytes
-                .checked_sub(prefix)
-                .ok_or(Fault::Capacity)?;
+            let maximum = self.limits.output.own_value_bytes();
             let certificate = Certificate::new(local, self.authority.clone(), maximum)?;
             self.rows.push(Row {
                 certificate,
@@ -397,47 +390,38 @@ impl<'id> Publications<'id> {
         }
         Ok(())
     }
-    /// Capture a verified PILS announcement for the current identity and address set.
-    /// Forward its unchanged purpose7 signature as an ordinary HELLO frame.
-    /// Announcements can lag behind local FEED writes. Only a local resource
-    /// change or the refresh timer schedules a new address publication.
-    ///
-    /// # Errors
-    /// Refuses a mismatched profile, expired HELLO or publication outside local limits.
-    pub fn announcement(
+    /// Project the latest verified PILS announcement into the current local
+    /// address revision, retaining its original purpose7 signature.
+    fn prepare_hello(
         &mut self,
         server: &Server,
+        publication: &PublicationId,
         announcement: Announcement<'_, 'id>,
         now: u64,
     ) -> Result<(), Failure> {
-        if self.lifecycle != Lifecycle::Active || self.hello_running || self.hello.is_some() {
-            return Ok(());
-        }
-        if *announcement.identity() != self.identity {
-            return Ok(());
-        }
         if announcement.signature_profile() != self.limits.signature_profile {
             return Err(Fault::Authentication.into());
+        }
+        let expires = self.identity.expiration().as_micros();
+        if expires <= now
+            || (self.hello_publication.as_ref() == Some(publication)
+                && self.hello_until.is_some_and(|until| until > now))
+        {
+            return Ok(());
         }
         let hello = self
             .announcement
             .parse_block(announcement.block(), self.limits.hello)
             .map_err(Fault::from)?;
-        let expires = self.identity.expiration().as_micros();
-        if expires < now {
-            return Err(Fault::Timeout.into());
-        }
         if hello.address_count() == 0 || !server.addresses_match(hello) {
             return Ok(());
         }
-        let id = server.address_snapshot()?.id().clone();
-        if self.hello_publication.as_ref() == Some(&id)
-            && self.hello_until.is_some_and(|until| until > now)
-        {
-            return Ok(());
-        }
         let length = hello.message_len()?;
-        if length.checked_add(95).ok_or(Fault::Overflow)? > self.limits.output.hello_record_bytes {
+        if length
+            .checked_add(HELLO_RECORD_OVERHEAD)
+            .ok_or(Fault::Overflow)?
+            > self.limits.output.hello_record_bytes()
+        {
             return Err(Fault::Capacity.into());
         }
         let mut frame = allocate(length)?;
@@ -449,7 +433,7 @@ impl<'id> Publications<'id> {
             .ok_or(Fault::Overflow)?;
         self.hello = Some(HelloIntent {
             task: HelloTask {
-                publication: id,
+                publication: publication.clone(),
                 identity: self.identity,
                 bounds,
                 cache_expiry: expires,
@@ -526,19 +510,10 @@ impl<'id> Publications<'id> {
                     .local_addresses()
                     .find(|a| *a.lease == lease)
                     .ok_or(Fault::Stale)?;
-                let prefix = 60
-                    + gnunet_transport::own_wire::SUBSYSTEM.len()
-                    + 1
-                    + gnunet_transport::own_wire::KEY.len()
-                    + 1;
                 self.rows[i].certificate = Certificate::new(
                     local,
                     self.authority.clone(),
-                    self.limits
-                        .output
-                        .own_record_bytes
-                        .checked_sub(prefix)
-                        .ok_or(Fault::Capacity)?,
+                    self.limits.output.own_value_bytes(),
                 )?;
                 self.rows[i].stored_by_service = false;
                 self.rows[i].refresh = Some(0);
@@ -628,9 +603,46 @@ impl<'id> Publications<'id> {
                 }
             }
         }
-        if hello_sink.idle()
-            && let Some(intent) = self.hello.take()
-        {
+        self.advance_hello(server, pils, hello_sink, now)
+    }
+
+    fn advance_hello(
+        &mut self,
+        server: &Server,
+        pils: &Pils<'id, SignTask>,
+        hello_sink: &mut HelloSink<'id, HelloTask<'id>>,
+        now: u64,
+    ) -> Result<bool, Failure> {
+        // The admitted helper owns the old frame through its real retirement.
+        // PILS retains the latest verified observation until we can admit again.
+        if self.hello_running || !hello_sink.idle() {
+            return Ok(false);
+        }
+        let Some(announcement) = pils.announcement() else {
+            self.hello = None;
+            return Ok(false);
+        };
+        let identity = *announcement.identity();
+        if identity != self.identity {
+            self.hello = None;
+            return Ok(false);
+        }
+        let changed = self.hello_checked_revision != Some(identity.revision());
+        if !changed && self.hello.is_none() {
+            return Ok(false);
+        }
+        let snapshot = server.address_snapshot()?;
+        if changed {
+            self.hello = None;
+            self.prepare_hello(server, snapshot.id(), announcement, now)?;
+            self.hello_checked_revision = Some(identity.revision());
+        }
+        if let Some(intent) = self.hello.take() {
+            // Communicator changes can precede the corresponding PILS reply.
+            // A prepared frame then no longer describes the live address set.
+            if &intent.task.publication != snapshot.id() || intent.expires <= now {
+                return Ok(false);
+            }
             if !intent.task.bounds.live(now) {
                 return Err(Fault::Deadline.into());
             }
@@ -638,8 +650,10 @@ impl<'id> Publications<'id> {
                 profile: self.limits.signature_profile,
                 hello: self.limits.hello,
                 now: AbsoluteTime::from_micros(now),
-                until: intent.task.bounds.expires.min(intent.expires),
-                hard: intent.task.bounds.hard,
+                bounds: Some(gnunet_service_runtime::clock::Bounds::from_targets(
+                    AbsoluteTime::from_micros(intent.task.bounds.expires.min(intent.expires)),
+                    intent.task.bounds.hard,
+                )?),
                 grace: self.limits.retirement,
             };
             match hello_sink.start(intent.task, intent.frame, options) {
@@ -747,6 +761,7 @@ impl<'id> Publications<'id> {
         self.rows.clear();
         self.identity = identity;
         self.authority = Authority::from_verified_peer(identity.peer());
+        self.hello_checked_revision = None;
         self.hello_until = None;
         self.hello_publication = None;
         self.lifecycle = Lifecycle::Active;

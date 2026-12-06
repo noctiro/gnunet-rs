@@ -96,7 +96,7 @@ fn element_hash(
         return Err(gnunet_types::Error::TooLarge);
     }
     let size = u16::try_from(element.data.len()).map_err(|_| gnunet_types::Error::TooLarge)?;
-    Ok(gnunet_crypto::hash512_parts(&[
+    Ok(gnunet_hash::hash512_parts(&[
         &abi.order.u16(size),
         &abi.order.u16(element.kind),
         element.data,

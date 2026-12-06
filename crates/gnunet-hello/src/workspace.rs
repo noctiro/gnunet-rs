@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "alloc")]
 use core::fmt;
 #[cfg(feature = "alloc")]
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_types::Error;
 
 /// Caller-selected address backing for consumers that can run without an allocator.

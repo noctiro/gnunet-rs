@@ -1,10 +1,9 @@
 //! Real std socket/byte observer for the production current TRANSPORT codecs.
-#![expect(
-    clippy::print_stdout,
-    reason = "The observer retains actual protocol observations"
-)]
 use gnunet_client::transport::{PeerId, Request, Response, Start};
-use std::error::Error;
+use std::{
+    error::Error,
+    io::{self, Write},
+};
 
 const PEER: PeerId = PeerId([0x11; 32]);
 const MESSAGE: [u8; 8] = [0, 8, 0, 0, 0, 0, 0, 1];
@@ -23,7 +22,7 @@ fn unhex(text: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
         .collect()
 }
-fn vectors() -> Result<(), Box<dyn Error>> {
+fn vectors(output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let mut buffer = [0; 128];
     let mut rows = Vec::new();
     for (name, request) in [
@@ -68,10 +67,10 @@ fn vectors() -> Result<(), Box<dyn Error>> {
         }
         rows.push(format!("\"{name}\":\"{}\"", hex(&buffer[..len])));
     }
-    println!("{{{}}}", rows.join(","));
+    writeln!(output, "{{{}}}", rows.join(","))?;
     Ok(())
 }
-fn decode(text: &str) -> Result<(), Box<dyn Error>> {
+fn decode(text: &str, output: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let bytes = unhex(text)?;
     let mut buffer = vec![0; 65535];
     let (direction, len) = match Request::decode(&bytes) {
@@ -81,10 +80,11 @@ fn decode(text: &str) -> Result<(), Box<dyn Error>> {
         }
         Err(error) => return Err(error.into()),
     };
-    println!(
+    writeln!(
+        output,
         "{{\"direction\":\"{direction}\",\"reencoded\":\"{}\"}}",
         hex(&buffer[..len])
-    );
+    )?;
     Ok(())
 }
 #[cfg(unix)]
@@ -93,11 +93,12 @@ mod unix;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
+    let mut output = io::stdout().lock();
     match (args.get(1).map(String::as_str), args.get(2)) {
-        (Some("vectors"), None) => vectors(),
-        (Some("decode"), Some(bytes)) => decode(bytes),
+        (Some("vectors"), None) => vectors(&mut output),
+        (Some("decode"), Some(bytes)) => decode(bytes, &mut output),
         #[cfg(unix)]
-        (Some(mode), Some(path)) => unix::run(mode, std::path::Path::new(path)),
+        (Some(mode), Some(path)) => unix::run(mode, std::path::Path::new(path), &mut output),
         #[cfg(not(unix))]
         (Some(_), Some(_)) => Err("socket observation requires Unix sockets".into()),
         _ => Err("vectors | decode HEX | serve UNIXPATH | probe UNIXPATH".into()),

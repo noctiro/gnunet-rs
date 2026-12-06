@@ -50,4 +50,9 @@ partial private image, stored score or guessed cursor is adopted.
 
 ## Statistics
 
-The five official nonpersistent STATISTICS keys are emitted under `revocation` from CORE connection and SETU result callbacks. Separate monotonic connection/disconnection contributions produce the signed peers-connected gauge. One original native UPDATE is pending at a time; its counter position advances only after the same source wholly writes it. Source loss/error permanently fences that publisher, preserves uncertain deltas, and does not replay them on another MQ. Statistics failure does not stop healthy revocation business; final bounded drain completes before Resolver retirement. These local write facts are not remote processing, replication, persistence or fsync receipts.
+CORE connection and SETU result callbacks feed the five official nonpersistent
+STATISTICS keys under `revocation`. The peers-connected gauge uses signed
+updates: disconnects spend only credit from whole-written connects on the same
+[publisher](../../adapters/statistics-std/src/producer.rs).
+Statistics failure leaves healthy revocation work running. Final drain
+completes before Resolver retirement.

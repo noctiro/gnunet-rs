@@ -7,7 +7,10 @@ use crate::{
 use gnunet_gnsrecord::ZoneKey;
 use gnunet_reclaim::{AttributeList, ListLimits, PresentationList, Uri};
 use gnunet_reclaim_client_host::{Client, Iterator, Outcome, Progress, ipc};
-use gnunet_rest::{base64, oidc, route::Endpoint};
+use gnunet_rest::{
+    base64, oidc,
+    route::{Endpoint, Router, openid_path},
+};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
 use std::{cell::RefCell, future::poll_fn, rc::Rc, sync::Arc, time::Duration};
@@ -15,14 +18,16 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 mod authorization;
 mod claims;
+mod issuer;
+use issuer::{ISSUER_FIELD_BYTES, Issuer};
 /// Explicit owned signer/issued-state storage and actual durable commit driver.
 pub mod persistence;
 /// The algorithm is selected by explicit caller authority, never a JWT header.
 pub enum Signer {
     /// RS256 with an owned RSA key and OS-backed signature blinding.
-    Rs256(gnunet_oidc_crypto_host::Rsa),
+    Rs256(gnunet_oidc_signing_host::Rsa),
     /// Explicit HS512 provider; never an RSA failure fallback.
-    Hs512(gnunet_oidc_crypto_host::Hs512),
+    Hs512(gnunet_oidc_signing_host::Hs512),
 }
 impl Signer {
     fn algorithm(&self) -> &'static [u8] {
@@ -158,36 +163,6 @@ impl State {
         })
     }
 }
-const ISSUER_FIELD_BYTES: usize = 4096;
-struct Issuer {
-    origin: Zeroizing<Vec<u8>>,
-    login_ui: Zeroizing<Vec<u8>>,
-    client_secret: Option<Zeroizing<Vec<u8>>>,
-}
-impl Issuer {
-    fn new(origin: &[u8], login_ui: &[u8], client_secret: Option<&[u8]>) -> Result<Self, Error> {
-        for uri in [origin, login_ui] {
-            if uri.is_empty()
-                || uri.len() > ISSUER_FIELD_BYTES
-                || !(uri.starts_with(b"http://") || uri.starts_with(b"https://"))
-                || uri.iter().any(|b| matches!(b, 0..=32 | 127 | b'#'))
-            {
-                return Err(Fault::InvalidInput.into());
-            }
-        }
-        if origin.ends_with(b"/") || origin.contains(&b'?') {
-            return Err(Fault::InvalidInput.into());
-        }
-        if client_secret.is_some_and(|s| s.is_empty() || s.len() > ISSUER_FIELD_BYTES) {
-            return Err(Fault::InvalidInput.into());
-        }
-        Ok(Self {
-            origin: copy(origin)?,
-            login_ui: copy(login_ui)?,
-            client_secret: client_secret.map(copy).transpose()?,
-        })
-    }
-}
 /// Actual reusable OIDC provider. Constructor receives explicit owned signing key;
 /// it does not read old C/Rust key files, create a key, spawn or access a network.
 pub struct Provider {
@@ -205,7 +180,7 @@ fn slots<T>(n: usize) -> Result<Vec<Option<T>>, Error> {
     Ok(out)
 }
 impl Provider {
-    /// Explicit origin/login URI and optional confidential-client secret. Secrets
+    /// Explicit issuer URL/login URI and optional confidential-client secret. Secrets
     /// remain owned/zeroizing; absence enables only public clients with PKCE.
     pub fn new(
         clock: Arc<dyn RuntimeClock>,
@@ -238,6 +213,9 @@ impl Provider {
     /// Original shared clock domain; this does not confer service readiness.
     pub fn clock(&self) -> Arc<dyn RuntimeClock> {
         self.clock.clone()
+    }
+    pub(crate) fn router(&self) -> Result<Router<'_>, Error> {
+        self.issuer.url.router()
     }
     fn now(&self) -> Result<u64, Error> {
         let now = match self.clock.sample() {
@@ -322,20 +300,17 @@ impl Provider {
     fn discovery(&self, cap: usize) -> Result<Response, Error> {
         let mut json = Json::new(cap)?;
         json.raw(b"{\"issuer\":")?;
-        json.string(&self.issuer.origin)?;
+        json.string(self.issuer.url.original())?;
         for (field, path) in [
-            (
-                b"authorization_endpoint".as_slice(),
-                b"/openid/authorize".as_slice(),
-            ),
-            (b"token_endpoint", b"/openid/token"),
-            (b"userinfo_endpoint", b"/openid/userinfo"),
-            (b"jwks_uri", b"/jwks.json"),
+            (b"authorization_endpoint".as_slice(), openid_path::AUTHORIZE),
+            (b"token_endpoint", openid_path::TOKEN),
+            (b"userinfo_endpoint", openid_path::USERINFO),
+            (b"jwks_uri", openid_path::JWKS),
         ] {
             json.raw(b",")?;
             json.string(field)?;
             json.raw(b":")?;
-            let mut uri = copy(&self.issuer.origin)?;
+            let mut uri = copy(self.issuer.url.base())?;
             uri.try_reserve_exact(path.len())
                 .map_err(|_| Fault::Capacity)?;
             uri.extend_from_slice(path);
@@ -634,11 +609,15 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                 bound: provider.bound(now, Duration::from_secs(3))?,
             });
         }
-        let mut cookie = Json::new(128)?;
+        let prefix = provider.issuer.url.prefix();
+        let mut cookie = Json::new(128 + prefix.len())?;
         cookie.raw(b"Identity=")?;
         cookie.raw(&identity)?;
-        cookie.raw(b";Max-Age=3;Path=/openid;HttpOnly;SameSite=Lax")?;
-        if provider.issuer.origin.starts_with(b"https://") {
+        cookie.raw(b";Max-Age=3;Path=")?;
+        cookie.raw(prefix)?;
+        cookie.raw(openid_path::NAMESPACE)?;
+        cookie.raw(b";HttpOnly;SameSite=Lax")?;
+        if provider.issuer.url.secure() {
             cookie.raw(b";Secure")?;
         }
         Response::empty(200)
@@ -1015,7 +994,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
             fields.attributes,
             fields.presentations,
             subject,
-            &provider.issuer.origin,
+            provider.issuer.url.original(),
             Some(claims::Token {
                 audience: &client,
                 nonce: fields.nonce,
@@ -1254,7 +1233,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                         attributes,
                         presentations,
                         subject,
-                        &provider.issuer.origin,
+                        provider.issuer.url.original(),
                         None,
                         self.limits.output_bytes,
                     )?;

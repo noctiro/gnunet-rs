@@ -1,8 +1,4 @@
 //! Actual official request/response routing against a small deterministic backend.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible service tests assert protocol fields, accounting and before-effect refusal"
-)]
 use gnunet_datastore::{backend::*, *};
 use gnunet_types::Error;
 use gnunet_wire::official::{

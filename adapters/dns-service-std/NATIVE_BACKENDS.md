@@ -1,137 +1,38 @@
 # Native DNS backends
 
-The shared DNS host implements raw helper/TUN sources, Windows WinDivert capture
-and Apple DNS proxy providers using original application flows.
-Native receiving-path qualification remains separate from implemented SDK
-ownership and service orchestration. Open implementation work belongs in
-[implementation status](../../IMPLEMENTATION_STATUS.md).
-
 ## Shared engine and reply authority
 
-The official DNS service sends DNS bytes and opaque request IDs to monitors and
-PRE/POST providers. Its [client messages](../../crates/gnunet-wire/src/official/dns.rs)
-carry no IP header, interface index or native flow handle. All sources use one
-[payload engine](../../crates/gnunet-dns-interception/src/engine.rs), with the same
-phase ordering, subscriber snapshots, rewrite/drop rules, resolver correlation
-and output effects. PRE answers still enter POST processing.
-
-Each source supplies a DNS view and its private reply owner together. Raw
-adapters validate IP/UDP once, retain the original storage and reply tuple, and
-encode their own reply framing. The Apple adapter retains its SDK endpoint
-beside exact DNS bytes and writes DNS bytes directly. Gateway admission binds
-that owner to the original core request and source; it does not select packet
-framing. Native metadata cannot manufacture a reply permit.
-
-| Owner | Retained state |
-| --- | --- |
-| Source | Original process, device, capture session or bounded flow table. |
-| Native flow | Original SDK object, non-reused identity and original endpoints. |
-| Request | Core request/source identity, noncloneable reply permit and fixed deadline. |
-| Output | Original effect, immutable bytes, native submission and callback loans. |
-
-Preparation performs fallible host frame allocation and encoding before
-reserving an effect. Queue rejection returns the original bytes and permit.
-Successful native submission consumes its endpoint; a completion cannot recreate
-that authority. Source shutdown closes admission before requesting native close,
-then preserves pending callback loans through retirement. Failure of one
-application flow aborts only its requests. Address tuples, PIDs and interface
-indices cannot replace these owners.
-
-Resource contracts and APIs are documented in the [DNS host](README.md) and
-[native flow boundary](../native-std/DNS_PROXY.md). Callback publication uses
-reserved one-shot slots and remains independent of read capacity. Native
-operation completion, callback disposal and application consumption remain
-separate observations.
-
-Native packet and flow outputs record whether the owner requested cancellation
-or the local send deadline expired. A late native completion still reports its
-actual acceptance or failure against the original operation.
+The [official client codec](../../crates/gnunet-wire/src/official/dns.rs) exposes
+DNS payloads and request IDs. The [host](README.md) owns native framing: it
+admits the payload with its original reply permit, prepares output before
+reserving the effect, and settles it from the original native completion.
+A native failure can retire one flow without discarding unrelated requests.
+The [engine](../../crates/gnunet-dns-interception/src/engine.rs) owns phase
+ordering; PRE answers still enter POST.
 
 ## Apple provider path
 
-The `dns-proxy` native feature supplies the bounded controller, UDP/TCP flow
-owners and Network.framework connections. The
-[macOS executable](../../apps/gnunet-service-dns/macos/README.md) enters
-system-extension mode. The [iOS SDK](../../platform/ios/README.md) attaches to a
-containing application's DNS proxy extension. Both drive the Rust foreground on
-one worker thread. Stop closes admission and waits for resource leases held by
-native owners and their callback contexts.
+The [macOS system extension](../../apps/gnunet-service-dns/macos/README.md) and
+[Apple app extensions](../../platform/apple/README.md#dns-proxy-provider) use
+the same [provider host](../apple-dns-provider-std/README.md). Their guides own
+packaging, signing and activation. For callback ownership, UDP scheduling and
+TCP relay, see [Apple application flows](README.md#apple-application-flows).
 
-UDP flows enter the existing gateway and GNUnet monitor/PRE/POST pipeline.
-TCP flows enter a bounded byte relay preserving order and half-close. A submitted
-receive or FIN waits for its original callback across connection readiness
-changes. The active relay delivers a receive's final data prefix before its
-accompanying error. Both paths use the same service's configuration,
-diagnostics and shutdown orchestration.
-[DNS proxy flow contract](https://developer.apple.com/documentation/networkextension/nednsproxyprovider),
-[TCP flow API](https://developer.apple.com/documentation/networkextension/neappproxytcpflow)
+The [native binding](../apple-dns-proxy/README.md#flow-availability-and-endpoints)
+defines route authority for opaque endpoints and scoped addresses. Site-local
+TCP preserves application bindings. Unbound flows can use a native route or the
+configured [default site interface](../dns-config-std/README.md#apple-provider-settings).
+A numeric socket fallback cannot serve a flow that requires the original
+interface. Verify recursion, route replacement and original-zone delivery
+on the signed provider.
 
-Modern flow selectors retain original `nw_endpoint_t` objects, including opaque
-hostname, Bonjour and URL endpoints. No address lookup or numeric conversion is
-needed to return an original UDP endpoint or create its TCP upstream. UDP uses
-the original local endpoint when present and checks the same flow again after
-opening. Scoped UDP unicast peers require an explicit zone and that original
-local endpoint. TCP checks a link-local peer's explicit zone against the retained
-original interface. Legacy site-local TCP is refused because the SDK does not
-expose the original TCP local endpoint needed to qualify its site zone.
-[Native endpoint contract](../native-std/DNS_PROXY.md#flow-availability-and-endpoints)
-
-The configured GNUnet DNS resolver and PRE replies supply DNS bytes. Its
-ordinary gateway completes one answer per request. The separate
-[native multicast exchange](../native-std/DNS_PROXY.md#native-multicast-exchange)
-keeps the original group and bound interface and observes each unicast sender
-from its message. The provider's explicit port 53 relay checks the original
-DNS ID, opcode and questions and checks section framing. It cancels the group
-after the first valid match and retains that sender through the original flow
-write. Its fixed deadline starts at the native read. Ordinary unicast work
-in the same batch stays eligible while group operations wait for callbacks.
-This relay is disabled by default. iOS deployments enabling it require Apple's
-[multicast entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.multicast).
-
-Apple's DNS proxy delivers application flows for UDP and TCP port 53. Full mDNS
-uses port 5353, interface-specific memberships and asynchronous responses.
-The proxy exposes neither those flows nor the application's membership state.
-Full interception also needs delivery to the original socket according to its
-memberships. The packet filter API can pass, drop or delay the original packet.
-Apple lists the legacy socket-filter registration and injection interfaces as
-unsupported since macOS 11.
-[Apple DNS proxy](https://developer.apple.com/documentation/networkextension/nednsproxyprovider?language=objc)
-[Apple packet filter](https://developer.apple.com/documentation/networkextension/nefilterpacketprovider)
-[Apple kernel extension policy](https://developer.apple.com/support/kernel-extensions/)
-[RFC 6762](https://www.rfc-editor.org/rfc/rfc6762)
-
-Provider upstreams use Network.framework. TCP binds the connection to the exact
-original flow and retains its remote endpoint. macOS copies the flow's native
-metadata to the connection parameters. Application-bound and link-local flows
-use the original native interface object. Other admitted TCP flows use normal
-route selection. UDP retains explicit configured resolver peers and the shared
-pure DNSSTUB scheduler. A failed peer or flow does not replace another owner.
-The BSD socket variant requires a matching numeric endpoint and zone. Native
-qualification must check recursion, interface replacement and socket replacement.
-
-Provider UDP readiness and submitted sends have fixed monotonic bounds, including
-while canonical time is unavailable. Expiry stops only the original peer; native
-callback loans remain retained until disposal. The pre-canonical guard neither
-starts new I/O nor consumes a live receive result. A pending original native send
-cannot retain a later DNSSTUB attempt indefinitely: that new attempt receives a
-local refusal so the unchanged retry order can advance.
-Failed cache generations retain their loans in a bounded retirement arena while
-new generations can open. If that arena is full, the original endpoint and
-opening token remain queued until capacity returns; native readiness timing
-starts when the connection is actually created.
-
-The [bundle helper](../../apps/gnunet-service-dns/macos/README.md#assemble-the-bundle)
-produces unsigned system-extension files and signing entitlements. A containing
-application source supplies the AppKit lifecycle, explicit activation and
-serialized `NEDNSProxyManager` operations. The application bundle helper embeds
-the exact provider and emits separate signing inputs. Node staging checks and
-preserves the signed containing app for deployment to `/Applications`.
-Provider activation, official IPC readiness and original-zone delivery are
-distinct observations.
-[Signed application staging](../../apps/gnunet-service-dns/macos/README.md#stage-and-activate-a-signed-application),
-[Deployment requirements](https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment),
-[provider entry](https://developer.apple.com/documentation/networkextension/neprovider/startsystemextensionmode%28%29),
-[manager configuration](https://developer.apple.com/documentation/networkextension/nednsproxymanager)
+The optional [native multicast exchange](../apple-dns-proxy/README.md#native-multicast-exchange)
+uses the original group and interface and returns the first matching DNS answer.
+It is disabled by default and requires the
+[multicast entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.multicast)
+on iOS. The DNS Proxy receives DNS flows on port 53. Full mDNS interception
+also needs port 5353 and application socket membership, which this provider
+does not expose; see [extensions](../../IMPLEMENTATION_STATUS.md#extensions).
 
 ## FreeBSD receiving path
 
@@ -141,19 +42,21 @@ reads back those IDs under the original sweep deadline. FreeBSD selects the
 VNET from the calling thread, so this operation runs in the helper's existing
 jail context. UDP delivery authority comes from the original receiving path.
 [FreeBSD 14.5 PF ioctl](https://github.com/freebsd/freebsd-src/blob/releng/14.5/sys/netpfil/pf/pf_ioctl.c),
-[FreeBSD 15.0 PF ioctl](https://github.com/freebsd/freebsd-src/blob/releng/15.0/sys/netpfil/pf/pf_ioctl.c)
+[FreeBSD 15.1 PF ioctl](https://github.com/freebsd/freebsd-src/blob/releng/15.1/sys/netpfil/pf/pf_ioctl.c)
 
 The [PF fallback](PF.md#runtime-policy-observation) retires the capture when
 its original route socket reports a receive-queue overrun. FreeBSD reports
 this through `SO_RERROR`.
 [FreeBSD routing socket delivery](https://github.com/freebsd/freebsd-src/blob/releng/14.5/sys/net/rtsock.c#L316)
 
-PF diversion is a capture candidate. FreeBSD 14.5 `PF_DIVERT` supports IPv4/IPv6,
-but its outgoing metadata uses INADDR_ANY, its incoming interface-name slot is
-eight bytes including the terminator, and its source notes an IPv6 reinjection
-defect. Copying this sockaddr does not establish original-zone delivery for all
-interfaces.
-[Native implementation](https://github.com/freebsd/freebsd-src/blob/releng/14.5/sys/netinet/ip_divert.c)
+FreeBSD 14.5 PF does not divert IPv6 packets. FreeBSD 15.1 adds PF IPv6
+capture, but the diversion socket still returns a `sockaddr_in` and carries
+no receiving UDP PCB. Input reinjection resolves the interface name again
+and queues the packet for IP input, where UDP selects a recipient. This
+cannot preserve the original interface or receiving socket across replacement.
+[FreeBSD 14.5 PF](https://github.com/freebsd/freebsd-src/blob/releng/14.5/sys/netpfil/pf/pf.c) ·
+[PF IPv6 diversion change](https://github.com/freebsd/freebsd-src/commit/e5cf3437275f) ·
+[FreeBSD 15.1 reinjection](https://github.com/freebsd/freebsd-src/blob/releng/15.1/sys/netinet/ip_divert.c)
 
 Per-interface diversion ports distinguish configured capture bindings without
 pinning the packet's original interface or receiving UDP socket. Name/index
@@ -303,14 +206,18 @@ before applying any bypass mark. Missing kernel cookie support or a namespace
 mismatch refuses setup or a reply before submission.
 
 Startup awaits `PacketSource::transparent` while the native worker resolves
-the configured links. One worker holds the original namespace-bound
+the configured links and the original link watcher drains after the listeners
+bind. Retirement of a configured ingress or loss of watch notifications
+prevents service readiness. One worker holds the original namespace-bound
 `NETLINK_ROUTE` query socket. Each `RTM_GETLINK` observation checks the original
 name, index, interface role, master membership and VRF classification together.
 VRF probes also check the original master.
 At most one probe is outstanding. The reactor applies each result only to its
-original input or reply attempt after draining the original link watch. Every
-native send attempt uses fresh evidence. An overdue probe retires the capture
-generation. The service waits for that worker to exit before reattaching or
+original input or reply attempt after draining the original link watch. Before
+sending, the service drains the watch again after preparing the reply socket
+and checks the original ingress. An intervening topology event or watch
+backlog defers submission; a later attempt requires fresh evidence. An overdue
+probe retires the capture generation. The service waits for that worker to exit before reattaching or
 reporting shutdown. Before reusing a netlink sequence, the query owner binds a
 new socket in the same namespace while the old port is still owned.
 

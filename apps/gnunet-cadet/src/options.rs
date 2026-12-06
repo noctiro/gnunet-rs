@@ -167,7 +167,7 @@ impl Selection {
         if name.len() > 4096 || name.contains(&0) {
             return Err("port name exceeds4096bytes or contains NUL".into());
         }
-        let port = gnunet_crypto::hash512(&name);
+        let port = gnunet_hash::hash512(&name);
         Ok(Command::Stream(Settings {
             mode,
             port,
@@ -181,7 +181,7 @@ impl Selection {
 }
 fn peer_identity(bytes: &[u8]) -> Result<[u8; 32], Cause> {
     let mut peer = [0; 32];
-    if bytes.len() != 52 || gnunet_gnsrecord::decode_base32(bytes, &mut peer)? != peer.len() {
+    if bytes.len() != 52 || gnunet_types::base32::decode(bytes, &mut peer)? != peer.len() {
         return Err("PEER must be a 52-character GNUnet peer identity".into());
     }
     Ok(peer)

@@ -78,6 +78,17 @@ impl<'a> Workspace<'a> {
         self.names.zeroize();
         self.work.zeroize();
     }
+
+    fn use_and_clear<T>(&mut self, use_scratch: impl FnOnce(&mut Self) -> T) -> T {
+        struct Clear<'a, 'storage>(&'a mut Workspace<'storage>);
+        impl Drop for Clear<'_, '_> {
+            fn drop(&mut self) {
+                self.0.clear();
+            }
+        }
+        let clear = Clear(self);
+        use_scratch(clear.0)
+    }
 }
 impl Drop for Workspace<'_> {
     fn drop(&mut self) {
@@ -128,31 +139,18 @@ impl<'a, I: Idna> Codec<'a, I> {
         text: &str,
         output: &mut [u8],
     ) -> Result<usize, Error> {
-        self.scratch.clear();
-        let result = (|| {
+        self.scratch.use_and_clear(|scratch| {
             if text.len() > self.limits.input_bytes {
                 return Err(Error::TooLarge);
             }
             if text.as_bytes().contains(&0) {
                 return Err(Error::InvalidInput);
             }
-            let cap = self
-                .scratch
-                .stage
-                .len()
-                .min(self.limits.output_bytes)
-                .min(65535);
-            let mut out = helpers::Writer::new(&mut self.scratch.stage[..cap]);
+            let cap = scratch.stage.len().min(self.limits.output_bytes).min(65535);
+            let mut out = helpers::Writer::new(&mut scratch.stage[..cap]);
             let (kind, text) = gns::parse_boxes(kind, text, &mut out, self.limits.depth)?;
             if dns::supported(kind) {
-                dns::parse(
-                    kind,
-                    text,
-                    &mut out,
-                    self.idna,
-                    self.scratch.names,
-                    self.scratch.work,
-                )?;
+                dns::parse(kind, text, &mut out, self.idna, scratch.names, scratch.work)?;
             } else if kind == RecordType::PHONE {
                 phone::parse(text, &mut out)?;
             } else if abd::supported(kind) {
@@ -166,11 +164,9 @@ impl<'a, I: Idna> Codec<'a, I> {
             if n > output.len() {
                 return Err(Error::Capacity);
             }
-            output[..n].copy_from_slice(&self.scratch.stage[..n]);
+            output[..n].copy_from_slice(&scratch.stage[..n]);
             Ok(n)
-        })();
-        self.scratch.clear();
-        result
+        })
     }
     /// Convert binary record data to the actual active plugin's UTF-8 text,
     /// without a terminating NUL. This performs no record authorization, key
@@ -181,13 +177,29 @@ impl<'a, I: Idna> Codec<'a, I> {
         data: &[u8],
         output: &mut [u8],
     ) -> Result<usize, Error> {
-        self.scratch.clear();
-        let result = (|| {
+        self.with_value_text(kind, data, |text| {
+            let n = text.len();
+            let output = output.get_mut(..n).ok_or(Error::Capacity)?;
+            output.copy_from_slice(text.as_bytes());
+            Ok(n)
+        })?
+    }
+
+    /// Lend the complete plugin text to a synchronous visitor, without copying
+    /// it out of staging. Invalid values do not call the visitor. The workspace
+    /// is erased when the visit ends, including when the visitor unwinds.
+    pub fn with_value_text<T>(
+        &mut self,
+        kind: RecordType,
+        data: &[u8],
+        visit: impl FnOnce(&str) -> T,
+    ) -> Result<T, Error> {
+        self.scratch.use_and_clear(|scratch| {
             if data.len() > self.limits.input_bytes || data.len() > 65535 {
                 return Err(Error::TooLarge);
             }
-            let cap = self.scratch.stage.len().min(self.limits.output_bytes);
-            let mut out = helpers::Writer::new(&mut self.scratch.stage[..cap]);
+            let cap = scratch.stage.len().min(self.limits.output_bytes);
+            let mut out = helpers::Writer::new(&mut scratch.stage[..cap]);
             let (kind, data) = gns::format_boxes(kind, data, &mut out, self.limits.depth)?;
             if dns::supported(kind) {
                 dns::format(
@@ -195,8 +207,8 @@ impl<'a, I: Idna> Codec<'a, I> {
                     data,
                     &mut out,
                     self.idna,
-                    self.scratch.names,
-                    self.scratch.work,
+                    scratch.names,
+                    scratch.work,
                     self.limits.dns_work,
                 )?;
             } else if kind == RecordType::PHONE {
@@ -209,15 +221,9 @@ impl<'a, I: Idna> Codec<'a, I> {
                 gns::format(kind, data, &mut out)?;
             }
             let n = out.len();
-            core::str::from_utf8(&self.scratch.stage[..n]).map_err(|_| Error::Malformed)?;
-            if n > output.len() {
-                return Err(Error::Capacity);
-            }
-            output[..n].copy_from_slice(&self.scratch.stage[..n]);
-            Ok(n)
-        })();
-        self.scratch.clear();
-        result
+            let text = core::str::from_utf8(&scratch.stage[..n]).map_err(|_| Error::Malformed)?;
+            Ok(visit(text))
+        })
     }
 }
 

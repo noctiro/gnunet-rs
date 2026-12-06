@@ -270,10 +270,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert bounded peer membership transitions"
-    )]
     fn replacement_and_miss_update_exact_live_evidence() -> Result<(), Error> {
         let local = peer(1);
         let current =

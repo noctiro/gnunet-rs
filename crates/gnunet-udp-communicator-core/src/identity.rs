@@ -1,5 +1,5 @@
 use crate::PeerId;
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
+use gnunet_eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_session_crypto::{
     Prk,
     elligator::{self, Representative},

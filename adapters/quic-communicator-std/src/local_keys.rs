@@ -6,7 +6,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use quinn::crypto::{AeadKey, CryptoError, HandshakeTokenKey, HmacKey};
 use sha2::Sha256;
 use std::{io, sync::Arc};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const TAG_LEN: usize = 16;
 const RESET_SIGNATURE_LEN: usize = 32;
@@ -35,7 +35,8 @@ impl HmacKey for ResetKey {
     fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
         let mut mac = self.0.clone();
         mac.update(data);
-        let tag = Zeroizing::new(mac.finalize().into_bytes());
+        let tag: Zeroizing<[u8; RESET_SIGNATURE_LEN]> =
+            Zeroizing::new(mac.finalize().into_bytes().into());
         // Quinn sizes the destination using signature_len().
         signature_out.copy_from_slice(tag.as_ref());
     }
@@ -55,8 +56,8 @@ struct TokenKey(Hkdf<Sha256>);
 
 impl TokenKey {
     fn new(seed: &[u8; 64]) -> Self {
-        let (prk, hkdf) = Hkdf::<Sha256>::extract(None, seed);
-        let _prk = Zeroizing::new(prk);
+        let (mut prk, hkdf) = Hkdf::<Sha256>::extract(None, seed);
+        prk.as_mut_slice().zeroize();
         Self(hkdf)
     }
 }
@@ -119,10 +120,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "assert checksum and token interoperability"
-    )]
     fn handshake_token_authenticates_entropy_and_aad() -> Result<(), CryptoError> {
         let key = TokenKey::new(&[1; 64]);
         let salt = [2; 16];

@@ -10,7 +10,7 @@ pub enum Error {
     /// Original CADET CLIENT cause.
     Cadet(cadet::Error),
     /// Original native randomness provider failure.
-    Entropy(getrandom::Error),
+    Entropy(gnunet_native::entropy::ProviderError),
 }
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,7 +28,7 @@ impl std::error::Error for Error {
             Self::Io(e) => Some(e),
             Self::Protocol(e) => Some(e),
             Self::Cadet(e) => Some(e),
-            Self::Entropy(_) => None,
+            Self::Entropy(e) => Some(e),
         }
     }
 }

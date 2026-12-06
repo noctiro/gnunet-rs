@@ -1,16 +1,12 @@
 //! The real Resolver service host serves official frames on each native OS.
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert exact native service replies, original request IDs and normal shutdown"
-)]
 use gnunet_client::resolver::{Family, Request, Response, WireId};
 use gnunet_config::Configuration;
 use gnunet_resolver_host::{
     MachineInputs, Report,
     startup::{
-        EmbeddedDns, EmbeddedSettings, foreground_configured, foreground_tcp, native_family,
-        serve_embedded,
+        DatagramInputs, EmbeddedDns, EmbeddedSettings, foreground_configured, foreground_tcp,
+        native_family, serve_embedded,
     },
 };
 use gnunet_service_runtime::clock::SystemClock;
@@ -176,15 +172,13 @@ fn embedded_local_service_answers_real_frames_and_retires_its_node() -> TestResu
                 serve_embedded(
                     EmbeddedSettings {
                         config: &config,
-                        dns: EmbeddedDns::Datagram {
-                            inputs: MachineInputs {
+                        dns: EmbeddedDns::Datagram(DatagramInputs::new(
+                            MachineInputs {
                                 hosts: b"2001:db8::7 native6.example\n".to_vec(),
                                 ..Default::default()
                             },
-                            endpoints: &[],
-                            updates: Default::default(),
-                        },
-                        socket_policy: Default::default(),
+                            &[],
+                        )),
                         clock: Arc::new(SystemClock),
                     },
                     move |bound| {
@@ -247,12 +241,7 @@ fn requested_stop_skips_embedded_resolver_binding_and_readiness() -> TestResult 
     let report = runtime.block_on(serve_embedded(
         EmbeddedSettings {
             config: &config,
-            dns: EmbeddedDns::Datagram {
-                inputs: MachineInputs::default(),
-                endpoints: &[],
-                updates: Default::default(),
-            },
-            socket_policy: Default::default(),
+            dns: EmbeddedDns::Datagram(DatagramInputs::new(MachineInputs::default(), &[])),
             clock: Arc::new(SystemClock),
         },
         |_| {
@@ -475,7 +464,9 @@ fn ready_failure_and_node_sharing_failure_retain_both_errors_and_retry_owner() -
 
 #[test]
 fn awaited_ready_failure_closes_original_listeners_and_preserves_cause() -> TestResult {
-    use gnunet_resolver_host::startup::{ForegroundFailure, foreground_listening_with_async_ready};
+    use gnunet_resolver_host::startup::{
+        DatagramInputs, ForegroundFailure, ListeningSettings, serve_datagram,
+    };
     use gnunet_service_runtime::{BoundListeners, clock::SystemClock};
     let (_directory, path, config) = local_configuration()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -486,11 +477,13 @@ fn awaited_ready_failure_closes_original_listeners_and_preserves_cause() -> Test
             BoundListeners::bind_configured(&config, b"resolver", Default::default()).await?;
         assert!(path.try_exists()?);
         let resumed = std::cell::Cell::new(false);
-        let error = foreground_listening_with_async_ready(
-            &config,
-            bound,
-            MachineInputs::default(),
-            &[],
+        let error = serve_datagram(
+            ListeningSettings {
+                config: &config,
+                listeners: bound,
+                clock: Arc::new(SystemClock),
+            },
+            DatagramInputs::new(MachineInputs::default(), &[]),
             |_| async {
                 tokio::task::yield_now().await;
                 resumed.set(true);
@@ -501,7 +494,6 @@ fn awaited_ready_failure_closes_original_listeners_and_preserves_cause() -> Test
             },
             std::future::pending(),
             |_| {},
-            std::sync::Arc::new(SystemClock),
         )
         .await
         .err()
@@ -519,6 +511,106 @@ fn awaited_ready_failure_closes_original_listeners_and_preserves_cause() -> Test
         assert_eq!(original.to_string(), "original asynchronous ready failure");
         assert!(failure.cleanup.is_none());
         assert!(failure.listener_cleanup.is_none());
+        assert!(!path.try_exists()?);
+        Ok(())
+    })
+}
+
+#[test]
+fn startup_clock_failure_releases_listener_and_clock_waiter_without_readiness() -> TestResult {
+    use gnunet_resolver_host::{
+        HostError,
+        startup::{DatagramInputs, ForegroundFailure, ListeningSettings, serve_datagram},
+    };
+    use gnunet_service_runtime::{
+        BoundListeners,
+        clock::{ClockSample, ClockSubscription, RuntimeClock},
+    };
+    use gnunet_types::Error as ClockError;
+    use std::{
+        sync::atomic::AtomicBool,
+        task::{Context, Poll},
+    };
+
+    #[derive(Default)]
+    struct StartupClock(Arc<AtomicBool>);
+
+    struct Waiter(Arc<AtomicBool>);
+    impl ClockSubscription for Waiter {
+        fn poll_changed(
+            &mut self,
+            _: &mut Context<'_>,
+            _: u64,
+        ) -> Poll<Result<ClockSample, ClockError>> {
+            Poll::Pending
+        }
+    }
+    impl Drop for Waiter {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+    impl RuntimeClock for StartupClock {
+        fn sample(&self) -> Result<ClockSample, ClockError> {
+            Err(if self.0.load(Ordering::Relaxed) {
+                ClockError::TimeUncertain
+            } else {
+                ClockError::NotReady
+            })
+        }
+        fn subscribe(&self) -> Result<Box<dyn ClockSubscription>, ClockError> {
+            if self.0.swap(true, Ordering::Relaxed) {
+                return Err(ClockError::Capacity);
+            }
+            Ok(Box::new(Waiter(self.0.clone())))
+        }
+    }
+
+    let (_directory, path, config) = local_configuration()?;
+    let clock = Arc::new(StartupClock::default());
+    let called = Cell::new(false);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let bound =
+            BoundListeners::bind_configured(&config, b"resolver", Default::default()).await?;
+        assert!(path.try_exists()?);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_datagram(
+                ListeningSettings {
+                    config: &config,
+                    listeners: bound,
+                    clock: clock.clone(),
+                },
+                DatagramInputs::new(MachineInputs::default(), &[]),
+                |_| {
+                    called.set(true);
+                    std::future::ready(Ok(()))
+                },
+                std::future::pending(),
+                |_| {},
+            ),
+        )
+        .await?
+        .err()
+        .ok_or("failed clock startup became success")?;
+        let failure = error
+            .downcast::<ForegroundFailure>()
+            .map_err(|_| "lost startup failure ownership")?;
+        assert!(matches!(
+            failure
+                .original
+                .as_deref()
+                .and_then(|error| error.downcast_ref::<HostError>()),
+            Some(HostError::Clock(ClockError::TimeUncertain))
+        ));
+        assert!(failure.report.is_some());
+        assert!(failure.cleanup.is_none());
+        assert!(failure.listener_cleanup.is_none());
+        assert!(!called.get());
+        assert!(!clock.0.load(Ordering::Relaxed));
         assert!(!path.try_exists()?);
         Ok(())
     })

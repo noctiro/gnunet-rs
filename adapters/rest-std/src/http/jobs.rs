@@ -41,8 +41,7 @@ impl<'a> Jobs<'a> {
     ) -> Result<(), Error> {
         let entry = self.rows.reserve_entry()?;
         let offset = entry.slot().offset();
-        self.ready.reserve(offset)?;
-        let wake = self.ready.install(offset)?;
+        let wake = self.ready.register(offset)?;
         entry.insert(Job {
             future: Box::pin(future),
             wake,

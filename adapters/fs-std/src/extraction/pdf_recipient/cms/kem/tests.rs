@@ -54,6 +54,16 @@ fn requires_matching_ml_kem_certificate_and_consistent_private_fields() {
 }
 
 #[test]
+fn expanded_private_key_requires_the_certificate_public_key() -> Result<(), &'static str> {
+    let (_, certificate) =
+        x509_parser::parse_x509_certificate(CERT_768).map_err(|_| "invalid ML-KEM fixture")?;
+    let mut public = certificate.public_key().clone();
+    public.subject_public_key.data.to_mut()[0] ^= 1;
+    assert!(super::Key::parse(&public, KEY_768).is_none());
+    Ok(())
+}
+
+#[test]
 fn requires_exact_kek_length_and_refuses_modification_to_kem_ciphertext() {
     let credential = PdfCertificateRecipient::from_der(CERT_512, KEY_512)
         .map(PdfCertificateRecipient::into_authorization);

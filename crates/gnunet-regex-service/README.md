@@ -11,7 +11,10 @@ and output. The host supplies clocks, identity, IPC and DHT access.
 independently on the same MQ, as the active official service does. ANNOUNCE
 compiles the whole expression once, enumerates all state and synthetic
 initial records, and progresses through each state PUT and each accepting
-state's signature then accepting PUT. It waits for PILS identity. Each accepting state is signed; C's single pending-signature cancellation defect
+state's signature then accepting PUT. Admission charges the compiled heap
+capacity and reserves room for one maximum-sized block of that announcement
+until it retires. It waits for PILS identity. Each accepting state is signed;
+C's single pending-signature cancellation defect
 is not copied. Real identity events advance a private signer generation, even
 if a new PILS epoch repeats the same peer bytes. Old jobs/material cannot be
 rebranded onto a new identity, client, query, cycle or Core allocation.

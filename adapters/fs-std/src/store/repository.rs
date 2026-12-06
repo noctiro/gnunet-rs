@@ -1,6 +1,8 @@
 //! Shared immutable-object verification, publication and bounded block I/O.
 use super::{Insert, Retention, native::Directory};
 use crate::{BlockSink, BlockSource, Error, Result};
+#[cfg(feature = "service")]
+use gnunet_fs::content::HashedCiphertext;
 use gnunet_fs::content::{BLOCK_BYTES, EncodedNode, NodeRef, TAG_BYTES};
 use gnunet_native::DirectorySync;
 use std::{
@@ -23,6 +25,7 @@ pub struct Repository {
     nonce: u64,
     prepared_shards: [u64; 4],
     root_sync: DirectorySync,
+    object_sync: DirectorySync,
     cleanup_pending: bool,
 }
 enum Access {
@@ -37,6 +40,7 @@ impl Repository {
             nonce: 0,
             prepared_shards: [0; 4],
             root_sync,
+            object_sync: DirectorySync::Synchronized,
             cleanup_pending: false,
         })
     }
@@ -50,7 +54,7 @@ impl Repository {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::anchored(Directory::open(path.as_ref())?)
     }
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(crate) fn from_directory(root: File) -> Result<Self> {
         Self::anchored(Directory::from_file(root)?)
     }
@@ -130,13 +134,21 @@ impl Repository {
         self.put_payload(query, bytes)
     }
     fn put_payload(&mut self, query: [u8; 64], bytes: &[u8]) -> Result<Insert> {
+        let (insert, receipt) = self.write_payload(query, bytes)?;
+        self.object_sync = self.object_sync.combine(receipt);
+        Ok(insert)
+    }
+    #[cfg(feature = "network")]
+    pub(crate) fn naming_sync(&self) -> DirectorySync {
+        self.root_sync.combine(self.object_sync)
+    }
+    fn write_payload(&mut self, query: [u8; 64], bytes: &[u8]) -> Result<(Insert, DirectorySync)> {
         let (parent, name) = self.object(&query, Access::Prepare)?;
         let name = text(&name)?;
         match Self::existing(&parent, name, bytes) {
             Ok(receipt) => {
-                return Ok(Insert::Existing(Retention::FileSynchronized(
-                    self.root_sync.combine(receipt),
-                )));
+                let retention = Retention::FileSynchronized(self.root_sync.combine(receipt));
+                return Ok((Insert::Existing(retention), receipt));
             }
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -177,15 +189,13 @@ impl Repository {
                     parent
                         .same_file(name, &file)
                         .map_err(|source| Error::CommitUnknown { query, source })?;
-                    Ok(Insert::Created(Retention::FileSynchronized(
-                        self.root_sync.combine(receipt),
-                    )))
+                    let retention = Retention::FileSynchronized(self.root_sync.combine(receipt));
+                    Ok((Insert::Created(retention), receipt))
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     let receipt = Self::existing(&parent, name, bytes)?;
-                    Ok(Insert::Existing(Retention::FileSynchronized(
-                        self.root_sync.combine(receipt),
-                    )))
+                    let retention = Retention::FileSynchronized(self.root_sync.combine(receipt));
+                    Ok((Insert::Existing(retention), receipt))
                 }
                 // Filesystems can report a failed publication after the native
                 // request reached the backing provider. Preserve reconciliation.
@@ -197,7 +207,7 @@ impl Repository {
             Err(source) => {
                 self.cleanup_pending = true;
                 match result {
-                    Ok(insert) => Err(Error::CleanupAfterCommit {
+                    Ok((insert, _)) => Err(Error::CleanupAfterCommit {
                         query,
                         retention: insert.retention(),
                         source,
@@ -244,17 +254,27 @@ impl Repository {
     /// Rejects invalid size/hash and preserves I/O, uncertain publication and
     /// independent exact-temporary cleanup failures.
     pub fn cache(&mut self, query: [u8; 64], ciphertext: &[u8]) -> Result<Insert> {
-        if !(TAG_BYTES..=BLOCK_BYTES + TAG_BYTES).contains(&ciphertext.len())
-            || gnunet_crypto::hash512(ciphertext) != query
-        {
+        if !block_size_is_valid(ciphertext) || gnunet_crypto::hash512(ciphertext) != query {
             return Err(Error::Corrupt);
         }
         self.put(query, ciphertext)
     }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn cache_hashed(&mut self, ciphertext: &HashedCiphertext<'_>) -> Result<Insert> {
+        if !block_size_is_valid(ciphertext.bytes()) {
+            return Err(Error::Corrupt);
+        }
+        self.put(*ciphertext.query(), ciphertext.bytes())
+    }
+}
+
+fn block_size_is_valid(ciphertext: &[u8]) -> bool {
+    (TAG_BYTES..=BLOCK_BYTES + TAG_BYTES).contains(&ciphertext.len())
 }
 impl BlockSource for Repository {
     fn read_block(&mut self, request: NodeRef, output: &mut [u8]) -> Result<usize> {
-        let expected = request.node().plaintext_bytes() + TAG_BYTES;
+        let expected = request.node().encoded_bytes();
         if output.len() < expected {
             return Err(gnunet_types::Error::Capacity.into());
         }

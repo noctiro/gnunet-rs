@@ -14,15 +14,11 @@ pub use generation::{Generation, GenerationProgress, GenerationReport};
 pub mod round2;
 mod types;
 pub use gnunet_consensus_client_host::Bounds;
-pub use gnunet_pils::client::Instance;
 pub use owner::Round1;
 pub use types::{
-    CompletedRound1, Error, Limits, PeerCommitment, PilsLoss, Progress, Rejection, Report, Request,
-    SigningSession, Sources, Transcript, TranscriptParts,
+    CompletedRound1, Error, Limits, PeerCommitment, Progress, Rejection, Report, Request, Sources,
+    Transcript, TranscriptParts,
 };
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod handoff_tests;

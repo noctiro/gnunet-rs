@@ -3,23 +3,17 @@
 This adapter connects a caller-driven CONSENSUS session to the generic SET SDK
 and normal service IPC. It owns the original Session, SET Factory, Listener,
 source populations, preparations and operation tokens. The foreground service
-owns configuration, Resolver, process control and PILS. No background task is
+owns configuration, Resolver and process control. No background task is
 spawned. The [core](../../crates/gnunet-consensus/README.md) defines wire,
 grading and application-value contracts.
 
 ## Identity and configuration
 
-The configured PILS client must retain the original verified identity's epoch
-and peer before every normal bridge turn. A same-source, same-peer metadata
-refresh is allowed within the original bounds; source replacement or identity
-change cancels that session. Metadata-only HELLO coverage grants no address or
-dial authority. Official C CONSENSUS instead derives identity from its configured
-`PEER/PRIVATE_KEY`; Rust's identity provider is an internal implementation choice.
-
-`Sources::new` takes one coherent configuration snapshot and selects explicit
-fixed endpoints. Later copies share selected `Arc` payloads. The shared clock,
-Resolver and temporary native paths retain separate owners. An endpoint snapshot
-does not identify a remote daemon restart generation.
+`Sources::new` takes the configured peer's public key and freezes the SET
+endpoint. The service obtains that key directly from `[PEER] PRIVATE_KEY` at
+startup, matching official C. JOIN normalizes each roster with that identity;
+it never guesses the local participant from the first row. The SET endpoint
+supplies the clock and Resolver context for the session.
 
 ## SET operations and task results
 
@@ -67,7 +61,7 @@ the identified source and all its unfinished tasks. Pending effects retain their
 actual Written, Unsent or Lost disposition. Completed tasks keep their matching
 DONE results; failed sources cannot be recreated under the same core capability.
 Other leader sources may advance within their original bounds. Shared clock,
-selector, listener, PILS and ownership failures fence the whole session.
+selector, listener and ownership failures fence the whole session.
 
 The core source-retirement metadata pass is bounded by task limits; subsequent
 native loss work visits at most one task row per turn. Source polling rotates
@@ -82,9 +76,9 @@ receipts. Original first causes and partial-write exposure remain in the report.
 ## Service IPC and completion
 
 The SERVICE layer uses accepted credentials, framed IPC and locally pinned
-futures. Each client owns its PILS and core domains, SET Factory and Bridge.
+futures. Each client owns its core domain, SET Factory and Bridge.
 It consumes JOIN520 before INSERT521/CONCLUDE524 and emits standard523/525 frames.
-PILS is polled first; identity and output gates are checked before new syscalls.
+The original deadline and cancellation gates apply before new I/O.
 
 `ClientFrame` retains its EffectId until the IPC owner supplies the actual whole
 Written, Unsent or Lost disposition. `CloseClient` waits for physical retirement.
@@ -93,24 +87,19 @@ original listener, offers and SET sources retire before public completion. The
 shared global-id lease remains held through dependency retirement. Overlapping
 joins fail that client; sequential reuse introduces no private nonce or ACK.
 
-Shutdown first marks every owner and closes original IPC, SET, listener and PILS
+Shutdown first marks every owner and closes original IPC, SET and listener
 objects without requiring a clock sample. A separate bounded pass drains pure
 bookkeeping within the original retirement grace. `physical_closed` and
 quiescence are independent. Incomplete cleanup remains undrained; diagnostics
 retain bounded first-cause/count summaries and exposed operation receipts.
 
-## Resource limits and qualification
+## Resource limits
 
 `ServerLimits` separates client counts, bridge limits, aggregate session
-reservations, frame/slice limits, first/partial/whole lifetimes, retirement grace
-and identity profile bounds. Server, registry and endpoint capacity is deducted
+reservations, frame/slice limits, first/partial/whole lifetimes, and retirement grace. Server, registry and endpoint capacity is deducted
 before session permits. Native and canonical admission origins precede fallible
 ACL work. READY means IPC admission, not remote service or participant readiness.
-Allocation limits do not claim measured resident memory or throughput.
 
 The normal service accepts opaque application labels explicitly; it does not
 reinterpret them as BLOCK plugin types. Applications can supply an independent
 `Validator`. DHT BLOCK registration remains a separate boundary.
-
-Current-source mixed-C grading, full-transfer, identity and same-global reuse
-qualification remains in [implementation status](../../IMPLEMENTATION_STATUS.md).

@@ -1,8 +1,4 @@
 //! Complete dump fixtures and real read-only kernel queries; no TUN is created.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assert dump evidence and original native errors"
-)]
 use super::*;
 #[cfg(target_os = "freebsd")]
 use crate::RouteQueryEvidence;

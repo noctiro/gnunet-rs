@@ -141,17 +141,18 @@ impl Assemblies {
         {
             return Err(Error::TooLarge);
         }
-        let charge = Assembly::charge_for(fragment.total)?;
-        let charged = self.bytes.checked_add(charge).ok_or(Error::Overflow)?;
-        if buffered_other.checked_add(charged).ok_or(Error::Overflow)? > limits.bytes {
+        let room = limits.bytes.saturating_sub(buffered_other);
+        let available = room.saturating_sub(self.bytes);
+        if Assembly::charge_for(fragment.total)? > available {
             return Err(Error::TooLarge);
         }
 
         let expires = now.0.saturating_add(EXPIRY);
         // A complete first fragment still needs admission, but no bitmap slot.
         if fragment.offset == 0 && fragment.body.len() == usize::from(fragment.total) {
+            let body = ReceiveBody::retain(fragment.body.into(), available)?;
             return Ok(Some(Complete {
-                body: ReceiveBody::copy_from(fragment.body)?,
+                body,
                 expiry: Expiry::monotonic(expires),
                 native_expiry,
             }));
@@ -159,6 +160,10 @@ impl Assemblies {
 
         slots::reserve_vec(&mut self.rows, limits.assemblies)?;
         let mut assembly = Assembly::new(fragment.total)?;
+        let charge = assembly.charge();
+        if charge > available {
+            return Err(Error::TooLarge);
+        }
         assembly.insert(fragment)?;
         self.rows.insert(
             index,
@@ -169,7 +174,7 @@ impl Assemblies {
                 native_expiry,
             },
         );
-        self.bytes = charged;
+        self.bytes += charge;
         self.scan_at = self.scan_at.min(expires);
         Ok(None)
     }
@@ -238,10 +243,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert partitioning and count and byte admission"
-    )]
     fn identical_ids_have_independent_peers_and_source_epochs() -> Result<(), Error> {
         let limits = Limits {
             assemblies: 4,

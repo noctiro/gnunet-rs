@@ -1,11 +1,12 @@
 //! One owned native UDP socket with retained atomic TX and explicit RX consumption.
 //! Waiting futures borrow this owner; cancellation cannot recreate or drop its packet.
 use gnunet_service_runtime::network::{
-    DatagramRead, DatagramReceiveError, DatagramScratch, ReceivedDatagram, SocketOpenError,
-    SocketPolicy,
+    DatagramRead, DatagramReceiveError, DatagramScratch, IpFamily, ReceivedDatagram,
+    SocketOpenError, SocketPolicy,
+    listener_socket::{self, BindAddress},
 };
 use gnunet_types::{Error, Rejected};
-use gnunet_udp_communicator_core::send::{Datagram, Policy};
+use gnunet_udp_communicator_core::send::{Datagram, DatagramLayout};
 use socket2::SockRef;
 use std::{
     io,
@@ -35,54 +36,13 @@ impl SocketId {
             .map_err(|_| Error::Overflow)
     }
 }
-/// Actual fixed source UDP payload profile, before Initial/BOX framing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Profile {
-    /// 1480 - IPv4 header20 - UDP header8 = 1452 bytes.
-    Ipv4,
-    /// IPv6 minimum MTU1280 - IPv6 header40 - UDP header8 = 1232 bytes.
-    Ipv6,
-}
-impl Profile {
-    /// Exact normal source datagram payload size before optional rekey overhead.
-    #[must_use]
-    pub const fn datagram_bytes(self) -> usize {
-        match self {
-            Self::Ipv4 => 1452,
-            Self::Ipv6 => 1232,
-        }
-    }
-    /// Exact source initial application MTU, excluding KX48/confirmation104.
-    #[must_use]
-    pub const fn initial_mtu(self) -> usize {
-        self.datagram_bytes() - 152
-    }
-    /// Exact source BOX application MTU, excluding BOX48.
-    #[must_use]
-    pub const fn boxed_mtu(self) -> usize {
-        self.datagram_bytes() - 48
-    }
-    /// Fixed C adds the leading rekey36 to the original full BOX extent.
-    #[must_use]
-    pub const fn maximum_transmitted(self) -> usize {
-        self.datagram_bytes() + 36
-    }
-    /// Default bounded sender choices using this actual socket family profile.
-    #[must_use]
-    pub fn sender_policy(self) -> Policy {
-        Policy {
-            datagram_bytes: self.datagram_bytes(),
-            ..Policy::default()
-        }
-    }
-    pub(crate) fn accepts(self, address: SocketAddr) -> bool {
-        match (self, address) {
-            (Self::Ipv4, SocketAddr::V4(_)) => true,
-            (Self::Ipv6, SocketAddr::V6(v)) => v.ip().to_ipv4_mapped().is_none(),
-            _ => false,
-        }
+pub(crate) const fn layout_for(family: IpFamily) -> DatagramLayout {
+    match family {
+        IpFamily::V4 => DatagramLayout::IPV4,
+        IpFamily::V6 => DatagramLayout::IPV6,
     }
 }
+
 /// Native operation failure; actual OS errors retain their original cause.
 #[derive(Debug)]
 pub enum SocketError {
@@ -90,6 +50,8 @@ pub enum SocketError {
     Core(Error),
     /// Original native socket failure.
     Io(io::Error),
+    /// The OS could not create a socket in this address family.
+    FamilyUnavailable(io::Error),
     /// Application refused preparation before the descriptor was bound.
     Protection(io::Error),
 }
@@ -98,6 +60,7 @@ impl std::fmt::Display for SocketError {
         match self {
             Self::Core(e) => write!(f, "UDP socket: {e}"),
             Self::Io(e) => write!(f, "UDP socket: {e}"),
+            Self::FamilyUnavailable(e) => write!(f, "UDP socket family unavailable: {e}"),
             Self::Protection(e) => write!(f, "UDP socket protection: {e}"),
         }
     }
@@ -106,7 +69,7 @@ impl std::error::Error for SocketError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Core(_) => None,
-            Self::Io(e) | Self::Protection(e) => Some(e),
+            Self::Io(e) | Self::FamilyUnavailable(e) | Self::Protection(e) => Some(e),
         }
     }
 }
@@ -147,6 +110,12 @@ pub struct Receipt {
     bytes: usize,
 }
 impl Receipt {
+    #[cfg(all(test, feature = "transport"))]
+    pub(crate) const fn with_fixture_source(mut self, source: SocketAddr) -> Self {
+        self.address = source;
+        self
+    }
+
     /// Actual source address returned by the original receive syscall.
     #[must_use]
     pub const fn address(self) -> SocketAddr {
@@ -166,6 +135,14 @@ impl Receipt {
 struct BoundSocket {
     io: Arc<UdpSocket>,
     receive: DatagramScratch,
+    #[cfg(feature = "transport")]
+    broadcast_enabled: bool,
+}
+
+struct PendingReceive {
+    packet: ReceivedDatagram<'static>,
+    #[cfg(feature = "transport")]
+    parked: bool,
 }
 
 /// Sole socket/TX/RX reader. Bound default IPv6 sockets set IPV6_V6ONLY;
@@ -177,11 +154,11 @@ pub struct DatagramSocket {
     owner: SocketId,
     socket: Option<BoundSocket>,
     local: SocketAddr,
-    profile: Profile,
+    family: IpFamily,
     pending: Option<Pending>,
     #[cfg(feature = "transport")]
     discovery: Option<discovery::Pending>,
-    received: Option<ReceivedDatagram<'static>>,
+    received: Option<PendingReceive>,
     generation: u64,
 }
 impl DatagramSocket {
@@ -191,33 +168,19 @@ impl DatagramSocket {
     /// adopting an already-bound scan socket does not change its bind policy.
     /// The original socket policy also governs later native burst sockets.
     pub fn bind(address: SocketAddr, socket_policy: SocketPolicy) -> Result<Self, SocketError> {
-        let profile = if address.is_ipv4() {
-            Profile::Ipv4
-        } else {
-            Profile::Ipv6
-        };
-        if !profile.accepts(address) {
-            return Err(Error::InvalidInput.into());
-        }
-        let socket = socket_policy
-            .open_udp(address)
-            .map_err(|error| match error {
-                SocketOpenError::Create(error) => SocketError::Io(error),
-                SocketOpenError::Protection(error) => SocketError::Protection(error),
+        use listener_socket::BindError::{Native, Open};
+        let address = BindAddress::new(address)?;
+        let (standard, endpoint) =
+            listener_socket::udp(address, &socket_policy).map_err(|error| match error {
+                Open(SocketOpenError::FamilyUnavailable(error)) => {
+                    SocketError::FamilyUnavailable(error)
+                }
+                Open(SocketOpenError::Protection(error)) => SocketError::Protection(error),
+                Open(SocketOpenError::Create(error)) | Native(error) => SocketError::Io(error),
             })?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsSocket;
-            gnunet_native::network::set_exclusive_address_use(socket.as_socket())?;
-        }
-        if profile == Profile::Ipv6 {
-            socket.set_only_v6(true)?;
-        }
-        socket.set_nonblocking(true)?;
-        socket.bind(&address.into())?;
-        let standard: std::net::UdpSocket = socket.into();
-        Self::adopt(
+        Self::install(
             UdpSocket::from_std(standard)?,
+            endpoint.address(),
             socket_policy,
             DatagramScratch::zeroizing(MAX_DATAGRAM)?,
         )
@@ -233,11 +196,16 @@ impl DatagramSocket {
             .ok_or(Error::Closed)?
             .receive
             .clone();
-        Self::adopt(socket, default.socket_policy.clone(), receive)
+        let local = socket.local_addr()?;
+        if local.port() == 0 || !IpFamily::from(local).matches_native(local) {
+            return Err(Error::InvalidInput.into());
+        }
+        Self::install(socket, local, default.socket_policy.clone(), receive)
     }
 
-    fn adopt(
+    fn install(
         socket: UdpSocket,
+        local: SocketAddr,
         socket_policy: SocketPolicy,
         receive: DatagramScratch,
     ) -> Result<Self, SocketError> {
@@ -247,15 +215,7 @@ impl DatagramSocket {
             gnunet_native::network::suppress_udp_connection_resets(socket.as_socket())?;
         }
 
-        let local = socket.local_addr()?;
-        let profile = if local.is_ipv4() {
-            Profile::Ipv4
-        } else {
-            Profile::Ipv6
-        };
-        if local.port() == 0 || !profile.accepts(local) {
-            return Err(Error::InvalidInput.into());
-        }
+        let family = IpFamily::from(local);
         // BSD defaults can be smaller than one maximum UDP datagram. Reserve
         // room for its payload and kernel accounting before publishing RX.
         let native = SockRef::from(&socket);
@@ -269,9 +229,11 @@ impl DatagramSocket {
             socket: Some(BoundSocket {
                 io: Arc::new(socket),
                 receive,
+                #[cfg(feature = "transport")]
+                broadcast_enabled: false,
             }),
             local,
-            profile,
+            family,
             pending: None,
             #[cfg(feature = "transport")]
             discovery: None,
@@ -305,10 +267,16 @@ impl DatagramSocket {
     pub const fn local_address(&self) -> SocketAddr {
         self.local
     }
-    /// Actual socket-family source payload profile.
+    /// Native address family of the original socket.
     #[must_use]
-    pub const fn profile(&self) -> Profile {
-        self.profile
+    pub const fn family(&self) -> IpFamily {
+        self.family
+    }
+
+    /// Official UDP packet layout for this socket's native family.
+    #[must_use]
+    pub const fn layout(&self) -> DatagramLayout {
+        layout_for(self.family)
     }
     /// Whether an encrypted or discovery datagram owns the native send slot.
     #[must_use]
@@ -352,9 +320,9 @@ impl DatagramSocket {
             Some(Error::Stale)
         } else if self.has_pending_send() {
             Some(Error::Capacity)
-        } else if !self.profile.accepts(pending.target) {
+        } else if !self.family.matches_native(pending.target) {
             Some(Error::InvalidInput)
-        } else if pending.packet.bytes().len() > self.profile.maximum_transmitted() {
+        } else if pending.packet.bytes().len() > self.layout().maximum_transmitted() {
             Some(Error::TooLarge)
         } else {
             None
@@ -423,8 +391,8 @@ impl DatagramSocket {
     /// Storage exhaustion returns [`Error::Capacity`] before receiving a packet.
     /// Native readiness and receive errors retain their original cause.
     pub fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Receipt, SocketError>> {
-        if let Some(packet) = &self.received {
-            return Poll::Ready(Ok(self.receipt(packet)));
+        if let Some(received) = &self.received {
+            return Poll::Ready(Ok(self.receipt(&received.packet)));
         }
         let socket = self.socket.as_ref().ok_or(Error::Stale)?;
         let generation = self.generation.checked_add(1).ok_or(Error::Overflow)?;
@@ -441,7 +409,11 @@ impl DatagramSocket {
                 let packet = packet.into_retained();
                 self.generation = generation;
                 let receipt = self.receipt(&packet);
-                self.received = Some(packet);
+                self.received = Some(PendingReceive {
+                    packet,
+                    #[cfg(feature = "transport")]
+                    parked: false,
+                });
                 Poll::Ready(Ok(receipt))
             }
         }
@@ -462,12 +434,36 @@ impl DatagramSocket {
     }
     /// Borrow only this original socket/generation's actual payload extent.
     pub fn bytes(&self, receipt: Receipt) -> Result<&[u8], Error> {
-        if receipt.owner != self.owner || receipt.generation != self.generation {
-            return Err(Error::Stale);
-        }
-        let packet = self.received.as_ref().ok_or(Error::Stale)?;
-        Ok(packet.bytes())
+        self.check_receipt(receipt)?;
+        let received = self.received.as_ref().ok_or(Error::Stale)?;
+        Ok(received.packet.bytes())
     }
+
+    fn check_receipt(&self, receipt: Receipt) -> Result<(), Error> {
+        if receipt.owner != self.owner || receipt.generation != self.generation {
+            Err(Error::Stale)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Release a disproportionately large receive lease once handling has to wait.
+    #[cfg(feature = "transport")]
+    pub(crate) fn park_received(&mut self, receipt: Receipt) -> Result<(), Error> {
+        self.check_receipt(receipt)?;
+        let received = self.received.as_mut().ok_or(Error::Stale)?;
+        if !std::mem::replace(&mut received.parked, true) {
+            // If allocation fails, keep the original receipt and lease.
+            let _compacted = received.packet.try_compact();
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "transport"))]
+    pub(crate) fn received_backing_bytes(&self) -> Option<usize> {
+        Some(self.received.as_ref()?.packet.retained_bytes())
+    }
+
     /// Retire exactly the original datagram after authentication or explicit
     /// rejection. Plaintext/ciphertext scratch is erased before the next receive.
     pub fn consume(&mut self, receipt: Receipt) -> Result<(), Error> {

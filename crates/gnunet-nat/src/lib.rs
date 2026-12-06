@@ -16,3 +16,28 @@ pub mod icmp;
 pub mod state;
 /// Standard STUN framing, padded attributes and transaction-bound observations.
 pub mod stun;
+
+/// TCP or UDP for a port binding, NAT registration or reachability test.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortProtocol {
+    /// IPPROTO_TCP6.
+    Tcp,
+    /// IPPROTO_UDP17.
+    Udp,
+}
+impl PortProtocol {
+    /// Actual IP protocol number.
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::Tcp => 6,
+            Self::Udp => 17,
+        }
+    }
+    /// Protocol name used in IGD port mapping requests.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        }
+    }
+}

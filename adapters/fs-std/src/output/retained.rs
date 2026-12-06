@@ -1,13 +1,12 @@
 //! Explicit GNUnet incomplete-file retention at the caller-selected output name.
-use super::{OutputDir, components, existing::Stamp, invalid_name};
+use super::{OutputDir, revalidation::Stamp, split_file};
 use crate::{
     Buffers, Control, Error, Progress, ReadFile, Result,
-    network::{self, DownloadOptions},
+    network::{DownloadRequest, retained},
 };
-use gnunet_client_host::EndpointSource;
 use gnunet_fs::Content;
 use gnunet_native::filesystem::{self, Directory};
-use std::{ffi::OsStr, fs::File, io, path::Path};
+use std::{collections::HashSet, ffi::OsStr, fs::File, io, path::Path, sync::Mutex};
 
 /// Settlement of an incomplete, explicitly selected standalone download file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,6 +15,41 @@ pub enum IncompleteOutput {
     Keep,
     /// Remove the original incomplete output on a settled failure or cancellation.
     Delete,
+}
+
+/// Native identities resolve aliases according to the actual volume, including
+/// case folding and short names. Only one job in a retained tree owns each file.
+#[derive(Default)]
+pub(crate) struct OutputClaims(Mutex<HashSet<crate::FileIdentity>>);
+
+impl OutputClaims {
+    pub(crate) fn claim(&self, identity: crate::FileIdentity) -> Result<()> {
+        let mut claims = self.0.lock().map_err(|_| Error::Corrupt)?;
+        claims.try_reserve(1).map_err(|_| Error::Limit)?;
+        if !claims.insert(identity) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "tree output names refer to the same native entry",
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RetainedOutput<'tree> {
+    policy: IncompleteOutput,
+    claims: Option<&'tree OutputClaims>,
+}
+
+impl<'tree> RetainedOutput<'tree> {
+    pub(crate) fn tree(policy: IncompleteOutput, claims: &'tree OutputClaims) -> Self {
+        Self {
+            policy,
+            claims: Some(claims),
+        }
+    }
 }
 
 struct Output<'a> {
@@ -100,9 +134,8 @@ impl OutputDir {
         match self.create_directory(relative) {
             Ok(directory) => Ok((directory, true)),
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let parts = components(relative)?;
-                let (name, ancestors) = parts.split_last().ok_or_else(invalid_name)?;
-                let parent = self.parent_existing(ancestors)?;
+                let (name, ancestors) = split_file(relative)?;
+                let parent = self.open_parents(ancestors)?;
                 let root = parent.open_directory(name)?;
                 root.validate_namespace()?;
                 if !parent.same_directory(name, &root)? {
@@ -121,73 +154,92 @@ impl OutputDir {
     /// authenticated data before it is updated. This route writes into the
     /// selected name while active. Callers exclude concurrent writers that
     /// cannot observe the native file lock.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The selected name, source, content, buffers, retention and control have independent ownership"
-    )]
     pub async fn download_resumable(
         &mut self,
         relative: impl AsRef<Path>,
-        source: EndpointSource,
-        content: Content,
+        request: DownloadRequest<Content>,
         buffers: &mut Buffers,
-        options: DownloadOptions,
         incomplete: IncompleteOutput,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<ReadFile> {
         self.download_resumable_with(
             relative.as_ref(),
-            source,
-            content,
+            retained::Input {
+                request,
+                inline: None,
+            },
             buffers,
-            options,
-            incomplete,
-            None,
+            RetainedOutput {
+                policy: incomplete,
+                claims: None,
+            },
             control,
         )
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Tree file admission includes a verified inline source when available"
-    )]
     pub(crate) async fn download_resumable_with(
         &mut self,
         relative: &Path,
-        source: EndpointSource,
-        content: Content,
+        input: retained::Input<'_>,
         buffers: &mut Buffers,
-        options: DownloadOptions,
-        incomplete: IncompleteOutput,
-        inline: Option<&mut network::tree_download::inline::InlineBlocks>,
-        mut control: impl FnMut(Progress) -> Control,
+        retained: RetainedOutput<'_>,
+        control: impl FnMut(Progress) -> Control,
     ) -> Result<ReadFile> {
-        let mut transfer = network::retained::Transfer::prepare(buffers, source, content, options)?;
-        let parts = components(relative)?;
-        let (name, ancestors) = parts.split_last().ok_or_else(invalid_name)?;
-        let parent = self.parent_existing(ancestors)?;
+        let (read, ()) = self
+            .download_retained(relative, input, buffers, retained, control, retained::Raw)
+            .await?;
+        Ok(read)
+    }
+
+    pub(crate) async fn download_retained<Op: retained::ReadOperation>(
+        &mut self,
+        relative: &Path,
+        input: retained::Input<'_>,
+        buffers: &mut Buffers,
+        retained: RetainedOutput<'_>,
+        mut control: impl FnMut(Progress) -> Control,
+        operation: Op,
+    ) -> Result<(ReadFile, Op::Proof)> {
+        let retained::Input { request, inline } = input;
+        let content = request.input;
+        operation.validate_content(content)?;
+        let mut transfer = retained::Transfer::prepare(buffers, request)?;
+        let (name, ancestors) = split_file(relative)?;
+        let parent = self.open_parents(ancestors)?;
         if control(Progress::default()) == Control::Cancel {
             return Err(Error::Cancelled);
         }
         transfer.check()?;
         let output = Output::open(parent, name)?;
+        if let Some(claims) = retained.claims {
+            let claim = output
+                .existing
+                .map_or_else(
+                    || crate::FileIdentity::of(&output.file).map_err(Error::from),
+                    |stamp| Ok(stamp.identity),
+                )
+                .and_then(|identity| claims.claim(identity));
+            if let Err(error) = claim {
+                return Err(output.interrupted(retained.policy, output.existing.is_none(), error));
+            }
+        }
         let file = match output.file.try_clone() {
             Ok(file) => tokio::fs::File::from_std(file),
             Err(error) => {
                 return Err(output.interrupted(
-                    incomplete,
+                    retained.policy,
                     output.existing.is_none(),
                     error.into(),
                 ));
             }
         };
         let mut blocks =
-            network::retained::Blocks::new(file, output.existing.map(|stamp| stamp.bytes), inline);
+            retained::Blocks::new(file, output.existing.map(|stamp| stamp.bytes), inline);
         let mut stamp = output.existing;
-        let read = transfer
-            .run(buffers, &mut blocks, &mut control, || {
-                use network::retained::ExistingFence;
+        let read = operation
+            .read(transfer, buffers, &mut blocks, &mut control, || {
+                use retained::ExistingFence;
                 let expected = stamp.ok_or(Error::Corrupt)?;
                 let observed = Stamp::file(&output.file)?;
                 if observed == expected {
@@ -206,17 +258,19 @@ impl OutputDir {
         // Retire original Tokio file work before any final truncation or unlink.
         drop(blocks.file.into_std().await);
         match read {
-            Ok(mut completed) => {
+            Ok((mut completed, proof)) => {
                 output.check()?;
                 if control(completed.read.progress) == Control::Cancel {
-                    return Err(output.interrupted(incomplete, admitted, Error::Cancelled));
+                    return Err(output.interrupted(retained.policy, admitted, Error::Cancelled));
                 }
                 if let Err(error) = completed.time.check() {
-                    return Err(output.interrupted(incomplete, admitted, error.into()));
+                    return Err(output.interrupted(retained.policy, admitted, error.into()));
                 }
-                output.finish(content, completed.read)
+                output
+                    .finish(content, completed.read)
+                    .map(|read| (read, proof))
             }
-            Err(error) => Err(output.interrupted(incomplete, admitted, error)),
+            Err(error) => Err(output.interrupted(retained.policy, admitted, error)),
         }
     }
 }

@@ -1,11 +1,14 @@
 //! Validate each observation once and resume HELLO ingestion at its retained byte cursor.
-use super::{Candidates, HELLO_KEY, HELLO_SUBSYSTEM, Limits, Provenance, URL_KEY, URL_SUBSYSTEM};
-use gnunet_crypto::EddsaPublicKey;
+use super::{Candidates, Limits, Provenance};
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_hello::{AbsoluteTime, Address, NormalizedMessage, SignatureCoverage, WorkspaceError};
 use gnunet_peerstore_client_host::{Observation, Record};
 use gnunet_transport::PeerId;
 use gnunet_types::Error;
-use gnunet_wire::official::MessageHeader;
+use gnunet_wire::official::{
+    Frame,
+    peerstore::{HELLO_KEY, HELLO_SUBSYSTEM, TRANSPORT_URL_KEY, TRANSPORT_URL_SUBSYSTEM},
+};
 use std::{borrow::Cow, fmt, ops::Range};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,10 +116,9 @@ impl HelloInput {
             return Err(Error::TooLarge.into());
         }
         // PEERSTORE values may contain extra bytes after the original HELLO frame.
-        let header = MessageHeader::decode(record.value)?;
-        let message = record.value.get(..header.size()).ok_or(Error::Truncated)?;
-        let parsed = NormalizedMessage::parse(
-            message,
+        let (frame, _) = Frame::decode_prefix(record.value)?;
+        let parsed = NormalizedMessage::from_frame(
+            frame,
             Some(EddsaPublicKey::from_bytes(peer.0)),
             gnunet_hello::Limits {
                 maximum_input_bytes: limits.hello_bytes,
@@ -141,7 +143,7 @@ impl HelloInput {
             Cow::Borrowed(addresses) => {
                 // RECORD values and canonical HELLO address bytes are suffixes of
                 // their respective framed values. Keep offsets in the original RECORD.
-                let end = observation.bytes().len() - record.value.len() + message.len();
+                let end = observation.bytes().len() - record.value.len() + frame.encoded_len();
                 AddressBytes::Original(end - addresses.len()..end)
             }
             Cow::Owned(addresses) => AddressBytes::Normalized(addresses),
@@ -186,11 +188,18 @@ impl<'id> Held<'id> {
         utc: u64,
         cache: &mut Candidates<'id>,
     ) -> Result<(), IngestError> {
-        let record = checked(&self.observation, peer, utc, URL_SUBSYSTEM, URL_KEY)?;
+        let record = checked(
+            &self.observation,
+            peer,
+            utc,
+            TRANSPORT_URL_SUBSYSTEM,
+            TRANSPORT_URL_KEY,
+        )?;
         let bytes = record.value.strip_suffix(&[0]).ok_or(Error::Malformed)?;
         cache.insert(
             peer,
             NativeAddress::from_bytes(bytes, limit)?,
+            utc,
             record.expiry,
             Provenance::Url {
                 operation: self.observation.operation(),
@@ -232,7 +241,7 @@ impl<'id> Held<'id> {
             if address.len() > limits.address_bytes {
                 input.incomplete = true;
             } else {
-                cache.insert(peer, address, input.expires, provenance)?;
+                cache.insert(peer, address, utc, input.expires, provenance)?;
             }
             // Capacity refusal keeps the cursor on the same original address.
             input.cursor += packed.len();

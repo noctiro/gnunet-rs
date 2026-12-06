@@ -1,5 +1,7 @@
 //! Fixed directories, shared actual-length payload accounting and original
 //! effects. No hidden resolver, process, native source or output success exists.
+#[cfg(feature = "alloc")]
+use crate::OwnedQuery;
 use crate::{Decision, MAX_CLIENTS, MAX_DNS_BYTES, Query, wire};
 use gnunet_types::Error;
 mod decisions;
@@ -10,7 +12,7 @@ mod storage;
 mod types;
 pub use schedule::ProviderRound;
 use schedule::{Callbacks, Lane, Node, Schedule};
-use storage::{Directory, Payload, Payloads};
+use storage::{Directory, Input, Payload, Payloads};
 use types::Scope;
 pub use types::{
     CallbackWork, Client, Destination, Effect, Instance, Limits, OutputPhase, Phase, PreparedReply,
@@ -336,14 +338,44 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
         until: u64,
         reserve: impl FnOnce(usize) -> Result<(), Error>,
     ) -> Result<Request<'id>, Error> {
+        self.intercept_input_with(source, Input::Borrowed(query), now, until, reserve)
+    }
+
+    /// Admit a validated, owned DNS body after reserving the host's slot.
+    /// Heap storage adopts the original allocation and charges its capacity.
+    /// Fixed storage copies the body into its original lane.
+    ///
+    /// # Errors
+    /// Preserves the refusals of [`Self::intercept_with`]. A heap admission
+    /// also refuses an allocation that exceeds the remaining capacity budget.
+    /// A refused body is erased when its allocation is dropped.
+    #[cfg(feature = "alloc")]
+    pub fn intercept_owned_with(
+        &mut self,
+        source: Source<'id>,
+        query: OwnedQuery,
+        now: u64,
+        until: u64,
+        reserve: impl FnOnce(usize) -> Result<(), Error>,
+    ) -> Result<Request<'id>, Error> {
+        self.intercept_input_with(source, Input::Owned(query), now, until, reserve)
+    }
+
+    fn intercept_input_with(
+        &mut self,
+        source: Source<'id>,
+        input: Input<'_>,
+        now: u64,
+        until: u64,
+        reserve: impl FnOnce(usize) -> Result<(), Error>,
+    ) -> Result<Request<'id>, Error> {
         if self.source != Some(source) {
             return Err(Error::StaleGeneration);
         }
         if now >= until || until == u64::MAX {
             return Err(Error::Deadline);
         }
-        let payload = query.bytes();
-        if payload.len() > self.limits.payload_bytes {
+        if input.bytes().len() > self.limits.payload_bytes {
             return Err(Error::TooLarge);
         }
         let row = self.vacant_request().ok_or(Error::Capacity)?;
@@ -353,7 +385,7 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
             .scope
             .domain
             .allocate_in_slot(row, self.request_slot_mask)?;
-        let payload = self.payloads.insert(row, free, payload)?;
+        let payload = self.payloads.insert(row, free, input)?;
         self.occupy_request(row);
         let r = Request {
             scope: self.scope,

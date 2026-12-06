@@ -21,30 +21,19 @@ pub(super) fn visit<E>(
     limit: usize,
     emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    let Some(end) = note
-        .external_offset()
-        .and_then(|offset| offset.checked_add(note.len() as u64))
-    else {
-        return Ok(());
-    };
     let Some(directory) = tiff.parent_relative_maker(note, 8, order, DirectoryTail::RowsOnly)?
     else {
         return Ok(());
     };
-    let start = directory.encoded_end();
-    let Some(fields) = Selection::read_directory(tiff, directory, |tag| field(tag).is_some())?
+    let Some(fields) = Selection::read_directory(tiff, directory.with_trailing_values(), |tag| {
+        field(tag).is_some()
+    })?
     else {
         return Ok(());
     };
     for selected in fields.entries().filter(|selected| !selected.duplicate) {
         let row = selected.row;
-        let owned = row.external_offset().is_none_or(|offset| {
-            offset >= start
-                && offset
-                    .checked_add(row.len() as u64)
-                    .is_some_and(|end_of_value| end_of_value <= end)
-        });
-        if owned && let Some((kind, value)) = field(row.tag()) {
+        if let Some((kind, value)) = field(row.tag()) {
             emit_field(tiff, row, kind, value, limit, emit)?;
         }
     }

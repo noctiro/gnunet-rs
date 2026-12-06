@@ -122,10 +122,6 @@ pub fn local_fqdn() -> Result<OsString, NativeError> {
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Native boundary behavior assertions"
-    )]
     use super::*;
 
     #[test]

@@ -9,15 +9,16 @@ mod exchange;
 mod tests;
 use crate::{
     Bounds, Close, Operation, Value,
-    native::{Error as NativeError, Report},
+    dependencies::{Error as NativeError, Report},
 };
 use exchange::QueryFlags;
 use gnunet_dns::{Arena, Name};
 use gnunet_gns::{DnsAttempt, Origin, Record, RecordFlags, RecordType};
 use gnunet_service_runtime::clock::{ClockSample, ClockSubscription, Deadline, RuntimeClock};
-use gnunet_service_runtime::network::DatagramScratch;
+use gnunet_service_runtime::network::{DatagramScratch, SocketPolicy};
 use gnunet_types::{AbsoluteTime, Error as CoreError};
 use std::{
+    borrow::Cow,
     cell::{OnceCell, RefCell},
     future::{Future, poll_fn},
     io,
@@ -227,16 +228,23 @@ struct Shared {
     clock: Arc<dyn RuntimeClock>,
     bootstrap: bootstrap::Source,
     limits: DnsLimits,
+    socket_policy: SocketPolicy,
     datagrams: DatagramScratch,
     active: AtomicUsize,
     closing: AtomicBool,
 }
-/// DNS-only factory with an explicit numeric bootstrap source.
+/// DNS-only factory with an explicit numeric bootstrap source and egress policy.
 #[derive(Clone)]
 pub struct RecursiveDns {
     shared: Arc<Shared>,
     security: Option<Arc<dyn Secure>>,
 }
+
+/// Read the latest application DNS endpoints without performing I/O.
+/// Endpoints must be numeric and in preferred attempt order. Empty revokes DNS
+/// bootstrap for new queries; an operation retains the snapshot it already read.
+pub type DnsBootstrap = Arc<dyn Fn() -> Arc<[SocketAddr]> + Send + Sync>;
+
 struct Permit(Arc<Shared>);
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -269,7 +277,7 @@ struct Run {
 }
 struct RunState {
     trace: RefCell<DnsReport>,
-    bootstrap: OnceCell<Result<Vec<SocketAddr>, Arc<Error>>>,
+    bootstrap: OnceCell<Result<bootstrap::Snapshot, Arc<Error>>>,
 }
 type OperationFuture = Pin<Box<dyn Future<Output = Result<Value, Error>>>>;
 struct OwnedQuery<'id> {
@@ -308,7 +316,7 @@ pub struct DnsLimits {
     pub records: usize,
     /// Maximum input packet and final record payload bytes.
     pub bytes: usize,
-    /// Maximum workspace bytes for names and fields that require expansion.
+    /// Maximum bytes produced by expanding compressed names and other fields.
     pub arena_bytes: usize,
     /// Maximum unrelated/malformed UDP datagrams consumed per exchange.
     pub rejected_packets: usize,
@@ -355,15 +363,28 @@ impl Budget {
         self.initial - self.left
     }
 }
+enum SigningData {
+    Unavailable,
+    Payload,
+    Canonical(Vec<u8>),
+}
 struct OwnedRecord {
-    signed: Option<Vec<u8>>,
-    ttl: u32,
+    signing: SigningData,
     name: Vec<u8>,
     kind: u16,
     class: u16,
     expiration: u64,
     data: Vec<u8>,
     target: Option<Vec<u8>>,
+}
+impl OwnedRecord {
+    fn signing_data(&self) -> Option<&[u8]> {
+        match &self.signing {
+            SigningData::Unavailable => None,
+            SigningData::Payload => Some(&self.data),
+            SigningData::Canonical(data) => Some(data),
+        }
+    }
 }
 struct Reply {
     at: u64,
@@ -377,26 +398,35 @@ enum Decision {
     Alias(Vec<u8>, u64),
     Referral {
         zone: Vec<u8>,
-        names: Vec<Vec<u8>>,
         glue: Vec<SocketAddr>,
         missing: Vec<Vec<u8>>,
     },
     Negative,
     Lame,
 }
-struct Question {
-    name: Vec<u8>,
+enum NextHop {
+    Alias(Vec<u8>),
+    Referral {
+        zone: Vec<u8>,
+        glue: Vec<SocketAddr>,
+    },
+}
+
+struct Question<'a> {
+    name: Cow<'a, [u8]>,
     kind: u16,
     recursion_desired: bool,
 }
 type ResolveFuture<'a> = Pin<Box<dyn Future<Output = Result<Vec<Record>, Error>> + 'a>>;
 
 impl RecursiveDns {
-    /// Validate policy without network, configuration reads or detached work.
+    /// Validate limits without network, configuration reads or detached work.
+    /// The socket policy applies to every UDP exchange and TCP fallback.
     pub fn new(
         clock: Arc<dyn RuntimeClock>,
         bootstrap: &[SocketAddr],
         limits: DnsLimits,
+        socket_policy: SocketPolicy,
     ) -> Result<Self, Error> {
         if bootstrap.len() > limits.servers {
             return Err(CoreError::InvalidInput.into());
@@ -408,12 +438,29 @@ impl RecursiveDns {
             clock,
             bootstrap::Source::Fixed(copy_slice(bootstrap)?),
             limits,
+            socket_policy,
         )
     }
+
+    pub(crate) fn from_snapshots(
+        clock: Arc<dyn RuntimeClock>,
+        bootstrap: DnsBootstrap,
+        limits: DnsLimits,
+        socket_policy: SocketPolicy,
+    ) -> Result<Self, Error> {
+        Self::prepare(
+            clock,
+            bootstrap::Source::Dynamic(bootstrap::Dynamic::Application(bootstrap)),
+            limits,
+            socket_policy,
+        )
+    }
+
     fn prepare(
         clock: Arc<dyn RuntimeClock>,
         bootstrap: bootstrap::Source,
         limits: DnsLimits,
+        socket_policy: SocketPolicy,
     ) -> Result<Self, Error> {
         if limits.operations == 0
             || limits.operations > 65_535
@@ -446,6 +493,7 @@ impl RecursiveDns {
                 clock,
                 bootstrap,
                 limits,
+                socket_policy,
                 datagrams: DatagramScratch::new(limits.bytes)?,
                 active: AtomicUsize::new(0),
                 closing: AtomicBool::new(false),
@@ -456,11 +504,16 @@ impl RecursiveDns {
     /// Use the Windows configured DNS snapshot for each raw DNS operation that
     /// needs bootstrap. Preserves endpoint order and IPv6 scope identifiers.
     #[cfg(windows)]
-    pub fn from_native(clock: Arc<dyn RuntimeClock>, limits: DnsLimits) -> Result<Self, Error> {
+    pub fn from_native(
+        clock: Arc<dyn RuntimeClock>,
+        limits: DnsLimits,
+        socket_policy: SocketPolicy,
+    ) -> Result<Self, Error> {
         Self::prepare(
             clock,
             bootstrap::Source::Dynamic(bootstrap::Dynamic::Windows),
             limits,
+            socket_policy,
         )
     }
     /// Configure a trusted regular resolv.conf file with a hard byte limit.
@@ -475,11 +528,13 @@ impl RecursiveDns {
         path: &std::path::Path,
         maximum_bytes: usize,
         limits: DnsLimits,
+        socket_policy: SocketPolicy,
     ) -> Result<Self, Error> {
         Self::prepare(
             clock,
             bootstrap::Dynamic::file(path, maximum_bytes)?,
             limits,
+            socket_policy,
         )
     }
     /// Parse numeric system DNS endpoints. Unknown options are ignored, while
@@ -506,7 +561,7 @@ impl Run {
 
     fn bootstrap(&self) -> Result<&[SocketAddr], Error> {
         self.native(self.bounds.hard())?;
-        let servers = match &self.shared.bootstrap {
+        let servers: &[SocketAddr] = match &self.shared.bootstrap {
             bootstrap::Source::Fixed(servers) => servers,
             bootstrap::Source::Dynamic(source) => {
                 let result = self
@@ -514,10 +569,13 @@ impl Run {
                     .bootstrap
                     .get_or_init(|| source.snapshot(self.shared.limits).map_err(Arc::new));
                 self.native(self.bounds.hard())?;
-                result.as_ref().map_err(|error| Error {
-                    cause: Cause::Bootstrap(error.clone()),
-                    spent: 0,
-                })?
+                result
+                    .as_ref()
+                    .map_err(|error| Error {
+                        cause: Cause::Bootstrap(error.clone()),
+                        spent: 0,
+                    })?
+                    .as_slice()
             }
         };
         if servers.is_empty() {
@@ -650,11 +708,11 @@ impl Run {
             });
             return Ok(Decision::Answer(answers));
         }
-        let mut cnames = answers.iter().filter(|r| r.name == name && r.kind == 5);
+        let mut cnames = answers.iter_mut().filter(|r| r.name == name && r.kind == 5);
         if let Some(first) = cnames.next() {
-            let target = first.target.as_ref().ok_or(CoreError::Malformed)?;
+            let target = first.target.take().ok_or(CoreError::Malformed)?;
             return Ok(Decision::Alias(
-                copy_slice(target)?,
+                target,
                 cnames.fold(first.expiration, |expires, r| expires.min(r.expiration)),
             ));
         }
@@ -703,28 +761,29 @@ impl Run {
         };
         let mut names = Vec::new();
         let mut next_zone = None;
-        for r in reply.authority.iter().filter(|r| {
+        for r in reply.authority.into_iter().filter(|r| {
             r.class == 1 && r.kind == 2 && r.name.len() == closest && suffix(name, &r.name)
         }) {
-            let target = r.target.as_ref().ok_or(CoreError::Malformed)?;
-            if !names.contains(target) {
+            let target = r.target.ok_or(CoreError::Malformed)?;
+            if !names.contains(&target) {
                 if names.len() == self.shared.limits.servers {
                     return Err(CoreError::Capacity.into());
                 }
-                names.push(copy_slice(target)?);
+                names.try_reserve(1).map_err(Error::allocation)?;
+                names.push(target);
             }
-            next_zone = Some(copy_slice(&r.name)?);
+            next_zone = Some(r.name);
         }
         let zone = next_zone.ok_or(CoreError::Malformed)?;
         let mut glue = Vec::new();
         let mut missing = Vec::new();
-        for ns in &names {
+        for ns in names {
             let mut found = false;
-            if suffix(ns, &zone) {
+            if suffix(&ns, &zone) {
                 for r in reply
                     .additional
                     .iter()
-                    .filter(|r| r.class == 1 && r.name == *ns)
+                    .filter(|r| r.class == 1 && r.name == ns)
                 {
                     if let Some(ip) = address(r)? {
                         push_server(
@@ -737,21 +796,21 @@ impl Run {
                 }
             }
             if !found {
-                missing.push(copy_slice(ns)?);
+                missing.try_reserve(1).map_err(Error::allocation)?;
+                missing.push(ns);
             }
         }
         Ok(Decision::Referral {
             zone,
-            names,
             glue,
             missing,
         })
     }
     fn resolve<'a>(
         &'a self,
-        question: Question,
-        mut servers: Vec<SocketAddr>,
-        mut zone: Vec<u8>,
+        question: Question<'a>,
+        mut servers: Cow<'a, [SocketAddr]>,
+        mut zone: Cow<'a, [u8]>,
         budget: &'a mut Budget,
         depth: usize,
         deadline: AbsoluteTime,
@@ -766,7 +825,6 @@ impl Run {
                 return Err(CoreError::Capacity.into());
             }
             let mut seen = Vec::new();
-            seen.push(copy_slice(&name)?);
             let mut alias_expiration = u64::MAX;
             let mut missing = Vec::new();
             loop {
@@ -776,7 +834,7 @@ impl Run {
                 }
                 let mut next = None;
                 let mut last = None;
-                'servers: for server in &servers {
+                'servers: for server in servers.iter() {
                     for _ in 0..self.shared.limits.attempts {
                         let reply = match self
                             .exchange(
@@ -876,7 +934,11 @@ impl Run {
                                 return Ok(Vec::new());
                             }
                             Decision::Alias(target, expiration) => {
-                                if seen.contains(&target) {
+                                if target == name.as_ref()
+                                    || seen
+                                        .iter()
+                                        .any(|old: &Cow<'_, [u8]>| old.as_ref() == target)
+                                {
                                     if let Some(previous) =
                                         last.replace(CoreError::Malformed.into())
                                     {
@@ -896,20 +958,17 @@ impl Run {
                                     continue;
                                 }
                                 seen.try_reserve(1).map_err(Error::allocation)?;
-                                seen.push(copy_slice(&target)?);
                                 alias_expiration = alias_expiration.min(expiration);
-                                next = Some((target, None));
+                                next = Some(NextHop::Alias(target));
                                 break 'servers;
                             }
                             Decision::Referral {
                                 zone: target,
-                                names,
                                 glue,
                                 missing: unresolved,
                             } => {
-                                drop(names);
                                 missing = unresolved;
-                                next = Some((copy_slice(&name)?, Some((target, glue))));
+                                next = Some(NextHop::Referral { zone: target, glue });
                                 break 'servers;
                             }
                             Decision::Lame => {
@@ -921,19 +980,25 @@ impl Run {
                         }
                     }
                 }
-                if let Some((target, referral)) = next {
-                    if let Some((target_zone, glue)) = referral {
-                        zone = target_zone;
-                        servers = glue;
-                        recursion_desired = false;
-                    } else {
-                        if !suffix(&target, &zone) {
-                            servers = copy_slice(self.bootstrap()?)?;
-                            zone = vec![0];
-                            recursion_desired = self.shared.limits.bootstrap_recursion_desired;
+                if let Some(next) = next {
+                    match next {
+                        NextHop::Referral {
+                            zone: referred,
+                            glue,
+                        } => {
+                            zone = Cow::Owned(referred);
+                            servers = Cow::Owned(glue);
+                            recursion_desired = false;
                         }
-                        missing.clear();
-                        name = target;
+                        NextHop::Alias(target) => {
+                            if !suffix(&target, &zone) {
+                                servers = Cow::Borrowed(self.bootstrap()?);
+                                zone = Cow::Borrowed(&[0]);
+                                recursion_desired = self.shared.limits.bootstrap_recursion_desired;
+                            }
+                            missing.clear();
+                            seen.push(std::mem::replace(&mut name, Cow::Owned(target)));
+                        }
                     }
                     if !servers.is_empty() {
                         if let Some(error) = last.take() {
@@ -950,15 +1015,15 @@ impl Run {
                         match self
                             .resolve(
                                 Question {
-                                    name: copy_slice(&ns)?,
+                                    name: Cow::Borrowed(&ns),
                                     kind: family,
                                     recursion_desired: self
                                         .shared
                                         .limits
                                         .bootstrap_recursion_desired,
                                 },
-                                copy_slice(bootstrap)?,
-                                vec![0],
+                                Cow::Borrowed(bootstrap),
+                                Cow::Borrowed(&[0]),
                                 budget,
                                 depth + 1,
                                 deadline,
@@ -987,7 +1052,7 @@ impl Run {
                             }
                         }
                     }
-                    servers = addresses;
+                    servers = Cow::Owned(addresses);
                     if !servers.is_empty() {
                         if let Some(error) = last.take() {
                             self.retain(error);
@@ -1271,12 +1336,12 @@ impl RecursiveDns {
             let records = work
                 .resolve(
                     Question {
-                        name,
+                        name: Cow::Owned(name),
                         kind,
                         recursion_desired: false,
                     },
-                    vec![server],
-                    authority,
+                    Cow::Borrowed(std::slice::from_ref(&server)),
+                    Cow::Owned(authority),
                     &mut budget,
                     0,
                     bounds.until(),
@@ -1317,12 +1382,12 @@ impl RecursiveDns {
                 match work
                     .resolve(
                         Question {
-                            name: copy_slice(&name)?,
+                            name: Cow::Borrowed(&name),
                             kind: family,
                             recursion_desired: work.shared.limits.bootstrap_recursion_desired,
                         },
-                        copy_slice(bootstrap)?,
-                        vec![0],
+                        Cow::Borrowed(bootstrap),
+                        Cow::Borrowed(&[0]),
                         &mut budget,
                         0,
                         bounds.until(),

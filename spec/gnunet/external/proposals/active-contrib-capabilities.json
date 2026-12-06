@@ -145,7 +145,7 @@
     "src/include/meson.build": "b58668b20a362f5f9fb2a04436d00973b3e439774238f25f770b13a86087b0bb",
     "src/meson.build": "0e3a6fef60723d4dff49b5c531f087cfad574536b2d3de255c72ede139843769"
   },
-  "other_contrib": "Generic SET, RPS, both SCALARPRODUCT profiles, CONSENSUS, ABD and conditional CONVERSATION have selected production core/native/host/ordinary source chains with static checks. Their required external semantics and actual official/platform/resource/performance qualification remain open. SECRETSHARING has threshold math, original native caller, existing-share781 owner, ordinary781 SERVICE with actual782 output, original Round1 and local-only signed Round2 validation. The normal service also has a real singleton780→783 source path; general sound compatible FAIR, qualified multi-participant DKG and full generation remain required. Conditional QR PNG/camera scanning and the shared URI dispatcher are now production source entries; the obsolete private URI dispatch files were deleted. Source/build declarations confer no whole capability, runtime or whole GNUnet credit.",
+  "other_contrib": "Generic SET, RPS, both SCALARPRODUCT profiles, CONSENSUS, ABD and conditional CONVERSATION have selected production core/native/host/ordinary source chains with static checks. Their required external semantics and actual official/platform/resource/performance qualification remain open. SECRETSHARING has a native client, an existing-share 781→782 service path, a singleton 780→783 service path and a staged two-round driver using the configured raw Ed25519 signer and standard CONSENSUS IPC. General compatible FAIR and qualified multi-participant generation remain open. Conditional QR PNG/camera scanning and the shared URI dispatcher are production source entries. Source/build declarations confer no whole capability, runtime or whole GNUnet credit.",
   "qr": {
     "conditional_required_profile": "Official installed gnunet-qr when zbar is available; image/camera scanning is an actual function beyond text URI dispatch",
     "configured_command_contract": "Both URI and QR tokenize only trusted configured command text with the existing parser, append the validated original URI as one opaque argument, and add no implicit --. This supports the official default namestore -u argument; there is no legacy literal-executable compatibility branch.",
@@ -238,24 +238,24 @@
     "native_781_decryption_owner_source_present": true,
     "native_SDK_source_present": true,
     "normal_SERVICE_source_present": true,
-    "normal_singleton_reuses_aggregate_math": true,
+    "normal_singleton_uses_local_share_job": true,
     "original_deadline_clock_across_validation_stages_preserved": true,
     "owned_original_polynomial_source_present": true,
     "owned_original_roster_source_present": true,
     "remaining": [
       "Compatible sound general FAIR production and qualification; exact equations and local decrypted candidates confer no knowledge/range/global fairness authority",
       "Qualified multi-participant DKG/final783 Share production and the complete normal multi-participant780 generation service workflow",
-      "Required fixed-C threshold/indices/legacy-peer-PILS/routing/two-round session-window profiles, actual official interoperability/resources/performance"
+      "Official compatibility for threshold handling, compacted rosters, routing raw configured peers through CADET, and two-round session windows; required interoperability, resource and performance evidence"
     ],
     "runtime_verified": false,
     "signed_partial_decryption_source_present": true,
     "singleton_783_output_source_present": true,
     "singleton_Generate780_source_present": true,
-    "singleton_profile": "Threshold1; empty peers or exactly the actual verified local PILS peer; normalized roster has one participant at original index0. Fresh original nonzero scalar and actual g^scalar; exact430-byte standard783. Original start/deadline, whole output, physical retirement and secret erasure remain with the admitted owner; no remote FAIR, qualified multi-participant DKG or runtime acceptance is inferred.",
+    "singleton_profile": "Threshold1; empty peers or exactly the configured raw Ed25519 peer; normalized roster has one participant at original index0. Fresh original nonzero scalar and actual g^scalar; exact430-byte standard783. Original start/deadline, whole output, physical retirement and secret erasure remain with the admitted owner; no remote FAIR, qualified multi-participant DKG or runtime acceptance is inferred.",
     "stage_transcript_original_bounds_clock_preserved": true,
     "threshold_combine_source_present": true,
     "threshold_group_math_source_present": true,
-    "threshold_group_native_workflow_scope": "Existing standard Share781 with threshold above one: normal SERVICE owner, actual PILS/CONSENSUS, signed and DLEQ-verified distinct original partials, threshold combine and real782 output. This consumes an existing Share; it does not establish qualified DKG/final783, general Generate780 or runtime/whole-capability completion.",
+    "threshold_group_native_workflow_scope": "Existing standard Share781: the configured peer signs its own partial, every multi-member roster uses CONSENSUS, and distinct verified partials yield a plaintext or an insufficient-quorum 782 after conclusion. This consumes an existing Share; it does not establish qualified DKG/final783, general Generate780 or runtime/whole-capability completion.",
     "threshold_group_native_workflow_source_present": true,
     "whole_capability_implemented": false,
     "wire_source_present": true

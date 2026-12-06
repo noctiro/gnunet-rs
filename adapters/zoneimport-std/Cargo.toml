@@ -14,7 +14,6 @@ gnunet-dnsstub-host.workspace = true
 gnunet-dns.workspace = true
 gnunet-gnsrecord.workspace = true
 gnunet-idna.workspace = true
-gnunet-crypto.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

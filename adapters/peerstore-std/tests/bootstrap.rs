@@ -1,23 +1,20 @@
-//! Real included-URL verification and ordinary WAL persistence, without services.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "The fixture asserts actual URL refusals, stored bytes and durable reopen"
-)]
-use gnunet_crypto::{EddsaPrivateKey, EddsaSignature};
+//! Included-HELLO verification and bootstrap against the configured storage.
+use gnunet_eddsa::{EddsaPrivateKey, EddsaSignature};
 use gnunet_hello::{AbsoluteTime, HelloBuilder, Limits, SignatureProfile};
 use gnunet_peerstore::{Filter, Storage};
 use gnunet_peerstore_host::{
-    backend::Wal,
-    bootstrap::{Directory, Event, Failure, Import, KEY, SUBSYSTEM, SkipReason, StoreOutcome},
+    backend::{Location, Store},
+    bootstrap::{Directory, Event, Failure, Import, SkipReason, StoreOutcome},
 };
 use gnunet_types::Error;
+use gnunet_wire::official::peerstore::{HELLO_KEY, HELLO_SUBSYSTEM};
 use std::{fs, path::PathBuf};
 
 struct Temporary(PathBuf);
 impl Temporary {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let mut id = [0; 16];
-        getrandom::fill(&mut id)?;
+        gnunet_native::entropy::fill(&mut id)?;
         let base = fs::canonicalize(std::env::temp_dir())?;
         let name = format!("gnunet-bootstrap-{:032x}", u128::from_le_bytes(id));
         gnunet_native::filesystem::Directory::open(&base)?
@@ -70,75 +67,87 @@ fn shared_import_checks_original_urls_before_durable_multiple_store()
     fs::write(files.join("expired"), url(99, false)?)?;
     fs::write(files.join("oversized"), vec![b'x'; 65536])?;
     let directory = Directory::new(files, 4)?;
+    let locations = [
+        Location::Wal(root.0.join("wal")),
+        #[cfg(feature = "sqlite")]
+        Location::Sqlite(root.0.join("peers.db")),
+    ];
+    for location in &locations {
+        check_bootstrap(&directory, location)?;
+    }
+    Ok(())
+}
+
+fn check_bootstrap(
+    directory: &Directory,
+    backing: &Location,
+) -> Result<(), Box<dyn std::error::Error>> {
     let now = AbsoluteTime::from_micros(100);
     let mut refusals = Vec::new();
     let mut stored = None;
-    let wal_path = root.0.join("wal");
-    gnunet_native::filesystem::Directory::open(&root.0)?
-        .create_private_directory(std::ffi::OsStr::new("wal"))?;
     {
-        let mut wal = Wal::open(&wal_path, Default::default())?;
-        for event in Import::open(Some(&directory), SignatureProfile::Gnunet029, now)? {
+        let mut store = Store::open(backing, Default::default())?;
+        for event in Import::open(Some(directory), SignatureProfile::Gnunet029, now)? {
             match event? {
                 Event::Included(included) => {
                     assert!(stored.is_none(), "invalid files reached storage");
                     let record = included.record();
-                    assert_eq!(record.subsystem, Some(SUBSYSTEM));
-                    assert_eq!(record.key, Some(KEY));
+                    assert_eq!(record.subsystem, Some(HELLO_SUBSYSTEM));
+                    assert_eq!(record.key, Some(HELLO_KEY));
                     assert_eq!(record.expiry, 900);
-                    assert_eq!(wal.import_hello(&included)?, StoreOutcome::Stored);
-                    assert_eq!(wal.sequence(), 1);
+                    assert_eq!(store.import_hello(&included)?, StoreOutcome::Stored);
+                    assert_eq!(store.sequence(), 1);
                     stored = Some((record.peer, record.value.to_vec()));
                 }
                 Event::Skipped { reason, .. } => refusals.push(reason),
             }
         }
-        assert_eq!(wal.records(), 1);
+        assert_eq!(store.records(), 1);
     }
     assert_eq!(refusals.len(), 3);
     assert!(refusals.contains(&SkipReason::Oversized));
     assert!(refusals.contains(&SkipReason::Invalid(Error::Authentication)));
     assert!(refusals.contains(&SkipReason::Invalid(Error::Timeout)));
     let (peer, value) = stored.ok_or("valid URL was not stored")?;
-    let mut wal = Wal::open(&wal_path, Default::default())?;
+    let mut store = Store::open(backing, Default::default())?;
     let filter = Filter {
         peer: Some(peer),
-        subsystem: Some(SUBSYSTEM),
-        key: Some(KEY),
+        subsystem: Some(HELLO_SUBSYSTEM),
+        key: Some(HELLO_KEY),
     };
-    let row = wal
+    let row = store
         .next(filter, 0)?
         .ok_or("durable bootstrap record missing")?;
     assert_eq!(row.record.value, value);
     assert_eq!(row.record.expiry, 900);
-    assert!(wal.next(filter, row.sequence)?.is_none());
-    let sequence = wal.sequence();
-    for event in Import::open(Some(&directory), SignatureProfile::Gnunet029, now)? {
+    assert!(store.next(filter, row.sequence)?.is_none());
+    let sequence = store.sequence();
+    for event in Import::open(Some(directory), SignatureProfile::Gnunet029, now)? {
         if let Event::Included(included) = event? {
-            assert_eq!(wal.import_hello(&included)?, StoreOutcome::AlreadyPresent);
+            assert_eq!(store.import_hello(&included)?, StoreOutcome::AlreadyPresent);
         }
     }
-    assert_eq!(wal.records(), 1);
+    assert_eq!(store.records(), 1);
     assert_eq!(
-        wal.sequence(),
+        store.sequence(),
         sequence,
         "restart import appended a duplicate"
     );
     // Official MULTIPLE remains an append even for an exact duplicate.
     assert_eq!(
-        wal.store(
+        store.store(
             gnunet_peerstore::Record {
                 peer,
                 expiry: 900,
-                subsystem: Some(SUBSYSTEM),
-                key: Some(KEY),
+                subsystem: Some(HELLO_SUBSYSTEM),
+                key: Some(HELLO_KEY),
                 value: &value,
             },
             false
         )?,
         sequence + 1
     );
-    assert_eq!(wal.records(), 2);
+    assert_eq!(store.records(), 2);
     Ok(())
 }
 

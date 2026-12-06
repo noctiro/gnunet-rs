@@ -11,27 +11,19 @@ use gnunet_service_runtime::{
 use std::time::Duration;
 
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(b"rps-rust", key)
-        .map(|_| c.get_number(b"rps-rust", key))
-        .transpose()?
+    Ok(c.get_optional_number(b"rps-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(b"rps-rust", key)
-        .map(|_| c.get_size(b"rps-rust", key))
-        .transpose()?
+    Ok(c.get_optional_size(b"rps-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn time(c: &Configuration, section: &[u8], key: &[u8], default: u64) -> Result<u64, Cause> {
-    let value = c
-        .get(section, key)
-        .map(|_| c.get_time(section, key))
-        .transpose()?
-        .unwrap_or(default);
+    let value = c.get_optional_time(section, key)?.unwrap_or(default);
     if value == 0
         || value == u64::MAX
         || std::time::Instant::now()
@@ -60,9 +52,7 @@ pub(super) struct Settings {
 impl Settings {
     pub fn read(c: &Configuration) -> Result<Self, Cause> {
         let minimum = c
-            .get(b"rps", b"MINSIZE")
-            .map(|_| c.get_number(b"rps", b"MINSIZE"))
-            .transpose()?
+            .get_optional_number(b"rps", b"MINSIZE")?
             .map(usize::try_from)
             .transpose()?
             .unwrap_or(10);
@@ -159,9 +149,7 @@ impl Settings {
             max_queued_frames: number(c, b"RESOLVER_OUTPUT_FRAMES", rd.max_queued_frames)?,
         };
         let yes = |key: &[u8], default: bool| {
-            c.get(b"rps", key)
-                .map(|_| c.get_yesno(b"rps", key))
-                .transpose()
+            c.get_optional_yesno(b"rps", key)
                 .map(|v| v.unwrap_or(default))
         };
         Ok(Self {

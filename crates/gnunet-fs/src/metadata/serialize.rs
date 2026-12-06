@@ -80,20 +80,25 @@ impl Plan<'_> {
     pub const fn selected_source_indices(&self) -> &[usize] {
         self.selected
     }
+    fn header(&self) -> [u8; HEADER_BYTES] {
+        let version = 2 | if self.report.compressed {
+            COMPRESSED
+        } else {
+            0
+        };
+        let mut header = [0; HEADER_BYTES];
+        header[..4].copy_from_slice(&version.to_be_bytes());
+        header[4..8].copy_from_slice(&(self.report.selected_entries as u32).to_be_bytes());
+        header[8..].copy_from_slice(&(self.report.plain_bytes as u32).to_be_bytes());
+        header
+    }
     /// Write one complete official v2 artifact. Refusal leaves output unchanged;
     /// bytes beyond the written prefix are preserved.
     pub fn write(&self, output: &mut [u8]) -> Result<usize, Error> {
         if output.len() < self.report.wire_bytes {
             return Err(Error::Capacity);
         }
-        let version = 2 | if self.report.compressed {
-            COMPRESSED
-        } else {
-            0
-        };
-        output[..4].copy_from_slice(&version.to_be_bytes());
-        output[4..8].copy_from_slice(&(self.report.selected_entries as u32).to_be_bytes());
-        output[8..12].copy_from_slice(&(self.report.plain_bytes as u32).to_be_bytes());
+        output[..HEADER_BYTES].copy_from_slice(&self.header());
         output[HEADER_BYTES..self.report.wire_bytes].copy_from_slice(self.body);
         Ok(self.report.wire_bytes)
     }
@@ -234,12 +239,20 @@ pub fn plan<'a>(
     } else {
         1
     };
+    if options.max_trials == 0 {
+        return Err(Error::Work);
+    }
+    let mut length = body_length(items, order)?;
     for skip in 0..candidates {
         if skip >= options.max_trials {
             return Err(Error::Work);
         }
+        if skip > 0 {
+            // Each candidate removes exactly the first entry of the previous
+            // suffix. Keep its length without revisiting the retained entries.
+            length -= items[order[skip - 1]].wire_bytes()?;
+        }
         let selected = &order[skip..];
-        let length = body_length(items, selected)?;
         if length > limits.max_plain_bytes || length > plain.len() || u32::try_from(length).is_err()
         {
             if options.inclusion == Inclusion::Partial {
@@ -251,8 +264,14 @@ pub fn plan<'a>(
                 Error::Capacity
             });
         }
-        body(items, selected, &mut plain[..length]);
         let raw_fits = length <= maximum - HEADER_BYTES;
+        if options.compression == Compression::Never && !raw_fits {
+            if options.inclusion == Inclusion::Partial {
+                continue;
+            }
+            return Err(Error::Capacity);
+        }
+        body(items, selected, &mut plain[..length]);
         let mut compressed_bytes = None;
         if options.compression != Compression::Never {
             let available = coded.len().min(maximum - HEADER_BYTES);
@@ -324,6 +343,24 @@ pub fn plan_uncompressed<'a>(
 ) -> Result<Plan<'a>, Error> {
     options.compression = Compression::Never;
     plan(items, order, plain, &mut [], &mut NoCodec, limits, options)
+}
+
+/// Write an uncompressed artifact directly into its final output, without
+/// separate body scratch. Refusal leaves the output unchanged. On success
+/// bytes beyond the artifact remain untouched.
+pub fn write_uncompressed(
+    items: &[Item<'_>],
+    order: &mut [usize],
+    output: &mut [u8],
+    limits: Limits,
+    options: Options,
+) -> Result<Report, Error> {
+    let (header, plain) = output
+        .split_at_mut_checked(HEADER_BYTES)
+        .ok_or(Error::Capacity)?;
+    let plan = plan_uncompressed(items, order, plain, limits, options)?;
+    header.copy_from_slice(&plan.header());
+    Ok(plan.report())
 }
 
 /// Standard optional BIO representation for absent metadata: a zero u32 length.

@@ -246,89 +246,108 @@ pub fn initialize_reactor_stream(
 #[cfg(test)]
 mod tests {
     //! Finite source-policy return seams, not claimed actual C syscall failures.
-    #![expect(
-        clippy::expect_used,
-        reason = "Finite named source-policy observations require exact results"
-    )]
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Native fixture invariants assert observed source behavior"
-    )]
     use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Step {
+        ReadDescriptorFlags,
+        WriteDescriptorFlags,
+        ReadStatusFlags,
+        WriteStatusFlags,
+        #[cfg(target_vendor = "apple")]
+        ReadNoSigpipe,
+        #[cfg(target_vendor = "apple")]
+        WriteNoSigpipe,
+        WriteNoDelay,
+    }
+    use Step::*;
+
     #[derive(Default)]
-    struct Trace {
-        calls: Vec<&'static str>,
-        fail: Option<&'static str>,
+    struct Trace<'a> {
+        calls: Vec<Step>,
+        failures: &'a [(Step, i32)],
         flags: i32,
         cloexec: i32,
     }
-    impl Trace {
-        fn step(&mut self, name: &'static str) -> io::Result<()> {
-            self.calls.push(name);
-            if self.fail == Some(name) {
-                Err(io::Error::from_raw_os_error(libc::EINTR))
-            } else {
-                Ok(())
+    impl Trace<'_> {
+        fn step(&mut self, step: Step) -> io::Result<()> {
+            self.calls.push(step);
+            match self.failures.iter().find(|(failed, _)| *failed == step) {
+                Some((_, errno)) => Err(io::Error::from_raw_os_error(*errno)),
+                None => Ok(()),
             }
         }
     }
-    impl Operations for Trace {
+    impl Operations for Trace<'_> {
         fn get_fd(&mut self, _fd: i32) -> io::Result<i32> {
-            self.step("getfd")?;
+            self.step(ReadDescriptorFlags)?;
             Ok(self.cloexec)
         }
         fn set_fd(&mut self, _fd: i32, value: i32) -> io::Result<()> {
-            self.step("setfd")?;
+            self.step(WriteDescriptorFlags)?;
             self.cloexec = value;
             Ok(())
         }
         fn get_fl(&mut self, _fd: i32) -> io::Result<i32> {
-            self.step("getfl")?;
+            self.step(ReadStatusFlags)?;
             Ok(self.flags)
         }
         fn set_fl(&mut self, _fd: i32, value: i32) -> io::Result<()> {
-            self.step("setfl")?;
+            self.step(WriteStatusFlags)?;
             self.flags = value;
             Ok(())
         }
         #[cfg(target_vendor = "apple")]
         fn get_no_sigpipe(&mut self, _fd: i32) -> io::Result<bool> {
-            self.step("getnosigpipe")?;
+            self.step(ReadNoSigpipe)?;
             Ok(false)
         }
         #[cfg(target_vendor = "apple")]
         fn no_sigpipe(&mut self, _fd: i32) -> io::Result<()> {
-            self.step("nosigpipe")
+            self.step(WriteNoSigpipe)
         }
         fn no_delay(&mut self, _fd: i32) -> io::Result<()> {
-            self.step("nodelay")
+            self.step(WriteNoDelay)
         }
     }
+
+    fn refused(
+        result: Result<Diagnostics, InitializationError>,
+    ) -> Result<InitializationError, &'static str> {
+        result
+            .err()
+            .ok_or("stream initialization unexpectedly succeeded")
+    }
+
     #[test]
-    fn exact_source_order_preserves_flags_and_skips_redundant_cloexec_set() {
+    fn exact_source_order_preserves_flags_and_skips_redundant_cloexec_set() -> TestResult {
         let mut t = Trace {
             flags: libc::O_APPEND,
             ..Trace::default()
         };
-        assert!(
-            initialize(7, StreamKind::Tcp, &mut t)
-                .expect("policy")
-                .is_empty()
-        );
-        let mut expected = vec!["getfd", "setfd", "getfl", "setfl"];
-        #[cfg(target_vendor = "apple")]
-        expected.push("nosigpipe");
-        expected.push("nodelay");
+        assert!(initialize(7, StreamKind::Tcp, &mut t)?.is_empty());
+        let expected = [
+            ReadDescriptorFlags,
+            WriteDescriptorFlags,
+            ReadStatusFlags,
+            WriteStatusFlags,
+            #[cfg(target_vendor = "apple")]
+            WriteNoSigpipe,
+            WriteNoDelay,
+        ];
         assert_eq!(t.calls, expected);
         assert_eq!(t.flags, libc::O_APPEND | libc::O_NONBLOCK);
         assert_eq!(t.cloexec, libc::FD_CLOEXEC);
         t.calls.clear();
-        initialize(7, StreamKind::Unix, &mut t).expect("Unix policy");
-        assert!(!t.calls.contains(&"setfd"));
-        assert!(!t.calls.contains(&"nodelay"));
+        initialize(7, StreamKind::Unix, &mut t)?;
+        assert!(!t.calls.contains(&WriteDescriptorFlags));
+        assert!(!t.calls.contains(&WriteNoDelay));
+        Ok(())
     }
     #[test]
-    fn reactor_policy_accepts_high_fd_and_preserves_real_setter_failures() {
+    fn reactor_policy_accepts_high_fd_and_preserves_real_setter_failures() -> TestResult {
         for fd in [libc::FD_SETSIZE as i32, i32::MAX] {
             let mut trace = Trace::default();
             assert!(
@@ -337,79 +356,60 @@ mod tests {
                     StreamKind::Tcp,
                     &mut trace,
                     InitializationPolicy::Reactor
-                )
-                .expect("reactor policy")
+                )?
                 .is_empty()
             );
-            assert!(trace.calls.contains(&"getfl") && trace.calls.contains(&"nodelay"));
+            assert!(trace.calls.contains(&ReadStatusFlags) && trace.calls.contains(&WriteNoDelay));
         }
         let mut trace = Trace {
-            fail: Some("setfl"),
+            failures: &[(WriteStatusFlags, libc::EINTR)],
             ..Trace::default()
         };
-        let error = initialize_policy(
+        let error = refused(initialize_policy(
             libc::FD_SETSIZE as i32,
             StreamKind::Tcp,
             &mut trace,
             InitializationPolicy::Reactor,
-        )
-        .expect_err("real setter failure");
+        ))?;
         assert_eq!(error.error.raw_os_error(), Some(libc::EINTR));
-        assert!(trace.calls.contains(&"setfl"));
+        assert!(trace.calls.contains(&WriteStatusFlags));
+        Ok(())
     }
     #[test]
-    fn invalid_or_fdsetsize_boundary_mints_no_native_attempt() {
+    fn invalid_or_fdsetsize_boundary_mints_no_native_attempt() -> TestResult {
         for (fd, errno) in [
             (-1, libc::EBADF),
             (libc::FD_SETSIZE as i32, libc::EMFILE),
             (i32::MAX, libc::EMFILE),
         ] {
             let mut t = Trace::default();
-            let error = initialize(fd, StreamKind::Tcp, &mut t).expect_err("finite boundary");
+            let error = refused(initialize(fd, StreamKind::Tcp, &mut t))?;
             assert_eq!(error.error.raw_os_error(), Some(errno));
             assert!(error.diagnostics.is_empty());
             assert!(t.calls.is_empty());
         }
+        Ok(())
     }
     #[test]
-    fn cloexec_and_nodelay_failure_are_nonfatal_with_bounded_ordered_diagnostics() {
-        for step in ["getfd", "setfd", "nodelay"] {
+    fn cloexec_and_nodelay_failure_are_nonfatal_with_bounded_ordered_diagnostics() -> TestResult {
+        for step in [ReadDescriptorFlags, WriteDescriptorFlags, WriteNoDelay] {
+            let failures = [(step, libc::EINTR)];
             let mut t = Trace {
-                fail: Some(step),
+                failures: &failures,
                 ..Trace::default()
             };
-            let diagnostics = initialize(7, StreamKind::Tcp, &mut t).expect("source nonfatal");
+            let diagnostics = initialize(7, StreamKind::Tcp, &mut t)?;
             assert_eq!(diagnostics.into_iter().count(), 1);
-            assert!(t.calls.contains(&"nodelay"));
+            assert!(t.calls.contains(&WriteNoDelay));
         }
-        struct Two(Trace);
-        impl Operations for Two {
-            fn get_fd(&mut self, fd: i32) -> io::Result<i32> {
-                self.0.get_fd(fd)
-            }
-            fn set_fd(&mut self, _fd: i32, _v: i32) -> io::Result<()> {
-                Err(io::Error::from_raw_os_error(libc::EIO))
-            }
-            fn get_fl(&mut self, fd: i32) -> io::Result<i32> {
-                self.0.get_fl(fd)
-            }
-            fn set_fl(&mut self, fd: i32, v: i32) -> io::Result<()> {
-                self.0.set_fl(fd, v)
-            }
-            #[cfg(target_vendor = "apple")]
-            fn get_no_sigpipe(&mut self, fd: i32) -> io::Result<bool> {
-                self.0.get_no_sigpipe(fd)
-            }
-            #[cfg(target_vendor = "apple")]
-            fn no_sigpipe(&mut self, fd: i32) -> io::Result<()> {
-                self.0.no_sigpipe(fd)
-            }
-            fn no_delay(&mut self, _fd: i32) -> io::Result<()> {
-                Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT))
-            }
-        }
-        let diagnostics =
-            initialize(7, StreamKind::Tcp, &mut Two(Trace::default())).expect("two nonfatal slots");
+        let mut trace = Trace {
+            failures: &[
+                (WriteDescriptorFlags, libc::EIO),
+                (WriteNoDelay, libc::ENOPROTOOPT),
+            ],
+            ..Trace::default()
+        };
+        let diagnostics = initialize(7, StreamKind::Tcp, &mut trace)?;
         let mut it = diagnostics.into_iter();
         assert!(
             matches!(it.next(),Some(Diagnostic::CloseOnExec(e))if e.raw_os_error()==Some(libc::EIO))
@@ -418,49 +418,32 @@ mod tests {
             matches!(it.next(),Some(Diagnostic::TcpNoDelay(e))if e.raw_os_error()==Some(libc::ENOPROTOOPT))
         );
         assert!(it.next().is_none());
+        Ok(())
     }
     #[test]
-    fn nonblocking_failure_is_fatal_and_does_not_attempt_later_options() {
-        for step in ["getfl", "setfl"] {
+    fn nonblocking_failure_is_fatal_and_does_not_attempt_later_options() -> TestResult {
+        for step in [ReadStatusFlags, WriteStatusFlags] {
+            let failures = [(step, libc::EINTR)];
             let mut t = Trace {
-                fail: Some(step),
+                failures: &failures,
                 ..Trace::default()
             };
-            let error = initialize(7, StreamKind::Tcp, &mut t).expect_err("source fatal");
+            let error = refused(initialize(7, StreamKind::Tcp, &mut t))?;
             assert_eq!(error.error.raw_os_error(), Some(libc::EINTR));
-            assert!(!t.calls.contains(&"nodelay"));
-            assert!(!t.calls.contains(&"nosigpipe"));
+            assert_eq!(t.calls.last(), Some(&step));
         }
+        Ok(())
     }
     #[test]
-    fn earlier_nonfatal_diagnostic_survives_later_fatal_error() {
-        struct Both;
-        impl Operations for Both {
-            fn get_fd(&mut self, _fd: i32) -> io::Result<i32> {
-                Err(io::Error::from_raw_os_error(libc::EIO))
-            }
-            fn set_fd(&mut self, _fd: i32, _v: i32) -> io::Result<()> {
-                Ok(())
-            }
-            fn get_fl(&mut self, _fd: i32) -> io::Result<i32> {
-                Err(io::Error::from_raw_os_error(libc::EBADF))
-            }
-            fn set_fl(&mut self, _fd: i32, _v: i32) -> io::Result<()> {
-                Ok(())
-            }
-            #[cfg(target_vendor = "apple")]
-            fn get_no_sigpipe(&mut self, _fd: i32) -> io::Result<bool> {
-                Ok(false)
-            }
-            #[cfg(target_vendor = "apple")]
-            fn no_sigpipe(&mut self, _fd: i32) -> io::Result<()> {
-                Ok(())
-            }
-            fn no_delay(&mut self, _fd: i32) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let error = initialize(7, StreamKind::Tcp, &mut Both).expect_err("later fatal");
+    fn earlier_nonfatal_diagnostic_survives_later_fatal_error() -> TestResult {
+        let mut trace = Trace {
+            failures: &[
+                (ReadDescriptorFlags, libc::EIO),
+                (ReadStatusFlags, libc::EBADF),
+            ],
+            ..Trace::default()
+        };
+        let error = refused(initialize(7, StreamKind::Tcp, &mut trace))?;
         assert_eq!(error.error.raw_os_error(), Some(libc::EBADF));
         assert_eq!(
             error
@@ -469,17 +452,20 @@ mod tests {
                 .and_then(io::Error::raw_os_error),
             Some(libc::EIO)
         );
+        assert_eq!(trace.calls, [ReadDescriptorFlags, ReadStatusFlags]);
+        Ok(())
     }
     #[cfg(target_vendor = "apple")]
     #[test]
-    fn darwin_nosigpipe_failure_is_fatal_before_nodelay() {
+    fn darwin_nosigpipe_failure_is_fatal_before_nodelay() -> TestResult {
         let mut t = Trace {
-            fail: Some("nosigpipe"),
+            failures: &[(WriteNoSigpipe, libc::EINTR)],
             ..Trace::default()
         };
-        let error = initialize(7, StreamKind::Tcp, &mut t).expect_err("Darwin fatal");
+        let error = refused(initialize(7, StreamKind::Tcp, &mut t))?;
         assert_eq!(error.error.raw_os_error(), Some(libc::EINTR));
-        assert!(!t.calls.contains(&"nodelay"));
+        assert_eq!(t.calls.last(), Some(&WriteNoSigpipe));
+        Ok(())
     }
     #[test]
     fn real_wrong_kind_setter_failure_keeps_owned_socket_usable() -> io::Result<()> {

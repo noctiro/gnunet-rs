@@ -6,10 +6,6 @@ use crate::{
 use gnunet_types::Error;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Pure public framing/readiness/allocation assertions with fallible setup and no native or cryptographic work"
-)]
 fn public_wire_and_original_allocation() -> Result<(), Error> {
     let sync = BurstSync {
         rtt_micros: 70_000,

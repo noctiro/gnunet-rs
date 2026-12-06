@@ -7,18 +7,16 @@ pub mod history;
 mod link;
 mod manager;
 mod peer;
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_hello::{Hello, Limits, SignatureProfile};
 use gnunet_service_runtime::{connection::Connection, framing::MAX_MESSAGE_SIZE};
-use gnunet_tcp_communicator_core::{
-    services,
-    session::{Session, Time},
-};
+use gnunet_tcp_communicator_core::{services, session::Time};
 use gnunet_types::Error;
 use link::Link;
 pub use manager::{
     AdmissionMark, Communicator, Connect, CreateId, CreateRequest, HandshakeBounds,
-    ManagerCapacity, NativeAdmission, OwnedFailure, Progress, Resources, RetiredSession, SessionId,
+    ManagerCapacity, NativeAdmission, OwnedFailure, Progress, Resources, RetiredSession,
+    ServiceConnections, SessionId,
 };
 use std::{
     future::poll_fn,
@@ -147,21 +145,6 @@ impl HostError {
             _ => false,
         }
     }
-    pub(crate) fn service_failure(
-        peerstore: bool,
-        cause: ServiceCause,
-        retire: impl FnOnce() -> Result<(), Error>,
-    ) -> Self {
-        // Retain the original observed cause while this exact source's cleanup
-        // runs once. A refusal is an independent fact, never a replacement.
-        let retirement = retire().err();
-        let failure = ServiceFailure { cause, retirement };
-        if peerstore {
-            Self::Peerstore(failure)
-        } else {
-            Self::Transport(failure)
-        }
-    }
 }
 impl From<Error> for HostError {
     fn from(e: Error) -> Self {
@@ -198,128 +181,6 @@ pub enum Activity {
     /// An original incoming control request needs the multi-session registry.
     Registry,
 }
-/// One-session convenience facade over the same shared-process implementation.
-/// It exists for explicit component fixtures; multi-peer processes use Communicator.
-pub struct Driver<'a> {
-    inner: Communicator<'a>,
-    session: SessionId,
-}
-impl<'a> Driver<'a> {
-    /// Adopt one actual socket and one real service pair, using the common manager.
-    pub fn new(
-        core: Session<'a>,
-        peer: Connection,
-        services: [Connection; 2],
-        capacity: Capacity,
-        address: &[u8],
-        network: u32,
-    ) -> Result<Self, HostError> {
-        let mut inner = Communicator::new(
-            services,
-            capacity,
-            ManagerCapacity {
-                sessions: 1,
-                pending_sends: 1,
-                commands: 1,
-            },
-        )?;
-        let session = inner
-            .admit(Box::new(core), peer, address, network)
-            .map_err(|r| r.reason)?;
-        Ok(Self { inner, session })
-    }
-    /// Inspect the sole original core. This facade cannot retire or replace its ID.
-    #[must_use]
-    #[expect(
-        clippy::expect_used,
-        reason = "Private one-session facade never exposes retirement or replacement of its original session"
-    )]
-    pub fn core(&self) -> &Session<'a> {
-        self.inner
-            .core(&self.session)
-            .expect("sole session remains owned by this facade")
-    }
-    /// All original native/callback owners and shared queued bytes have drained.
-    #[must_use]
-    pub fn is_quiescent(&self) -> bool {
-        self.inner.is_quiescent()
-    }
-    /// Begin authenticated close on the sole actual peer.
-    pub fn finish(&mut self, time: Time) -> Result<(), HostError> {
-        self.inner.finish(&self.session, time)
-    }
-    /// Record an actual native peer loss; still drive explicit service cleanup.
-    pub fn lost(&mut self) {
-        let _original = self.inner.lost(&self.session);
-    }
-    /// Retire only the original failed PEERSTORE MQ and callback epoch.
-    /// Returns only a local epoch/state rejection, not a replacement IO cause.
-    pub fn peerstore_lost(&mut self, time: Time) -> Result<(), Error> {
-        self.inner.peerstore_lost(time)
-    }
-    /// Retire only the original failed TRANSPORT MQ and callback epoch.
-    /// Returns only a local epoch/state rejection, not a replacement IO cause.
-    pub fn transport_lost(&mut self, time: Time) -> Result<(), Error> {
-        self.inner.transport_lost(time)
-    }
-    /// Attach a genuinely connected replacement without reviving old callbacks.
-    pub fn attach_peerstore(
-        &mut self,
-        connection: Connection,
-    ) -> Result<(), gnunet_types::Rejected<Connection>> {
-        self.inner.attach_peerstore(connection)
-    }
-    /// Reannounce the original queue on one genuinely connected replacement MQ.
-    pub fn attach_transport(
-        &mut self,
-        connection: Connection,
-    ) -> Result<(), gnunet_types::Rejected<Connection>> {
-        self.inner.attach_transport(connection)
-    }
-    /// Poll the same rotating shared-service/peer scheduler as the multi-peer manager.
-    pub fn poll_step(
-        &mut self,
-        cx: &mut Context<'_>,
-        time: Time,
-        history: &mut impl history::ReplayHistory,
-        entropy: &mut impl Entropy,
-    ) -> Poll<Result<Activity, HostError>> {
-        self.inner
-            .poll_step(cx, time, history, entropy)
-            .map(|r| r.map(|p| p.activity))
-    }
-    /// Drive using one retained timer and the caller's distinct logical/signed clocks.
-    pub fn poll_drive(
-        &mut self,
-        cx: &mut Context<'_>,
-        clock: &mut (impl Clock + history::ReplayHistory),
-        entropy: &mut impl Entropy,
-    ) -> Poll<Result<Activity, HostError>> {
-        self.inner
-            .poll_drive(cx, clock, entropy)
-            .map(|r| r.map(|p| p.activity))
-    }
-    /// Cancellation preserves all original native and service owners.
-    pub async fn drive(
-        &mut self,
-        clock: &mut (impl Clock + history::ReplayHistory),
-        entropy: &mut impl Entropy,
-    ) -> Result<Activity, HostError> {
-        poll_fn(|cx| self.poll_drive(cx, clock, entropy)).await
-    }
-    /// Wait for one actual step without dropping the original I/O state on cancellation.
-    pub async fn step(
-        &mut self,
-        time: Time,
-        history: &mut impl history::ReplayHistory,
-        entropy: &mut impl Entropy,
-    ) -> Result<Activity, HostError> {
-        poll_fn(|cx| self.poll_step(cx, time, history, entropy)).await
-    }
-}
-
-#[cfg(test)]
-mod failure_tests;
 /// Verify the actual PILS HELLO and key-ring match using the caller's IKM.
 /// Default HELLO profile authenticates metadata only, never its address list.
 pub fn pils_key(

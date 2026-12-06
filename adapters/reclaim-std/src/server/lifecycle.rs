@@ -34,10 +34,11 @@ impl<'n, 'g> Server<'n, 'g> {
         } else {
             entry.output_until = None;
         }
-        let (client, rid) = (entry.client, entry.rid);
+        let (client, rid) = (entry.client, entry.job.request_id());
         let expired_output = entry.output_until.is_some_and(|due| native >= due);
         let terminal = entry.close_reason();
         let quiescent = entry.job.quiescent();
+        let prepared = entry.job.has_prepared_output();
         self.jobs.reindex_deadlines(tag);
 
         if let Some(client) = client {
@@ -54,7 +55,7 @@ impl<'n, 'g> Server<'n, 'g> {
                 self.close_peer(client.slot, CloseCause::Provider(end), observe);
                 return Ok(true);
             }
-            if peer.mark_output(rid, tag, status.output_debt)? {
+            if peer.mark_output(rid, tag, prepared)? {
                 self.peers.schedule(client.slot);
             }
         }
@@ -220,11 +221,10 @@ impl<'n, 'g> Server<'n, 'g> {
             }
         }
         if let Some(tag) = self.writer {
-            let release = self.entry(tag).is_err()
-                || self.entry(tag).is_ok_and(|e| {
-                    !e.job.status().provider_debt
-                        && (e.job.status().end.is_some() || e.job.response().is_some())
-                });
+            let release = self.entry(tag).map_or(true, |entry| {
+                let status = entry.job.status();
+                !status.provider_debt && (status.end.is_some() || status.output_debt)
+            });
             if release {
                 self.writer = None;
                 changed = true;

@@ -22,9 +22,7 @@ pub(super) fn policy(
         v.eq_ignore_ascii_case(b"true") || v.eq_ignore_ascii_case(b"yes") || v == b"1"
     });
     let echo_webext = c
-        .get(b"rest", b"REST_ECHO_ORIGIN_WEBEXT")
-        .map(|_| c.get_yesno(b"rest", b"REST_ECHO_ORIGIN_WEBEXT"))
-        .transpose()?
+        .get_optional_yesno(b"rest", b"REST_ECHO_ORIGIN_WEBEXT")?
         .unwrap_or(false);
     let cors = Cors::new(
         c.get(b"rest", b"REST_ALLOW_ORIGIN"),
@@ -33,9 +31,7 @@ pub(super) fn policy(
         c.get(b"rest", b"REST_ALLOW_HEADERS"),
     )?;
     let enabled = c
-        .get(b"rest", b"BASIC_AUTH_ENABLED")
-        .map(|_| c.get_yesno(b"rest", b"BASIC_AUTH_ENABLED"))
-        .transpose()?
+        .get_optional_yesno(b"rest", b"BASIC_AUTH_ENABLED")?
         .unwrap_or(true);
     let authorization = if enabled {
         let path = c.get_filename(
@@ -103,7 +99,7 @@ fn secret_file(
     }
     directory.validate_namespace()?;
     let mut random = Zeroizing::new([0_u8; 32]);
-    getrandom::fill(&mut *random)?;
+    gnunet_native::entropy::fill(&mut *random)?;
     let mut password = Zeroizing::new([0_u8; 52]);
     let length = gnunet_rest::text::encode(&*random, &mut *password)?;
     let fence = || -> io::Result<()> {

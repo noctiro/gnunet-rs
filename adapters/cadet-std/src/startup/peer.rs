@@ -5,9 +5,8 @@ mod lifecycle;
 mod startup;
 mod transport;
 use crate::startup::{
-    foreground::{Diagnostics, Failures, Stage},
-    identity::{self, Dependencies, IdentityUpdate},
-    readiness::Announcement,
+    drive::{Diagnostics, Failures, Stage},
+    identity::{Dependencies, IdentityUpdate},
     settings::{Settings as ApplicationSettings, pool},
 };
 use crate::{
@@ -26,7 +25,7 @@ use gnunet_cadet::{
     tunnel::{context, controller, identity_dh as pure_dh},
 };
 use gnunet_client_host::EndpointSource;
-use gnunet_crypto::Entropy as EntropyPort;
+use gnunet_native::entropy::NativeEntropy;
 use gnunet_pils::{
     HelloLimits,
     client::{Identity, Instance as PilsInstance},
@@ -49,18 +48,8 @@ pub(super) struct Endpoints {
     pub dh: EndpointSource,
     pub signing: EndpointSource,
 }
-pub(super) struct Setup<'run, 'child> {
-    pub(super) endpoints: Endpoints,
-    pub(super) ready: &'run mut Announcement<'child>,
-}
 use lifecycle::{Anchor, Continuity, Exit, Shutdown, Startup};
 
-struct Entropy;
-impl EntropyPort for Entropy {
-    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), ProtocolError> {
-        getrandom::fill(bytes).map_err(|_| ProtocolError::Entropy)
-    }
-}
 fn hello() -> HelloLimits {
     HelloLimits {
         maximum_input_bytes: 65535,
@@ -74,7 +63,7 @@ async fn generation<'p>(
     listeners: &[Listener<'_>],
     dependencies: &mut Dependencies<'p, '_, '_>,
     server: &mut Server<'_, '_, '_>,
-    setup: Setup<'_, '_>,
+    endpoints: Endpoints,
     failures: &mut Failures,
     continuity: Continuity<'p, '_>,
 ) -> Result<Exit<'p>, Box<dyn Error>> {
@@ -88,7 +77,6 @@ async fn generation<'p>(
     if recovery_hard.is_some_and(|hard| tokio::time::Instant::now() >= hard) {
         return Err(dependencies.observer_recovery.timeout());
     }
-    let Setup { endpoints, ready } = setup;
     let reporter = dependencies.reporter.clone();
     let limits = &settings.peer;
     let local = *identity.peer().as_bytes();
@@ -112,6 +100,8 @@ async fn generation<'p>(
                     maximum: route_demands,
                     path_peers: PATH_PEERS,
                     replication: limits.discovery_replication,
+                    announce_interval: limits.announce_interval,
+                    write_timeout: limits.discovery_write_timeout,
                     signature_profile: settings.pils_profile.hello(),
                 },
             )
@@ -205,15 +195,17 @@ async fn generation<'p>(
     let book = Book::new(
         &mut book_domain,
         local,
-        &mut neighbors,
-        pure_connection::RouteStorage::new(
-            &mut routes,
-            &mut cid_order,
-            &mut endpoint_order,
-            &mut route_work,
-        )?,
-        &mut origins,
-        &mut frames,
+        pure_connection::BookStorage {
+            neighbors: &mut neighbors,
+            routes: pure_connection::RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
+            origins: &mut origins,
+            frames: &mut frames,
+        },
         now,
         limits.connection,
     )?;
@@ -255,7 +247,6 @@ async fn generation<'p>(
         channels.push(node::ChannelBuffers { sends, receives });
     }
     let mut plaintext = pool(limits.plaintext_bytes, || 0_u8)?;
-    let mut outgoing_plaintext = pool(limits.plaintext_bytes, || 0_u8)?;
     let mut node = Node::new(
         node::Parts {
             server,
@@ -269,10 +260,11 @@ async fn generation<'p>(
             tunnels,
             channels,
             plaintext: &mut plaintext,
-            outgoing_plaintext: &mut outgoing_plaintext,
         },
         limits.node,
-        Entropy,
+        NativeEntropy::with_reporter(|cause| {
+            reporter.warning("cadet.entropy", format_args!("OS randomness: {cause}"));
+        }),
     )?;
     node.install_monotime_range(range)?;
     let mut transport = transport::Driver::new(
@@ -286,13 +278,10 @@ async fn generation<'p>(
     let mut diagnostics = Diagnostics::new(reporter.clone());
     // Readiness failure stays in this same actual Node cleanup path rather than
     // returning through Drop with opaque original port/effect retirement facts.
-    if !ready.waits_for_core()
-        && let Err(error) = ready
-            .announce(
-                local,
-                Some(limits.payload_memory),
-                &mut dependencies.signals,
-            )
+    if !dependencies.control.waits_for_core()
+        && let Err(error) = dependencies
+            .control
+            .announce(local, Some(limits.payload_memory))
             .await
     {
         failures.record(Stage::Output, error);
@@ -310,7 +299,12 @@ async fn generation<'p>(
         {
             // Native expiry/cancel has priority over any new DHT IO. Tickets
             // retain the original destination, owner and Node-minted deadline.
-            let maintained = discovery.maintain(|wanted| node.discovery_status(wanted));
+            let announcement = dependencies.pils.announcement().filter(|source| {
+                let observed = source.identity();
+                observed.epoch() == identity.epoch() && observed.peer() == identity.peer()
+            });
+            let maintained =
+                discovery.maintain(announcement, |wanted| node.discovery_status(wanted));
             match maintained {
                 Ok(Some(expired)) => {
                     if let Err(error) = node.expire_discovery(expired)
@@ -365,12 +359,7 @@ async fn generation<'p>(
                     cursor = after;
                     let wanted = path.original;
                     let slot = path.slot;
-                    match node.admit_discovery(
-                        wanted,
-                        path.peers,
-                        path.observed,
-                        path.attempt_until,
-                    ) {
+                    match node.admit_discovery(wanted, path.peers, path.attempt_until) {
                         Ok(true) => {
                             if let Err(error) = discovery.admitted(wanted, slot) {
                                 failures.record(Stage::Peer, error);
@@ -421,11 +410,7 @@ async fn generation<'p>(
         let mut grace_done = false;
         {
             let mut identity_work = std::pin::pin!(dependencies.pils.drive(None));
-            let mut resolving = std::pin::pin!(
-                dependencies
-                    .resolver
-                    .drive_waiting(None, |event| identity::resolver_event(&reporter, event))
-            );
+            let mut resolving = std::pin::pin!(dependencies.resolver.drive_waiting(&reporter));
             poll_fn(|cx| {
                 reporter.register(cx);
                 if shutdown.running() && reporter.failed() {
@@ -437,7 +422,7 @@ async fn generation<'p>(
                     return Poll::Ready(());
                 }
                 if shutdown.accepts_stop()
-                    && let Poll::Ready(result) = dependencies.signals.poll(cx)
+                    && let Poll::Ready(result) = dependencies.control.poll(cx)
                 {
                     stop = Some(result);
                     return Poll::Ready(());
@@ -475,9 +460,16 @@ async fn generation<'p>(
                 if !reporter.failed()
                     && let Poll::Ready(result) = identity_work.as_mut().poll(cx)
                 {
+                    let changed = matches!(
+                        &result,
+                        Ok(gnunet_pils_host::client::Progress::Inbound(
+                            gnunet_pils::client::Inbound::Identity { identity: seen, .. },
+                        )) if seen.revision() != identity.revision()
+                    );
                     let fatal = Dependencies::fatal(&result, identity);
                     observer = Some(result);
-                    if fatal {
+                    if fatal || changed {
+                        // Reconcile the original public HELLO before further DHT IO.
                         return Poll::Ready(());
                     }
                 }
@@ -533,7 +525,7 @@ async fn generation<'p>(
                 if !node.peers_retired()
                     && let Poll::Ready(result) = node.poll(
                         cx,
-                        if shutdown.running() && !ready.waits_for_core() {
+                        if shutdown.running() && !dependencies.control.waits_for_core() {
                             listeners
                         } else {
                             &[]
@@ -648,7 +640,7 @@ async fn generation<'p>(
             }
         }
         if let Some(Err(error)) = resolver {
-            failures.record(Stage::Resolver, Box::new(error));
+            failures.record(Stage::Resolver, error);
         }
         if let Some(Err(error)) = sign_result {
             failures.record(Stage::Peer, Box::new(error));
@@ -712,8 +704,7 @@ async fn generation<'p>(
             let actual = node.report();
             if !loose_retained_reported && actual.loose_retained > 0 {
                 loose_retained_reported = true;
-                reporter.message(
-                    gnunet_program_host::policy::Level::INFO,
+                reporter.info(
                     "cadet.peer.loose.retained",
                     format_args!(
                         "cadet original closed-port wait retained: total={}",
@@ -723,8 +714,7 @@ async fn generation<'p>(
             }
             if !loose_bound_reported && actual.loose_bound > 0 {
                 loose_bound_reported = true;
-                reporter.message(
-                    gnunet_program_host::policy::Level::INFO,
+                reporter.info(
                     "cadet.peer.loose.bound",
                     format_args!(
                         "cadet original closed-port wait bound: total={}",
@@ -763,13 +753,10 @@ async fn generation<'p>(
             && node.ready()
             && failures.is_empty()
             && !shutdown_requested
-            && ready.waits_for_core()
-            && let Err(error) = ready
-                .announce(
-                    local,
-                    Some(limits.payload_memory),
-                    &mut dependencies.signals,
-                )
+            && dependencies.control.waits_for_core()
+            && let Err(error) = dependencies
+                .control
+                .announce(local, Some(limits.payload_memory))
                 .await
         {
             failures.record(Stage::Output, error);
@@ -819,8 +806,7 @@ async fn generation<'p>(
     if let Err(error) = transport.close() {
         failures.record(Stage::PeerCleanup, error);
     }
-    reporter.message(
-        gnunet_program_host::policy::Level::INFO,
+    reporter.info(
         "cadet.peer.transport.summary",
         format_args!(
             "cadet original-demand TRANSPORT hints={:?}",
@@ -828,8 +814,7 @@ async fn generation<'p>(
         ),
     );
     if let Some(discovery) = discovery.as_ref() {
-        reporter.message(
-            gnunet_program_host::policy::Level::INFO,
+        reporter.info(
             "cadet.peer.discovery.summary",
             format_args!("cadet DHT discovery={:?}", discovery.report()),
         );
@@ -849,14 +834,14 @@ async fn generation<'p>(
     }
     // One bounded record per fixed slot's last original occupant. These are
     // authenticated owner inputs/results, not payload, key or a packet history.
-    for observation in node.channel_observations() {
-        reporter.message(
-            gnunet_program_host::policy::Level::INFO,
-            "cadet.peer.channel-inputs",
-            format_args!("cadet original channel input time-domain=native-elapsed observations={observation:?}"),
-        );
+    if reporter.configured() {
+        for observation in node.channel_observations() {
+            reporter.info("cadet.peer.channel-inputs",
+                format_args!("cadet original channel input time-domain=native-elapsed observations={observation:?}"),
+            );
+        }
     }
-    reporter.message(gnunet_program_host::policy::Level::INFO,"cadet.peer.summary",format_args!("cadet peer summary={:?} core={:?} first-refusal={:?} signer={:?} final-sign-retirements={} coordinator-quiescent={}",node.report(),node.connection_report(),first_refusal,signer.report(),sign_retired.iter().flatten().count(),node.quiescent()));
+    reporter.info("cadet.peer.summary",format_args!("cadet peer summary={:?} core={:?} first-refusal={:?} signer={:?} final-sign-retirements={} coordinator-quiescent={}",node.report(),node.connection_report(),first_refusal,signer.report(),sign_retired.iter().flatten().count(),node.quiescent()));
     if failures.is_empty()
         && !reporter.failed()
         && let Some((identity, hard)) = shutdown.take_replacement()
@@ -877,10 +862,9 @@ pub(super) async fn run<'p>(
     dependencies: &mut Dependencies<'p, '_, '_>,
     mut identity: Identity<'p>,
     server: &mut Server<'_, '_, '_>,
-    setup: Setup<'_, '_>,
+    endpoints: Endpoints,
     failures: &mut Failures,
 ) -> Result<(), Box<dyn Error>> {
-    let Setup { endpoints, ready } = setup;
     let mut history = gnunet_cadet::statistics::Snapshot::new();
     let mut hard = None;
     loop {
@@ -894,10 +878,7 @@ pub(super) async fn run<'p>(
             listeners,
             dependencies,
             server,
-            Setup {
-                endpoints: endpoints.duplicate()?,
-                ready,
-            },
+            endpoints.duplicate()?,
             failures,
             Continuity {
                 anchor: Anchor { identity, hard },

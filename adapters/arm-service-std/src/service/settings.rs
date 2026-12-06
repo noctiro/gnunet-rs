@@ -1,41 +1,25 @@
 //! Actual ARM configuration with separate explicit host quotas.
-use super::Failure;
+use super::{Failure, shutdown::Grace};
 use crate::{reactor, registry};
 use gnunet_arm_core::wire::ArmAbi;
-use gnunet_config::{Configuration, ProcessEnvironment, ProjectData};
+use gnunet_config::{Configuration, ProcessEnvironment};
 use gnunet_service_runtime::{
+    LocalListenerAccess,
     credentials::UnixAccess,
-    service::{ServiceOptions, ShutdownMode},
+    framing::{HEADER_LEN, MAX_MESSAGE_SIZE},
+    service::ShutdownMode,
     service_options,
 };
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
-pub(super) fn configuration(selected: Option<&Path>) -> Result<Configuration, Failure> {
-    let project = Arc::new(ProjectData::default());
-    let mut config = Configuration::create(project.clone(), Default::default())?;
-    let discovered = gnunet_config::default_filename(&project)?;
-    let path = selected
-        .map(Path::to_path_buf)
-        .or_else(|| discovered.filter(|p| p.is_file()));
-    config.load(path.as_deref())?;
-    Ok(config)
-}
+use std::{path::PathBuf, time::Duration};
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(b"arm-rust", key)
-        .map(|_| c.get_number(b"arm-rust", key))
-        .transpose()?
+    Ok(c.get_optional_number(b"arm-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration, Failure> {
     let d = c
-        .get(b"arm-rust", key)
-        .map(|_| c.get_time(b"arm-rust", key))
-        .transpose()?
+        .get_optional_time(b"arm-rust", key)?
         .map(Duration::from_micros)
         .unwrap_or(default);
     if d.is_zero()
@@ -46,28 +30,29 @@ fn duration(c: &Configuration, key: &[u8], default: Duration) -> Result<Duration
     }
     Ok(d)
 }
-fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
-    Ok(c.get(b"arm", key)
-        .map(|_| c.get_yesno(b"arm", key))
-        .transpose()?
-        .unwrap_or(false))
-}
 pub(super) struct Settings {
     pub(super) native: reactor::Limits,
     pub(super) registry: registry::Limits,
-    pub(super) options: ServiceOptions,
-    pub(super) access: UnixAccess,
+    pub(super) control_access: reactor::ControlAccess,
     pub(super) listeners: usize,
     pub(super) addresses: usize,
     pub(super) frames: usize,
     #[cfg(unix)]
     pub(super) helper: PathBuf,
     pub(super) abi: ArmAbi,
-    pub(super) shutdown_grace: Duration,
-    pub(super) kill_grace: Duration,
+    pub(super) shutdown: Grace,
     pub(super) resource: Option<PathBuf>,
 }
 impl Settings {
+    pub(super) fn local_listener_access(&self) -> LocalListenerAccess {
+        self.control_access.local_listener_access()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn unix_access(&self) -> UnixAccess {
+        self.control_access.unix_access()
+    }
+
     pub(super) fn read(c: &Configuration) -> Result<Self, Failure> {
         let d = reactor::Limits::default();
         let services = number(c, b"MAX_SERVICES", d.services)?;
@@ -91,8 +76,8 @@ impl Settings {
             || services > 4096
             || clients == 0
             || clients > 4096
-            || !(4..=65535).contains(&native.frame_bytes)
-            || native.tx_bytes < 65535
+            || !(HEADER_LEN..=MAX_MESSAGE_SIZE).contains(&native.frame_bytes)
+            || native.tx_bytes < MAX_MESSAGE_SIZE
             || native.tx_frames == 0
             || native.tx_frames > 65536
             || native.io_slice == 0
@@ -110,14 +95,10 @@ impl Settings {
         let abi = ArmAbi::configured(c.get(b"arm-rust", b"ABI"))?;
         #[cfg(unix)]
         let helper = platform::helper(c)?;
-        let shutdown_grace = duration(c, b"SHUTDOWN_GRACE", Duration::from_secs(5))?;
-        let kill_grace = duration(c, b"KILL_GRACE", Duration::from_secs(5))?;
-        let whole = shutdown_grace
-            .checked_add(kill_grace)
-            .ok_or("ARM combined cleanup bound overflow")?;
-        tokio::time::Instant::now()
-            .checked_add(whole)
-            .ok_or("ARM combined cleanup native bound overflow")?;
+        let shutdown = Grace::new(
+            duration(c, b"SHUTDOWN_GRACE", Duration::from_secs(5))?,
+            duration(c, b"KILL_GRACE", Duration::from_secs(5))?,
+        )?;
         Ok(Self {
             native,
             registry: registry::Limits {
@@ -125,19 +106,17 @@ impl Settings {
                 command_bytes: platform::command_bytes(process),
                 substitutions: number(c, b"MAX_SUBSTITUTIONS", 65535)?,
             },
-            options: service_options(c, b"arm", ShutdownMode::Immediate)?,
-            access: UnixAccess {
-                match_uid: yes(c, b"UNIX_MATCH_UID")?,
-                match_gid: yes(c, b"UNIX_MATCH_GID")?,
-            },
+            control_access: reactor::ControlAccess::new(
+                service_options(c, b"arm", ShutdownMode::Immediate)?.access,
+                UnixAccess::from_config(c, b"arm")?,
+            ),
             listeners,
             addresses,
             frames,
             #[cfg(unix)]
             helper,
             abi,
-            shutdown_grace,
-            kill_grace,
+            shutdown,
             resource: c
                 .get(b"arm", b"RESOURCE_DIAGNOSTICS")
                 .map(|_| c.get_filename(b"arm", b"RESOURCE_DIAGNOSTICS", &ProcessEnvironment))
@@ -154,3 +133,45 @@ use unix as platform;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+
+#[cfg(test)]
+mod tests {
+    use super::{Configuration, Failure, LocalListenerAccess, Settings};
+
+    #[test]
+    fn control_listener_uses_the_checked_local_policy() -> Result<(), Failure> {
+        use LocalListenerAccess::{Everyone, Group, Owner};
+        for (uid, gid, endpoint) in [
+            (None, None, Owner),
+            (Some(b"NO".as_slice()), Some(b"NO".as_slice()), Everyone),
+            (None, Some(b"YES".as_slice()), Group),
+            (Some(b"YES".as_slice()), Some(b"YES".as_slice()), Owner),
+        ] {
+            let mut config = Configuration::default();
+            #[cfg(unix)]
+            config.set_value(
+                b"arm-rust",
+                b"SPAWN_HELPER",
+                Some(b"/gnunet-arm-spawn-helper"),
+            )?;
+            config.set_value(b"arm", b"UNIX_MATCH_UID", uid)?;
+            config.set_value(b"arm", b"UNIX_MATCH_GID", gid)?;
+            let settings = Settings::read(&config)?;
+            let access = settings.control_access.unix_access();
+            if settings.local_listener_access() != endpoint
+                || access.match_uid != (uid == Some(b"YES"))
+                || access.match_gid != (gid == Some(b"YES"))
+            {
+                return Err(format!(
+                    "ARM local policy ({uid:?}, {gid:?}) did not select {endpoint:?}"
+                )
+                .into());
+            }
+            config.set_value(b"arm", b"UNIX_MATCH_GID", Some(b"invalid"))?;
+            if Settings::read(&config).is_ok() {
+                return Err("ARM accepted a malformed local access option".into());
+            }
+        }
+        Ok(())
+    }
+}

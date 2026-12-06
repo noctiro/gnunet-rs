@@ -1,8 +1,4 @@
 //! Exact current C CADET IPC offsets, direction and meaningful rejection cases.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible protocol tests assert independently specified C layouts"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     MessageHeader, MessageType,
@@ -120,6 +116,12 @@ fn data_preserves_complete_messages_and_rejects_before_writing() -> Result<(), E
         }
     );
     assert_eq!(Response::decode(&out[..12]), Err(Error::Malformed));
+    let mut empty = [0xa5; cadet::DATA_PREFIX];
+    assert_eq!(
+        cadet::encode_data_response_in_place(7, 0, &mut empty),
+        Err(Error::Malformed)
+    );
+    assert_eq!(empty, [0xa5; cadet::DATA_PREFIX]);
 
     out.fill(0xa5);
     let malformed = Request::Data {

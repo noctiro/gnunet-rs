@@ -9,9 +9,9 @@ license.workspace = true
 gnunet-fs-host = { workspace = true, features = ["auto-share"] }
 gnunet-config.workspace = true
 gnunet-client-host.workspace = true
-gnunet-program-host = { workspace = true, features = ["resolver-broker", "service-runtime"] }
+gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
 gnunet-resolver-broker.workspace = true
-gnunet-service-runtime.workspace = true
+gnunet-service-runtime = { workspace = true, features = ["signals"] }
 gnunet-service-startup.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "signal"] }
 

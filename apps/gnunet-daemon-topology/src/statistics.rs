@@ -4,7 +4,7 @@ use crate::{
     reporting::{Cleanup, Reports},
 };
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
-use gnunet_ipc_unix::{
+use gnunet_statistics_host::{
     handle,
     producer::{self, Metric, Producer, Snapshot},
 };

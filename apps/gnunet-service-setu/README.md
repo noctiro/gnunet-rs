@@ -9,17 +9,10 @@ GNUnet v0.29.1 IPC and CADET union frames.
 
 ## Startup and configuration
 
-The shared [native SERVICE driver](../../adapters/program-std/README.md#service-startup)
-provides standard `-c/-d/-h/-L/-l/-v` options, configuration loading, selected
-logging, process identity, listeners and original-parent control/readiness.
-Unix prepares inherited/TCP listeners before privilege changes, then completes
-new local endpoints under the selected identity. Windows verifies the configured
-process token, materializes native activation and selects managed console
-detachment or qualified standalone re-exec. Explicit Unix UID/GID checks remain
-unsupported on Windows; native endpoint ACLs retain their separate policy.
-The same foreground owns protocol work and physical cleanup on every platform.
-Readiness submission has a finite wait that observes logging and stop requests;
-an admitted startup status cannot be replaced after cancellation or failure.
+See [SERVICE startup](../../adapters/program-std/README.md#service-startup)
+for shared command options and native process setup.
+Explicit Unix UID/GID checks are unsupported on Windows; native endpoint ACLs
+apply.
 
 The fixed official C SERVICE_MAIN uses the internal service name `set` with
 OPTION_NONE, while its installed `setu.conf.in` exposes `[setu]` listeners and the

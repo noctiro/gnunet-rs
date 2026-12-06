@@ -42,10 +42,6 @@ async fn read_frame(peer: &mut UnixStream) -> Result<Vec<u8>, Failure> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert exact IPC bytes and source retirement"
-)]
 fn retains_initial_bytes_and_accepts_a_large_fragmented_result() -> Result<(), Failure> {
     run(async {
         let (listener, _socket, source, until) = listen("auto")?;
@@ -116,10 +112,6 @@ fn retains_initial_bytes_and_accepts_a_large_fragmented_result() -> Result<(), F
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert write accounting and retained request bytes"
-)]
 fn registration_charges_one_initial_frame_through_the_source_lifetime() -> Result<(), Failure> {
     run(async {
         let (listener, _socket, source, until) = listen("register")?;
@@ -181,6 +173,50 @@ fn registration_charges_one_initial_frame_through_the_source_lifetime() -> Resul
         registration.close().ok_or("missing closure")?;
         assert_eq!(registration.registration_bytes(), initial);
         assert_eq!(peer.read(&mut [0]).await?, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn native_guard_reports_the_original_expired_registration_once() -> Result<(), Failure> {
+    run(async {
+        // A guard only observes existing deadlines; ordinary polling opens the socket.
+        let source = EndpointSource::unix(std::env::temp_dir().join("gnrs-nat-guard-unused.sock"));
+        let until = source.clock().sample()?.now.as_micros() + 5_000_000;
+        let instance = Instance::new();
+        let profile = native_profile()?;
+        let mut registration = Registration::new(
+            &instance,
+            source,
+            RegistrationRequest {
+                flags: 0,
+                protocol: 17,
+                addresses: ipc::Addresses::decode(&[], 0, profile)?,
+                section: b"test",
+            },
+            Profiles::same(profile),
+            Deadlines {
+                send_until: until,
+                first_input_until: None,
+                until: u64::MAX,
+            },
+            Limits {
+                write_lifetime: Duration::from_millis(20),
+                ..Limits::default()
+            },
+        )?;
+        let elapsed_wait = tokio::time::Instant::now();
+        let NativeRetirement::Ended(end) =
+            poll_fn(|cx| registration.poll_native_guard(cx, Some(elapsed_wait))).await
+        else {
+            return Err("unwritten REGISTER must retire the entire source".into());
+        };
+        assert!(matches!(end.source.cause, Cause::WriteDeadline));
+        assert_eq!(end.source.session, registration.session());
+        assert_eq!(end.source.trigger, Some(registration.initial_write()));
+        assert!(end.source.epoch.is_none());
+        assert_eq!(end.source.initial, Submission::Unsent);
+        assert!(matches!(registration.drive(None).await?, Progress::Closed));
         Ok(())
     })
 }

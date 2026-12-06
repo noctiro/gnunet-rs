@@ -484,10 +484,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 )?;
                 self.invalidate_group(r, e, g)?;
             }
-            Body::Authorization {
-                identifier, event, ..
-            } => {
-                self.apply_authorization(r, e, node, message, *identifier, *event, contact, now)?
+            Body::Authorization { .. } => {
+                self.apply_authorization(r, e, node, message, contact, now)?
             }
             Body::Group {
                 identifier: id,

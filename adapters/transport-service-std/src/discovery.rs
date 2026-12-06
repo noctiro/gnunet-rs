@@ -22,10 +22,10 @@ use gnunet_peerstore_client_host::{
 use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::readiness::ReadySlots;
 use gnunet_transport::PeerId;
-use gnunet_transport_host::discovery::{AddressSource, Visit, VisitControl};
+use gnunet_transport_ipc_host::discovery::{AddressSource, DiscoveryCursor, Visit, VisitControl};
 use gnunet_types::Error as ProtocolError;
 use monitors::Monitors;
-use peers::Peers;
+use peers::{Desire, Peers};
 use record::Held;
 use std::{
     future::Future,
@@ -36,14 +36,10 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-/// Public ordinary HELLO record namespace (not the signed-own-address record).
-pub const HELLO_SUBSYSTEM: &[u8] = b"peerstore";
-/// `GNUNET_PEERSTORE_HELLO_KEY` from the pinned public header.
-pub const HELLO_KEY: &[u8] = b"peerstore-peer-hello-uri";
-/// Public successful-validation URL cache namespace.
-pub const URL_SUBSYSTEM: &[u8] = b"transport";
-/// `GNUNET_PEERSTORE_TRANSPORT_URLADDRESS_KEY`; values have one final NUL.
-pub const URL_KEY: &[u8] = b"transport-communicator-url";
+
+/// Maximum cached rows inspected in one production candidate visit.
+pub(crate) const CANDIDATE_SCAN_QUANTUM: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
 /// Explicit local budgets, separate from official record expiration.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -288,6 +284,18 @@ impl Round<'_> {
             minimum(Some(self.bounds.hard), self.initial)
         }
     }
+
+    fn retirement_bound(self, grace: Duration) -> Result<Instant, ProtocolError> {
+        let local = Instant::now()
+            .checked_add(grace)
+            .ok_or(ProtocolError::Overflow)?;
+        let original = self
+            .bounds
+            .hard
+            .checked_add(grace)
+            .ok_or(ProtocolError::Overflow)?;
+        Ok(local.min(original))
+    }
 }
 
 #[derive(Default)]
@@ -379,6 +387,30 @@ struct Peer<'id> {
     wake_at: Option<Instant>,
 }
 impl<'id> Peer<'id> {
+    fn new(peer: PeerId, wake: Waker, idle_at: Instant) -> Self {
+        Self {
+            client: None,
+            peer,
+            wake,
+            idle_at: Some(idle_at),
+            monitor: None,
+            query: None,
+            synced: None,
+            query_complete: false,
+            query_incomplete: false,
+            monitor_incomplete: false,
+            held: None,
+            next_monitor: None,
+            next_query: None,
+            guard: Guard::default(),
+            retry_query: None,
+            retry_monitor: None,
+            retry_work: None,
+            hard_at: None,
+            wake_at: None,
+        }
+    }
+
     fn is_desired(&self) -> bool {
         self.idle_at.is_some()
     }
@@ -456,8 +488,7 @@ impl<'id> Provider<'id> {
         let cache = Candidates::new(limits.cache_records, limits.cache_bytes)?;
         let peers = Peers::new(limits.peers)?;
         let ready = ReadySlots::new(limits.peers.checked_add(1).ok_or(ProtocolError::Capacity)?)?;
-        ready.reserve(0)?;
-        let query_wake = ready.install_parked(0)?;
+        let query_wake = ready.register_parked(0)?;
         let monitors = Monitors::new(monitor_instances, source.duplicate()?, native);
         let query = Client::new(query_instance, source, native)?;
         Ok(Self {
@@ -481,60 +512,22 @@ impl<'id> Provider<'id> {
         if self.closed {
             return Err(ProtocolError::Closed);
         }
-        let now = Instant::now();
-        let idle_at = Some(
-            now.checked_add(self.limits.idle)
-                .ok_or(ProtocolError::Overflow)?,
-        );
-        let row = match self.peers.find(peer) {
-            Ok(row) if self.peers[row].is_desired() => {
-                self.peers[row].idle_at = idle_at;
+        let idle_at = Instant::now()
+            .checked_add(self.limits.idle)
+            .ok_or(ProtocolError::Overflow)?;
+        let row = match self.peers.desire(peer, idle_at, &self.ready)? {
+            Desire::Renewed(row) => row,
+            Desire::Admitted(row) => {
+                if let Some(waker) = &self.waker {
+                    waker.wake_by_ref();
+                }
                 row
             }
-            Ok(_) => return Err(ProtocolError::WouldBlock),
-            Err(rank) => self.adopt_peer(peer, rank, idle_at)?,
         };
         self.peers.refresh(row, &self.query);
         Ok(row)
     }
 
-    fn adopt_peer(
-        &mut self,
-        peer: PeerId,
-        rank: usize,
-        idle_at: Option<Instant>,
-    ) -> Result<PackedSlot, ProtocolError> {
-        self.peers.reserve(&self.ready)?;
-        let row = self.peers.insert_reserved(rank, |slot| {
-            let wake = self.ready.install_parked(slot.after())?;
-            Ok::<_, ProtocolError>(Peer {
-                client: None,
-                peer,
-                wake,
-                idle_at,
-                monitor: None,
-                query: None,
-                synced: None,
-                query_complete: false,
-                query_incomplete: false,
-                monitor_incomplete: false,
-                held: None,
-                next_monitor: None,
-                next_query: None,
-                guard: Guard::default(),
-                retry_query: None,
-                retry_monitor: None,
-                retry_work: None,
-                hard_at: None,
-                wake_at: None,
-            })
-        })?;
-        self.ready.schedule(row.after());
-        if let Some(waker) = &self.waker {
-            waker.wake_by_ref();
-        }
-        Ok(row)
-    }
     /// Enumerate only original real HELLO hints, never URL-only cache entries.
     /// The HELLO profile's exact coverage remains explicit; no address acquires
     /// authenticated reachability merely because its metadata signature passed.
@@ -542,7 +535,7 @@ impl<'id> Provider<'id> {
         &mut self,
         peer: PeerId,
         utc: u64,
-        start: usize,
+        start: DiscoveryCursor,
         quantum: NonZeroUsize,
         visitor: &mut dyn FnMut(CandidateView<'_, 'id>) -> Result<VisitControl, ProtocolError>,
     ) -> Result<Visit, ProtocolError> {
@@ -569,7 +562,7 @@ impl<'id> Provider<'id> {
     /// been observed. False also covers retained capacity/policy gaps.
     #[must_use]
     pub fn complete(&self, peer: PeerId) -> bool {
-        self.peers.find(peer).is_ok_and(|row| {
+        self.peers.find(&peer).is_some_and(|row| {
             let p = &self.peers[row];
             p.is_desired()
                 && p.query_complete
@@ -589,7 +582,7 @@ impl<'id> Provider<'id> {
     /// poll. The slot stays occupied until their real terminal events are drained.
     /// This method does no IO and does not claim cancellation/physical retirement.
     pub fn retire(&mut self, peer: PeerId) -> Result<(), ProtocolError> {
-        let slot = self.peers.find(peer).map_err(|_| ProtocolError::NotFound)?;
+        let slot = self.peers.find(&peer).ok_or(ProtocolError::NotFound)?;
         self.request_retire(slot);
         if let Some(waker) = &self.waker {
             waker.wake_by_ref();
@@ -627,15 +620,12 @@ impl<'id> Provider<'id> {
         }
         close_client(&mut self.query, Source::Queries, observe);
         self.ready.clear();
-        while let Some(slot) = self.peers.last() {
-            let p = &mut self.peers[slot];
+        self.peers.clear(|p| {
             let source = Source::Monitor(p.peer);
             if let Some(client) = &mut p.client {
                 close_client(client, source, observe);
             }
-            self.peers.set_query(slot, None);
-            self.peers.remove(slot);
-        }
+        });
         self.monitors.close();
         self.query_held = None;
         self.cache_wake = None;
@@ -677,7 +667,7 @@ impl AddressSource for Provider<'_> {
         &mut self,
         peer: PeerId,
         utc: u64,
-        start: usize,
+        start: DiscoveryCursor,
         quantum: NonZeroUsize,
         visitor: &mut dyn FnMut(&[u8]) -> Result<VisitControl, ProtocolError>,
     ) -> Result<Visit, ProtocolError> {

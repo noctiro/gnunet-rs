@@ -13,17 +13,19 @@ pub mod identity_dh;
 pub use context::{Context, Scope};
 mod keys;
 mod storage;
-use gnunet_crypto::{EddsaPrivateKey, Entropy, hash512};
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_hash::hash512;
 use gnunet_session_crypto::{
     aead::{Payload, open_xchacha, seal_xchacha, xchacha20poly1305_seal},
     exchange::{EcdhePublic, EcdheSecret},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    Frame, MessageHeader,
+    Frame, HEADER_LEN, MessageHeader,
     cadet_peer::{
-        AxHeader, ChannelMessage, ENCRYPTED_PREFIX, EncryptedBody, KX_FORCE_REPLY, MAC_LEN,
-        MAX_TUNNEL_PLAINTEXT_LEN, PeerMessage,
+        AX_HEADER_LEN, AxHeader, ChannelMessage, ENCRYPTED_PREFIX, EncryptedBody, KX_FORCE_REPLY,
+        MAC_LEN, MAX_TUNNEL_PLAINTEXT_LEN, PeerMessage,
     },
     message_type,
 };
@@ -32,6 +34,47 @@ use storage::{MessageIndex, Staged};
 pub use storage::{SkippedChainSlot, SkippedSlot, Storage};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
+
+enum Plaintext<'a> {
+    Encoded(&'a [u8]),
+    Channel(ChannelMessage<'a>),
+}
+
+struct Ciphertext<'wire> {
+    header_mac: [u8; MAC_LEN],
+    encrypted_header: [u8; AX_HEADER_LEN],
+    body: EncryptedBody<'wire>,
+}
+
+impl<'wire> TryFrom<PeerMessage<'wire>> for Ciphertext<'wire> {
+    type Error = Error;
+
+    fn try_from(message: PeerMessage<'wire>) -> Result<Self, Error> {
+        let PeerMessage::Encrypted {
+            header_mac,
+            encrypted_header,
+            body,
+            ..
+        } = message
+        else {
+            return Err(Error::Unsupported);
+        };
+        Ok(Self {
+            header_mac,
+            encrypted_header,
+            body,
+        })
+    }
+}
+
+/// Policy for the send-side DH step during successful frame sealing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RatchetOnSend {
+    /// Apply any request already scheduled on the session.
+    IfPending,
+    /// Also request a fresh step if the authenticated peer permits one.
+    IfAllowed,
+}
 
 /// Actual role selected by bytewise ordering of the two public peer identities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,15 +467,58 @@ impl<'id, 'slots> Session<'id, 'slots> {
         output: &'out mut [u8],
         entropy: &mut impl Entropy,
     ) -> Result<Sealed<'id, 'out>, Error> {
+        self.seal_plaintext(
+            scope,
+            connection,
+            Plaintext::Encoded(plaintext),
+            output,
+            entropy,
+            RatchetOnSend::IfPending,
+        )
+    }
+
+    fn seal_channel<'out>(
+        &mut self,
+        connection: [u8; 32],
+        message: ChannelMessage<'_>,
+        output: &'out mut [u8],
+        entropy: &mut impl Entropy,
+        ratchet: RatchetOnSend,
+    ) -> Result<Sealed<'id, 'out>, Error> {
+        self.seal_plaintext(
+            self.scope(),
+            connection,
+            Plaintext::Channel(message),
+            output,
+            entropy,
+            ratchet,
+        )
+    }
+
+    fn seal_plaintext<'out>(
+        &mut self,
+        scope: Scope<'id>,
+        connection: [u8; 32],
+        plaintext: Plaintext<'_>,
+        output: &'out mut [u8],
+        entropy: &mut impl Entropy,
+        ratchet: RatchetOnSend,
+    ) -> Result<Sealed<'id, 'out>, Error> {
         self.authorize(scope)?;
         if !self.peer_confirmed {
             return Err(Error::NotReady);
         }
-        Frame::decode(plaintext)?;
-        if plaintext.len() > self.limits.plaintext_bytes {
+        let length = match plaintext {
+            Plaintext::Encoded(bytes) => {
+                Frame::decode(bytes)?;
+                bytes.len()
+            }
+            Plaintext::Channel(message) => message.encoded_len()?,
+        };
+        if length > self.limits.plaintext_bytes {
             return Err(Error::Capacity);
         }
-        let total = ENCRYPTED_PREFIX + plaintext.len() + MAC_LEN;
+        let total = ENCRYPTED_PREFIX + length + MAC_LEN;
         let outer = MessageHeader::from_total_size(message_type::CADET_TUNNEL_ENCRYPTED, total)?;
         if output.len() < total {
             return Err(Error::Capacity);
@@ -440,7 +526,9 @@ impl<'id, 'slots> Session<'id, 'slots> {
         let mut keys = self.keys.clone();
         let mut new_ratchet = None;
         let mut ratchet_public = self.local_ratchet_public;
-        let (number, previous) = if self.ratchet_pending {
+        let (number, previous) = if self.ratchet_pending
+            || (ratchet == RatchetOnSend::IfAllowed && self.ratchet_allowed)
+        {
             let fresh = EcdheSecret::generate(entropy)?;
             let public = *fresh.public_key().as_bytes();
             if public == self.local_ratchet_public {
@@ -475,8 +563,14 @@ impl<'id, 'slots> Session<'id, 'slots> {
             let (prefix, body) = encoded.split_at_mut(ENCRYPTED_PREFIX);
             prefix[4..8].fill(0);
             prefix[8..40].copy_from_slice(&connection);
-            let (ciphertext, mac) = body.split_at_mut(plaintext.len());
-            let payload = Payload::separate(plaintext, ciphertext)?;
+            let (ciphertext, mac) = body.split_at_mut(length);
+            let payload = match plaintext {
+                Plaintext::Encoded(bytes) => Payload::separate(bytes, ciphertext)?,
+                Plaintext::Channel(message) => {
+                    message.encode(ciphertext)?;
+                    Payload::in_place(ciphertext)
+                }
+            };
             let tag = seal_xchacha(&message_key, &message_nonce, &[], payload)?;
             mac.copy_from_slice(&tag);
             header.encode(&mut prefix[56..96])?;
@@ -498,10 +592,9 @@ impl<'id, 'slots> Session<'id, 'slots> {
             self.ratchet_pending = false;
             self.ratchet_allowed = false;
         }
-        scope.statistics().bytes(
-            crate::statistics::Metric::EncryptedBytes,
-            plaintext.len() + MAC_LEN,
-        );
+        scope
+            .statistics()
+            .bytes(crate::statistics::Metric::EncryptedBytes, length + MAC_LEN);
         Ok(Sealed {
             scope,
             bytes: encoded,
@@ -518,7 +611,9 @@ impl<'id, 'slots> Session<'id, 'slots> {
         wire: &[u8],
         output: &'out mut [u8],
     ) -> Result<Opened<'id, 'out>, Error> {
-        let (size, header) = self.authenticate(scope, wire, output)?;
+        self.authorize(scope)?;
+        let input = Ciphertext::try_from(PeerMessage::decode(wire)?)?;
+        let (size, header) = self.authenticate(&input, output)?;
         Ok(Opened {
             scope,
             bytes: &output[..size],
@@ -530,34 +625,30 @@ impl<'id, 'slots> Session<'id, 'slots> {
     // plaintext capabilities or aliasing its caller-owned output.
     fn authenticate(
         &mut self,
-        scope: Scope<'id>,
-        wire: &[u8],
+        input: &Ciphertext<'_>,
         output: &mut [u8],
     ) -> Result<(usize, AxHeader), Error> {
-        self.authorize(scope)?;
-        let PeerMessage::Encrypted {
-            header_mac,
-            encrypted_header,
-            body,
-            ..
-        } = PeerMessage::decode(wire)?
-        else {
-            return Err(Error::Unsupported);
-        };
-        let size = body.ciphertext().len();
+        let size = input.body.ciphertext().len();
         if size > self.limits.plaintext_bytes || output.len() < size {
             return Err(Error::Capacity);
         }
-        let result = self.open_checked(&header_mac, &encrypted_header, body, &mut output[..size]);
+        let result = self.open_checked(
+            &input.header_mac,
+            &input.encrypted_header,
+            input.body,
+            &mut output[..size],
+        );
         if matches!(result, Err(Error::Authentication)) {
             output[..size].zeroize();
         }
         let header = result?;
-        if matches!(
-            ChannelMessage::decode(&output[..size]),
-            Ok(ChannelMessage::KeepAlive)
-        ) {
-            scope
+        if size == HEADER_LEN
+            && matches!(
+                ChannelMessage::decode(&output[..size]),
+                Ok(ChannelMessage::KeepAlive)
+            )
+        {
+            self.scope()
                 .statistics()
                 .add(crate::statistics::Metric::KeepaliveReceived, 1);
         }

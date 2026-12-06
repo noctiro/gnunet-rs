@@ -11,7 +11,7 @@ pub use bindings::{PeerSlot, SendSlot};
 use gnunet_cadet::connection::{Book, Frame, Neighbor, OutputCapacity, ResetAuthority};
 use gnunet_core_client_host::{
     self as core, Client, ConnectionEpoch, Inbound, Message, OwnedTraffic, PayloadState, Peer,
-    Progress, SendId, SendOutcome,
+    Progress, SendFinished, SendId, SendOutcome,
 };
 use gnunet_service_runtime::clock::{ClockSubscription, RuntimeClock};
 use gnunet_types::{Error as ProtocolError, MonoInstant};
@@ -759,28 +759,19 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         original.written = written;
         Ok(())
     }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original native tuple/source, independent Book effects and native scheduling time are retained together"
-    )]
     fn finish<const P: usize, O: Observer<'core, 'book, P>>(
         &mut self,
-        epoch: ConnectionEpoch<'core>,
-        peer: Peer<'core>,
-        send: SendId<'core>,
-        state: PayloadState<'core>,
-        completion: core::SendCompletion<Message>,
+        finished: SendFinished<'core>,
         book: &mut Book<'book, '_, '_, P>,
         observer: &mut O,
         now: MonoInstant,
     ) -> Result<Step<'core, 'book>, Error> {
+        let (state, completion) = finished.into_parts();
+        let send = state.send();
         let (original, source) = self.bindings.original(send)?;
         let written = original.payload_cursor(source, state)?;
         let frame = original.frame();
-        if epoch != source.epoch()
-            || peer != source.peer
-            || !same_message(book.frame_bytes(frame)?, &completion.source)
-        {
+        if !same_message(book.frame_bytes(frame)?, &completion.source) {
             return Err(ProtocolError::Authentication.into());
         }
         if completion.outcome == SendOutcome::Written && !state.complete() {
@@ -962,40 +953,30 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 let OwnedTraffic::Full(message) = &mut traffic else {
                     return Err(ProtocolError::InvalidInput.into());
                 };
-                let input = if Message::prefers_shared_output(message.as_ref().len()) {
+                let length = message.as_ref().len();
+                let input = if Message::prefers_shared_output(length) {
                     message.frame_view()
                 } else {
                     FrameView::borrowed(message.as_ref())
                 };
-                let result =
-                    book.receive_frame(source.neighbor, input, now, |book, event, wire| {
-                        observer.input(source, event, wire, book, now);
-                        wire.len()
-                    });
+                let result = book.receive_frame(source.neighbor, input, now, |book, event| {
+                    observer.input(source, event, book, now);
+                });
                 match result {
-                    Ok(length) => {
+                    Ok(()) => {
                         self.report.inputs = self.report.inputs.saturating_add(1);
                         Ok(Step::Input {
                             source,
                             bytes: length,
                         })
                     }
-                    Err(reason) => {
-                        if reason == ProtocolError::Capacity {
-                            // This original input is actually consumed below;
-                            // never count a local enqueue retry as a dropped packet.
-                            if let Ok(message) = PeerMessage::decode(message.as_ref()) {
-                                book.discarded_full_buffer(source.neighbor, message);
-                            }
-                        }
-                        Ok(self.dropped(
-                            epoch,
-                            peer,
-                            connection,
-                            traffic,
-                            DropReason::Protocol(reason),
-                        ))
-                    }
+                    Err(reason) => Ok(self.dropped(
+                        epoch,
+                        peer,
+                        connection,
+                        traffic,
+                        DropReason::Protocol(reason),
+                    )),
                 }
             }
             other => Ok(Step::Core(Progress::Inbound {
@@ -1039,13 +1020,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 self.expose(binding, state, written, book, observer, now)?;
                 Ok(Step::Writing { binding, receipt })
             }
-            Progress::Finished {
-                epoch,
-                peer,
-                send,
-                payload,
-                completion,
-            } => self.finish(epoch, peer, send, payload, completion, book, observer, now),
+            Progress::Finished(finished) => self.finish(finished, book, observer, now),
             Progress::Lost { epoch, cause } => {
                 self.identity_ok = false;
                 self.fence_output(book);

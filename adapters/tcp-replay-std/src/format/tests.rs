@@ -1,8 +1,4 @@
 //! Store and reopen a catalog containing inserts and replacements.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Check the actual reopened image against fixed V2 record bytes"
-)]
 use super::*;
 use crate::NAMESPACE;
 use gnunet_native::{entropy, filesystem::Directory};

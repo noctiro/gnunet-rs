@@ -85,7 +85,6 @@ fn historical_key_arrival_waits_for_authenticated_echo_and_exact_sync() -> Resul
             text: Text::new(b"historical original")?,
         },
         PROFILE,
-        &mut SensitiveBuffer::<8192>::new(),
         &mut Entropy(9),
     )?;
     let secret = signed(
@@ -95,7 +94,7 @@ fn historical_key_arrival_waits_for_authenticated_echo_and_exact_sync() -> Resul
         Body::decode(Kind::SECRET, encrypted.expose(), PROFILE)?,
         10,
     )?;
-    let secret_hash = gnunet_crypto::hash512(&secret.expose()[68..]);
+    let secret_hash = gnunet_hash::hash512(&secret.expose()[68..]);
     let get = core.request_missing(source, secret_hash, 100, 10_000)?;
     write_wire(&mut core, room)?;
     notification(&mut core, source, &remote, secret.expose(), &old, 0)?;
@@ -123,7 +122,14 @@ fn historical_key_arrival_waits_for_authenticated_echo_and_exact_sync() -> Resul
         )
         .is_err()
     );
-    let appeal_hash = notification(&mut core, source, &local, appeal.expose(), &old, 8)?;
+    let appeal_hash = notification(
+        &mut core,
+        source,
+        &local,
+        client_send(&appeal, &ROOM)?,
+        &old,
+        8,
+    )?;
     drain(&mut core, room)?;
     assert_eq!(core.operation_phase(control)?, OperationPhase::Complete);
     assert!(core.retire_operation(control).is_err());
@@ -157,7 +163,7 @@ fn historical_key_arrival_waits_for_authenticated_echo_and_exact_sync() -> Resul
     );
     let sync = core.synchronize(source, 10_000)?;
     assert_eq!(write_wire(&mut core, room)?.operation(), sync);
-    let access_hash = gnunet_crypto::hash512(&access.expose()[68..]);
+    let access_hash = gnunet_hash::hash512(&access.expose()[68..]);
     let old_merge_body = Body::Merge {
         first_epoch: &old,
         second_epoch: &old,
@@ -178,7 +184,7 @@ fn historical_key_arrival_waits_for_authenticated_echo_and_exact_sync() -> Resul
         previous: &old_merge,
     };
     let merge = signed(&peer, &peer_public, &current, merge_body, 0)?;
-    let merge_hash = gnunet_crypto::hash512(&merge.expose()[68..]);
+    let merge_hash = gnunet_hash::hash512(&merge.expose()[68..]);
     assert_eq!(
         receive(
             &mut core,
@@ -208,20 +214,15 @@ fn historical_key_arrival_waits_for_authenticated_echo_and_exact_sync() -> Resul
     core.retire_operation(sync)?;
     // The now-known historical key is never substituted for an absent current key.
     assert!(
-        core.prepare_secret_profiled(
-            source,
-            member,
-            Body::Text {
-                text: Text::new(b"new cohort")?
-            },
-            ShortLayout::same(PROFILE),
-            &mut SensitiveBuffer::<8192>::new(),
-            &mut SensitiveBuffer::<8192>::new(),
-            &mut Entropy(57),
-            100,
-            10_000
-        )
-        .is_err()
+        core.compose_send(source, member, 100, 10_000)?
+            .secret(
+                Body::Text {
+                    text: Text::new(b"new cohort")?
+                },
+                ShortLayout::same(PROFILE),
+                &mut Entropy(57),
+            )
+            .is_err()
     );
     Ok(())
 }

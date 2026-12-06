@@ -1,11 +1,7 @@
 //! Exact on-disk facts and original append ordinals through native recovery.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "check the actual durable catalog and query outcomes"
-)]
 
 use super::{Inventory, StoredFact};
-use crate::test_support::{TestDir, TestResult};
+use crate::test_support::{TestResult, private_directory};
 use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
 use gnunet_revocation::Certificate;
 use gnunet_snapshot_host::{
@@ -49,8 +45,8 @@ fn on_disk_image(order: &[u8]) -> Zeroizing<Vec<u8>> {
 
 #[test]
 fn append_preserves_the_disk_layout_and_replication_ordinals() -> TestResult {
-    let scratch = TestDir::new()?;
-    let path = scratch.0.join("inventory");
+    let scratch = private_directory()?;
+    let path = scratch.path().join("inventory");
     let limits = Limits::default();
     let namespace = Namespace::Revocation;
     let (mut disk, loaded) = Store::open(namespace, &path, limits)?;
@@ -108,8 +104,8 @@ fn append_preserves_the_disk_layout_and_replication_ordinals() -> TestResult {
 
 #[test]
 fn recovery_refuses_duplicate_keys_in_distinct_append_positions() -> TestResult {
-    let scratch = TestDir::new()?;
-    let path = scratch.0.join("inventory");
+    let scratch = private_directory()?;
+    let path = scratch.path().join("inventory");
     let limits = Limits::default();
     let namespace = Namespace::Revocation;
     let (mut disk, _) = Store::open(namespace, &path, limits)?;
@@ -125,8 +121,8 @@ fn recovery_refuses_duplicate_keys_in_distinct_append_positions() -> TestResult 
 
 #[test]
 fn unrelated_generation_cannot_install_an_append() -> TestResult {
-    let scratch = TestDir::new()?;
-    let path = scratch.0.join("inventory");
+    let scratch = private_directory()?;
+    let path = scratch.path().join("inventory");
     let limits = Limits::default();
     let namespace = Namespace::Revocation;
     let (mut disk, loaded) = Store::open(namespace, path, limits)?;

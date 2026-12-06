@@ -22,9 +22,9 @@ pub type Failure = Box<dyn Error>;
 #[derive(Debug, Default)]
 pub struct InitialErrors {
     /// Original control constructor failure, before a host owner was returned.
-    pub control: Option<gnunet_arm_host::HostError>,
+    pub control: Option<gnunet_arm_client_host::HostError>,
     /// Original independent monitor constructor failure.
-    pub monitor: Option<gnunet_arm_host::HostError>,
+    pub monitor: Option<gnunet_arm_client_host::HostError>,
 }
 /// One original logging/clock selection. Clones retain the same Logger and
 /// permanent failure latch; they never reopen files or manufacture a new source.
@@ -33,7 +33,7 @@ pub struct Selection {
     reporter: Reporter,
     clock: SharedClock,
     source: Arc<dyn RuntimeClock>,
-    cleanup: Rc<RefCell<Option<gnunet_arm_host::HostError>>>,
+    cleanup: Rc<RefCell<Option<gnunet_arm_client_host::HostError>>>,
     initial: Rc<RefCell<InitialErrors>>,
     locale: Locale,
 }
@@ -120,13 +120,13 @@ impl Selection {
     pub fn take_initial_errors(&self) -> InitialErrors {
         std::mem::take(&mut *self.initial.borrow_mut())
     }
-    pub(crate) fn initial_control(&self, error: gnunet_arm_host::HostError) {
+    pub(crate) fn initial_control(&self, error: gnunet_arm_client_host::HostError) {
         self.initial.borrow_mut().control = Some(error);
     }
-    pub(crate) fn initial_monitor(&self, error: gnunet_arm_host::HostError) {
+    pub(crate) fn initial_monitor(&self, error: gnunet_arm_client_host::HostError) {
         self.initial.borrow_mut().monitor = Some(error);
     }
-    pub(crate) fn retain_cleanup(&self, error: gnunet_arm_host::HostError) {
+    pub(crate) fn retain_cleanup(&self, error: gnunet_arm_client_host::HostError) {
         let mut pending = self.cleanup.borrow_mut();
         if pending.is_none() {
             *pending = Some(error);
@@ -159,7 +159,7 @@ impl Selection {
 #[derive(Debug)]
 struct DeferredFailure {
     original: Option<Failure>,
-    cleanup: Option<gnunet_arm_host::HostError>,
+    cleanup: Option<gnunet_arm_client_host::HostError>,
     initial: InitialErrors,
 }
 impl std::fmt::Display for DeferredFailure {

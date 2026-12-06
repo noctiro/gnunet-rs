@@ -30,10 +30,6 @@ fn encrypted<'a>(
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert the exact candidate sequence and local capacity outcome"
-)]
 fn signed_bridge_tries_all_servers_within_its_byte_capacity() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([39; 32]));
     let request = Lookup {
@@ -102,10 +98,6 @@ fn signed_bridge_tries_all_servers_within_its_byte_capacity() -> Result<(), Erro
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert that denial blocks all external effects and preserves explicit reads"
-)]
 fn signed_external_targets_obey_the_resolver_policy() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([40; 32]));
     let zone = secret.public_key();
@@ -148,10 +140,6 @@ fn signed_external_targets_obey_the_resolver_policy() -> Result<(), Error> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert that nested exhaustion keeps its local capacity failure"
-)]
 fn nested_target_capacity_is_preserved_when_the_parent_has_no_fallback() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([42; 32]));
     let mut memory = Instance::new();
@@ -189,10 +177,6 @@ fn nested_target_capacity_is_preserved_when_the_parent_has_no_fallback() -> Resu
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert distinct live address order and retention of the longest lease"
-)]
 fn hostname_addresses_are_filtered_and_deduplicated_before_budgeting() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([43; 32]));
     let mut memory = Instance::new();
@@ -258,10 +242,6 @@ fn hostname_addresses_are_filtered_and_deduplicated_before_budgeting() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert that combined address overflow falls back without partial use"
-)]
 fn nested_dns_address_overflow_skips_the_partial_address_set() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([44; 32]));
     let mut memory = Instance::new();
@@ -337,10 +317,6 @@ fn nested_dns_address_overflow_skips_the_partial_address_set() -> Result<(), Err
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert deep bridge nesting and cancellation of every retained slot"
-)]
 fn deep_dns_nesting_uses_the_original_query_and_shared_arena_budgets() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([45; 32]));
     let mut memory = Instance::new();
@@ -389,10 +365,6 @@ fn deep_dns_nesting_uses_the_original_query_and_shared_arena_budgets() -> Result
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert original DNS lease, security record and budget"
-)]
 fn signed_bridge_preserves_security_and_consumes_actual_attempts() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([37; 32]));
     let zone = secret.public_key();
@@ -552,10 +524,6 @@ fn signed_bridge_preserves_security_and_consumes_actual_attempts() -> Result<(),
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert the separate system dependency and answer provenance"
-)]
 fn signed_redirect_does_not_authenticate_the_system_answer() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([38; 32]));
     let mut scope = Instance::new();
@@ -603,10 +571,6 @@ fn signed_redirect_does_not_authenticate_the_system_answer() -> Result<(), Error
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert exact nested continuation and family leases"
-)]
 fn nested_signed_bridge_uses_both_families_and_resumes_original_question() -> Result<(), Error> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([41; 32]));
     let mut memory = Instance::new();

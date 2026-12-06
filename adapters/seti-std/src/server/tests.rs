@@ -1,7 +1,3 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual two-service socket model checks official results and original physical cleanup"
-)]
 use super::*;
 use gnunet_cadet::service as cadet_core;
 use gnunet_cadet_host::server as cadet_server;
@@ -11,28 +7,12 @@ use gnunet_wire::official::{
     cadet::MAX_APPLICATION_MESSAGE_SIZE,
     seti::{ADD_LOCAL, DEL_LOCAL, DONE, RESULT_PREFIX, Response},
 };
-use std::{cell::Cell, error::Error as StdError, path::PathBuf};
+use std::{cell::Cell, error::Error as StdError};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 type Failure = Box<dyn StdError>;
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self, Failure> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("gsi-{}-{stamp:x}", std::process::id()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _cleanup = std::fs::remove_dir_all(&self.0);
-    }
-}
 struct Random(u32);
 impl Entropy for Random {
     fn fill(&mut self, output: &mut [u8]) -> Result<(), ProtocolError> {
@@ -96,8 +76,8 @@ fn reconcile(shared: &[u8], context_len: usize, io_slice_bytes: usize) -> Result
             let stage = Cell::new("starting services");
             let last_report = Cell::new(Report::default());
             tokio::time::timeout(Duration::from_secs(8), async {
-                let directory = Directory::new()?;
-                let backend_path = directory.0.join("c");
+                let directory = gnunet_test_fixtures::private_directory()?;
+                let backend_path = directory.path().join("c");
                 let backend_listener = UnixListener::bind(&backend_path)?;
                 let backend_listeners = [Listener::Unix(&backend_listener)];
                 let app_listener = TcpListener::bind("127.0.0.1:0").await?;

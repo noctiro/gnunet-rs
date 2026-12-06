@@ -3,10 +3,6 @@ use crate::*;
 use gnunet_types::Error;
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Checks ownership, stale generations and provider receipt ordering across modeled session replacement"
-)]
 fn retained_owned_routes_require_fresh_verification() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut clients = [ClientSlot::new(); 1];

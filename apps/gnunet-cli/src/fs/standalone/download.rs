@@ -1,13 +1,17 @@
 //! Native GNUnet CHK and LOC downloads with anchored, authenticated output.
-use super::{Result, configured, output, service};
-use crate::fs::{Output, stop, task};
+use super::{Result, configured, output};
+use crate::fs::{Output, open_output_destination, stop};
 use gnunet::{
     fs::{Content, Limits, Location, Uri},
     fs_host::{
-        Buffers, Control, IncompleteOutput, OutputDir,
+        Buffers, Control, Error as FsError, IncompleteOutput, OutputDir,
         ipc::EndpointSource,
-        network::{DownloadOptions, tree_download::TreeDownloadOptions},
+        network::{
+            DownloadOptions, DownloadRequest,
+            tree_download::{IndexedDestination, TreeDownloadOptions},
+        },
     },
+    types::AbsoluteTime,
 };
 use gnunet_program_host::{
     getopt::Options,
@@ -107,7 +111,7 @@ pub(crate) fn run() -> Result {
     options.add(helpers::flag(
         b'R',
         b"recursive",
-        b"Download an authenticated GNUnet directory recursively",
+        b"Extract a GNUnet directory when the output name ends in .gnd",
         recursive.clone(),
     ));
     options.add(helpers::verbose(verbose.clone()));
@@ -115,6 +119,7 @@ pub(crate) fn run() -> Result {
         BINARY,
         b"Download a file or directory identified by a GNUnet CHK or LOC URI",
         options,
+        Default::default(),
     )?
     else {
         return Ok(());
@@ -157,26 +162,22 @@ async fn transfer(
     source: EndpointSource,
     out: &mut Output<'_, impl Write>,
 ) -> Result {
-    let interval = service::DEFAULT_INTERVAL_MICROS;
     let started = Instant::now();
-    let hard = started
-        .checked_add(Duration::from_micros(interval))
-        .ok_or("download deadline overflow")?;
-    out.deadline(hard);
-    let deadline = service::target(&source, interval)?;
     let (content, mut options) = match plan.root {
-        Root::File(content) => (content, DownloadOptions::new(deadline)),
+        Root::File(content) => (content, DownloadOptions::new(AbsoluteTime::NEVER)),
         Root::Location(location) => (
             location.content(),
-            DownloadOptions::location(location, deadline),
+            DownloadOptions::location(location, AbsoluteTime::NEVER),
         ),
     };
-    options.native_deadline = Some(hard);
     options.anonymity = plan.anonymity;
     options.local_only = plan.local_only;
     options.request_parallelism = plan.request_parallelism;
-    let (parent, name) = task::destination(&plan.output)?;
-    let mut directory = OutputDir::open(parent)?;
+    let indexed = if plan.recursive {
+        IndexedDestination::for_path_creating_parents(&plan.output)?
+    } else {
+        None
+    };
     let mut buffers = Buffers::new();
     let mut signals = stop::StopEvents::new()?;
     let cancelled = Cell::new(false);
@@ -188,29 +189,28 @@ async fn transfer(
     };
     let result = {
         let work = async {
-            if plan.recursive {
+            if cancelled.get() {
+                return Err(FsError::Cancelled.into());
+            }
+            if let Some(destination) = indexed {
                 let mut tree = TreeDownloadOptions::new(options);
-                tree.file_parallelism = plan.file_parallelism;
-                let done = directory
-                    .download_tree_resumable(
-                        name,
-                        source,
-                        content,
-                        &mut buffers,
-                        tree,
-                        plan.incomplete,
-                        |step| progress.control(out, &cancelled, step.file_bytes),
-                    )
-                    .await?;
+                tree.limits.file_parallelism = plan.file_parallelism;
+                let done = OutputDir::download_tree_indexed_resumable(
+                    &destination,
+                    DownloadRequest::new(source, content, tree),
+                    &mut buffers,
+                    plan.incomplete,
+                    |step| progress.control(out, &cancelled, step.file_bytes),
+                )
+                .await?;
                 Ok::<u128, Box<dyn Error>>(done.progress.file_bytes)
             } else {
+                let (mut directory, name) = open_output_destination(&plan.output)?;
                 let done = directory
                     .download_resumable(
                         name,
-                        source,
-                        content,
+                        DownloadRequest::new(source, content, options),
                         &mut buffers,
-                        options,
                         plan.incomplete,
                         |step| progress.control(out, &cancelled, u128::from(step.plaintext_bytes)),
                     )

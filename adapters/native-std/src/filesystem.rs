@@ -17,6 +17,7 @@ mod mapping;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod mount;
 mod open;
+mod parents;
 mod private_data;
 mod private_snapshot;
 pub mod publication;
@@ -29,6 +30,7 @@ pub use links::file_links;
 pub use lock::ExclusiveFile;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 pub use mount::MountPoint;
+pub use parents::private_parents;
 pub use private_data::private_data_file_info;
 pub use private_snapshot::{PrivateFileSnapshot, PrivateSnapshotError};
 mod readonly;
@@ -53,6 +55,19 @@ pub use crate::paths::Directory;
 pub use times::{FileTimes, file_times};
 #[cfg(unix)]
 pub use unix::{Directory, validate_private_file};
+
+/// Refuse alias layers known to replace the backing device identity of an
+/// open file or directory. FreeBSD nullfs and unionfs report their own IDs.
+///
+/// # Errors
+/// Refuses an unsupported alias layer or a failed native filesystem query.
+pub fn require_comparable_identity(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "freebsd")]
+    freebsd::require_comparable_identity(file)?;
+    #[cfg(not(target_os = "freebsd"))]
+    let _ = file;
+    Ok(())
+}
 
 /// Read the file-kind bits from a Unix stat result, excluding permission bits.
 #[cfg(unix)]

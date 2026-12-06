@@ -6,26 +6,11 @@ use crate::{
 use crate::{WorkspaceError, order::Ordered};
 #[cfg(feature = "alloc")]
 use core::cmp::Ordering;
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
-use gnunet_types::Error;
+use gnunet_eddsa::{EddsaPublicKey, EddsaSignature};
+use gnunet_types::{Error, base32};
 use gnunet_wire::official::AbsoluteTime;
 const PREFIX: &[u8] = b"gnunet://hello/";
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
-const INVALID_DIGIT: u8 = 32;
-const BASE32_DIGITS: [u8; 128] = {
-    let mut digits = [INVALID_DIGIT; 128];
-    let mut i = 0;
-    while i < ALPHABET.len() {
-        digits[ALPHABET[i] as usize] = i as u8;
-        i += 1;
-    }
-    digits[b'O' as usize] = digits[b'0' as usize];
-    digits[b'I' as usize] = digits[b'1' as usize];
-    digits[b'L' as usize] = digits[b'1' as usize];
-    digits[b'U' as usize] = digits[b'V' as usize];
-    digits
-};
 
 pub(crate) fn parse<'a>(
     input: &[u8],
@@ -64,8 +49,8 @@ impl<'a> Parsed<'a> {
             .ok_or(Error::Malformed)?;
         let mut peer = [0; 32];
         let mut signature = [0; 64];
-        decode_base32(&rest[..first], &mut peer)?;
-        decode_base32(&after[..second], &mut signature)?;
+        base32::decode_exact(&rest[..first], &mut peer)?;
+        base32::decode_exact(&after[..second], &mut signature)?;
         let tail = &after[second + 1..];
         let (expiration, consumed) = decimal(tail)?;
         let query = match &tail[consumed..] {
@@ -310,33 +295,6 @@ fn hex(byte: u8) -> Option<u8> {
 const fn ascii_space(byte: u8) -> bool {
     byte == b' ' || (byte >= 9 && byte <= 13)
 }
-fn digit(byte: u8) -> Result<u8, Error> {
-    let digit = BASE32_DIGITS
-        .get(usize::from(byte.to_ascii_uppercase()))
-        .copied()
-        .unwrap_or(INVALID_DIGIT);
-    (digit != INVALID_DIGIT)
-        .then_some(digit)
-        .ok_or(Error::Malformed)
-}
-fn decode_base32(text: &[u8], output: &mut [u8]) -> Result<(), Error> {
-    if text.len() != (output.len() * 8).div_ceil(5) {
-        return Err(Error::Malformed);
-    }
-    let mut bits = 0_u16;
-    let mut available = 0_u32;
-    let mut position = 0;
-    for b in text {
-        bits = ((bits & ((1_u16 << available) - 1)) << 5) | u16::from(digit(*b)?);
-        available += 5;
-        if available >= 8 {
-            available -= 8;
-            *output.get_mut(position).ok_or(Error::Malformed)? = (bits >> available) as u8;
-            position += 1;
-        }
-    }
-    Ok(())
-}
 pub(crate) fn length(hello: Hello<'_>) -> Result<usize, Error> {
     let mut n = PREFIX.len() + 52 + 1 + 103 + 1 + decimal_len(hello.expiration().as_micros());
     for a in hello.addresses() {
@@ -408,20 +366,9 @@ impl Writer<'_> {
         self.byte(HEX[usize::from(byte >> 4)]);
         self.byte(HEX[usize::from(byte & 15)]);
     }
-    fn base32(&mut self, bytes: &[u8]) {
-        let mut bits = 0_u16;
-        let mut available = 0_u32;
-        for b in bytes {
-            bits = ((bits & ((1_u16 << available) - 1)) << 8) | u16::from(*b);
-            available += 8;
-            while available >= 5 {
-                available -= 5;
-                self.byte(ALPHABET[usize::from((bits >> available) & 31)]);
-            }
-        }
-        if available != 0 {
-            self.byte(ALPHABET[usize::from((bits << (5 - available)) & 31)]);
-        }
+    fn base32(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.pos += base32::encode(bytes, &mut self.output[self.pos..])?;
+        Ok(())
     }
     fn decimal(&mut self, mut value: u64) {
         let mut digits = [0; 20];
@@ -475,9 +422,9 @@ pub(crate) fn write<'a>(hello: Hello<'_>, output: &'a mut [u8]) -> Result<&'a st
         pos: 0,
     };
     writer.put(PREFIX);
-    writer.base32(hello.peer().as_bytes());
+    writer.base32(hello.peer().as_bytes())?;
     writer.byte(b'/');
-    writer.base32(hello.signature().as_bytes());
+    writer.base32(hello.signature().as_bytes())?;
     writer.byte(b'/');
     writer.decimal(hello.expiration().as_micros());
     let mut sep = b'?';

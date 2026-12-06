@@ -66,7 +66,7 @@ pub struct Limits {
     pub output_bytes: usize,
     /// Original admitted peer payloads waiting for actual send credit.
     pub peer_frames: usize,
-    /// Actual allocated bytes of those waiting payloads together.
+    /// Actual allocated bytes of those waiting payloads, including CADET headroom.
     pub peer_bytes: usize,
     /// Original first client-input lifetime.
     pub first_input: Duration,

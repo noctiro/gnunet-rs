@@ -1,11 +1,8 @@
 //! Exact purpose region and multi-hop signature authority tests.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible regressions assert independent protocol bytes and original-owner transitions."
-)]
-use gnunet_crypto::{EddsaPrivateKey, hash512};
-use gnunet_dht::path::{self, Failure};
-use gnunet_types::Error;
+use gnunet_dht::path::{self, Failure, ReceiveContext, RecordedPath, TrackedPath};
+use gnunet_eddsa::EddsaPrivateKey;
+use gnunet_hash::hash512;
+use gnunet_types::{AbsoluteTime, Error};
 use gnunet_wire::official::dht::Path;
 fn entry(
     key: &EddsaPrivateKey,
@@ -61,43 +58,102 @@ fn put_get_chain_binds_actual_signers_all_links_payload_and_recipient() -> Resul
     // Last sender is C, whose separate signature is not already part of either path.
     let recipient = [4; 32];
     let sig = c.sign(6, &path::region(&hash512(payload), exp, &b_id, &recipient))?;
-    path::verify_incoming(
+    let tracked = TrackedPath {
         payload,
-        exp,
-        exp,
-        None,
-        Path::new(&pp)?,
-        Path::new(&gp)?,
-        &c_id,
-        &recipient,
-        sig.as_bytes(),
-    )?;
+        expiration: AbsoluteTime::from_micros(exp),
+        recorded: RecordedPath {
+            truncated: None,
+            put: Path::new(&pp)?,
+            get: Path::new(&gp)?,
+        },
+        sender_signature: sig.as_bytes(),
+    };
+    let context = ReceiveContext {
+        sender: &c_id,
+        recipient: &recipient,
+        now: AbsoluteTime::from_micros(exp),
+    };
+    path::verify_incoming(&tracked, context)?;
     assert_eq!(
         path::verify_incoming(
-            payload,
-            exp,
-            exp + 1,
-            None,
-            Path::new(&pp)?,
-            Path::new(&gp)?,
-            &c_id,
-            &recipient,
-            sig.as_bytes()
+            &tracked,
+            ReceiveContext {
+                now: AbsoluteTime::from_micros(exp + 1),
+                ..context
+            }
         ),
         Err(Error::Stale)
     );
     assert_eq!(
         path::verify_incoming(
-            payload,
-            exp,
-            0,
-            None,
-            Path::new(&pp)?,
-            Path::new(&gp)?,
-            &a_id,
-            &recipient,
-            sig.as_bytes()
+            &tracked,
+            ReceiveContext {
+                sender: &a_id,
+                ..context
+            }
         ),
+        Err(Error::Authentication)
+    );
+    Ok(())
+}
+
+#[test]
+fn incoming_recovery_borrows_the_suffix_and_never_salvages_the_sender() -> Result<(), Error> {
+    let a = EddsaPrivateKey::from_seed([1; 32]);
+    let b = EddsaPrivateKey::from_seed([2; 32]);
+    let c = EddsaPrivateKey::from_seed([3; 32]);
+    let aid = a.public_key();
+    let bid = b.public_key();
+    let cid = c.public_key();
+    let payload = b"block";
+    let exp = 99;
+    let recipient = [4; 32];
+    let mut put = entry(&a, &[0; 32], bid.as_bytes(), payload, exp)?;
+    put[0] ^= 1;
+    let get = entry(&b, aid.as_bytes(), cid.as_bytes(), payload, exp)?;
+    let digest = hash512(payload);
+    let signature = c.sign(
+        path::PURPOSE,
+        &path::region(&digest, exp, bid.as_bytes(), &recipient),
+    )?;
+    let context = ReceiveContext {
+        sender: cid.as_bytes(),
+        recipient: &recipient,
+        now: AbsoluteTime::from_micros(exp),
+    };
+    let mut proof = TrackedPath {
+        payload,
+        expiration: AbsoluteTime::from_micros(exp),
+        recorded: RecordedPath {
+            truncated: None,
+            put: Path::new(&put)?,
+            get: Path::new(&get)?,
+        },
+        sender_signature: signature.as_bytes(),
+    };
+    assert_eq!(
+        path::verify_incoming(&proof, context),
+        Err(Error::Authentication)
+    );
+    let recovered = path::receive_incoming(&proof, context)?;
+    assert_eq!(recovered.removed, 1);
+    assert_eq!(recovered.truncated, Some(*aid.as_bytes()));
+    assert!(recovered.put.is_empty());
+    assert!(core::ptr::eq(recovered.get.as_bytes(), &get[..]));
+    assert_eq!(recovered.payload_hash(), &digest);
+
+    let mut invalid_get = get;
+    invalid_get[0] ^= 1;
+    proof.recorded.get = Path::new(&invalid_get)?;
+    let recovered = path::receive_incoming(&proof, context)?;
+    assert_eq!(recovered.removed, 2);
+    assert_eq!(recovered.truncated, Some(*bid.as_bytes()));
+    assert!(recovered.put.is_empty());
+    assert!(recovered.get.is_empty());
+
+    proof.sender_signature = &[0; 64];
+    assert_eq!(
+        path::receive_incoming(&proof, context),
         Err(Error::Authentication)
     );
     Ok(())

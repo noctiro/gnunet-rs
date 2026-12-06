@@ -8,7 +8,7 @@ pub enum Error {
     /// Actual operating-system cause.
     Io(io::Error),
     /// Actual GNS routing or service cause, never DNS fallback.
-    Gns(gnunet_gns_host::tld::Cause),
+    Gns(gnunet_gns_api_host::lookup::Cause),
     /// Actual endpoint snapshot/source construction cause.
     Connect(gnunet_client_host::ConnectError),
     /// Actual configuration copy/parse cause.

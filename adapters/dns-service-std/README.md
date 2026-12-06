@@ -10,6 +10,21 @@ deployment requirements.
 
 ## Interfaces and framing
 
+`tun-device` adds caller-owned TUN devices. `helper-process` adds the parent
+transport that owns the helper child, pipes and shutdown. `helper-backend` adds
+device and routing setup inside the privileged helper. The `official-dns-server`
+SDK feature selects all three. Unix daemons only need the parent transport to
+run the helper; the helper opens the TUN device. Windows daemons select WFP,
+WinDivert or Wintun, with `tun-device` enabling Wintun. The Apple provider owns
+NetworkExtension flows without a TUN or helper dependency.
+
+The `configured` feature exposes `configured::Service` for standalone DNS
+processes that need the ordinary configuration, readiness and shutdown contract. It
+uses the [DNS policy](../dns-config-std/README.md) to validate one configuration
+snapshot before listener preparation. Its runner
+adopts the prepared listeners, clock, diagnostics and parent control. The
+application handles argument parsing, daemonization and process identity.
+
 `Server` owns accepted client connections, ACL checks, credentials and partial
 frame cursors. Each client can receive callbacks for multiple live requests and
 return decisions in any order. The server selects callbacks from the core's
@@ -19,11 +34,12 @@ can accept a new operation. `Gateway` owns the server, `PacketSource` and one
 `Upstream` with the configured `DNSSTUB_SOCKETS` count (1–16), the core DNS byte
 bound and four numeric exit entries. If all reusable DNSSTUB slots are busy,
 pending queries keep their original deadlines until a slot opens.
-`PacketSource::helper` adopts an original process/pipe owner;
-`PacketSource::device` adopts an already configured `AsyncTun`. Windows
+On platforms with child processes, `PacketSource::helper` adopts the original process and pipes.
+With `tun-device`, `PacketSource::device` adopts an already configured `AsyncTun`. Windows
 `PacketSource::capture` adopts the original upstream-port lease and opens its
-WinDivert filter. On macOS and iOS, `PacketSource::application_flows` accepts original
-SDK UDP flows through `admit_flow`. `Gateway::with_upstream` adopts a configured
+WinDivert filter. With `apple-dns-proxy` on macOS, iOS/iPadOS, or visionOS,
+`PacketSource::application_flows` accepts original SDK UDP flows through
+`admit_flow`. `Gateway::with_upstream` adopts a configured
 stub with no live requests; `Gateway::admit_flow` delivers later flows to that
 same gateway. A resolver admission refusal drops its query without fabricating
 a DNS answer. The gateway correlates replies while borrowing the upstream
@@ -39,8 +55,9 @@ Process creation and local pipe writes establish neither fact.
 ## Native packet devices
 
 Native devices transfer normalized raw IP into a zeroizing packet owner. The
-[packet adapter](src/packet.rs) checks actual transport bounds and checksums,
-then borrows a typed DNS query for the engine. Each admitted request retains a
+[packet adapter](src/packet.rs) checks transport bounds and checksums and
+isolates the DNS body. The heap engine takes the compact allocation directly
+and does not retain the packet backing. Each admitted request retains a
 non-cloneable reply permit containing its original source, request and return
 tuple. Raw helper/TUN permits refuse IPv6 unicast link-local and site-local
 endpoints without their original zone.
@@ -60,68 +77,39 @@ A void Wintun close does not acknowledge final kernel interface removal.
 
 ## Apple application flows
 
-The [native DNS boundary](../native-std/DNS_PROXY.md) supplies the original
-UDP/TCP flow owners and Network.framework connections. The macOS 15+
-[provider executable](../../apps/gnunet-service-dns/macos/README.md) and the
-[iOS 18+ SDK](../../platform/ios/README.md) use the ordinary service foreground
-and official client IPC.
+The [provider host](../apple-dns-provider-std/README.md) composes this gateway
+with the [Apple DNS Proxy binding](../apple-dns-proxy/README.md).
+The [deployment paths](NATIVE_BACKENDS.md#apple-provider-path) select it through
+`apple-dns-proxy`; the standalone PF helper uses the socket backend.
 
-`PacketSource::application_flows` creates a bounded UDP source inside Tokio.
-Compose it once with `Server` and `Upstream::start_provider` through
-`Gateway::with_upstream`; `Gateway::admit_flow` accepts subsequent original
-`UdpFlow` owners. `RejectedFlow` preserves refused ownership for retirement.
-Each input consumes DNS bytes with its original endpoint, and successful output
-moves that noncloneable endpoint into its pending write. Pre-submission refusal
-returns the same bytes and permit. Completion grants no replay authority.
+`PacketSource::application_flows` creates a UDP source on the caller's Tokio
+runtime. Pass it and `Upstream::start_provider` to `Gateway::with_upstream`.
+Admit original SDK flows with `Gateway::admit_flow`; on refusal,
+`RejectedFlow` returns the caller's owner for retirement.
 
-Each flow has one native read, one bounded buffered batch and one write slot.
-Other flows continue while an output retires. Request-record exhaustion pauses
-new reads and buffered delivery, while existing callbacks and retirement remain
-polled. Defaults allow 32 flows including closing flows, 16 datagrams and 128 KiB
-of DNS allocation capacity per batch, 65519 bytes per DNS body and five seconds
-to open. `FlowLimits` controls these source bounds.
+Each flow has one native read, one bounded batch and one write. Closing flows
+occupy their original slots until callbacks retire. `FlowLimits` defaults to
+32 flows, 16 datagrams and 128 KiB of retained DNS capacity per batch, 65519
+bytes per body and five seconds to open. Request capacity pauses new reads;
+existing callbacks and retirement continue. A refused send returns its original
+endpoint permit and leaves the response available.
 
-`Upstream::start_provider` uses the same heap DNSSTUB scheduler and opaque
-request/cache tokens as the standard socket owner. Network.framework UDP
-connections are created lazily for the selected cache family and peer. At most
-four configured server entries participate in the unchanged retry order. A bad
-additional peer retires independently of healthy peers; a replacement cannot
-reuse its peer slot before callback disposal. Failed cache generations move to
-a preallocated retirement arena of twice the socket-slot count, allowing a new
-generation to open while the original callbacks retire. Arena exhaustion retains
-the original pending opening and applies backpressure. No bound socket address
-or DNS result is fabricated. `standard_owner` exposes the actual socket backend
-for callers that need original socket reservations.
+`Upstream::start_provider` uses the DNSSTUB retry order for up to four configured
+peers, opening Network.framework connections as needed. Failed generations
+retain their loans in a separate arena of twice the socket-slot count.
+`ProviderUpstreamLimits` defaults to five seconds for readiness and 30 seconds
+for send. Native expiry and retirement are driven independently of canonical
+time. A busy peer refuses a fresh send so DNSSTUB can try another peer.
+Use `standard_owner` when a caller needs original socket reservations.
 
-`ProviderUpstreamLimits` bounds initial native readiness, each observed
-Ready-to-Waiting interval and each submitted send. The defaults are five seconds
-for readiness and 30 seconds for sending. Progress does not renew a deadline.
-Expiry cancels that peer while retaining its callback debt; a busy peer refuses
-a new attempt without replaying the old send, allowing the DNSSTUB scheduler to
-try other configured peers.
-The native guard runs before canonical-time checks: it polls these bounds and
-retirement, leaving active receive results in their reserved slots until normal
-DNS processing can resume.
+`flow_relay::RelayPool` forwards TCP with one chunk and one operation in each
+direction, preserving order, half-close and partial I/O. The native upstream
+retains the original flow endpoint and its open deadline. A
+`TcpUpstream::socket` requires matching numeric endpoints and zones, with no
+mandated native interface. See the [binding's route rules](../apple-dns-proxy/README.md#flow-availability-and-endpoints).
 
-TCP flows use `flow_relay::RelayPool`. The pool allocates rows on admission
-and polls flows with ready I/O or elapsed deadlines. Each relay retains one
-chunk and one operation per direction, forwards bytes unchanged, propagates
-half-closes and holds original cursors through canceled waits. The provider
-supplies an original Network.framework connection bound to that exact flow
-and remote endpoint. Explicit interface bindings stay with the connection,
-and macOS also carries application metadata. `TcpUpstream::socket` requires
-matching numeric endpoints and IPv6 zones; constructing it establishes no
-provider recursion exemption.
-Native TCP read callbacks larger than their reserved chunk fail without
-returning a truncated stream.
-
-Source, TCP relay and upstream cancellation retain separate callback debts.
-Gateway shutdown waits for both source and upstream retirement before settling
-its original requests. Reports distinguish timely writes, late acceptance and
-unknown pending exposure. `into_report` initiates cleanup but cannot wait for
-callbacks; drive to `Stopped` for a complete retirement observation. The
-[backend qualification contract](NATIVE_BACKENDS.md#qualification) covers the
-remaining signed-provider and original-route acceptance.
+Drive the gateway to `Stopped` to observe complete source and upstream
+retirement. `into_report` initiates cleanup without waiting for callbacks.
 
 ## Windows automatic capture
 
@@ -158,40 +146,29 @@ requires retiring its original source.
 Shutdown retains filter-close errors synchronously when no I/O is outstanding;
 otherwise retirement drives the original completion loans within the caller's
 grace interval. An unconfirmed filter close retains its finite upstream-port
-lease until process exit, including post-open setup failure. Atomic driver
-classification/interface binding, check-to-injection races, subinterface
-replacement and native driver execution remain in the central qualification
-worklist.
+lease until process exit, including post-open setup failure. See the
+[WinDivert interface observations](../native-std/WINDIVERT.md#packet-metadata-and-injection)
+for native identity limits.
 
 ## Process ownership and shutdown
 
-The shared transport runs on Linux, macOS, Windows and FreeBSD. Unix children
-remain exclusively wait-owned; failed wait authority fences PID-based signaling.
-Windows uses direct `CreateProcessW`, selected inherited handles and owner-only
-connected pipes. Parent ends use IOCP; child stdio ends remain synchronous.
-Pipe creation and reactor registration precede child creation. No command shell
-or standard-pipe blocking worker is introduced.
+The helper uses the shared [native process owner](../service-runtime/PROCESS.md).
+The service stops new pipe work, then drives the original child through its
+grace period and records its exit. Unix uses SIGTERM then SIGKILL; Windows
+closes stdio before terminating the original process handle. Failed wait
+authority fences further Unix PID actions. Windows pipe completions retain
+their own storage until IOCP retirement.
 
-A failed exit-notification registration retains the created process for cleanup.
-Windows graceful stop closes original stdio admission; the fixed grace deadline
-requests termination on that process handle. Unix uses SIGTERM followed by
-SIGKILL. Full native exit status, stop errors, wait errors, forced termination,
-pending output and incomplete input prefixes remain separate observations.
-Windows wait errors retain the original process handle for bounded observation;
-Unix wait-authority failure fences further PID actions and wait retries. Neither
-becomes an exit receipt. Forced process exit does not prove routing cleanup.
-
-Dropping pipe owners stops local admission; pending IOCP operations remain
-reactor-owned until native retirement. Neither write acceptance nor pipe close
-establishes child consumption. `Drop` initiates stop; the service foreground
-must drive exit and cleanup within its original grace interval.
+Keep pipe acceptance, pending output, forced termination and routing cleanup
+separate in the shutdown report. Drop starts retirement; the foreground must
+drive it to completion.
 
 ## Linux interception policy
 
 The Linux helper exclusively creates TUN, configures both address families,
 MTU and link state, and pumps nonblocking stdio and native packet I/O. Only UDP
 destination-port 53 queries and source-port 53 replies pass the packet filter.
-IP structure and checksums use the shared VPN packet primitives.
+IP structure and checksums use the shared wire packet primitives.
 Raw helper/TUN packets carry no native IPv6 zone. Automatic rules use the
 `addrtype` matcher for both families and leave multicast, IPv4 broadcast and
 unspecified endpoints on their original paths. IPv6 marking also excludes
@@ -204,11 +181,25 @@ Unless `SKIP_ROUTING_SETUP` is enabled, fixed-purpose `ip`, `iptables` and
 selects those values and the routing table together. The helper uses Linux
 routing netlink to observe that table and install the original IPv4 and IPv6
 default routes. A missing table is vacant. An incomplete inventory or an
-occupied table or priority blocks setup. The helper owns a root-only locked
-`/run/gnunet-dns-rust.lock`, tags its mangle rules, and installs routes before
-marks. Teardown checks the family, table, device index and lease metric before
-deleting the route. It conditionally restores captured `rp_filter` values.
-Concurrent administrator changes can leave explicit cleanup uncertainty.
+occupied table or priority blocks setup. The helper locks one byte of the
+root-only `/run/gnunet-dns-rust.lock` using the kernel network namespace
+cookie. Helpers in different network namespaces can share `/run`; helpers in
+the same network namespace must share that lock file. Automatic routing needs
+`SO_NETNS_COOKIE` and open file description locks. Route mutations verify the
+original namespace. A working Netlink task or mutating child keeps the lease
+until it returns or exits, even if its caller stops waiting. Control binaries
+must preserve the inherited descriptor while making changes.
+The helper registers its configured TUN before enabling interception. It
+installs routes, policy rules and exemptions before adding the tagged marks.
+A stop request prevents new mutations after the current operation settles.
+Cleanup reverses the attempted steps before closing the TUN.
+If IPv4 reverse-path filtering is strict, the helper sets loose checking on its
+own TUN before admitting traffic. Loose checking requires a reverse
+route to the source, which may use another interface. Namespace and template
+settings are left unchanged. The per-link setting expires with the nonpersistent
+TUN. Serialize administrative link changes with helper startup and teardown.
+Teardown checks the family, table, device index and lease metric before deleting
+the route.
 
 Control binaries come from fixed system paths and must be regular root-owned
 files without group/world write permission. The helper requires effective root,
@@ -238,8 +229,7 @@ while pumping; fixed read-only PF children use the setup user through inherited
 saved credentials, without changing the parent's identity. It is restored for
 cleanup; setup, packet, privilege-restoration and
 close failures remain independent. Windows provider selection is configured by
-the service. Remaining PF and native runtime profiles are tracked in the
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+the service.
 
 ## Resource bounds
 

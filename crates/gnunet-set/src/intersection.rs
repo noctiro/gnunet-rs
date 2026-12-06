@@ -784,10 +784,6 @@ mod tests {
         }
         Err(Error::Capacity)
     }
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "unit source assertions compare independent protocol results; fallible API calls propagate their original errors"
-    )]
     fn check_empty_filter(engine: &mut Intersection) -> Result<(), Error> {
         until(engine, Phase::WaitFilter)?;
         assert_eq!(engine.outcome(), None);
@@ -813,10 +809,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "unit source assertions compare independent protocol results; fallible API calls propagate their original errors"
-    )]
     fn empty_initiator_actual_request_keeps_removed_snapshot_and_waits_done() -> Result<(), Error> {
         for mode in [ResultMode::Full, ResultMode::Removed] {
             let snapshot = membership(&[1, 2])?;
@@ -856,10 +848,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "unit source assertions compare independent protocol results; fallible API calls propagate their original errors"
-    )]
     fn early_failure_reports_snapshot_count_during_filter_initialization() -> Result<(), Error> {
         let values: Vec<_> = (0..=u8::MAX).collect();
         let size = values.len() as u64;
@@ -882,10 +870,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "unit source assertions compare independent protocol results; fallible API calls propagate their original errors"
-    )]
     fn empty_local_initiator_answers_real_nonempty_info_without_fake_done() -> Result<(), Error> {
         for mode in [ResultMode::Full, ResultMode::Removed] {
             let mut engine = Intersection::new(
@@ -928,10 +912,6 @@ mod tests {
         }
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "unit source assertions compare independent protocol results; fallible API calls propagate their original errors"
-    )]
     fn fragments_and_removed_output_pressure_preserve_original_cursor() -> Result<(), Error> {
         // COUNT_SENT (ElementInfo only) has not yet sent any Bloom. A peer
         // cannot skip that exchange and manufacture an accepted DONE0.

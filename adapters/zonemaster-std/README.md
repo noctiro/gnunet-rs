@@ -4,21 +4,85 @@
 
 `Owner::new` + `poll`/`drive` implement the bounded NAMESTORE monitor/full-inventory, normalization, durable expiration reservation, Rust crypto-worker, public DHT-port and private NAMECACHE pipeline. The monitor starts without its own initial inventory; only its SYNC permits an independent inventory to start. Initial record credit is one; additional monitor credit (up to five) and inventory batches (up to 1000) become effective only after the exact original NEXT frame is fully written. Each live stream retains its operation/epoch, first-input/control/initial/native/absolute targets and one opaque zeroizing pending reply. Original cursors are physically closed before loss; replacements start fresh and replay no requests. Full-inventory rounds are paced by relative-lifetime/4 windows and bounded NEXT batches, while monitor updates remain urgent. A bounded version fence prevents an old snapshot row from replacing a newer monitor event; fence pressure actually retires the old inventory before restarting it.
 
+When the monitor disconnects, the owner retires its current inventory cursor.
+After the replacement monitor reaches SYNC, it starts a fresh inventory without
+waiting for periodic publication. That pass uses the existing credit and
+capacity bounds, and only its own END resumes periodic scheduling.
+When a transport loss interrupts a live NAMECACHE write or readback, or a
+DHT PUT, the owner settles the original operation and queues one new
+inventory. Requests coalesce, including failures during an older inventory.
+Admission waits for the current inventory to end and for a synchronized
+monitor. The monotonic delay starts at the configured retry interval and
+doubles on recurring failures up to the larger of that interval and the
+control timeout. Fresh rows are read from NAMESTORE and use new reservations;
+ambiguous frames are never replayed. Superseded jobs and terminal local
+failures do not request reconciliation.
+
+An explicit maintenance-only withdrawal that expires in flight can still
+replace the older local block within its original reply budget if the marker
+was current during that stream. It does not renew ordinary records or publish
+to the DHT. The same monitor and inventory revision fence applies.
+
+With NAMECACHE enabled, a stream row containing private relative TTLs needs a
+current NAMESTORE LOOKUP before it can be sealed. The stream owns one reusable
+lookup connection to its selected authority and one pending row. The lookup
+must return the same ordinary records before the original reply deadline;
+maintenance records and synthesized supplemental nicknames do not participate
+in that comparison. A changed or deleted row is discarded. The monitor's
+original observation fences older work before the lookup, and only actual
+stream rows supply publication data. Relative TTLs still start at stream receipt.
+With a coherent forward-running clock, a later deletion therefore cannot set a
+withdrawal horizon earlier than that row's private expiration.
+
 `material::prepare` converts relative expirations once at original reply receipt, before worker queuing. The owner selects `PublicAndLocal` from an enabled NAMECACHE and `PublicOnly` when NAMECACHE is explicitly disabled. The complete local and OMIT_PRIVATE public views retain their own minimum expirations when both are selected; the persistent authority assigns values only to selected outputs. PublicOnly performs no full local normalization/serialization, retains no unnecessary private RDATA, and signs/encrypts no unused local product. Its refresh minimum comes only from the public projection. A private-only or otherwise empty public projection returns None and still passes through the same source revision/supersession and retirement logic; no worker or publication/cache success is fabricated. Core immediately releases unreferenced no-output metadata while preserving the live inventory/monitor revision fences and old jobs awaiting retirement. CPU results are bound to an unforgeable local material-origin token, exact opaque zone authority, label, source, revision, job and original target. Sealed fields are read-only; safe callers cannot swap a different job's signed result into this job. The local token is process metadata, not a signature/proof/hash or remote receipt. Ciphertext is shared by Arc when the exact public/local products coincide. DHT accepts only `PublicPublication`; `LocalCache` has no conversion to it. `Sealed::local()` is None for PublicOnly, and the Core checks that output selection matches its configured cache mode. Empty/deletion updates supersede obsolete pending work and do not invent DHT erase.
 
 `worker::Pool` owns finite threads and bounded input/result channels. Each original task derives its official storage query, durably reserves its expiration assignment, checks its unchanged cancellation/hard target, then seals. A late or canceled result cannot renew the target. Native owners stop before worker joins. No secret-bearing thread is detached. Kernel filesystem calls and cryptographic primitives cannot be forcibly interrupted by this owner; shutdown retains and joins their original ownership. Secrets/plaintext have zeroizing storage and redacted Debug output.
 
 ## Durable nonce configuration
 
-`nonce::Config` explicitly selects one absolute ledger directory and finite lifetime key bound. The foreground reads `[zonemaster-rust] NONCE_DIRECTORY`, defaulting through the ordinary configuration expansion to `${GNUNET_DATA_HOME}/gns-publication-rust-v1`, and `MAX_NONCE_KEYS` (default 65536). This is a separate private local `GnsPublication` snapshot namespace. It stores only sorted official 64-byte storage queries and their 8-byte expiration highwaters. Checked `12 + maximum_keys * 72` bounds are passed to snapshot loading before body allocation and cannot exceed 64 MiB. Entries are never garbage-collected when a label is deleted or inventory changes.
+`[zonemaster-rust] NONCE_DIRECTORY` selects an absolute ledger path whose parent
+must already exist and be durable. The default ledger is
+`${GNUNET_DATA_HOME}/gns-publication-rust-v1`. Its root is `GNUNET_HOME` if it
+contains the data home, or the data home itself. The worker creates missing
+directories and synchronizes their entries under the service identity. It can
+also create the root if its parent is an existing namespace the service
+controls; otherwise that root must already be provisioned and durable. On
+Windows, the directory barriers require local NTFS and flush access.
+
+The private `GnsPublication` snapshot stores only official storage queries and their expiration highwaters. `MAX_NONCE_KEYS` (default 65536) bounds the image before body allocation, and entries remain after label deletion. The host's `nonce::Config::new` and `nonce::Config::new_under` select the same direct and managed modes for embedding callers.
 
 Every reservation opens the selected qualified snapshot under its exclusive writer lease, loads the current canonical image and commits the replacement through file synchronization, atomic publication, directory synchronization and readback. Same-process workers also serialize allocation without caching a body or unused counter ranges. Cooperating processes must select the same retained directory. Original writer-lock contention and the qualified backend's incomplete-initialization state retry within the same cancellation/hard bounds and retain their native cause. A fresh initializer holds its writer lease before atomically publishing the complete marker; another process cannot seize an empty canonical namespace from it. Missing history uses the record-derived minimum directly; an existing zero highwater still requires the next value. Identical complete serialized RDATA can share one common value meeting both minima; different public/local RDATA consumes the public value first and a strictly greater complete local value second. The local value also meets its own minimum. This ensures that NAMECACHE's greatest-expiration selection retains the paired full version rather than its public-only projection. A distinct pair whose public minimum is `u64::MAX` cannot allocate that later local value and returns Overflow before sealing. Equal RDATA can still share one value. PublicOnly reserves exactly one public value, including a final public `u64::MAX` when permitted by retained history; it has no unused local allocation. A previously consumed MAX still fails the next request. No record expiration is extended: authenticated record filtering still removes individually expired records. Exhausted `u64` space or history capacity refuses sealing.
 
-The first tracked seal initializes a newly created namespace together with its first reservation. Once that local transaction is admitted, normal cancellation cannot split marker creation from the first canonical commit: the transaction finishes, then late work drops its assignment without sealing. Consumed values are never reclaimed. An existing marked namespace with a missing canonical image, corrupt format/checksum, lost inode fence or uncertain persistence refuses further sealing; there is no silent reset or legacy state migration. The original native error survives late/stale result disposal and a closed completion channel. Stop closes the bounded output without dropping queued facts, then drains them after joins; each failed sender retains at most one terminal failure in its fixed worker slot and exits immediately. `Event::NonceReserved` and the terminal report expose local transaction metadata independently of ciphertext or remote publication.
+The first reservation completes namespace initialization before any seal. Once
+admitted, it completes the local write even if its caller cancels; late work
+drops the assignment and does not seal. A live publisher binds subsequent
+reservations to the original directory, marker and lock, and refuses an older
+generation or a different image at the last verified generation. Later
+verified generations from cooperating publishers advance this check even when
+the current request is refused for capacity. A missing canonical image, bad
+checksum, lost file identity, unavailable barrier or uncertain commit fences
+further reservations. `Event::NonceReserved` and the terminal report expose
+confirmed local transactions independently of ciphertext or remote publication.
 
-The ledger protects history from the first seal tracked in this namespace. Preserve it with the zone authority and retain the same directory for every publisher. Copying an already used zone key to another host or unrelated ledger, deleting/rolling back the entire namespace, or losing unknown prior history cannot be made safe by assuming a fresh counter. This local mechanism does not claim to prove such external history.
+Preserve the ledger with the zone authority and keep every cooperating
+publisher on the same directory. A live publisher cannot prove the ancestry
+of an unseen higher generation or detect a rollback that predates its start.
+Copying an already used zone key to another host or unrelated ledger does not
+recover prior history.
 
-NAMECACHE submission uses the admitted client and complete signed ciphertext (legal wire block ceiling 65519; a maximum EDKEY GNS block is 64640). Only the original CACHE result code 1 marks that local lane successful; original raw failure/loss facts are retained separately. A saturated or failed DHT producer does not prevent local cache submission. When the checked full set contains live PRIVATE records, its RDATA differs from the public projection and NAMECACHE is enabled, the paired public DHT operation waits for the successful original CACHE reply (code 1). Queuing or writing the cache frame does not release that dependency; failure, loss or deadline retires the paired public lane within the original job bounds. Thus a routine newer publication cannot replace an installed private version with a public-only projection while its matching full cache operation is still pending. Sets without private records and identical shared RDATA retain parallel lanes. Explicitly disabling NAMECACHE preserves public operation but provides no private local-resolution guarantee. In this mode the worker actually seals only the public projection, so an unused distinct local product no longer causes a public-MAX refusal. This dependency covers the configured NAMECACHE instance. A different publisher using another cache or unknown key history can issue a newer remote block without updating this instance; a public record block carries no private records to reconstruct. Explicit cache deletion or volatile cache restart also supplies no persistence guarantee. No NAMESTORE reply or publication protocol is changed. Cancelled partial native frames remain owned until the original suffix drains or its original MQ actually closes. That cache result proves neither remote storage nor a durable cache write and authorizes no replay or withdrawal.
+NAMECACHE receives the complete signed ciphertext. If the public DHT projection
+omits live private records, a successful CACHE reply triggers a LOOKUP on the same
+connection using the original job deadline. CACHE can return success while
+retaining a different block with a later expiration. The public PUT therefore
+waits until the authenticated LOOKUP returns exactly the ciphertext this job
+sealed. A miss, mismatch, connection loss or timeout prevents that PUT.
+Readback observes one cache at the time of the reply; it does not establish
+durability or prevent later changes by another writer.
+
+Sets without a separate private projection retain parallel lanes. A blocked DHT
+producer does not stop the local cache write. Disabling NAMECACHE limits the job
+to the public projection. Cancellation retains any partial frame until its suffix
+drains or the original connection closes.
 
 Every poll checks/registers all original native/child bounds before any enclosing canonical-clock wait, statistics admission or IO. Logical adjustment never remints absolute or native targets, revives retired state or renews an old lease. Real NAMESTORE/NAMECACHE `poll_native_guard` APIs settle original deadline/admission outcomes; guards are not assumed to return loss only. The cache first partial-input bound is independently retained and physically retires its MQ on expiry. Queue/capacity refusal uses registered finite backoff, not a busy loop.
 

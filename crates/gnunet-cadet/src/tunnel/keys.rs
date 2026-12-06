@@ -1,6 +1,6 @@
 //! Exact pinned CADET 3-DH and symmetric key schedule; internal erased owners.
 use super::{Identity, Role};
-use gnunet_crypto::{HmacSha512, hkdf_gnunet};
+use gnunet_hash::{HmacSha512, hkdf_gnunet};
 use gnunet_session_crypto::exchange::{EcdhePublic, EcdheSecret};
 use gnunet_types::Error;
 use zeroize::Zeroizing;

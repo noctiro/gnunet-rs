@@ -361,10 +361,6 @@ pub(crate) fn matches(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "Tests unwrap only fixed valid fixtures and assert malformed cases explicitly"
-)]
 mod tests {
     use super::*;
     struct English;
@@ -390,23 +386,34 @@ mod tests {
             }))
         }
     }
-    fn parse(pattern: &str, input: &str, maximum: u16) -> Option<Fields> {
+    fn match_picture(
+        pattern: &str,
+        input: &str,
+        initial: Parsed,
+    ) -> io::Result<Option<(Parsed, usize)>> {
         let pattern: Vec<_> = pattern.encode_utf16().collect();
         let input: Vec<_> = input.encode_utf16().collect();
-        let (parsed, length) = matches(
-            &pattern,
-            &input,
-            Parsed::default(),
-            &English,
-            &mut Budget::new(),
-        )
-        .unwrap()?;
-        (length == input.len())
-            .then(|| parsed.fields(maximum).ok())
-            .flatten()
+        matches(&pattern, &input, initial, &English, &mut Budget::new())
+    }
+
+    fn complete_picture(pattern: &str, input: &str, initial: Parsed) -> io::Result<Parsed> {
+        let (parsed, used) = match_picture(pattern, input, initial)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{pattern:?} did not match {input:?}"),
+            )
+        })?;
+        assert_eq!(used, input.encode_utf16().count(), "{pattern:?}, {input:?}");
+        Ok(parsed)
+    }
+
+    fn parse(pattern: &str, input: &str, maximum: u16) -> io::Result<Option<Fields>> {
+        Ok(match_picture(pattern, input, Parsed::default())?
+            .filter(|&(_, used)| used == input.encode_utf16().count())
+            .and_then(|(parsed, _)| parsed.fields(maximum).ok()))
     }
     #[test]
-    fn localized_pictures_and_native_year_window() {
+    fn localized_pictures_and_native_year_window() -> io::Result<()> {
         let expected = Fields::new(
             Date {
                 year: 2024,
@@ -418,50 +425,44 @@ mod tests {
                 minute: 34,
                 second: 56,
             },
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             parse(
                 "dddd, d MMMM yyyy h:mm:ss tt",
                 "Friday, 1 March 2024 12:34:56 PM",
                 2049
-            )
-            .unwrap()
-            .utc_seconds(),
-            expected.utc_seconds()
+            )?,
+            Some(expected)
         );
         assert_eq!(
-            parse("yyyy-MM-dd h:mm:ss tt", "2024-03-01 12:34:56 PM", 2049)
-                .unwrap()
-                .utc_seconds(),
-            expected.utc_seconds()
+            parse("yyyy-MM-dd h:mm:ss tt", "2024-03-01 12:34:56 PM", 2049)?,
+            Some(expected)
         );
         assert_eq!(
-            parse("dd/MM/yy", "01/03/49", 2049).unwrap().date().year,
-            2049
+            parse("dd/MM/yy", "01/03/49", 2049)?.map(|fields| fields.date().year),
+            Some(2049)
         );
         assert_eq!(
-            parse("dd/MM/yy", "01/03/50", 2049).unwrap().date().year,
-            1950
+            parse("dd/MM/yy", "01/03/50", 2049)?.map(|fields| fields.date().year),
+            Some(1950)
         );
         assert_eq!(
             parse(
                 "yyyy年M月d日 'o''clock' h:mm t",
                 "2024年3月1日 o'clock 12:00 A",
                 2049
-            )
-            .unwrap()
-            .time()
-            .hour,
-            0
+            )?
+            .map(|fields| fields.time().hour),
+            Some(0)
         );
+        Ok(())
     }
     #[test]
-    fn complete_valid_fields_and_finite_work() {
+    fn complete_valid_fields_and_finite_work() -> io::Result<()> {
         for input in ["31/02/24", "01/03/24 extra", "01/03/24\0", "00/03/24"] {
-            assert!(parse("dd/MM/yy", input, 2049).is_none(), "{input:?}");
+            assert!(parse("dd/MM/yy", input, 2049)?.is_none(), "{input:?}");
         }
-        assert!(parse("dd/MM/yyyy h:mm tt", "01/03/2024 13:00 AM", 2049).is_none());
+        assert!(parse("dd/MM/yyyy h:mm tt", "01/03/2024 13:00 AM", 2049)?.is_none());
         let mut budget = Budget(0);
         assert!(
             matches(
@@ -473,104 +474,53 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
     }
     #[test]
-    fn native_calendar_parts_preserve_era_and_non_gregorian_months() {
-        let picture: Vec<_> = "g y/M/d".encode_utf16().collect();
-        let input: Vec<_> = "Reiwa 元/5/1".encode_utf16().collect();
-        let (parsed, used) = matches(
-            &picture,
-            &input,
-            Parsed::default(),
-            &English,
-            &mut Budget::new(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(used, input.len());
-        let parts = parsed.components(99).unwrap();
+    fn native_calendar_parts_preserve_era_and_non_gregorian_months() -> io::Result<()> {
+        let parts =
+            complete_picture("g y/M/d", "Reiwa 元/5/1", Parsed::default())?.components(99)?;
         assert_eq!(parts.era, Some(5));
         assert_eq!(parts.date.year, 1);
         assert!(!parts.named_month);
         for (text, expected_year, expected_month) in
             [("5784/13/30", 5784, 13), ("10542/12/31", 10542, 12)]
         {
-            let input: Vec<_> = text.encode_utf16().collect();
-            let pattern: Vec<_> = "yyyy/MM/dd".encode_utf16().collect();
-            let (parsed, used) = matches(
-                &pattern,
-                &input,
-                Parsed::default(),
-                &English,
-                &mut Budget::new(),
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(used, input.len());
-            let parts = parsed.components(2049).unwrap();
+            let parsed = complete_picture("yyyy/MM/dd", text, Parsed::default())?;
+            let parts = parsed.components(2049)?;
             assert_eq!(
                 (parts.date.year, parts.date.month),
                 (expected_year, expected_month)
             );
             assert!(parsed.fields(2049).is_err());
         }
-        let input: Vec<_> = "1 March 2024".encode_utf16().collect();
-        let pattern: Vec<_> = "d MMMM yyyy".encode_utf16().collect();
-        let (parsed, _) = matches(
-            &pattern,
-            &input,
-            Parsed::default(),
-            &English,
-            &mut Budget::new(),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(parsed.components(2049).unwrap().named_month);
-        assert!(parse("yyyy/MM/dd", "65536/01/01", 2049).is_none());
+        let parsed = complete_picture("d MMMM yyyy", "1 March 2024", Parsed::default())?;
+        assert!(parsed.components(2049)?.named_month);
+        assert!(parse("yyyy/MM/dd", "65536/01/01", 2049)?.is_none());
         assert_eq!(
-            parse("yyyyMMdd", "20240301", 2049).unwrap().date(),
-            Date {
+            parse("yyyyMMdd", "20240301", 2049)?.map(Fields::date),
+            Some(Date {
                 year: 2024,
                 month: 3,
                 day: 1
-            }
+            })
         );
-        let picture: Vec<_> = "yyyyMMdd".encode_utf16().collect();
-        let input: Vec<_> = "105421231".encode_utf16().collect();
-        let (parsed, used) = matches(
-            &picture,
-            &input,
-            Parsed::default(),
-            &English,
-            &mut Budget::new(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(used, input.len());
+        let parsed = complete_picture("yyyyMMdd", "105421231", Parsed::default())?;
         assert_eq!(
-            parsed.components(2049).unwrap().date,
+            parsed.components(2049)?.date,
             Date {
                 year: 10542,
                 month: 12,
                 day: 31
             }
         );
+        Ok(())
     }
     #[test]
-    fn hebrew_date_numbers_keep_the_native_year_and_numeric_month() {
-        let input: Vec<_> = "ט״ו/ח׳/תשפ״ד".encode_utf16().collect();
-        let picture: Vec<_> = "dd/MM/yyyy".encode_utf16().collect();
-        let (parsed, used) = matches(
-            &picture,
-            &input,
-            Parsed::hebrew(),
-            &English,
-            &mut Budget::new(),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(used, input.len());
-        let parts = parsed.components(5790).unwrap();
+    fn hebrew_date_numbers_keep_the_native_year_and_numeric_month() -> io::Result<()> {
+        let input = "ט״ו/ח׳/תשפ״ד";
+        let pattern = "dd/MM/yyyy";
+        let parts = complete_picture(pattern, input, Parsed::hebrew())?.components(5790)?;
         assert_eq!(
             parts.date,
             Date {
@@ -580,16 +530,7 @@ mod tests {
             }
         );
         assert!(!parts.named_month);
-        assert!(
-            matches(
-                &picture,
-                &input,
-                Parsed::default(),
-                &English,
-                &mut Budget::new()
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(match_picture(pattern, input, Parsed::default())?.is_none());
+        Ok(())
     }
 }

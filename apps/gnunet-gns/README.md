@@ -15,9 +15,11 @@ name before the first colon is used. Record type defaults to A; unknown type
 names warn and select ANY. `-d/--dns` validates DNS syntax and converts IDNA to
 UTF-8 before GNS routing; it does not perform a DNS fallback.
 
-A real NotGns classification exits 4. Empty GNS answers succeed. DNS validation
-and IDNA conversion retain the reference exit classifications 3 and 4. Setup,
-query, output and cleanup errors are nonzero.
+The command first checks the configured ARM endpoint using the shared CLIENT
+presence check. If the peer is unavailable it exits 5 without opening a GNS
+query. A lookup that cannot start exits 2; a timeout exits 3; a name outside
+GNS exits 4. An empty GNS answer succeeds. DNS validation and IDNA conversion
+errors exit 3 and 4 respectively.
 
 ## Deadlines and output
 
@@ -27,7 +29,8 @@ cannot renew it. Native termination, parent control and PROGRAM cancellation
 close the same query and Resolver owners without replaying exposed requests.
 
 Raw mode prints values. Normal mode also prints record types, supplemental flags,
-count and elapsed time. Values that cannot be formatted are diagnosed and skipped.
+count, elapsed time and the remaining lifetime of a nonempty set. Values that
+cannot be formatted are diagnosed and skipped.
 Records are observations from the selected service; zone authentication belongs
 to that service.
 

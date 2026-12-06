@@ -124,10 +124,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Pure generated-rule coverage must agree with the actual raw decoder's scope capability before any packet diversion"
-    )]
     fn ipv6_capture_scope_matches_the_raw_helper_reply_capability() -> Result<(), Error> {
         let rule = commands(Family::Ipv6, Action::Intercept, "42", "original", MARK).add;
         let addresses = [
@@ -145,10 +141,10 @@ mod tests {
                 segment[..2].copy_from_slice(&53000_u16.to_be_bytes());
                 segment[2..4].copy_from_slice(&53_u16.to_be_bytes());
                 let mut raw = [0; 60];
-                gnunet_vpn::packet::build(
+                gnunet_wire::ip::build(
                     packet::Address::V6(source.octets()),
                     packet::Address::V6(destination.octets()),
-                    gnunet_vpn::packet::UDP,
+                    gnunet_wire::ip::UDP,
                     &segment,
                     &mut raw,
                 )?;

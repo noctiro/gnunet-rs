@@ -29,10 +29,22 @@ pub(in crate::engine) struct NativeOrigin<'a> {
     pub(in crate::engine) source: &'a Source,
     pub(in crate::engine) expiry: Expiry,
 }
+/// Claim on one staged inbox packet. It cannot deliver or settle actor work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InboxId {
+    source: Source,
+    serial: u64,
+}
+impl InboxId {
+    /// Original local DV source that owns the staged packet.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+}
 /// Complete original DV input awaiting Actor capacity.
 pub struct InboxPacket<'a> {
     /// Current original local admission identity; not a wire RID/proof.
-    pub id: IngressId,
+    pub id: InboxId,
     /// Actual original direct queue, including its route generation.
     pub queue: &'a DirectQueue,
     /// Immutable complete official1218/1219 frame, not authenticated plaintext.
@@ -48,16 +60,45 @@ pub struct InboxRefusal<E> {
     /// Actual Actor refusal, including any caller-owned admission metadata.
     pub original: E,
     /// Same waiting envelope after queue rotation; the old claim is stale.
-    pub current: IngressId,
+    pub current: InboxId,
 }
 pub(in crate::engine) struct HeldSource {
     pub(in crate::engine) source: Source,
     pub(in crate::engine) until: u64,
     pub(in crate::engine) absolute_until: Option<AbsoluteTime>,
 }
+
+// The caller retains the communicator and peer on refusal. Move only the
+// original frame and its delivery obligations through inbox admission.
+pub(in crate::engine) struct InboxInput {
+    pub(in crate::engine) source: HeldSource,
+    pub(in crate::engine) body: ReceiveBody,
+    pub(in crate::engine) flow: Option<[u8; 8]>,
+}
+
+impl InboxInput {
+    pub(in crate::engine) fn into_held(self, owner: ClientId, peer: PeerId) -> Held {
+        Held {
+            dv: Some(self.source),
+            owner,
+            peer,
+            message: self.body,
+            token: self.flow,
+        }
+    }
+}
+
+pub(in crate::engine) const fn retry_inbox(reason: Error) -> bool {
+    matches!(
+        reason,
+        Error::WouldBlock | Error::NotReady | Error::Capacity
+    )
+}
+
 struct Inbox {
-    id: IngressId,
+    id: InboxId,
     queue: DirectQueue,
+    flow: Option<[u8; 8]>,
     body: ReceiveBody,
     until: u64,
     absolute_until: Option<AbsoluteTime>,
@@ -78,38 +119,163 @@ impl RxBook {
             self.inbox = VecDeque::new();
         }
     }
+
+    pub(super) fn len(&self) -> usize {
+        self.inbox.len()
+    }
+
+    pub(super) fn source_debts(&self, source: &Source) -> usize {
+        self.inbox
+            .iter()
+            .filter(|row| row.id.source == *source)
+            .count()
+    }
+
+    pub(super) fn flow_in_use(&self, owner: &ClientId, peer: PeerId, flow: [u8; 8]) -> bool {
+        self.inbox.iter().any(|row| {
+            row.queue.owner() == owner && row.queue.peer() == peer && row.flow == Some(flow)
+        })
+    }
 }
 impl Engine {
-    #[expect(
-        clippy::result_large_err,
-        reason = "Refusal returns the same owned frame/source/deadlines/FC without allocating a second owner"
-    )]
-    pub(in crate::engine) fn dv_stage_inbox(&mut self, held: Held) -> Result<(), Rejected<Held>> {
+    /// Offer a validated native communicator envelope directly to the Actor.
+    /// Only callback success registers the original ingress for delivery or
+    /// settlement. Refusal leaves no active ingress and queues no flow ACK.
+    ///
+    /// # Errors
+    /// Returns routing, scope, time or capacity errors before the callback.
+    /// The callback may transfer the offered frame only on acceptance.
+    pub fn dv_try_native_incoming<T, E>(
+        &mut self,
+        source: &Source,
+        owner: &ClientId,
+        mut frame: FrameInput<'_>,
+        times: Times,
+        accept: impl FnOnce(DirectQueue, Ingress, FrameInput<'_>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, Error> {
+        let (queue, flow) = self.dv_native_packet(source, owner, frame.bytes(), times)?;
+        frame.skip_prefix(communicator::INCOMING_PREFIX_LEN)?;
+        slots::reserve_vec(&mut self.dv_bridge.ingresses, self.limits.messages)?;
+        let serial = self.dv_bridge.next()?;
+        self.time_at(times)?;
+        let carrier = queue.peer();
+        let origin = Ingress {
+            source: source.clone(),
+            serial,
+        };
+        let result = accept(queue, origin, frame);
+        if result.is_ok() {
+            self.dv_bridge.ingresses.push(IngressRow {
+                source: source.clone(),
+                serial,
+                owner: owner.clone(),
+                carrier,
+                flow,
+                state: IngressState::Active(Dispatch::Packet),
+            });
+        }
+        Ok(result)
+    }
+
+    /// Settle permanent refusal of the original native communicator envelope.
+    /// A flow ACK output refusal leaves the native caller's frame unconsumed.
+    pub fn dv_drop_native_incoming(
+        &mut self,
+        source: &Source,
+        owner: &ClientId,
+        frame: &[u8],
+        times: Times,
+    ) -> Result<IngressEnd, Error> {
+        let (queue, flow) = self.dv_native_packet(source, owner, frame, times)?;
+        self.time_at(times)?;
+        self.dv_settle_flow(owner.clone(), queue.peer(), flow)
+    }
+
+    fn dv_native_packet(
+        &self,
+        source: &Source,
+        owner: &ClientId,
+        frame: &[u8],
+        times: Times,
+    ) -> Result<(DirectQueue, Option<[u8; 8]>), Error> {
+        self.dv_check_source(source)?;
+        self.validate_times(times)?;
+        let c = self.client(owner)?;
+        if self.clients[c].role != Role::Communicator {
+            return Err(Error::PermissionDenied);
+        }
+        let communicator::Request::Incoming {
+            flow_control,
+            flow_id,
+            peer,
+            message,
+            ..
+        } = communicator::Request::decode(frame)?
+        else {
+            return Err(Error::Unsupported);
+        };
+        if !matches!(
+            Frame::decode(message)?.header().message_type().value(),
+            dv::LEARN_TYPE | dv::BOX_TYPE
+        ) {
+            return Err(Error::Unsupported);
+        }
+        if self.dv_bridge.ingress_slots_used() >= self.limits.messages {
+            return Err(Error::Capacity);
+        }
+        if flow_control && self.dv_flow_in_use(owner, peer, flow_id) {
+            return Err(Error::Conflict);
+        }
+        let route = self
+            .routes
+            .for_peer(peer)
+            .find(|r| r.owner == *owner && r.valid_until() > times.monotonic().0)
+            .ok_or(Error::NotReady)?;
+        Ok((
+            DirectQueue::from_route(route),
+            flow_control.then_some(flow_id),
+        ))
+    }
+
+    pub(in crate::engine) fn dv_settle_flow(
+        &mut self,
+        owner: ClientId,
+        carrier: PeerId,
+        flow: Option<[u8; 8]>,
+    ) -> Result<IngressEnd, Error> {
+        if self.client(&owner).is_err() {
+            return Ok(IngressEnd::OriginalSourceGone);
+        }
+        if let Some(flow) = flow {
+            self.ack(owner, carrier, flow)?;
+            return Ok(IngressEnd::AckQueued);
+        }
+        Ok(IngressEnd::NoAck)
+    }
+
+    pub(in crate::engine) fn dv_stage_inbox(
+        &mut self,
+        owner: &ClientId,
+        peer: PeerId,
+        input: InboxInput,
+    ) -> Result<(), Rejected<InboxInput>> {
         let checked = (|| {
-            let d = held.dv.as_ref().ok_or(Error::Malformed)?;
-            self.dv_check_source(&d.source)?;
-            if self.last_monotonic >= d.until {
+            self.dv_check_source(&input.source.source)?;
+            if self.last_monotonic >= input.source.until {
                 return Err(Error::Deadline);
             }
-            if self.dv_bridge.ingresses.len() == self.limits.messages
-                || self.dv_bridge.rx.inbox.len() == self.limits.messages
-            {
+            if self.dv_bridge.ingress_slots_used() >= self.limits.messages {
                 return Err(Error::WouldBlock);
             }
-            if self
-                .buffered_bytes()
-                .checked_add(held.message.len())
-                .is_none_or(|n| n > self.limits.bytes)
-            {
+            if input.body.charge() > self.receive_room() {
                 return Err(Error::WouldBlock);
             }
             let route = self
                 .routes
-                .for_peer(held.peer)
-                .find(|r| r.owner == held.owner && r.valid_until() > self.last_monotonic)
+                .for_peer(peer)
+                .find(|r| r.owner == *owner && r.valid_until() > self.last_monotonic)
                 .ok_or(Error::NotReady)?;
             let queue = DirectQueue::from_route(route);
-            slots::reserve_vec(&mut self.dv_bridge.ingresses, self.limits.messages)?;
             slots::reserve_deque(&mut self.dv_bridge.rx.inbox, self.limits.messages)?;
             let serial = self.dv_bridge.next()?;
             Ok((queue, serial))
@@ -119,55 +285,22 @@ impl Engine {
             Err(reason) => {
                 return Err(Rejected {
                     reason,
-                    value: held,
+                    value: input,
                 });
             }
         };
-        let Held {
-            owner,
-            peer,
-            message,
-            token,
-            dv,
-        } = held;
-        let HeldSource {
-            source,
-            until,
-            absolute_until,
-        } = match dv {
-            Some(d) => d,
-            None => {
-                return Err(Rejected {
-                    reason: Error::Malformed,
-                    value: Held {
-                        owner,
-                        peer,
-                        message,
-                        token,
-                        dv: None,
-                    },
-                });
-            }
-        };
-        let id = IngressId {
-            source: source.clone(),
-            serial,
-        };
-        self.dv_bridge.ingresses.push(IngressRow {
-            source,
-            serial,
-            owner,
-            carrier: peer,
-            flow: token,
-            state: IngressState::Prepared,
-        });
-        self.buffered_other += message.len();
+        let InboxInput { source, body, flow } = input;
+        self.buffered_other += body.charge();
         self.dv_bridge.rx.inbox.push_back(Inbox {
-            id,
+            id: InboxId {
+                source: source.source,
+                serial,
+            },
             queue,
-            body: message,
-            until,
-            absolute_until,
+            flow,
+            body,
+            until: source.until,
+            absolute_until: source.absolute_until,
         });
         Ok(())
     }
@@ -191,7 +324,7 @@ impl Engine {
     /// callback that transfers the body and then refuses violates the contract.
     pub fn dv_try_inbox<T, E>(
         &mut self,
-        id: &IngressId,
+        id: &InboxId,
         accept: impl FnOnce(&DirectQueue, Ingress, FrameInput<'_>) -> Result<T, E>,
     ) -> Result<Result<T, InboxRefusal<E>>, Error> {
         self.dv_check_source(id.source())?;
@@ -202,17 +335,15 @@ impl Engine {
             .iter()
             .position(|r| r.id == *id)
             .ok_or(Error::Stale)?;
-        let row = self.dv_ingress_id(id)?;
-        if !self.dv_bridge.ingresses[row].is_prepared() {
-            return Err(Error::Conflict);
-        }
+        slots::reserve_vec(&mut self.dv_bridge.ingresses, self.limits.messages)?;
         let replacement = self
             .dv_bridge
             .serial
             .checked_add(1)
             .ok_or(Error::Overflow)?;
         let inbox = &mut self.dv_bridge.rx.inbox[index];
-        let length = inbox.body.len();
+        let length = inbox.body.wire_len();
+        let charge = inbox.body.charge();
         let origin = Ingress {
             source: id.source.clone(),
             serial: id.serial,
@@ -220,22 +351,27 @@ impl Engine {
         let result = accept(&inbox.queue, origin, inbox.body.input()?);
         match result {
             Ok(admitted) => {
-                self.dv_bridge.ingresses[row].state = IngressState::Active(Dispatch::Packet);
-                self.buffered_other -= length;
+                self.dv_bridge.ingresses.push(IngressRow {
+                    source: id.source.clone(),
+                    serial: id.serial,
+                    owner: inbox.queue.owner().clone(),
+                    carrier: inbox.queue.peer(),
+                    flow: inbox.flow,
+                    state: IngressState::Active(Dispatch::Packet),
+                });
+                self.buffered_other -= charge;
                 drop(self.dv_bridge.rx.inbox.remove(index));
                 Ok(Ok(admitted))
             }
-            Err(_) if inbox.body.len() != length => {
+            Err(_) if inbox.body.wire_len() != length => {
                 // Never retry a consumed input under a fresh claim.
-                self.buffered_other -= length;
+                self.buffered_other -= charge;
                 drop(self.dv_bridge.rx.inbox.remove(index));
-                self.dv_bridge.ingresses.swap_remove(row);
                 Err(Error::Conflict)
             }
             Err(original) => {
                 let mut inbox = self.dv_bridge.rx.inbox.remove(index).ok_or(Error::Stale)?;
                 self.dv_bridge.serial = replacement;
-                self.dv_bridge.ingresses[row].serial = replacement;
                 inbox.id.serial = replacement;
                 let current = inbox.id.clone();
                 self.dv_bridge.rx.inbox.push_back(inbox);
@@ -251,13 +387,7 @@ impl Engine {
             .inbox
             .iter()
             .find(|r| r.id.source == *source)
-            .and_then(|r| {
-                self.dv_bridge
-                    .ingresses
-                    .iter()
-                    .find(|i| i.source == r.id.source && i.serial == r.id.serial)
-                    .map(|i| i.owner.clone())
-            })
+            .map(|r| r.queue.owner().clone())
             .or_else(|| {
                 self.held
                     .iter()
@@ -280,33 +410,29 @@ impl Engine {
         else {
             return Ok(false);
         };
-        let id = self.dv_bridge.rx.inbox[i].id.clone();
-        let row = self.dv_ingress_id(&id)?;
-        if !self.dv_bridge.ingresses[row].is_prepared()
-            || self.client(&self.dv_bridge.ingresses[row].owner).is_ok()
+        if self
+            .client(self.dv_bridge.rx.inbox[i].queue.owner())
+            .is_ok()
         {
             return Err(Error::NotReady);
         }
-        self.dv_finish_incoming(Ingress {
-            source: id.source,
-            serial: id.serial,
-        })
-        .map_err(|r| r.reason)?;
-        let r = self.dv_bridge.rx.inbox.remove(i).ok_or(Error::Stale)?;
-        self.buffered_other -= r.body.len();
+        self.dv_drop_inbox_at(i)?;
         Ok(true)
     }
-    /// First original unadmitted source deadline, in the same Engine epoch.
-    pub fn dv_inbox_deadline(&self) -> Option<MonoInstant> {
+    /// First original unadmitted deadline of this source, in the Engine epoch.
+    pub fn dv_inbox_deadline(&self, source: &Source) -> Option<MonoInstant> {
         self.dv_bridge
             .rx
             .inbox
             .iter()
+            .filter(|r| &r.id.source == source)
             .map(|r| r.until)
             .chain(
                 self.held
                     .iter()
-                    .filter_map(|h| h.dv.as_ref().map(|d| d.until)),
+                    .filter_map(|h| h.dv.as_ref())
+                    .filter(|d| &d.source == source)
+                    .map(|d| d.until),
             )
             .min()
             .map(MonoInstant)
@@ -315,7 +441,7 @@ impl Engine {
 impl Engine {
     /// Drop one complete never-admitted original envelope after permanent remote
     /// refusal or local expiry; reserve actual FC output before freeing its body.
-    pub fn dv_drop_inbox(&mut self, id: &IngressId) -> Result<IngressEnd, Error> {
+    pub fn dv_drop_inbox(&mut self, id: &InboxId) -> Result<IngressEnd, Error> {
         let i = self
             .dv_bridge
             .rx
@@ -323,18 +449,14 @@ impl Engine {
             .iter()
             .position(|r| r.id == *id)
             .ok_or(Error::Stale)?;
-        let row = self.dv_ingress_id(id)?;
-        if !self.dv_bridge.ingresses[row].is_prepared() {
-            return Err(Error::Conflict);
-        }
-        let result = self
-            .dv_finish_incoming(Ingress {
-                source: id.source.clone(),
-                serial: id.serial,
-            })
-            .map_err(|r| r.reason)?;
+        self.dv_drop_inbox_at(i)
+    }
+
+    fn dv_drop_inbox_at(&mut self, i: usize) -> Result<IngressEnd, Error> {
+        let row = self.dv_bridge.rx.inbox.get(i).ok_or(Error::Stale)?;
+        let result = self.dv_settle_flow(row.queue.owner().clone(), row.queue.peer(), row.flow)?;
         let r = self.dv_bridge.rx.inbox.remove(i).ok_or(Error::Stale)?;
-        self.buffered_other -= r.body.len();
+        self.buffered_other -= r.body.charge();
         Ok(result)
     }
     /// Retiring-source complete envelopes that never reached an inbox slot.
@@ -351,7 +473,7 @@ impl Engine {
             };
             if h.dv.as_ref().is_some_and(|d| d.source == *source) && self.client(&h.owner).is_err()
             {
-                self.buffered_other -= h.message.len();
+                self.buffered_other -= h.message.charge();
                 changed = true;
             } else {
                 self.held.push_back(h);
@@ -367,34 +489,30 @@ impl Engine {
         &mut self,
         source: &Source,
         through: MonoInstant,
-    ) -> Result<bool, Error> {
-        if let Some(id) = self
+    ) -> Result<Option<IngressEnd>, Error> {
+        self.dv_check_source(source)?;
+        if let Some(index) = self
             .dv_bridge
             .rx
             .inbox
             .iter()
-            .find(|r| r.id.source == *source && r.until <= through.0)
-            .map(|r| r.id.clone())
+            .position(|r| r.id.source == *source && r.until <= through.0)
         {
-            self.dv_drop_inbox(&id)?;
+            let end = self.dv_drop_inbox_at(index)?;
             self.dropped = self.dropped.saturating_add(1);
-            return Ok(true);
+            return Ok(Some(end));
         }
         let Some(i) = self.held.iter().position(|h| {
             h.dv.as_ref()
                 .is_some_and(|d| d.source == *source && d.until <= through.0)
         }) else {
-            return Ok(false);
+            return Ok(None);
         };
         let h = &self.held[i];
-        if let Some(token) = h.token
-            && self.client(&h.owner).is_ok()
-        {
-            self.ack(h.owner.clone(), h.peer, token)?;
-        }
+        let end = self.dv_settle_flow(h.owner.clone(), h.peer, h.token)?;
         let h = self.held.remove(i).ok_or(Error::Stale)?;
-        self.buffered_other -= h.message.len();
+        self.buffered_other -= h.message.charge();
         self.dropped = self.dropped.saturating_add(1);
-        Ok(true)
+        Ok(Some(end))
     }
 }

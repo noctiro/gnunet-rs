@@ -1,4 +1,4 @@
-use core::{fmt, ptr};
+use core::{fmt, num::NonZeroU64, ptr};
 
 /// Caller-owned, allocation-free identity for one PILS client lifetime.
 ///
@@ -59,14 +59,14 @@ impl fmt::Debug for Brand<'_> {
 /// One logical operation, scoped to its original client. Its value is diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OperationId<'a> {
-    pub(super) serial: u64,
+    pub(super) serial: NonZeroU64,
     pub(super) brand: Brand<'a>,
 }
 impl OperationId<'_> {
     /// Local diagnostic number; it is not necessarily an on-wire request number.
     #[must_use]
     pub const fn value(self) -> u64 {
-        self.serial
+        self.serial.get()
     }
 }
 /// One original physical MQ lifetime. It is never encoded on the official wire.

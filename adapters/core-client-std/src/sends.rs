@@ -1,10 +1,13 @@
 //! Original payload owners indexed by the pure CORE send slot.
 
-use super::{Message, Peer, ProtocolError, SendCompletion, SendId, SendOperation, SendSlot};
+use super::{
+    Message, PayloadState, Peer, ProtocolError, SendCompletion, SendId, SendOperation, SendSlot,
+};
 use gnunet_types::{
     Rejected,
     slot_heap::{Cell, Heap},
 };
+use gnunet_wire::official::core::SEND_PREFIX;
 use std::mem;
 
 #[derive(Clone, Copy)]
@@ -16,17 +19,17 @@ enum Payload {
 
 pub(super) struct Pending<'a> {
     pub(super) operation: SendOperation<'a, Message>,
-    pub(super) peer: Peer<'a>,
+    peer: Peer<'a>,
     payload: Payload,
 }
 
-impl Pending<'_> {
+impl<'a> Pending<'a> {
     fn granted(&self) -> bool {
         matches!(self.payload, Payload::Granted)
     }
 
-    pub(super) fn size(&self) -> usize {
-        self.operation.source().as_ref().len()
+    pub(super) fn frame_bytes(&self) -> usize {
+        SEND_PREFIX + self.operation.source().as_ref().len()
     }
 
     pub(super) fn prepared(&self) -> bool {
@@ -40,21 +43,28 @@ impl Pending<'_> {
         }
     }
 
-    pub(super) fn write(&mut self, count: usize) -> Result<usize, ProtocolError> {
+    fn state(&self) -> PayloadState<'a> {
+        PayloadState::record(
+            self.peer,
+            self.operation.id(),
+            self.written(),
+            self.frame_bytes(),
+        )
+    }
+
+    fn write(&mut self, count: usize) -> Result<PayloadState<'a>, ProtocolError> {
         let Payload::Queued { written } = &mut self.payload else {
             return Err(ProtocolError::NotReady);
         };
         let count = u16::try_from(count).map_err(|_| ProtocolError::Overflow)?;
         *written = written.checked_add(count).ok_or(ProtocolError::Overflow)?;
-        Ok(usize::from(*written))
+        Ok(self.state())
     }
 }
 
 /// Metadata of the original row before its source leaves the owner.
 pub(super) struct Resolved<'a> {
-    pub(super) peer: Peer<'a>,
-    pub(super) send: SendId<'a>,
-    pub(super) written: usize,
+    pub(super) payload: PayloadState<'a>,
     pub(super) prepared: bool,
     pub(super) completion: SendCompletion<Message>,
 }
@@ -74,6 +84,7 @@ struct Slot<'a> {
 
 pub(super) struct Sends<'a> {
     rows: Vec<Slot<'a>>,
+    limit: usize,
     // Loss reports every original in admission order, including reused slots.
     first: Option<SendSlot>,
     last: Option<SendSlot>,
@@ -85,19 +96,35 @@ pub(super) struct Sends<'a> {
 }
 
 impl<'a> Sends<'a> {
-    pub(super) fn new(capacity: usize) -> Result<Self, ProtocolError> {
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(capacity)
-            .map_err(|_| ProtocolError::Capacity)?;
-        Ok(Self {
-            rows,
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            limit,
             first: None,
             last: None,
             len: 0,
             bytes: 0,
             ready: Heap::default(),
             terminal: None,
-        })
+        }
+    }
+
+    pub(super) fn reserve(&mut self, slot: SendSlot) -> Result<(), ProtocolError> {
+        let needed = slot.index() + 1;
+        if needed > self.limit {
+            return Err(ProtocolError::Capacity);
+        }
+        let capacity = self.rows.capacity();
+        if needed > capacity {
+            let target = capacity.saturating_mul(2).max(needed).min(self.limit);
+            self.rows
+                .try_reserve_exact(target - self.rows.len())
+                .map_err(|_| ProtocolError::Capacity)?;
+        }
+        if needed > self.rows.len() {
+            self.rows.resize_with(needed, Slot::default);
+        }
+        Ok(())
     }
 
     pub(super) const fn len(&self) -> usize {
@@ -112,14 +139,10 @@ impl<'a> Sends<'a> {
         self.bytes
     }
 
-    // The pure owner can only allocate slots within the prefix reserved here.
+    // Admission preflights this exact coordinate before the pure owner commits.
     pub(super) fn push(&mut self, operation: SendOperation<'a, Message>, peer: Peer<'a>) {
         let row = operation.id().slot();
         let index = row.index();
-        debug_assert!(index < self.rows.capacity());
-        if index >= self.rows.len() {
-            self.rows.resize_with(index + 1, Slot::default);
-        }
         let slot = &mut self.rows[index];
         debug_assert!(slot.pending.is_none());
         self.bytes += operation.source().retained_bytes();
@@ -155,11 +178,19 @@ impl<'a> Sends<'a> {
             .ok_or(ProtocolError::Stale)
     }
 
-    pub(super) fn get_mut(&mut self, row: SendSlot) -> Result<&mut Pending<'a>, ProtocolError> {
+    fn get_mut(&mut self, row: SendSlot) -> Result<&mut Pending<'a>, ProtocolError> {
         self.rows
             .get_mut(row.index())
             .and_then(|slot| slot.pending.as_mut())
             .ok_or(ProtocolError::Stale)
+    }
+
+    pub(super) fn write(
+        &mut self,
+        row: SendSlot,
+        count: usize,
+    ) -> Result<PayloadState<'a>, ProtocolError> {
+        self.get_mut(row)?.write(count)
     }
 
     fn update_ready(&mut self, row: SendSlot) {
@@ -236,10 +267,9 @@ impl<'a> Sends<'a> {
             .get_mut(row.index())
             .and_then(|slot| slot.pending.take())
             .ok_or(ProtocolError::Stale)?;
-        let send = pending.operation.id();
         let charge = pending.operation.source().retained_bytes();
         let prepared = pending.prepared();
-        let written = pending.written();
+        let payload = pending.state();
         let granted = pending.granted();
         let completion = match finish(pending.operation) {
             Ok(completion) => completion,
@@ -259,9 +289,7 @@ impl<'a> Sends<'a> {
             self.terminal = None;
         }
         Ok(Resolved {
-            peer: pending.peer,
-            send,
-            written,
+            payload,
             prepared,
             completion,
         })

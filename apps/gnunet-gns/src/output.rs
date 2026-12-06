@@ -1,19 +1,43 @@
 //! Bounded record projection and caller-owned native output retirement.
+mod expiration;
 mod retirement;
 use crate::{Cause, options::Settings};
-use gnunet_gns_client_host::{Answer, RecordFlags};
+use expiration::Expirations;
+use gnunet_gns_client_host::{Answer, AnswerRecords, RecordFlags};
 use gnunet_gnsrecord_text::{Codec, Limits, Profile, Workspace, type_name};
-use gnunet_program_host::{binary_io, reporting::Reporter};
+use gnunet_program_host::{binary_io, diagnostics::relative_time, reporting::Reporter};
+use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_types::{AbsoluteTime, Error};
 pub(super) use retirement::{Close, Retained, retained, settle};
 use std::{
     future::Future,
     io,
     task::{Context, Poll},
-    time::Duration,
 };
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 const CHUNK: usize = 16 * 1024;
+
+/// The same configured GNUnet clock timestamps lookup start and record receipt.
+pub(super) struct LookupTimer<'a> {
+    source: &'a dyn RuntimeClock,
+    start: AbsoluteTime,
+}
+
+impl<'a> LookupTimer<'a> {
+    pub(super) fn start(source: &'a dyn RuntimeClock) -> Result<Self, Error> {
+        Ok(Self {
+            source,
+            start: source.sample()?.now,
+        })
+    }
+
+    fn elapsed(&self) -> Result<u64, Error> {
+        let end = self.source.sample()?.now;
+        Ok(end.as_micros().saturating_sub(self.start.as_micros()))
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Projection {
     pub records: usize,
@@ -86,33 +110,54 @@ impl Output {
     pub(super) fn answer(
         &mut self,
         answer: &Answer<'_>,
-        raw: bool,
+        timer: Option<&LookupTimer<'_>>,
         reporter: &Reporter,
         observed: &mut Projection,
-        elapsed: Duration,
         native_deadline: Option<Instant>,
     ) -> Result<(), Cause> {
-        let records = answer.result()?.records();
+        let records = answer.records();
         observed.records = records.len();
-        if !raw {
-            self.append(format!("<<< {} record(s) found:\n\n", records.len()).as_bytes())?;
+        if timer.is_some() {
+            self.append(format!("\r<<< {} record(s) found:\n\n", records.len()).as_bytes())?;
         }
-        if records.is_empty() {
-            if !raw {
-                self.append(
-                    format!(
-                        "\nResolution finished after {} microseconds\n",
-                        elapsed.as_micros()
-                    )
-                    .as_bytes(),
-                )?;
+        let mut expirations = None;
+        if !records.is_empty() {
+            if let Some(timer) = timer {
+                expirations = Some(Expirations::new(timer.source.sample()?.now));
             }
-            return Ok(());
+            self.project(
+                records,
+                expirations.as_mut(),
+                reporter,
+                observed,
+                native_deadline,
+            )?;
         }
-        let mut stage = filled(262140)?;
+        if let Some(timer) = timer {
+            self.append(b"\nResolution finished after ")?;
+            self.append(&relative_time(timer.elapsed()?, true))?;
+            self.append(b"\n")?;
+            if let Some(remaining) = expirations.and_then(|set| set.remaining()) {
+                self.append(b"Record set expires in ")?;
+                self.append(&relative_time(remaining, true))?;
+                self.append(b".\n")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn project(
+        &mut self,
+        records: AnswerRecords<'_>,
+        mut expirations: Option<&mut Expirations>,
+        reporter: &Reporter,
+        observed: &mut Projection,
+        native_deadline: Option<Instant>,
+    ) -> Result<(), Cause> {
+        let limits = Limits::default();
+        let mut stage = filled(limits.output_bytes)?;
         let mut names = [0u8; 510];
         let mut work = [0u8; 1024];
-        let mut formatted = Zeroizing::new(filled(262140)?);
         let mut idna_scratch = gnunet_idna::Workspace::new();
         let idna = gnunet_idna::Backend::new(
             &mut idna_scratch,
@@ -123,15 +168,33 @@ impl Output {
             &idna,
             Workspace::new(&mut stage, &mut names, &mut work),
             Profile::NATIVE_255,
-            Limits::default(),
+            limits,
         )?;
         for (index, record) in records.iter().enumerate() {
             if native_deadline.is_some_and(|hard| Instant::now() >= hard) {
                 return Err(gnunet_types::Error::Deadline.into());
             }
             let record = record?;
-            let n = match codec.value_to_string(record.record_type, record.data, &mut formatted) {
-                Ok(n) => n,
+            if let Some(set) = expirations.as_deref_mut() {
+                set.observe(record)?;
+            }
+            match codec.with_value_text(record.record_type, record.data, |text| {
+                if expirations.is_none() {
+                    self.append(text.as_bytes())?;
+                    self.append(b"\n")
+                } else {
+                    let kind = type_name(record.record_type).unwrap_or("UNKNOWN");
+                    self.append(kind.as_bytes())?;
+                    self.append(b": `")?;
+                    self.append(text.as_bytes())?;
+                    self.append(if record.flags.contains(RecordFlags::SUPPLEMENTAL) {
+                        b"' (supplemental)\n"
+                    } else {
+                        b"' \n"
+                    })
+                }
+            }) {
+                Ok(result) => result?,
                 Err(error) => {
                     observed.malformed += 1;
                     reporter.warning(
@@ -146,34 +209,11 @@ impl Output {
                     }
                     continue;
                 }
-            };
-            if raw {
-                self.append(&formatted[..n])?;
-                self.append(b"\n")?;
-            } else {
-                let kind = type_name(record.record_type).unwrap_or("UNKNOWN");
-                self.append(kind.as_bytes())?;
-                self.append(b": `")?;
-                self.append(&formatted[..n])?;
-                self.append(if record.flags.contains(RecordFlags::SUPPLEMENTAL) {
-                    b"' (supplemental)\n"
-                } else {
-                    b"' \n"
-                })?;
             }
             observed.formatted += 1;
             if reporter.failed() {
                 return Err("selected Logger failed while projecting GNS records".into());
             }
-        }
-        if !raw {
-            self.append(
-                format!(
-                    "\nResolution finished after {} microseconds\n",
-                    elapsed.as_micros()
-                )
-                .as_bytes(),
-            )?;
         }
         Ok(())
     }

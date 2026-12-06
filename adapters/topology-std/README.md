@@ -2,11 +2,27 @@
 
 ## Interface and ownership
 
-`Runtime::new` takes external stable CORE/PILS/general-PEERSTORE/monitor-PEERSTORE instances, explicit CORE/PILS/PEERSTORE/TRANSPORT `EndpointSource`s, and finite limits. It snapshots all selectors together (one revision per shared LiveConfiguration) and requires the same RuntimeClock. It creates no socket until polled, no hidden Resolver/task/thread, and no private file/key/store owner. Pure `Engine` stays outside native protocol details. `poll`/`drive` cancellation preserves original cursors and effects; `close` stops every MQ independently of clock, preserves cleanup failure separately, consumes original close completions, and drops no source into an implicit replacement.
+`Runtime::new` takes stable client instances, explicit CORE, PILS, PEERSTORE and
+TRANSPORT endpoint sources, finite limits, and a lifetime policy. It snapshots
+all selectors together and requires them to share one clock. The runtime opens
+sockets when polled and uses the caller's existing Resolver and PEERSTORE. Pure
+`Engine` stays outside native protocol details. `poll` and `drive` retain the
+original cursors and effects if canceled; `close` retires every original queue
+and exposes independent cleanup errors without needing another clock sample.
+
+`embedded::serve` connects to the node's private local endpoints and reports the
+verified local identity once CORE, PILS, the initial PEERSTORE monitor and
+TRANSPORT are ready. The node owns its stop request and waits for cleanup.
 
 ## Protocol sources
 
-Existing native CORE, PILS and PEERSTORE clients are reused. The small private TRANSPORT owner reuses the existing official `application::Preference` encoder for exact44-byte1300/1301 frames over shared CLIENT/Framed. It retains immutable cancellation/new-suggestion frames and the original pure effect until both whole writes complete. No ACK exists. Partial failure/close reports original byte exposure and source epoch; original hints disappear only after the original MQ physically closes. Fresh policy can create a new effect on an actually new source. No private service-info field is added to CORE INIT; pinned CORE's prefix is8 bytes plus BE16 message types. Gossip subscribes to full type16 HELLO_URI and uses best-effort priority1.
+TOPOLOGY reuses the native CORE, PILS and PEERSTORE clients and the official
+TRANSPORT preference codec from `gnunet-wire`. The TRANSPORT connection
+retains immutable cancellation and suggestion frames and the original policy
+change until both whole writes complete. The protocol has no acknowledgement.
+Partial writes and retirement expose the original byte count and source epoch.
+The original suggestions leave when their IPC connection closes. Gossip
+subscribes to full HELLO_URI messages through CORE and uses best-effort priority.
 
 PILS supplies the local identity and its signature coverage. An identity change
 retires the old CORE source; mismatched identities cannot retag peer connections.
@@ -23,7 +39,12 @@ Incoming gossip invokes the public hello_add algorithm through the general nativ
 
 ## Deadlines and resource bounds
 
-All native sources have explicit periodic finite rotation and the daemon intent has one original finite lifetime (defaults: sources1h, daemon365days). Reconnection creates fresh physical epochs and explicit fresh monitor synchronization/current-policy intents; it never renews an old mutation deadline. Native guards and timers run before coherent clock waits, including revision races. Clock failure closes every original source before returning. Core cancellation and PEERSTORE drain guards are independent of clock progress. Native error/capacity causes remain typed. Temporary retained-record allocation failures back off to the runtime's finite tick rather than spinning on Capacity/WouldBlock.
+Native sources rotate at finite intervals (default one hour). Standalone
+`DAEMON_LIFETIME` defaults to 365 days; embedded TOPOLOGY follows the node's
+lifecycle. Reconnection creates fresh physical epochs and requires a fresh
+monitor synchronization. It never renews an old mutation deadline. CORE
+cancellation and PEERSTORE drain guards still work if the logical clock stalls.
+Temporary retained-record allocation failures wait for the next native tick.
 
 Defaults are 63 peer rows, 1 MiB of cached HELLOs, 64,000 bytes per HELLO,
 256 addresses, eight pending HELLOs, one PEERSTORE add operation, one TRANSPORT
@@ -32,4 +53,7 @@ Ingress, add scans and monitor verification share one bounded parser workspace.
 See the [policy engine](../../crates/gnunet-topology/README.md) for suppression
 storage. CLIENT queues and source bytes have separate budgets.
 
-Native ticks rearm after expiry even when every MQ is idle, so delayed monitor startup and source guards continue to run. Nested clock, protocol, connection and I/O errors remain available through `Error::source`. The [daemon](../../apps/gnunet-daemon-topology/) composes the shared STATISTICS producer and selected diagnostics around this runtime. See [open work](../../IMPLEMENTATION_STATUS.md) for remaining qualification.
+Native ticks rearm after expiry even when every MQ is idle, so delayed monitor
+startup and source guards continue to run. `Error::source` exposes clock,
+protocol, connection and I/O errors. The [daemon](../../apps/gnunet-daemon-topology/)
+adds the shared STATISTICS producer and diagnostic output.

@@ -1,6 +1,6 @@
 # UDP communicator host
 
-Native replay journals and datagram sockets for the GNUnet UDP communicator. The `transport` feature adds TRANSPORT IPC, multi-peer driving and discovery; `pils-client` adds provenance-bound identity selection.
+Native replay journals and datagram sockets for the GNUnet UDP communicator. The `transport` feature adds TRANSPORT IPC, multi-peer driving and discovery; `pils-identity` adds provenance-bound identity selection.
 
 ## Interfaces
 
@@ -13,9 +13,7 @@ Native replay journals and datagram sockets for the GNUnet UDP communicator. The
 
 ## Configuration and integration
 
-The [service or application guide](../../apps/gnunet-communicator-udp/README.md) owns executable configuration
-and startup. The [API reference](API.md) documents constructor inputs, limits,
-cancellation and cleanup requirements.
+[Program configuration](../../apps/gnunet-communicator-udp/README.md) · [Host API](API.md).
 
 ## API documentation
 

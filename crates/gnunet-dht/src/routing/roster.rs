@@ -2,8 +2,7 @@
 
 use super::{PeerBloom, Plan, uniform};
 use core::{mem::size_of, num::NonZeroUsize};
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
+use gnunet_types::{Entropy, Error};
 
 const WORD_BITS: usize = usize::BITS as usize;
 // 64 stack bytes for original row positions. Larger rosters still stream.
@@ -18,6 +17,11 @@ pub(crate) const fn word_len(rows: usize) -> usize {
 
 pub(crate) fn mark(words: &mut [usize], index: usize) {
     words[index / WORD_BITS] |= 1 << (index % WORD_BITS);
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) fn marked(words: &[usize], index: usize) -> bool {
+    words[index / WORD_BITS] & (1 << (index % WORD_BITS)) != 0
 }
 
 #[cfg(feature = "alloc")]

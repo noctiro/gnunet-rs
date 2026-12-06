@@ -115,25 +115,15 @@ impl<'a, 'slots> Owner<'a, 'slots> {
         now: u64,
     ) -> Result<Event, Failure> {
         match p {
-            discovery::Event::Result {
-                original,
-                query,
-                block_type,
-                block,
-            } => {
+            discovery::Event::Result(result) => {
                 let Some((current, bounds)) = self.discovery else {
                     return Ok(Event::Activity);
                 };
-                if current != original || !bounds.live(now) {
+                if current != result.original() || !bounds.live(now) {
                     return Ok(Event::Activity);
                 }
-                let bytes = block.bytes();
-                if bytes.len() != 112 {
-                    return Ok(Event::CleanupFailure(Fault::Malformed.into()));
-                }
-                let expires =
-                    u64::from_be_bytes(bytes[72..80].try_into().map_err(|_| Fault::Truncated)?);
-                let peer: [u8; 32] = bytes[80..112].try_into().map_err(|_| Fault::Truncated)?;
+                let expires = result.candidate().expires();
+                let peer = result.candidate().peer();
                 let Some(delta) = expires.checked_sub(now) else {
                     return Ok(Event::Activity);
                 };
@@ -150,10 +140,7 @@ impl<'a, 'slots> Owner<'a, 'slots> {
                 let hard = Instant::now()
                     .checked_add(lifetime)
                     .ok_or(Fault::Overflow)?;
-                if let Err(e) = self
-                    .core
-                    .advertisement(original, &query, block_type, bytes, now)
-                {
+                if let Err(e) = self.core.advertisement(&result, now) {
                     return Ok(Event::CleanupFailure(e.into()));
                 }
                 self.leases.insert(Lease {

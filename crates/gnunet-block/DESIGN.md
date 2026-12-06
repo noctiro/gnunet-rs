@@ -1,49 +1,59 @@
-# BLOCK foundation
+# BLOCK dispatch and wire contracts
 
-This workspace package targets GNUnet v0.29.1 revision `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`. It is not an owner completion report. `inventory.json` binds the exact source inputs and separates the 15 public functions, public callback/type surface, nine installed plugins (12 concrete types), inactive contrib modules, and the 17 declared block numbers. No production C FFI, OS loader, implicit time, allocator, or new wire encoding is used.
+## Plugin selection and ownership
 
-The default installed plugin set is TEST, DHT HELLO, FS (DBLOCK, IBLOCK, UBLOCK), GNS, DNS, REGEX (state and accept), REVOCATION, SETI_TEST and SETU_TEST. REVOCATION exists only if both official configuration values can be read. The configuration adapter supplies its already parsed/narrowed WORKBITS and EPOCH_DURATION snapshot; context construction does not pretend that absent values configure an active plugin. SET_TEST24/CONSENSUS25 live in `src/contrib`, outside the current plugin Meson chain; template is built but explicitly not installed. Their enum constants remain available and custom Rust plugins can own such numbers. These distinctions are profile inventory, not claims that a future feature was implemented by returning Unsupported.
+`Context` borrows an ordered slice of built-in plugins; the first plugin that
+supports the requested block type handles it. The [reference inventory](inventory.json)
+lists the nine plugins installed by the upstream Meson build. Rust also implements
+the upstream contrib types `SET_TEST` and `CONSENSUS_ELEMENT`; callers select them
+through the same registry. Registering REVOCATION requires both the configured
+work difficulty and epoch duration.
 
-## Ownership and API representation
+`CallbackContext` owns its plugin objects. A custom group can borrow its plugin,
+creation arguments and input storage; a built-in Bloom group copies imported
+bits. Merging consumes the right group even if the callback rejects the merge
+or returns an error. If the left group has no merge callback, the operation
+returns the right group to the caller.
 
-`plugins::Context` borrows a stateless builtin registry in the selected load order. `callbacks::CallbackContext<P,N>` owns a fixed array of arbitrary pure Rust plugin objects, exposes all declared callback operations, and drops the objects on context destruction. A caller enum can combine different implementations without heap allocation. `PluginFunctions::Creation` replaces plugin-specific C varargs with typed values; builtin options are `SeenSet`, `FilterBytes` and the unknown-guard fallback. Explicit finite type slices replace unbounded sentinel scans, while an encountered ANY still terminates lookup. First match wins. No callback is synthesized when a type is absent.
+## Validation and reply classification
 
-A custom plugin's Creation<'a>, optional raw input and group associated type explicitly share the retained caller/context lifetime; `GroupState` expresses optional serialization, mark-seen and merge callbacks. `MarkSeen` preserves the source void callback: the public wrapper can return YES or SYSERR, never a fabricated callback return. Rust `Drop` implements group/plugin closure destruction. The callback-family type prevents arbitrary C function-pointer casts. `group_merge` consumes the right owner even on NO or a safe Rust merge error; the source's missing-left-merge-callback exception returns the right owner in `MergeOutcome::Unsupported`. A NULL right succeeds; NULL left consumes the right. Positive/compile-fail examples verify that a live group cannot be used after its context is destroyed. An additional compiler fixture constructs and runs two groups retaining distinct caller Tags, then requires E0505 for premature Tag, context, storage or raw-owner moves. The builtin copying Context keeps its independent raw-input lifetime, verified by releasing the original serialized owner before using the restored group. Raw ABI layout, `void *`, dynamic shared-library entry symbols and plugin unload names are replaced by these explicit Rust ownership operations; they are not advertised as C ABI compatibility.
+Key extraction, block validation and reply classification are separate operations.
+An absent handler returns `SysErr` for key, query or block checks and
+`Unsupported` for replies. Key output distinguishes an untouched destination
+from an explicitly written zero hash. Reply classification generally assumes
+the caller already validated the block; DHT HELLO parses and verifies it with
+the caller's signature profile and UTC clock.
 
-| Official functions | Candidate item | Direct witnesses |
-|---|---|---|
-| context_create, context_destroy | Context::new / CallbackContext::new / Rust Drop | custom_plugin_callbacks_preserve_inputs_first_match_and_owning_drop; owning_builtin_registry_routes_all_installed_types_without_allocator_state |
-| mingle_hash | bloom::mingle_hash | normal public C M cases; unsigned32_size_wrap_early_entry_cap_and_exact_native_mingle |
-| group_create | Context / CallbackContext::create_group | normal public C G cases, all builtins, unsupported/missing plugin, sizing/raw/zero filters |
-| group_serialize, group_destroy | group_serialize, group_destroy / GroupState / Drop | normal C N/L/J/G cases; raw_prefix_length_nonce_and_serialize_failures_preserve_real_semantics |
-| group_merge | group_merge / MergeOutcome | C custom callback NO consumption and missing callback retention; normal BF merge mismatches/OR |
-| group_set_seen | group_set_seen / MarkSeen | C G pre-marked hash cases and nullable N |
-| get_key | Context / CallbackContext::get_key | C/R signed and malformed K cases, unchanged output and zero output distinguished |
-| check_query | Context / CallbackContext::check_query | all declared/unknown types with empty, NUL, embedded-NUL and unterminated xquery |
-| check_block | Context / CallbackContext::check_block | signed blocks from both C and Rust signers; corruption/size/expiry/REV config cases |
-| check_reply | Context / CallbackContext::check_reply | independent R and grouped G calls, preserving lack of repeated validation |
-| GROUP_compute_bloomfilter_size | bloom::compute_size | normal C S cases for wrapping and early cap |
-| GROUP_bf_create | BloomGroup::new | normal C B cases including imported nonce/size mismatch and NULL internal container |
-| GROUP_bf_test_and_set | BloomGroup::test_and_set / bloom::test_and_set(None) | normal C B/G and NULL N cases, rehash beyond16/32 bits |
+- GNS verifies the advertised extent; duplicate detection hashes all supplied
+  bytes, including trailing bytes. An unknown key type leaves key output
+  untouched. A signed payload exceeding the C helper's 16-bit limit returns
+  `Error::TooLarge`.
+- REGEX derives the key from the proof in the block prefix. Edge traversal
+  checks token lengths and destination indices before accessing them. A reply
+  with an out-of-range destination or mismatched query key returns `Error::Malformed`.
+- A CONSENSUS element starts with a big-endian 16-bit nested type and a marker
+  byte. A nonzero marker or zero type terminates validation. Otherwise the
+  same registry dispatches the body, retaining the query and group but dropping
+  the outer content hash. Validation allows at most 32 nested wrappers.
 
-## Bytes, work, clocks and explicit profiles
+## Duplicate groups
 
-Bloom state is exactly native-endian nonce32 followed by bit bytes, with no magic/header. Mingle hashes exactly the input64 and native nonce32. Both endiannesses are explicit; native oracle runs on this machine's little-endian profile, while pure tests check the big-endian preimage. The container draws 32-bit big-endian words from SHA512, uses modulo bytes*8 and LSB bit numbering, and hashes the previous 64 bytes after every16 words. Unsigned32 size multiplication wraps before division and the original min8/max32768/early entry cap is retained. Imported raw shorter than4 fails before modifying storage; length mismatch keeps its nonce and resets the filter. Zero-size or k0 groups retain the source NULL internal filter behavior, which differs from a NULL group. Signed-int conversion for k>INT32_MAX records this compiler's two's-complement native profile.
+The serialized Bloom filter is a four-byte native-endian nonce followed by
+the bits. A short nonce fails before modifying storage. A mismatched bit-array
+length preserves the nonce and clears the filter. Each lookup hashes the
+64-byte key and native nonce together with SHA-512. Successive big-endian
+32-bit words select bit positions modulo the filter size in bits, least
+significant bit first within each byte. After 16 words the previous digest
+is hashed again. An absent group never reports a duplicate; a group with
+zero bytes or zero rounds always does.
 
-A caller supplies `fresh_nonce`, sampled with the native random_u32(UINT32_MAX) contract when there is no imported state; nonce generation is an explicit entropy boundary, not a constant RNG or implicit filesystem operation. Imported nonce can contain any u32, including UINT32_MAX. Capacity failures are Rust resource errors and preserve output; scratch may be changed where documented. Serialization writes no prefix before capacity validation. Work and output storage stay caller-owned and no durable storage claim is involved.
+## Revocation work
 
-Clock is read at the source operation readpoints. DNS/REGEX accept reject strictly past expiry and do not turn a bad purpose/size into a clock read. Reply validation does not repeat signature/expiry checks except the DHT HELLO parser's own behavior. HELLO scratch limits and the exact metadata-only versus conditional deterministic address-signing profile are explicit; failure never tries a weaker profile. C/R UTC comparison uses stable expired/NEVER/one-day values. Exact equality, saturation and read-count boundaries are separate pure Rust source-derived witnesses; they are not passed off as injected normal C clock observations.
-
-REV uses signatures, sorted32 BE nonce values, raw BE timestamp plus serialized type+public36, and 32 Argon2id13 hashes with salt16 `GnsRevocationPow` (no NUL), t3/m1024KiB/p1/output64. The score is integer average leading-zero bits, epochs=(score-difficulty+1), lifetime saturates and adds epoch/10; transmitted TTL is informational. Timestamp NEVER is not-yet-valid. Expiration NEVER avoids an unnecessary second clock read, matching get_remaining. Both PKEY and EDKEY paths have C-built and Rust-built signed proofs; no caller validation trait substitutes for installed revocation functionality.
-
-Shared `gnunet-crypto/pow` owns the sole RustCrypto argon2 implementation (`0.6.0` in the reviewed lockfile, defaults disabled, `zeroize` enabled); BLOCK re-exports that module. It uses 1024 caller-owned 1KiB aligned blocks. Its necessary additions are blake2 0.11.0 and base64ct 1.8.3, locked with archive checksums. Public PoW is a public-work primitive, not a password API: scratch persists/reuses under the caller's ownership; no claim of whole-memory erasure is made. Temporary output is erased and final output changes only on success. No registry alloc/std/getrandom/password-hash feature is enabled. The workspace policy includes the BLOCK target and its exact dependency contract.
-
-## Defined C quirks and safe rejections
-
-GNS get_key ignores the helper status and returns YES with output untouched for an unknown key type. Its checker permits trailing bytes past the advertised size, while reply hashing includes all supplied bytes. Zero-byte EDKEY payload verification is preserved even though an independently authenticated encrypted record normally needs a tag. GNS payload >UINT16_MAX makes the normal helper abort at gnsrecord_crypto.c:431; Rust returns TooLarge. This is not support for larger blocks. The initial oversize oracle abort is preserved as a failed exploration and is excluded from normal-success paired comparisons; the upper accepted size65535 remains tested.
-
-REGEX get_key validates the fixed prefix only; token totals and destination indices are not silently strengthened in its key API. Accepting flag exactly1 with NULL/empty xquery returns early even with trailing bytes. A present CString remains distinct from NULL. Non-accepting iteration checks exact total token bytes. C's out-of-range destination pointer and short revocation-signature reads are safely rejected rather than executed as UB. C reply assertions (bad GNS shape, REGEX accept size, invalid SET marker, key mismatch) become explicit Malformed errors. Active-left/NULL-right Bloom OR is a C null dereference and becomes InvalidInput; the defined inactive-left path remains supported.
-
-## Limitations
-
-The integrated source widens FS and REV advertised-length additions before comparison. On a32-bit target, the C unsigned additions can wrap only below their already-required minimum block sizes and still reject; Rust must return the same negative result without a checked-arithmetic panic. Six maximum-header normal C/Rust cases and a separate public Rust regression cover the rejected bytes. Embedded target checks compile this path; no actual32-bit C runtime observation is implied.
+The 372-byte proof contains a timestamp, an informational TTL, 32 strictly
+increasing big-endian 64-bit nonces, a 36-byte typed public key and a 64-byte
+signature. Verification checks the nonce order and signature before requesting
+1 MiB of reusable caller-owned scratch. Each step hashes one nonce, the timestamp
+and the typed key with Argon2id and the salt `GnsRevocationPow`. The average
+leading-zero score, configured difficulty, epoch duration and UTC clock determine
+validity. Dropping the verifier releases its progress; scratch remains with the
+caller.

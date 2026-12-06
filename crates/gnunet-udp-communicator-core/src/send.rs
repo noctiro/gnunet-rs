@@ -1,6 +1,8 @@
 //! Bounded outgoing secret/sequence owner; native transmission is a separate effect.
 mod acknowledgement;
+mod layout;
 pub use acknowledgement::PreparedAck;
+pub use layout::DatagramLayout;
 
 use crate::{
     Identity, PeerId, handshake,
@@ -9,20 +11,17 @@ use crate::{
 };
 use alloc::{collections::VecDeque, vec::Vec};
 use core::num::NonZeroUsize;
-use gnunet_crypto::Entropy;
 use gnunet_session_crypto::{
     exchange::{self, EcdhePublic},
     session,
     udp::DatagramKey,
 };
-use gnunet_types::Error;
-use gnunet_wire::official::{Frame, communicator::DEFAULT_PEER_IDLE_TIMEOUT};
+use gnunet_types::{Entropy, Error};
+use gnunet_wire::official::{Frame, HEADER_LEN, communicator::DEFAULT_PEER_IDLE_TIMEOUT};
 use zeroize::Zeroizing;
 /// Explicit local storage/rotation choices, not negotiated private wire fields.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
-    /// Ordinary UDP payload size, including the48-byte prefix.
-    pub datagram_bytes: usize,
     /// Maximum concurrent outgoing masters for this peer/address owner.
     pub secrets: usize,
     /// Positive BOX-byte rotation threshold per master. Initial KX is not
@@ -40,7 +39,6 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            datagram_bytes: 1452,
             secrets: 256,
             maximum_secret_bytes: 4 * 1024 * 1024 * 1024,
             rekey_after_bytes: 28 * 1024 * 1024 * 1024 / 10,
@@ -116,6 +114,7 @@ pub enum Grant {
 pub struct Sender {
     local: PeerId,
     peer: PeerId,
+    layout: DatagramLayout,
     policy: Policy,
     secrets: VecDeque<Secret>,
     last_clock: u64,
@@ -136,7 +135,7 @@ fn pad_into(
     body: &mut [u8],
     entropy: &mut impl Entropy,
 ) -> Result<(), Error> {
-    let extra = usize::from(rekey.is_some()) * 36;
+    let extra = usize::from(rekey.is_some()) * Rekey::WIRE_BYTES;
     let needed = message.len().checked_add(extra).ok_or(Error::Overflow)?;
     let size = body.len();
     if needed > size {
@@ -149,21 +148,26 @@ fn pad_into(
     };
     body[at..needed].copy_from_slice(message);
     entropy.fill(&mut body[needed..])?;
-    if size - needed > 4 {
+    if size - needed > HEADER_LEN {
         body[needed..needed + 2].copy_from_slice(
             &u16::try_from(size - needed)
                 .map_err(|_| Error::TooLarge)?
                 .to_be_bytes(),
         );
-        body[needed + 2..needed + 4].copy_from_slice(&wire::PAD.to_be_bytes());
+        body[needed + 2..needed + HEADER_LEN].copy_from_slice(&wire::PAD.to_be_bytes());
     }
     Ok(())
 }
 impl Sender {
     /// Configure the secret table. Storage is reserved when a master is staged.
-    pub fn new(local: PeerId, peer: PeerId, policy: Policy, now: u64) -> Result<Self, Error> {
+    pub fn new(
+        local: PeerId,
+        peer: PeerId,
+        layout: DatagramLayout,
+        policy: Policy,
+        now: u64,
+    ) -> Result<Self, Error> {
         if policy.secrets < 2
-            || !(156..=65471).contains(&policy.datagram_bytes)
             || policy.maximum_secret_bytes == 0
             || policy.rekey_after_bytes >= policy.maximum_secret_bytes
             || policy.acknowledgement_timeout_us == 0
@@ -178,6 +182,7 @@ impl Sender {
         Ok(Self {
             local,
             peer,
+            layout,
             policy,
             secrets: VecDeque::new(),
             last_clock: now,
@@ -235,12 +240,12 @@ impl Sender {
     /// KX queue's payload MTU, before signature confirmation/prefix and padding.
     #[must_use]
     pub fn initial_mtu(&self) -> usize {
-        self.policy.datagram_bytes - wire::PREFIX - wire::CONFIRMATION
+        self.layout.initial_mtu()
     }
     /// BOX queue's payload MTU, before its optional internally injected rekey.
     #[must_use]
     pub fn boxed_mtu(&self) -> usize {
-        self.policy.datagram_bytes - wire::PREFIX
+        self.layout.boxed_mtu()
     }
     /// Offer an actual peer-bound ACK. Only an increased original secret limit
     /// supplies a finite q_len delta; duplicates refresh liveness but add none.
@@ -268,14 +273,12 @@ impl Sender {
         }
         let operation = self.operation.checked_add(1).ok_or(Error::Overflow)?;
         self.reserve_master()?;
-        let mut bytes = storage(self.policy.datagram_bytes)?;
-        let mut plain = storage(self.initial_mtu())?;
-        pad_into(message, None, &mut plain, entropy)?;
-        let (_, secret) = handshake::seal(
+        let mut bytes = storage(self.layout.datagram_bytes())?;
+        pad_into(message, None, &mut bytes[wire::INITIAL_PREFIX..], entropy)?;
+        let secret = handshake::seal_in_place(
             identity,
             self.peer,
             monotonic,
-            &plain,
             &mut bytes,
             entropy,
             self.policy.kem_attempts,
@@ -333,7 +336,7 @@ impl Sender {
         // not. Selection does not revoke old grants, mutate sealed datagrams or
         // reuse a nonce; original in-flight packets keep their original keys.
         let Some(index) = self.secrets.iter().rposition(|s| {
-            let size = self.policy.datagram_bytes + usize::from(needs_rekey(s)) * 36;
+            let size = self.layout.box_bytes(needs_rekey(s));
             s.used < s.allowed
                 && s.bytes < self.policy.maximum_secret_bytes
                 && s.bytes.checked_add(size as u64).is_some()
@@ -345,7 +348,7 @@ impl Sender {
             self.reserve_master()?;
         }
         let old = &self.secrets[index];
-        let size = self.policy.datagram_bytes + usize::from(rekey) * 36;
+        let size = self.layout.box_bytes(rekey);
         let next_bytes = old.bytes.checked_add(size as u64).ok_or(Error::Overflow)?;
         let sequence = old.used.checked_add(1).ok_or(Error::Overflow)?;
         let operation = self.operation.checked_add(1).ok_or(Error::Overflow)?;

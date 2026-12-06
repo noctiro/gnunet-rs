@@ -7,7 +7,7 @@ use gnunet_client::resolver::{Request, WireId};
 use gnunet_dns::{AbsoluteTime, Idna, Packet};
 use gnunet_dnsstub::{Admission, RequestId as StubId};
 use gnunet_resolver_service_core::{
-    cache::{BucketSlot, CacheBuffers, HostSlot, RecordSlot},
+    cache::{BucketSlot, CacheBuffers, HostSlot, RecordSlot, RecordView},
     lookup::Name,
     owner as real,
     pool::{BlobSlot, BlobStorage, ByteStorage},
@@ -512,12 +512,14 @@ impl<const N: usize, const B: usize> CacheView<'_, N, B> {
     pub fn insert(&mut self, key: &[u8], r: StoredRecord<N, B>) -> Result<(), Error> {
         self.inner.insert_raw(
             key,
-            r.owner.bytes(),
-            r.kind,
-            r.class,
-            r.expires,
-            r.raw_bytes(),
-            r.target.as_ref().map(Name::bytes),
+            RecordView {
+                owner: r.owner.bytes(),
+                kind: r.kind,
+                class: r.class,
+                expiration: r.expires,
+                data: r.raw_bytes(),
+                target: r.target.as_ref().map(Name::bytes),
+            },
         )
     }
     pub fn load_hosts(&mut self, bytes: &[u8]) -> Result<(), Error> {

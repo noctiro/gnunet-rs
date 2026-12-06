@@ -1,5 +1,5 @@
 //! Bounded ordinary DNS question correlation, independent of native authority.
-use crate::{bounded_header, query_header};
+use crate::query::{bounded_header, query_header};
 use gnunet_dns::{Arena, HEADER_LEN, Header, Limits, MAX_WIRE_NAME_LENGTH, Reader};
 use gnunet_types::Error;
 

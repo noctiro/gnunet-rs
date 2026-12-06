@@ -1,0 +1,171 @@
+"""Check the Android SDK consumer's package and managed-device intake."""
+
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from verify_consumer import (
+    JNI_LIBRARY, stage_publication, verify_native_apk, verify_runtime_results, write_consumer_evidence,
+)
+
+
+LIFECYCLE = '<testcase classname="org.gnunet.consumer.NodeLifecycleTest" name="restartKeepsTheOriginalPeer">{}</testcase>'
+
+
+class NativePublication(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.aar = self.root / "release.aar"
+        self.apk = self.root / "consumer.apk"
+        self.abi = "x86_64"
+        self.library = b"test SDK native library"
+        self.coordinate = "org.fixture:node:1"
+        self.entry = "maven/org/fixture/node/1/node-1.aar"
+        with ZipFile(self.aar, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr(f"jni/{self.abi}/{JNI_LIBRARY}", self.library)
+
+    def stage(self, *, release_sha256=None):
+        artifact = self.root / "SDK.zip"
+        with ZipFile(artifact, "w") as archive:
+            archive.write(self.aar, self.entry)
+        receipt = self.root / "artifact.json"
+        receipt.write_text(json.dumps({
+            "sha256": release_sha256 or hashlib.sha256(self.aar.read_bytes()).hexdigest(),
+            "maven": {"artifact": artifact.name, "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                      "coordinate": self.coordinate},
+        }), encoding="utf-8")
+        with patch("verify_consumer.clean_checkout_revision", return_value="1" * 40):
+            return stage_publication(receipt, {self.abi}, self.root / "consumer")
+
+    def test_qualification_requires_native_bytes_from_the_published_aar(self):
+        sdk = self.stage()
+        self.assertEqual(sdk["source_revision"], "1" * 40)
+        self.assertEqual(sdk["native_libraries"], {
+            self.abi: {"bytes": len(self.library), "sha256": hashlib.sha256(self.library).hexdigest()},
+        })
+        for contents in (self.library, b"x" * len(self.library)):
+            with ZipFile(self.apk, "w") as archive:
+                archive.writestr(f"lib/{self.abi}/{JNI_LIBRARY}", contents)
+            if contents == self.library:
+                verify_native_apk(self.apk, sdk["native_libraries"])
+            else:
+                with self.assertRaisesRegex(SystemExit, "differ from the published AAR: x86_64"):
+                    verify_native_apk(self.apk, sdk["native_libraries"])
+
+    def test_maven_zip_requires_the_exact_verified_release_aar(self):
+        with self.assertRaisesRegex(SystemExit, "does not contain the verified release AAR"):
+            self.stage(release_sha256="0" * 64)
+
+    def test_matching_bytes_cannot_mask_a_compressed_library(self):
+        sdk = self.stage()
+        with ZipFile(self.apk, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr(f"lib/{self.abi}/{JNI_LIBRARY}", self.library)
+        with self.assertRaisesRegex(SystemExit, "native libraries must be uncompressed"):
+            verify_native_apk(self.apk, sdk["native_libraries"])
+
+
+class RuntimeResults(unittest.TestCase):
+    def verify(self, *reports):
+        with TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            directory = project / "build/outputs/androidTest-results/managedDevice/debug/nodeSmoke"
+            directory.mkdir(parents=True)
+            for index, cases in enumerate(reports):
+                (directory / f"TEST-{index}.xml").write_text(f"<testsuite>{cases}</testsuite>", encoding="utf-8")
+            verify_runtime_results(project)
+
+    def test_requires_the_original_lifecycle_case(self):
+        self.verify(LIFECYCLE.format(""))
+        with self.assertRaises(SystemExit):
+            self.verify()
+        with self.assertRaises(SystemExit):
+            self.verify('<testcase classname="org.gnunet.consumer.NodeLifecycleTest" name="unrelated"/>')
+
+    def test_failed_or_skipped_results_are_not_evidence(self):
+        for status in ("failure", "error", "skipped"):
+            with self.subTest(status=status), self.assertRaises(SystemExit):
+                self.verify(LIFECYCLE.format(f"<{status}/>"))
+
+    def test_a_passing_result_cannot_mask_other_results(self):
+        passed = LIFECYCLE.format("")
+        with self.assertRaises(SystemExit):
+            self.verify(passed, LIFECYCLE.format("<failure/>"))
+        with self.assertRaises(SystemExit):
+            self.verify(passed + passed)
+
+
+class ConsumerEvidence(unittest.TestCase):
+    def setUp(self):
+        self.project = Path(self.enterContext(TemporaryDirectory()))
+        self.app = self.stage("build/outputs/apk/debug/example.apk", b"app APK bytes")
+        self.instrumenter = self.stage("build/outputs/apk/androidTest/debug/example-test.apk", b"APK with tests")
+        self.junit = self.stage("build/outputs/androidTest-results/managedDevice/nodeSmoke/TEST-case.xml",
+                                f"<testsuite>{LIFECYCLE.format('')}</testsuite>".encode())
+        self.observed = {"app_sha256": hashlib.sha256(self.app.read_bytes()).hexdigest(),
+                         "test_sha256": hashlib.sha256(self.instrumenter.read_bytes()).hexdigest(),
+                         "api": 30, "abi": "x86_64", "process_64_bit": True, "fingerprint": "fixture"}
+        self.sdk = {
+            "source_revision": "0" * 40,
+            "maven": {"artifact": "SDK.zip", "sha256": "1" * 64, "coordinate": "org.fixture:node:1"},
+            "aar_sha256": "2" * 64, "native_libraries": {"x86_64": {"bytes": 100, "sha256": "3" * 64}},
+        }
+
+    def stage(self, name, contents):
+        path = self.project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        return path
+
+    def observe(self):
+        return self.stage("build/outputs/managed_device_android_test_additional_output/"
+                          "nodeSmoke/gnunet-installed-apks.json", json.dumps(self.observed).encode())
+
+    def verify(self, mode):
+        return write_consumer_evidence(self.project, self.sdk, {"consumerApi": "30"}, self.app, mode)
+
+    def test_build_only_retains_the_linked_app_without_runtime_credit(self):
+        path = self.verify("build")
+        receipt = json.loads(path.read_bytes())
+        self.assertEqual(receipt["mode"], "build")
+        for field, value in self.sdk.items():
+            self.assertEqual(receipt[field], value)
+        self.assertEqual(receipt["app.apk"]["sha256"], self.observed["app_sha256"])
+        self.assertEqual(path.with_name("app.apk").read_bytes(), self.app.read_bytes())
+        self.assertNotIn("runtime", receipt)
+        self.assertFalse(path.with_name("test.apk").exists())
+
+    def test_runtime_retains_installed_apks_and_their_lifecycle_evidence(self):
+        observation = self.observe()
+        path = self.verify("runtime")
+        receipt = json.loads(path.read_bytes())
+        runtime = receipt["runtime"]
+        self.assertEqual(runtime["status"], "passed")
+        self.assertEqual(runtime["device"], {"api": 30, "abi": "x86_64", "process_64_bit": True,
+                                             "fingerprint": "fixture"})
+        for name, source in (("test.apk", self.instrumenter), ("lifecycle.xml", self.junit),
+                             ("gnunet-installed-apks.json", observation)):
+            self.assertEqual(path.with_name(name).read_bytes(), source.read_bytes())
+            self.assertEqual(runtime[name]["sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
+
+    def test_different_test_apk_cannot_qualify(self):
+        self.observed["test_sha256"] = "0" * 64
+        self.observe()
+        with self.assertRaisesRegex(SystemExit, "did not run the retained"):
+            self.verify("runtime")
+        self.assertFalse((self.project / "evidence/consumer.json").exists())
+
+    def test_different_device_profile_cannot_qualify(self):
+        self.observed["api"] = 29
+        self.observe()
+        with self.assertRaisesRegex(SystemExit, "expected Android API and ABI profile"):
+            self.verify("runtime")
+        self.assertFalse((self.project / "evidence/consumer.json").exists())
+
+    def test_non_object_installation_observation_cannot_qualify(self):
+        self.observe().write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "Invalid managed-device installation observation"):
+            self.verify("runtime")

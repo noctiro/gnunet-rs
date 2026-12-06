@@ -1,5 +1,5 @@
 //! Official SERVICE and ticket TTL settings, plus explicit bounded Rust policy.
-use crate::Failure;
+use crate::{Failure, statistics};
 use gnunet_config::Configuration;
 use gnunet_reclaim_host::{reclaim::business, server};
 use gnunet_service_runtime::{
@@ -10,27 +10,19 @@ use gnunet_service_runtime::{
 use std::time::Duration;
 const LOCAL: &[u8] = b"reclaim-rust";
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_number(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_number(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Failure> {
-    Ok(c.get(LOCAL, key)
-        .map(|_| c.get_size(LOCAL, key))
-        .transpose()?
+    Ok(c.get_optional_size(LOCAL, key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn time(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Failure> {
-    let value = c
-        .get(LOCAL, key)
-        .map(|_| c.get_time(LOCAL, key))
-        .transpose()?
-        .unwrap_or(default);
+    let value = c.get_optional_time(LOCAL, key)?.unwrap_or(default);
     if value == 0
         || value == u64::MAX
         || std::time::Instant::now()
@@ -42,10 +34,7 @@ fn time(c: &Configuration, key: &[u8], default: u64) -> Result<Duration, Failure
     Ok(Duration::from_micros(value))
 }
 fn yes(c: &Configuration, key: &[u8], default: bool) -> Result<bool, Failure> {
-    Ok(c.get(b"reclaim", key)
-        .map(|_| c.get_yesno(b"reclaim", key))
-        .transpose()?
-        .unwrap_or(default))
+    Ok(c.get_optional_yesno(b"reclaim", key)?.unwrap_or(default))
 }
 pub(super) struct Settings {
     pub core: business::Limits,
@@ -54,16 +43,14 @@ pub(super) struct Settings {
     pub unix: UnixAccess,
     pub resolver: gnunet_resolver_broker::Limits,
     pub grace: Duration,
-    pub statistics: gnunet_reclaim_host::statistics::Limits,
+    pub statistics: statistics::Limits,
     pub statistics_grace: Duration,
 }
 impl Settings {
     pub fn read(c: &Configuration) -> Result<Self, Failure> {
         let d = business::Limits::default();
         let refresh = c
-            .get(b"reclaim", b"TICKET_REFRESH_INTERVAL")
-            .map(|_| c.get_time(b"reclaim", b"TICKET_REFRESH_INTERVAL"))
-            .transpose()?
+            .get_optional_time(b"reclaim", b"TICKET_REFRESH_INTERVAL")?
             .unwrap_or(d.refresh_micros);
         let core = business::Limits {
             jobs: number(c, b"MAX_JOBS", d.jobs)?,
@@ -89,7 +76,11 @@ impl Settings {
             operation_lifetime: time(c, b"OPERATION_LIFETIME", 180_000_000)?,
             retirement_grace: time(c, b"RETIREMENT_GRACE", 5_000_000)?,
             gns_options: u16::try_from(number(c, b"GNS_OPTIONS", 0)?)?,
-            gns_recursion: u16::try_from(number(c, b"GNS_RECURSION_DEPTH", 128)?)?,
+            gns_recursion: u16::try_from(number(
+                c,
+                b"GNS_RECURSION_DEPTH",
+                usize::from(d.gns_recursion),
+            )?)?,
         };
         if core.jobs == 0
             || core.jobs > 1024
@@ -130,7 +121,7 @@ impl Settings {
                 max_queued_frames: 4,
             },
             grace: time(c, b"SHUTDOWN_GRACE", 10_000_000)?,
-            statistics: gnunet_reclaim_host::statistics::Limits {
+            statistics: statistics::Limits {
                 operation: time(c, b"STATISTICS_TIMEOUT", 5_000_000)?,
                 ..Default::default()
             },

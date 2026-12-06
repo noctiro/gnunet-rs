@@ -6,7 +6,8 @@ mod records;
 pub use dns::validate_dns_reply;
 
 use crate::{
-    DnsPolicy, Error, Failure, Lookup, Origin, Policy, RecordType, ZoneKey, names, validate_name,
+    DnsPolicy, Error, Failure, Lookup, Origin, Policy, RecordType, ZoneKey, check_time, names,
+    validate_name,
 };
 use core::{net::IpAddr, ptr};
 use gnunet_gnscrypto::{Authority as BlockAuthority, Block, Label, LabelArray};
@@ -43,6 +44,7 @@ pub struct Instance<
     identity: Identity,
     queries: [Option<Entry<A>>; Q],
     bridges: [Option<Bridged<C, A>>; B],
+    expiry: [Option<crate::expiry::Witness>; Q],
 }
 
 impl<const Q: usize, const B: usize, const C: usize, const A: usize> Instance<Q, B, C, A> {
@@ -52,6 +54,7 @@ impl<const Q: usize, const B: usize, const C: usize, const A: usize> Instance<Q,
             identity: Identity { _identity: 1 },
             queries: [const { None }; Q],
             bridges: [const { None }; B],
+            expiry: [None; Q],
         }
     }
 }
@@ -365,6 +368,7 @@ pub struct Resolver<
     next: u64,
     queries: &'scope mut [Option<Entry<A>>; Q],
     bridges: &'scope mut [Option<Bridged<C, A>>; B],
+    expiry: &'scope mut [Option<crate::expiry::Witness>; Q],
     dns_policy: DnsPolicy,
     box_registry: Option<&'scope dyn crate::BoxRegistry>,
 }
@@ -382,11 +386,13 @@ impl<'scope, const Q: usize, const B: usize, const C: usize, const A: usize>
     pub fn with_dns_policy(scope: &'scope mut Instance<Q, B, C, A>, dns_policy: DnsPolicy) -> Self {
         scope.queries.fill_with(|| None);
         scope.bridges.fill_with(|| None);
+        scope.expiry.fill(None);
         Self {
             scope: &scope.identity,
             next: 0,
             queries: &mut scope.queries,
             bridges: &mut scope.bridges,
+            expiry: &mut scope.expiry,
             dns_policy,
             box_registry: None,
         }
@@ -518,10 +524,11 @@ impl<'scope, const Q: usize, const B: usize, const C: usize, const A: usize>
         if self.expire_index(index, now, || Ok(0))? {
             return Ok(());
         }
-        let now = self.entry(index)?.observed_utc;
+        let observed = self.entry(index)?.observed_utc;
         if let Some(block) = block {
-            match self.candidate(index, block, now, plaintext, output) {
-                Ok(candidate) => return self.apply(index, candidate, now, output),
+            let time = crate::expiry::Time::new(now, observed);
+            match self.candidate(index, block, time, plaintext, output) {
+                Ok(candidate) => return self.apply(index, candidate, observed, output),
                 Err(Error::Capacity) => return Err(Error::Capacity),
                 Err(_) => (),
             }
@@ -549,16 +556,17 @@ impl<'scope, const Q: usize, const B: usize, const C: usize, const A: usize>
         if self.expire_index(index, now, || Ok(0))? {
             return Ok(false);
         }
-        let now = self.entry(index)?.observed_utc;
+        let observed = self.entry(index)?.observed_utc;
         let entry = self.entry_mut(index)?;
         if entry.work == 0 {
             self.finish(index, Err(Failure::Recursion))?;
             return Ok(false);
         }
         entry.work -= 1;
-        match self.candidate(index, block, now, plaintext, output) {
+        let time = crate::expiry::Time::new(now, observed);
+        match self.candidate(index, block, time, plaintext, output) {
             Ok(candidate) => {
-                self.apply(index, candidate, now, output)?;
+                self.apply(index, candidate, observed, output)?;
                 Ok(true)
             }
             Err(Error::Capacity) => Err(Error::Capacity),
@@ -696,30 +704,35 @@ impl<'scope, const Q: usize, const B: usize, const C: usize, const A: usize>
     }
 
     fn candidate(
-        &self,
+        &mut self,
         index: usize,
         input: &[u8],
-        now: u64,
+        time: crate::expiry::Time,
         plaintext: &mut [u8],
         output: &mut [u8],
     ) -> Result<Candidate<C, A>, Error> {
-        let entry = self.entry(index)?;
+        let entry = self
+            .queries
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(Error::Stale)?;
         let block = Block::decode(input)?;
         let frame = &entry.authority;
         let checked = frame.binding.prepared()?.verify(block)?;
         let valid_through = checked.block().expiration()?;
         let width = checked.plaintext_len();
         let plaintext = plaintext.get_mut(..width).ok_or(Error::Capacity)?;
-        let result = checked.open_at(now, plaintext).and_then(|records| {
-            records::process(
-                frame,
-                entry.desired(),
-                records,
-                output,
-                self.box_registry,
-                self.dns_policy,
-            )
-        });
+        let result =
+            crate::expiry::open(self.expiry, &checked, time, plaintext).and_then(|records| {
+                records::process(
+                    frame,
+                    entry.desired(),
+                    records,
+                    output,
+                    self.box_registry,
+                    self.dns_policy,
+                )
+            });
         plaintext.zeroize();
         result.map(|step| Candidate {
             step,
@@ -1190,12 +1203,4 @@ fn pad_records(
         records: count,
         origin,
     })
-}
-
-fn check_time(now: u64) -> Result<(), Error> {
-    if now == u64::MAX {
-        Err(Error::TimeUncertain)
-    } else {
-        Ok(())
-    }
 }

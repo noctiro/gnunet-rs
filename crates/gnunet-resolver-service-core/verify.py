@@ -4,17 +4,17 @@ import argparse,hashlib,json,os,re,subprocess,sys,time
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
-ARTIFACT_HELPER=ROOT/'tools/cargo_artifacts.py'
+TOOLS = ROOT / "tools"
 sys.dont_write_bytecode=True
-sys.path.insert(0,str(ARTIFACT_HELPER.parent))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+sys.path.insert(0,str(TOOLS))
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 INV=HERE/'official-profile.json'
 UPSTREAM=None
 API_BUILD=None
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def sources():
-    files={INV,ROOT/'Cargo.toml',ROOT/'Cargo.lock',ROOT/'rust-toolchain.toml',ARTIFACT_HELPER,ARTIFACT_HELPER.with_name('rust_toolchain.py')}
+    files={INV,ROOT/'Cargo.toml',ROOT/'Cargo.lock',ROOT/'rust-toolchain.toml',ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE}
     for base in [HERE]+[ROOT/'crates'/n for n in ['gnunet-client','gnunet-types','gnunet-wire','gnunet-dns','gnunet-dnsstub']]:
         for path in base.rglob('*'):
             if 'target' in path.relative_to(base).parts:continue

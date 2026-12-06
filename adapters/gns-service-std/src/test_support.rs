@@ -44,3 +44,15 @@ impl Provider for Idle {
         true
     }
 }
+
+impl crate::RefreshProvider for Idle {
+    type RefreshOperation = NoOperation;
+
+    fn start_refresh(
+        &mut self,
+        _: crate::RefreshEffect<'_>,
+        _: Bounds,
+    ) -> Result<NoOperation, Error> {
+        Err(Error::Unavailable)
+    }
+}

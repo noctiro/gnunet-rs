@@ -314,7 +314,7 @@ impl<'scope> DirectFlow<'scope> {
     /// Every attempt observes the 100 ms minimum interval.
     ///
     /// # Errors
-    /// Returns clock, timestamp, sequence and original admission failures.
+    /// Returns clock, timestamp and original admission failures.
     pub fn send_flow<T>(
         &mut self,
         now: MonoInstant,
@@ -333,7 +333,6 @@ impl<'scope> DirectFlow<'scope> {
         if now < deadline {
             return Ok(None);
         }
-        let next_sequence = self.local_sequence.checked_add(1).ok_or(Error::Overflow)?;
         after(now, FLOW_KEEPALIVE_MICROS)?;
         self.retry_at = after(now, FLOW_MIN_MICROS)?;
         let sender_time = issue_stamp()?;
@@ -360,7 +359,7 @@ impl<'scope> DirectFlow<'scope> {
             sender_time,
             window: self.inbound_window,
         });
-        self.local_sequence = next_sequence;
+        self.local_sequence = flow.following_sequence();
         self.dirty = false;
         Ok(Some(admitted))
     }
@@ -537,6 +536,7 @@ mod tests {
         let mut scope = Scope::new();
         let capacity = NonZeroU16::new(64).ok_or(Error::InvalidInput)?;
         let mut link = DirectFlow::new(&mut scope, capacity)?;
+        link.local_sequence = u32::MAX;
         let outcome = link.send_flow(
             MonoInstant(1),
             || stamp(1),
@@ -554,12 +554,19 @@ mod tests {
         let flow = link
             .send_flow(due, || stamp(2), Flow::decode)?
             .ok_or(Error::NotReady)?;
-        if flow.sequence != 0
+        let keepalive = MonoInstant(due.0 + FLOW_KEEPALIVE_MICROS);
+        if flow.sequence != u32::MAX
             || flow.sender_time != 2
             || flow.rtt != u64::MAX
             || flow.sync_ready
-            || link.next_flow_at()? != MonoInstant(due.0 + FLOW_KEEPALIVE_MICROS)
+            || link.next_flow_at()? != keepalive
         {
+            return Err(Error::InvalidInput);
+        }
+        let next = link
+            .send_flow(keepalive, || stamp(3), Flow::decode)?
+            .ok_or(Error::NotReady)?;
+        if next.sequence != 0 || next.sender_time <= flow.sender_time {
             return Err(Error::InvalidInput);
         }
         Ok(())

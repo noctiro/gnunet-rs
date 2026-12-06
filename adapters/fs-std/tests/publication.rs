@@ -1,9 +1,5 @@
 //! Actual local DATASTORE peers and complete acknowledged file-tree insertion.
 #![cfg(all(unix, feature = "network"))]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Publication tests assert actual acknowledgements, uncertainty and cleanup"
-)]
 use gnunet_datastore_host::{
     Client, Instance, Limits as NativeLimits, ProtocolClient, ProtocolLimits, ReservationSlot, Slot,
 };

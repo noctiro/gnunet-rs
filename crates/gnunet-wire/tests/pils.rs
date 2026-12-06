@@ -1,8 +1,4 @@
 //! Source-layout PILS framing, offsets and atomic encode regressions.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible protocol and real resource regressions assert independent expected outcomes"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::{
     SignaturePurpose,

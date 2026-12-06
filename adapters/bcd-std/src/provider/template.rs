@@ -86,15 +86,63 @@ fn validate(request: &RenderRequest, limits: Limits) -> Result<(), Cause> {
 /// readline assigns ordinary byte-token catcodes. The file's final sentinel
 /// protects original trailing spaces; only that one final token is removed.
 /// No URI byte is inserted as executable document source or percent-decoded.
-fn qr(text: &mut Text, png: bool) -> Result<(), Cause> {
+fn qr(text: &mut Text, height: &str) -> Result<(), Cause> {
     text.add("\\newread\\BCDfile\n\\openin\\BCDfile=uri.txt\n\\endlinechar=-1\n\\readline\\BCDfile to\\BCDline\n\\endlinechar=13\n\\closein\\BCDfile\n\\ExplSyntaxOn\n\\tl_new:N \\l_bcd_uri_tl\n\\tl_set:Nx \\l_bcd_uri_tl { \\exp_args:No \\str_range:nnn { \\BCDline } {1} {-2} }\n\\cs_new_protected:Npn \\bcd_qr:n #1 { ")?;
-    text.add(if png {
-        "\\qrcode[height=100mm,padding,level=Q]{#1}"
-    } else {
-        "\\qrcode[height=24mm,padding,level=Q]{#1}"
-    })?;
+    text.add("\\qrcode[height=")?;
+    text.add(height)?;
+    text.add(",padding,level=Q]{#1}")?;
     text.add(" }\n\\exp_args:NV \\bcd_qr:n \\l_bcd_uri_tl\n\\ExplSyntaxOff\n")
 }
+
+fn card(text: &mut Text, request: &RenderRequest) -> Result<(), Cause> {
+    const LABELS: [&str; 13] = [
+        "Prefix:",
+        "Name:",
+        "Suffix:",
+        "Street:",
+        "City:",
+        "Phone:",
+        "Fax:",
+        "Email:",
+        "Homepage:",
+        "Organization:",
+        "Department:",
+        "Subdepartment:",
+        "Job title:",
+    ];
+
+    text.add(include_str!("template/sheet.tex"))?;
+    text.add("\\begin{document}\n\\begin{lrbox}{\\BCDcontent}\\begin{minipage}{\\BCDcontentwidth}\n\\noindent\\fontsize{7}{8}\\selectfont\n\\begin{minipage}[t]{\\BCDcolumn}\\vspace{0pt}\\raggedright\n")?;
+    for index in [0, 1, 2, 12] {
+        text.line(LABELS[index], &request.fields[index])?;
+    }
+    if request.full {
+        qr(text, "20mm")?;
+    } else {
+        for index in [7, 8] {
+            text.line(LABELS[index], &request.fields[index])?;
+        }
+    }
+    text.add(
+        "\\end{minipage}\\hfill\\begin{minipage}[t]{\\BCDcolumn}\\vspace{0pt}\\raggedright\n",
+    )?;
+    if request.full {
+        for index in [9, 10, 11, 3, 4, 5, 6, 7, 8] {
+            text.line(LABELS[index], &request.fields[index])?;
+        }
+        text.line("GPG fingerprint:", &request.fingerprint)?;
+    } else {
+        qr(text, "24.2mm")?;
+    }
+    text.add("\\end{minipage}\\end{minipage}\\end{lrbox}\n")?;
+    // The official simple sheet has cutting lines; full cards have no frame.
+    text.add(if request.full {
+        "\\BCDsheet{0pt}\n"
+    } else {
+        "\\BCDsheet{0.2pt}\n"
+    })
+}
+
 pub(super) fn build(request: &RenderRequest, limits: Limits) -> Result<String, Cause> {
     validate(request, limits)?;
     let mut text = Text {
@@ -104,45 +152,9 @@ pub(super) fn build(request: &RenderRequest, limits: Limits) -> Result<String, C
     text.add("\\documentclass{article}\n\\usepackage[utf8]{inputenc}\n\\usepackage[T1]{fontenc}\n\\usepackage[final,nolinks,forget]{qrcode}\n\\pagestyle{empty}\n")?;
     if request.png {
         text.add("\\pdfpagewidth=140mm\n\\pdfpageheight=140mm\n\\hoffset=-1in\n\\voffset=-1in\n\\oddsidemargin=5mm\n\\topmargin=5mm\n\\headheight=0pt\n\\headsep=0pt\n\\topskip=0pt\n\\textwidth=130mm\n\\textheight=130mm\n\\parindent=0pt\n\\begin{document}\n")?;
-        qr(&mut text, true)?;
+        qr(&mut text, "100mm")?;
     } else {
-        // A self-contained 90x55mm card. Full output adds a same-sized back
-        // page with every field; neither layout copies the GNU resource design.
-        text.add("\\pdfpagewidth=90mm\n\\pdfpageheight=55mm\n\\hoffset=-1in\n\\voffset=-1in\n\\oddsidemargin=3mm\n\\topmargin=3mm\n\\headheight=0pt\n\\headsep=0pt\n\\topskip=0pt\n\\textwidth=84mm\n\\textheight=49mm\n\\parindent=0pt\n\\newsavebox{\\BCDfront}\n\\newsavebox{\\BCDback}\n\\begin{document}\n\\begin{lrbox}{\\BCDfront}\\begin{minipage}[t]{47mm}\\fontsize{7}{8}\\selectfont\\raggedright\n")?;
-        let labels = [
-            "Prefix:",
-            "Name:",
-            "Suffix:",
-            "Street:",
-            "City:",
-            "Phone:",
-            "Fax:",
-            "Email:",
-            "Homepage:",
-            "Organization:",
-            "Department:",
-            "Subdepartment:",
-            "Job title:",
-        ];
-        for (index, field) in request.fields.iter().enumerate() {
-            if matches!(index, 0 | 1 | 2 | 7 | 8 | 12) {
-                text.line(labels[index], field)?;
-            }
-        }
-        if !request.full {
-            text.line("GPG:", &request.fingerprint)?;
-        }
-        text.add("\\end{minipage}\\end{lrbox}\n\\ifdim\\dimexpr\\ht\\BCDfront+\\dp\\BCDfront\\relax>49mm\\errmessage{Business card front does not fit}\\fi\n\\noindent\\usebox{\\BCDfront}\\hfill\\begin{minipage}[t]{32mm}\\vspace{0pt}\n")?;
-        qr(&mut text, false)?;
-        text.add("\\par\\centering\\fontsize{6}{7}\\selectfont GNS\\end{minipage}\n")?;
-        if request.full {
-            text.add("\\newpage\n\\begin{lrbox}{\\BCDback}\\begin{minipage}[t]{84mm}\\fontsize{6}{7}\\selectfont\\raggedright\n")?;
-            for (index, field) in request.fields.iter().enumerate() {
-                text.line(labels[index], field)?;
-            }
-            text.line("GPG fingerprint:", &request.fingerprint)?;
-            text.add("\\end{minipage}\\end{lrbox}\n\\ifdim\\dimexpr\\ht\\BCDback+\\dp\\BCDback\\relax>49mm\\errmessage{Business card back does not fit}\\fi\n\\noindent\\usebox{\\BCDback}\n")?;
-        }
+        card(&mut text, request)?;
     }
     text.add("\\end{document}\n")?;
     Ok(text.text)

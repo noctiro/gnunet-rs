@@ -1,10 +1,7 @@
 //! Standard data, explicit bounds and failed-output tests for GCM12.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Exact NIST and state assertions are the finite cryptographic oracle."
-)]
 use super::*;
 use crate::test_support::hex;
+#[cfg(feature = "udp")]
 use crate::{
     Prk,
     udp::{BoxView, CONFIRMATION_BYTES, DatagramKey, InitialView, PREFIX_BYTES},
@@ -138,6 +135,7 @@ fn all_authenticated_domains_reject_before_decryption_and_erase_only_the_range()
     }
     Ok(())
 }
+#[cfg(feature = "udp")]
 #[test]
 fn source_udp12_empty_aad_and_box_key_selection_are_separate_from_gcm_tag() -> Result<(), Error> {
     let master = Prk::from_bytes([17; 32]);
@@ -175,6 +173,7 @@ fn source_udp12_empty_aad_and_box_key_selection_are_separate_from_gcm_tag() -> R
     assert!(matches!(BoxView::parse(&[0; 48]), Err(Error::Truncated)));
     Ok(())
 }
+#[cfg(feature = "udp")]
 #[test]
 fn initial_enc_prefix_is_not_fake_authenticated_without_the_pending_kem_signature_owner()
 -> Result<(), Error> {
@@ -209,6 +208,7 @@ fn initial_enc_prefix_is_not_fake_authenticated_without_the_pending_kem_signatur
     );
     Ok(())
 }
+#[cfg(feature = "udp")]
 #[test]
 fn udp_prefix_capacity_rejection_is_atomic_and_authenticated_failure_erases_body()
 -> Result<(), Error> {
@@ -256,6 +256,7 @@ fn udp_prefix_capacity_rejection_is_atomic_and_authenticated_failure_erases_body
     Ok(())
 }
 
+#[cfg(feature = "udp")]
 #[test]
 #[ignore = "Requires fresh exact-source UDP/gcrypt component observations; never counted as a default passing test."]
 fn normal_c_gcrypt_and_exact_udp_source_components_accept_actual_rust_ciphertexts()

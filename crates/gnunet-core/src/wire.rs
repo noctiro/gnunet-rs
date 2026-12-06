@@ -34,8 +34,8 @@ pub enum WordOrder {
 /// Determine the lower SHA512 identity according to the actual reference helper.
 #[must_use]
 pub fn is_initiator(local: &[u8; 32], peer: &[u8; 32], order: WordOrder) -> bool {
-    let local = gnunet_crypto::hash512(local);
-    let peer = gnunet_crypto::hash512(peer);
+    let local = gnunet_hash::hash512(local);
+    let peer = gnunet_hash::hash512(peer);
     for (a, b) in local
         .as_chunks::<4>()
         .0

@@ -5,7 +5,7 @@ use gnunet_types::Error as Fault;
 use hyper::{
     HeaderMap, Method, Request, Uri,
     header::{self, HeaderName, HeaderValue},
-    http::uri::Authority,
+    http::uri::{Authority, Scheme},
 };
 use std::{net::Ipv6Addr, str::FromStr};
 const HOP: [&str; 10] = [
@@ -21,12 +21,63 @@ const HOP: [&str; 10] = [
     "http2-settings",
 ];
 
-pub(super) fn validate(view: &View, limits: Limits) -> Result<(), Error> {
-    authority(&view.browser_host, view.port, view.tls, limits)?;
-    authority(&view.upstream_host, view.port, view.tls, limits)?;
-    Ok(())
+pub(super) struct Origins {
+    browser: Authority,
+    upstream: Authority,
+    upstream_header: HeaderValue,
+    scheme: Scheme,
+    port: u16,
 }
-fn authority(host: &str, port: u16, tls: bool, limits: Limits) -> Result<Authority, Error> {
+
+impl Origins {
+    pub(super) fn new(view: View<'_>, limits: Limits) -> Result<Self, Error> {
+        let scheme = if view.tls {
+            Scheme::HTTPS
+        } else {
+            Scheme::HTTP
+        };
+        let port = view.port;
+        let browser = authority(view.browser_host, port, &scheme, limits)?;
+        let upstream = authority(view.upstream_host, port, &scheme, limits)?;
+        let upstream_header =
+            HeaderValue::from_str(upstream.as_str()).map_err(|_| Fault::Malformed)?;
+        Ok(Self {
+            browser,
+            upstream,
+            upstream_header,
+            scheme,
+            port,
+        })
+    }
+
+    fn matches(&self, uri: &Uri, expected: &Authority) -> bool {
+        let Some((scheme, authority)) = uri.scheme_str().zip(uri.authority()) else {
+            return false;
+        };
+        !authority.as_str().contains('@')
+            && scheme.eq_ignore_ascii_case(self.scheme.as_str())
+            && authority.host().eq_ignore_ascii_case(expected.host())
+            && match authority.port_u16() {
+                Some(port) => port == self.port,
+                None => {
+                    authority.as_str() == authority.host()
+                        && default_port(&self.scheme) == self.port
+                }
+            }
+    }
+
+    fn same_host(&self) -> bool {
+        self.browser
+            .host()
+            .eq_ignore_ascii_case(self.upstream.host())
+    }
+}
+
+fn default_port(scheme: &Scheme) -> u16 {
+    if *scheme == Scheme::HTTPS { 443 } else { 80 }
+}
+
+fn authority(host: &str, port: u16, scheme: &Scheme, limits: Limits) -> Result<Authority, Error> {
     if host.is_empty()
         || host.len() > limits.maximum_head_bytes
         || !host.is_ascii()
@@ -40,9 +91,15 @@ fn authority(host: &str, port: u16, tls: bool, limits: Limits) -> Result<Authori
     if !ipv6 && (host.contains(':') || host.contains('[') || host.contains(']')) {
         return Err(Fault::Malformed.into());
     }
+    let explicit_port = port != default_port(scheme);
+    if !ipv6 && !explicit_port {
+        return Authority::from_str(host).map_err(|_| Fault::Malformed.into());
+    }
+    // Two IPv6 brackets, a colon and up to five decimal digits for a u16 port.
+    const MAX_EXTRA: usize = 8;
     let mut value = String::new();
     value
-        .try_reserve(host.len().checked_add(8).ok_or(Fault::Overflow)?)
+        .try_reserve_exact(host.len().checked_add(MAX_EXTRA).ok_or(Fault::Overflow)?)
         .map_err(Error::Allocation)?;
     if ipv6 {
         value.push('[');
@@ -51,55 +108,36 @@ fn authority(host: &str, port: u16, tls: bool, limits: Limits) -> Result<Authori
     if ipv6 {
         value.push(']');
     }
-    if port != if tls { 443 } else { 80 } {
+    if explicit_port {
         use std::fmt::Write;
         write!(&mut value, ":{port}").map_err(|_| Fault::Capacity)?;
     }
-    Authority::from_str(&value).map_err(|_| Fault::Malformed.into())
+    Authority::try_from(value).map_err(|_| Fault::Malformed.into())
 }
-fn bare_host(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host)
+fn field_size(name: &HeaderName, value: &HeaderValue) -> Result<usize, Fault> {
+    // HTTP/1 field separator and line ending: ": " and CRLF.
+    let size = name.as_str().len() + 4;
+    size.checked_add(value.len()).ok_or(Fault::Overflow)
 }
-fn origin(uri: &Uri, host: &str, view: &View) -> bool {
-    let Some(scheme) = uri.scheme_str() else {
-        return false;
-    };
-    let Some(authority) = uri.authority() else {
-        return false;
-    };
-    !authority.as_str().contains('@')
-        && scheme.eq_ignore_ascii_case(if view.tls { "https" } else { "http" })
-        && bare_host(authority.host()).eq_ignore_ascii_case(host)
-        && match authority.port_u16() {
-            Some(port) => port == view.port,
-            None => {
-                authority.as_str() == authority.host()
-                    && (if view.tls { 443 } else { 80 }) == view.port
-            }
-        }
-}
-pub(super) fn check_head(headers: &HeaderMap, limits: Limits) -> Result<(), Error> {
+
+fn head_size(headers: &HeaderMap, limits: Limits) -> Result<usize, Error> {
     if headers.len() > limits.maximum_headers {
         return Err(Fault::Capacity.into());
     }
     let mut bytes = 0usize;
     for (name, value) in headers {
         bytes = bytes
-            .checked_add(name.as_str().len())
-            .and_then(|n| n.checked_add(value.as_bytes().len()))
-            .and_then(|n| n.checked_add(4))
+            .checked_add(field_size(name, value)?)
             .ok_or(Fault::Overflow)?;
         if bytes > limits.maximum_head_bytes {
             return Err(Fault::Capacity.into());
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 /// Remove hop-by-hop fields including each actual Connection-nominated name.
-pub(super) fn strip(headers: &mut HeaderMap, limits: Limits) -> Result<Vec<HeaderName>, Error> {
-    check_head(headers, limits)?;
+fn strip(headers: &mut HeaderMap, limits: Limits) -> Result<Vec<HeaderName>, Error> {
+    head_size(headers, limits)?;
     let mut names = Vec::new();
     for value in headers.get_all(header::CONNECTION) {
         for token in value.as_bytes().split(|b| *b == b',') {
@@ -118,30 +156,28 @@ pub(super) fn strip(headers: &mut HeaderMap, limits: Limits) -> Result<Vec<Heade
     if headers.contains_key(header::TRANSFER_ENCODING) {
         headers.remove(header::CONTENT_LENGTH);
     }
-    strip_named(headers, &names);
-    Ok(names)
-}
-fn strip_named(headers: &mut HeaderMap, names: &[HeaderName]) {
     for name in HOP {
         headers.remove(name);
     }
-    for name in names {
+    for name in &names {
         headers.remove(name);
     }
+    Ok(names)
 }
 pub(super) fn trailers(
     headers: &mut HeaderMap,
     names: &[HeaderName],
     limits: Limits,
 ) -> Result<(), Error> {
-    let own = strip(headers, limits)?;
-    strip_named(headers, names);
-    strip_named(headers, &own);
-    check_head(headers, limits)
+    strip(headers, limits)?;
+    for name in names {
+        headers.remove(name);
+    }
+    Ok(())
 }
 pub(super) fn request<B>(
     request: &mut Request<B>,
-    view: &View,
+    origins: &Origins,
     limits: Limits,
 ) -> Result<Vec<HeaderName>, Error> {
     if request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE) {
@@ -149,7 +185,7 @@ pub(super) fn request<B>(
     }
     let uri = request.uri();
     if (uri.scheme().is_some() || uri.authority().is_some())
-        && !origin(uri, &view.browser_host, view)
+        && !origins.matches(uri, &origins.browser)
     {
         return Err(Fault::Malformed.into());
     }
@@ -172,32 +208,27 @@ pub(super) fn request<B>(
     }
     *request.uri_mut() = Uri::from_parts(parts).map_err(|_| Fault::Malformed)?;
     let names = strip(request.headers_mut(), limits)?;
-    let host = authority(&view.upstream_host, view.port, view.tls, limits)?;
     request
         .headers_mut()
         .try_reserve(2)
         .map_err(|_| Fault::Capacity)?;
-    request.headers_mut().insert(
-        header::HOST,
-        HeaderValue::from_str(host.as_str()).map_err(|_| Fault::Malformed)?,
-    );
+    request
+        .headers_mut()
+        .insert(header::HOST, origins.upstream_header.clone());
     // One fresh upstream per request. This hop-local policy is stripped again
     // from its response and never forces the browser's connection to close.
     request
         .headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
-    check_head(request.headers(), limits)?;
+    head_size(request.headers(), limits)?;
     Ok(names)
 }
 fn mapped_origin(
     value: &HeaderValue,
-    view: &View,
+    origins: &Origins,
     limits: Limits,
     origin_only: bool,
 ) -> Result<Option<HeaderValue>, Error> {
-    if view.browser_host.eq_ignore_ascii_case(&view.upstream_host) {
-        return Ok(None);
-    }
     let Ok(text) = value.to_str() else {
         return Ok(None);
     };
@@ -209,10 +240,10 @@ fn mapped_origin(
     let Ok(uri) = Uri::from_str(base) else {
         return Ok(None);
     };
-    if !origin(&uri, &view.upstream_host, view) {
+    if !origins.matches(&uri, &origins.upstream) {
         return Ok(None);
     }
-    let browser = authority(&view.browser_host, view.port, view.tls, limits)?;
+    let browser = &origins.browser;
     let result = if origin_only {
         let expected = uri
             .scheme_str()
@@ -229,16 +260,17 @@ fn mapped_origin(
                 browser
                     .as_str()
                     .len()
-                    .checked_add(8)
+                    .checked_add(origins.scheme.as_str().len() + 3)
                     .ok_or(Fault::Overflow)?,
             )
             .map_err(Error::Allocation)?;
-        result.push_str(if view.tls { "https://" } else { "http://" });
+        result.push_str(origins.scheme.as_str());
+        result.push_str("://");
         result.push_str(browser.as_str());
         result
     } else {
         let mut parts = uri.into_parts();
-        parts.authority = Some(browser);
+        parts.authority = Some(browser.clone());
         let mut result = Uri::from_parts(parts)
             .map_err(|_| Fault::Malformed)?
             .to_string();
@@ -261,7 +293,7 @@ fn mapped_origin(
         return Err(Fault::Capacity.into());
     }
     Ok(Some(
-        HeaderValue::from_str(&result).map_err(|_| Fault::Malformed)?,
+        HeaderValue::try_from(result).map_err(|_| Fault::Malformed)?,
     ))
 }
 fn trim(mut bytes: &[u8]) -> &[u8] {
@@ -287,12 +319,15 @@ fn append(output: &mut Vec<u8>, data: &[u8], cap: usize) -> Result<(), Error> {
     output.extend_from_slice(data);
     Ok(())
 }
-fn cookie(value: &HeaderValue, view: &View, limits: Limits) -> Result<Option<HeaderValue>, Error> {
+fn cookie(
+    value: &HeaderValue,
+    origins: &Origins,
+    limits: Limits,
+) -> Result<Option<HeaderValue>, Error> {
     let raw = value.as_bytes();
-    if view.browser_host.eq_ignore_ascii_case(&view.upstream_host) {
-        return Ok(None);
-    }
-    if view.browser_host.contains(':') || view.upstream_host.contains(':') {
+    let browser_host = origins.browser.host();
+    let upstream_host = origins.upstream.host();
+    if browser_host.contains(':') || upstream_host.contains(':') {
         return Ok(None);
     }
     let mut output = Vec::new();
@@ -340,7 +375,7 @@ fn cookie(value: &HeaderValue, view: &View, limits: Limits) -> Result<Option<Hea
                 && domain
                     .iter()
                     .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'.')
-                && domain_match(view.upstream_host.as_bytes(), domain)
+                && domain_match(upstream_host.as_bytes(), domain)
             {
                 let leading = attr[equal + 1..]
                     .iter()
@@ -356,7 +391,7 @@ fn cookie(value: &HeaderValue, view: &View, limits: Limits) -> Result<Option<Hea
                 }
                 append(
                     &mut output,
-                    view.browser_host.as_bytes(),
+                    browser_host.as_bytes(),
                     limits.maximum_head_bytes,
                 )?;
                 if quote {
@@ -373,53 +408,68 @@ fn cookie(value: &HeaderValue, view: &View, limits: Limits) -> Result<Option<Hea
     }
     append(&mut output, &raw[copied..], limits.maximum_head_bytes)?;
     Ok(Some(
-        HeaderValue::from_bytes(&output).map_err(|_| Fault::Malformed)?,
+        HeaderValue::try_from(output).map_err(|_| Fault::Malformed)?,
     ))
 }
-fn values(
+fn rewrite_values(
     headers: &mut HeaderMap,
     name: HeaderName,
-    view: &View,
-    limits: Limits,
-    cookies: bool,
+    head_bytes: &mut usize,
+    maximum: usize,
+    rewrite: impl Fn(&HeaderValue) -> Result<Option<HeaderValue>, Error>,
 ) -> Result<(), Error> {
-    let mut values = Vec::new();
-    values
-        .try_reserve(headers.get_all(&name).iter().count())
-        .map_err(Error::Allocation)?;
-    values.extend(headers.get_all(&name).iter().cloned());
-    headers.remove(&name);
-    for value in values {
-        let rewritten = if cookies {
-            cookie(&value, view, limits)?
-        } else {
-            mapped_origin(
-                &value,
-                view,
-                limits,
-                name == header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            )?
-        };
-        headers.try_reserve(1).map_err(|_| Fault::Capacity)?;
-        headers.append(name.clone(), rewritten.unwrap_or(value));
-        check_head(headers, limits)?;
+    let mut old_bytes = 0usize;
+    for value in headers.get_all(&name) {
+        old_bytes = old_bytes
+            .checked_add(field_size(&name, value)?)
+            .ok_or(Fault::Overflow)?;
     }
+    if old_bytes == 0 {
+        return Ok(());
+    }
+    // Account for the whole group anew, so an earlier growth can use space
+    // freed by a later shrink of the same name. Other groups retain their charge.
+    let mut bytes = *head_bytes - old_bytes;
+    for (key, value) in headers.iter_mut().filter(|(key, _)| **key == name) {
+        if let Some(new) = rewrite(value)? {
+            *value = new;
+        }
+        bytes = bytes
+            .checked_add(field_size(key, value)?)
+            .ok_or(Fault::Overflow)?;
+        if bytes > maximum {
+            return Err(Fault::Capacity.into());
+        }
+    }
+    *head_bytes = bytes;
     Ok(())
 }
 pub(super) fn response(
     headers: &mut HeaderMap,
-    view: &View,
+    origins: &Origins,
     limits: Limits,
 ) -> Result<Vec<HeaderName>, Error> {
     let names = strip(headers, limits)?;
-    values(headers, header::LOCATION, view, limits, false)?;
-    values(
+    if origins.same_host() {
+        return Ok(names);
+    }
+    let mut bytes = head_size(headers, limits)?;
+    let maximum = limits.maximum_head_bytes;
+    rewrite_values(headers, header::LOCATION, &mut bytes, maximum, |value| {
+        mapped_origin(value, origins, limits, false)
+    })?;
+    rewrite_values(
         headers,
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        view,
-        limits,
-        false,
+        &mut bytes,
+        maximum,
+        |value| mapped_origin(value, origins, limits, true),
     )?;
-    values(headers, header::SET_COOKIE, view, limits, true)?;
+    rewrite_values(headers, header::SET_COOKIE, &mut bytes, maximum, |value| {
+        cookie(value, origins, limits)
+    })?;
     Ok(names)
 }
+
+#[cfg(test)]
+mod tests;

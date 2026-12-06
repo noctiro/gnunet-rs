@@ -6,8 +6,8 @@
 //! A deadline is inconclusive. No historical receipt is replayed as a new run.
 
 pub mod persistence;
-use super::{Error as SearchError, ResultId, Session, Step, availability, probe};
-use crate::{Buffers, ipc, network};
+use super::{Error as SearchError, ResultId, Session, Step, availability, download, probe};
+use crate::{Buffers, network};
 use gnunet_crypto::Entropy;
 use gnunet_fs::Content;
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
@@ -83,7 +83,7 @@ impl Policy {
 /// submitted to Session as a replacement for its private native completion.
 pub enum Event {
     /// Original search event, preserving metadata/query/native refusal semantics.
-    Search(Box<Step>),
+    Search(Step),
     /// Original genuine native run settled into this result's original Book.
     Probe(Box<Report>),
     /// Probe admission failed before a ticket could run. The search result and
@@ -281,10 +281,7 @@ pub struct Progress {
 /// heap node or active future, with bounds inherited from Session's result limit.
 /// Buffers are created lazily and reused at a maximum of `policy.max_running`.
 /// No background task, private wire flag, cache, file output or Resolver is made.
-pub struct Automatic<'id, F, const KNOWN: usize>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+pub struct Automatic<'id, const KNOWN: usize> {
     policy: Policy,
     clock: Arc<dyn RuntimeClock>,
     last_now: AbsoluteTime,
@@ -302,33 +299,21 @@ where
     cleanup: Option<SearchError>,
     progress: Progress,
     persistence: Option<Persistence>,
-    session: Session<'id, F, KNOWN>,
+    session: Session<'id, KNOWN>,
 }
-impl<'id, F, const KNOWN: usize> Automatic<'id, F, KNOWN>
-where
-    F: FnMut() -> Result<ipc::EndpointSource, ipc::Error>,
-{
+impl<'id, const KNOWN: usize> Automatic<'id, KNOWN> {
     /// Own the original Session and local policy without opening a socket. The
-    /// source factory and absolute search lifetime remain the caller's originals.
+    /// endpoint selector and absolute search lifetime remain the caller's originals.
     /// Existing outstanding manual probes refuse attachment, since this driver
     /// cannot acquire or cancel their independently owned native futures.
-    pub fn new(session: Session<'id, F, KNOWN>, policy: Policy) -> Result<Self, SearchError> {
+    pub fn new(mut session: Session<'id, KNOWN>, policy: Policy) -> Result<Self, SearchError> {
         policy.validate(session.options.limits.results)?;
         if session.closed {
             return Err(ProtocolError::Closed.into());
         }
-        let clock = session
-            .clock
-            .as_ref()
-            .ok_or(ProtocolError::NotReady)?
-            .clone();
-        let now = clock.sample()?.now;
-        if session.last_now.is_some_and(|previous| now < previous) {
-            return Err(ProtocolError::TimeUncertain.into());
-        }
-        if now >= session.options.deadline {
-            return Err(ProtocolError::Deadline.into());
-        }
+        session.check_time()?;
+        let clock = session.source.clock();
+        let now = session.last_now.ok_or(ProtocolError::NotReady)?;
         let mut tracked = Vec::new();
         tracked
             .try_reserve_exact(session.results.len())
@@ -346,7 +331,7 @@ where
             {
                 return Err(ProtocolError::WouldBlock.into());
             }
-            if record.visible() && content(record, policy)?.is_some() {
+            if record.visible() && !record.download_active() && content(record, policy).is_some() {
                 order = order.checked_add(1).ok_or(ProtocolError::Overflow)?;
                 due.push(Reverse(Due {
                     at: now,
@@ -390,8 +375,22 @@ where
     }
     /// Borrow the original Session for genuine result/query/availability details.
     #[must_use]
-    pub const fn session(&self) -> &Session<'id, F, KNOWN> {
+    pub const fn session(&self) -> &Session<'id, KNOWN> {
         &self.session
+    }
+    /// Select a download from the original search result. If its probe owns
+    /// unfinished work, this requests retirement and returns `WouldBlock`.
+    /// Continue driving [`Self::next`] to receive that probe's real report, then
+    /// retry. An admitted download owns its transfer independently of this driver.
+    pub fn begin_download(
+        &mut self,
+        result: ResultId,
+        options: network::DownloadOptions,
+    ) -> Result<download::Download, SearchError> {
+        if self.stop.is_requested() {
+            return Err(ProtocolError::Closed.into());
+        }
+        self.session.begin_download(result, options)
     }
     /// Retain an original source-bound durable observation store. Preparation
     /// opens/creates one original per-result Task before its native admission;
@@ -413,7 +412,7 @@ where
     /// Return the original Session only when no independently owned native probe
     /// is active. Queued probes are local intent only and can be abandoned. On
     /// refusal the whole driver is returned; no native owner is dropped.
-    pub fn into_session(self) -> Result<Session<'id, F, KNOWN>, Box<Self>> {
+    pub fn into_session(self) -> Result<Session<'id, KNOWN>, Box<Self>> {
         if !self.active.is_empty() {
             return Err(Box::new(self));
         }
@@ -447,7 +446,7 @@ where
     }
     fn queue(&mut self, id: ResultId, at: AbsoluteTime) -> Result<(), SearchError> {
         let record = self.session().result(id).ok_or(ProtocolError::Stale)?;
-        if !record.visible() || content(record, self.policy)?.is_none() {
+        if !record.visible() || record.download_active() || content(record, self.policy).is_none() {
             return Ok(());
         }
         if id.index() >= self.tracked.len() {
@@ -493,13 +492,15 @@ where
             }
             self.due.pop();
             let id = due.result;
-            if self
-                .session
-                .availability_summary(id)
-                .is_some_and(|summary| {
-                    summary.attempts() >= self.policy.observations.attempts
-                        || summary.trials() >= self.policy.observations.trials
-                })
+            let record = self.session.result(id).ok_or(ProtocolError::Stale)?;
+            if record.download_active()
+                || self
+                    .session
+                    .availability_summary(id)
+                    .is_some_and(|summary| {
+                        summary.attempts() >= self.policy.observations.attempts
+                            || summary.trials() >= self.policy.observations.trials
+                    })
             {
                 self.tracked[id.index()] = Tracked::Finished;
                 continue;
@@ -530,7 +531,7 @@ where
                 .ok_or(ProtocolError::Overflow)?;
             let attempt = (|| -> Result<probe::Probe, SearchError> {
                 let record = self.session.result(id).ok_or(ProtocolError::Stale)?;
-                let target = content(record, self.policy)?.ok_or(ProtocolError::Unsupported)?;
+                let target = content(record, self.policy).ok_or(ProtocolError::Unsupported)?;
                 let leaf = network::probe::sample_leaf(target, entropy)?;
                 // WAL opening/revalidation can take time. Sample a fresh slice
                 // only after persistent preparation, in the original domain.
@@ -588,6 +589,7 @@ where
             }
         };
         let id = completed.result();
+        let retirement_requested = completed.retirement_requested();
         self.tracked[id.index()] = Tracked::Finished;
         match self.session.finish_probe(completed) {
             Ok(report) => {
@@ -607,6 +609,7 @@ where
                     }
                 };
                 if !self.stop.is_requested()
+                    && !retirement_requested
                     && native_repeatable
                     && persistent
                         .as_deref()
@@ -700,7 +703,7 @@ where
                 continue;
             }
             enum Wake {
-                Search(Result<Box<Step>, SearchError>),
+                Search(Result<Step, SearchError>),
                 Probe(usize, Box<persistence::Finished>),
                 Tick,
                 Failed(ProtocolError),
@@ -728,7 +731,7 @@ where
                         return Poll::Ready(wake);
                     }
                     if !stopping && let Poll::Ready(step) = search.as_mut().poll(cx) {
-                        return Poll::Ready(Wake::Search(step.map(Box::new)));
+                        return Poll::Ready(Wake::Search(step));
                     }
                     if !probe_first
                         && let Poll::Ready(wake) = poll_probes(&mut self.active, self.cursor, cx)
@@ -756,7 +759,7 @@ where
             match wake {
                 Wake::Search(Ok(step)) => {
                     self.probe_first = true;
-                    let id = match step.as_ref() {
+                    let id = match &step {
                         Step::Result { result } | Step::Update { result } => Some(*result),
                         _ => None,
                     };
@@ -790,15 +793,7 @@ where
     }
 }
 
-fn content(record: &super::ResultRecord, policy: Policy) -> Result<Option<Content>, SearchError> {
-    let value = match &record.identity {
-        super::Identity::Content(value) => *value,
-        super::Identity::Location(value) => value.content(),
-        _ => return Ok(None),
-    };
-    if value.size == 0 && !policy.include_empty {
-        Ok(None)
-    } else {
-        Ok(Some(value))
-    }
+fn content(record: &super::ResultRecord, policy: Policy) -> Option<Content> {
+    let value = record.transfer_target()?.content();
+    (value.size != 0 || policy.include_empty).then_some(value)
 }

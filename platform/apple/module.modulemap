@@ -1,0 +1,4 @@
+module GNUnetNodeNative {
+    header "gnunet_node.h"
+    export *
+}

@@ -84,6 +84,7 @@ fn checkpoint_cuts_carry_and_replace_only_selected_objects() -> Result {
     Ok(())
 }
 
+#[cfg(feature = "worker")]
 #[test]
 fn worker_serializes_verified_reads_and_object_replacement() -> Result {
     use crate::worker::Worker;

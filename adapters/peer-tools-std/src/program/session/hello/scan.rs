@@ -1,16 +1,17 @@
 //! Original PEERSTORE iteration, record validation and bounded cancellation.
 use super::super::{
-    ADDRESS_BYTES, Duration, Failure, Instant, Io, Owners, Resolver, RuntimeClock, Settings,
-    Signals, Wake, buffer, choose, diagnostic, hello_limits, output, print_ps, ps,
+    ADDRESS_BYTES, Bounds, Failure, Instant, Output, Owners, Resolver, RuntimeClock, STOP_GRACE,
+    Settings, Signals, Wake, buffer, choose, diagnostic, hello_limits, output, print_ps, ps,
 };
 use gnunet_hello::Hello;
-use gnunet_program_host::logging::base32;
-use std::{io::Write, sync::Arc};
+use gnunet_program_host::diagnostics::{absolute_time, peer_short};
+use gnunet_wire::official::peerstore::{HELLO_KEY, HELLO_SUBSYSTEM};
+use std::sync::Arc;
 async fn cancel_scan<'id>(
     client: &mut ps::Client<'id>,
     operation: ps::Operation<'id>,
     resolver: &mut Resolver,
-    hard: Instant,
+    hard: Option<Instant>,
 ) -> Result<(), Failure> {
     let reports = resolver.reports.clone();
     let cancel = client.cancel(operation)?;
@@ -20,13 +21,18 @@ async fn cancel_scan<'id>(
             "actual original iterator cancellation={cancel:?}; STOP has no processing ACK"
         ),
     );
-    let until = Instant::now().min(hard) + Duration::from_secs(5);
+    let now = Instant::now();
+    let until = Some(
+        hard.map_or(now, |hard| now.min(hard))
+            .checked_add(STOP_GRACE)
+            .ok_or("HELLO iterator retirement deadline overflow")?,
+    );
     let mut first = false;
     loop {
         if !client.live(operation) && client.pending() == 0 {
             return Ok(());
         }
-        match choose(client.drive(Some(until)), resolver, None, until, first).await? {
+        match choose(client.drive(until), resolver, None, until, first).await? {
             Wake::Provider(event) => {
                 let event = event?;
                 print_ps(&reports, &event);
@@ -44,30 +50,33 @@ async fn cancel_scan<'id>(
         first = !first;
     }
 }
-fn listing(
-    hello: Hello<'_>,
-    coverage: gnunet_hello::SignatureCoverage,
-) -> Result<Vec<u8>, Failure> {
+fn listing(hello: Hello<'_>) -> Result<Vec<u8>, Failure> {
+    let peer = peer_short(Some(hello.peer().as_bytes()));
+    let expiration = absolute_time(hello.expiration())?;
+    let prefix = b"' (expires: ";
+    let suffix = b"):\n";
+    let header_len = 1 + peer.len() + prefix.len() + expiration.len() + suffix.len();
+    // Each address byte may expand to four bytes. Its NUL accounts for "|- " and a newline.
     let capacity = hello
         .address_bytes()
         .len()
         .checked_mul(4)
-        .and_then(|n| n.checked_add(256))
+        .and_then(|n| n.checked_add(header_len))
         .ok_or("public HELLO listing bound overflow")?;
     let mut text = Vec::new();
     text.try_reserve_exact(capacity)?;
-    let peer = base32(hello.peer().as_bytes());
-    writeln!(
-        text,
-        "{} expires={} coverage={coverage:?}:",
-        std::str::from_utf8(&peer)?,
-        hello.expiration().as_micros()
-    )?;
+    text.push(b'`');
+    text.extend_from_slice(&peer);
+    text.extend_from_slice(prefix);
+    text.extend_from_slice(&expiration);
+    text.extend_from_slice(suffix);
     for address in hello.addresses() {
-        text.write_all(b"|- ")?;
+        text.extend_from_slice(b"|- ");
         for byte in address.as_bytes() {
-            for escaped in std::ascii::escape_default(*byte) {
-                text.push(escaped);
+            if byte.is_ascii_graphic() || *byte == b' ' {
+                text.push(*byte);
+            } else {
+                text.extend(std::ascii::escape_default(*byte));
             }
         }
         text.push(b'\n');
@@ -75,40 +84,31 @@ fn listing(
     Ok(text)
 }
 pub(crate) async fn dump<'id>(
-    owners: &mut Owners<'id>,
+    owners: &mut Owners<ps::Client<'id>>,
     signals: &mut Signals,
-    stdout: &mut Io,
+    stdout: &mut Output,
     clock: &Arc<dyn RuntimeClock>,
     settings: &Settings,
-    until: Instant,
+    bounds: Option<Bounds>,
 ) -> Result<(), Failure> {
     let reports = owners.resolver.reports.clone();
-    let now = clock.sample()?.now.as_micros();
-    let duration = u64::try_from(settings.duration.as_micros())?;
-    let expires = now
-        .checked_add(duration)
-        .filter(|n| *n != u64::MAX)
-        .ok_or("original PEERSTORE deadline overflow")?;
-    let operation = owners
-        .peerstore
-        .as_mut()
-        .ok_or("PEERSTORE owner absent")?
-        .iterate(
-            ps::Filter {
-                peer: None,
-                subsystem: Some(ps::hello::SUBSYSTEM),
-                key: Some(ps::hello::KEY),
-            },
-            expires,
-        )?;
+    let until = bounds.map(Bounds::hard);
+    let operation = owners.client.iterate(
+        ps::Filter {
+            peer: None,
+            subsystem: Some(HELLO_SUBSYSTEM),
+            key: Some(HELLO_KEY),
+        },
+        bounds.map(Bounds::expires),
+    )?;
     let mut scratch = buffer(ADDRESS_BYTES)?;
     let mut first = false;
     let mut records = 0u64;
     let mut epoch = None;
     loop {
-        let client = owners.peerstore.as_mut().ok_or("PEERSTORE owner absent")?;
+        let client = &mut owners.client;
         let event = match choose(
-            client.drive(Some(until)),
+            client.drive(until),
             &mut owners.resolver,
             Some(signals),
             until,
@@ -121,13 +121,15 @@ pub(crate) async fn dump<'id>(
                 first = !first;
                 continue;
             }
-            Wake::Signal => {
+            wake @ (Wake::Signal | Wake::Deadline) => {
                 cancel_scan(client, operation, &mut owners.resolver, until).await?;
-                return Ok(());
-            }
-            Wake::Deadline => {
+                let cause = if matches!(wake, Wake::Signal) {
+                    "canceled"
+                } else {
+                    "timed out"
+                };
                 return Err(format!(
-                    "HELLO enumeration expired after {records} records without END"
+                    "HELLO enumeration {cause} after {records} records without END"
                 )
                 .into());
             }
@@ -149,9 +151,7 @@ pub(crate) async fn dump<'id>(
                 }
                 epoch = Some(observation.epoch());
                 let record = observation.record()?.record;
-                if record.subsystem != Some(ps::hello::SUBSYSTEM)
-                    || record.key != Some(ps::hello::KEY)
-                {
+                if record.subsystem != Some(HELLO_SUBSYSTEM) || record.key != Some(HELLO_KEY) {
                     return Err("HELLO record selector mismatch".into());
                 }
                 let now = clock.sample()?.now;
@@ -164,7 +164,11 @@ pub(crate) async fn dump<'id>(
                         Ok((hello, checked.coverage()))
                     }) {
                     Ok((hello, coverage)) => {
-                        let bytes = listing(hello, coverage)?;
+                        diagnostic(
+                            &reports,
+                            format_args!("HELLO signature coverage: {coverage:?}"),
+                        );
+                        let bytes = listing(hello)?;
                         output(stdout, &bytes, &mut owners.resolver, signals, until).await?;
                         records = records.saturating_add(1);
                     }
@@ -173,7 +177,7 @@ pub(crate) async fn dump<'id>(
                         format_args!("invalid/expired public HELLO record skipped: {reason}"),
                     ),
                 }
-                let client = owners.peerstore.as_mut().ok_or("PEERSTORE owner absent")?;
+                let client = &mut owners.client;
                 if client.credit(operation)? == 0 {
                     client.next(operation, 1)?;
                 }

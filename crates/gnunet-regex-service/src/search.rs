@@ -6,12 +6,13 @@ use gnunet_regex::{
     accept::{AcceptBlock, Verified},
     first_key,
 };
-use gnunet_types::Error;
+use gnunet_types::{BlockType, Error};
+use gnunet_wire::official::dht::RouteOptions;
 
 /// Official replication level for REGEX DHT operations.
 pub const DHT_REPLICATION: u32 = 5;
 
-/// Which block can be used to advance an original REGEX query.
+/// State and accepting blocks used by REGEX publication and search.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QueryKind {
     /// State graph edge or terminal state (REGEX).
@@ -25,17 +26,18 @@ impl QueryKind {
     #[must_use]
     pub const fn block_type(self) -> u32 {
         match self {
-            Self::State => 22,
-            Self::Accept => 23,
+            Self::State => BlockType::REGEX.0,
+            Self::Accept => BlockType::REGEX_ACCEPT.0,
         }
     }
 
-    /// Official DHT options. Only accepting queries record the route.
+    /// Official DHT options. Only accepting blocks request route recording.
     #[must_use]
     pub const fn options(self) -> u32 {
+        let base = RouteOptions::DEMULTIPLEX_EVERYWHERE.bits() as u32;
         match self {
-            Self::State => 1,
-            Self::Accept => 3,
+            Self::State => base,
+            Self::Accept => base | RouteOptions::RECORD_ROUTE.bits() as u32,
         }
     }
 }

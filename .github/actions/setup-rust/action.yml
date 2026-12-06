@@ -7,9 +7,22 @@ inputs:
   targets:
     description: Additional Rust targets, separated by commas
     default: ''
+  verification:
+    description: Apply repository verification settings to this job
+    default: 'false'
 runs:
   using: composite
   steps:
+    - name: Configure the verification environment
+      if: inputs.verification == 'true'
+      shell: bash
+      run: |
+        jobs=2
+        # Bound peak compiler and linker memory on hosted Windows runners.
+        if [[ $RUNNER_OS == Windows ]]; then jobs=1; fi
+        printf '%s\n' 'CARGO_TERM_COLOR=always' 'CARGO_INCREMENTAL=0' "CARGO_BUILD_JOBS=$jobs" \
+          'CARGO_PROFILE_DEV_DEBUG=0' 'CARGO_PROFILE_TEST_DEBUG=0' 'RUSTDOCFLAGS=-D warnings' \
+          'PYTHONDONTWRITEBYTECODE=1' 'PYTHONOPTIMIZE=' >> "$GITHUB_ENV"
     - name: Install and verify the repository toolchain
       shell: bash
       env:
@@ -28,4 +41,4 @@ runs:
         restore-keys: cargo-inputs-v1-${{ runner.os }}-${{ runner.arch }}-
     - name: Fetch locked dependency inputs
       shell: bash
-      run: sh tools/ci/fetch-locked.sh
+      run: sh tools/ci/cargo-locks.sh fetch

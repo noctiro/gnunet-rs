@@ -1,6 +1,6 @@
 //! Restore capture from a fresh topology and leave the original upstream marked.
 use super::{
-    Active, Open, Session, State, Transparent,
+    Active, Listeners, Open, Session, State, Transparent, TransparentFamilies, TransparentPort,
     topology::{Event, IngressWatch},
 };
 use crate::packet_source::{Retirement, SourceEvent};
@@ -36,6 +36,118 @@ pub(super) struct Observed {
     pub(super) ingress: Ingresses,
 }
 
+pub(super) struct Candidate {
+    observed: Observed,
+    listeners: Listeners,
+}
+
+pub(super) struct ValidatedCandidate(Candidate);
+
+impl ValidatedCandidate {
+    pub(super) fn into_parts(self) -> (Ingresses, IngressWatch, Listeners) {
+        let Candidate {
+            observed: Observed { ingress, watch },
+            listeners,
+        } = self.0;
+        (ingress, watch, listeners)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Activation {
+    Startup,
+    Recovery,
+}
+
+enum ActivationError {
+    Retry(io::Error),
+    Failed(io::Error),
+}
+
+impl Activation {
+    fn after_watch(self, event: Poll<Event>, pending: bool) -> Poll<Result<(), ActivationError>> {
+        let error = match event {
+            Poll::Ready(Event::Lost(error)) => ActivationError::Retry(error),
+            Poll::Ready(Event::Returning) => ActivationError::Retry(io::Error::other(
+                "configured transparent DNS ingress changed during activation",
+            )),
+            Poll::Ready(Event::Failed(error)) => ActivationError::Failed(error),
+            Poll::Ready(Event::IngressRetired) if matches!(self, Self::Startup) => {
+                ActivationError::Retry(io::Error::new(
+                    io::ErrorKind::NetworkDown,
+                    "configured transparent DNS ingress retired during startup",
+                ))
+            }
+            Poll::Ready(Event::IngressRetired) | Poll::Pending => {
+                return if pending {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(()))
+                };
+            }
+        };
+        Poll::Ready(Err(error))
+    }
+}
+
+impl Candidate {
+    pub(super) fn bind(
+        observed: Observed,
+        families: TransparentFamilies,
+        port: TransparentPort,
+    ) -> io::Result<Self> {
+        observed
+            .ingress
+            .namespace()
+            .require(observed.watch.namespace())?;
+        if !observed.ingress.has_active() {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkDown,
+                "no configured transparent DNS ingress",
+            ));
+        }
+        let listeners = Listeners::bind(&observed.ingress, families, port)?;
+        Ok(Self {
+            observed,
+            listeners,
+        })
+    }
+
+    pub(super) async fn startup(
+        mut self,
+        configured: &ConfiguredIngresses,
+        until: Instant,
+    ) -> io::Result<ValidatedCandidate> {
+        let activate =
+            poll_fn(|cx| self.poll_activation(cx, configured, until, Activation::Startup));
+        tokio::time::timeout_at(until.into(), activate)
+            .await
+            .map_err(|_| expired())?
+            .map_err(|error| match error {
+                ActivationError::Retry(error) | ActivationError::Failed(error) => error,
+            })?;
+        Ok(ValidatedCandidate(self))
+    }
+
+    fn poll_activation(
+        &mut self,
+        cx: &mut Context<'_>,
+        configured: &ConfiguredIngresses,
+        until: Instant,
+        activation: Activation,
+    ) -> Poll<Result<(), ActivationError>> {
+        if Instant::now() >= until {
+            return Poll::Ready(Err(ActivationError::Failed(expired())));
+        }
+        let Observed { watch, ingress } = &mut self.observed;
+        let event = watch.poll(cx, ingress, configured);
+        if Instant::now() >= until {
+            return Poll::Ready(Err(ActivationError::Failed(expired())));
+        }
+        activation.after_watch(event, watch.backlogged() || watch.has_pending_return())
+    }
+}
+
 impl Observed {
     fn register(prepared: Prepared) -> io::Result<Self> {
         Ok(Self {
@@ -46,8 +158,8 @@ impl Observed {
 
     pub(super) async fn startup(
         interfaces: std::sync::Arc<ConfiguredIngresses>,
+        until: Instant,
     ) -> io::Result<Self> {
-        let until = Instant::now() + OUTAGE_LIMIT;
         let mut worker = Restart::startup(interfaces, until)?;
         let prepared = tokio::time::timeout_at(until.into(), poll_fn(|cx| worker.poll(cx)))
             .await
@@ -210,10 +322,7 @@ impl<'id> Transparent<'id> {
         let previous = std::mem::replace(&mut self.state, next);
         let restart = match previous {
             State::Restarting(restart) => Some(restart),
-            State::Active(active)
-            | State::Validating {
-                candidate: active, ..
-            } => {
+            State::Active(active) => {
                 debug_assert!(self.retiring_probe.is_none());
                 self.retiring_probe = Some(active.open.probes.retire());
                 match active.refresh {
@@ -468,16 +577,10 @@ impl<'id> Transparent<'id> {
         let Some(session) = &self.session else {
             return Poll::Ready(SourceEvent::Failed(io::ErrorKind::NotConnected.into()));
         };
-        match Open::start(
-            observed.watch,
-            observed.ingress,
-            session.families,
-            session.port,
-            session.bypass_mark,
-        ) {
-            Ok(open) => {
+        match Candidate::bind(observed, session.families, session.port) {
+            Ok(candidate) => {
                 self.state = State::Validating {
-                    candidate: Box::new(Active::new(open)),
+                    candidate: Box::new(candidate),
                     until,
                 };
                 self.poll_candidate(cx)
@@ -490,34 +593,36 @@ impl<'id> Transparent<'id> {
         let State::Validating { candidate, until } = &mut self.state else {
             return Poll::Pending;
         };
-        if Instant::now() >= *until {
-            return Poll::Ready(SourceEvent::Failed(expired()));
-        }
         let Some(session) = &self.session else {
             return Poll::Ready(SourceEvent::Failed(io::ErrorKind::NotConnected.into()));
         };
-        let open = &mut candidate.open;
-        match open.poll_watch(cx, &session.interfaces) {
-            Poll::Ready(Event::Lost(_) | Event::Returning) => {
+        let until = *until;
+        let bypass_mark = session.bypass_mark;
+        match ready!(candidate.poll_activation(
+            cx,
+            &session.interfaces,
+            until,
+            Activation::Recovery
+        )) {
+            Err(ActivationError::Retry(_)) => {
                 // Discard the candidate before attaching it. Pace retries
                 // within the original outage window.
-                let until = *until;
                 return self.defer_recovery(cx, until);
             }
-            Poll::Ready(Event::Failed(error)) => {
-                let until = *until;
+            Err(ActivationError::Failed(error)) => {
                 return self.recovery_failure(cx, until, error);
             }
-            Poll::Ready(Event::IngressRetired) | Poll::Pending => {}
-        }
-        if open.watch.backlogged() || open.watch.has_pending_return() {
-            return Poll::Pending;
+            Ok(()) => {}
         }
         // Advertise recovery only after the fresh watch's first drain. A
         // second overrun during startup cannot reset the outage deadline.
         let state = std::mem::replace(&mut self.state, State::Closed);
         if let State::Validating { candidate, .. } = state {
-            self.state = State::Active(candidate);
+            let open = match Open::activate(ValidatedCandidate(*candidate), bypass_mark) {
+                Ok(open) => open,
+                Err(error) => return self.recovery_failure(cx, until, error),
+            };
+            self.state = State::Active(Box::new(Active::new(open)));
             self.read_cursor = 0;
             Poll::Ready(SourceEvent::Attached)
         } else {
@@ -555,6 +660,34 @@ impl<'id> Transparent<'id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_start_refuses_known_topology_loss_before_publishing_ready() {
+        assert!(matches!(
+            Activation::Startup.after_watch(Poll::Ready(Event::IngressRetired), false),
+            Poll::Ready(Err(ActivationError::Retry(error))) if error.kind() == io::ErrorKind::NetworkDown
+        ));
+        let loss = io::Error::from_raw_os_error(libc::ENOBUFS);
+        assert!(matches!(
+            Activation::Startup.after_watch(Poll::Ready(Event::Lost(loss)), false),
+            Poll::Ready(Err(ActivationError::Retry(error))) if error.raw_os_error() == Some(libc::ENOBUFS)
+        ));
+    }
+
+    #[test]
+    fn activation_waits_for_the_watch_and_recovery_allows_remaining_links() {
+        for activation in [Activation::Startup, Activation::Recovery] {
+            assert!(activation.after_watch(Poll::Pending, true).is_pending());
+            assert!(matches!(
+                activation.after_watch(Poll::Pending, false),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        assert!(matches!(
+            Activation::Recovery.after_watch(Poll::Ready(Event::IngressRetired), false),
+            Poll::Ready(Ok(()))
+        ));
+    }
 
     #[test]
     fn repeated_setup_failures_keep_the_original_recovery_deadline() {

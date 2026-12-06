@@ -40,8 +40,10 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
             .inventory
             .locate(self.inventory.zone_index(zone), label.bytes());
         let row = slot.and_then(|index| self.inventory.rows[index].as_ref());
-        let _rendered = self.render(zone, label, RecordView::Edit, now, row, scratch)?;
-        let code = if let Some(index) = slot {
+        let found = self
+            .render(zone, label, RecordView::Edit, now, row, scratch)?
+            .found;
+        let code = if let Some(index) = slot.filter(|_| found) {
             let old = self.inventory.rows[index]
                 .as_ref()
                 .and_then(|row| row.hint.as_ref());
@@ -83,9 +85,13 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
         else {
             return Ok(Code::NONE);
         };
-        let old = self.inventory.rows[index]
-            .as_ref()
-            .and_then(|row| row.hint.as_ref());
+        let Some(row) = &self.inventory.rows[index] else {
+            return Err(Error::Conflict);
+        };
+        if row.records.count == 0 {
+            return Ok(Code::NONE);
+        }
+        let old = row.hint.as_ref();
         if old.map_or(&[][..], Hint::bytes) == expected && expected != replacement {
             drop(self.replace_hint(index, proposed(replacement)?, publish)?);
         }

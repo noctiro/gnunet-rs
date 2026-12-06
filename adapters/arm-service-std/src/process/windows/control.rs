@@ -3,7 +3,7 @@ use super::registry_error;
 use crate::listeners::ManagedListener;
 use crate::process::{ChildRegistry, ControlEvent, ControlMode, LaunchError, OriginalChild};
 use gnunet_native::process::ProcessWait;
-use gnunet_service_startup::{ControlSender, launch};
+use gnunet_service_startup::{ControlSender, ParentFailure, launch};
 use std::{
     io,
     mem::MaybeUninit,
@@ -22,8 +22,17 @@ struct Session {
     stop_started: bool,
     stop_exit: Option<ProcessWait>,
     signal_notice: Option<LaunchError>,
-    // Keep each original socket and its path until import or failed-child reap.
-    sources: Vec<ManagedListener>,
+    readiness: Readiness,
+}
+
+enum Readiness {
+    // A self-binding SERVICE may report readiness. A PROGRAM has no accept loop
+    // to acknowledge, even though it uses the same cooperative stop channel.
+    IfReported,
+    ListenerImport {
+        // Keep each original socket and its path until import or child reap.
+        _sources: Vec<ManagedListener>,
+    },
 }
 
 pub(super) enum Initial {
@@ -46,6 +55,11 @@ impl Prepared {
             Initial::Starting(parent) => (Some(parent), None),
             Initial::Failed(failure) => (None, Some(failure)),
         };
+        let readiness = if sources.is_empty() {
+            Readiness::IfReported
+        } else {
+            Readiness::ListenerImport { _sources: sources }
+        };
         Control(Box::write(
             self.0,
             Session {
@@ -57,7 +71,7 @@ impl Prepared {
                 stop_started: false,
                 stop_exit: None,
                 signal_notice: None,
-                sources,
+                readiness,
             },
         ))
     }
@@ -112,15 +126,19 @@ pub(crate) fn poll_control(
             match result {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(result) => {
-                    if result.is_ok() {
-                        control.sources = Vec::new();
-                    }
                     control.parent = None;
-                    Poll::Ready(
-                        result
-                            .map(|_| ControlEvent::Ready)
-                            .map_err(|error| io::Error::other(error).into()),
-                    )
+                    Poll::Ready(match result {
+                        Ok(_) => {
+                            control.readiness = Readiness::IfReported;
+                            Ok(ControlEvent::Ready)
+                        }
+                        Err(ParentFailure::Eof)
+                            if matches!(control.readiness, Readiness::IfReported) =>
+                        {
+                            Ok(ControlEvent::ReadinessUnreported)
+                        }
+                        Err(error) => Err(io::Error::other(error).into()),
+                    })
                 }
             }
         }

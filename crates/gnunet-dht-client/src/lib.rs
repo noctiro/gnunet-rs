@@ -3,7 +3,8 @@
 //! Default builds expose original-instance tokens and borrowed wire definitions
 //! without allocating or creating runtime work. Explicit `alloc` enables the
 //! bounded logical client: GET/filter/monitor intent survives MQ replacement,
-//! while one-shot PUT/offer writes are never replayed after loss.
+//! while one-shot PUT writes are never replayed after loss. `hello-offer` adds
+//! signed URL verification and submission with the same one-shot lifetime.
 #![no_std]
 #![forbid(unsafe_code)]
 #[cfg(feature = "alloc")]

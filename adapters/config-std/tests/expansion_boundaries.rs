@@ -1,8 +1,4 @@
 //! Current configuration expansion and physical-line parser boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare independent upstream regression outcomes and explicit resource limits"
-)]
 use gnunet_config::{Configuration, Environment, Error, Limits};
 use std::{io, path::PathBuf};
 

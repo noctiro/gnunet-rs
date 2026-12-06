@@ -35,10 +35,6 @@ impl Entropy for AlgebraNonce {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare independent algebra/wire/lifecycle expectations; original API errors propagate"
-)]
 fn bounded_power_and_real_small_paillier_algebra() -> Result<(), Error> {
     let key = tiny_pair()?;
     assert_eq!(
@@ -72,10 +68,6 @@ fn bounded_power_and_real_small_paillier_algebra() -> Result<(), Error> {
     Ok(())
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare independent algebra/wire/lifecycle expectations; original API errors propagate"
-)]
 fn official_counter_and_modular_homomorphic_product_preserve_original_wire() -> Result<(), Error> {
     let key = tiny_pair()?;
     let a = Ciphertext::from_integer(&U4096::from(83u8), 1);
@@ -115,10 +107,6 @@ impl Entropy for PartialFailure {
     }
 }
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "unit source assertions compare independent algebra/wire/lifecycle expectations; original API errors propagate"
-)]
 fn original_entropy_failure_cancel_and_unfinished_work_never_yield_key_or_cipher()
 -> Result<(), Error> {
     let mut keygen = Keygen::new(Limits::default())?;

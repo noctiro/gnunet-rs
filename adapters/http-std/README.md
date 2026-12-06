@@ -5,7 +5,7 @@ The transport uses the shared CLIENT Resolver, RuntimeClock and native stream
 boundary with Hyper, Rustls and URL parsing. Request, response and cancellation
 owners are shared across Unix and Windows. TCP initialization borrows the
 original descriptor or Winsock socket. TLS uses the
-[shared Rust provider](../tls-crypto-std/README.md).
+[shared Rust provider](../rustls-provider/README.md).
 
 ## Public interfaces
 
@@ -35,23 +35,29 @@ tighten; selecting a later publication cannot renew an original stream.
 
 SOAP is always POST with exact quoted SOAPAction, bounded shared body, Content-Type and Content-Length. Its redirect policy is fixed None, including307/308; HTTP errors preserve the bounded status/body so the SOAP consumer can parse a500 fault. There is no automatic HTTP mutation retry. Safe GET/HEAD may explicitly follow at most the configured redirect cap; initial HTTPS cannot downgrade. Cross-origin redirects do not inherit original origin Basic credentials. HEAD exposes selected metadata and allocates no entity body even when its Content-Length describes a large resource. No decompression is silently applied. HTTP/1 framing comes from Hyper, including length/chunked/EOF; cookies and browser behavior are outside this component.
 
-All six configured proxy modes from the original provider remain: HTTP, HTTP1.0, SOCKS4/4a and SOCKS5/local-DNS/hostname. Actual HTTP CONNECT, optional verified HTTPS proxy endpoints and bounded authentication are retained. Shared Resolver address effects are acknowledged only once an connection/proxy target effect is polled. A distinct SOCKS4 IPv4-only lookup capability is explicit. Numeric addresses alone enter native connect; no system-DNS fallback occurs. Physical socket/inner owners drop before their original Resolver connection leases retire. Original native initialization errors/warnings retain their probe ids. Proxy URI scheme/config kind should agree; exotic undocumented libcurl override behavior is not emulated.
+HTTP and HTTP/1.0 proxies support CONNECT, TLS and bounded authentication.
+SOCKS4 and SOCKS5 can resolve the destination locally; SOCKS4a and SOCKS5
+hostname mode send the name to the proxy. Local SOCKS4 lookup requests IPv4.
+TCP connections to origins and proxies preserve the Resolver's IPv6 scope and
+flow information. A locally resolved SOCKS destination uses the IP address
+allowed by the wire protocol. Each callback is acknowledged after its first
+connection or proxy request poll; the connected socket retains its Resolver lease.
+HTTP through a forward proxy uses the absolute request target and can carry
+proxy credentials. HTTPS through that proxy sends those credentials during CONNECT.
 
 ## Transport policy and bounds
 
-The Rustls config uses Mozilla trust anchors, validates the hostname and
-certificate, and checks X.509 validity with `SystemTime`. Client authentication,
-resumption and early data are disabled. TLS trust time is separate from
-`RuntimeClock` operation deadlines. `Tls::with_roots` selects caller-provided
-roots while retaining hostname and validity checks.
+`Tls::mozilla()` selects the bundled roots. The first HTTPS connection builds
+the shared Rustls configuration; plain HTTP does not initialize it.
+`Tls::with_roots` uses only the caller's roots and keeps that configuration
+private to the policy and its clones. Each HTTPS proxy or origin handshake
+verifies its own hostname and certificate using the system clock. Client
+authentication, resumption and early data are disabled.
 
 Bounds include URI8192, SOAP body1MiB, response16MiB, native64MiB per direction, bounded headers/parser buffers, frames, probes and redirects; profiles can be smaller. URI/body/action retained buffers are zeroizing/redacted. The mature libraries may retain transient parsed URL/header/TLS buffers; their complete wiping is not claimed. `bounded_io` exposes exact byte/expiry guards for an existing accepted-server owner without manufacturing HTTP or business receipts.
 
 Response body storage grows from decoded bytes within the configured body cap.
 Growth temporarily owns both allocations and wipes the old buffer before releasing it.
-
-Native proxy/TLS, cancellation and mixed-service qualification are tracked in
-[implementation status](../../IMPLEMENTATION_STATUS.md).
 
 A transport failure observed after its connection future completes is returned
 with its original cause immediately. Complete response facts and their original

@@ -130,7 +130,8 @@ impl<'a> Current<'a> {
 }
 
 /// Retains only the original address and the last reported facts for each live
-/// queue. Encoded output belongs separately to each interested subscriber.
+/// queue. Each subscriber accounts for its pending encoded output, even when
+/// several subscribers retain the same immutable frame.
 #[derive(Default)]
 pub(super) struct Queues {
     rows: Vec<Row>,

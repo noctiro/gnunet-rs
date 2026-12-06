@@ -58,7 +58,6 @@ parent control remain unchanged. Native activation imports the original listener
 set before registration and retains accept queues without rebinding. Standalone
 re-exec forwards inherited listeners to its own original child; creator path
 leases remain with their creator. See the [native transfer contract](../../adapters/native-std/SOCKET-ACTIVATION.md).
-Native qualification and remaining integration are tracked in [implementation status](../../IMPLEMENTATION_STATUS.md).
 
 ## Endpoint access
 

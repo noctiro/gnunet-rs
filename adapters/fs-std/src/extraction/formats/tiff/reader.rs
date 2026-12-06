@@ -357,6 +357,8 @@ impl<'a, E, Read: FnMut(u64, &mut [u8]) -> Result<(), E>> Tiff<'a, Read> {
             at: rows,
             end: rows_end,
             encoded_end,
+            owner_end: bound,
+            trailing_values: false,
             layout,
             order,
         }))
@@ -371,7 +373,11 @@ impl<'a, E, Read: FnMut(u64, &mut [u8]) -> Result<(), E>> Tiff<'a, Read> {
         else {
             return Ok(None);
         };
-        let (extent, data_start) = (self.input.extent, self.data_start);
+        let (data_start, extent) = if directory.trailing_values {
+            (directory.encoded_end, directory.owner_end)
+        } else {
+            (self.data_start, self.input.extent)
+        };
         let Some(bytes) = self.row_bytes(directory.at, directory.end, width)? else {
             return Ok(None);
         };
@@ -511,11 +517,19 @@ pub(super) struct Directory {
     at: u64,
     end: u64,
     encoded_end: u64,
+    owner_end: u64,
+    trailing_values: bool,
     layout: Layout,
     order: ByteOrder,
 }
 
 impl Directory {
+    /// This format stores out-of-line values between the directory and its owner's end.
+    pub(super) fn with_trailing_values(mut self) -> Self {
+        self.trailing_values = true;
+        self
+    }
+
     pub(super) const fn is_complete(&self) -> bool {
         self.at == self.end
     }
@@ -669,10 +683,6 @@ impl Row {
             Location::Inline(_) => None,
             Location::External(offset) => Some(offset),
         }
-    }
-
-    pub(super) const fn external_at_or_after(self, start: u64) -> bool {
-        matches!(self.location, Location::External(offset) if offset >= start)
     }
 
     fn entry<'field>(&self, bytes: &'field [u8]) -> Entry<'field> {

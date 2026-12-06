@@ -1,7 +1,17 @@
 # Native PILS host
 
-This adapter supplies the official PILS client and service over shared native
-local/TCP framing. Protocol and cryptographic decisions live in `gnunet-pils`.
+The native adapter separates PILS IPC from access to the initial peer key.
+The [portable engine](../../crates/gnunet-pils/) owns verification and derivation.
+
+| Feature | Operation |
+| --- | --- |
+| `client` | Observe announcements and submit SIGN, DH, KEM and FEED over IPC. |
+| `identity-read` | Read an existing private key file and return its public identity. |
+| `identity-store` | Also initialize a missing key or hold the writer lease. |
+| `initial-signer` | Transfer the initial key to a signer, as required by cooperative SECRETSHARING. |
+| `derivation` | Transfer a loaded seed into a PILS master key for contextual derivation. |
+| `local-key` | Match a caller-supplied master against the client's verified announcement. |
+| `service` | Own the durable initial key and serve PILS requests. |
 
 ## Service
 
@@ -15,12 +25,23 @@ set supplies existing listeners. Fresh local endpoints default to owner access.
 `startup::foreground_listening_with_async_ready` drives a prepared service on
 the caller's listeners. The [normal executable](../../apps/gnunet-service-pils/)
 uses this driver with its process startup, stop signals and readiness output.
+Callers that own the listener and event loop directly can use
+`startup::Prepared::into_host` and drive `service::Host` on their local or TCP
+listeners.
 
 Every accepted MQ immediately subscribes to HELLO announcements. SIGN, DHKEM,
 legacy DH and FEED retain official request numbers and original-MQ FIFO ordering.
-Only FEED generates updates; there is no periodic identity/HELLO task. The service
-encodes each announcement once. Subscriber queues retain that immutable frame
-with independent limits and write cursors, including unsent older announcements.
+Key replies are encoded into the original stream's send buffer. A FEED that
+cannot fit an empty output queue is refused before replacing the announcement.
+Canonical input addresses are borrowed; unordered addresses use shared scratch.
+The service renews the signed HELLO halfway through its lifetime while clients
+are subscribed, or on admission if renewal came due while idle. Renewal preserves
+the identity and last address set without copying the addresses to scratch.
+The service encodes each update once; subscriber queues retain immutable frames
+and independent write cursors. At most one renewal per stream is queued in the
+same FIFO with separate credit so it does not take space from key replies or
+FEED announcements. A newer publication supersedes a renewal still waiting
+to enter the FIFO.
 
 `service::Limits` bounds clients, frame bytes, retained TX frames/bytes, address
 scratch/count and syscall slices. Connection and event storage grows on admission.
@@ -29,20 +50,14 @@ live stream. Partial frames survive canceled drives.
 Shutdown closes physical streams, erases pure service secrets, then releases the
 writer lease. Write progress describes local transfer, not remote processing.
 
-## Polled native host
-
-The `service` feature also exposes `Host`, `Limits` and `Progress` for bounded
-synchronous polling of an already bound AF_UNIX stream listener. `Host::new`
-takes the original `socket2::Socket` and rejects other families, nonstream sockets
-and sockets that are not listening. The caller retains private-root and socket
-path policy. This host owns its pure service and client buffers; `poll_once`
-returns actual local activity without a background task.
-
 ## Private root
 
 `identity::load_or_create` reads or creates the exact official raw32 seed at
 `[PEER] PRIVATE_KEY`. `[PILS] SECRET_KEY_FILE` is not the active source setting.
 `load_existing` performs no creation or writer-lock acquisition.
+Use `read_public_key` for observation and `load_or_initialize_public_key` when
+the caller may initialize a missing key. Both return only the public identity.
+Key owners use `load_existing` or `load_or_create` when they need the seed or lease.
 
 The namespace owner retains an original directory, persistent lock and complete
 native file identities. Startup adoption rechecks the held key and its relative
@@ -126,7 +141,7 @@ semantics.
 ## Example
 
 ```sh
-cargo run -p gnunet-pils-host --features client --example pils-client -- SOCKET IKM
+cargo run -p gnunet-pils-host --features local-key --example pils-client -- SOCKET IKM
 ```
 
 The optional `recovery` argument enables explicit stdin checkpoints for the finite

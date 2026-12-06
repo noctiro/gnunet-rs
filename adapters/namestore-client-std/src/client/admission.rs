@@ -1,6 +1,6 @@
 //! One checked source and original request deadline through frame publication.
-use super::{Client, operations::OperationDeadline};
-use crate::{Error, Kind, Operation, SecretKey, ipc};
+use super::{Client, operations::OperationDeadline, reply::Expected};
+use crate::{Error, Operation, ipc};
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as Fault;
 use std::time::Duration;
@@ -43,16 +43,16 @@ impl<'id> Client<'id> {
     pub(super) fn append(
         &mut self,
         request: ipc::Request<'_>,
-        kind: Kind,
-        zone: Option<SecretKey>,
         until: u64,
     ) -> Result<Operation<'id>, Error> {
+        let label_bytes = self.limits.label_bytes;
         let admission = self.admit(until)?;
         let len = request.encoded_len()?;
         if request.request_id().is_some_and(|rid| rid != admission.rid) {
             return Err(Fault::Conflict.into());
         }
-        admission.submit(len, kind, zone, |_, output| request.encode(output))
+        let expected = Expected::from_request(request, label_bytes)?;
+        admission.submit(len, expected, |_, output| request.encode(output))
     }
 }
 
@@ -64,8 +64,7 @@ impl<'id> Admission<'_, 'id> {
     pub(super) fn submit(
         self,
         len: usize,
-        kind: Kind,
-        zone: Option<SecretKey>,
+        expected: Expected,
         encode: impl FnOnce(u32, &mut [u8]) -> Result<usize, Fault>,
     ) -> Result<Operation<'id>, Error> {
         let client = self.client;
@@ -86,8 +85,7 @@ impl<'id> Admission<'_, 'id> {
         }
         let operation = client.operations.insert(
             self.rid,
-            kind,
-            zone,
+            expected,
             OwnedFrame::from_zeroizing(encoded),
             self.deadline,
         )?;

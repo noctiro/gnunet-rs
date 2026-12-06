@@ -1,10 +1,5 @@
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions compare decoded wire fragments in fallible tests."
-)]
-
 use super::*;
-use gnunet_crypto::fingerprint::{self, Buffer};
+use gnunet_hash::fingerprint::{self, Buffer};
 
 const MTU: u16 = 64;
 const RETENTION: RelativeTime = RelativeTime::from_micros(100);
@@ -68,6 +63,13 @@ fn refused_attempt_keeps_its_id_and_each_admission_advances_the_original() -> Re
         },
     )?;
     assert_eq!(initial, Progress::Partial(first.1));
+    // The first eight bytes of AES256(key, "GNUNET Fragment\0") plus serial 1,
+    // and AES256(key, "FRAGACK\0" || 1u64.to_be_bytes()), computed with OpenSSL.
+    assert_eq!(first.0, 0x7182_2181_069f_5ed7_u64.to_be_bytes());
+    assert_eq!(
+        first.1,
+        0xcbad_2f41_744e_ad00_2db8_72ad_1962_7d6b_u128.to_be_bytes()
+    );
 
     let second = sender.send(
         MonoInstant(3),

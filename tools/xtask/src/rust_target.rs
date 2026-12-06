@@ -8,6 +8,9 @@ pub(super) enum OperatingSystem {
     FreeBsd,
     Android,
     Ios,
+    VisionOs,
+    TvOs,
+    MacCatalyst,
     OpenHarmony,
 }
 
@@ -20,6 +23,9 @@ impl OperatingSystem {
             Self::FreeBsd => "FreeBSD",
             Self::Android => "Android",
             Self::Ios => "iOS",
+            Self::VisionOs => "visionOS",
+            Self::TvOs => "tvOS",
+            Self::MacCatalyst => "Mac Catalyst",
             Self::OpenHarmony => "OpenHarmony",
         }
     }
@@ -43,7 +49,10 @@ impl RustTarget {
         let os = match (os_value, environment_value) {
             ("\"linux\"", Some("\"ohos\"")) => OperatingSystem::OpenHarmony,
             ("\"android\"", _) => OperatingSystem::Android,
+            ("\"ios\"", Some("\"macabi\"")) => OperatingSystem::MacCatalyst,
             ("\"ios\"", _) => OperatingSystem::Ios,
+            ("\"visionos\"", _) => OperatingSystem::VisionOs,
+            ("\"tvos\"", _) => OperatingSystem::TvOs,
             ("\"linux\"", _) => OperatingSystem::Linux,
             ("\"macos\"", _) => OperatingSystem::Macos,
             ("\"windows\"", _) => OperatingSystem::Windows,

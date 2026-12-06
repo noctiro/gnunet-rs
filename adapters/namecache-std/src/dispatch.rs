@@ -1,10 +1,10 @@
-//! Read-only lookup admission and preparation of fixed mutation receipts.
+//! Lookup admission and preparation of replies that depend on storage changes.
 
 use gnunet_namecache::{Cache, Change};
 use gnunet_service_runtime::framing::{Class, SendQueue};
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    AbsoluteTime, FrameBuffer, FrameParts, FrameView, OwnedFrame,
+    AbsoluteTime, FrameBuffer, FrameInput, FrameParts, FrameView, OwnedFrame,
     namecache::{BLOCK_PREFIX, QUERY_LEN, RESULT_LEN, Request, Response},
 };
 
@@ -31,24 +31,40 @@ pub(super) fn reserve<Origin: Copy>(
     }
 }
 
-pub(super) struct Lookup<'a> {
+pub(super) enum Lookup<'a, 'query> {
+    Answer(LookupReply<'a>),
+    Expired(ExpiredLookup<'query>),
+}
+
+impl<'a, 'query> Lookup<'a, 'query> {
+    pub(super) fn from_cache(
+        cache: &'a mut Cache,
+        rid: u32,
+        query: &'query [u8; QUERY_LEN],
+        now: AbsoluteTime,
+    ) -> Self {
+        let (expiration, body) = match cache.lookup_frame(query) {
+            Some((expiration, _)) if expiration < now => {
+                return Self::Expired(ExpiredLookup { rid, query });
+            }
+            Some(hit) => hit,
+            None => (AbsoluteTime::UNIX_EPOCH, FrameView::borrowed(&[])),
+        };
+        Self::Answer(LookupReply {
+            rid,
+            expiration,
+            body,
+        })
+    }
+}
+
+pub(super) struct LookupReply<'a> {
     rid: u32,
     expiration: AbsoluteTime,
     body: FrameView<'a>,
 }
 
-impl<'a> Lookup<'a> {
-    pub(super) fn new(cache: &'a mut Cache, rid: u32, query: &[u8; QUERY_LEN]) -> Self {
-        let (expiration, body) = cache
-            .lookup_frame(query)
-            .unwrap_or((AbsoluteTime::UNIX_EPOCH, FrameView::borrowed(&[])));
-        Self {
-            rid,
-            expiration,
-            body,
-        }
-    }
-
+impl LookupReply<'_> {
     pub(super) fn enqueue<Origin: Copy>(
         mut self,
         queue: &mut SendQueue<'_, Origin>,
@@ -69,8 +85,9 @@ impl<'a> Lookup<'a> {
         if found {
             let mut prefix = [0; BLOCK_PREFIX];
             response.encode_lookup_prefix(&mut prefix)?;
-            // A slow client must not pin spare cache capacity beyond its wire charge.
-            if let Some(body) = self.body.try_share_within(size - BLOCK_PREFIX)? {
+            // Only the fixed CACHE header may remain hidden. The send queue
+            // accounts for that backing and compacts when its spare budget is full.
+            if let Some(body) = self.body.try_share_within(size)? {
                 queue.enqueue_prefixed(&prefix, body, origin, Class::Ordinary)?;
             } else {
                 let parts = FrameParts::new(&prefix, self.body.bytes())?;
@@ -87,27 +104,64 @@ impl<'a> Lookup<'a> {
     }
 }
 
-pub(super) struct MutationReply {
-    pub delete: bool,
-    pub result: i32,
+pub(super) enum ReceiptKind {
+    Mutation { delete: bool, result: i32 },
+    ExpiredLookup,
+}
+
+pub(super) struct Receipt {
+    pub kind: ReceiptKind,
     pub frame: OwnedFrame,
 }
 
-/// The caller reserves the queue slot; allocate its fixed receipt before changing
-/// memory. The receipt can then wait for disk without retaining the request.
+pub(super) struct ExpiredLookup<'query> {
+    rid: u32,
+    query: &'query [u8; QUERY_LEN],
+}
+
+impl ExpiredLookup<'_> {
+    /// After the caller reserves a queue slot, encode the miss before removing
+    /// the block. The receipt can wait for disk without retaining its bytes.
+    pub(super) fn retire(self, cache: &mut Cache) -> Result<(Receipt, Change), Error> {
+        let mut frame = FrameBuffer::zeroed(BLOCK_PREFIX, 0)?;
+        Response::Lookup {
+            rid: self.rid,
+            expiration: AbsoluteTime::UNIX_EPOCH,
+            block: &[],
+        }
+        .encode(frame.bytes_mut())?;
+        if !cache.delete(self.query) {
+            return Err(Error::Stale);
+        }
+        Ok((
+            Receipt {
+                kind: ReceiptKind::ExpiredLookup,
+                frame: frame.freeze(),
+            },
+            Change::Delete(*self.query),
+        ))
+    }
+}
+
+/// Allocate the fixed receipt before changing memory so it can wait for disk
+/// without retaining the request. The caller reserves the queue slot.
 pub(super) fn mutate(
     cache: &mut Cache,
-    request: Request<'_>,
+    rid: u32,
+    mutation: Mutation<'_>,
     observe: impl FnOnce(Observation),
-) -> Result<(MutationReply, Option<Change>), Error> {
-    let observation = match request {
-        Request::Cache { .. } => Observation::Cache,
-        Request::Delete { .. } => Observation::Delete,
-        Request::Lookup { .. } => return Err(Error::InvalidInput),
-    };
+) -> Result<(Receipt, Option<Change>), Error> {
     let mut frame = FrameBuffer::zeroed(RESULT_LEN, 0)?;
-    observe(observation);
-    let (response, change) = cache.apply(request)?;
+    let (response, change) = match mutation {
+        Mutation::Cache(block) => {
+            observe(Observation::Cache);
+            cache.apply_cache_frame(rid, block)?
+        }
+        Mutation::Delete(query) => {
+            observe(Observation::Delete);
+            cache.apply(Request::Delete { rid, query })?
+        }
+    };
     let (delete, result) = match response {
         Response::Cache { result, .. } => (false, result),
         Response::Delete { result, .. } => (true, result),
@@ -115,11 +169,15 @@ pub(super) fn mutate(
     };
     response.encode(frame.bytes_mut())?;
     Ok((
-        MutationReply {
-            delete,
-            result,
+        Receipt {
+            kind: ReceiptKind::Mutation { delete, result },
             frame: frame.freeze(),
         },
         change,
     ))
+}
+
+pub(super) enum Mutation<'a> {
+    Cache(FrameInput<'a>),
+    Delete(&'a [u8; QUERY_LEN]),
 }

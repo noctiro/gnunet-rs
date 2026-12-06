@@ -1,13 +1,15 @@
 //! Original DATASTORE GET ownership and shared readonly index resolution.
 use super::super::{FailureScope, IndexResolver, ProviderFailure, Resolution, ports};
+use crate::index::{OnDemand, ResolvedBlock};
 use gnunet_crypto::hash512;
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    cadet::MAX_APPLICATION_MESSAGE_SIZE,
-    datastore::{Data, Response},
+    FrameBuffer,
+    cadet::{DATA_PREFIX, MAX_APPLICATION_MESSAGE_SIZE},
+    datastore::{DATA_LEN, Data, Response},
     fs::BlockType,
-    fs_cadet::REPLY_PREFIX,
+    fs_cadet::{REPLY_PREFIX, Reply},
 };
 use std::{
     fmt,
@@ -28,7 +30,7 @@ pub struct Selection {
 /// No type6 descriptor is ever exposed as a transferable encrypted block.
 pub struct Block {
     record: OwnedFrame,
-    resolved: Option<Vec<u8>>,
+    resolved: Option<ResolvedBlock>,
 }
 impl Block {
     /// Retain an original actual DATA record containing a transferable block.
@@ -37,7 +39,7 @@ impl Block {
         let Response::Data(data) = Response::decode(record.bytes())? else {
             return Err(Error::Malformed);
         };
-        if data.kind == 0 || data.kind == 6 {
+        if data.kind == BlockType::ANY.value() || data.kind == OnDemand::KIND {
             return Err(Error::Unsupported);
         }
         Ok(Self {
@@ -45,6 +47,7 @@ impl Block {
             resolved: None,
         })
     }
+
     /// Exact original DATA frame, retained separately from a resolved block.
     #[must_use]
     pub const fn record(&self) -> &OwnedFrame {
@@ -57,19 +60,74 @@ impl Block {
             return Err(Error::Malformed);
         };
         if let Some(value) = &self.resolved {
-            if data.kind != 6 {
+            if data.kind != OnDemand::KIND {
                 return Err(Error::Malformed);
             }
+            if value.query() != data.key {
+                return Err(Error::Authentication);
+            }
             Ok(Data {
-                kind: 1,
-                value,
+                kind: BlockType::DBLOCK.value(),
+                value: value.bytes(),
                 ..data
             })
-        } else if data.kind == 0 || data.kind == 6 {
+        } else if data.kind == BlockType::ANY.value() || data.kind == OnDemand::KIND {
             Err(Error::Unsupported)
         } else {
             Ok(data)
         }
+    }
+
+    pub(super) fn into_reply(
+        self,
+        selection: Selection,
+        max_block_bytes: usize,
+    ) -> Result<OwnedFrame, Error> {
+        let data = self.data()?;
+        let block_type = BlockType::new(data.kind);
+        if *data.key != selection.query
+            || (selection.block_type != BlockType::ANY && selection.block_type != block_type)
+        {
+            return Err(Error::Authentication);
+        }
+        if data.value.len() > max_block_bytes {
+            return Err(Error::TooLarge);
+        }
+        if self.resolved.is_none()
+            && matches!(block_type, BlockType::DBLOCK | BlockType::IBLOCK)
+            && hash512(data.value) != selection.query
+        {
+            return Err(Error::Authentication);
+        }
+        let mut prefix = [0; REPLY_PREFIX];
+        Reply {
+            block_type,
+            expiration: data.expiration,
+            block: data.value,
+        }
+        .encode_prefix(&mut prefix)?;
+
+        // Keep at most one DATASTORE header's overhead per waiting reply.
+        // The index worker already left space for both CADET envelopes.
+        let retained_limit = DATA_LEN + data.value.len();
+        let backing = self
+            .resolved
+            .as_ref()
+            .map_or(self.record.retained_bytes(), ResolvedBlock::retained_bytes);
+        if backing > retained_limit {
+            let frame =
+                FrameBuffer::copy_from_parts_with_headroom(&prefix, data.value, DATA_PREFIX)?;
+            if frame.retained_bytes() > retained_limit {
+                return Err(Error::Capacity);
+            }
+            return Ok(frame.freeze());
+        }
+        let (mut frame, old_prefix) = match self.resolved {
+            Some(block) => (block.into_frame(), 0),
+            None => (self.record, DATA_LEN),
+        };
+        frame.replace_prefix(old_prefix, &prefix, retained_limit)?;
+        Ok(frame)
     }
 }
 /// One original selected record rejected without settling its source selection
@@ -99,11 +157,11 @@ impl RejectedRecord {
         };
         Ok(data)
     }
-    /// The exact original72-byte descriptor only when this is such a type6 row.
+    /// The exact original descriptor only when this is such a type6 row.
     /// A malformed descriptor remains available unchanged through data().value.
-    pub fn descriptor(&self) -> Result<Option<&[u8; 72]>, Error> {
+    pub fn descriptor(&self) -> Result<Option<&[u8; OnDemand::BYTES]>, Error> {
         let data = self.data()?;
-        if data.kind != 6 {
+        if data.kind != OnDemand::KIND {
             return Ok(None);
         }
         Ok(data.value.try_into().ok())
@@ -449,8 +507,10 @@ impl<S: ports::StorePort> Datastore<S> {
         if *data.key != selection.query || data.uid < cursor {
             return Ok(self.refused_record(selection, frame, Error::Authentication));
         }
-        if data.kind == 6 && matches!(selection.block_type.value(), 0 | 1) {
-            let descriptor: [u8; 72] = match data.value.try_into() {
+        if data.kind == OnDemand::KIND
+            && matches!(selection.block_type, BlockType::ANY | BlockType::DBLOCK)
+        {
+            let descriptor = match OnDemand::decode(data.value) {
                 Ok(descriptor) => descriptor,
                 Err(_) => {
                     return self.rejected(
@@ -469,7 +529,11 @@ impl<S: ports::StorePort> Datastore<S> {
                     Failure::operation(Error::Unsupported),
                 );
             };
-            let job = match resolver.resolve(selection.query, descriptor) {
+            let job = match resolver.resolve_with_headroom(
+                selection.query,
+                descriptor,
+                DATA_PREFIX + REPLY_PREFIX,
+            ) {
                 Ok(job) => job,
                 Err(error) if error.is_fatal() => return Err(Failure::service(error)),
                 Err(error) => {
@@ -484,9 +548,10 @@ impl<S: ports::StorePort> Datastore<S> {
             });
             return Ok(Progress::Activity);
         }
-        let requested = selection.block_type.value();
-        let matching =
-            data.kind != 0 && data.kind != 6 && (requested == 0 || data.kind == requested);
+        let block_type = BlockType::new(data.kind);
+        let matching = block_type != BlockType::ANY
+            && data.kind != OnDemand::KIND
+            && (selection.block_type == BlockType::ANY || block_type == selection.block_type);
         if matching {
             if data.value.len() > self.limits.block_bytes {
                 return self.rejected(
@@ -496,28 +561,20 @@ impl<S: ports::StorePort> Datastore<S> {
                     Failure::operation(Error::TooLarge),
                 );
             }
-            if matches!(data.kind, 1 | 2) && hash512(data.value) != selection.query {
-                return self.rejected(
-                    selection,
-                    records,
-                    frame,
-                    Failure::operation(Error::Authentication),
-                );
-            }
-            if data.kind == 9 {
-                if let Err(error) = gnunet_fs::ublock::verify_envelope(data.value, &selection.query)
-                {
-                    return self.rejected(selection, records, frame, Failure::operation(error));
+            let valid = match block_type {
+                BlockType::DBLOCK | BlockType::IBLOCK if hash512(data.value) == selection.query => {
+                    Ok(())
                 }
-            } else if !matches!(data.kind, 1 | 2) {
-                return self.rejected(
-                    selection,
-                    records,
-                    frame,
-                    Failure::operation(Error::Unsupported),
-                );
+                BlockType::DBLOCK | BlockType::IBLOCK => Err(Error::Authentication),
+                BlockType::UBLOCK => {
+                    gnunet_fs::ublock::verify_envelope(data.value, &selection.query)
+                }
+                _ => Err(Error::Unsupported),
+            };
+            if let Err(error) = valid {
+                return self.rejected(selection, records, frame, Failure::operation(error));
             }
-            if self.streaming && data.kind == 9 {
+            if self.streaming && block_type == BlockType::UBLOCK {
                 self.active = Some(Active::Yielded {
                     selection,
                     cursor: data.uid.checked_add(1),
@@ -701,7 +758,7 @@ impl<S: ports::StorePort> BlockSource for Datastore<S> {
                 record,
                 records,
                 mut job,
-            } => match job.poll(cx) {
+            } => match job.poll_block(cx) {
                 Poll::Pending => {
                     self.active = Some(Active::Resolving {
                         selection,
@@ -727,8 +784,8 @@ impl<S: ports::StorePort> BlockSource for Datastore<S> {
                         Failure::new(Box::new(error), scope),
                     ))
                 }
-                Poll::Ready(Ok(bytes)) => {
-                    if bytes.len() > self.limits.block_bytes {
+                Poll::Ready(Ok(resolved)) => {
+                    if resolved.bytes().len() > self.limits.block_bytes {
                         return Poll::Ready(self.rejected(
                             selection,
                             records,
@@ -736,7 +793,7 @@ impl<S: ports::StorePort> BlockSource for Datastore<S> {
                             Failure::operation(Error::TooLarge),
                         ));
                     }
-                    if hash512(&bytes) != selection.query {
+                    if resolved.query() != &selection.query {
                         return Poll::Ready(self.rejected(
                             selection,
                             records,
@@ -744,9 +801,11 @@ impl<S: ports::StorePort> BlockSource for Datastore<S> {
                             Failure::operation(Error::Authentication),
                         ));
                     }
+                    // This state keeps the original record and the only
+                    // resolution it admitted together until the worker settles.
                     let block = Block {
                         record,
-                        resolved: Some(bytes),
+                        resolved: Some(resolved),
                     };
                     if self.retiring {
                         Poll::Ready(Ok(self.retired(selection, Retirement::Resolved(block))))

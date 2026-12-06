@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = []
 [dependencies]
-gnunet-client.workspace = true
+gnunet-client = { workspace = true, features = ["gns"] }
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-gnsrecord.workspace = true

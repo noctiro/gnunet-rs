@@ -9,9 +9,10 @@ use crate::{
     field::{G, Pow, Pow1, Q, encode, mul},
 };
 use crypto_bigint::{NonZero, Odd, U1024, U2048, U4096, modular::FixedMontyParams, nlimbs};
-use gnunet_crypto::hash512_parts;
 use gnunet_paillier::{EncryptWithWitnessJob, PublicKey};
-use gnunet_wire::official::secretsharing::{FAIR_ENCRYPTION_BYTES, FairEncryptionFields};
+use gnunet_wire::official::secretsharing::{
+    FAIR_ENCRYPTION_BYTES, FairCommitments, FairEncryptionFields,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 type Params2 = FixedMontyParams<{ nlimbs(2048) }>;
@@ -49,12 +50,17 @@ impl Fields {
             w: [0; 256],
         }
     }
-    fn as_wire(&self) -> FairEncryptionFields<'_> {
-        FairEncryptionFields {
+    fn commitments(&self) -> FairCommitments<'_> {
+        FairCommitments {
             ciphertext: &self.ciphertext,
             h: &self.h,
             t1: &self.t1,
             t2: &self.t2,
+        }
+    }
+    fn as_wire(&self) -> FairEncryptionFields<'_> {
+        FairEncryptionFields {
+            commitments: self.commitments(),
             z: &self.z,
             w: &self.w,
         }
@@ -237,15 +243,7 @@ impl FairProver {
                     }
                     let t2 = mul(&gm, &random, &self.params4);
                     self.fields.t2.copy_from_slice(t2.to_be_bytes().as_ref());
-                    let digest = hash512_parts(&[
-                        &self.fields.ciphertext,
-                        &self.fields.h,
-                        &self.fields.t1,
-                        &self.fields.t2,
-                    ]);
-                    let mut padded = [0; 256];
-                    padded[192..].copy_from_slice(&digest);
-                    let e = U2048::from_be_slice(&padded);
+                    let e: U2048 = crate::fair::challenge(&self.fields.commitments()).resize();
                     self.fields.z = checked_response(secrets.beta()?, &e, &secrets.share)?;
                     self.work = Work::W(Pow::new(&secrets.nonce, &e, 512, &self.params2)?);
                 }

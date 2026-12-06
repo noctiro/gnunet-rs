@@ -324,8 +324,8 @@ impl RouteQuery {
     }
 }
 
-/// Begin the same actual correlated read-only query for an observed interface
-/// bound to an original live helper epoch; it grants no route ownership.
+/// Begin a correlated read-only query for an observed interface bound to its
+/// original live packet epoch; it grants no route ownership.
 pub(crate) fn query(
     epoch: Epoch,
     info: Info,
@@ -334,7 +334,7 @@ pub(crate) fn query(
     gateway: Option<IpAddr>,
     until: Instant,
 ) -> Result<RouteQuery, AdminFailure> {
-    crate::helper::check_interface(&epoch, &info, until)?;
+    crate::admin::check_interface(&epoch, &info, until)?;
     network(destination, prefix)?;
     if gateway.is_some_and(|g| g.is_ipv4() != destination.is_ipv4()) {
         return Err(crate::platform::invalid("query gateway family").into());

@@ -4,9 +4,80 @@ use gnunet_crypto::gns::{EdkeySecret, PkeySecret};
 use gnunet_gnscrypto::{Label, ZoneSecret};
 use gnunet_gnsrecord::{RecordData, RecordFlags, RecordSet, RecordType};
 use gnunet_identity::{KeyType, SecretKeyView};
-use gnunet_namestore::{Filter, normalize_records};
+use gnunet_namestore::{Filter, MAX_LABEL_BYTES, normalize_records};
 use gnunet_types::Error;
 use zeroize::Zeroizing;
+
+/// Wall times owned by one original NAMESTORE stream and its admitted reply.
+/// The host still owns monotonic stream and reply deadlines.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamObservation {
+    opened_at: u64,
+    received_at: u64,
+    reply_deadline: u64,
+}
+
+impl StreamObservation {
+    /// Bind receipt and its finite replacement budget to the original stream.
+    pub fn new(opened_at: u64, received_at: u64, reply_deadline: u64) -> Result<Self, Error> {
+        if reply_deadline <= received_at || reply_deadline == u64::MAX {
+            return Err(Error::Deadline);
+        }
+        Ok(Self {
+            opened_at,
+            received_at,
+            reply_deadline,
+        })
+    }
+
+    fn withdrawal_deadline(self, expiry: u64, records: &[RecordData<'_>]) -> Option<u64> {
+        if expiry == 0 || expiry < self.opened_at || expiry > self.received_at {
+            return None;
+        }
+        // Only an explicit absolute maintenance marker can outlive the
+        // source expiration. A nickname supplied alongside it carries
+        // no authority, and a stale reply with ordinary records stays stale.
+        let mut marker = false;
+        for record in records {
+            match record.record_type {
+                RecordType::TOMBSTONE
+                    if record.flags == RecordFlags::PRIVATE.union(RecordFlags::MAINTENANCE)
+                        && record.data.is_empty()
+                        && record.expiration_time == expiry =>
+                {
+                    marker = true;
+                }
+                RecordType::NICK if record.flags.contains(RecordFlags::SUPPLEMENTAL) => {}
+                _ => return None,
+            }
+        }
+        marker.then_some(self.reply_deadline)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Observation {
+    At(u64),
+    Stream(StreamObservation),
+}
+
+impl Observation {
+    pub(crate) const fn received_at(self) -> u64 {
+        match self {
+            Self::At(now) => now,
+            Self::Stream(stream) => stream.received_at,
+        }
+    }
+
+    fn withdrawal_deadline(self, expiry: u64, records: &[RecordData<'_>]) -> Result<u64, Error> {
+        match self {
+            Self::At(_) => Err(Error::Deadline),
+            Self::Stream(stream) => stream
+                .withdrawal_deadline(expiry, records)
+                .ok_or(Error::Deadline),
+        }
+    }
+}
 
 /// Finite per-label preparation limits.
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +94,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             records: gnunet_gnscrypto::MAX_RECORDS,
-            label_bytes: 255,
+            label_bytes: MAX_LABEL_BYTES,
             plaintext_bytes: gnunet_gnsrecord::MAX_BLOCK_SIZE,
         }
     }
@@ -72,7 +143,7 @@ pub(crate) const EMPTY_RECORD: RecordData<'static> = RecordData {
 pub(crate) fn validate_input(input: &Input<'_>, limits: Limits, now: u64) -> Result<(), Error> {
     if limits.records == 0
         || limits.records > gnunet_gnscrypto::MAX_RECORDS
-        || limits.label_bytes > 255
+        || limits.label_bytes > MAX_LABEL_BYTES
         || limits.plaintext_bytes > gnunet_gnsrecord::MAX_BLOCK_SIZE
     {
         return Err(Error::InvalidInput);
@@ -125,10 +196,17 @@ pub(crate) struct Projection<'records, 'data> {
     pub private: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Lifetime {
+    pub expiration: u64,
+    pub minimum_relative: Option<u64>,
+}
+
 pub(crate) struct Source<'records, 'data> {
     original: &'records [RecordData<'data>],
     label: &'data [u8],
-    local_expiry: u64,
+    local: Option<Lifetime>,
+    has_private: bool,
     now: u64,
     destinations: Destinations,
 }
@@ -136,31 +214,60 @@ pub(crate) struct Source<'records, 'data> {
 impl<'records, 'data> Source<'records, 'data> {
     pub(crate) fn read(
         input: &Input<'data>,
-        now: u64,
+        observation: Observation,
         destinations: Destinations,
         records: &'records mut [RecordData<'data>],
     ) -> Result<Option<Self>, Error> {
         if input.records.is_empty() {
             return Ok(None);
         }
-        if destinations.local() && input.source_expiry <= now {
-            return Err(Error::Deadline);
-        }
         let original = records
             .get_mut(..input.records.len())
             .ok_or(Error::Capacity)?;
+        let mut minimum_relative: Option<u64> = None;
+        let mut has_private = false;
         for (slot, record) in original.iter_mut().zip(input.records.iter()) {
             let record = record?;
             record.validate_fixed_size()?;
+            if destinations.local() {
+                has_private |= record.flags.contains(RecordFlags::PRIVATE);
+                if record.has_relative_expiration() {
+                    minimum_relative =
+                        Some(minimum_relative.map_or(record.expiration_time, |ttl| {
+                            ttl.min(record.expiration_time)
+                        }));
+                }
+            }
             *slot = record;
         }
+        let now = observation.received_at();
+        let local = if destinations.local() {
+            let expiration = if input.source_expiry <= now {
+                observation.withdrawal_deadline(input.source_expiry, original)?
+            } else {
+                input.source_expiry
+            };
+            Some(Lifetime {
+                expiration,
+                minimum_relative,
+            })
+        } else {
+            None
+        };
         Ok(Some(Self {
             original,
             label: input.label,
-            local_expiry: input.source_expiry,
+            local,
+            has_private,
             now,
             destinations,
         }))
+    }
+
+    /// If a public projection exists and no source record is private, the
+    /// same normalized records serve both lanes. Their lifetimes stay separate.
+    pub(crate) fn shared_local_lifetime(&self) -> Option<Lifetime> {
+        if self.has_private { None } else { self.local }
     }
 
     pub(crate) fn project<'out>(
@@ -183,31 +290,43 @@ impl<'records, 'data> Source<'records, 'data> {
             indices,
             critical,
         )?;
-        let expiration = match lane {
-            Lane::Public if selected.records().is_empty() => return Ok(None),
+        // Some NAMESTORE implementations append the apex nickname even to a
+        // tombstone-only row. A supplemental nickname cannot stand on its own.
+        let count = if selected.records().iter().all(|record| {
+            record.record_type == RecordType::NICK
+                && record.flags.contains(RecordFlags::SUPPLEMENTAL)
+        }) {
+            0
+        } else {
+            selected.records().len()
+        };
+        let Lifetime {
+            expiration,
+            minimum_relative,
+        } = match lane {
+            Lane::Public if count == 0 => return Ok(None),
             Lane::Public
                 if self.destinations == Destinations::PublicOnly
                     && selected.expires() <= self.now =>
             {
                 return Err(Error::Deadline);
             }
-            Lane::Public => selected.expires(),
-            Lane::Local => self.local_expiry,
+            Lane::Public => Lifetime {
+                expiration: selected.expires(),
+                minimum_relative: selected
+                    .records()
+                    .iter()
+                    .filter(|r| r.has_relative_expiration())
+                    .map(|r| r.expiration_time)
+                    .min(),
+            },
+            Lane::Local => self.local.ok_or(Error::Conflict)?,
         };
-        let count = selected.records().len();
-        let lifetimes = match lane {
-            Lane::Public => selected.records(),
-            Lane::Local => self.original,
-        };
-        let minimum_relative = lifetimes
-            .iter()
-            .filter(|r| r.has_relative_expiration())
-            .map(|r| r.expiration_time)
-            .min();
-        let private = selected
-            .records()
-            .iter()
-            .any(|r| r.flags.contains(RecordFlags::PRIVATE));
+        let private = matches!(lane, Lane::Local)
+            && self.has_private
+            && selected.records()[..count]
+                .iter()
+                .any(|r| r.flags.contains(RecordFlags::PRIVATE));
         let records = &mut scratch[..count];
         for record in records.iter_mut().filter(|r| r.has_relative_expiration()) {
             record.expiration_time = self.now.saturating_add(record.expiration_time);

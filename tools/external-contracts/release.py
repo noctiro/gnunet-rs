@@ -16,20 +16,21 @@ from scan import FOUNDATIONS, REVISION, SUBSYSTEMS
 from verify import DATA, ROOT, Invalid, LOCK_SHA256, indexed, need, read_data, validate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from reference_policy import published_target
+from reference.policy import published_target
 
 # Review pin, not a regeneratable implementation-status cache. New semantics
 # require an explicit additive delta review and pin change, preserving the floor.
 STAGE1_LOCK_SHA256 = "4383f92e780fe2cbeece121429691bde7957d61ee7181b0a03adc156d2b46f4a"
-RELEASE_LOCK_SHA256 = "be2eabe84b39f547647a90eabcc395fab3a25b49185426b06cc3c641bb09e4f6"
+RELEASE_LOCK_SHA256 = "ea677c0f0557e108908b8e5bf0506230eb59c43e3fd8babc54c679f4614d4af8"
 # Only a repository review can pin a catalog. Evidence cannot select it.
-REVIEW_CATALOG_SHA256 = "ffebf981728b4c8d1ee0dbc0ac255c45bd38c31d1ccfa3d89c9670fd2672219d"
+REVIEW_CATALOG_SHA256 = "258b6af10db19fbec3263a2106826d16b3cb4cadcf45e40d9d27d3408816d49a"
 REVIEW_CATALOG_NAME = "release-review-catalog.json"
 DIRECTIONS = {"C-to-Rust", "Rust-to-C", "mixed", "negative", "recovery", "artifact", "oracle"}
 SLOT_FIELDS = ("profile", "direction", "adapter")
 PUBLICATION_FILES = ("archive", "signature", "signing_key", "verification")
 GENERATED_DIRS = {"target", ".git", "__pycache__"}
 EVIDENCE_INDEX = "spec/gnunet/external/release-evidence.json"
+VERIFICATION_ERRORS = (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError)
 
 
 def sha(path):
@@ -316,8 +317,9 @@ def reviewed_additions(requirements, survey, drafts, data, reference_source):
     _, raw = pinned_bytes(data, {"path": REVIEW_CATALOG_NAME, "sha256": REVIEW_CATALOG_SHA256})
     catalog = decode_json(raw)
     publication = ("published_reference",) if isinstance(catalog, dict) and "published_reference" in catalog else ()
+    shared = ("implementation_input_scopes",) if isinstance(catalog, dict) and "implementation_input_scopes" in catalog else ()
     shape(catalog, ("schema", "kind", "stage2_lock_sha256", "reference_revision",
-                    "operations", "profiles", "cases", "adapters", "dispositions") + publication, "review catalog")
+                    "operations", "profiles", "cases", "adapters", "dispositions") + publication + shared, "review catalog")
     need(type(catalog["schema"]) is int and catalog["schema"] == 2
          and catalog["kind"] == "external-release-review-catalog"
          and catalog["stage2_lock_sha256"] == RELEASE_LOCK_SHA256
@@ -372,12 +374,25 @@ def reviewed_additions(requirements, survey, drafts, data, reference_source):
 
     all_ops = retained_ops | operations
     original_ops = retained_ops | draft_ops
+    input_scopes = catalog.pop("implementation_input_scopes", {})
+    need(isinstance(input_scopes, dict), "invalid shared implementation input scopes")
+    for name, scope in input_scopes.items():
+        string(name, "implementation input scope identity")
+        validate_input_scope(scope)
+    used_scopes = set()
     profile_operations = {}
     for profile in profiles.values():
         shape(profile, ("id", "required_components", "forbidden_data_plane_substitutions",
                         "required_operations", "implementation_inputs"), "reviewed profile")
         string(profile["id"], "reviewed profile identity")
-        validate_input_scope(profile["implementation_inputs"])
+        scope = profile["implementation_inputs"]
+        if isinstance(scope, str):
+            need(scope in input_scopes, "reviewed profile uses an unknown implementation input scope")
+            used_scopes.add(scope)
+            # Bind the concrete paths in the receipt review, independent of the catalog spelling.
+            profile["implementation_inputs"] = input_scopes[scope]
+        else:
+            validate_input_scope(scope)
         components = unique_strings(profile["required_components"], "required production components")
         forbidden = profile["forbidden_data_plane_substitutions"]
         need(isinstance(forbidden, list), "invalid forbidden data plane substitutions")
@@ -393,6 +408,7 @@ def reviewed_additions(requirements, survey, drafts, data, reference_source):
                  and set(previous.get("forbidden_data_plane_substitutions", ())) <= set(forbidden),
                  "review reduced the retained profile")
         profile_operations[profile["id"]] = names
+    need(used_scopes == input_scopes.keys(), "unused implementation input scope")
 
     used_operations = set()
     used_adapters = set()
@@ -501,25 +517,53 @@ def read_adapter(adapter):
     string(adapter["review"], "semantic verifier review")
     _, raw = pinned_bytes(ROOT, {"path": adapter["script"], "sha256": adapter["sha256"]})
     if not support:
-        return raw, None
-    ref = adapter["support"]
-    _, shared = pinned_bytes(ROOT, ref)
-    module = Path(ref["path"])
-    need(module.suffix == ".py" and module.stem.isidentifier() and ref["path"] != adapter["script"],
-         "invalid semantic verifier support module")
-    return raw, (module.stem, shared)
+        return raw, ()
+    refs = adapter["support"]
+    if isinstance(refs, dict):
+        shape(refs, ("path", "sha256"), "adapter support")
+        refs = [{**refs, "module": Path(refs["path"]).stem}]
+    need(isinstance(refs, list) and refs, "empty/invalid adapter support")
+    modules, files = {}, {adapter["script"]}
+    for ref in refs:
+        shape(ref, ("module", "path", "sha256"), "adapter support")
+        name, path = ref["module"], ref["path"]
+        string(name, "adapter support module")
+        parts = name.split(".")
+        module = relative(path)
+        need(all(part.isascii() and part.isidentifier() for part in parts)
+             and module.parts[-len(parts):] == (*parts[:-1], parts[-1] + ".py")
+             and path not in files and name not in modules
+             and not any(name.startswith(old + ".") or old.startswith(name + ".") for old in modules),
+             "invalid or duplicate semantic verifier support module")
+        _, shared = pinned_bytes(ROOT, {"path": path, "sha256": ref["sha256"]})
+        modules[name] = shared
+        files.add(path)
+    return raw, tuple(modules.items())
 
 
 def adapter_stdin(sources):
     entry, support = sources
-    if support is None:
+    if not support:
         return entry
-    name, shared = support
-    # Load only the pinned support bytes into the isolated interpreter.
+    # Virtual packages have no search path. Only preloaded, pinned siblings
+    # can satisfy a package import in the isolated interpreter.
     return ("import sys\nfrom types import ModuleType\n"
-            f"support = ModuleType({name!r})\n"
-            "sys.modules[support.__name__] = support\n"
-            f"exec(compile({shared!r}, '<adapter support>', 'exec'), support.__dict__)\n"
+            f"for name, raw in {support!r}:\n"
+            "    parts = name.split('.')\n"
+            "    for end in range(1, len(parts) + 1):\n"
+            "        key = '.'.join(parts[:end])\n"
+            "        parent = '.'.join(parts[:end - 1])\n"
+            "        module = sys.modules.get(key)\n"
+            "        if module is None:\n"
+            "            module = sys.modules[key] = ModuleType(key)\n"
+            "            module.__package__ = parent\n"
+            "            if parent:\n"
+            "                setattr(sys.modules[parent], parts[end - 1], module)\n"
+            "            if key != name:\n"
+            "                module.__path__ = []\n"
+            "        elif key == name or getattr(module, '__path__', None) != []:\n"
+            "            raise ValueError('adapter support collides with a loaded module: ' + key)\n"
+            "    exec(compile(raw, '<adapter support ' + name + '>', 'exec'), module.__dict__)\n"
             f"exec(compile({entry!r}, '<adapter entry>', 'exec'))\n").encode()
 
 
@@ -544,6 +588,18 @@ def receipt_files(receipt):
     return [*receipt["artifacts"], *build["binaries"], *build["inputs"],
             build["receipt"], receipt["observation"], receipt["review"], *publication_files(receipt).values(),
             *(ref for process in receipt["processes"] for ref in process_files(process))]
+
+
+def _expected_process_exit(receipt, role):
+    # The official native UDP daemon returns GNUNET_OK (1) after a graceful stop.
+    # The reviewed adapter still proves the original wait status and shutdown.
+    if (role == "c-communicator"
+            and receipt["requirement"] == "communicator.udp:case:1"
+            and receipt["adapter"] == "peer-udp-linux"
+            and receipt["profile"] in ("udp-private-linux-ipv4-peer", "udp-private-linux-ipv6-peer")
+            and receipt["direction"] in ("C-to-Rust", "Rust-to-C")):
+        return 1
+    return 0
 
 
 def verify_receipt_artifacts(receipt, evidence_root):
@@ -579,7 +635,9 @@ def verify_receipt_artifacts(receipt, evidence_root):
         binary = process["binary"]["sha256"]
         need(binary in built_digests, "process binary is absent from the build provenance")
         need(process["binary_before"] == process["binary_after"] == binary, "binary changed during process epoch")
-        need(type(process["exit_code"]) is int and process["exit_code"] == 0 and process["termination"] == "exited", "owned process failed/forced/still live")
+        need(type(process["exit_code"]) is int
+             and process["exit_code"] == _expected_process_exit(receipt, process["role"])
+             and process["termination"] == "exited", "owned process failed/forced/still live")
         need(isinstance(process["argv"], list) and process["argv"] and all(isinstance(x, str) for x in process["argv"]), "missing process argv")
         need(isinstance(process["loaded_files_before"], dict) and process["loaded_files_before"] == process["loaded_files_after"], "loaded dependency drift")
         # File-backed images must be actual retained bytes, never UUID-only
@@ -681,10 +739,20 @@ def verify_receipt(raw_receipt, receipt_path, cases, profiles, current_inputs, s
     return slot_key(case, slot)
 
 
-def evaluate(requirements, bundles, requirements_sha, survey, data=DATA, reference_source=None):
-    evidence = [(bundle, bundle.records(requirements_sha)) for bundle in bundles]
+def review_inputs(requirements, survey, data, reference_source):
     inventories = semantic_summaries(requirements, survey, data)
-    additions = reviewed_additions(requirements, survey, inventories, data, reference_source)
+    return inventories, reviewed_additions(requirements, survey, inventories, data, reference_source)
+
+
+def evaluate(requirements, bundles, requirements_sha, survey, data=DATA, reference_source=None):
+    report, _ = evaluate_reviewed(requirements, bundles, requirements_sha, survey,
+                                  review_inputs(requirements, survey, data, reference_source), reference_source)
+    return report
+
+
+def evaluate_reviewed(requirements, bundles, requirements_sha, survey, review, reference_source):
+    evidence = [(bundle, bundle.records(requirements_sha)) for bundle in bundles]
+    inventories, additions = review
     cases = indexed(requirements["case_obligations"], "case")
     profiles = indexed(requirements["reviewed_partial_profiles"], "profile")
     adapters = indexed(requirements["evidence_adapters"], "semantic adapter")
@@ -722,10 +790,12 @@ def evaluate(requirements, bundles, requirements_sha, survey, data=DATA, referen
     for bundle, _ in evidence:
         bundle.verify_unchanged()
     unknowns = [x["id"] for x in requirements["unknowns"] if x["id"] not in dispositions]
-    pending_slots, pending_cases = [], []
+    verified_slots, pending_slots, pending_cases = [], [], []
     for case in cases.values():
-        slots = [dict(slot, case=case["id"]) for slot in case["evidence_slots"]
-                 if slot_key(case, slot) not in keys]
+        slots = []
+        for slot in case["evidence_slots"]:
+            target = verified_slots if slot_key(case, slot) in keys else slots
+            target.append(dict(slot, case=case["id"]))
         pending_slots.extend(slots)
         if case["profile_direction_review"] != "reviewed" or not case["evidence_slots"] or slots:
             pending_cases.append(case["id"])
@@ -754,8 +824,43 @@ def evaluate(requirements, bundles, requirements_sha, survey, data=DATA, referen
             for section in ("operations", "cases", "profiles", "adapters", "dispositions")
         }
     report["implementation_input_count"] = len({path for snapshot in snapshots.values() for path in snapshot})
+    report["verified_evidence_slots"] = verified_slots
     report["pending_evidence_slots"] = pending_slots
-    return report
+    return report, {name: (profiles[name]["implementation_inputs"], before)
+                    for name, before in snapshots.items()}
+
+
+def independent_reports(requirements, roots, requirements_sha, survey, data, reference_source):
+    """Check private, fully assembled candidates within one reference scan."""
+    review = review_inputs(requirements, survey, data, reference_source)
+    results = []
+    checked = []
+    for root in roots:
+        row = {"bundle": str(root)}
+        try:
+            bundle = EvidenceBundle.read(root)
+            report, inputs = evaluate_reviewed(requirements, [bundle], requirements_sha, survey,
+                                               review, reference_source)
+            checked.append((bundle, inputs, row))
+            row["report"] = report
+        except VERIFICATION_ERRORS as error:
+            row["error"] = str(error)
+        results.append(row)
+
+    # A previously accepted candidate may have been checked before another
+    # slot ran. Recheck its index and build inputs before handing it back.
+    current = {}
+    for bundle, inputs, row in checked:
+        try:
+            bundle.verify_unchanged()
+            for name, (scope, before) in inputs.items():
+                if name not in current:
+                    current[name] = implementation_inputs(ROOT, scope)
+                need(current[name] == before, "profile inputs changed during release verification: " + name)
+        except VERIFICATION_ERRORS as error:
+            del row["report"]
+            row["error"] = str(error)
+    return results
 
 
 def release_state(unknowns, pending_cases, pending_semantic_review, reference_source_checked):
@@ -779,11 +884,19 @@ def main():
     parser.add_argument("--reference-source", type=Path, default=os.environ.get("GNUNET_REFERENCE_SOURCE"))
     parser.add_argument("--evidence-bundle", type=Path, action="append",
                         help="Read ROOT/index.json and resolve its files under ROOT (repeatable)", metavar="ROOT")
+    parser.add_argument("--independent-bundles", action="store_true",
+                        help="Report each staged bundle separately under one reference check")
     parser.add_argument("--evidence-index", type=Path, help="Use a custom index for single-root evidence")
     parser.add_argument("--evidence-root", type=Path, help="Set the artifact root for single-root evidence")
+    parser.add_argument("--no-evidence", action="store_true",
+                        help="Check the reference and requirements with an empty evidence set")
     args = parser.parse_args()
     if args.evidence_bundle and (args.evidence_index is not None or args.evidence_root is not None):
         parser.error("--evidence-bundle cannot be combined with --evidence-index or --evidence-root")
+    if args.no_evidence and (args.evidence_bundle or args.evidence_index is not None or args.evidence_root is not None):
+        parser.error("--no-evidence cannot be combined with evidence inputs")
+    if args.independent_bundles and (args.strict or not args.evidence_bundle):
+        parser.error("--independent-bundles requires explicit bundles and cannot be strict")
     legacy = read_data()
     validate(*legacy, source=args.reference_source)
     data = DATA / "history/stage1" if args.historical_stage1 else DATA
@@ -791,18 +904,24 @@ def main():
     validate_requirements(requirements, survey, schema, legacy, data, args.reference_source)
     if args.reference_source:
         need(tracked_inputs(args.reference_source) == survey["paths"], "whole reference survey path/type/source drift")
-    if args.evidence_bundle:
-        bundles = [EvidenceBundle.read(root) for root in args.evidence_bundle]
+    if args.independent_bundles:
+        report = independent_reports(requirements, args.evidence_bundle, lock["requirements_sha256"],
+                                     survey, data, args.reference_source)
+        read_requirements(data, historical=args.historical_stage1)
     else:
-        index_path = args.evidence_index or Path(os.environ.get("GNUNET_RELEASE_EVIDENCE_INDEX", data / "release-evidence.json"))
-        evidence_root = args.evidence_root or Path(os.environ.get("GNUNET_RELEASE_EVIDENCE_ROOT", ROOT))
-        bundles = [EvidenceBundle.read(evidence_root, index_path)]
-    report = evaluate(requirements, bundles, lock["requirements_sha256"], survey, data, args.reference_source)
+        if args.no_evidence:
+            bundles = []
+        elif args.evidence_bundle:
+            bundles = [EvidenceBundle.read(root) for root in args.evidence_bundle]
+        else:
+            index_path = args.evidence_index or Path(os.environ.get("GNUNET_RELEASE_EVIDENCE_INDEX", data / "release-evidence.json"))
+            evidence_root = args.evidence_root or Path(os.environ.get("GNUNET_RELEASE_EVIDENCE_ROOT", ROOT))
+            bundles = [EvidenceBundle.read(evidence_root, index_path)]
+        report = evaluate(requirements, bundles, lock["requirements_sha256"], survey, data, args.reference_source)
     if REVIEW_CATALOG_SHA256 is not None and not args.historical_stage1:
         file_ref(data, {"path": REVIEW_CATALOG_NAME, "sha256": REVIEW_CATALOG_SHA256})
     if args.reference_source:
         need(tracked_inputs(args.reference_source) == survey["paths"], "reference inputs changed during release verification")
-    report["reference_source_checked"] = args.reference_source is not None
     # The full pending identities make omissions independently inspectable.
     print(json.dumps(report, sort_keys=True), flush=True)
     if args.strict:
@@ -812,5 +931,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (Invalid, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+    except VERIFICATION_ERRORS as error:
         raise SystemExit("external-release: " + str(error)) from error

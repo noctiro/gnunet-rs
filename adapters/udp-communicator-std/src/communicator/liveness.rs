@@ -246,6 +246,11 @@ impl Communicator<'_> {
         }
         if now != self.last_clock {
             self.last_clock = now;
+            if let Some(state) = &mut self.discovery {
+                state
+                    .validations
+                    .expire(now, |lease| self.endpoints.retire_lease(lease));
+            }
             self.endpoints.advance_liveness(now);
             self.peers.advance_liveness(now);
         }
@@ -314,10 +319,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "check observable wakeups and slot order"
-    )]
     fn refreshed_minimum_and_reused_page_keep_the_original_deadline_order() -> Result<(), Error> {
         let limit = 2 * PAGE_SLOTS + 1;
         let mut rows = Slots::new(limit)?;

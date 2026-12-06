@@ -1,8 +1,4 @@
 //! Actual provider checks using independent stored/fixed-Huffman zlib fixtures.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions verify exact codec bytes, framing rejection and reset boundaries"
-)]
 
 use gnunet_fs::metadata::{CodecError, Inflater, Progress};
 use gnunet_fs_codec::Inflate;

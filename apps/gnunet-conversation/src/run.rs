@@ -46,7 +46,7 @@ pub(super) struct Facts {
     native_write_events: u64,
     retry_first: Option<(&'static str, io::Error)>,
     retry_last: Option<(&'static str, io::Error)>,
-    gns_last: Option<gnunet_gns_host::tld::Diagnostics>,
+    gns_last: Option<gnunet_gns_api_host::lookup::Diagnostics>,
     gns_attempts: u64,
     media_first: Option<media::Report>,
     media_last: Option<media::Report>,

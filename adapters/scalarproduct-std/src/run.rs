@@ -1,10 +1,9 @@
 //! Explicit local futures keep borrowed SDK brands on their own pinned stack.
 use crate::{Error, SessionReport, Sources};
 use gnunet_cadet_host as cadet;
-use gnunet_crypto::Entropy;
 use gnunet_service_runtime::framing::Framed;
 use gnunet_seti_client_host as seti;
-use gnunet_types::Error as Fault;
+use gnunet_types::{Entropy, Error as Fault};
 use std::{
     cell::{Cell, RefCell},
     future::poll_fn,
@@ -157,6 +156,7 @@ pub(crate) async fn session(
         };
     // Keep this guard until every actual native owner and core debt is retired.
     let _key_lease = prepared.lease;
+    let bounds = prepared.bounds;
     if let Some(cause) = control.reason() {
         io.retire();
         return SessionReport {
@@ -167,16 +167,16 @@ pub(crate) async fn session(
         };
     }
     let admission = (|| -> Result<(), Error> {
-        if tokio::time::Instant::now() >= prepared.native_until {
+        if tokio::time::Instant::now() >= bounds.native() {
             return Err(Fault::Deadline.into());
         }
-        if sources.clock().sample()?.now.as_micros() >= prepared.canonical_until {
+        if sources.clock().sample()?.now >= bounds.canonical() {
             return Err(Fault::Deadline.into());
         }
         if let Some(cause) = control.reason() {
             return Err(cause.into());
         }
-        if tokio::time::Instant::now() >= prepared.native_until {
+        if tokio::time::Instant::now() >= bounds.native() {
             return Err(Fault::Deadline.into());
         }
         Ok(())
@@ -200,13 +200,9 @@ pub(crate) async fn session(
     let core = crate::backend::Computation::new(
         &brand,
         profile,
-        role,
-        prepared.session,
-        prepared.peer,
-        prepared.values,
+        prepared.computation,
         limits,
         key,
-        prepared.canonical_origin,
         &mut entropy,
     );
     let core = match core {
@@ -221,13 +217,14 @@ pub(crate) async fn session(
             };
         }
     };
-    let listener_source = match sources.seti.duplicate() {
-        Ok(source) => source,
+    let seti_ports = match state::SetiPorts::new(sources.seti, &mut set_brand, &mut listener_brand)
+    {
+        Ok(ports) => ports,
         Err(error) => {
             io.retire();
             return SessionReport {
                 role: Some(role),
-                primary: Some(error.into()),
+                primary: Some(error),
                 physical_closed: true,
                 ..SessionReport::default()
             };
@@ -255,16 +252,14 @@ pub(crate) async fn session(
         core,
         cadet,
         io,
-        sources.seti,
-        listener_source,
-        &mut set_brand,
-        &mut listener_brand,
+        seti_ports,
         entropy,
-        limits,
-        prepared.canonical_until,
-        prepared.native_until,
-        control,
-        role,
+        state::Operation {
+            bounds,
+            limits,
+            control,
+            role,
+        },
     ) {
         Ok(state) => state,
         Err(error) => {

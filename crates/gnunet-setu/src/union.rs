@@ -3,9 +3,10 @@
 use crate::{
     Codec,
     ibf::{Cell, Key, Order},
+    mode::MIN_FILTER_BUCKETS,
     set::{Element, Snapshot},
     strata::Strata,
-    wire::{Abi, Element as Borrowed, Options, Peer, Status},
+    wire::{Abi, ApplicationContext, Element as Borrowed, Options, Peer, STRATA_PREFIX, Status},
 };
 use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
 use gnunet_resources::try_reserve_bounded_deque;
@@ -16,6 +17,10 @@ mod work;
 use differential::{FilterWork, IncomingFilter};
 use members::Members;
 pub use work::{Choice, choose};
+
+const MAX_HOSTED_FILTER_BUCKETS: usize = 1_048_576;
+const MIN_OUTPUT_BYTES: usize = crate::strata::WIRE_BYTES_PER_ESTIMATOR + STRATA_PREFIX;
+
 /// Explicit operation memory/work/Byzantine limits, independent of wire fields.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -23,7 +28,7 @@ pub struct Limits {
     pub elements: usize,
     /// Maximum received fresh opaque payload bytes.
     pub received_bytes: usize,
-    /// Maximum IBF buckets, bounded by reference1048576.
+    /// Maximum IBF buckets, up to 1,048,576.
     pub ibf_buckets: usize,
     /// Maximum active/passive retry rounds.
     pub rounds: u16,
@@ -41,7 +46,7 @@ impl Default for Limits {
         Self {
             elements: 8192,
             received_bytes: 32 * 1024 * 1024,
-            ibf_buckets: 1_048_576,
+            ibf_buckets: MAX_HOSTED_FILTER_BUCKETS,
             rounds: 32,
             output_frames: 1024,
             output_bytes: 8 * 1024 * 1024,
@@ -53,11 +58,10 @@ impl Default for Limits {
 impl Limits {
     fn validate(self) -> Result<(), Error> {
         if self.elements == 0
-            || self.ibf_buckets < 37
-            || self.ibf_buckets > 1_048_576
+            || !(MIN_FILTER_BUCKETS..=MAX_HOSTED_FILTER_BUCKETS).contains(&self.ibf_buckets)
             || self.rounds == 0
             || self.output_frames == 0
-            || self.output_bytes < 50573
+            || self.output_bytes < MIN_OUTPUT_BYTES
             || self.results == 0
             || self.received_records == 0
         {
@@ -228,6 +232,42 @@ fn insert_hash(values: &mut Vec<[u8; 64]>, hash: [u8; 64], limit: usize) -> Resu
     }
 }
 pub(crate) use crate::mode::validate_options;
+
+/// Owns the original snapshot and final first frame while the host opens CADET.
+pub(crate) struct Initiation {
+    snapshot: Snapshot,
+    options: Options,
+    frame: Vec<u8>,
+}
+impl Initiation {
+    pub(crate) fn prepare(
+        snapshot: Snapshot,
+        options: Options,
+        app: [u8; 64],
+        context: Option<ApplicationContext<'_>>,
+    ) -> Result<Self, Error> {
+        let request = Peer::Operation {
+            count: u32::try_from(snapshot.len()).map_err(|_| Error::TooLarge)?,
+            app,
+            context,
+        };
+        let mut frame = bytes(request.encoded_len()?)?;
+        request.encode(snapshot.abi(), &mut frame)?;
+        Ok(Self {
+            snapshot,
+            options,
+            frame,
+        })
+    }
+
+    pub(crate) fn connected(self, limits: Limits) -> Result<Union, Error> {
+        let mut union = Union::new(self.snapshot, self.options, limits, Phase::ExpectStrata)?;
+        union.reserve_output(1, self.frame.len())?;
+        union.push_output(self.frame)?;
+        Ok(union)
+    }
+}
+
 impl Union {
     fn new(
         snapshot: Snapshot,
@@ -286,14 +326,8 @@ impl Union {
         app: [u8; 64],
         context: Option<&[u8]>,
     ) -> Result<Self, Error> {
-        let count = u32::try_from(snapshot.len()).map_err(|_| Error::TooLarge)?;
-        let mut union = Self::new(snapshot, options, limits, Phase::ExpectStrata)?;
-        union.queue(Peer::Operation {
-            count,
-            app,
-            context,
-        })?;
-        Ok(union)
+        let context = context.map(ApplicationContext::new).transpose()?;
+        Initiation::prepare(snapshot, options, app, context)?.connected(limits)
     }
     /// Accept the actual original incoming operation. Strata generation advances
     /// incrementally against this immutable local snapshot, never a later set.
@@ -354,17 +388,22 @@ impl Union {
     /// Report actual complete local writing of this exact original frame. It
     /// grants no peer processing/union success by itself.
     pub fn sent(&mut self, transmission: &Transmission) -> Result<(), Error> {
-        if !Rc::ptr_eq(&self.stamp, &transmission.owner) {
-            return Err(Error::Stale);
-        }
-        let front = self.outputs.front().ok_or(Error::Stale)?;
-        if front.serial != transmission.serial || !front.leased {
-            return Err(Error::Stale);
-        }
+        self.leased_output(transmission)?;
         let old = self.outputs.pop_front().ok_or(Error::Stale)?;
         self.output_bytes -= old.bytes.len();
         self.finish_progress()?;
         Ok(())
+    }
+
+    pub(crate) fn leased_output(&self, transmission: &Transmission) -> Result<&[u8], Error> {
+        if !Rc::ptr_eq(&self.stamp, &transmission.owner) {
+            return Err(Error::Stale);
+        }
+        self.outputs
+            .front()
+            .filter(|front| front.serial == transmission.serial && front.leased)
+            .map(|front| front.bytes.as_slice())
+            .ok_or(Error::Stale)
     }
     /// Whether the caller must physically close this original channel. This is
     /// a request, not evidence that any real source has already quiesced.
@@ -393,6 +432,7 @@ impl Union {
         self.retired = true;
         self.work = None;
         self.receiving = None;
+        self.members.release_key_index();
         self.outputs.clear();
         self.output_bytes = 0;
         if success {
@@ -418,6 +458,7 @@ impl Union {
         self.cancelled = true;
         self.work = None;
         self.receiving = None;
+        self.members.release_key_index();
         self.retain_leased();
         self.results.clear();
     }
@@ -437,6 +478,7 @@ impl Union {
         self.phase = Phase::Failed;
         self.work = None;
         self.receiving = None;
+        self.members.release_key_index();
         self.retain_leased();
     }
     /// Consume original result observations. Terminal DONE/FAILURE occurs only
@@ -482,17 +524,31 @@ impl Union {
         Ok(())
     }
     fn queue(&mut self, peer: Peer<'_>) -> Result<(), Error> {
-        let n = peer.encoded_len()?;
+        self.queue_encoded(peer.encoded_len()?, |abi, out| {
+            peer.encode(abi, out).map(drop)
+        })
+    }
+
+    fn queue_encoded(
+        &mut self,
+        n: usize,
+        encode: impl FnOnce(Abi, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.reserve_output(1, n)?;
-        let serial = self.next_tx.checked_add(1).ok_or(Error::Overflow)?;
         let mut output = bytes(n)?;
-        peer.encode(self.abi, &mut output)?;
+        encode(self.abi, &mut output)?;
+        self.push_output(output)
+    }
+
+    /// Commit encoded bytes after `reserve_output` has admitted their length.
+    fn push_output(&mut self, output: Vec<u8>) -> Result<(), Error> {
+        let serial = self.next_tx.checked_add(1).ok_or(Error::Overflow)?;
+        self.output_bytes += output.len();
         self.outputs.push_back(Output {
             serial,
             bytes: output,
             leased: false,
         });
-        self.output_bytes += n;
         self.next_tx = serial;
         Ok(())
     }
@@ -565,9 +621,14 @@ impl Union {
         if !found {
             return Err(Error::Authentication);
         }
+        self.queue_offers(hashes)
+    }
+
+    fn queue_offers(&mut self, hashes: Vec<[u8; 64]>) -> Result<(), Error> {
+        let frame_len = Peer::Offer(&[0; 64]).encoded_len()?;
         self.reserve_output(
             hashes.len(),
-            hashes.len().checked_mul(68).ok_or(Error::Capacity)?,
+            hashes.len().checked_mul(frame_len).ok_or(Error::Capacity)?,
         )?;
         self.offered
             .try_reserve(hashes.len())

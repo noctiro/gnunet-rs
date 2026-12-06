@@ -8,23 +8,23 @@ license.workspace = true
 [features]
 default = []
 pow = ["dep:argon2"]
-alloc = []
-std = ["alloc", "gnunet-types/std"]
+zone-keys = ["dep:crypto-bigint", "dep:curve25519-dalek", "dep:sha2"]
+symmetric = ["dep:aes", "dep:ctr", "dep:poly1305", "dep:salsa20", "dep:subtle"]
 
 [dependencies]
 argon2 = { workspace = true, optional = true }
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
-ed25519-dalek = { workspace = true }
-sha2 = { workspace = true }
+gnunet-eddsa.workspace = true
+gnunet-hash.workspace = true
+sha2 = { workspace = true, optional = true }
 zeroize = { workspace = true }
-curve25519-dalek.workspace = true
-crypto-bigint.workspace = true
-aes.workspace = true
-ctr.workspace = true
-salsa20.workspace = true
-poly1305.workspace = true
-subtle.workspace = true
+curve25519-dalek = { workspace = true, optional = true }
+crypto-bigint = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+poly1305 = { workspace = true, optional = true }
+salsa20 = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
 
 [lints]
 workspace = true

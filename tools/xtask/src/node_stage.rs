@@ -1,4 +1,4 @@
-//! Assemble a relocatable prefix from a single native Cargo build.
+//! Assemble a relocatable prefix from independently built native programs.
 use crate::dns_bundle::SignedApp;
 use crate::rust_target::{OperatingSystem, RustTarget};
 use std::{
@@ -11,6 +11,7 @@ use std::{
     process::Command,
 };
 
+mod bootstrap;
 mod build;
 mod catalog;
 mod image;
@@ -52,6 +53,9 @@ impl Target {
             OperatingSystem::FreeBsd => Platform::FreeBsd,
             os @ (OperatingSystem::Android
             | OperatingSystem::Ios
+            | OperatingSystem::VisionOs
+            | OperatingSystem::TvOs
+            | OperatingSystem::MacCatalyst
             | OperatingSystem::OpenHarmony) => {
                 return Err(format!(
                     "stage-node has no installed-prefix layout for {} target {triple}",
@@ -136,7 +140,7 @@ struct Arguments {
     target: Option<OsString>,
     install_prefix: Option<OsString>,
     jobs: Option<NonZeroUsize>,
-    hello_dir: Option<PathBuf>,
+    bootstrap: bootstrap::Selection,
     locale_dir: Option<PathBuf>,
     wfp_package: Option<PathBuf>,
     macos_dns_app: Option<PathBuf>,
@@ -148,11 +152,17 @@ impl Arguments {
         let mut target = None;
         let mut install_prefix = None;
         let mut jobs = None;
-        let mut hello_dir = None;
+        let mut bootstrap = None;
         let mut locale_dir = None;
         let mut wfp_package = None;
         let mut macos_dns_app = None;
         while let Some(option) = args.next() {
+            if option == "--no-hellos" {
+                if bootstrap.replace(bootstrap::Selection::Disabled).is_some() {
+                    return Err("select at most one of --hello-dir and --no-hellos".into());
+                }
+                continue;
+            }
             let value = args
                 .next()
                 .filter(|arg| !arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"--"))
@@ -171,8 +181,13 @@ impl Arguments {
                             .parse()?,
                     );
                 }
-                Some("--hello-dir") if hello_dir.is_none() => {
-                    hello_dir = Some(PathBuf::from(value))
+                Some("--hello-dir") => {
+                    if bootstrap
+                        .replace(bootstrap::Selection::Directory(PathBuf::from(value)))
+                        .is_some()
+                    {
+                        return Err("select at most one of --hello-dir and --no-hellos".into());
+                    }
                 }
                 Some("--locale-dir") if locale_dir.is_none() => {
                     locale_dir = Some(PathBuf::from(value))
@@ -195,7 +210,7 @@ impl Arguments {
             target,
             install_prefix,
             jobs,
-            hello_dir,
+            bootstrap: bootstrap.unwrap_or_default(),
             locale_dir,
             wfp_package,
             macos_dns_app,
@@ -218,10 +233,7 @@ pub(super) fn run(root: &Path, args: impl Iterator<Item = OsString>) -> Result<(
         .as_deref()
         .map(|path| wfp::Package::open(path, &target))
         .transpose()?;
-    let data = prefix::Data::load(
-        arguments.hello_dir.as_deref(),
-        arguments.locale_dir.as_deref(),
-    )?;
+    let data = prefix::Data::load(&arguments.bootstrap, arguments.locale_dir.as_deref())?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let plan = build::Plan::resolve(OsStr::new(&cargo), root, &target)?;
     data.validate(&target, &plan)?;
@@ -238,7 +250,7 @@ pub(super) fn run(root: &Path, args: impl Iterator<Item = OsString>) -> Result<(
         root,
         &cargo,
         [target.triple.as_str()],
-        &plan.cargo_selection(),
+        &plan.selections(),
         &stage.path().join("share/doc/gnunet"),
     )?;
     if let Some(app) = macos_dns {
@@ -262,6 +274,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bootstrap_options_select_one_source() -> Result<()> {
+        use bootstrap::Selection::{Bundled, Directory, Disabled};
+
+        let parse = |options: &[&str]| {
+            Arguments::parse(
+                ["--output", "node"]
+                    .into_iter()
+                    .chain(options.iter().copied())
+                    .map(OsString::from),
+            )
+        };
+        for (options, selection) in [
+            (&[][..], Bundled),
+            (
+                &["--hello-dir", "contacts"][..],
+                Directory(PathBuf::from("contacts")),
+            ),
+            (&["--no-hellos"][..], Disabled),
+        ] {
+            let actual = parse(options)?.bootstrap;
+            if actual != selection {
+                return Err(
+                    format!("{options:?} selected {actual:?}, expected {selection:?}").into(),
+                );
+            }
+        }
+        for conflict in [
+            &["--hello-dir", "contacts", "--no-hellos"][..],
+            &["--no-hellos", "--hello-dir", "contacts"][..],
+            &["--no-hellos", "--no-hellos"][..],
+            &["--hello-dir", "first", "--hello-dir", "second"][..],
+        ] {
+            if parse(conflict).is_ok() {
+                return Err(format!("accepted conflicting options: {conflict:?}").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn operating_system_detection_is_independent_of_prefix_support() -> Result<()> {
         for (triple, cfg, os) in [
             (
@@ -278,6 +330,21 @@ mod tests {
                 "aarch64-apple-ios-sim",
                 "target_env=\"sim\"\ntarget_os=\"ios\"\n",
                 OperatingSystem::Ios,
+            ),
+            (
+                "aarch64-apple-visionos-sim",
+                "target_env=\"sim\"\ntarget_os=\"visionos\"\n",
+                OperatingSystem::VisionOs,
+            ),
+            (
+                "aarch64-apple-tvos",
+                "target_env=\"\"\ntarget_os=\"tvos\"\n",
+                OperatingSystem::TvOs,
+            ),
+            (
+                "aarch64-apple-ios-macabi",
+                "target_env=\"macabi\"\ntarget_os=\"ios\"\n",
+                OperatingSystem::MacCatalyst,
             ),
         ] {
             if RustTarget::from_cfg(cfg).map(|target| target.os) != Some(os) {
@@ -300,7 +367,7 @@ mod tests {
             .and_then(Path::parent)
             .ok_or("workspace root absent")?;
         let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let data = prefix::Data::load(None, None)?;
+        let data = prefix::Data::load(&bootstrap::Selection::Bundled, None)?;
         for triple in [
             "x86_64-unknown-linux-gnu",
             "aarch64-apple-darwin",
@@ -311,7 +378,8 @@ mod tests {
             let plan = build::Plan::resolve(&cargo, root, &target)?;
             data.validate(&target, &plan)?;
             let names: Vec<_> = catalog::packages(&target)
-                .flat_map(|package| package.artifacts(&target))
+                .flat_map(|package| package.builds(&target))
+                .flat_map(|group| group.artifacts)
                 .map(|(name, _)| name)
                 .collect();
             if names.contains(&"gnunet-arm-spawn-helper")

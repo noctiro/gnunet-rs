@@ -7,18 +7,18 @@ license.workspace = true
 [dependencies]
 gnunet-transport = { workspace = true, features = ["alloc"] }
 gnunet-transport-dv-crypto = { workspace = true, features = ["alloc"] }
-gnunet-transport-dv-crypto-host.workspace = true
+gnunet-transport-dv-pils-host.workspace = true
 gnunet-transport-dv-store-host.workspace = true
-gnunet-pils = { workspace = true, features = ["alloc"] }
+gnunet-pils.workspace = true
 gnunet-pils-host = { workspace = true, features = ["client"] }
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-wire.workspace = true
 gnunet-types.workspace = true
-gnunet-crypto.workspace = true
+gnunet-eddsa.workspace = true
 tokio = { workspace = true, features = ["time"] }
 zeroize = { workspace = true, features = ["alloc"] }
 [dev-dependencies]
-gnunet-session-crypto.workspace = true
+gnunet-session-crypto = { workspace = true, features = ["exchange"] }
 [lints]
 workspace = true

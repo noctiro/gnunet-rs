@@ -4,13 +4,13 @@
 //! finish before lookup metadata is updated in place. Effects retain local byte
 //! leases until release after host copying or admission.
 use crate::{
-    cache::{Cache, CacheBuffers, Hit, NameRef},
+    cache::{Cache, CacheBuffers},
     pool::{BlobId, BlobStorage, BytePool, ByteStorage},
     storage::{BoundedStorage, Limits, TextScratch},
 };
 use core::net::IpAddr;
-use gnunet_client::resolver::{Family, Query as ResolverQuery, Request, WireId};
-use gnunet_dns::{AbsoluteTime, Idna, Packet, Type};
+use gnunet_client::resolver::{Family, WireId};
+use gnunet_dns::{AbsoluteTime, Idna, Packet};
 use gnunet_dnsstub::{Admission, RequestId as StubId};
 use gnunet_types::{Error, GenerationalId, MonoInstant};
 use gnunet_wire::official::{HEADER_LEN, MessageHeader, message_type};
@@ -24,11 +24,11 @@ mod deadline;
 mod lookups;
 mod questions;
 mod queue;
+mod request;
 pub use clients::ClientSlot;
 use clients::Clients;
 mod system;
 use admission::first_question_kind;
-use cache_reply::CachedRequest;
 use cancellations::Cancellations;
 pub use lookups::LookupSlot;
 use lookups::Lookups;
@@ -152,34 +152,25 @@ impl LookupName {
         Ok(())
     }
 }
-#[derive(Clone, Copy)]
-enum InitialCache {
-    Check,
-    OriginalMiss,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LookupIntent {
+    desired: u16,
+    redirects_left: usize,
 }
 
-#[derive(Clone, Copy)]
-enum LookupStart<'a> {
-    Client { name: &'a [u8], cache: InitialCache },
-    Cname { original: BlobId, target: BlobId },
-}
-
-enum Expansion {
-    Original(usize),
-    Search(usize),
-}
-
-impl Expansion {
-    fn len(self) -> usize {
-        match self {
-            Self::Original(len) | Self::Search(len) => len,
-        }
+impl LookupIntent {
+    fn redirected(self) -> Option<Self> {
+        Some(Self {
+            redirects_left: self.redirects_left.checked_sub(1)?,
+            ..self
+        })
     }
 }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct UdpLookup {
     name: LookupName,
-    desired: u16,
+    intent: LookupIntent,
     second: bool,
     dns_id: [u8; 2],
     phase: UdpPhase,
@@ -268,6 +259,20 @@ struct Active {
     wire: WireId,
     source: LookupSource,
     deadline: MonoInstant,
+}
+#[derive(Clone, Copy)]
+struct ReplyTo {
+    client: ClientId,
+    wire: WireId,
+}
+impl ReplyTo {
+    const fn effect(self, payload: StoredPayload) -> StoredEffect {
+        StoredEffect::Output {
+            client: self.client,
+            wire: self.wire,
+            payload,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StoredPayload {
@@ -618,6 +623,10 @@ impl<'a> State<'a> {
             return Err(Error::Capacity);
         }
         self.cache.copy_from(&o.cache)?;
+        self.copy_exchange_state_from(o)
+    }
+    // Packet staging can copy the cache with the prepared rows already applied.
+    fn copy_exchange_state_from(&mut self, o: &Self) -> Result<(), Error> {
         self.questions.copy_from(&o.questions)?;
         self.effects.copy_from(&o.effects)?;
         self.lookups.copy_from(&o.lookups)?;
@@ -725,11 +734,7 @@ impl<'a> State<'a> {
         wire: WireId,
         payload: StoredPayload,
     ) -> Result<(), Error> {
-        self.effects.push(StoredEffect::Output {
-            client,
-            wire,
-            payload,
-        })
+        self.effects.push(ReplyTo { client, wire }.effect(payload))
     }
     fn draw(random: &mut impl FnMut(u32) -> Result<u32, Error>) -> Result<[u8; 2], Error> {
         let n = random(65535)?;
@@ -740,171 +745,6 @@ impl<'a> State<'a> {
     }
     fn content(e: Error) -> bool {
         matches!(e, Error::Malformed | Error::InvalidInput | Error::TooLarge)
-    }
-    fn expanded(&self, name: NameRef<'_>, out: &mut [u8]) -> Result<Expansion, Error> {
-        let name = self.cache.name(name)?;
-        let search = self.search.map(|id| self.cache.pool.get(id)).transpose()?;
-        if let Some(search) = search
-            && !name.contains(&b'.')
-            && name
-                .len()
-                .checked_add(search.len())
-                .is_some_and(|n| n <= 253)
-        {
-            let n = name.len() + search.len() + 1;
-            if n > out.len() {
-                return Err(Error::Capacity);
-            }
-            out[..name.len()].copy_from_slice(name);
-            out[name.len()] = b'.';
-            out[name.len() + 1..n].copy_from_slice(search);
-            Ok(Expansion::Search(n))
-        } else {
-            if name.len() >= 255 {
-                return Err(Error::TooLarge);
-            }
-            if name.len() > out.len() {
-                return Err(Error::Capacity);
-            }
-            out[..name.len()].copy_from_slice(name);
-            Ok(Expansion::Original(name.len()))
-        }
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original client/ID, lookup name, query type and evaluation ports remain independently visible."
-    )]
-    fn process<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
-        &mut self,
-        scope: PairId,
-        client: ClientId,
-        wire: WireId,
-        start: LookupStart<'_>,
-        desired: u16,
-        p: &mut Evaluation<'_, I, R>,
-        limits: Limits,
-    ) -> Result<Option<LookupId>, Error> {
-        let (mut name, mut owned, mut initial) = match start {
-            LookupStart::Client { name, cache } => (NameRef::External(name), None, cache),
-            LookupStart::Cname { target, .. } => {
-                (NameRef::Stored(target), Some(target), InitialCache::Check)
-            }
-        };
-        for _ in 0..=limits.cname_hops {
-            let cache = core::mem::replace(&mut initial, InitialCache::Check);
-            if matches!(cache, InitialCache::Check) {
-                match self.cached(client, wire, name, desired, p.utc)? {
-                    Hit::Rows => {
-                        if let Some(id) = owned {
-                            self.cache.pool.release(id)?;
-                        }
-                        return Ok(None);
-                    }
-                    Hit::Follow(id) => {
-                        if let Some(old) = owned {
-                            self.cache.pool.release(old)?;
-                        }
-                        owned = Some(id);
-                        name = NameRef::Stored(id);
-                        continue;
-                    }
-                    Hit::Miss => {}
-                }
-            }
-            let expanded = match self.expanded(name, p.text.work) {
-                Ok(expanded) => expanded,
-                Err(Error::TooLarge) => {
-                    if let Some(id) = owned {
-                        self.cache.pool.release(id)?;
-                    }
-                    self.disconnect(scope, client, Some(Error::TooLarge))?;
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
-            };
-            if let Expansion::Search(n) = expanded {
-                match self.cached(
-                    client,
-                    wire,
-                    NameRef::External(&p.text.work[..n]),
-                    desired,
-                    p.utc,
-                )? {
-                    Hit::Rows => {
-                        if let Some(id) = owned {
-                            self.cache.pool.release(id)?;
-                        }
-                        return Ok(None);
-                    }
-                    Hit::Follow(id) => {
-                        if let Some(old) = owned {
-                            self.cache.pool.release(old)?;
-                        }
-                        owned = Some(id);
-                        name = NameRef::Stored(id);
-                        continue;
-                    }
-                    Hit::Miss => {}
-                }
-            }
-            let effective = self.cache.text(&p.text.work[..expanded.len()])?;
-            let name = match start {
-                LookupStart::Client { name: original, .. } if owned.is_some() => {
-                    let expanded = self.expanded(NameRef::External(original), p.text.work)?;
-                    LookupName::Cname {
-                        original: self.cache.text(&p.text.work[..expanded.len()])?,
-                        target: effective,
-                    }
-                }
-                LookupStart::Client { .. } => LookupName::Original(effective),
-                LookupStart::Cname { original, .. } => {
-                    self.cache.pool.retain(original)?;
-                    LookupName::Cname {
-                        original,
-                        target: effective,
-                    }
-                }
-            };
-            if let Some(id) = owned {
-                self.cache.pool.release(id)?;
-            }
-            return self.start(client, wire, name, desired, p);
-        }
-        Err(Error::Capacity)
-    }
-    fn complete_cache<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
-        &mut self,
-        scope: PairId,
-        active: Active,
-        udp: UdpLookup,
-        p: &mut Evaluation<'_, I, R>,
-        limits: Limits,
-    ) -> Result<(), Error> {
-        match self.cached(
-            active.client,
-            active.wire,
-            NameRef::Stored(udp.name.current()),
-            udp.desired,
-            p.utc,
-        )? {
-            Hit::Rows => {}
-            Hit::Miss => self.output(active.client, active.wire, StoredPayload::End)?,
-            Hit::Follow(target) => {
-                self.process(
-                    scope,
-                    active.client,
-                    active.wire,
-                    LookupStart::Cname {
-                        original: udp.name.original(),
-                        target,
-                    },
-                    udp.desired,
-                    p,
-                    limits,
-                )?;
-            }
-        }
-        udp.name.release(&mut self.cache.pool)
     }
     fn admit_dns(
         &mut self,
@@ -1130,7 +970,7 @@ impl<'a> Resolver<'a> {
                     && v.search.is_none()
                     && !v.search_ignored
                 {
-                    if text.len() > 253 {
+                    if text.len() > crate::lookup::MAX_SEARCH_SUFFIX_BYTES {
                         v.search_ignored = true
                     } else {
                         v.search = Some(v.cache.text(text)?);
@@ -1147,96 +987,13 @@ impl<'a> Resolver<'a> {
             if let Some(old) = v.search.take() {
                 v.cache.pool.release(old)?;
             }
-            let search = search.map(|b| &b[..b.iter().position(|x| *x == 0).unwrap_or(b.len())]);
-            v.search_ignored = search.is_some_and(|b| b.len() > 253);
+            let search = search.map(crate::lookup::c_prefix);
+            v.search_ignored =
+                search.is_some_and(|b| b.len() > crate::lookup::MAX_SEARCH_SUFFIX_BYTES);
             if !v.search_ignored {
                 v.search = search.map(|b| v.cache.text(b)).transpose()?;
             }
             Ok(())
-        })
-    }
-    /// Admit one decoded request, preserving each original wire ID.
-    ///
-    /// Complete cache responses and starts on an unchanged cache publish without
-    /// a snapshot. Cache expiry and alias traversal can use scratch.
-    ///
-    /// # Errors
-    /// Foreign scratch, stale clients and failed storage or evaluation leave
-    /// the owner unchanged.
-    pub fn request<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
-        &mut self,
-        s: &mut Scratch<'a>,
-        client: ClientId,
-        request: Request<'_>,
-        p: &mut Evaluation<'_, I, R>,
-    ) -> Result<Option<LookupId>, Error> {
-        self.check_scratch(s)?;
-        self.state.client(self.scope, client)?;
-        let wire = request.id();
-        let mut reverse = [0; 80];
-        let (name, desired) = match request.query() {
-            ResolverQuery::Forward { family, hostname } => (
-                hostname,
-                match family {
-                    Family::Any => Type::ALL.0,
-                    Family::V4 => Type::A.0,
-                    Family::V6 => Type::AAAA.0,
-                },
-            ),
-            ResolverQuery::Reverse(address) => {
-                let n = crate::lookup::reverse_name(address, &mut reverse)?;
-                (&reverse[..n], Type::PTR.0)
-            }
-        };
-
-        let original = NameRef::External(name);
-        let cache = match self
-            .state
-            .try_cached_request(client, wire, original, desired, p.utc)?
-        {
-            CachedRequest::Answered => return Ok(None),
-            CachedRequest::Deferred => InitialCache::Check,
-            CachedRequest::Miss => {
-                let expanded = match self.state.expanded(original, p.text.work) {
-                    Ok(expanded) => expanded,
-                    Err(Error::TooLarge) => {
-                        self.state
-                            .disconnect(self.scope, client, Some(Error::TooLarge))?;
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
-                };
-                if let Expansion::Search(n) = expanded {
-                    match self.state.try_cached_request(
-                        client,
-                        wire,
-                        NameRef::External(&p.text.work[..n]),
-                        desired,
-                        p.utc,
-                    )? {
-                        CachedRequest::Answered => return Ok(None),
-                        CachedRequest::Deferred => InitialCache::OriginalMiss,
-                        CachedRequest::Miss => {
-                            return self.state.start_uncached(client, wire, n, desired, p);
-                        }
-                    }
-                } else {
-                    return self
-                        .state
-                        .start_uncached(client, wire, expanded.len(), desired, p);
-                }
-            }
-        };
-        self.stage_matching(s, |v, scope, limits| {
-            v.process(
-                scope,
-                client,
-                wire,
-                LookupStart::Client { name, cache },
-                desired,
-                p,
-                limits,
-            )
         })
     }
     /// Report actual copied stub admission after Start was leased. Rejected
@@ -1283,7 +1040,8 @@ impl<'a> Resolver<'a> {
     }
     /// Revoke the previous network's DNS queries and dynamic cache. The caller
     /// must retire their actual DNSSTUB owner associations at the same boundary.
-    /// Original IPC clients, lookup deadlines, hosts and queued results remain.
+    /// Original IPC clients, lookup deadlines, redirect budgets, hosts and
+    /// queued results remain.
     pub fn replace_upstreams(
         &mut self,
         scratch: &mut Scratch<'a>,
@@ -1344,7 +1102,7 @@ impl<'a> Resolver<'a> {
             scope: self.scope,
             id,
         };
-        let kind = first_question_kind(udp.desired);
+        let kind = first_question_kind(udp.intent.desired);
         // Exclude the old wire ID even when the new network uses the same
         // server addresses. Each old UDP socket is retired independently.
         let draw = random(65534)?;
@@ -1638,8 +1396,10 @@ impl<'a> Resolver<'a> {
 mod tests {
     extern crate std;
     use super::*;
-    use crate::cache::{BucketSlot, HostSlot, RecordSlot};
+    use crate::cache::{BucketSlot, HostSlot, RecordSlot, RecordView};
     use crate::pool::BlobSlot;
+    use gnunet_client::resolver::Request;
+    use gnunet_dns::{Type, class};
     use std::{format, vec::Vec};
     fn vector<T>(n: usize, mut value: impl FnMut() -> T) -> Result<Vec<T>, Error> {
         let mut v = Vec::new();
@@ -1687,10 +1447,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Verify a partial reservation leaves the whole owner unchanged"
-    )]
     fn failed_client_retirement_keeps_older_cancellation_and_live_lookups() -> Result<(), Error> {
         let mut live = Backing::new()?;
         let mut staging = Backing::new()?;
@@ -1748,10 +1504,6 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert the native lookup scope, exact response frames and retirement."
-    )]
     fn system_lookup_uses_original_name_and_ordinary_resolver_frames() -> Result<(), Error> {
         let mut owner = Backing::new()?;
         let mut staging = Backing::new()?;
@@ -1822,10 +1574,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert exact cancellation and stale result rejection across lookup reuse."
-    )]
     fn native_expiry_and_unavailable_start_retire_only_their_original_lookup() -> Result<(), Error>
     {
         let mut owner = Backing::new()?;
@@ -1898,12 +1646,18 @@ mod tests {
         }
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "A real queued output pin must survive source-exact LRU release plus in-place byte compaction."
-    )]
     fn queued_output_pin_survives_1025_bucket_lru_eviction_and_pool_compaction() -> Result<(), Error>
     {
+        fn address<'a>(name: &'a [u8], data: &'a [u8; 4]) -> RecordView<'a> {
+            RecordView {
+                owner: name,
+                kind: Type::A.0,
+                class: class::INTERNET,
+                expiration: AbsoluteTime::NEVER.as_micros(),
+                data,
+                target: None,
+            }
+        }
         let mut owner = Backing::new()?;
         let mut staging = Backing::new()?;
         let mut c = Resolver::new(
@@ -1920,8 +1674,7 @@ mod tests {
         // Reachable prior-cache fixture: exact production cache insertion, no claim of
         // actual OS/DNS packets or a1025-way native resolver process in this unit test.
         c.stage(&mut s, |v, _, _| {
-            v.cache
-                .insert_raw(b"q", b"q", 1, 1, u64::MAX, &[7, 8, 9, 10], None)
+            v.cache.insert_raw(b"q", address(b"q", &[7, 8, 9, 10]))
         })?;
         let mut work = [0; 1024];
         let mut wire = [0; 255];
@@ -1950,23 +1703,15 @@ mod tests {
             for n in 0..1024 {
                 let name = format!("k{n}");
                 v.cache.begin_batch()?;
-                v.cache.insert_raw(
-                    name.as_bytes(),
-                    name.as_bytes(),
-                    1,
-                    1,
-                    u64::MAX,
-                    &[1; 4],
-                    None,
-                )?;
+                let name = name.as_bytes();
+                v.cache.insert_raw(name, address(name, &[1; 4]))?;
             }
             Ok(())
         })?;
         assert_eq!(c.cache().bucket_count(), 1025);
         c.stage(&mut s, |v, _, _| {
             v.cache.begin_batch()?;
-            v.cache
-                .insert_raw(b"last", b"last", 1, 1, u64::MAX, &[2; 4], None)?;
+            v.cache.insert_raw(b"last", address(b"last", &[2; 4]))?;
             let free = v.cache.pool.capacity() - v.cache.pool.live_bytes();
             let pressure = v.cache.pool.allocate(free)?;
             v.cache.pool.release(pressure)?;

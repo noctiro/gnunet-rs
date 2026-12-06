@@ -73,7 +73,7 @@ abstract class GnunetVpnService : VpnService() {
             }
             val launch = AndroidVpnProvider.Launch(
                 maximumPacket, NativeSocketProtection { fd -> protect(grant, pinned, fd) }, grant.active,
-                { settings -> installDescriptor(grant, pinned, settings) },
+                { settings, authorize -> installDescriptor(grant, pinned, settings, authorize) },
                 { routesAbsent -> release(grant, routesAbsent) },
             )
             GnunetNode.startVpn(options, launch, source)
@@ -118,7 +118,8 @@ abstract class GnunetVpnService : VpnService() {
         grant: Grant,
         pinned: PhysicalNetwork?,
         settings: AndroidVpnSettings,
-    ): ParcelFileDescriptor {
+        authorize: () -> Boolean,
+    ): ParcelFileDescriptor? {
         if (prepareConsent(this) != null) throw SecurityException("Android VPN consent is required")
         val builder = Builder().setBlocking(false).setMtu(settings.mtu)
         if (pinned != null) {
@@ -128,6 +129,7 @@ abstract class GnunetVpnService : VpnService() {
         for (address in settings.addresses) builder.addAddress(address.address, address.prefixLength)
         for (route in settings.routes) builder.addRoute(route.network, route.prefixLength)
         check(grant.active.get()) { "Android VPN permission was withdrawn before establishment" }
+        if (!authorize()) return null
         return builder.establish()
             ?: throw SecurityException("Android VPN permission was withdrawn during establishment")
     }
@@ -178,7 +180,7 @@ abstract class GnunetVpnService : VpnService() {
         }
         if (node != null) {
             try {
-                node.revokeVpn()
+                node.requestStop()
             } catch (error: Exception) {
                 Log.e("GnunetVpnService", "Stopping the original GNUnet VPN node failed", error)
             } finally {

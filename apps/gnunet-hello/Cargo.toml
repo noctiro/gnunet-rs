@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [dependencies]
-gnunet-peer-tools-host.workspace = true
+gnunet-peer-tools-host = { workspace = true, features = ["hello"] }
 gnunet-service-startup.workspace = true
 [lints]
 workspace = true

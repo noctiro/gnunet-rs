@@ -1,5 +1,5 @@
 //! Bounded discovery sends on the original socket.
-use super::{DatagramSocket, Profile, Sent, SocketError};
+use super::{DatagramSocket, IpFamily, Sent, SocketError};
 use gnunet_native::network::DatagramSource;
 use gnunet_types::Error;
 use socket2::SockRef;
@@ -26,7 +26,7 @@ pub(super) struct Pending {
 }
 impl DatagramSocket {
     pub(crate) fn join_discovery(&self, group: &Ipv6Addr, index: u32) -> Result<(), SocketError> {
-        if self.profile != Profile::Ipv6 || index == 0 {
+        if self.family != IpFamily::V6 || index == 0 {
             return Err(Error::InvalidInput.into());
         }
         let socket = self.socket.as_ref().ok_or(Error::Closed)?.io.as_ref();
@@ -50,7 +50,7 @@ impl DatagramSocket {
         if self.has_pending_send() {
             return Err(Error::WouldBlock.into());
         }
-        if !self.profile.accepts(source) || !self.profile.accepts(target) {
+        if !self.family.matches_native(source) || !self.family.matches_native(target) {
             return Err(Error::InvalidInput.into());
         }
         if Instant::now() >= hard {
@@ -58,9 +58,11 @@ impl DatagramSocket {
         }
         let index = NonZeroU32::new(index).ok_or(Error::InvalidInput)?;
         let source = DatagramSource::new(source, index)?;
-        let socket = self.socket.as_ref().ok_or(Error::Closed)?.io.as_ref();
-        if self.profile == Profile::Ipv4 {
-            SockRef::from(socket).set_broadcast(true)?;
+        let socket = self.socket.as_mut().ok_or(Error::Closed)?;
+        // SO_BROADCAST stays set on this descriptor when a packet is retired.
+        if self.family == IpFamily::V4 && !socket.broadcast_enabled {
+            SockRef::from(socket.io.as_ref()).set_broadcast(true)?;
+            socket.broadcast_enabled = true;
         }
         self.discovery = Some(Pending {
             source,
@@ -149,10 +151,6 @@ fn send(socket: &tokio::net::UdpSocket, pending: &Pending) -> io::Result<usize> 
 mod tests {
     use super::*;
     #[tokio::test(flavor = "current_thread")]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Native loopback exercise asserts actual ancillary acceptance, packet bytes and selected source"
-    )]
     async fn ancillary_source_selection_on_both_loopback_families() -> io::Result<()> {
         use std::net::{IpAddr, Ipv4Addr};
         let interfaces = gnunet_native::interfaces::snapshot(Default::default())?;

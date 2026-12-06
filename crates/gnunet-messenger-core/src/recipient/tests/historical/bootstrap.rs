@@ -31,7 +31,7 @@ fn fresh_join_echo_allows_history_progress_before_unknown_epoch_completes() -> R
         },
         0,
     )?;
-    let unknown = gnunet_crypto::hash512(&future.expose()[68..]);
+    let unknown = gnunet_hash::hash512(&future.expose()[68..]);
     let reopening = core.open(source, 10_000)?;
     assert_eq!(write_wire(&mut core, room)?.operation(), reopening);
     core.on_notification(
@@ -51,15 +51,9 @@ fn fresh_join_echo_allows_history_progress_before_unknown_epoch_completes() -> R
     assert!(!core.bootstrap_join_observed(source, join)?);
     let original = sign_and_write(&mut core, room, &local, &unknown)?;
     assert!(!core.bootstrap_join_observed(source, join)?);
-    let joined_hash = gnunet_crypto::hash512(&original.expose()[68..]);
-    notification(
-        &mut core,
-        source,
-        &local,
-        original.expose(),
-        &joined_hash,
-        8,
-    )?;
+    let original = client_send(&original, &ROOM)?;
+    let joined_hash = gnunet_hash::hash512(&original[wire::envelope::SIGNATURE_LEN..]);
+    notification(&mut core, source, &local, original, &joined_hash, 8)?;
     // Actual verified self-echo is available before causal/epoch application.
     assert!(core.bootstrap_join_observed(source, join)?);
     assert!(!core.message(room, &joined_hash)?.history_complete());

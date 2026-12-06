@@ -19,7 +19,8 @@ tokio = { workspace = true, features = ["rt", "net", "time", "io-util"] }
 workspace = true
 
 [dev-dependencies]
-gnunet-ipc-unix.workspace = true
+gnunet-test-fixtures = { workspace = true, features = ["clock"] }
+gnunet-statistics-host.workspace = true
 gnunet-arm-core.workspace = true
-gnunet-arm-host.workspace = true
+gnunet-arm-client-host.workspace = true
 tokio = { workspace = true, features = ["sync"] }

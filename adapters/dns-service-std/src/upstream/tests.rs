@@ -9,10 +9,6 @@ use std::{
 use tokio::{net::UdpSocket, runtime::Builder, time::Instant};
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Actual private UDP sockets verify wrapper payloads and original request/cancellation correlation"
-)]
 fn standard_wrapper_keeps_actual_callback_and_original_socket_owner()
 -> Result<(), Box<dyn std::error::Error>> {
     Builder::new_current_thread()

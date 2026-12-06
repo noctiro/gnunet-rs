@@ -2,7 +2,7 @@
 
 use crate::{
     core::{Engine, Request, Source},
-    packet_source::{InputRefusal, OriginalInput, ReplyPermit},
+    packet_source::{OriginalInput, ReplyPermit},
 };
 use gnunet_resources::{reclaim_sparse, try_reserve_bounded, validate_array_capacity};
 use gnunet_types::{
@@ -21,8 +21,8 @@ pub(super) struct Span<'id> {
     hard: Instant,
     #[cfg(target_os = "linux")]
     pub(super) ingress: Option<gnunet_native::transparent_dns::exclusion::IngressObservation>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub(super) flow: Option<gnunet_native::dns_proxy::FlowId>,
+    #[cfg(apple_dns_proxy)]
+    pub(super) flow: Option<gnunet_apple_dns_proxy::FlowId>,
 }
 
 impl<'id> Span<'id> {
@@ -31,7 +31,7 @@ impl<'id> Span<'id> {
             hard,
             #[cfg(target_os = "linux")]
             ingress: permit.ingress().cloned(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             flow: permit.flow_id(),
             reply: ReturnPath::Available(permit),
         }
@@ -120,7 +120,7 @@ impl<'id> Requests<'id> {
         now: u64,
         until: u64,
         hard: Instant,
-    ) -> Result<Request<'id>, InputRefusal> {
+    ) -> Result<Request<'id>, Fault> {
         let permit = input.admit(engine, source, now, until, |index| {
             if self.slots.get(index).and_then(Location::row).is_some() {
                 return Err(Fault::Conflict);

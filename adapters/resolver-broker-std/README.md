@@ -26,8 +26,12 @@ let (context, driver) = broker::<32, 4096>(
 ```
 
 Pass `context.resolution_context()` to configured client constructors and retain
-the returned driver. See [design and contracts](DESIGN.md) for FIFO, timeout,
-configuration sampling and callback ownership.
+the returned driver. Admission reserves one FIFO credit and the original frame.
+Only the driver advances the cursor; an expired query can still hold credit
+until its queued bytes settle. External callers cannot take the internal lookup
+reservation. A reverse-result `Delivery` retains the validated reply buffer
+through its callback. Dropping a wait preserves the query; dropping `Query`
+cancels its subscription. Driver Drop closes the socket and reports `OwnerLost`.
 
 ## Configuration and lifetime
 
@@ -38,9 +42,29 @@ The broker does not substitute system DNS when a required Resolver fails.
 
 Successful CLIENT TCP establishment retains its DNS drain lease until original
 END/timeout or connection destruction. Cancellation does not replay requests or
-retarget an already admitted connection. Live configuration, queued requests and
-original retry targets retain their distinct sampling points. Limits charge all
-owned names, frames and slots, including reserved internal lookup capacity.
+retarget an already admitted connection. `Context::connect` replaces the selected
+configuration; `connect_live` retains a shared mutable store. Admission observes
+current policy without resetting retry backoff. A new connection retains the
+selected store for its own retries. The driver uses the caller's logical clock
+for request expiry and Tokio time for its native wait budget.
+
+## Resolver client example
+
+The [resolver example](examples/resolver.rs) drives a broker query
+and its `Driver` together. From the workspace root, pass a GNUnet configuration,
+mode and lookup value:
+
+```sh
+cargo run --locked -p gnunet-resolver-broker --example resolver -- gnunet.conf forward4 example.org
+```
+
+Modes are `forward`, `forward4`, `forward6`, `reverse`, `numeric-reverse`,
+`cancel-first` and `cancel-before`. The example bounds forward names to 1024
+bytes and writes one byte at a time. The
+[macOS comparison script](examples/resolver_oracle.py) uses this
+example, an unchanged C Resolver build and a private Unix socket. Its sandbox
+disables outbound IP, so it exercises local hosts, cancellation and fallback
+without requiring recursive DNS.
 
 ## Native verification
 
@@ -57,13 +81,8 @@ cargo test --locked -p gnunet-resolver-broker --all-features
 
 ## Reference verifier
 
-`tools/verify.py` copies the complete workspace and validates package roles,
-settings, locks and declared witnesses before executing comparisons against the
-supplied normal C builds. Use `--help` for required build inputs. Output must be
-new and disjoint from the repository and reference trees.
-
-`--preflight` checks preparation and tool controls without compiling or running
-Rust/C participants. Full mode records literal-peer, extracted-component and
-normal-daemon observations separately. `--profile` selects its explicit witness
-inventory; a missing or changed witness fails validation. The integrated workspace
-needs no overlay. Generated receipts and transcripts belong under `target/`.
+The [reference inventory](inventory.json) records source anchors. The
+[reviewed witness profiles](tools/witnesses.json) record the source layout
+used by [the historical C comparison](tools/verify.py). Replay them on the
+matching source revision. Current release comparisons use the
+[external release criteria](../../spec/gnunet/external/RELEASE.md).

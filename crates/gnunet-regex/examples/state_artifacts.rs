@@ -61,7 +61,7 @@ mod enabled {
         fresh(&dir.join(format!("{name}.bin")), &block)?;
         fresh(&dir.join(format!("{name}.expected")), expected.as_bytes())?;
         metadata.push(format!("{{\"file\":\"{name}.bin\",\"expected\":\"{name}.expected\",\"sha256\":\"{}\",\"expected_sha256\":\"{}\",\"case\":{case},\"kind\":\"{kind}\",\"index\":{index},\"key\":\"{}\",\"proof_len\":{},\"accepting\":{},\"edges\":{},\"branch\":{},\"literal_dot\":{},\"nullable\":{},\"prefix24\":{},\"compressed\":{}}}",
-            hex(&gnunet_crypto::hash256(&block)), hex(&gnunet_crypto::hash256(expected.as_bytes())), hex(&record.key), record.proof.len(), record.accepting, record.edges.len(),
+            hex(&gnunet_hash::hash256(&block)), hex(&gnunet_hash::hash256(expected.as_bytes())), hex(&record.key), record.proof.len(), record.accepting, record.edges.len(),
             record.edges.len() > 1, record.edges.iter().any(|e| e.label().contains(&b'.')),
             record.accepting && record.proof.is_empty(), kind == "initial" && record.proof.len() == 24,
             record.edges.iter().any(|e| e.label().len() > 1)));

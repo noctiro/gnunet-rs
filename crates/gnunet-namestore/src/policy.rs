@@ -2,11 +2,14 @@
 use gnunet_gnsrecord::{RecordData, RecordFlags as Flags, RecordType as Type};
 use gnunet_idna::{NativeProfile, normalize_nfc_scalars};
 use gnunet_types::Error;
+pub use gnunet_wire::official::namestore::Filter;
 
 mod read;
 mod serialized;
 pub(crate) use read::ReadPolicy;
-pub(crate) use serialized::{expiration_at_offsets, has_non_tombstone, public_expiry};
+pub(crate) use serialized::{
+    expiration_at_offsets, has_non_tombstone, private_horizon, public_expiry,
+};
 
 /// Official NAMESTORE client label limit, excluding its final NUL.
 pub const MAX_LABEL_BYTES: usize = 255;
@@ -25,27 +28,6 @@ pub fn critical_type(kind: Type) -> bool {
     )
 }
 
-/// Record query flags; unknown extension bits survive rather than being guessed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Filter(u16);
-impl Filter {
-    /// Return ordinary private/public records, without maintenance payloads.
-    pub const NONE: Self = Self(0);
-    /// Include retained maintenance payloads.
-    pub const INCLUDE_MAINTENANCE: Self = Self(1);
-    /// Omit private record payloads.
-    pub const OMIT_PRIVATE: Self = Self(2);
-    /// Keep original caller extension bits.
-    #[must_use]
-    pub const fn from_bits(bits: u16) -> Self {
-        Self(bits)
-    }
-    /// Original bits for wire serialization.
-    #[must_use]
-    pub const fn bits(self) -> u16 {
-        self.0
-    }
-}
 /// Normalize a case-preserving Unicode NFC label, without IDNA or identity
 /// lowercase conversion. ASCII labels need only output storage. Other inputs
 /// use caller-owned scalar and ordering buffers. The canonical result must fit
@@ -303,7 +285,7 @@ impl RecordView {
     fn options(self) -> (Filter, bool) {
         match self {
             Self::Standard(filter) => (filter, false),
-            Self::Lookup(filter) => (filter, filter.0 & Filter::INCLUDE_MAINTENANCE.0 != 0),
+            Self::Lookup(filter) => (filter, filter.contains(Filter::INCLUDE_MAINTENANCE)),
             Self::Edit => (Filter::NONE, true),
         }
     }
@@ -317,12 +299,14 @@ impl RecordView {
     ) -> Option<RecordData<'data>> {
         let (filter, include_apex_nickname) = self.options();
         if !visible(record, now)
-            || (filter.0 & Filter::OMIT_PRIVATE.0 != 0 && record.flags.contains(Flags::PRIVATE))
+            || (filter.contains(Filter::OMIT_PRIVATE) && record.flags.contains(Flags::PRIVATE))
         {
             return None;
         }
         if record.flags.contains(Flags::MAINTENANCE) {
-            return (filter.0 & Filter::INCLUDE_MAINTENANCE.0 != 0).then_some(record);
+            return filter
+                .contains(Filter::INCLUDE_MAINTENANCE)
+                .then_some(record);
         }
         if label == APEX && record.record_type == Type::NICK {
             return include_apex_nickname.then_some(record);
@@ -438,13 +422,13 @@ pub(crate) fn contributes_public_expiry(label: &[u8], record: RecordData<'_>) ->
 }
 /// Prepare durable authoritative replacement records. Private/maintenance input
 /// is preserved, non-apex NICK is removed, apex NICK persists as source
-/// metadata, and a previous public expiry is protected by a private tombstone.
+/// metadata, and a previous publication floor is protected by a private tombstone.
 /// Caller output needs input.len()+1 slots and bounded sort scratch. A missing
 /// label's empty deletion/not-found status is decided by the inventory engine.
 pub fn prepare_store<'out, 'data>(
     label: &[u8],
     input: &[RecordData<'data>],
-    previous_public_expiry: u64,
+    previous_floor: u64,
     now: u64,
     out: &'out mut [RecordData<'data>],
     indices: &mut [usize],
@@ -458,8 +442,8 @@ pub fn prepare_store<'out, 'data>(
     // still validates every record that its caller actually retains.
     consistency(label, input, now, |r| retain_for_store(label, r, now))?;
     let mut count = 0;
-    let mut minimum = if previous_public_expiry >= now {
-        previous_public_expiry
+    let mut minimum = if previous_floor >= now {
+        previous_floor
     } else {
         0
     };

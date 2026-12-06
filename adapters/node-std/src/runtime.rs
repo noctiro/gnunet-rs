@@ -1,15 +1,19 @@
-use crate::{Exit, Failure, FailureCause, NetworkChanges, Node, Ready, Service, lifecycle, quic};
+use crate::{
+    Exit, Failure, FailureCause, NetworkChanges, Node, Ready, Service, communicators, lifecycle,
+    names,
+};
 use gnunet_cadet_host::startup as cadet;
 use gnunet_dht_service_host::startup as dht;
+use gnunet_gns_service_host::startup::EmbeddedDns as GnsDns;
 use gnunet_nat_host::startup as nat;
 use gnunet_nse_host::startup as nse;
 use gnunet_pils_host::startup as pils;
 use gnunet_regex_server_host::startup as regex;
 use gnunet_resolver_host::startup as resolver;
 use gnunet_service_runtime::{Activation, clock::RuntimeClock};
-use gnunet_tcp_communicator_runtime::startup as tcp;
-use gnunet_transport_runtime::startup as transport;
-use gnunet_udp_communicator_runtime as udp;
+use gnunet_setu_host::startup as setu;
+use gnunet_topology_host::embedded as topology;
+use gnunet_transport_peerstore_runtime::startup as transport;
 use gnunet_vpn_host::startup as vpn;
 use lifecycle::ReadyNotice;
 use std::{
@@ -40,32 +44,35 @@ impl Node {
             nat: nat_changes,
             quic: quic_changes,
             http3: http3_changes,
-            resolver: upstream_updates,
+            dht: dht_changes,
+            resolver: mut upstream_updates,
         } = changes;
         tokio::runtime::Handle::try_current()
             .map_err(|error| FailureCause::Runtime(io::Error::other(error)))?;
-        let deadline = Instant::now()
-            .checked_add(self.timing.startup)
-            .ok_or_else(|| FailureCause::Runtime(io::ErrorKind::InvalidInput.into()))?;
-        let (phase, current) = watch::channel(lifecycle::Phase::Foundation);
+        let deadline = Instant::from_std(self.timing.startup_deadline);
+        let (phase, current) = watch::channel(lifecycle::Phase::START);
         let (notices, events) = mpsc::channel(lifecycle::EVENT_CAPACITY);
-        let peer_mode = self.tcp_mode;
-        let udp_enabled = matches!(peer_mode, tcp::PeerMode::Listening);
+        let prepared = self.communicators;
         let config = &self.config;
         let socket_policy = self.socket_policy;
         let resolver_clock = clock.clone();
-        let resolver_socket_policy = socket_policy.clone();
-        let resolver_dns = match self.resolver {
-            crate::ResolverInputs::Datagram(inputs) => resolver::EmbeddedDns::Datagram {
-                inputs,
-                endpoints: &[],
-                updates: upstream_updates,
-            },
-            crate::ResolverInputs::System(system) => resolver::EmbeddedDns::System(system),
+        let (resolver_dns, dns) = match self.resolver {
+            crate::ResolverInputs::Datagram(inputs) => {
+                let dns = upstream_updates.snapshot_reader();
+                let resolver = resolver::EmbeddedDns::Datagram(resolver::DatagramInputs {
+                    inputs,
+                    endpoints: &[],
+                    updates: upstream_updates,
+                    socket_policy: socket_policy.clone(),
+                });
+                (resolver, GnsDns::Datagram(Arc::new(move || dns.snapshot())))
+            }
+            #[cfg(feature = "system-dns")]
+            crate::ResolverInputs::System(system) => {
+                (resolver::EmbeddedDns::System(system), GnsDns::System)
+            }
         };
         let transport_state = self.state.join("transport-state");
-        let tcp_state = self.state.join("tcp-state");
-        let udp_state = self.state.join("udp-state");
         let key = &self.key;
         let transport_drain = self.timing.transport_drain;
         let mut publication_phase = current.clone();
@@ -89,14 +96,41 @@ impl Node {
                         config,
                         dns: resolver_dns,
                         clock: resolver_clock,
-                        socket_policy: resolver_socket_policy,
                     },
-                    |_| ready(status.publish(ReadyNotice::Resolver)),
+                    |_| ready(status.publish(ReadyNotice::Local)),
                     stop.wait(),
                     |_| {},
                 )
                 .await?;
                 Ok(())
+            },
+        );
+        let names = names::Local {
+            config,
+            ipc: &self.ipc,
+            state: &self.state,
+            clock: &clock,
+        };
+        let cache = lifecycle::drive(
+            Service::Namecache,
+            current.clone(),
+            notices.clone(),
+            async |stop, status| names.cache(stop, status).await,
+        );
+        let revocations = lifecycle::drive(
+            Service::Revocation,
+            current.clone(),
+            notices.clone(),
+            async |stop, status| names.revocations(stop, status).await,
+        );
+        let resolve_names = lifecycle::drive(
+            Service::Gns,
+            current.clone(),
+            notices.clone(),
+            async |stop, status| {
+                names
+                    .resolve(self.gns_endpoint, dns, socket_policy.clone(), stop, status)
+                    .await
             },
         );
         let sign = lifecycle::drive(
@@ -112,7 +146,7 @@ impl Node {
                     },
                     clock.clone(),
                     async |_, peer| {
-                        status.publish(ReadyNotice::Pils(peer))?;
+                        status.publish(ReadyNotice::Peer(peer))?;
                         Ok(())
                     },
                     stop.wait(),
@@ -134,9 +168,9 @@ impl Node {
                         activation: Activation::default(),
                         state_directory: transport_state,
                         included_hellos: self.included_hellos,
-                        limits: Default::default(),
+                        limits: self.transport,
                     },
-                    async |_, _, peer| status.publish(ReadyNotice::Transport(peer)),
+                    async |_, _, peer| status.publish(ReadyNotice::Peer(peer)),
                     transport::ForegroundLifecycle {
                         stop: stop.wait(),
                         drain_budget_micros: transport_drain,
@@ -160,7 +194,7 @@ impl Node {
                     config,
                     Activation::default(),
                     Default::default(),
-                    |_, peer| status.publish(ReadyNotice::Core(peer.0)),
+                    |_, peer| status.publish(ReadyNotice::Peer(peer.0)),
                     stop.wait(),
                     |_| {},
                     clock.clone(),
@@ -186,7 +220,28 @@ impl Node {
                         proof_file: self.state.join("nse-proof"),
                     },
                     stop.wait(),
-                    |ready| status.publish(ReadyNotice::Nse(ready.peer)),
+                    |ready| status.publish(ReadyNotice::Peer(ready.peer)),
+                )
+                .await?;
+                Ok(())
+            },
+        );
+        let topology = lifecycle::drive(
+            Service::Topology,
+            current.clone(),
+            notices.clone(),
+            async |stop, mut status| {
+                topology::serve(
+                    topology::LocalEndpoints {
+                        core: self.ipc.join("core"),
+                        pils: self.ipc.join("pils"),
+                        peerstore: self.ipc.join("peerstore"),
+                        transport: self.ipc.join("transport"),
+                    },
+                    self.topology,
+                    clock.clone(),
+                    stop.wait(),
+                    |peer| status.publish(ReadyNotice::Peer(peer)),
                 )
                 .await?;
                 Ok(())
@@ -201,6 +256,7 @@ impl Node {
                     dht::EmbeddedSettings {
                         config,
                         socket_policy: socket_policy.clone(),
+                        changes: dht_changes,
                         endpoints: dht::LocalEndpoints {
                             dht: self.ipc.join("dht"),
                             pils: self.ipc.join("pils"),
@@ -212,7 +268,7 @@ impl Node {
                         clock: clock.clone(),
                     },
                     stop.wait(),
-                    |ready| status.publish(ReadyNotice::Dht(ready.peer)),
+                    |ready| status.publish(ReadyNotice::Peer(ready.peer)),
                 )
                 .await?;
                 Ok(())
@@ -231,17 +287,34 @@ impl Node {
                             pils: self.ipc.join("pils"),
                             core: self.ipc.join("core"),
                             transport: self.ipc.join("transport"),
-                            resolver: self.ipc.join("resolver"),
                             dht: Some(self.ipc.join("dht")),
                         },
                         monotime_file: self.state.join("cadet-monotime"),
                         clock: clock.clone(),
                     },
                     stop.wait(),
-                    |ready| status.publish(ReadyNotice::Cadet(ready.peer)),
+                    |ready| status.publish(ReadyNotice::Peer(ready.peer)),
                 )
                 .await?;
                 Ok(())
+            },
+        );
+        let setu = lifecycle::drive(
+            Service::Setu,
+            current.clone(),
+            notices.clone(),
+            async |stop, mut status| {
+                setu::serve_local(
+                    &self.setu,
+                    setu::LocalEndpoints {
+                        setu: self.ipc.join("setu"),
+                        cadet: self.ipc.join("cadet"),
+                    },
+                    clock.clone(),
+                    stop.wait(),
+                    || status.publish(ReadyNotice::Local),
+                )
+                .await
             },
         );
         let nat = lifecycle::drive(
@@ -253,11 +326,11 @@ impl Node {
                     nat::EmbeddedSettings {
                         config,
                         clock: clock.clone(),
-                        helper_programs: self.nat_helpers,
+                        reversal: self.nat_reversal,
                         changes: nat_changes,
                         socket_policy: socket_policy.clone(),
                     },
-                    |_| status.publish(ReadyNotice::Nat),
+                    |_| status.publish(ReadyNotice::Local),
                     stop.wait(),
                     |_| {},
                 )
@@ -292,7 +365,7 @@ impl Node {
                                 clock: clock.clone(),
                             },
                             stop.wait(),
-                            |ready| status.publish(ReadyNotice::Regex(ready.peer)),
+                            |ready| status.publish(ReadyNotice::Peer(ready.peer)),
                         )
                         .await?;
                         Ok(())
@@ -316,7 +389,7 @@ impl Node {
                                 provider: application.provider,
                             },
                             stop.wait(),
-                            || status.publish(ReadyNotice::Vpn),
+                            || status.publish(ReadyNotice::Local),
                         )
                         .await?;
                         Ok(())
@@ -325,108 +398,48 @@ impl Node {
                 .await;
             }
         };
-        let tcp = lifecycle::drive(
-            Service::Tcp,
-            current.clone(),
-            notices.clone(),
-            async |stop, mut status| {
-                tcp::foreground_local_with_clock(
-                    tcp::LocalStartup {
-                        config,
-                        peer_mode,
-                        socket_policy: socket_policy.clone(),
-                        activation: Activation::default(),
-                        state_directory: tcp_state,
-                        local_key: tcp::LocalKeyCapability {
-                            ikm_file: key.clone(),
-                        },
-                        limits: Default::default(),
-                        network_changes: tcp_changes,
-                    },
-                    |listeners, peer| {
-                        status.publish(ReadyNotice::Tcp {
-                            peer,
-                            endpoints: listeners.addresses().to_vec(),
-                        })
-                    },
-                    stop.wait(),
-                    |_| {},
-                    |_| {},
-                    |_| {},
-                    clock.clone(),
-                )
-                .await?;
-                Ok(())
-            },
-        );
         let optional = lifecycle::OptionalServices {
             regex: regex_enabled,
             vpn: vpn_enabled,
-            udp: udp_enabled,
-            quic: self.quic.quic.is_some(),
-            http3: self.quic.http3.is_some(),
+            tcp: prepared.tcp.is_some(),
+            udp: prepared.udp.is_some(),
+            quic: prepared.quic.is_some(),
+            http3: prepared.http3.is_some(),
             #[cfg(unix)]
-            unix: self.unix.is_some(),
+            unix: prepared.unix.is_some(),
             #[cfg(not(unix))]
             unix: false,
         };
-        let native = quic::Local {
+        let native = communicators::Runtime {
+            config,
+            key,
+            state: &self.state,
             ipc: &self.ipc,
             clock: &clock,
             socket_policy: &socket_policy,
         };
-        let raw_quic = native.drive(
-            self.quic.quic,
-            current.clone(),
-            notices.clone(),
+        let tcp = native.tcp(prepared.tcp, tcp_changes, current.clone(), notices.clone());
+        let udp = native.udp(prepared.udp, udp_changes, current.clone(), notices.clone());
+        let raw_quic = native.quic(
+            prepared.quic,
             quic_changes,
-        );
-        let http3 = native.drive(
-            self.quic.http3,
             current.clone(),
             notices.clone(),
+        );
+        let http3 = native.quic(
+            prepared.http3,
             http3_changes,
+            current.clone(),
+            notices.clone(),
         );
         #[cfg(unix)]
-        let unix = crate::unix::drive(
-            self.unix,
+        let unix = communicators::unix::drive(
+            prepared.unix,
             &self.ipc,
             &clock,
             current.clone(),
             notices.clone(),
         );
-        let udp = async {
-            if udp_enabled {
-                lifecycle::drive(
-                    Service::Udp,
-                    current.clone(),
-                    notices.clone(),
-                    async |stop, mut status| {
-                        udp::serve_embedded(
-                            udp::EmbeddedSettings {
-                                config,
-                                private_key: key,
-                                replay_directory: &udp_state,
-                                clock: clock.clone(),
-                                hello_publisher: udp::HelloPublisher::Transport,
-                                network_changes: udp_changes,
-                                socket_policy: socket_policy.clone(),
-                            },
-                            |ready| {
-                                status.publish(ReadyNotice::Udp {
-                                    peer: ready.peer,
-                                    endpoints: ready.addresses,
-                                })
-                            },
-                            stop.wait(),
-                        )
-                        .await?;
-                        Ok(())
-                    },
-                )
-                .await;
-            }
-        };
         let supervise = lifecycle::supervise(phase, events, deadline, optional, stop, on_ready);
         let communicators = async {
             #[cfg(unix)]
@@ -434,7 +447,7 @@ impl Node {
             #[cfg(not(unix))]
             tokio::join!(biased; tcp, udp, raw_quic, http3);
         };
-        let (result, ..) = tokio::join!(biased; supervise, resolve, sign, transport, nat, core, nse, dht, cadet, discover, vpn, communicators);
+        let (result, ..) = tokio::join!(biased; supervise, resolve, cache, sign, transport, nat, core, nse, topology, dht, cadet, setu, discover, vpn, revocations, resolve_names, communicators);
         result
     }
 }

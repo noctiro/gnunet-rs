@@ -20,14 +20,11 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
-from reference_policy import reference_target
+sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools/reference")]
+from reference.policy import reference_target
+from source_fingerprint import fingerprint_files, fingerprints
 
 _, REVISION = reference_target()
-SOURCE_DIRS = ("crates", "adapters", "apps", "tools", "tests", ".cargo", ".github")
-SOURCE_FILES = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "ARCHITECTURE.md", "README.md", "rustfmt.toml")
-IGNORED_DIRS = {"target", ".git", "__pycache__"}
-FINGERPRINT_ALGORITHM = "xtask-inputs-v1: sorted UTF-8 relative paths; fold SHA256(previous32 || path_length_BE64 || path_UTF8 || data_length_BE64 || data), initial32=zero"
 UPSTREAM_INPUTS = (
     "src/include/gnunet_common.h", "src/include/gnunet_crypto_lib.h",
     "src/include/gnunet_time_lib.h", "src/include/gnunet_dht_service.h",
@@ -53,41 +50,6 @@ def digest(data):
 
 def save(path, value):
     Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-
-
-def collect_files(root, directory):
-    directory = root / directory
-    if not directory.is_dir():
-        raise ValueError("missing input directory " + str(directory))
-    found = []
-    for current, directories, files in os.walk(directory, followlinks=False):
-        if any((Path(current) / name).is_symlink() for name in directories + files):
-            raise ValueError('source/normative fingerprints refuse symbolic links: ' + str(current))
-        directories[:] = sorted(name for name in directories if name not in IGNORED_DIRS)
-        found.extend(Path(current) / name for name in files)
-    return found
-
-
-def fingerprint_files(root, files):
-    previous = bytes(32)
-    rows = []
-    for path in sorted(files, key=lambda path: path.relative_to(root).as_posix().encode("utf-8")):
-        name, data = path.relative_to(root).as_posix(), path.read_bytes()
-        encoded = name.encode("utf-8")
-        previous = hashlib.sha256(previous + len(encoded).to_bytes(8, "big") + encoded + len(data).to_bytes(8, "big") + data).digest()
-        rows.append({"path": name, "bytes": len(data), "sha256": digest(data)})
-    return previous.hex(), rows
-
-
-def fingerprints(root):
-    files = [path for directory in SOURCE_DIRS for path in collect_files(root, directory)]
-    files.extend(root / name for name in SOURCE_FILES)
-    source, source_rows = fingerprint_files(root, files)
-    spec, spec_rows = fingerprint_files(root, collect_files(root, "spec"))
-    if not source_rows or not spec_rows:
-        raise ValueError("source/specification input set is empty")
-    return {"algorithm": FINGERPRINT_ALGORITHM, "source_sha256": source, "spec_sha256": spec,
-            "source_files": source_rows, "spec_files": spec_rows}
 
 
 def source_inputs(source):
@@ -353,7 +315,7 @@ def run_suite(source, binary, output):
             "wire": ROOT / "crates/gnunet-wire/tests/official_c_oracle.py",
             "gnsrecord": ROOT / "crates/gnunet-gnsrecord/tests/upstream_oracle.py",
             "hello": ROOT / "crates/gnunet-wire/tests/official_hello_oracle.py",
-            "crypto": ROOT / "crates/gnunet-crypto/tests/official_eddsa_oracle.py",
+            "crypto": ROOT / "crates/gnunet-eddsa/tests/official_eddsa_oracle.py",
             "statistics": ROOT / "tools/interop/statistics_c_peer.py",
             "statistics-core": ROOT / "crates/gnunet-statistics/tests/upstream_oracle.py",
         }
@@ -385,7 +347,7 @@ def run_suite(source, binary, output):
                 row["comparisons"] = compare_c_rows(c_oracle_data(oracle_calls(output, row)), names, fixture)
                 row["executed_checks"] = len(row["comparisons"])
             elif name == "crypto":
-                row["comparisons"] = crypto_rows(oracle_calls(output, row), ROOT / "crates/gnunet-crypto/tests/fixtures")
+                row["comparisons"] = crypto_rows(oracle_calls(output, row), ROOT / "crates/gnunet-eddsa/tests/fixtures")
                 row["executed_checks"] = len(row["comparisons"])
                 row["reference_implementation"] = "OpenSSL ordinary Ed25519, not the complete GNUnet C crypto library"
             elif name == "statistics":

@@ -122,26 +122,16 @@ impl Settings {
     pub fn read(c: &Configuration) -> Result<Self, Failure> {
         let section = media_paths::SECTION;
         let number = |key: &[u8], default: u64| -> Result<u64, Failure> {
-            Ok(c.get(section, key)
-                .map(|_| c.get_number(section, key))
-                .transpose()?
-                .unwrap_or(default))
+            Ok(c.get_optional_number(section, key)?.unwrap_or(default))
         };
         let bytes = |key: &[u8], default: usize| -> Result<usize, Failure> {
             Ok(usize::try_from(
-                c.get(section, key)
-                    .map(|_| c.get_size(section, key))
-                    .transpose()?
+                c.get_optional_size(section, key)?
                     .unwrap_or(u64::try_from(default)?),
             )?)
         };
         let time = |key: &[u8], default: u64| -> Result<Duration, Failure> {
-            duration(
-                c.get(section, key)
-                    .map(|_| c.get_time(section, key))
-                    .transpose()?
-                    .unwrap_or(default),
-            )
+            duration(c.get_optional_time(section, key)?.unwrap_or(default))
         };
         let paths = media_paths::Paths::installed(c)?;
         let calls = usize::try_from(number(b"MAX_CALLS", 32)?)?;
@@ -273,10 +263,6 @@ mod profile_tests {
     use gnunet_pils::Profile;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "The terminal must select the same actual PILS semantics as its configured node"
-    )]
     fn terminal_inherits_node_profile_and_rejects_conflicting_source() -> Result<(), Failure> {
         let mut config = Configuration::default();
         assert_eq!(Settings::read(&config)?.pils_profile, Profile::Reference029);

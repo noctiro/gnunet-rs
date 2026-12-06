@@ -44,6 +44,7 @@ impl<'id> Gateway<'id> {
                 }
                 Ok(GatewayProgress::Activity)
             }
+            #[cfg(dns_output_cancel)]
             SourceEvent::OutputStopped {
                 effect,
                 exposure,
@@ -62,7 +63,7 @@ impl<'id> Gateway<'id> {
                     reason,
                 })
             }
-            #[cfg(any(windows, target_os = "macos", target_os = "ios", target_os = "linux"))]
+            #[cfg(any(windows, target_os = "linux", apple_dns_proxy))]
             SourceEvent::Refused(reason) => {
                 self.report.packet_refusals = self.report.packet_refusals.saturating_add(1);
                 Ok(GatewayProgress::PacketRefused {
@@ -70,7 +71,7 @@ impl<'id> Gateway<'id> {
                     reason,
                 })
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(apple_dns_proxy)]
             SourceEvent::FlowStopped { flow, reason } => {
                 for span in self
                     .requests
@@ -160,6 +161,7 @@ impl<'id> Gateway<'id> {
                 Ok(GatewayProgress::Activity)
             }
             SourceEvent::Failed(e) => Err(e.into()),
+            #[cfg(dns_ip_sources)]
             SourceEvent::Retired(exit) => {
                 self.source_done = true;
                 self.report.source_retirement = Some(exit);
@@ -193,12 +195,7 @@ impl<'id> Gateway<'id> {
                 self.report.packets = self.report.packets.saturating_add(1);
                 Ok(Some(GatewayProgress::Activity))
             }
-            Err(refused) => {
-                if refused.non_dns_udp {
-                    self.report.non_dns_udp = self.report.non_dns_udp.saturating_add(1);
-                }
-                Ok(Some(GatewayProgress::PacketDropped(refused.reason)))
-            }
+            Err(reason) => Ok(Some(GatewayProgress::PacketDropped(reason))),
         }
     }
 }

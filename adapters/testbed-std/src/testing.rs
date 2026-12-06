@@ -36,7 +36,7 @@ pub struct Reaches {
 impl Reaches {
     /// Hash the barrier name using the same bytes as the official interpreter.
     pub fn named(name: &CStr, count: NonZeroU32) -> Self {
-        let hash = gnunet_crypto::hash512(name.to_bytes());
+        let hash = gnunet_hash::hash512(name.to_bytes());
         let mut key = [0; size_of::<BarrierKey>()];
         key.copy_from_slice(&hash[..size_of::<BarrierKey>()]);
         Self { key, count }

@@ -5,7 +5,7 @@ use crate::{
     dht::{self, Provider},
     pils,
 };
-use gnunet_crypto::EddsaPublicKey;
+use gnunet_eddsa::EddsaPublicKey;
 use gnunet_regex_service::{ClientId, Error as CoreError, JobId, Work};
 use gnunet_resources::try_reserve_bounded;
 use gnunet_service_runtime::service::Listener;

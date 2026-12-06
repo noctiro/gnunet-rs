@@ -1,8 +1,4 @@
 //! Native C AF identifiers stay explicit; packet length never guesses a peer ABI.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Check independent native AF byte vectors and cross-profile refusal"
-)]
 use gnunet_types::Error;
 use gnunet_wire::official::vpn::{Address, AfProfile, Request};
 

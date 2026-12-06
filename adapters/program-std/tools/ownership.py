@@ -3,12 +3,12 @@
 import argparse,hashlib,json,os,re,subprocess,sys
 from pathlib import Path
 BASE=Path(__file__).resolve().parents[1]
-ARTIFACT_HELPER=BASE.parents[1]/'tools/cargo_artifacts.py'
+TOOLS = BASE.parents[1] / "tools"
 sys.dont_write_bytecode=True
 from _common import sha,local_snapshot,require_disjoint_output,require_lint_contract
-sys.path.insert(0,str(ARTIFACT_HELPER.parent))
-from cargo_artifacts import CargoArtifacts
-from rust_toolchain import rust_channel
+sys.path.insert(0,str(TOOLS))
+from rust_build.artifacts import ARTIFACTS_SOURCE, CargoArtifacts
+from rust_build.toolchain import TOOLCHAIN_SOURCE, rust_channel
 CASES={'locale_send':'E0277','persistent_local_logger':'E0277','config_event_escape':'E0521','main_config_escape':'E0521','options_reuse':'E0382','description_escape':'E0515','option_observer_escape':'E0521','log_record_escape':'E0521','owned_controls':None}
 def save(p,v):p.write_text(json.dumps(v,indent=2)+'\n')
 def errors(data):
@@ -27,7 +27,7 @@ def main():
  for key in ['manifest','repo','target-dir','output']:p.add_argument('--'+key,type=Path,required=True)
  p.add_argument('--toolchain');a=p.parse_args();a.toolchain=rust_channel(a.repo.resolve(),a.toolchain)
  if a.manifest.resolve()!=BASE/'Cargo.toml':raise ValueError('manifest is not this maintained package')
- env=os.environ.copy();env['CARGO_TARGET_DIR']=str(a.target_dir.resolve());env.pop('RUSTC',None);env.pop('RUSTC_WRAPPER',None);env.pop('RUSTC_WORKSPACE_WRAPPER',None);cargo=['cargo','+'+a.toolchain];common=['--manifest-path',str(a.manifest),'--offline','--locked','--all-features'];md=json.loads(subprocess.check_output(cargo+['metadata',*common,'--format-version','1'],env=env));selected,inputs=local_snapshot(md,BASE,BASE/'tools');inputs.update({str(path):sha(path) for path in [ARTIFACT_HELPER,ARTIFACT_HELPER.with_name('rust_toolchain.py'),a.repo.resolve()/'rust-toolchain.toml']});policy=require_lint_contract(BASE,a.repo,md);roots=[Path(row['manifest_path']).parent for row in md['packages']if row['source']is None];out=require_disjoint_output(a.output,[BASE,a.repo,*roots]);out.mkdir();save(out/'inputs-before.json',inputs);result={'status':'not-run'};cases=[]
+ env=os.environ.copy();env['CARGO_TARGET_DIR']=str(a.target_dir.resolve());env.pop('RUSTC',None);env.pop('RUSTC_WRAPPER',None);env.pop('RUSTC_WORKSPACE_WRAPPER',None);cargo=['cargo','+'+a.toolchain];common=['--manifest-path',str(a.manifest),'--offline','--locked','--all-features'];md=json.loads(subprocess.check_output(cargo+['metadata',*common,'--format-version','1'],env=env));selected,inputs=local_snapshot(md,BASE,BASE/'tools');inputs.update({str(path):sha(path) for path in [ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE,a.repo.resolve()/'rust-toolchain.toml']});policy=require_lint_contract(BASE,a.repo,md);roots=[Path(row['manifest_path']).parent for row in md['packages']if row['source']is None];out=require_disjoint_output(a.output,[BASE,a.repo,*roots]);out.mkdir();save(out/'inputs-before.json',inputs);result={'status':'not-run'};cases=[]
  try:
   if len(CASES)!=9 or sum(v is not None for v in CASES.values())!=8:raise ValueError('required lifetime witnesses not nonempty/exact')
   build=subprocess.run(cargo+['build',*common,'--lib','--target-dir',str(a.target_dir),'--message-format=json'],capture_output=True,env=env,timeout=120);(out/'build.stdout').write_bytes(build.stdout);(out/'build.stderr').write_bytes(build.stderr)
@@ -49,7 +49,7 @@ def main():
    elif child.returncode==0 or not codes or set(codes)!={expected}:raise ValueError(('wrong primary compiler error',name,expected,codes))
    cases.append({'name':name,'expected':expected,'exit_code':child.returncode,'actual_primary_codes':codes,'actual_primary_messages':messages,'source':str(copy),'source_sha256':sha(copy),'stdout_sha256':sha(folder/'stdout'),'stderr_sha256':sha(folder/'stderr')});save(out/'progress.json',cases)
   new=json.loads(subprocess.check_output(cargo+['metadata',*common,'--format-version','1'],env=env));_,after=local_snapshot(new,BASE,BASE/'tools')
-  after.update({str(path):sha(path) for path in [ARTIFACT_HELPER,ARTIFACT_HELPER.with_name('rust_toolchain.py'),a.repo.resolve()/'rust-toolchain.toml']})
+  after.update({str(path):sha(path) for path in [ARTIFACTS_SOURCE,TOOLCHAIN_SOURCE,a.repo.resolve()/'rust-toolchain.toml']})
   if inputs!=after or any(sha(path)!=digest for path,digest in library_hashes.items())or sha(rustc_path)!=compiler_sha:raise ValueError('source/selected artifact/compiler changed')
   result={'status':'passed','negative_controls':8,'positive_controls':1,'cases':cases,'inputs':inputs,'library_artifacts':library_hashes,'compiler':{'path':str(rustc_path),'sha256':compiler_sha,'version_sha256':sha(out/'rustc-version.txt')},'root_lint_policy':policy,'inputs_unchanged':True,'native_program_executed':False}
  except Exception as e:result={'status':'failed','error':str(e),'cases':cases};raise

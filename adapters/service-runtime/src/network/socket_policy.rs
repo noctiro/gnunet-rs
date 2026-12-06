@@ -24,7 +24,9 @@ pub struct SocketPolicy {
 /// Origin of a failure opening an unused Internet socket.
 #[derive(Debug)]
 pub enum SocketOpenError {
-    /// The operating system could not allocate the descriptor.
+    /// The operating system does not support this socket's address family.
+    FamilyUnavailable(io::Error),
+    /// Descriptor creation or default native setup failed.
     Create(io::Error),
     /// The application refused to prepare the allocated descriptor.
     Protection(io::Error),
@@ -33,6 +35,9 @@ pub enum SocketOpenError {
 impl fmt::Display for SocketOpenError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FamilyUnavailable(error) => {
+                write!(formatter, "Internet socket family unavailable: {error}")
+            }
             Self::Create(error) => write!(formatter, "create Internet socket: {error}"),
             Self::Protection(error) => write!(formatter, "protect Internet socket: {error}"),
         }
@@ -42,7 +47,9 @@ impl fmt::Display for SocketOpenError {
 impl std::error::Error for SocketOpenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Create(error) | Self::Protection(error) => Some(error),
+            Self::FamilyUnavailable(error) | Self::Create(error) | Self::Protection(error) => {
+                Some(error)
+            }
         }
     }
 }
@@ -50,7 +57,9 @@ impl std::error::Error for SocketOpenError {
 impl From<SocketOpenError> for io::Error {
     fn from(error: SocketOpenError) -> Self {
         match error {
-            SocketOpenError::Create(error) | SocketOpenError::Protection(error) => error,
+            SocketOpenError::FamilyUnavailable(error)
+            | SocketOpenError::Create(error)
+            | SocketOpenError::Protection(error) => error,
         }
     }
 }
@@ -87,8 +96,16 @@ impl SocketPolicy {
         kind: Type,
         protocol: Protocol,
     ) -> Result<Socket, SocketOpenError> {
-        let socket = Socket::new(Domain::for_address(address), kind, Some(protocol))
-            .map_err(SocketOpenError::Create)?;
+        let socket =
+            Socket::new(Domain::for_address(address), kind, Some(protocol)).map_err(|error| {
+                // Socket::new also sets native options; an unsupported option
+                // is not evidence that the address family is unavailable.
+                if gnunet_native::network::socket_creation_family_unavailable(&error) {
+                    SocketOpenError::FamilyUnavailable(error)
+                } else {
+                    SocketOpenError::Create(error)
+                }
+            })?;
         #[cfg(unix)]
         if let Some(protect) = &self.protector {
             protect(socket.as_fd()).map_err(SocketOpenError::Protection)?;

@@ -254,6 +254,21 @@ impl Automaton {
         self.view().language_expression()
     }
 
+    /// Heap capacity of the compiled records, transitions and text, in bytes.
+    /// Does not include compiler scratch, the inline handle or allocator metadata.
+    ///
+    /// # Errors
+    /// The combined capacity cannot be represented as a `usize`.
+    pub fn retained_bytes(&self) -> Result<usize, BuildError> {
+        self.table.backing_bytes()
+    }
+
+    /// Largest encoded state block, including synthetic initial records.
+    #[must_use]
+    pub const fn largest_state_block_bytes(&self) -> usize {
+        self.layout.largest_block
+    }
+
     /// Actual charged compiler work.
     #[must_use]
     pub const fn work_used(&self) -> u64 {

@@ -418,7 +418,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let auth = if let Some(auth) = previous {
             auth
         } else {
-            let Some(auth) = self.authenticate(source, message, &hash, meta)? else {
+            let original = crypto::signature::HashedMessage::new(message);
+            if original.digest() != &hash {
+                return Err(Fault::Authentication.into());
+            }
+            let Some(auth) = self.authenticate(source, &original, meta)? else {
                 self.rooms.get_mut(r)?.history.get_mut(slot)?.phase = MessagePhase::AwaitingSender;
                 return Err(Fault::NotReady.into());
             };
@@ -1111,10 +1115,6 @@ mod subscription_tests {
     use crate::model::{node, structural_core};
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Actual subscription transition over existing public structural metadata"
-    )]
     fn forever_timer_and_local_pause_preserve_the_signed_interval() -> Result<(), Error> {
         let mut instance = Instance::new();
         let mut core = structural_core(&mut instance)?;

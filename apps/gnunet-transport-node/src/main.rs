@@ -1,9 +1,9 @@
 //! Rust TRANSPORT/public-PEERSTORE foreground with explicit PILS signing modes.
 #![deny(unsafe_code)]
 use gnunet_service_runtime::BoundListeners;
-use gnunet_transport_runtime::{
+use gnunet_transport_peerstore_runtime::{
     Limits, LocalKeyCapability,
-    startup::{self, LocalStartup, ServiceStartup},
+    startup::{self, ConfiguredLimits, LocalStartup, ServiceStartup},
 };
 use std::{
     error::Error,
@@ -63,12 +63,13 @@ fn run() -> Result<(), Failure> {
     let state_directory =
         directory.ok_or("explicit --state-directory for new-format Rust backend is required")?;
     let config = startup::configuration(selected.as_deref())?;
+    let limits = ConfiguredLimits::read(&config, Limits::default())?;
     let included_hellos = startup::IncludedHellos::configured(&config)?;
     let ikm_file = if local_key {
         Some(config.get_filename(
             b"peer",
             b"PRIVATE_KEY",
-            &gnunet_transport_runtime::startup::ProcessEnvironment,
+            &gnunet_transport_peerstore_runtime::startup::ProcessEnvironment,
         )?)
     } else {
         None
@@ -125,7 +126,7 @@ fn run() -> Result<(), Failure> {
                             state_directory,
                             included_hellos,
                             local_key: LocalKeyCapability { ikm_file },
-                            limits: Limits::default(),
+                            limits,
                         },
                         activated,
                         shutdown,
@@ -140,7 +141,7 @@ fn run() -> Result<(), Failure> {
                             activation,
                             state_directory,
                             included_hellos,
-                            limits: Limits::default(),
+                            limits,
                         },
                         activated,
                         shutdown,

@@ -20,7 +20,7 @@ cargo doc -p gnunet --no-deps --open
 | Area | Guides |
 | --- | --- |
 | Wire, types and resources | [Wire codecs](gnunet-wire/src/lib.rs), [types](gnunet-types/src/lib.rs), [resources](gnunet-resources/src/lib.rs) |
-| Cryptography and identity | [Cryptography](gnunet-crypto/README.md), [session crypto](gnunet-session-crypto/README.md), [PILS](gnunet-pils/README.md), [IDENTITY](gnunet-identity/README.md), [REVOCATION](gnunet-revocation/README.md) |
+| Cryptography and identity | [Hashes and KDFs](gnunet-hash/README.md), [peer EdDSA](gnunet-eddsa/README.md), [cryptography](gnunet-crypto/README.md), [session crypto](gnunet-session-crypto/README.md), [PILS](gnunet-pils/README.md), [IDENTITY](gnunet-identity/README.md), [REVOCATION](gnunet-revocation/README.md) |
 | Connections and routing | [CLIENT](gnunet-client/README.md), [TRANSPORT](gnunet-transport/README.md), [CORE](gnunet-core/README.md), [CADET](gnunet-cadet/README.md), [DHT](gnunet-dht/README.md) |
 | Communicators | [TCP](gnunet-tcp-communicator-core/README.md), [UDP](gnunet-udp-communicator-core/README.md), [QUIC/HTTP3](gnunet-transport-quic/README.md), [Unix](gnunet-unix-communicator/README.md) |
 | Naming and DNS | [GNS](gnunet-gns/README.md), [records](gnunet-gnsrecord-text/README.md), [NAMESTORE](gnunet-namestore/README.md), [NAMECACHE](gnunet-namecache/README.md), [DNS](gnunet-dns/README.md), [DNSSTUB](gnunet-dnsstub/README.md) |

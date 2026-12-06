@@ -7,13 +7,11 @@ license.workspace = true
 
 [features]
 default = []
-oidc = ["gnunet-rest-host/oidc", "dep:gnunet-oidc-crypto-host"]
+oidc = ["gnunet-rest-host/oidc"]
 
 [dependencies]
-gnunet-oidc-crypto-host = { workspace = true, optional = true }
 gnunet-config.workspace = true
 gnunet-rest.workspace = true
-getrandom.workspace = true
 gnunet-rest-host.workspace = true
 gnunet-idna.workspace = true
 gnunet-gnsrecord-text.workspace = true
@@ -25,7 +23,7 @@ gnunet-program-host = { workspace = true, features = ["resolver-broker"] }
 gnunet-resolver-broker.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-service-startup.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "signal"] }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
 zeroize.workspace = true
 gnunet-native.workspace = true
 

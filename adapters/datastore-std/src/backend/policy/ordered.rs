@@ -249,10 +249,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Fallible reservations precede assertions about retained entries"
-    )]
     fn split_and_merge_keep_order_after_an_aborted_reservation() -> Result<(), Error> {
         let limit = PAGE_KEYS * 6;
         let evens = (2..=limit).step_by(2);

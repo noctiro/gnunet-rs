@@ -1,6 +1,6 @@
 //! Independent terminal causes and bounded original source/effect observations.
 use crate::Failure;
-use gnunet_messenger_host::{self as api, domain};
+use gnunet_messenger_api_host::{self as api, domain};
 use std::{fmt, io};
 /// Owned terminal facts; copied coordinates grant no live Core authority.
 #[derive(Clone, Copy)]
@@ -62,13 +62,13 @@ pub(crate) struct Report {
     pub native_reason: Option<&'static str>,
     pub jobs: Vec<Job>,
     pub frames: Vec<Frame>,
-    pub control: Option<(api::native::Kind, api::Exposure)>,
+    pub control: Option<(api::ipc::Kind, api::Exposure)>,
     pub record_sources: Vec<RecordSource>,
     pub domain_cleanup: Vec<(domain::HandleObservation, domain::Error)>,
     pub domain_observations: Vec<domain::EventObservation>,
     pub unresolved_layout: bool,
     pub recoveries: u64,
-    pub recovery_native: Option<api::native::Error>,
+    pub recovery_native: Option<api::ipc::Error>,
     pub recovery_reason: Option<&'static str>,
     pub omitted_jobs: u64,
     pub omitted_frames: u64,
@@ -81,8 +81,8 @@ pub(crate) struct Job {
     pub exposure: api::Exposure,
 }
 pub(crate) struct Frame {
-    pub kind: api::native::Kind,
-    pub submission: api::native::Submission,
+    pub kind: api::ipc::Kind,
+    pub submission: api::ipc::Submission,
 }
 pub(crate) struct RecordSource {
     pub operations: usize,
@@ -236,7 +236,7 @@ impl Report {
                 });
             }
         }
-        use api::native::LossCause;
+        use api::ipc::LossCause;
         let reason = match parts.native.cause {
             LossCause::Failure(error) => {
                 if recovery {
@@ -272,7 +272,7 @@ pub(crate) struct Failures {
     pub original: Option<Failure>,
     pub entropy: Option<Failure>,
     pub api: Option<api::Error>,
-    pub native: Option<api::native::Error>,
+    pub native: Option<api::ipc::Error>,
     pub records: Option<gnunet_namestore_client_host::LossCause>,
     pub resolver: Option<gnunet_resolver_broker::BrokerError>,
     pub resolver_close: Option<gnunet_resolver_broker::BrokerError>,

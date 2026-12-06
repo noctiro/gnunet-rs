@@ -1,0 +1,39 @@
+name: Compare official C daemons
+description: Run Linux interoperation cases against one verified official C build
+inputs:
+  origin:
+    description: Required origin of the reference build (pinned or published)
+    required: true
+  reference-build:
+    description: Official C build-result.json
+    required: true
+  build-logs:
+    description: Directory of independent Cargo logs for the native Rust programs
+    required: true
+  rust-statistics:
+    description: Native Rust STATISTICS daemon for the ARM and GNS cases
+  rust-statistics-client:
+    description: Native Rust STATISTICS client for on-demand ARM activation
+    required: true
+  rust-statistics-watch-build:
+    description: Original native STATISTICS service build receipt for GNS evidence
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Compare official and Rust programs
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        REFERENCE_ORIGIN: ${{ inputs.origin }}
+        REFERENCE_BUILD: ${{ inputs.reference-build }}
+        BUILD_LOGS: ${{ inputs.build-logs }}
+        RUST_STATISTICS: ${{ inputs.rust-statistics }}
+        RUST_STATISTICS_CLIENT: ${{ inputs.rust-statistics-client }}
+        RUST_STATISTICS_WATCH_BUILD: ${{ inputs.rust-statistics-watch-build }}
+      run: |
+        python3 -B tools/ci/reference/daemon_suite.py compare --origin "$REFERENCE_ORIGIN" \
+          --reference "$REFERENCE_BUILD" --build-logs "$BUILD_LOGS" \
+          --rust-statistics "$RUST_STATISTICS" --rust-statistics-client "$RUST_STATISTICS_CLIENT" \
+          --rust-statistics-watch-build "$RUST_STATISTICS_WATCH_BUILD" \
+          --qualify-gns-local --capture-gns-peer --output target/ci/daemon-comparisons

@@ -15,15 +15,21 @@ import tarfile
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import bootstrap_dependencies
 from arm_daemons import ArmHarness, wait_for_manager_exit
 from build_reference import GIT_BUILD, PUBLISHED_BUILD, recorded_source_state
 import published_source
-from reference_policy import published_target
+from reference.policy import published_target
+import nat_test
+from daemon_compare.cases import execute
+from daemon_compare.nat_test_contract import KNOWN_EXIT_BLOCKER_SOURCES
 from resolver_daemons import address_matches, host_queries
-from statistics_daemons import Harness, artifact, read_dump
+import resolver_ptr
+from daemon_compare import dns_fixture, network
+from daemon_compare.processes import Harness, artifact
+from statistics_daemons import StatisticsHarness, read_dump
 
 
 def frame(value=7, flags=2, names=b"s\0n\0"):
@@ -44,6 +50,156 @@ class ResolverComparisonBoundaries(unittest.TestCase):
         self.assertTrue(address_matches(b"0:0:0:0:0:0:0:1\n", expected))
         for wrong in (b"", b"::1", b"::1\n::1\n", b"::2\n", b"::1\n\n"):
             self.assertFalse(address_matches(wrong, expected))
+
+
+class ResolverPtrBoundaries(unittest.TestCase):
+    QUERY_HEADER = bytes.fromhex("b374 0100 0001 0000 0000 0000")
+    ANSWER_HEADER = bytes.fromhex("b374 8180 0001 0001 0000 0000")
+    V4_NAME = b"\x019\x012\x010\x03192\x07in-addr\x04arpa\0"
+    IN_PTR = bytes.fromhex("000c 0001")
+
+    def test_fixture_answers_independent_ipv4_and_ipv6_wire_questions(self):
+        # 2001:0db8:0000:0000:0000:0000:0000:0009 in reverse nibble order.
+        v6 = (b"\x019" + b"\x010" * 23 + b"\x018\x01b\x01d\x010\x011\x010\x010\x012"
+              b"\x03IP6\x04ARPA\0")
+        # The owner points at the original QNAME; TTL 60; RDATA is the name ptr.test.
+        record = bytes.fromhex("c00c 000c 0001 0000003c 000a") + b"\x03ptr\x04test\0"
+        peer = ("127.0.0.1", 54832)
+        for address, qname in [("192.0.2.9", self.V4_NAME), ("2001:db8::9", v6)]:
+            with self.subTest(address=address):
+                question = qname + self.IN_PTR
+                query = self.QUERY_HEADER + question
+                expected = self.ANSWER_HEADER + question + record
+                sock, process, exchanges = Mock(), Mock(), []
+                sock.recvfrom.return_value = query, peer
+                sock.sendto.return_value = len(expected)
+                process.poll.side_effect = (None, 0)
+                resolver_ptr.serve(sock, ip_address(address), "ptr.test", exchanges, process, float("inf"))
+                sock.sendto.assert_called_once_with(expected, peer)
+                self.assertEqual(exchanges, [{"peer": list(peer), "query_hex": query.hex(), "reply_hex": expected.hex()}])
+
+    def test_rejects_wrong_question_or_non_query(self):
+        h = self.QUERY_HEADER
+        q = self.V4_NAME + self.IN_PTR
+        for label, packet in [
+            ("address", h + q.replace(b"\x019", b"\x018", 1)), ("type", h + self.V4_NAME + bytes.fromhex("0001 0001")),
+            ("class", h + self.V4_NAME + bytes.fromhex("000c 0003")), ("truncated", h + q[:-1]),
+            ("trailing-data", h + q + b"\0"), ("response", self.ANSWER_HEADER + q),
+            ("multiple-questions", h[:4] + b"\0\2" + h[6:] + q),
+        ]:
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                dns_fixture.answer_one(packet, q, b"\x03ptr\x04test\0")
+
+    def test_refuses_host_network_or_resolver_before_opening_dns_socket(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            namespace, resolv = Path(temporary) / "netns", Path(temporary) / "resolv.conf"
+            namespace.touch()
+            current = namespace.stat().st_ino
+            parent = str(current + 1)
+            private = b"nameserver 127.0.0.1\n"
+            loopback = [(1, "lo")]
+            with patch.object(network, "NETNS", namespace), patch.object(dns_fixture, "RESOLV", resolv):
+                for label, uid, prior, interfaces, config in [
+                    ("root", 0, parent, loopback, private), ("no parent namespace", 1000, None, loopback, private),
+                    ("same namespace", 1000, str(current), loopback, private),
+                    ("external interface", 1000, parent, [*loopback, (2, "eth0")], private),
+                    ("external server", 1000, parent, loopback, private + b"nameserver 192.0.2.53\n"),
+                    ("private", 1000, parent, loopback, private),
+                ]:
+                    env = {"GNUNET_REFERENCE_PARENT_NETNS": prior} if prior is not None else {}
+                    resolv.write_bytes(config)
+                    with (self.subTest(label=label), patch.dict(os.environ, env, clear=True),
+                          patch.object(os, "geteuid", return_value=uid),
+                          patch.object(resolver_ptr.socket, "if_nameindex", return_value=interfaces),
+                          patch.object(resolver_ptr.socket, "socket") as open_socket):
+                        if label == "private":
+                            self.assertEqual(dns_fixture.require_private_dns(),
+                                             {"netns": current, "parent_netns": int(parent), "nameserver": "127.0.0.1"})
+                        else:
+                            with self.assertRaises(ValueError):
+                                resolver_ptr.check_queries(None, {}, [], None)
+                        open_socket.assert_not_called()
+
+
+class NatChallengeBoundaries(unittest.TestCase):
+    def test_refuses_host_network_before_loading_actors_or_opening_a_socket(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            netns = Path(temporary) / "net"
+            netns.touch()
+            with (patch.object(network, "NETNS", netns), patch.dict(os.environ, {}, clear=True),
+                  patch.object(nat_test, "client_service_comparison") as actors,
+                  patch.object(nat_test.socket, "socket") as open_socket):
+                with self.assertRaisesRegex(ValueError, "private loopback namespace"):
+                    nat_test.run(None, {})
+                actors.assert_not_called()
+                open_socket.assert_not_called()
+
+    def test_callback_and_natural_exit_are_independent_observations(self):
+        success = nat_test.SUCCESS_LINE
+        for label, program, callback, exit_result in (
+            ("normal", f"print({success!r})", True, 0),
+            ("nonzero", f"print({success!r}); raise SystemExit(7)", True, 7),
+            ("stuck", f"import time; print({success!r}); time.sleep(30)", True, "timeout"),
+            ("duplicate", f"print({success!r}); print({success!r})", True, 0),
+            ("duplicate-stuck", f"import time; print({success!r}); print({success!r}); time.sleep(30)", True, "timeout"),
+            ("missing", "pass", False, None),
+            ("wrong", "print('NAT test result: No challenge')", False, None),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as folder:
+                report = {}
+                with Harness(Path(folder), dict(os.environ), report=report) as harness:
+                    argv = [sys.executable, "-c", program]
+                    exit_timeout = 0.1 if exit_result == "timeout" else 2
+                    if label in {"normal", "stuck"}:
+                        self.assertEqual(nat_test.c_client_challenge(harness, report, argv, exit_timeout=exit_timeout),
+                                         exit_result == "timeout")
+                    else:
+                        with self.assertRaises(ValueError):
+                            nat_test.c_client_challenge(harness, report, argv, challenge_timeout=2, exit_timeout=exit_timeout)
+                self.assertEqual(report["client_outcome"], {"challenge_callback": callback, "natural_exit": exit_result})
+                if exit_result is not None:
+                    self.assertIs(report["commands"][0]["timed_out"], exit_result == "timeout")
+                if exit_result == "timeout":
+                    self.assertEqual(report["commands"][0]["exit_code"], -signal.SIGTERM)
+
+    def test_only_completed_cases_with_the_affected_source_can_be_blocked(self):
+        for label, kind, known, fail_case, drift, status in (
+            ("pinned", GIT_BUILD, True, False, False, "blocked"),
+            ("published", PUBLISHED_BUILD, True, False, False, "blocked"),
+            ("another source", GIT_BUILD, False, False, False, "failed"),
+            ("other case failed", GIT_BUILD, True, True, False, "failed"),
+            ("input drift", GIT_BUILD, True, False, True, "failed"),
+        ):
+            field, digest = KNOWN_EXIT_BLOCKER_SOURCES[kind]
+            reference = SimpleNamespace(receipt={"kind": kind}, upstream={field: digest if known else "another digest"})
+            actors = SimpleNamespace(reference=reference, pair=lambda direction: direction)
+
+            @contextlib.contextmanager
+            def inputs(*_args, **_kwargs):
+                yield actors
+                if drift:
+                    raise ValueError("reference receipt changed")
+
+            def case(_path, _report, direction, _registration, protocol, _images):
+                if fail_case and direction == "Rust-to-C" and protocol == "udp":
+                    raise ValueError("challenge not observed")
+                return direction == "C-to-Rust"
+
+            with (self.subTest(label=label), tempfile.TemporaryDirectory() as directory,
+                  patch.object(nat_test, "require_private_network", return_value={"netns": 2, "parent_netns": 1}),
+                  patch.object(nat_test, "client_service_comparison", inputs), patch.object(nat_test, "case", case)):
+                root = Path(directory)
+                args = SimpleNamespace(output=root / "out", rust_nat=root, capture_linux_images=False,
+                                       **{role + "_build_log": None for role in nat_test.RUST_TARGETS})
+                result = execute(args, "official-c-nat-test-direct", nat_test.run, "cases", nat_test.NAT_CASES)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(result["network"], {"netns": 2, "parent_netns": 1})
+                if status == "blocked":
+                    self.assertEqual(result["blockers"], [nat_test.NAT_EXIT_BLOCKER])
+                    self.assertEqual(result["cases"]["C-to-Rust-tcp"]["status"], "blocked")
+                    self.assertEqual(result["cases"]["Rust-to-C-tcp"]["status"], "passed")
+                else:
+                    self.assertNotIn("blockers", result)
 
 
 class PublishedSourceBoundaries(unittest.TestCase):
@@ -177,9 +333,9 @@ raise SystemExit(7)
             harness = Harness(Path(folder), dict(os.environ))
             watcher = harness.start("watch-unit", [sys.executable, "-u", "-c", "import signal,time; signal.signal(signal.SIGTERM,lambda *_:exit(0)); print(55); print(57); time.sleep(30)"], watch=True)
             try:
-                harness.watch_value(watcher, 55)
+                harness.watch_line(watcher, "first-value", 55)
                 with self.assertRaises(ValueError):
-                    harness.watch_value(watcher, 99)
+                    harness.watch_line(watcher, "second-value", 99)
                 self.assertEqual(watcher["out_path"].read_bytes().splitlines(), [b"55", b"57"])
             finally:
                 harness.cleanup()
@@ -229,7 +385,7 @@ raise SystemExit(7)
     def test_config_is_bound_to_arguments_and_log_drift_cannot_replace_original_hash(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)
-            harness = Harness(output, dict(os.environ))
+            harness = StatisticsHarness(output, dict(os.environ))
             configuration = output / "active.conf"
             harness.retain_config(configuration, output / "socket", output / "database", "retained.conf")
             argv = [sys.executable, "-c", "print('original')", "-c", str(configuration)]
@@ -290,7 +446,7 @@ class BootstrapBuildTools(unittest.TestCase):
             with patch.object(bootstrap_dependencies.platform, "system", return_value="Linux"), \
                     patch.object(bootstrap_dependencies.subprocess, "run", side_effect=run), \
                     contextlib.redirect_stdout(io.StringIO()):
-                status = bootstrap_dependencies.bootstrap(SimpleNamespace(output=output, jobs=2))
+                status = bootstrap_dependencies.bootstrap(output, 2)
             self.assertEqual(status, 1)
             self.assertEqual(len(commands), 2)
             install = commands[1]
@@ -312,12 +468,68 @@ class BootstrapBuildTools(unittest.TestCase):
             with patch.object(bootstrap_dependencies.platform, "system", return_value="Windows"), \
                     patch.object(bootstrap_dependencies.subprocess, "run") as run, \
                     contextlib.redirect_stdout(io.StringIO()):
-                status = bootstrap_dependencies.bootstrap(SimpleNamespace(output=output, jobs=2))
+                status = bootstrap_dependencies.bootstrap(output, 2)
             self.assertEqual(status, 1)
             run.assert_not_called()
             receipt = json.loads((output / "dependency-result.json").read_text())
             self.assertEqual(receipt["status"], "failed")
-            self.assertIn("supports macOS and Linux", receipt["failure"])
+            self.assertIn("supports macOS, Linux and FreeBSD", receipt["failure"])
+
+    def test_freebsd_requires_both_native_tools_and_gnu_make_before_running_commands(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            cases = (({}, "native pair is required on FreeBSD"),
+                     ({"meson": root / "meson"}, "specify both"),
+                     ({"meson": root / "meson", "ninja": root / "ninja"}, "require GNU make"))
+            with patch.object(bootstrap_dependencies.platform, "system", return_value="FreeBSD"), \
+                    patch.object(bootstrap_dependencies.shutil, "which", return_value=None), \
+                    patch.object(bootstrap_dependencies.subprocess, "run") as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                for index, (tools, expected) in enumerate(cases):
+                    with self.subTest(tools=tools):
+                        output = root / str(index)
+                        self.assertEqual(bootstrap_dependencies.bootstrap(output, 2, **tools), 1)
+                        receipt = json.loads((output / "dependency-result.json").read_text())
+                        self.assertIn(expected, receipt["failure"])
+                run.assert_not_called()
+
+    def test_freebsd_native_tools_are_recorded_and_c_dependencies_use_gmake(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            output = root / "deps"
+            paths = {name: root / name for name in ("meson", "ninja", "gmake")}
+            for name, path in paths.items():
+                path.write_text(name)
+                path.chmod(0o700)
+            commands = []
+
+            def run(command, **options):
+                commands.append(command)
+                options["stdout"].write(b"recorded native tool\n")
+                if command == [str(paths["gmake"]), "install"]:
+                    metadata = output / "prefix/lib/pkgconfig"
+                    metadata.mkdir(parents=True)
+                    for name in ("libsodium", "jansson", "libmicrohttpd"):
+                        (metadata / f"{name}.pc").write_text(name)
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(bootstrap_dependencies.platform, "system", return_value="FreeBSD"), \
+                    patch.object(bootstrap_dependencies.shutil, "which", return_value=str(paths["gmake"])), \
+                    patch.object(bootstrap_dependencies, "PACKAGES", (("fixture", "hash", ()),)), \
+                    patch.object(bootstrap_dependencies, "download", return_value={"name": "fixture"}), \
+                    patch.object(bootstrap_dependencies, "unpack"), \
+                    patch.object(bootstrap_dependencies.subprocess, "run", side_effect=run), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = bootstrap_dependencies.bootstrap(output, 2, meson=paths["meson"], ninja=paths["ninja"])
+            self.assertEqual(status, 0)
+            self.assertEqual(commands[:2], [[str(paths[name]), "--version"] for name in ("meson", "ninja")])
+            self.assertEqual(commands[3:], [[str(paths["gmake"]), "-j", "2"], [str(paths["gmake"]), "install"]])
+            receipt = json.loads((output / "dependency-result.json").read_text())
+            self.assertNotIn("build_tools_requirements", receipt)
+            self.assertFalse((output / "venv").exists())
+            for name in ("meson", "ninja"):
+                self.assertEqual(receipt[name], str(paths[name]))
+                self.assertEqual(receipt["native_build_tools"][name]["sha256"], bootstrap_dependencies.digest(paths[name]))
 
 
 if __name__ == "__main__":

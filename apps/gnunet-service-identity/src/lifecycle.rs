@@ -4,12 +4,10 @@ use gnunet_identity_host::{Error as IdentityError, server};
 use gnunet_program_host::reporting::Reporter;
 use gnunet_resolver_broker::{BrokerError, Driver, Progress};
 use std::{
-    cell::RefCell,
     fmt,
     future::Future,
     io,
     pin::Pin,
-    rc::Rc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -32,46 +30,27 @@ impl Diagnostics {
     fn first(&self) -> Option<&IdentityError> {
         self.errors.iter().find_map(Option::as_ref)
     }
-}
-
-#[derive(Clone)]
-pub(super) struct Notes {
-    reporter: Reporter,
-    diagnostics: Rc<RefCell<Diagnostics>>,
-}
-impl Notes {
-    pub fn new(reporter: Reporter) -> Self {
-        Self {
-            reporter,
-            diagnostics: Rc::new(RefCell::new(Diagnostics::default())),
-        }
-    }
-    pub fn observe(&self, event: server::Event) {
+    pub fn observe(&mut self, reports: &Reporter, event: server::Event) {
         match event {
             server::Event::StorageFailed(error) => {
-                self.reporter.warning(
+                reports.warning(
                     "identity.store.failed",
                     format_args!("IDENTITY original store failure: {error}"),
                 );
-                self.diagnostics
-                    .borrow_mut()
-                    .push(IdentityError::Storage(error));
+                self.push(IdentityError::Storage(error));
             }
             server::Event::CleanupFailed(error) => {
-                self.reporter.warning(
+                reports.warning(
                     "identity.cleanup.failed",
                     format_args!("IDENTITY independent cleanup failure: {error}"),
                 );
-                self.diagnostics.borrow_mut().push(error.into());
+                self.push(error.into());
             }
-            other => self.reporter.debug(
+            other => reports.debug(
                 "identity.server.activity",
                 format_args!("IDENTITY original Server event: {other:?}"),
             ),
         }
-    }
-    pub fn take(&self) -> Diagnostics {
-        std::mem::take(&mut *self.diagnostics.borrow_mut())
     }
 }
 

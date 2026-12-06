@@ -3,10 +3,12 @@
 use super::dns::{Bridge, Destination, DnsQuestion};
 use super::reply::{PreparedReply, ReplyRecords};
 use super::{
-    CACHE_REFRESH_THRESHOLD, CacheRefresh, Candidate, Effect, EffectId, EffectKind, Limits, QueryId,
+    CACHE_REFRESH_THRESHOLD, CacheRefresh, Candidate, Effect, EffectId, EffectKind, Limits,
+    QueryId, RefreshCandidate,
 };
+use crate::expiry::{Dependencies, DependencyTarget, History, HistorySource, Time};
 use crate::rdata::cstring;
-use crate::records::{bytes, filled, join, rewrite, text};
+use crate::records::{bytes, join, rewrite, text};
 use crate::{
     BoxSelector, Error, Failure, Lookup, Policy, Record, RecordData, RecordFlags, RecordType,
     ZoneKey, boxed, policy::supported, validate_name,
@@ -15,8 +17,13 @@ use alloc::{string::String, vec::Vec};
 use core::net::IpAddr;
 use gnunet_dns::{Idna, Name};
 use gnunet_gnscrypto::{
-    Authority, LabelBuf, MAX_WIRE_BLOCK_SIZE, OpenedRecords, SignedFrame, VerifiedBlock,
+    ApplicableRecords, Authority, Block, LabelBuf, MAX_WIRE_BLOCK_SIZE, SelectionScratch,
+    SignedFrame, VerifiedBlock,
 };
+use gnunet_resources::try_reserve_bounded;
+use gnunet_wire::official::OwnedFrame;
+mod plaintext;
+use plaintext::Plaintext;
 
 struct Frame {
     authority: Authority<LabelBuf>,
@@ -39,10 +46,12 @@ enum State<'a> {
 
 pub(super) struct Entry<'a> {
     pub(super) id: QueryId<'a>,
+    pub(super) expiry_dependency: Dependencies,
     policy: Policy,
     remaining: u32,
     authorities: u32,
     frames: Vec<Frame>,
+    latest_block_time: u64,
     state: State<'a>,
 }
 impl<'a> Entry<'a> {
@@ -67,6 +76,11 @@ impl<'a> Entry<'a> {
     pub(super) fn finish(&mut self, result: Result<Vec<Record>, Failure>) {
         self.state = State::Finished(result);
         self.frames = Vec::new();
+    }
+
+    fn observe_block_time(&mut self, now: u64) -> Time {
+        self.latest_block_time = self.latest_block_time.max(now);
+        Time::new(now, self.latest_block_time)
     }
 
     fn advance(&mut self, apply: impl FnOnce(&mut Self) -> Result<(), Error>) -> Result<(), Error> {
@@ -100,12 +114,56 @@ impl<'a> Entry<'a> {
 
 pub(super) struct Resolution {
     pub(super) limits: Limits,
+    pub(super) expiry: History,
+    plaintext: Plaintext,
+    selection: SelectionScratch,
     attempt: u64,
 }
 
 impl Resolution {
-    pub(super) fn new(limits: Limits) -> Self {
-        Self { limits, attempt: 0 }
+    pub(super) fn new(limits: Limits, source: HistorySource<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            limits,
+            expiry: History::new(limits.expiry_witnesses, source)?,
+            plaintext: Plaintext::default(),
+            selection: SelectionScratch::default(),
+            attempt: 0,
+        })
+    }
+
+    pub(super) fn refresh_candidate(
+        &mut self,
+        intent: &mut CacheRefresh,
+        input: OwnedFrame,
+        now: u64,
+    ) -> Result<Option<RefreshCandidate>, Error> {
+        intent.remaining = intent.remaining.checked_sub(1).ok_or(Error::Capacity)?;
+        if input.len() > MAX_WIRE_BLOCK_SIZE {
+            return Err(Error::TooLarge);
+        }
+        if intent.authority.label()?.as_str().len() > self.limits.name_bytes {
+            return Err(Error::InvalidInput);
+        }
+        let expiration = Block::decode(input.bytes())?.expiration()?;
+        if expiration <= intent.expiration || expiration == now {
+            return Ok(None);
+        }
+        let block = intent.authority.prepared()?.verify_owned(input)?;
+        let time = Time::new(now, now);
+        let mut proof = None;
+        match self.read_records(
+            &block,
+            time,
+            DependencyTarget::Refresh(&mut proof),
+            |limits, records| Self::visit_applicable(limits, records, |_| Ok(())),
+        ) {
+            Ok(()) => {
+                let frame = block.into_signed_frame(MAX_WIRE_BLOCK_SIZE)?;
+                Ok(Some(RefreshCandidate { frame, proof }))
+            }
+            Err(Error::Timeout) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn admit<'a>(
@@ -118,10 +176,12 @@ impl Resolution {
         frames.push(self.frame(request.zone, request.name, request.record_type, true)?);
         let mut entry = Entry {
             id,
+            expiry_dependency: Dependencies::default(),
             policy: request.policy,
             remaining: self.limits.steps,
             authorities: u32::from(request.recursion_limit) + 1,
             frames,
+            latest_block_time: 0,
             state: State::Advancing,
         };
         self.start(&mut entry)?;
@@ -145,8 +205,13 @@ impl Resolution {
         now: u64,
         refresh_available: bool,
     ) -> Result<Option<CacheRefresh>, Error> {
-        let records = match block.map(|b| self.open_with_expiration(entry, b, now)) {
+        let time = entry.observe_block_time(now);
+        let records = match block.map(|b| self.open_with_expiration(entry, b, time)) {
             Some(Ok(records)) => Some(records),
+            Some(Err(Error::Storage)) => {
+                entry.finish(Err(Failure::Fault(Error::Storage)));
+                return Err(Error::Storage);
+            }
             Some(Err(Error::Capacity | Error::TooLarge | Error::Overflow)) => {
                 return Err(Error::Capacity);
             }
@@ -172,7 +237,8 @@ impl Resolution {
     }
 
     fn refresh_hint(&self, entry: &Entry<'_>, expiration: u64, now: u64) -> Option<CacheRefresh> {
-        if expiration <= now || expiration - now >= CACHE_REFRESH_THRESHOLD {
+        let observed = entry.latest_block_time;
+        if expiration <= observed || expiration - observed >= CACHE_REFRESH_THRESHOLD {
             return None;
         }
         let frame = entry.frames.last()?;
@@ -202,28 +268,35 @@ impl Resolution {
             return Err(Error::Capacity);
         }
         entry.remaining -= 1;
+        let time = entry.observe_block_time(now);
         enum Validated<'a> {
             Cache(VerifiedBlock<'a>),
             Resolve(Vec<Record>),
         }
         let frame = entry.frames.last().ok_or(Error::NotReady)?;
+        let dependency = &mut entry.expiry_dependency;
         let validated = block
             .authenticate(&frame.authority.prepared()?)
             .and_then(|block| {
                 if self.limits.cache && entry.remaining > 0 {
-                    self.read_records(&block, now, |opened| {
-                        self.visit_applicable(opened, |_| Ok(()))
-                    })?;
+                    self.read_records(
+                        &block,
+                        time,
+                        DependencyTarget::Query(dependency),
+                        |limits, opened| Self::visit_applicable(limits, opened, |_| Ok(())),
+                    )?;
                     Ok(Validated::Cache(block))
                 } else {
-                    self.open_verified(&block, frame.zone(), now)
+                    self.open_verified(&block, frame.zone(), time, dependency)
                         .map(Validated::Resolve)
                 }
             });
         let next = match validated {
             Ok(next) => next,
             Err(error) => {
-                if entry.remaining == 0 {
+                if error == Error::Storage {
+                    entry.finish(Err(Failure::Fault(error)));
+                } else if entry.remaining == 0 {
                     entry.finish(Err(Failure::Recursion));
                 }
                 return Err(error);
@@ -247,23 +320,37 @@ impl Resolution {
         })
     }
 
+    pub(super) fn prepare_cache_put(
+        &mut self,
+        entry: &mut Entry<'_>,
+        now: u64,
+    ) -> Result<u64, Error> {
+        let State::Waiting(effect) = &entry.state else {
+            return Err(Error::NotReady);
+        };
+        let EffectKind::CachePut { block } = &effect.kind else {
+            return Err(Error::InvalidInput);
+        };
+        self.expiry
+            .prepare_cache_put(block, now, &mut entry.expiry_dependency)
+    }
+
     fn after_store(
         &mut self,
         e: &mut Entry<'_>,
         block: SignedFrame,
         now: u64,
     ) -> Result<(), Error> {
+        // Recheck the same block without reviving records filtered before cache insertion.
+        let time = e.observe_block_time(now);
         let frame = e.frames.last_mut().ok_or(Error::NotReady)?;
+        let dependency = &mut e.expiry_dependency;
         frame.pending.clear();
-        // Expiration and shadow selection must use the receipt's time.
-        if block.expiration() < now {
-            return self.complete(e, Err(Failure::NotFound));
-        }
         let records = frame
             .authority
             .prepared()?
             .bind_signed(&block)
-            .and_then(|verified| self.open_verified(&verified, frame.zone(), now));
+            .and_then(|verified| self.open_verified(&verified, frame.zone(), time, dependency));
         drop(block);
         match records {
             Ok(records) => self.process(e, records),
@@ -351,7 +438,10 @@ impl Resolution {
         entry.advance_with_effect(|e, kind| {
             self.charge(e, spent)?;
             match kind {
-                EffectKind::Cache { key } => self.remote(e, key),
+                EffectKind::Cache { key } => {
+                    e.observe_block_time(now);
+                    self.remote(e, key)
+                }
                 EffectKind::CachePut { block } => self.after_store(e, block, now),
                 EffectKind::Dns(_) | EffectKind::Nameserver { .. } => self.bridge(e),
                 _ => self.complete(
@@ -448,67 +538,74 @@ impl Resolution {
     }
 
     fn open_with_expiration(
-        &self,
-        e: &Entry<'_>,
+        &mut self,
+        e: &mut Entry<'_>,
         input: Candidate<'_>,
-        now: u64,
+        time: Time,
     ) -> Result<(Vec<Record>, u64), Error> {
         let frame = e.frames.last().ok_or(Error::NotReady)?;
         let block = input.authenticate(&frame.authority.prepared()?)?;
         let expiration = block.block().expiration()?;
-        self.open_verified(&block, frame.zone(), now)
+        self.open_verified(&block, frame.zone(), time, &mut e.expiry_dependency)
             .map(|records| (records, expiration))
     }
 
     fn open_verified(
-        &self,
+        &mut self,
         block: &VerifiedBlock<'_>,
         zone: ZoneKey,
-        now: u64,
+        time: Time,
+        dependency: &mut Dependencies,
     ) -> Result<Vec<Record>, Error> {
-        self.read_records(block, now, |opened| {
-            let capacity = opened
-                .iter()
-                .size_hint()
-                .1
-                .unwrap_or(self.limits.records)
-                .min(self.limits.records);
-            let mut result = Vec::new();
-            result
-                .try_reserve_exact(capacity)
-                .map_err(|_| Error::Capacity)?;
-            self.visit_applicable(opened, |rd| {
-                result.push(Record::copy(rd, crate::Origin::Gns(zone))?);
-                Ok(())
-            })?;
-            Ok(result)
-        })
+        self.read_records(
+            block,
+            time,
+            DependencyTarget::Query(dependency),
+            |limits, records| {
+                let ceiling = records
+                    .size_hint()
+                    .1
+                    .unwrap_or(limits.records)
+                    .min(limits.records);
+                let mut result = Vec::new();
+                Self::visit_applicable(limits, records, |rd| {
+                    try_reserve_bounded(&mut result, ceiling, 1)?;
+                    result.push(Record::copy(rd, crate::Origin::Gns(zone))?);
+                    Ok(())
+                })?;
+                Ok(result)
+            },
+        )
     }
 
     fn read_records<T>(
-        &self,
+        &mut self,
         block: &VerifiedBlock<'_>,
-        now: u64,
-        read: impl FnOnce(&OpenedRecords<'_>) -> Result<T, Error>,
+        time: Time,
+        target: DependencyTarget<'_>,
+        read: impl FnOnce(Limits, ApplicableRecords<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut plain = filled(block.plaintext_len().min(self.limits.record_bytes), 0_u8)?;
-        let opened = block.open_at(now, &mut plain)?;
-        read(&opened)
+        let limits = self.limits;
+        let len = block.plaintext_len().min(limits.record_bytes);
+        self.plaintext.with_buffer(len, |plain| {
+            let opened = self.expiry.open(block, time, plain, target)?;
+            opened.with_selection(&mut self.selection, |selection| read(limits, selection))
+        })
     }
 
     fn visit_applicable(
-        &self,
-        opened: &OpenedRecords<'_>,
+        limits: Limits,
+        records: ApplicableRecords<'_>,
         mut visit: impl FnMut(RecordData<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut total = 0_usize;
-        for (index, rd) in opened.iter().enumerate() {
+        for (index, rd) in records.enumerate() {
             let rd = rd?;
-            if index == self.limits.records {
+            if index == limits.records {
                 return Err(Error::Capacity);
             }
             total = total.checked_add(rd.data.len()).ok_or(Error::Overflow)?;
-            if total > self.limits.record_bytes {
+            if total > limits.record_bytes {
                 return Err(Error::Capacity);
             }
             visit(rd)?;
@@ -872,10 +969,6 @@ fn dns_ascii(input: &str) -> Result<String, Error> {
 
 #[cfg(test)]
 mod counter_tests {
-    #![expect(
-        clippy::panic_in_result_fn,
-        reason = "Exercise actual checked counter exhaustion"
-    )]
     use super::*;
     use crate::{Instance, Resolver};
     fn request() -> Lookup<'static> {

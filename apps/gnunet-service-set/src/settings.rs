@@ -11,27 +11,19 @@ use gnunet_set_host::server;
 use std::time::Duration;
 
 fn number(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(b"set-rust", key)
-        .map(|_| c.get_number(b"set-rust", key))
-        .transpose()?
+    Ok(c.get_optional_number(b"set-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn size(c: &Configuration, key: &[u8], default: usize) -> Result<usize, Cause> {
-    Ok(c.get(b"set-rust", key)
-        .map(|_| c.get_size(b"set-rust", key))
-        .transpose()?
+    Ok(c.get_optional_size(b"set-rust", key)?
         .map(usize::try_from)
         .transpose()?
         .unwrap_or(default))
 }
 fn time(c: &Configuration, key: &[u8], default: u64) -> Result<u64, Cause> {
-    let value = c
-        .get(b"set-rust", key)
-        .map(|_| c.get_time(b"set-rust", key))
-        .transpose()?
-        .unwrap_or(default);
+    let value = c.get_optional_time(b"set-rust", key)?.unwrap_or(default);
     if value == 0
         || value == u64::MAX
         || std::time::Instant::now()
@@ -138,9 +130,7 @@ impl Settings {
             max_queued_frames: number(c, b"RESOLVER_OUTPUT_FRAMES", rd.max_queued_frames)?,
         };
         let yes = |key: &[u8]| {
-            c.get(b"set", key)
-                .map(|_| c.get_yesno(b"set", key))
-                .transpose()
+            c.get_optional_yesno(b"set", key)
                 .map(|v| v.unwrap_or(cfg!(unix)))
         };
         Ok(Self {

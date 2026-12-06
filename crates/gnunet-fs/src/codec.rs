@@ -1,35 +1,9 @@
-use gnunet_types::Error;
-const BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+use gnunet_types::{Error, base32};
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 pub(crate) fn base32<const N: usize>(input: &[u8]) -> Result<[u8; N], Error> {
-    if input.len() != N.checked_mul(8).ok_or(Error::Overflow)?.div_ceil(5) {
-        return Err(Error::Malformed);
-    }
     let mut output = [0; N];
-    let mut bits = 0_u16;
-    let mut available = 0;
-    let mut position = 0;
-    for byte in input {
-        let canonical = match byte.to_ascii_uppercase() {
-            b'O' => b'0',
-            b'I' | b'L' => b'1',
-            b'U' => b'V',
-            b => b,
-        };
-        let digit = BASE32
-            .iter()
-            .position(|b| *b == canonical)
-            .ok_or(Error::Malformed)?;
-        bits = ((bits & ((1 << available) - 1)) << 5) | digit as u16;
-        available += 5;
-        if available >= 8 {
-            available -= 8;
-            *output.get_mut(position).ok_or(Error::Malformed)? = (bits >> available) as u8;
-            position += 1;
-        }
-    }
-    // GNUnet ignores the unused low bits in the final Crockford digit.
+    base32::decode_exact(input, &mut output)?;
     Ok(output)
 }
 
@@ -109,20 +83,9 @@ impl<'a> Writer<'a> {
         self.out[self.position] = byte;
         self.position += 1;
     }
-    pub(crate) fn encoded(&mut self, bytes: &[u8]) {
-        let mut bits = 0_u16;
-        let mut available = 0;
-        for byte in bytes {
-            bits = ((bits & ((1 << available) - 1)) << 8) | u16::from(*byte);
-            available += 8;
-            while available >= 5 {
-                available -= 5;
-                self.byte(BASE32[usize::from((bits >> available) & 31)]);
-            }
-        }
-        if available != 0 {
-            self.byte(BASE32[usize::from((bits << (5 - available)) & 31)]);
-        }
+    pub(crate) fn encoded(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.position += base32::encode(bytes, &mut self.out[self.position..])?;
+        Ok(())
     }
     pub(crate) fn decimal(&mut self, mut value: u64) {
         let mut bytes = [0; 20];

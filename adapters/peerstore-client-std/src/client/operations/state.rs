@@ -17,7 +17,7 @@ enum StartWrite<'id> {
 }
 
 enum Status {
-    Live(u64),
+    Live(Option<u64>),
     Retiring { reason: Reason, until: u64 },
     Completed(u64),
 }
@@ -50,7 +50,11 @@ pub(in crate::client) struct State<'id> {
 }
 
 impl<'id> State<'id> {
-    pub(in crate::client) fn new(operation: Operation<'id>, start: Start, expires: u64) -> Self {
+    pub(in crate::client) fn new(
+        operation: Operation<'id>,
+        start: Start,
+        expires: Option<u64>,
+    ) -> Self {
         Self {
             operation,
             start,
@@ -150,16 +154,20 @@ impl<'id> State<'id> {
         }
     }
 
-    pub(in crate::client) fn deadline(&self) -> u64 {
+    pub(in crate::client) fn deadline(&self) -> Option<u64> {
         match self.status {
             Status::Live(expires) => expires,
-            Status::Retiring { until, .. } | Status::Completed(until) => until,
+            Status::Retiring { until, .. } | Status::Completed(until) => Some(until),
         }
     }
 
     fn drain_until(&self, now: u64, grace: u64) -> u64 {
         match self.status {
-            Status::Live(expires) => now.saturating_add(grace).min(expires + grace),
+            // Retirement must remain finite even when a clock jumps near NEVER.
+            Status::Live(expires) => expires
+                .map_or(now, |at| at.min(now))
+                .saturating_add(grace)
+                .min(u64::MAX - 1),
             Status::Retiring { until, .. } | Status::Completed(until) => until,
         }
     }

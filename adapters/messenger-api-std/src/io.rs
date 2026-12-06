@@ -212,12 +212,9 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         loss.failure = Some(error);
         self.pending_loss = Some(loss);
     }
-    fn handle_native(
-        &mut self,
-        event: native::Progress<'a>,
-    ) -> Result<Option<Progress<'a>>, Error> {
+    fn handle_native(&mut self, event: ipc::Progress<'a>) -> Result<Option<Progress<'a>>, Error> {
         match event {
-            native::Progress::Attached(epoch) => {
+            ipc::Progress::Attached(epoch) => {
                 if self.epoch.is_some() || self.ready {
                     return Err(Fault::StaleGeneration.into());
                 }
@@ -231,13 +228,13 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                     operation,
                     epoch,
                     span: self.initial,
-                    kind: native::Kind::Create,
+                    kind: ipc::Kind::Create,
                     queued: false,
                     exposure: Exposure::Unsent,
                 });
                 Ok(Some(Progress::Attached(epoch)))
             }
-            native::Progress::Queued {
+            ipc::Progress::Queued {
                 epoch,
                 operation,
                 kind,
@@ -271,7 +268,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                     kind,
                 }))
             }
-            native::Progress::Activity {
+            ipc::Progress::Activity {
                 read_bytes,
                 written_bytes,
             } => {
@@ -285,7 +282,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                             Exposure::Partial { bytes, .. } => bytes,
                             _ => 0,
                         };
-                        let total = 4;
+                        let total = wire::CONNECTION_LEN;
                         let bytes = previous.checked_add(written_bytes).ok_or(Fault::Overflow)?;
                         if bytes >= total {
                             return Err(Fault::Conflict.into());
@@ -325,7 +322,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                     written_bytes,
                 }))
             }
-            native::Progress::Written {
+            ipc::Progress::Written {
                 epoch,
                 operation,
                 kind,
@@ -345,13 +342,13 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                         self.capture_stop(StopCause::Initialization, false, None);
                         return Ok(None);
                     }
-                    if kind == native::Kind::Destroy {
+                    if kind == ipc::Kind::Destroy {
                         self.closed = true;
                         self.capture_stop(StopCause::Closed, false, None);
                         return Ok(None);
                     }
                     self.control = None;
-                    if kind == native::Kind::Create {
+                    if kind == ipc::Kind::Create {
                         self.ready = true;
                         return Ok(Some(Progress::Ready(epoch)));
                     }
@@ -393,7 +390,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                     bytes,
                 }))
             }
-            native::Progress::Notification {
+            ipc::Progress::Notification {
                 epoch,
                 notification,
             } => {
@@ -419,11 +416,10 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                     notification,
                     span,
                     job_span,
-                    applied: false,
                 });
                 Ok(None)
             }
-            native::Progress::Lost(loss) => {
+            ipc::Progress::Lost(loss) => {
                 self.capture_stop(StopCause::Native, false, Some(loss));
                 Ok(None)
             }
@@ -456,70 +452,78 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             None => return Err(Fault::StaleGeneration.into()),
         };
         let source = self.rooms[index].source.ok_or(Fault::StaleGeneration)?;
-        if !held.applied {
-            let history_get = if let wire::Response::Missing { hash, .. } = response {
-                let Some(get) = self.missing_history_get(source, held.epoch, hash) else {
-                    self.admit_history_hint(index, *hash, held.job_span, now)?;
-                    return Ok(true);
+        let history_get = if let wire::Response::Missing { hash, .. } = response {
+            let Some(get) = self.missing_history_get(source, held.epoch, hash) else {
+                self.admit_history_hint(index, *hash, held.job_span, now)?;
+                return Ok(true);
+            };
+            Some(get)
+        } else {
+            None
+        };
+        let layout = match self.original_layout(index, source, response, held.layout)? {
+            crate::layouts::Selection::Ready(layout) => layout,
+            crate::layouts::Selection::Need {
+                requirement,
+                identifier,
+            } => {
+                let wire::Response::Receive { hash, sender, .. } = response else {
+                    return Err(Fault::Conflict.into());
                 };
-                Some(get)
-            } else {
-                None
-            };
-            let layout = match self.original_layout(index, source, response, held.layout)? {
-                crate::layouts::Selection::Ready(layout) => layout,
-                crate::layouts::Selection::Need {
-                    requirement,
+                held.need = Some(crate::LayoutNeed {
+                    owner: self.owner,
+                    epoch: held.epoch,
+                    serial: held.serial,
+                    room: self.rooms[index].room,
+                    hash: *hash,
+                    sender: *sender,
                     identifier,
-                } => {
-                    let wire::Response::Receive { hash, sender, .. } = response else {
-                        return Err(Fault::Conflict.into());
-                    };
-                    held.need = Some(crate::LayoutNeed {
-                        owner: self.owner,
-                        epoch: held.epoch,
-                        serial: held.serial,
-                        room: self.rooms[index].room,
-                        hash: *hash,
-                        sender: *sender,
-                        identifier,
-                        requirement,
-                    });
-                    self.held_notification = Some(held);
-                    return Ok(false);
-                }
-            };
-            match self
-                .core
+                    requirement,
+                });
+                self.held_notification = Some(held);
+                return Ok(false);
+            }
+        };
+        let member_id = match response {
+            wire::Response::MemberId { id, reset, .. } => Some((*id, reset)),
+            _ => None,
+        };
+        let accepted = if matches!(response, wire::Response::Receive { .. }) {
+            held.notification.offer_frame(|frame, profile| {
+                self.core
+                    .on_notification_frame(source, frame, profile, layout, now)
+            })
+        } else {
+            self.core
                 .on_notification_profiled(source, response, layout, now)
-            {
-                Ok(()) => {}
-                Err(domain::Error::Protocol(Fault::WouldBlock | Fault::Capacity)) => {
-                    self.held_notification = Some(held);
-                    return Ok(false);
-                }
-                Err(e) => return Err(e.into()),
+        };
+        match accepted {
+            Ok(()) => {}
+            Err(domain::Error::Protocol(Fault::WouldBlock | Fault::Capacity)) => {
+                self.held_notification = Some(held);
+                return Ok(false);
             }
-            if let Some(original) = history_get {
-                self.accept_history_absence(original)?;
-            }
-            if let wire::Response::MemberId { id, reset, .. } = response {
-                let room = &mut self.rooms[index];
-                if room.join.is_none() {
-                    room.join = Some(Join {
-                        span: held.job_span,
-                        recipient: None,
-                        id: *id,
-                    });
-                } else if let Some(join) = room.join.as_mut()
-                    && (reset == 1 || join.id != *id)
-                {
-                    join.id = *id;
-                }
-            }
-            held.applied = true;
-            self.wake_domain();
+            Err(e) => return Err(e.into()),
         }
+        if let Some(original) = history_get {
+            self.accept_history_absence(original)?;
+        }
+        if let Some((id, reset)) = member_id {
+            let room = &mut self.rooms[index];
+            if room.join.is_none() {
+                room.join = Some(Join {
+                    span: held.job_span,
+                    recipient: None,
+                    id,
+                });
+            } else if let Some(join) = room.join.as_mut()
+                && (reset == 1 || join.id != id)
+            {
+                join.id = id;
+            }
+        }
+        drop(held);
+        self.wake_domain();
         match self.core.advance(self.rooms[index].room, now) {
             Ok(_) => {}
             Err(domain::Error::Protocol(Fault::WouldBlock | Fault::Capacity)) => {

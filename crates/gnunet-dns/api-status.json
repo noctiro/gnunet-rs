@@ -366,6 +366,7 @@
       "rust_items": [
         "Packet::pack_native",
         "Packet::native_builder_form",
+        "NativePacketStorage",
         "NativeScratch",
         "NativePackReport",
         "Packet::pack",

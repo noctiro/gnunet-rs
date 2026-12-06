@@ -27,7 +27,7 @@ impl LossCause {
     pub fn is_connection_loss(&self) -> bool {
         match self {
             Self::Eof => true,
-            Self::Io(error) => connection_error(error),
+            Self::Io(error) => gnunet_client_host::is_stream_loss(error),
             _ => false,
         }
     }
@@ -36,25 +36,12 @@ impl LossCause {
     pub fn into_connection_loss(self) -> Result<ConnectionLoss, Self> {
         match self {
             Self::Eof => Ok(ConnectionLoss::Eof),
-            Self::Io(error) if connection_error(&error) => Ok(ConnectionLoss::Io(error)),
+            Self::Io(error) if gnunet_client_host::is_stream_loss(&error) => {
+                Ok(ConnectionLoss::Io(error))
+            }
             other => Err(other),
         }
     }
-}
-fn connection_error(error: &io::Error) -> bool {
-    use io::ErrorKind;
-    matches!(
-        error.kind(),
-        ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::TimedOut
-            | ErrorKind::NetworkDown
-            | ErrorKind::NetworkUnreachable
-            | ErrorKind::HostUnreachable
-    )
 }
 /// Owned connection-only diagnostic. It supplies no source or operation authority.
 #[derive(Debug)]

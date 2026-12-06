@@ -1,22 +1,38 @@
 //! Anchored, authenticated and no-clobber plaintext output.
 mod artifact;
+mod destination;
 mod existing;
 mod observed;
 mod owned;
 mod path;
 #[cfg(feature = "service")]
 mod retained;
+mod revalidation;
+#[cfg(feature = "service")]
+pub(crate) use path::MAX_UNITS as MAX_OUTPUT_PATH_UNITS;
 pub(crate) use path::components;
 #[cfg(feature = "service")]
 pub(crate) use path::from_protocol_name;
+use path::split_file;
 #[cfg(feature = "service")]
 mod range;
 pub(crate) use crate::FileIdentity;
+#[cfg(feature = "service")]
+use crate::network::{
+    self, DownloadContent, DownloadOptions, DownloadRequest, inline::EncodedBlocks,
+};
 use crate::{BlockSource, Buffers, Control, Error, Limits, Progress, ReadFile, Result};
-pub use artifact::{ArtifactFailure, ArtifactReport};
-pub use existing::{RevalidateFailure, RevalidateStage, RevalidatedFile};
+pub use artifact::{ArtifactFailure, ArtifactReport, ArtifactUpdate};
+pub(crate) use destination::FileTarget;
+use destination::{ScratchNames, create_temporary};
+#[cfg(feature = "service")]
+pub(crate) use destination::{StagedTarget, TemporaryNames};
+pub use existing::RevalidatedFile;
+#[cfg(feature = "service")]
+use gnunet_client_host::EndpointSource;
 use gnunet_fs::Content;
 use gnunet_native::{DirectorySync, filesystem::Directory};
+pub(crate) use observed::LocalFile;
 #[cfg(any(feature = "service", test))]
 pub(crate) use observed::OutputObservation;
 #[cfg(feature = "service")]
@@ -27,92 +43,47 @@ pub use owned::{DirectoryStage, OWNER_MARKER_NAME, OwnedDirectoryFailure};
 pub use range::{RevalidateRangeFailure, RevalidatedRange};
 #[cfg(feature = "service")]
 pub use retained::IncompleteOutput;
+#[cfg(feature = "service")]
+pub(crate) use retained::{OutputClaims, RetainedOutput};
+pub use revalidation::{OutputBinding, RevalidateFailure, RevalidateStage, RevalidationWork};
 use std::{
-    collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs::File,
     io,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
-#[derive(Clone, Copy)]
-pub(crate) struct TemporaryNames<'a> {
-    location: TemporaryLocation<'a>,
-    next: &'a AtomicU64,
+/// Inputs to write one authenticated child. The optional inline blocks were
+/// verified against the same content selected for native retrieval.
+#[cfg(feature = "service")]
+pub(crate) struct FileInput<'a> {
+    pub(crate) source: &'a EndpointSource,
+    pub(crate) content: Content,
+    pub(crate) options: DownloadOptions,
+    pub(crate) inline: Option<&'a mut EncodedBlocks>,
 }
 
-#[derive(Clone, Copy)]
-#[cfg_attr(
-    not(feature = "service"),
-    expect(
-        dead_code,
-        reason = "Native tree extraction is enabled by the service feature"
-    )
-)]
-enum TemporaryLocation<'a> {
-    Parent(&'a BTreeSet<OsString>),
-    Stage(&'a Directory),
-}
-
-impl<'a> TemporaryNames<'a> {
-    #[cfg(feature = "service")]
-    pub(crate) fn in_parent(reserved: &'a BTreeSet<OsString>, next: &'a AtomicU64) -> Self {
-        Self {
-            location: TemporaryLocation::Parent(reserved),
-            next,
-        }
-    }
-    #[cfg(feature = "service")]
-    pub(crate) fn in_stage(directory: &'a Directory, next: &'a AtomicU64) -> Self {
-        Self {
-            location: TemporaryLocation::Stage(directory),
-            next,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct FilePlacement<'a> {
-    create_parents: bool,
-    temporary: Option<TemporaryNames<'a>>,
-}
-
-impl FilePlacement<'_> {
-    const CREATE_PARENTS: Self = Self {
-        create_parents: true,
-        temporary: None,
-    };
-    #[cfg(any(test, feature = "service"))]
-    const EXISTING_PARENT: Self = Self {
-        create_parents: false,
-        temporary: None,
-    };
-
-    fn temporary_parent<'a>(
-        self,
-        parent: &'a Directory,
-        identity: FileIdentity,
-    ) -> io::Result<(&'a Directory, FileIdentity)>
-    where
-        Self: 'a,
-    {
-        match self.temporary.map(|names| names.location) {
-            Some(TemporaryLocation::Stage(stage)) => {
-                Ok((stage, FileIdentity::of(stage.as_file())?))
-            }
-            _ => Ok((parent, identity)),
-        }
+#[cfg(feature = "service")]
+impl<'a> FileInput<'a> {
+    pub(crate) fn into_retained(self) -> Result<network::retained::Input<'a>> {
+        Ok(network::retained::Input {
+            request: DownloadRequest::new(
+                self.source.duplicate().map_err(network::Error::from)?,
+                self.content,
+                self.options,
+            ),
+            inline: self.inline,
+        })
     }
 }
 
 // An eight-digit DOS-compatible name needs neither case folding nor a generated
 // 8.3 alias. A matching final name is skipped before exclusive creation.
+const TEMPORARY_SPACE: u64 = 10_000_000;
 fn temporary_name(nonce: u64) -> OsString {
-    const SPACE: u64 = 10_000_000;
     OsString::from(format!(
         "0{:07}",
-        (u64::from(std::process::id()) + nonce % SPACE) % SPACE
+        (u64::from(std::process::id()) + nonce % TEMPORARY_SPACE) % TEMPORARY_SPACE
     ))
 }
 pub(crate) fn temporary_name_valid(name: &OsStr) -> bool {
@@ -123,7 +94,7 @@ fn invalid_name() -> Error {
     gnunet_types::Error::InvalidInput.into()
 }
 
-/// A caller-selected existing directory, held by its actual descriptor. Renaming
+/// A caller-selected directory, held by its actual descriptor. Renaming
 /// or replacing the original root pathname cannot redirect an extraction.
 /// Metadata paths are relative and bounded by 4096 native units/128 components
 /// (Unix bytes or Windows UTF-16 units). Symlinks/name surrogates are refused.
@@ -136,9 +107,8 @@ pub struct OutputDir {
 impl OutputDir {
     #[cfg(feature = "service")]
     pub(crate) fn stage_next_to(&self, relative: &Path) -> Result<FileStage> {
-        let parts = components(relative)?;
-        let (_, ancestors) = parts.split_last().ok_or_else(invalid_name)?;
-        let parent = self.parent_existing(ancestors)?;
+        let (_, ancestors) = split_file(relative)?;
+        let parent = self.open_parents(ancestors)?;
         for _ in 0..32 {
             let mut random = [0; 8];
             gnunet_native::entropy::fill(&mut random)?;
@@ -166,7 +136,7 @@ impl OutputDir {
             nonce: self.nonce,
         })
     }
-    #[cfg(feature = "network")]
+    #[cfg(all(feature = "network", feature = "extraction"))]
     pub(crate) fn from_directory(root: File) -> Result<Self> {
         Ok(Self {
             root: Directory::from_file(&root)?,
@@ -178,14 +148,46 @@ impl OutputDir {
         let root = Directory::open(path.as_ref())?;
         Ok(Self { root, nonce: 0 })
     }
+    /// Select a caller-specified output directory, creating missing components
+    /// beneath its nearest existing ordinary directory. New components are
+    /// private and opened relative to the held parent without following links.
+    ///
+    /// # Errors
+    ///
+    /// Returns filesystem or native name errors. Directories already created
+    /// remain available for another attempt if a later component fails.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut ancestor = path;
+        let root = loop {
+            let candidate = if ancestor.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                ancestor
+            };
+            match Directory::open(candidate) {
+                Ok(directory) => break directory,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or(error)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let relative = path.strip_prefix(ancestor).map_err(|_| invalid_name())?;
+        let root = if relative.as_os_str().is_empty() {
+            root
+        } else {
+            Self::ensure_path(root, components(relative)?)?
+        };
+        Ok(Self { root, nonce: 0 })
+    }
     /// Create a new private directory below this descriptor without replacing
     /// an existing name. The returned owner anchors all later output to its FD.
     /// A failure after mkdir can leave that directory present; it is not removed
     /// through an unverified pathname, and callers retain the requested name.
     pub fn create_directory(&mut self, relative: impl AsRef<Path>) -> Result<Self> {
-        let parts = components(relative.as_ref())?;
-        let (name, ancestors) = parts.split_last().ok_or_else(invalid_name)?;
-        let parent = self.parent(ancestors)?;
+        let (name, ancestors) = split_file(relative.as_ref())?;
+        let parent = Self::ensure_path(self.root.duplicate()?, ancestors)?;
         let root = parent.create_private_directory(name)?;
         root.sync()?;
         parent.sync()?;
@@ -196,8 +198,10 @@ impl OutputDir {
     pub fn sync_directory(&self) -> Result<DirectorySync> {
         Ok(self.root.sync()?)
     }
-    fn parent(&self, parts: &[&OsStr]) -> Result<Directory> {
-        let mut parent = self.root.duplicate()?;
+    fn ensure_path<'a>(
+        mut parent: Directory,
+        parts: impl IntoIterator<Item = &'a OsStr>,
+    ) -> Result<Directory> {
         for name in parts {
             let next = parent.ensure_directory(name)?;
             next.sync()?;
@@ -211,65 +215,11 @@ impl OutputDir {
         parent: &'a Directory,
         final_name: &OsStr,
     ) -> Result<Temporary<'a>> {
-        self.temporary_with_reservations(parent, final_name, None)
-    }
-    fn temporary_with_reservations<'a>(
-        &mut self,
-        parent: &'a Directory,
-        final_name: &OsStr,
-        names: Option<TemporaryNames<'_>>,
-    ) -> Result<Temporary<'a>> {
-        let reserved = match names.map(|names| names.location) {
-            Some(TemporaryLocation::Parent(reserved)) => Some(reserved),
-            _ => None,
-        };
-        let limit = 1024 + reserved.map_or(0, BTreeSet::len).min(10_000_000);
-        for _ in 0..limit {
-            let nonce = if let Some(names) = names {
-                names
-                    .next
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                    .map_err(|_| Error::Limit)?
-            } else {
-                let nonce = self.nonce;
-                self.nonce = nonce.checked_add(1).ok_or(Error::Limit)?;
-                nonce
-            };
-            let name = temporary_name(nonce);
-            // A legal metadata name may itself use this prefix. Creating our
-            // temporary at that same name would expose an unauthenticated prefix.
-            if name.as_os_str() == final_name || reserved.is_some_and(|names| names.contains(&name))
-            {
-                continue;
-            }
-            match parent.create_private_file(&name) {
-                Ok(file) => {
-                    let identity = match FileIdentity::of(&file) {
-                        Ok(identity) => identity,
-                        Err(source) => {
-                            let cause = Error::Io(source);
-                            return match parent.remove_file(&name, &file) {
-                                Ok(()) => Err(cause),
-                                Err(source) => Err(Error::CleanupFailed {
-                                    cause: Box::new(cause),
-                                    source,
-                                }),
-                            };
-                        }
-                    };
-                    return Ok(Temporary {
-                        parent,
-                        name,
-                        file,
-                        identity,
-                        removed: false,
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(Error::Limit)
+        create_temporary(
+            parent,
+            final_name,
+            &mut ScratchNames::Local(&mut self.nonce),
+        )
     }
     /// Authenticate and stream a file to an owned temporary in its destination
     /// directory. A completed receipt requires full authentication, actual file
@@ -290,14 +240,15 @@ impl OutputDir {
         limits: Limits,
         mut control: impl FnMut(Progress) -> Control,
     ) -> Result<ReadFile> {
-        self.write_file_inner(
-            relative,
-            source,
-            content,
+        self.write_file_observed(
+            FileTarget::CreateParents(relative.as_ref()),
+            LocalFile {
+                source,
+                content,
+                limits,
+            },
             buffers,
-            limits,
             &mut control,
-            FilePlacement::CREATE_PARENTS,
             observed::noop,
         )
         .map_err(observed::unobserved_failure)
@@ -317,29 +268,20 @@ impl OutputDir {
     /// Transfer preserves the original network error, including its cause and
     /// outcome; CleanupFailed additionally retains any temporary cleanup error.
     #[cfg(feature = "service")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Destination, service, file, reusable buffers, cache and cancellation have independent ownership"
-    )]
-    pub async fn download_file(
+    pub async fn download_file<'hint>(
         &mut self,
         relative: impl AsRef<Path>,
-        source: gnunet_client_host::EndpointSource,
-        content: Content,
+        request: DownloadRequest<impl Into<DownloadContent<'hint>>>,
         buffers: &mut Buffers,
         cache: Option<&mut crate::Repository>,
-        options: crate::network::DownloadOptions,
-        mut control: impl FnMut(Progress) -> Control,
+        control: impl FnMut(Progress) -> Control,
     ) -> Result<ReadFile> {
-        self.download_file_inner(
-            relative,
-            source,
-            content,
+        self.download_file_observed(
+            FileTarget::CreateParents(relative.as_ref()),
+            request,
             buffers,
             cache,
-            options,
-            &mut control,
-            FilePlacement::CREATE_PARENTS,
+            control,
             observed::noop,
         )
         .await
@@ -347,47 +289,45 @@ impl OutputDir {
     }
 
     #[cfg(feature = "service")]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Tree admission provides independent source, anchored output and sibling names"
-    )]
     pub(crate) async fn download_tree_file(
         &mut self,
         path: &Path,
-        source: &gnunet_client_host::EndpointSource,
-        content: Content,
+        input: FileInput<'_>,
         buffers: &mut Buffers,
         cache: Option<&mut crate::Repository>,
-        options: crate::network::DownloadOptions,
-        inline: Option<&mut crate::network::tree_download::inline::InlineBlocks>,
         temporary: TemporaryNames<'_>,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<ReadFile> {
-        let placement = FilePlacement {
-            temporary: Some(temporary),
-            ..FilePlacement::EXISTING_PARENT
-        };
+        let FileInput {
+            source,
+            content,
+            options,
+            inline,
+        } = input;
+        let target = FileTarget::Tree(path, temporary);
         match inline {
-            Some(blocks) => self.write_file_inner(
-                path,
-                blocks,
-                content,
+            Some(blocks) => self.write_file_observed(
+                target,
+                LocalFile {
+                    source: blocks,
+                    content,
+                    limits: options.limits,
+                },
                 buffers,
-                options.limits,
                 control,
-                placement,
                 observed::noop,
             ),
             None => {
-                self.download_file_inner(
-                    path,
-                    source.duplicate().map_err(crate::network::Error::from)?,
-                    content,
+                self.download_file_observed(
+                    target,
+                    DownloadRequest::new(
+                        source.duplicate().map_err(crate::network::Error::from)?,
+                        content,
+                        options,
+                    ),
                     buffers,
                     cache,
-                    options,
                     control,
-                    placement,
                     observed::noop,
                 )
                 .await

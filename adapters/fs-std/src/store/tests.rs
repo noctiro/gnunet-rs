@@ -1,8 +1,4 @@
 //! Physical selected-directory and exact-descriptor cleanup boundaries.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible filesystem cases assert original identity and preserved foreign bytes"
-)]
 use super::{Insert, Repository, native::Directory};
 #[cfg(all(unix, feature = "network"))]
 use std::ffi::OsStr;

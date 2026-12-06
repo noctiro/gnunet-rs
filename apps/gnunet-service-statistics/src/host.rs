@@ -5,14 +5,14 @@ use crate::{
     reporting::Reports,
     settings::{Database, Settings},
 };
-use gnunet_ipc_unix::{
-    IpcError,
-    server::{ServeContext, serve_statistics_controlled_with_async_ready},
-};
 use gnunet_program_host::policy::Level;
 use gnunet_service_runtime::{BoundListeners, clock::RuntimeClock, private_parents};
 use gnunet_service_startup::ControlReceiver;
 use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
+use gnunet_statistics_host::{
+    IpcError,
+    server::{ServeContext, serve_statistics_controlled_with_async_ready},
+};
 use gnunet_statistics_store::{LoadReport, SaveReport, Store, StoreError};
 use std::{
     cell::RefCell,

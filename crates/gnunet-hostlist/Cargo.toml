@@ -15,6 +15,6 @@ gnunet-hello = { workspace = true, optional = true }
 gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 zeroize = { workspace = true, features = ["alloc"], optional = true }
 [dev-dependencies]
-gnunet-crypto.workspace = true
+gnunet-eddsa.workspace = true
 [lints]
 workspace = true

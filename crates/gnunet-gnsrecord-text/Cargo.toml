@@ -12,7 +12,7 @@ default = []
 gnunet-dns.workspace = true
 gnunet-gnsrecord.workspace = true
 gnunet-types.workspace = true
-gnunet-wire.workspace = true
+gnunet-wire = { workspace = true, features = ["messenger-records"] }
 zeroize.workspace = true
 
 [dev-dependencies]

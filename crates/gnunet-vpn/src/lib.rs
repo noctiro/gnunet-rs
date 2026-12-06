@@ -1,4 +1,4 @@
-//! Official VPN/EXIT packet primitives and bounded VPN lease/flow ownership.
+//! Official VPN service with bounded lease and flow ownership.
 //! Native TUN/route provisioning, discovery and CADET effects are explicit ports;
 //! no network, OS route, thread, private protocol or default success is created.
 #![no_std]
@@ -7,12 +7,12 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+use sha2::{Digest, Sha512};
+
 /// Official REGEX exit-search byte string construction.
 pub mod discovery;
 mod engine;
 mod indexed;
-/// Shared IP parsing, checksum, NAT rewrite and ICMP quote primitives for EXIT.
-pub mod packet;
 mod packet_pool;
 mod peer_af;
 mod request_storage;
@@ -26,10 +26,11 @@ pub use packet_pool::PacketSlot;
 pub use peer_af::{PeerProfiles, parse_peer_identity};
 pub use request_storage::{RequestSlot, RequestStorage};
 pub use types::*;
+
 /// Actual service-name descriptor hash, without a terminating NUL or private tag.
 #[must_use]
 pub fn service_descriptor(name: &[u8]) -> [u8; 64] {
-    gnunet_crypto::hash512(name)
+    Sha512::digest(name).into()
 }
 /// Exact GNUNET_TUN_compute_service_cadet_port: override the descriptor's first
 /// two bytes with the network-order destination port; do not hash concatenation.
@@ -41,14 +42,11 @@ pub fn service_port(mut descriptor: [u8; 64], port: u16) -> [u8; 64] {
 /// Official named Internet gateway port.
 #[must_use]
 pub fn gateway_port(family: Family) -> [u8; 64] {
-    gnunet_crypto::hash512(match family {
+    service_descriptor(match family {
         Family::V4 => b"exit-ipv4",
         Family::V6 => b"exit-ipv6",
     })
 }
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
 mod engine_tests;

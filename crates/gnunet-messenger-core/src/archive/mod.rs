@@ -467,19 +467,13 @@ impl<'id> Core<'id> {
     /// Uses the same validation errors as [`Self::recover_archive`]. Recovery
     /// also fails if the supplied history partitions or frame pool cannot hold
     /// the retained state. Failure drops the staged owner and erases its frames.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The fixed history constructor inputs are followed by the archive provider and its byte bound"
-    )]
     pub fn recover_archive_with_fixed_history(
         instance: &'id mut Instance,
+        store: &impl CommittedArchive,
         limits: Limits,
         local_profile: wire::profile::Profile,
-        pool: OriginalPool<'id, 'id>,
-        workspace: &'id mut [u8],
-        storage: RoomHistoryStorage<'id>,
-        store: &impl CommittedArchive,
         maximum: usize,
+        buffers: FixedHistoryBuffers<'id>,
     ) -> Result<Recovered<'id>, Error> {
         Self::recover_archive_using(
             store,
@@ -488,7 +482,7 @@ impl<'id> Core<'id> {
             DagWorkspace::owned(),
             RecoveryOriginals::Resident,
             CommittedGraphPages::EMPTY,
-            || Self::with_fixed_history(instance, limits, local_profile, pool, workspace, storage),
+            || Self::with_fixed_history(instance, limits, local_profile, buffers),
         )
     }
 }
@@ -670,8 +664,4 @@ fn has_client_message_state(node: &Node) -> bool {
 }
 
 #[cfg(all(test, feature = "alloc"))]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check trusted archive projection, signed frames and custody invariants"
-)]
 mod transient_tests;

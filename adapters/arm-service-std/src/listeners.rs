@@ -7,8 +7,11 @@ use crate::{
 };
 use gnunet_arm_service_core::{ListenerAction, ListenerEffect, ListenerId, Owner, ReadinessId};
 use gnunet_config::{Configuration, Environment};
-use gnunet_service_runtime::readiness::{Readiness, RegisteredListener};
-use gnunet_service_runtime::{ActivatedSocket, LocalListenerAccess};
+use gnunet_service_runtime::{
+    ActivatedSocket, LocalListenerAccess,
+    credentials::UnixAccess,
+    readiness::{Readiness, RegisteredListener},
+};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 #[cfg(windows)]
@@ -183,8 +186,8 @@ impl<'scope> ManagedListeners<'scope> {
     }
     /// Bind eligible entries from the immutable registry. Individual source
     /// address/bind failures are retained and do not unregister the service.
-    /// On Windows, a malformed local restriction fails that AF_UNIX bind
-    /// before selecting its account or creating the endpoint.
+    /// A malformed local restriction fails that AF_UNIX bind before creating
+    /// the endpoint. Independent TCP endpoints remain eligible.
     /// Resource maximum errors reject before the next native bind, retaining all
     /// earlier real listeners in this value so shutdown can consume them safely.
     /// Call inside an entered Tokio runtime with its I/O driver enabled, as
@@ -228,20 +231,10 @@ impl<'scope> ManagedListeners<'scope> {
                     diagnostic,
                 });
             }
-            #[cfg(unix)]
-            let access = if matches!(config.get_yesno(&service.name, b"UNIX_MATCH_UID"), Ok(true)) {
-                LocalListenerAccess::Owner
-            } else if matches!(config.get_yesno(&service.name, b"UNIX_MATCH_GID"), Ok(true)) {
-                LocalListenerAccess::Group
-            } else {
-                LocalListenerAccess::Everyone
-            };
             let start = self.entries.len();
             for address in addresses.addresses {
-                #[cfg(windows)]
-                let bind_access = if let Address::Unix(path) = &address {
-                    use gnunet_service_runtime::credentials::UnixAccess;
-                    let access = match UnixAccess::from_config(config, &service.name) {
+                let access = if matches!(&address, Address::Unix(_) | Address::Abstract(_)) {
+                    match UnixAccess::from_config(config, &service.name) {
                         Ok(access) => LocalListenerAccess::from(access.unwrap_or_default()),
                         Err(error) => {
                             self.failures.push(Failure::Bind {
@@ -251,36 +244,38 @@ impl<'scope> ManagedListeners<'scope> {
                             });
                             continue;
                         }
-                    };
-                    if let crate::registry::WindowsAccount::Dedicated { sid, credential } =
-                        &service.account
-                    {
-                        if self.entries.len() == self.maximum {
-                            return Err(Error::Capacity);
-                        }
-                        match crate::process::AccountPreparation::for_listener(
-                            sid,
-                            credential,
-                            path.clone(),
-                            access.into(),
-                        )
-                        .await
-                        {
-                            Ok(bind) => bind::Access::Account(Box::new(bind)),
-                            Err(error) => {
-                                self.failures.push(Failure::Bind {
-                                    service: index,
-                                    address,
-                                    error,
-                                });
-                                continue;
-                            }
-                        }
-                    } else {
-                        bind::Access::Current(access)
                     }
                 } else {
-                    bind::Access::Current(LocalListenerAccess::default())
+                    LocalListenerAccess::default()
+                };
+                #[cfg(windows)]
+                let bind_access = if let Address::Unix(path) = &address
+                    && let crate::registry::WindowsAccount::Dedicated { sid, credential } =
+                        &service.account
+                {
+                    if self.entries.len() == self.maximum {
+                        return Err(Error::Capacity);
+                    }
+                    match crate::process::AccountPreparation::for_listener(
+                        sid,
+                        credential,
+                        path.clone(),
+                        access.into(),
+                    )
+                    .await
+                    {
+                        Ok(bind) => bind::Access::Account(Box::new(bind)),
+                        Err(error) => {
+                            self.failures.push(Failure::Bind {
+                                service: index,
+                                address,
+                                error,
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    bind::Access::Current(access)
                 };
                 #[cfg(unix)]
                 let bind_access = bind::Access::Current(access);
@@ -544,14 +539,18 @@ impl<'scope> ManagedListeners<'scope> {
                 }
             })
     }
-    #[cfg(windows)]
-    pub(crate) fn launch_listener(&self, id: ListenerId<'scope>) -> Option<ManagedListener> {
+    /// Select the original attached listeners in official launch order.
+    pub(crate) fn for_launch(
+        &self,
+        service: usize,
+    ) -> impl Iterator<Item = Result<&ManagedListener, Error>> {
         self.entries
             .iter()
-            .find(|entry| entry.id == Some(id))?
-            .port
-            .as_ref()
-            .cloned()
+            .filter(move |entry| entry.service == service)
+            .map(|entry| {
+                entry.id.ok_or(Error::Mapping)?;
+                entry.port.as_ref().ok_or(Error::Mapping)
+            })
     }
     /// Actual bound endpoint for a listener, including the chosen fixture port.
     pub fn address(&self, index: usize) -> Option<&Address> {

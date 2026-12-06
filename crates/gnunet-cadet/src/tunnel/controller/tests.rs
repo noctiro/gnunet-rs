@@ -1,17 +1,14 @@
 //! Deterministic pure-owner models, with genuine Book source/reset receipts.
 //! They demonstrate Rust state invariants, not official C crypto interoperability.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Fallible owner models assert actual original wire/counter/timer observations"
-)]
 use super::*;
 use crate::connection::{
-    Authentication, FrameSlot, Instance, Neighbor, NeighborSlot, OriginSlot, RouteSlot,
-    RouteStorage,
+    Authentication, BookStorage, FrameSlot, Instance, Neighbor, NeighborSlot, OriginSlot,
+    RouteSlot, RouteStorage,
 };
 use crate::tunnel::{SkippedChainSlot, SkippedSlot};
 use gnunet_wire::official::cadet_peer::{
-    CONNECTION_INITIATOR_PURPOSE, ConnectionInitiatorPurpose, PathPeers,
+    CHANNEL_DESTROY_LEN, CONNECTION_INITIATOR_PURPOSE, ConnectionInitiatorPurpose,
+    ENCRYPTED_PREFIX, MAC_LEN, PathPeers,
 };
 
 const PLAIN: [u8; 4] = [0, 4, 3, 244];
@@ -42,6 +39,16 @@ fn emit_connection<const P: usize>(
     book.release_frame(frame)?;
     book.neighbor_ready(original.neighbor(), true)?;
     Ok(length)
+}
+fn retain_canceled<'id, const P: usize>(
+    book: &mut Book<'id, '_, '_, P>,
+    route: Route<'id>,
+    message: PeerMessage<'_>,
+    now: MonoInstant,
+) -> Result<connection::Frame<'id>, Error> {
+    let frame = book.queue_payload(route, message, now)?;
+    book.cancel_frame(frame)?;
+    Ok(frame)
 }
 fn with_pair(
     test: impl for<'id, 'slots, 'route, 'routes, 'bytes> FnOnce(
@@ -79,37 +86,48 @@ fn with_pair(
     let mut br_route_work = [Default::default(); 4];
     let mut ao = [OriginSlot::new(); 2];
     let mut bo = [OriginSlot::new(); 2];
-    let mut ab = [[0; 512]; 4];
+    let mut ab = [[0; 512]; 3];
+    let mut small = [0; ENCRYPTED_PREFIX + CHANNEL_DESTROY_LEN + MAC_LEN];
     let mut bb = [[0; 512]; 4];
-    let mut af = ab.each_mut().map(|bytes| FrameSlot::new(bytes));
+    let [first, second, third] = ab.each_mut();
+    let mut af = [
+        FrameSlot::new(first),
+        FrameSlot::new(second),
+        FrameSlot::new(third),
+        FrameSlot::new(&mut small),
+    ];
     let mut bf = bb.each_mut().map(|bytes| FrameSlot::new(bytes));
     let mut abook = Book::new(
         &mut ai,
         a.peer(),
-        &mut an,
-        RouteStorage::new(
-            &mut ar,
-            &mut ar_cid_order,
-            &mut ar_endpoint_order,
-            &mut ar_route_work,
-        )?,
-        &mut ao,
-        &mut af,
+        BookStorage {
+            neighbors: &mut an,
+            routes: RouteStorage::new(
+                &mut ar,
+                &mut ar_cid_order,
+                &mut ar_endpoint_order,
+                &mut ar_route_work,
+            )?,
+            origins: &mut ao,
+            frames: &mut af,
+        },
         MonoInstant(0),
         connection::Limits::default(),
     )?;
     let mut bbook = Book::new(
         &mut bi,
         b.peer(),
-        &mut bn,
-        RouteStorage::new(
-            &mut br,
-            &mut br_cid_order,
-            &mut br_endpoint_order,
-            &mut br_route_work,
-        )?,
-        &mut bo,
-        &mut bf,
+        BookStorage {
+            neighbors: &mut bn,
+            routes: RouteStorage::new(
+                &mut br,
+                &mut br_cid_order,
+                &mut br_endpoint_order,
+                &mut br_route_work,
+            )?,
+            origins: &mut bo,
+            frames: &mut bf,
+        },
         MonoInstant(0),
         connection::Limits::default(),
     )?;
@@ -248,7 +266,7 @@ fn open<'id, 'route, 'out>(
     else {
         return Err(Error::Malformed);
     };
-    controller.open(controller.scope(), endpoint, wire, output)
+    controller.open(controller.scope(), endpoint, output)
 }
 fn seal(
     controller: &mut Controller<'_, '_, '_>,
@@ -276,7 +294,7 @@ fn first_proof(controller: &Controller<'_, '_, '_>) -> Result<[u8; 64], Error> {
 }
 
 #[test]
-fn full_book_preserves_original_channel_preparation_and_send_key() -> Result<(), Error> {
+fn exact_admission_keeps_attempt_and_key_on_refusal_and_fits_small_control() -> Result<(), Error> {
     with_pair(|a, b, abook, bbook, sources, entropy| {
         let now = MonoInstant(0);
         a.request(a.scope(), now, entropy)?;
@@ -288,19 +306,16 @@ fn full_book_preserves_original_channel_preparation_and_send_key() -> Result<(),
         control(a, abook, sources[0], &response[..length], now.0, entropy)?;
 
         let route = abook.select(a.scope().peer()).ok_or(Error::NotReady)?;
-        let length = PeerMessage::KeyExchange {
+        let filler = PeerMessage::KeyExchangeAuth {
             connection: route.connection(),
             flags: 0,
             ephemeral_key: [0; 32],
             ratchet_key: [0; 32],
-        }
-        .encode(&mut kx)?;
-        let filler = PeerMessage::decode(&kx[..length])?;
-        let mut retained = [None; 4];
-        for slot in &mut retained {
-            let frame = abook.queue_payload(route, filler, now)?;
-            abook.cancel_frame(frame)?;
-            *slot = Some(frame);
+            auth: [0; 64],
+        };
+        let first = retain_canceled(abook, route, filler, now)?;
+        for _ in 0..2 {
+            retain_canceled(abook, route, filler, now)?;
         }
 
         let instance = peer::Instance::new();
@@ -325,26 +340,22 @@ fn full_book_preserves_original_channel_preparation_and_send_key() -> Result<(),
                 ..peer::Limits::default()
             },
         )?;
-        let mut plaintext = [0; 128];
-        let prepared = channel
-            .prepare_next(now, &mut plaintext)?
-            .ok_or(Error::NotReady)?;
-        let attempt = prepared.attempt();
+        let next = channel.next_output(now)?.ok_or(Error::NotReady)?;
+        assert!(!abook.encrypted_capacity(route, next.header().size())?);
         let before = a.crypto_snapshot().ok_or(Error::NotReady)?;
         let draws = entropy.0;
-        let Err(rejected) = a.queue_channel(a.scope(), &channel, prepared, abook, now, entropy)
-        else {
-            return Err(Error::Conflict);
-        };
-        assert_eq!(rejected.reason, Error::Capacity);
-        assert_eq!(rejected.prepared.attempt(), attempt);
+        assert!(matches!(
+            a.queue_channel(next, abook, route, entropy, RatchetOnSend::IfAllowed),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(channel.pending(), None);
         assert_eq!(a.crypto_snapshot(), Some(before));
         assert_eq!(entropy.0, draws);
 
-        abook.release_frame(retained[0].ok_or(Error::NotReady)?)?;
-        let queued = a
-            .queue_channel(a.scope(), &channel, rejected.prepared, abook, now, entropy)
-            .map_err(|rejected| rejected.reason)?;
+        abook.release_frame(first)?;
+        let next = channel.next_output(now)?.ok_or(Error::NotReady)?;
+        let queued = a.queue_channel(next, abook, route, entropy, RatchetOnSend::IfPending)?;
+        assert_eq!(queued.attempt.value(), 1);
         assert_eq!(queued.route, route);
         assert_eq!(
             a.crypto_snapshot().ok_or(Error::NotReady)?.sent,
@@ -357,9 +368,33 @@ fn full_book_preserves_original_channel_preparation_and_send_key() -> Result<(),
         assert_eq!(
             ChannelMessage::decode(received.opened.bytes())?,
             ChannelMessage::Open {
-                options_bytes: [2, 0, 0, 0],
+                options_bytes: 2_u32.to_ne_bytes(),
                 h_port: peer::hash_port(&owner.port, &owner.remote_peer),
                 channel: owner.channel,
+            }
+        );
+        channel.exposed(queued.attempt)?;
+        channel.settle(
+            queued.attempt,
+            peer::Emission::Sent {
+                connection: route.connection(),
+            },
+            now,
+        )?;
+        retain_canceled(abook, route, filler, now)?;
+        channel.close()?;
+        let next = channel.next_output(now)?.ok_or(Error::NotReady)?;
+        assert_eq!(next.header().size(), CHANNEL_DESTROY_LEN);
+        assert!(abook.encrypted_capacity(route, next.header().size())?);
+        let queued = a.queue_channel(next, abook, route, entropy, RatchetOnSend::IfPending)?;
+        assert_eq!(queued.attempt.kind(), peer::AttemptKind::Destroy);
+        let length = emit_connection(abook, now.0, &mut wire)?;
+        let received = open(b, bbook, sources[1], &wire[..length], now.0, &mut output)?;
+        assert_eq!(
+            ChannelMessage::decode(received.opened.bytes())?,
+            ChannelMessage::Destroy {
+                reserved: 0,
+                channel: owner.channel
             }
         );
         Ok(())
@@ -511,7 +546,7 @@ fn only_complete_authenticated_packet_promotes_candidate_bad_tag_and_replay_do_n
             return Err(Error::Malformed);
         };
         assert!(matches!(
-            b.open(a.scope(), endpoint, &packet[..n], &mut output),
+            b.open(a.scope(), endpoint, &mut output),
             Err(Error::StaleGeneration)
         ));
         let sent = a.crypto_snapshot().ok_or(Error::NotReady)?.sent;
@@ -591,8 +626,8 @@ fn actual_original_write_starts_retry_and_only_fresh_book_reset_proof_pauses_gen
         assert_eq!(PeerMessage::decode(prepared.bytes())?, original_exchange);
         // Mint a real purpose38 reset proof from the original peer's signed
         // CREATE. Context/source authority and monotime high-water are checked.
-        let one = gnunet_crypto::EddsaPrivateKey::from_seed([1; 32]);
-        let two = gnunet_crypto::EddsaPrivateKey::from_seed([2; 32]);
+        let one = gnunet_eddsa::EddsaPrivateKey::from_seed([1; 32]);
+        let two = gnunet_eddsa::EddsaPrivateKey::from_seed([2; 32]);
         let key = if *one.public_key().as_bytes() == b.scope().local() {
             one
         } else {
@@ -655,8 +690,8 @@ fn authenticated_reset_crossing_first_kx_keeps_the_original_transcript_and_compl
         // Betty's real purpose38 CREATE crosses the already emitted first KX,
         // while her corresponding AUTH is still in flight. It may request that
         // original negotiation; it cannot silently replace Alice's A0.
-        let one = gnunet_crypto::EddsaPrivateKey::from_seed([1; 32]);
-        let two = gnunet_crypto::EddsaPrivateKey::from_seed([2; 32]);
+        let one = gnunet_eddsa::EddsaPrivateKey::from_seed([1; 32]);
+        let two = gnunet_eddsa::EddsaPrivateKey::from_seed([2; 32]);
         let key = if *one.public_key().as_bytes() == b.scope().local() {
             one
         } else {

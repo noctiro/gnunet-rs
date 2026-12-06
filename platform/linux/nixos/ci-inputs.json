@@ -1,0 +1,4 @@
+{
+  "nixpkgs": "f68407657ad294471eb4b2e65d193df26edf729f",
+  "rust-overlay": "5543c39be2dcdd4e126736a764789e7ed7af4f74"
+}

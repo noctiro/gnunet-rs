@@ -3,29 +3,32 @@ use super::*;
 
 pub(super) fn shape(
     project: &ProjectData,
-    location: &Path,
+    location: Location<'_>,
     kind: PathKind,
 ) -> Result<Option<PathBuf>, Error> {
-    if location.as_os_str().is_empty() {
+    if location.path().as_os_str().is_empty() {
         return Ok(None);
     }
-    let mut root = location.to_owned();
+    let mut root = location.path().to_owned();
+    let infer_prefix = matches!(location, Location::Observed(_));
     let leaf = root.file_name().and_then(|n| n.to_str());
-    let architecture_lib =
-        leaf.is_some_and(|n| n.eq_ignore_ascii_case("lib32") || n.eq_ignore_ascii_case("lib64"));
+    let architecture_lib = infer_prefix
+        && leaf.is_some_and(|n| n.eq_ignore_ascii_case("lib32") || n.eq_ignore_ascii_case("lib64"));
     let mut basedir = true;
     if architecture_lib && matches!(kind, PathKind::Libdir | PathKind::Libexecdir) {
         basedir = false;
     } else if architecture_lib
-        || leaf.is_some_and(|n| n.eq_ignore_ascii_case("bin") || n.eq_ignore_ascii_case("lib"))
+        || (infer_prefix
+            && leaf.is_some_and(|n| n.eq_ignore_ascii_case("bin") || n.eq_ignore_ascii_case("lib")))
     {
         root.pop();
     }
     let mut multiarch = None;
-    if root
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|n| n.eq_ignore_ascii_case("lib"))
+    if infer_prefix
+        && root
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n.eq_ignore_ascii_case("lib"))
     {
         multiarch = root.file_name().map(|n| n.to_owned());
         root.pop();

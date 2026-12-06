@@ -6,6 +6,7 @@ use gnunet_nse_client_host as nse;
 use gnunet_peerstore_client_host as peerstore;
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::peerstore::{HELLO_KEY, HELLO_SUBSYSTEM};
 use std::{
     future::Future,
     pin::pin,
@@ -226,8 +227,8 @@ impl<'id> Sources<'id> {
         let operation = self.peerstore.monitor(
             peerstore::Filter {
                 peer: None,
-                subsystem: Some(peerstore::hello::SUBSYSTEM),
-                key: Some(peerstore::hello::KEY),
+                subsystem: Some(HELLO_SUBSYSTEM),
+                key: Some(HELLO_KEY),
             },
             true,
             expires,
@@ -301,9 +302,7 @@ impl<'id> Sources<'id> {
                     reported: false,
                 });
                 let record = observation.record()?.record;
-                if record.subsystem == Some(peerstore::hello::SUBSYSTEM)
-                    && record.key == Some(peerstore::hello::KEY)
-                {
+                if record.subsystem == Some(HELLO_SUBSYSTEM) && record.key == Some(HELLO_KEY) {
                     // The opaque cache record, including an old public identity,
                     // is only a discovery hint. No HELLO crypto/address parser or
                     // online qualification is hidden in this source actor.

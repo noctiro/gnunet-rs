@@ -43,7 +43,7 @@ impl<const N: usize> NameStorage for InlineNames<N> {
 /// Heap storage for hosted owners. Allocates only the bytes actually used.
 /// A queued WATCH shares the original names, including after cancellation.
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct HeapNames(alloc::sync::Arc<alloc::vec::Vec<u8>>);
 
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]

@@ -60,7 +60,7 @@ fn full_roster_reveals_distinguish_local_ipc_from_actual_set_cadet_capacity() ->
                 data: &bytes[..n],
             }
             .encoded_len()?
-                == n + 6,
+                == n + consensus::IPC_ELEMENT_PREFIX,
         )?;
         let used = consensus::Block {
             payload_type: 0,
@@ -96,6 +96,56 @@ fn full_roster_reveals_distinguish_local_ipc_from_actual_set_cadet_capacity() ->
         check((n <= consensus::MAX_APPLICATION_ELEMENT_BYTES) == transportable)?;
     }
     check(consensus::MAX_APPLICATION_ELEMENT_BYTES == 64337)
+}
+
+#[test]
+fn standalone_shares_can_be_read_in_sequence_but_ipc_requires_one_exact_share() -> Result<(), Error>
+{
+    const ONE_PEER: usize = SHARE_PREFIX + SHARE_ROW_BYTES;
+    const PAYLOAD_PREFIX: usize = DECRYPT_PREFIX - HEADER_LEN;
+    let mut payload = [0; PAYLOAD_PREFIX + ONE_PEER + SHARE_PREFIX];
+    let joined = &mut payload[PAYLOAD_PREFIX..];
+    joined[2..4].copy_from_slice(&1_u16.to_be_bytes());
+    joined[SHARE_PREFIX] = 0x7b;
+    let (first, rest) = Share::decode_prefix(joined)?;
+    let (empty, end) = Share::decode_prefix(rest)?;
+    check(
+        first.bytes() == &joined[..ONE_PEER] && first.peer(0)?.is_some_and(|peer| peer[0] == 0x7b),
+    )?;
+    check(empty.is_empty() && empty.bytes() == &joined[ONE_PEER..] && end.is_empty())?;
+    check(Share::decode(first.bytes())?.bytes() == first.bytes())?;
+    check(matches!(Share::decode(joined), Err(Error::Malformed)))?;
+    check(matches!(
+        Response::decode(Frame::new(mt::SECRETSHARING_CLIENT_SECRET_READY, joined)?),
+        Err(Error::Malformed)
+    ))?;
+    check(matches!(
+        Request::decode(Frame::new(mt::SECRETSHARING_CLIENT_DECRYPT, &payload)?),
+        Err(Error::Malformed)
+    ))
+}
+
+#[test]
+fn standalone_share_requires_every_declared_row_before_exposing_private_data() -> Result<(), Error>
+{
+    let mut bytes = [0; SHARE_PREFIX + SHARE_ROW_BYTES];
+    bytes[2..4].copy_from_slice(&1_u16.to_be_bytes());
+    for end in [0, 3, SHARE_PREFIX - 1, SHARE_PREFIX, bytes.len() - 1] {
+        check(matches!(
+            Share::decode_prefix(&bytes[..end]),
+            Err(Error::Truncated)
+        ))?;
+        check(matches!(
+            Share::decode(&bytes[..end]),
+            Err(Error::Truncated)
+        ))?;
+    }
+    // A declared extent beyond the IPC size limit must not wrap to fit a short input.
+    bytes[2..4].copy_from_slice(&405_u16.to_be_bytes());
+    check(matches!(
+        Share::decode_prefix(&bytes),
+        Err(Error::Truncated)
+    ))
 }
 
 #[test]
@@ -194,13 +244,73 @@ fn projected_share_empty_result_and_frame_refusal_are_preflighted() -> Result<()
 }
 
 #[test]
+fn message_size_preflight_enforces_each_real_frame_boundary() -> Result<(), Error> {
+    check(MAX_GENERATE_PARTICIPANTS == 2045 && MAX_DECRYPT_PARTICIPANTS == 401)?;
+    let peers = [0; 2046 * 32];
+    let mut generation = Generate {
+        session: &[0; 64],
+        start: 1,
+        deadline: 2,
+        threshold: 1,
+        peers: &peers[..2045 * 32],
+    };
+    check(generation.encoded_len()? == 65_528)?;
+    generation.peers = &peers;
+    check(generation.encoded_len() == Err(Error::TooLarge))?;
+
+    let mut storage = [0; SHARE_PREFIX + 403 * SHARE_ROW_BYTES];
+    for (peers, expected) in [
+        (0_u16, MIN_DECRYPT_FRAME_SIZE),
+        (1, SINGLETON_DECRYPT_FRAME_SIZE),
+    ] {
+        storage[2..4].copy_from_slice(&peers.to_be_bytes());
+        let raw = &storage[..SHARE_PREFIX + usize::from(peers) * SHARE_ROW_BYTES];
+        let decrypt = Request::Decrypt {
+            start: 1,
+            deadline: 2,
+            ciphertext: &[0; CIPHERTEXT_BYTES],
+            share: Share::decode(raw)?,
+        };
+        check(decrypt.encoded_len()? == expected)?;
+        if peers == 1 {
+            let ready = Response::SecretReady(Share::decode(raw)?);
+            check(ready.encoded_len()? == SINGLETON_SECRET_READY_FRAME_SIZE)?;
+        }
+    }
+    for (peers, decrypt_fits, ready_fits) in [
+        (401_u16, true, true),
+        (402, false, true),
+        (403, false, false),
+    ] {
+        let length = SHARE_PREFIX + usize::from(peers) * SHARE_ROW_BYTES;
+        storage[2..4].copy_from_slice(&peers.to_be_bytes());
+        let standalone = &storage[..length];
+        let decrypt = Request::Decrypt {
+            start: 1,
+            deadline: 2,
+            ciphertext: &[0; CIPHERTEXT_BYTES],
+            share: Share::decode(standalone)?,
+        };
+        let ready = Response::SecretReady(Share::decode(standalone)?);
+        let check_extent = |actual, fits| {
+            if fits { actual } else { Err(Error::TooLarge) }
+        };
+        check(decrypt.encoded_len() == check_extent(Ok(276 + length), decrypt_fits))?;
+        check(ready.encoded_len() == check_extent(Ok(4 + length), ready_fits))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn fair_fields_writer_preserves_all_original_widths_and_preflights_short_output()
 -> Result<(), Error> {
     let fields = FairEncryptionFields {
-        ciphertext: &[1; 516],
-        h: &[2; 128],
-        t1: &[3; 128],
-        t2: &[4; 512],
+        commitments: FairCommitments {
+            ciphertext: &[1; 516],
+            h: &[2; 128],
+            t1: &[3; 128],
+            t2: &[4; 512],
+        },
         z: &[5; 128],
         w: &[6; 256],
     };
@@ -208,10 +318,10 @@ fn fair_fields_writer_preserves_all_original_widths_and_preflights_short_output(
     check(fields.encode(&mut bytes)? == FAIR_ENCRYPTION_BYTES)?;
     let decoded = FairEncryption::decode(&bytes)?;
     check(
-        decoded.ciphertext()? == fields.ciphertext
-            && decoded.h()? == fields.h
-            && decoded.t1()? == fields.t1
-            && decoded.t2()? == fields.t2
+        decoded.ciphertext()? == fields.commitments.ciphertext
+            && decoded.h()? == fields.commitments.h
+            && decoded.t1()? == fields.commitments.t1
+            && decoded.t2()? == fields.commitments.t2
             && decoded.z()? == fields.z
             && decoded.w()? == fields.w,
     )?;

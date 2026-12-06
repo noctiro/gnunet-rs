@@ -1,8 +1,4 @@
 //! Real CHK paths and directory records over reusable bounded buffers.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Assertions check authenticated source ownership"
-)]
 use gnunet_fs::{
     Content,
     content::{BlockKey, FileEncoder, FileReader, Layout, NodeRef},
@@ -150,6 +146,55 @@ fn authenticated_directory_stream_follows_parent_indexes_and_long_records() -> T
         reader.completion().ok_or("file proof missing")?.content(),
         source
     );
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn growing_carry_keeps_long_records_within_the_observed_size() -> TestResult {
+    use dir::GrowingSourceParser;
+
+    let (child, _) = encode(b"child content")?;
+    let bytes = directory(child)?;
+    let (source, blocks) = encode(&bytes)?;
+    let limits = dir::Limits::default();
+    let mut carry = Vec::with_capacity(limits.max_record_bytes);
+    let mut reader_keys = vec![BlockKey::default(); Layout::new(source.size).required_keys()];
+    let mut reader = FileReader::new(source, &mut reader_keys)?;
+    let mut block = [0; 32768];
+    let mut parser = GrowingSourceParser::growing(source, &mut carry, limits)?;
+    let mut largest = 0;
+    while let Some(request) = reader.next() {
+        let (_, ciphertext) = blocks
+            .iter()
+            .find(|(r, _)| *r == request)
+            .ok_or("missing block")?;
+        let Some(chunk) = reader.open_next(ciphertext, &mut block)? else {
+            continue;
+        };
+        let mut local = 0;
+        loop {
+            let progress = parser.feed(&chunk, local, &mut [], &mut md::NoCodec)?;
+            local += progress.consumed;
+            match progress.status() {
+                Status::Event(_) => {}
+                Status::NeedRecord { required } => {
+                    let required = *required;
+                    let offset = parser.offset();
+                    assert_eq!(parser.grow_record(bytes.len() + 1), Err(dir::Error::Limit),);
+                    assert_eq!(parser.offset(), offset);
+                    parser.grow_record(required)?;
+                    largest = largest.max(required);
+                }
+                Status::NeedMore { .. } | Status::Complete(_) => break,
+                other => return Err(format!("unexpected progress: {other:?}").into()),
+            }
+        }
+    }
+    assert_eq!(parser.completion().ok_or("missing directory")?.entries(), 1);
+    assert!(largest > 70_000);
+    assert!(carry.capacity() >= largest);
+    assert!(carry.capacity() <= largest.next_power_of_two().min(bytes.len()));
     Ok(())
 }
 

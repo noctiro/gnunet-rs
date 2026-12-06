@@ -1,46 +1,20 @@
-# GNUnet HELLO and PILS commands
+# GNUnet public peer commands
 
-This adapter implements the installed `gnunet-hello` and `gnunet-pils` commands
-on Linux, macOS, FreeBSD and Windows through the official PILS and PEERSTORE
-clients. Public identity and signatures come from the selected services.
+The base adapter runs `gnunet-pils` over the public PILS client. The `hello`
+feature adds `gnunet-hello` and its PEERSTORE client. Each operation opens
+one service connection.
 
-## Process interface
+| Command | Service | Result |
+| --- | --- | --- |
+| `gnunet-pils` | PILS | Print each verified 52-character peer identity, including metadata refreshes. `--once` (`-1`) exits after the first line is flushed. |
+| `gnunet-hello --export-hello` (`-e`) | PILS | Print the current signed HELLO URL. `--binary` (`-b`) writes its HELLO_URI frame. |
+| `gnunet-hello --import-hello` (`-i`) | PEERSTORE | Read a HELLO URL or frame from stdin. Print `HELLO imported.` after a successful store or a verified newer record. |
+| `gnunet-hello --dump-hellos` (`-D`) | PEERSTORE | List valid HELLOs until ITERATE_END, including each peer, expiration and addresses. |
 
-`run(tool, startup)` consumes a fresh-process `ClientStartup` and returns the
-actual process exit code. The executable captures inheritance before creating
-configuration, logging or runtime owners. Errors before diagnostic selection
-remain in `Result`; selected-Logger failures return a failure exit code.
-
-One PROGRAM task owns the selected Reporter, original native stop subscriptions,
-clients and explicitly driven Resolver. Export/signing, import and iteration
-have separate modules. Normal exit and cancellation retire the original clients
-before Resolver disconnect. Rejected or canceled tasks preserve independent
-cleanup failures in one bounded shared slot per owner.
-
-## Commands
-
-`gnunet-pils --once` prints one verified 52-character public peer identity and
-exits after its output flush. Without `--once`, it prints each observation,
-including metadata refreshes, within the configured finite duration. Attachment
-alone is not an identity result. Canceling a single-identity or export action before its output
-completes fails; continuous observation can stop between complete outputs.
-
-`gnunet-hello` requires exactly one action:
-
-- `--export-hello/-e` prints the current public announcement as a canonical
-  `gnunet://hello/` URL. `--binary/-b` selects the complete HELLO_URI frame.
-- `--expiration/-E TIME` with export submits the original address snapshot for
-  PILS purpose-7 signing under the exact observed identity. Output requires the
-  matching verified signature, operation, physical epoch and current signer.
-  Source loss does not replay the signing request.
-- `--import-hello/-i` validates URL or binary stdin and drives PEERSTORE
-  `hello_add`: exact-peer scan, newer-record comparison and, when necessary, one
-  original REPLACE followed by STORE_RESULT. Output distinguishes an actual
-  store from an existing newer record. Cancellation cannot retract a store.
-- `--dump-hellos/-D` iterates the official HELLO namespace, verifies each record's
-  peer/profile binding and grants one-record credit. It displays escaped public
-  addresses and signature coverage. Successful ITERATE_END completes the list;
-  a partial prefix does not. Stop uses the original iterator and a fixed grace.
+HELLO requires exactly one action. Export with `--expiration TIME` (`-E`)
+re-signs the observed address set through PILS. The result must match the
+signing request and the original connection's active identity. Import compares
+the peer's current record before issuing a replacement.
 
 ## Configuration and examples
 
@@ -50,37 +24,28 @@ gnunet-hello -c gnunet.conf --export-hello --binary > hello.bin
 gnunet-hello -c gnunet.conf --import-hello < hello.bin
 ```
 
-Standard PROGRAM options select configuration, logging, help and version.
-Endpoints come from `[pils]` and `[peerstore]`, or explicit `--pils-socket` and
-`--peerstore-socket` local paths. Windows paths use the native AF_UNIX transport.
-`--duration-ms` accepts 1..86400000, defaulting to 30000 for HELLO and 300000 for
-PILS. `--io-slice-bytes` accepts 1..65535.
+PILS operations use `[pils]` or an explicit `--pils-socket PATH`. HELLO import
+and enumeration use `[peerstore]` or `--peerstore-socket PATH`. These local
+overrides use AF_UNIX on Linux, macOS, FreeBSD and Windows. Both commands
+use public announcements and require no private key file.
 
-The default signature profile follows `[PILS] PROFILE`, or `reference029` when
-absent. `--profile reference029|reference-0.29.1|deterministic` explicitly selects
-another endpoint's profile. Invalid selections fail without fallback.
-No private-key setting is required by either command.
+The default signature profile follows `[PILS] PROFILE` (`reference029` when
+absent). `--profile reference029|reference-0.29.1|deterministic` overrides
+it for the selected endpoint. See the [HELLO codec](../../crates/gnunet-hello/)
+for the address coverage of each signature profile.
 
-## I/O and resource contracts
+## Ownership and limits
 
-PILS retains at most two operations; PEERSTORE uses four operation rows and
-256 KiB source/output budgets. HELLO address storage is bounded to 65423 bytes
-and 1024 addresses. Binary messages are capped at 65535 bytes; text input/output
-uses the codec's checked URL bound, including worst-case escaping. Input grows
-from 4096 bytes only as needed, with a separate oversize sentinel. Import uses
-one original zeroizing input and, for URLs, one bounded canonical message.
+`run(tool, startup)` consumes the executable's fresh-process `ClientStartup`.
+One PROGRAM task drives its client, Resolver and stop signal. On cancellation
+it retires the client before disconnecting the Resolver. Output succeeds only
+after stdout flushes. Continuous identity observation may stop between lines;
+canceling before the requested single result completes fails. Canceling an
+import cannot retract a submitted store.
 
-Stdin and stdout use synchronous standard handles in bounded chunks. Their
-flags remain unchanged and no blocking worker is introduced. A synchronous
-call can outlast its deadline; post-call checks classify that late return as a
-failure. Accepted stdio bytes do not prove kernel exposure. Explicit output
-flush is a separately guarded operation. Drop performs no extra flush or native
-I/O; it retains the accepted-byte count when explicit flush was unconfirmed.
-Ordinary Rust/OS stdio buffering still applies.
-
-Diagnostics use the selected Logger. Its failure fences subsequent source and
-I/O work; action, client, Resolver and unconfirmed-output facts remain separate.
-The default HELLO signature authenticates metadata, with address coverage
-reported separately by the [HELLO codec](../../crates/gnunet-hello/README.md).
-Runtime qualification remains in the central
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+`--duration-ms` accepts 1–86400000 and sets one deadline for the entire action.
+Without it, each command waits for its service result or a stop signal.
+Synchronous stdio can return after the deadline. `--io-slice-bytes` accepts
+1–65535. PILS permits two pending requests; PEERSTORE permits four and bounds
+its source and output storage to 256 KiB each. HELLO parsing accepts at most
+1024 addresses and 65423 address bytes; binary frames are limited to 65535 bytes.

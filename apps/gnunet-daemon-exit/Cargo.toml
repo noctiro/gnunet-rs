@@ -9,7 +9,7 @@ license.workspace = true
 gnunet-dht-client-host.workspace = true
 gnunet-pils.workspace = true
 gnunet-pils-host = { workspace = true, features = ["client"] }
-gnunet-pt.workspace = true
+gnunet-block = { workspace = true, features = ["dns"] }
 gnunet-wire.workspace = true
 gnunet-regex-client-host.workspace = true
 gnunet-cadet-host.workspace = true
@@ -26,6 +26,12 @@ gnunet-types.workspace = true
 gnunet-vpn.workspace = true
 libc = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "signal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gnunet-exit-host = { workspace = true, features = ["helper-process"] }
+
+[target.'cfg(windows)'.dependencies]
+gnunet-program-host = { workspace = true, features = ["service-ready"] }
 
 [lints]
 workspace = true

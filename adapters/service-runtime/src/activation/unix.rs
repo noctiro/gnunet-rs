@@ -433,14 +433,13 @@ pub fn bind_private_with_permissions(
 pub(crate) fn bind_private_checked(
     path: &Path,
     backlog: i32,
-    mode: u32,
+    commit_access: impl FnOnce(&crate::CreatedPath) -> io::Result<()>,
 ) -> io::Result<PrivateListener> {
-    use std::os::unix::fs::PermissionsExt;
     // A bound STREAM socket cannot accept connections before listen. Commit
     // access before that first listen rather than changing a multithreaded
     // process's umask. Namespace/ACL mutation remains excluded by the caller.
     let (pending, warnings) = bind_pending(path)?;
-    std::fs::set_permissions(pending.path.path(), std::fs::Permissions::from_mode(mode))?;
+    commit_access(&pending.path)?;
     pending.socket.listen(backlog)?;
     Ok(pending.finish(warnings))
 }
@@ -491,28 +490,25 @@ impl PendingPrivateListener {
 mod private_backlog_tests {
     use super::*;
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Real Unix socket regression checks pre-listen rejection and committed permissions before accepting"
-    )]
     fn bound_stream_refuses_connections_until_permissions_are_committed() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let directory =
             std::env::temp_dir().join(format!("gnunet-prelisten-access-{}", std::process::id()));
         std::fs::create_dir(&directory)?;
         let path = directory.join("listener");
-        let (pending, warnings) = bind_pending(&path)?;
-        let before = std::os::unix::net::UnixStream::connect(&path);
-        assert!(
-            matches!(before, Err(ref error) if error.kind() == io::ErrorKind::ConnectionRefused)
-        );
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+        let prepared = bind_private_checked(&path, 5, |owner| {
+            std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o700))?;
+            let before = std::os::unix::net::UnixStream::connect(owner.path());
+            assert!(
+                matches!(before, Err(ref error) if error.kind() == io::ErrorKind::ConnectionRefused),
+                "listener accepted a connection while committing its access: {before:?}"
+            );
+            Ok(())
+        })?;
         assert_eq!(
             std::fs::metadata(&path)?.permissions().mode() & 0o777,
             0o700
         );
-        pending.socket.listen(5)?;
-        let prepared = pending.finish(warnings);
         let client = std::os::unix::net::UnixStream::connect(&path)?;
         let accepted = prepared.listener.accept()?;
         drop((client, accepted));
@@ -522,10 +518,6 @@ mod private_backlog_tests {
         Ok(())
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Finite injected-listen regression asserts the real bound path and then its cleanup, returning actual fixture IO failures"
-    )]
     fn actual_bound_path_is_cleaned_when_first_listen_fails() -> io::Result<()> {
         let directory =
             std::env::temp_dir().join(format!("gnunet-arm-backlog-failure-{}", std::process::id()));

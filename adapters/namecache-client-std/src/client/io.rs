@@ -14,10 +14,10 @@ use std::{
 };
 use tokio::time::Instant;
 
-const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
-    message_type: message_type::NAMECACHE_LOOKUP_BLOCK_RESPONSE,
-    headroom: 0,
-}]);
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout::large(
+    message_type::NAMECACHE_LOOKUP_BLOCK_RESPONSE,
+    0,
+)]);
 
 impl<'id> Client<'id> {
     fn dispatch(&mut self, epoch: Epoch<'id>) -> Result<Progress<'id>, Error> {
@@ -48,18 +48,13 @@ impl<'id> Client<'id> {
                 if block.len() > self.limits.block_bytes {
                     return Err(Fault::TooLarge.into());
                 }
-                let signed = framed
+                let block = framed
                     .with_frame_input(|mut input| {
                         input.skip_prefix(ipc::BLOCK_PREFIX)?;
-                        gnunet_namecache::verify_lookup_input(
-                            query, expiration, &mut input, capacity,
-                        )
+                        Block::verify_lookup(query, expiration, &mut input, capacity)
                     })
                     .ok_or(Fault::NotReady)??;
-                Outcome::Lookup(signed.map(|signed| Block {
-                    signed,
-                    query: *query,
-                }))
+                Outcome::Lookup(block)
             }
             (Purpose::Cache, ipc::Response::Cache { result, .. }) => Outcome::Cache(result),
             (Purpose::Delete, ipc::Response::Delete { result, .. }) => Outcome::Delete(result),
@@ -457,10 +452,6 @@ mod tests {
     use gnunet_client_host::EndpointSource;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert outbound capacity is charged and returned without opening a socket"
-    )]
     fn shared_cache_keeps_only_backing_allocations_that_fit()
     -> Result<(), Box<dyn std::error::Error>> {
         use gnunet_wire::official::{FrameBuffer, SharedFrame};
@@ -501,10 +492,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check original deadlines, exposure and RID after operation slot reuse"
-    )]
     fn earlier_deadlines_and_stale_rids_survive_slot_reuse()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::{Cancellation, Submission};
@@ -568,10 +555,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert the expired partial-cursor state transition; no socket is opened"
-    )]
     fn newly_due_retirement_closes_in_first_late_turn() -> Result<(), Box<dyn std::error::Error>> {
         let instance = Instance::new();
         let source = EndpointSource::unix("/unused-public-model-socket".into());
@@ -638,10 +621,6 @@ mod tests {
         }
     }
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert independent native wake and same-turn expiry in a pure cursor model"
-    )]
     fn native_alarm_and_late_retirement_survive_pending_canonical_clock()
     -> Result<(), Box<dyn std::error::Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread()

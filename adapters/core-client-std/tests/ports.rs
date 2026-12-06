@@ -1,9 +1,5 @@
 //! Original source-domain failures stay retained until explicit recovery.
 #![cfg(unix)]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Tests assert exact port invocation counts and original error ownership."
-)]
 use gnunet_client_host::resolution::{
     AddressLookup, PortError, ResolutionContext, ResolutionTimer,
 };

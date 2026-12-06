@@ -334,15 +334,11 @@ impl Drop for Worker {
 mod tests {
     use super::{Certificate, Outcome, RevocationConfig, Scratch, verify};
     use crate::test_support::TestResult;
-    use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_eddsa::EddsaPrivateKey;
     use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
     use gnunet_revocation::NONCES;
 
     #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert live proof outcomes and allocation reuse"
-    )]
     fn scratch_stays_empty_until_authenticated_work_and_is_reused() -> TestResult {
         let policy = RevocationConfig {
             matching_bits: 0,

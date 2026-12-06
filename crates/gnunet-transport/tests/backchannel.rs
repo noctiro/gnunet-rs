@@ -1,16 +1,13 @@
 //! Official direct communicator notify/encapsulation/dispatch, no C execution.
 #![cfg(feature = "alloc")]
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Finite official backchannel assertions with fallible setup"
-)]
-use gnunet_crypto::{EddsaPrivateKey, Entropy};
+use gnunet_eddsa::EddsaPrivateKey;
 use gnunet_transport::{
-    Engine, Limits, Output, PeerId, Signer,
+    Engine, Limits, Output, PeerId, Signer, Times,
     p2p::{Challenge, Validation},
 };
+use gnunet_types::Entropy;
 use gnunet_types::Error;
-use gnunet_wire::official::FrameStorage;
+use gnunet_wire::official::{FrameBuffer, FrameStorage, MAX_MESSAGE_SIZE};
 struct Key(EddsaPrivateKey);
 impl Signer for Key {
     fn identity(&self) -> PeerId {
@@ -126,6 +123,17 @@ impl Harness {
     fn wire(&mut self, b: &[u8]) -> Result<(), Error> {
         self.receive(false, &incoming(self.remote.identity(), b, self.now))
     }
+    fn receive_owned(&mut self, frame: &mut FrameBuffer) -> Result<(), Error> {
+        self.now += 1;
+        self.engine.receive_from_at(
+            &self.comm,
+            frame.input(),
+            Times::shared_coordinate(self.now),
+            &mut self.key,
+            &mut self.random,
+        )?;
+        Ok(())
+    }
     fn drain(&mut self) -> Result<Vec<FrameStorage>, Error> {
         let mut out = Vec::new();
         for _ in 0..8192 {
@@ -191,6 +199,53 @@ fn direct_notify_keeps_official_1212_1213_bytes_and_does_not_return_core_credit(
     assert_eq!(h.engine.snapshot().pending_remote_acks, 0);
     Ok(())
 }
+
+#[test]
+fn full_backchannel_send_budget_drops_before_admission_and_recovers() -> Result<(), Error> {
+    use gnunet_wire::official::communicator::BackchannelRequest;
+
+    let mut h = Harness::policy(
+        256,
+        1,
+        Limits {
+            messages: 8,
+            control_messages: 2,
+            ..Limits::default()
+        },
+        u64::MAX,
+    )?;
+    let inner = ack();
+    let request = BackchannelRequest::new(h.remote.identity().0, inner.len(), b"udp")?;
+    let mut wire = vec![0; request.encoded_len()];
+    let (_, body) = request.prepare(&mut wire)?;
+    body.copy_from_slice(&inner);
+
+    let mut admitted = 0;
+    for _ in 0..32 {
+        h.receive(false, &wire)?;
+        if h.engine.snapshot().backchannel_dropped != 0 {
+            break;
+        }
+        admitted += 1;
+    }
+    let saturated = h.engine.snapshot();
+    assert!(admitted > 0);
+    assert_eq!(saturated.backchannel_dropped, 1);
+    assert_eq!(saturated.last_backchannel_drop, Some(Error::Capacity));
+
+    let network_backchannel = |bytes: &&FrameStorage| {
+        kind(bytes) == 1209 && bytes.get(48..).is_some_and(|body| kind(body) == 1213)
+    };
+    assert_eq!(
+        h.drain()?.iter().filter(network_backchannel).count(),
+        admitted
+    );
+    h.receive(false, &wire)?;
+    assert_eq!(h.drain()?.iter().filter(network_backchannel).count(), 1);
+    assert_eq!(h.engine.snapshot().backchannel_dropped, 1);
+    Ok(())
+}
+
 #[test]
 fn incoming_direct_control_dispatches_by_live_prefix_and_preserves_authenticated_peer()
 -> Result<(), Error> {
@@ -212,6 +267,50 @@ fn incoming_direct_control_dispatches_by_live_prefix_and_preserves_authenticated
     }
     assert_eq!(count, 1);
     assert_eq!(h.engine.snapshot().remote_dropped, 0);
+    Ok(())
+}
+
+#[test]
+fn incoming_delivery_moves_bounded_backing_and_compacts_oversized_input() -> Result<(), Error> {
+    let mut h = Harness::new(256, 1)?;
+    let _udp = register_udp(&mut h)?;
+    let inner = ack();
+    let original = incoming(
+        h.remote.identity(),
+        &named_envelope(&inner, b"udp\0ignored\0"),
+        77,
+    );
+    let mut expected = frame(1220, 40 + inner.len());
+    expected[8..40].copy_from_slice(&h.remote.identity().0);
+    expected[40..].copy_from_slice(&inner);
+
+    for compact in [false, true] {
+        let mut input = if compact {
+            let mut wide = Vec::with_capacity(MAX_MESSAGE_SIZE);
+            wide.extend_from_slice(&original);
+            FrameBuffer::from(wide)
+        } else {
+            FrameBuffer::from(original.clone())
+        };
+        let payload_address = input[92..].as_ptr();
+        let retained = input.retained_bytes();
+        h.receive_owned(&mut input)?;
+        let output = h.drain()?;
+        let delivered = output
+            .iter()
+            .find(|bytes| kind(bytes) == 1220)
+            .ok_or(Error::NotFound)?;
+        assert_eq!(delivered.bytes(), expected);
+        if compact {
+            assert_eq!(input.bytes(), original);
+            assert!(delivered.retained_bytes() < retained);
+            assert_ne!(delivered[40..].as_ptr(), payload_address);
+        } else {
+            assert!(input.is_empty());
+            assert_eq!(delivered.retained_bytes(), retained);
+            assert_eq!(delivered[40..].as_ptr(), payload_address);
+        }
+    }
     Ok(())
 }
 
@@ -333,7 +432,9 @@ fn full_backchannel_output_budget_is_an_observable_drop_and_recovers_without_par
         h.receive(false, &input)?;
     }
     assert_eq!(h.engine.snapshot().outputs, 10);
-    h.receive(false, &input)?;
+    let mut rejected = FrameBuffer::from(input.clone());
+    h.receive_owned(&mut rejected)?;
+    assert_eq!(rejected.bytes(), input);
     assert_eq!(h.engine.snapshot().outputs, 10);
     assert_eq!(h.engine.snapshot().backchannel_dropped, 1);
     assert_eq!(

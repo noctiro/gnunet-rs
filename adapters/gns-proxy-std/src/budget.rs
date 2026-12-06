@@ -1,6 +1,6 @@
 //! One original session budget, including synchronous capability boundaries.
 use crate::Error;
-use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
+use gnunet_service_runtime::clock::{Bounds, Deadline, RuntimeClock};
 use gnunet_types::{AbsoluteTime, Error as Fault};
 use std::{
     future::{Future, poll_fn},
@@ -76,8 +76,7 @@ impl Stop {
 }
 struct Inner {
     clock: Arc<dyn RuntimeClock>,
-    until: AbsoluteTime,
-    hard: Instant,
+    bounds: Bounds,
     stop: Stop,
     first_clock: Mutex<Option<Fault>>,
 }
@@ -110,27 +109,28 @@ impl Budget {
                 .now
                 .as_micros()
                 .checked_add(micros)
-                .filter(|v| *v != u64::MAX)
                 .ok_or(Fault::Overflow)?,
         );
         Ok(Self(Arc::new(Inner {
             clock,
-            until,
-            hard,
+            bounds: Bounds::from_targets(until, hard).map_err(|_| Fault::Overflow)?,
             stop,
             first_clock: Mutex::new(None),
         })))
     }
     /// Original native target, never recomputed for a new phase.
     pub fn hard(&self) -> Instant {
-        self.0.hard
+        self.0.bounds.hard()
     }
     pub(crate) fn stop(&self) -> &Stop {
         &self.0.stop
     }
     /// Original canonical target, never recomputed for a new phase.
     pub fn until(&self) -> u64 {
-        self.0.until.as_micros()
+        self.0.bounds.expires()
+    }
+    pub(crate) fn bounds(&self) -> Bounds {
+        self.0.bounds
     }
     /// Same actual source clock Arc as the process broker.
     pub fn clock(&self) -> Arc<dyn RuntimeClock> {
@@ -139,7 +139,7 @@ impl Budget {
     /// Check before starting a new capability and after synchronous crypto.
     /// Synchronous syscalls/crypto cannot be forcibly preempted by this guard.
     pub fn check(&self) -> Result<(), Error> {
-        if Instant::now() >= self.0.hard {
+        if Instant::now() >= self.hard() {
             return Err(Error::Deadline);
         }
         if self.0.stop.requested() {
@@ -151,7 +151,7 @@ impl Budget {
             }
             Error::Clock(e)
         })?;
-        if Instant::now() >= self.0.hard || sample.now >= self.0.until {
+        if Instant::now() >= self.hard() || sample.now.as_micros() >= self.until() {
             return Err(Error::Deadline);
         }
         if self.0.stop.requested() {
@@ -172,11 +172,16 @@ impl Budget {
     pub async fn wait<F: Future>(&self, original: F) -> Result<F::Output, Error> {
         self.check()?;
         let mut original = pin!(original);
-        let mut native = pin!(tokio::time::sleep_until(self.0.hard));
-        let mut logical =
-            pin!(Deadline::at(self.0.clock.clone(), self.0.until).map_err(Error::Clock)?);
+        let mut native = pin!(tokio::time::sleep_until(self.hard()));
+        let mut logical = pin!(
+            Deadline::at(
+                self.0.clock.clone(),
+                AbsoluteTime::from_micros(self.until())
+            )
+            .map_err(Error::Clock)?
+        );
         poll_fn(|cx| {
-            if Instant::now() >= self.0.hard || native.as_mut().poll(cx).is_ready() {
+            if Instant::now() >= self.hard() || native.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Err(Error::Deadline));
             }
             if self.0.stop.poll(cx).is_ready() {

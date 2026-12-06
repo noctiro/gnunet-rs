@@ -2,12 +2,12 @@ use crate::crypto::{aggregate, identity_pair, unblind};
 use crate::{AliceKey, Dlog, DlogLimits, DlogProgress, PointPair, Vector};
 use alloc::vec::Vec;
 use core::{cell::Cell, fmt, mem::size_of};
-use gnunet_crypto::Entropy;
-use gnunet_types::Error;
-use gnunet_wire::official::scalarproduct::{ClientResponse, PeerMessage, ResponseStatus};
+use gnunet_types::{Entropy, Error};
+use gnunet_wire::official::scalarproduct::{
+    ClientResponse, MAX_ECC_ALICE_CADET_PAIRS, PeerMessage, ResponseStatus,
+};
+use sha2::{Digest, Sha512};
 use zeroize::Zeroize;
-
-const MAX_PAIRS: usize = (gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE - 8) / 64;
 
 /// Non-cloneable outer lifetime/serial authority for independent computations.
 pub struct Instance {
@@ -121,7 +121,7 @@ impl Limits {
     pub fn validate(self) -> Result<(), Error> {
         self.dlog.validate()?;
         if self.pairs_per_chunk == 0
-            || self.pairs_per_chunk > MAX_PAIRS
+            || self.pairs_per_chunk > MAX_ECC_ALICE_CADET_PAIRS
             || self.max_retained_bytes < size_of::<Computation<'_>>()
         {
             return Err(Error::InvalidInput);
@@ -498,7 +498,7 @@ impl<'i> Computation<'i> {
             next: Some(1),
             role,
             session,
-            app: gnunet_crypto::hash512(&session),
+            app: Sha512::digest(session).into(),
             intersection,
             vector,
             limits,
@@ -953,10 +953,14 @@ impl<'i> Computation<'i> {
                 PeerMessage::EccAlice { .. },
             ) => Err(Error::WouldBlock),
             (Role::Bob, Phase::BobReady, PeerMessage::EccAlice { points }) => {
-                if points.is_empty() || points.len() % 2 != 0 || points.len() / 2 > MAX_PAIRS {
+                let (pairs_from_wire, remainder) = points.as_chunks::<2>();
+                if pairs_from_wire.is_empty()
+                    || !remainder.is_empty()
+                    || pairs_from_wire.len() > MAX_ECC_ALICE_CADET_PAIRS
+                {
                     return Err(Error::Malformed);
                 }
-                let count = points.len() / 2;
+                let count = pairs_from_wire.len();
                 if count
                     > self
                         .vector
@@ -967,9 +971,7 @@ impl<'i> Computation<'i> {
                     return Err(Error::Malformed);
                 }
                 let mut pairs = self.pairs(count)?;
-                for pair in points.as_chunks::<2>().0 {
-                    pairs.push(*pair);
-                }
+                pairs.extend_from_slice(pairs_from_wire);
                 let input = self.input(source, delivery)?;
                 self.work = Some(Work::Aggregate {
                     pairs,

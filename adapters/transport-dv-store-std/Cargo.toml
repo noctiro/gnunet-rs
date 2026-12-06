@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [dependencies]
-gnunet-snapshot-host.workspace = true
+gnunet-snapshot-host = { workspace = true, features = ["worker"] }
 gnunet-transport.workspace = true
 gnunet-transport-dv-crypto = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true

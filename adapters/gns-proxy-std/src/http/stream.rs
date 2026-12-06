@@ -3,7 +3,7 @@ use crate::{Error, budget::Budget, wire::Io};
 use gnunet_types::Error as Fault;
 use std::{
     cell::RefCell,
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -149,6 +149,21 @@ fn count(value: &mut u64, overflow: &mut bool, bytes: usize) {
         }
     }
 }
+impl Lease {
+    fn poll_write_with(
+        &self,
+        write: impl FnOnce(Pin<&mut Io>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let mut state = self.0.try_borrow_mut().map_err(|_| unavailable())?;
+        let io = state.io.as_mut().ok_or_else(unavailable)?;
+        let result = write(Pin::new(io));
+        if let Poll::Ready(Ok(n)) = &result {
+            let facts = &mut state.facts;
+            count(&mut facts.accepted_write, &mut facts.counter_overflow, *n);
+        }
+        result
+    }
+}
 impl AsyncRead for Lease {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -176,14 +191,22 @@ impl AsyncWrite for Lease {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let mut state = self.0.try_borrow_mut().map_err(|_| unavailable())?;
-        let result =
-            Pin::new(state.io.as_mut().ok_or_else(unavailable)?.as_mut()).poll_write(cx, bytes);
-        if let Poll::Ready(Ok(n)) = &result {
-            let facts = &mut state.facts;
-            count(&mut facts.accepted_write, &mut facts.counter_overflow, *n);
-        }
-        result
+        self.poll_write_with(|io| io.poll_write(cx, bytes))
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        slices: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_write_with(|io| io.poll_write_vectored(cx, slices))
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.0.try_borrow().is_ok_and(|state| {
+            state
+                .io
+                .as_deref()
+                .is_some_and(AsyncWrite::is_write_vectored)
+        })
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.0.try_borrow_mut().map_err(|_| unavailable())?;
@@ -206,5 +229,47 @@ impl Drop for Lease {
         if let Ok(mut state) = self.0.try_borrow_mut() {
             state.facts.lease_live = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Waker;
+
+    #[test]
+    fn vectored_writes_report_only_the_accepted_prefix() -> Result<(), Error> {
+        let (stream, mut peer) = tokio::io::duplex(3);
+        let (control, mut lease) = Control::new(Box::new(stream));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(lease.is_write_vectored());
+        let slices = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
+        assert!(matches!(
+            Pin::new(&mut lease).poll_write_vectored(&mut cx, &slices),
+            Poll::Ready(Ok(3))
+        ));
+        let remaining = [IoSlice::new(b"d")];
+        assert!(
+            Pin::new(&mut lease)
+                .poll_write_vectored(&mut cx, &remaining)
+                .is_pending()
+        );
+        assert_eq!(control.snapshot()?.accepted_write, 3);
+
+        let mut received = [0; 3];
+        let mut body = ReadBuf::new(&mut received);
+        assert!(matches!(
+            Pin::new(&mut peer).poll_read(&mut cx, &mut body),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(body.filled(), b"abc");
+        drop(peer);
+
+        assert!(matches!(
+            Pin::new(&mut lease).poll_write_vectored(&mut cx, &remaining),
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(control.snapshot()?.accepted_write, 3);
+        Ok(())
     }
 }

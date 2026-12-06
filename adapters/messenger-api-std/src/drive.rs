@@ -2,20 +2,10 @@
 use crate::{clock::Span, types::*, *};
 use domain::{DecryptionStep, OperationPhase, RoomPhase, Work};
 use gnunet_types::Error as Fault;
-use wire::{body::Body, padding};
 
 mod recipient;
 
 impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
-    fn binding(work: &Work<'a, domain::OwnedBytes>) -> Binding<'a> {
-        match work {
-            Work::Wire { binding, .. }
-            | Work::Sign { binding, .. }
-            | Work::SharedKey { binding }
-            | Work::EphemeralKey { binding, .. }
-            | Work::EpochRecord { binding, .. } => *binding,
-        }
-    }
     pub(crate) fn free_jobs(&self) -> usize {
         self.capacity().ordinary_free()
     }
@@ -103,7 +93,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         let Some(work) = self.core.take_work(room)? else {
             return Ok(false);
         };
-        let binding = Self::binding(&work);
+        let binding = work.binding();
         let l = self
             .leases
             .iter_mut()
@@ -129,7 +119,12 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             .iter()
             .enumerate()
             .filter_map(|(index, w)| {
-                let binding = Self::binding(w);
+                // Leave synchronous work parked before doing crypto. Draining
+                // a Core event wakes this scheduler; native I/O can still run.
+                if !self.core.can_complete_inline(w) {
+                    return None;
+                }
+                let binding = w.binding();
                 let l = self
                     .leases
                     .iter()
@@ -169,7 +164,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             return Ok(false);
         };
         let work = self.held_work.remove(index);
-        let binding = Self::binding(&work);
+        let binding = work.binding();
         let lease = self
             .leases
             .iter()
@@ -182,89 +177,63 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         match work {
             Work::Wire {
                 encoding,
-                purpose: _,
+                purpose,
                 frame,
                 ..
             } => {
                 if encoding != domain::Encoding::Ipc {
                     return Err(domain::Error::Permission.into());
                 }
-                let request = wire::Request::decode(frame.expose())?;
-                let kind = native::Kind::from(request);
+                let len = frame.len();
                 let native_serial = self.next_native.checked_add(1).ok_or(Fault::Overflow)?;
-                match self.native.submit_bounded(request, span.logical, span.hard) {
-                    Ok(operation) => {
+                match self
+                    .native
+                    .submit_frame_bounded(frame.into_frame(), span.logical, span.hard)
+                {
+                    Ok((operation, kind)) => {
                         let l = &mut self.leases[lease];
                         l.native = Some(operation);
                         l.native_serial = Some(native_serial);
                         self.next_native = native_serial;
                         l.kind = Some(kind);
-                        l.frame_len = frame.expose().len();
+                        l.frame_len = len;
                         l.exposure = Exposure::Unsent;
                     }
-                    Err(native::Error::Protocol(Fault::WouldBlock | Fault::Capacity)) => {
+                    Err(ipc::RejectedFrame {
+                        error: ipc::Error::Protocol(Fault::WouldBlock | Fault::Capacity),
+                        frame,
+                    }) => {
                         self.native_blocked = true;
                         self.held_work.insert(
                             index,
                             Work::Wire {
                                 binding,
-                                purpose: match kind {
-                                    native::Kind::Create => domain::NativePurpose::Create,
-                                    native::Kind::Destroy => domain::NativePurpose::Destroy,
-                                    native::Kind::Open => domain::NativePurpose::Open,
-                                    native::Kind::Entry => domain::NativePurpose::Enter,
-                                    native::Kind::Close => domain::NativePurpose::Close,
-                                    native::Kind::Sync => domain::NativePurpose::Sync,
-                                    native::Kind::Send => domain::NativePurpose::Send,
-                                    native::Kind::Get => domain::NativePurpose::Get,
-                                },
+                                purpose,
                                 encoding,
-                                frame,
+                                frame: domain::OwnedBytes::from_frame(frame),
                             },
                         );
                         return Ok(false);
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(rejected) => return Err(rejected.error.into()),
                 }
             }
-            Work::Sign {
-                kind,
-                body,
-                public,
-                sender,
-                previous,
-                timestamp,
-                ..
-            } => {
+            Work::Sign { public, .. } => {
                 let signer = self
                     .signers
                     .iter()
-                    .position(|s| s.public == public)
+                    .find(|s| s.public == public)
                     .ok_or(Fault::Authentication)?;
-                let typed = Body::decode(kind, body.expose(), self.core.local_profile())?;
-                let signed = self.buffers.first_mut().ok_or(Fault::Conflict)?;
-                signed.encode_signed(
-                    &self.signers[signer].secret,
-                    crypto::signature::SigningHeader {
-                        timestamp: gnunet_wire::official::AbsoluteTime::from_micros(timestamp),
-                        sender_id: &sender,
-                        previous: &previous,
-                    },
-                    typed,
-                    self.core.local_profile(),
-                    padding::Encode::Absent,
-                )?;
+                let tagged = crypto::signature::sign_digest(&signer.secret, binding.message())?;
                 if span.expired(None) {
-                    signed.clear();
                     return Err(Fault::Timeout.into());
                 }
-                let copied = domain::OwnedBytes::copy_from(signed.expose());
-                signed.clear();
-                let input = copied?;
                 let observed = self.sample()?;
-                self.core
-                    .complete_signature(binding, input, padding::Decode::Absent, observed)
-                    .map_err(|e| Error::Domain(e.error))?;
+                self.core.complete_signature(
+                    binding,
+                    wire::envelope::Signature::new(&tagged)?,
+                    observed,
+                )?;
             }
             Work::SharedKey { .. } => {
                 let key = crypto::AeadKey::generate(&mut self.entropy)?;
@@ -367,7 +336,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         if room.source.is_none() {
             return Ok(false);
         }
-        let scratch = self.buffers.first_mut().ok_or(Fault::Conflict)?;
+        let scratch = self.workspace.scratch();
         match self.core.advance_decryption(room.room, scratch)? {
             DecryptionStep::Idle => Ok(false),
             DecryptionStep::Deferred => Ok(true),

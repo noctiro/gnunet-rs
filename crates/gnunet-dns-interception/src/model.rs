@@ -1,8 +1,4 @@
 //! Public DNS phase/source ownership fixtures without socket, route or device I/O.
-#![expect(
-    clippy::panic_in_result_fn,
-    reason = "Phase transitions and original source/output capabilities are asserted"
-)]
 use crate::*;
 use gnunet_types::Error;
 

@@ -6,7 +6,10 @@ use gnunet_crypto::gns::EdkeySecret;
 use gnunet_gns::{DnsAttempt, EffectKind, Instance, Limits, Lookup, Policy, Resolver};
 use gnunet_gnscrypto::{Label, ZoneSecret};
 use gnunet_gnsrecord::{RecordData, RecordFlags, serialize};
-use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
+use gnunet_service_runtime::{
+    clock::{RuntimeClock, SystemClock},
+    network::SocketPolicy,
+};
 use gnunet_types::{AbsoluteTime, Error as Fault};
 use std::{
     error::Error,
@@ -24,11 +27,7 @@ use tokio::{
 };
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Checks acceptance and refusal at the exact expansion cap"
-)]
-fn compressed_reply_retries_at_the_configured_expansion_cap() -> Result<(), Box<dyn Error>> {
+fn compressed_reply_respects_the_configured_expansion_cap() -> Result<(), Box<dyn Error>> {
     const ANSWERS: u8 = 5;
     let mut wire = vec![0x12, 0x34, 0x84, 0, 0, 1, 0, ANSWERS, 0, 0, 0, 0];
     let mut name = Vec::new();
@@ -39,15 +38,12 @@ fn compressed_reply_retries_at_the_configured_expansion_cap() -> Result<(), Box<
     name.push(0);
     wire.extend_from_slice(&name);
     wire.extend_from_slice(&[0, 1, 0, 1]);
-    for _ in 0..ANSWERS {
-        wire.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 1]);
-    }
     let expanded = usize::from(ANSWERS) * name.len();
     let bounds = Bounds::new(
         AbsoluteTime::from_micros(u64::MAX - 1),
         Instant::now() + Duration::from_secs(5),
     )?;
-    let decode = |arena_bytes| {
+    let decode = |input: &[u8], arena_bytes| {
         let dns = RecursiveDns::new(
             Arc::new(SystemClock),
             &[],
@@ -55,13 +51,31 @@ fn compressed_reply_retries_at_the_configured_expansion_cap() -> Result<(), Box<
                 arena_bytes,
                 ..DnsLimits::default()
             },
+            SocketPolicy::default(),
         )?;
-        Run::new(dns.shared, bounds).parse(&wire, 1, false)
+        Run::new(dns.shared, bounds).parse(input, 1, false)
     };
-    assert_eq!(decode(expanded)?.answers.len(), usize::from(ANSWERS));
-    assert!(
-        matches!(decode(expanded - 1), Err(error) if error.reason() == gnunet_types::Error::Capacity)
-    );
+    // The whole name can borrow the question, or the first label and the rest
+    // must be assembled. The latter crosses the inline arena size and retries.
+    for owner in [&[0xc0, 12][..], &[63][..]] {
+        let mut input = wire.clone();
+        for _ in 0..ANSWERS {
+            input.extend_from_slice(owner);
+            if owner == [63] {
+                input.extend_from_slice(&name[1..64]);
+                input.extend_from_slice(&[0xc0, 12 + 64]);
+            }
+            input.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 1]);
+        }
+        assert_eq!(
+            decode(&input, expanded)?.answers.len(),
+            usize::from(ANSWERS)
+        );
+        assert!(matches!(
+            decode(&input, expanded - 1),
+            Err(error) if error.reason() == Fault::Capacity
+        ));
+    }
     Ok(())
 }
 
@@ -74,10 +88,6 @@ impl Drop for Fixture {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "assert snapshot identities while propagating setup and file errors"
-)]
 fn bootstrap_refreshes_for_new_operations_and_keeps_the_original_snapshot()
 -> Result<(), Box<dyn Error>> {
     let mut nonce = [0; 8];
@@ -89,8 +99,13 @@ fn bootstrap_refreshes_for_new_operations_and_keeps_the_original_snapshot()
     fs::create_dir(&directory)?;
     let fixture = Fixture(directory);
     let path = fixture.0.join("resolv.conf");
-    let dns =
-        RecursiveDns::from_resolv_conf(Arc::new(SystemClock), &path, 1024, DnsLimits::default())?;
+    let dns = RecursiveDns::from_resolv_conf(
+        Arc::new(SystemClock),
+        &path,
+        1024,
+        DnsLimits::default(),
+        SocketPolicy::default(),
+    )?;
     let bounds = Bounds::new(
         AbsoluteTime::from_micros(u64::MAX - 1),
         Instant::now() + Duration::from_secs(30),
@@ -110,10 +125,40 @@ fn bootstrap_refreshes_for_new_operations_and_keeps_the_original_snapshot()
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Checks wire identity and exact UDP/TCP observations at the socket boundary"
-)]
+fn application_bootstrap_replacement_and_revocation_are_operation_scoped()
+-> Result<(), Box<dyn Error>> {
+    let first_server = SocketAddr::from(([127, 0, 0, 1], 10053));
+    let second_server = "[fe80::1%7]:10054".parse()?;
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::<[SocketAddr]>::from([first_server]));
+    let dns = RecursiveDns::from_snapshots(
+        Arc::new(SystemClock),
+        Arc::new(move || Arc::clone(&receiver.borrow())),
+        DnsLimits::default(),
+        SocketPolicy::default(),
+    )?;
+    let bounds = Bounds::new(
+        AbsoluteTime::from_micros(u64::MAX - 1),
+        Instant::now() + Duration::from_secs(30),
+    )?;
+    let first = Run::new(dns.shared.clone(), bounds);
+    assert_eq!(first.bootstrap()?, &[first_server]);
+
+    let _original = sender.send_replace(Arc::from([second_server]));
+    let next = Run::new(dns.shared.clone(), bounds);
+    assert_eq!(next.bootstrap()?, &[second_server]);
+    assert_eq!(first.bootstrap()?, &[first_server]);
+
+    let _original = sender.send_replace(Arc::from([]));
+    let revoked = Run::new(dns.shared, bounds);
+    assert!(matches!(
+        revoked.bootstrap(),
+        Err(ref error) if error.reason() == Fault::NotReady
+    ));
+    assert_eq!(next.bootstrap()?, &[second_server]);
+    Ok(())
+}
+
+#[test]
 fn oversized_datagram_is_rejected_before_tcp_fallback() -> Result<(), Box<dyn Error>> {
     const MAXIMUM: usize = 512;
     let (value, report, received) = tokio::runtime::Builder::new_current_thread()
@@ -132,6 +177,7 @@ fn oversized_datagram_is_rejected_before_tcp_fallback() -> Result<(), Box<dyn Er
                         port: address.port(),
                         ..DnsLimits::default()
                     },
+                    SocketPolicy::default(),
                 )?;
                 let bounds = Bounds::new(
                     AbsoluteTime::from_micros(u64::MAX - 1),
@@ -190,6 +236,93 @@ fn oversized_datagram_is_rejected_before_tcp_fallback() -> Result<(), Box<dyn Er
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn dns_protection_refusal_prevents_udp_send_and_tcp_connect() -> Result<(), Box<dyn Error>> {
+    use super::exchange::QueryFlags;
+    use gnunet_dns::{Header, Type};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            listener.set_nonblocking(true)?;
+            let address = listener.local_addr()?;
+            let udp = Arc::new(UdpSocket::bind(address).await?);
+            for allowed in [0, 1] {
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let calls = attempts.clone();
+                let sockets = SocketPolicy::protected(move |_| {
+                    if calls.fetch_add(1, Ordering::Relaxed) < allowed {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                });
+                let dns = RecursiveDns::new(
+                    Arc::new(SystemClock),
+                    &[],
+                    DnsLimits::default(),
+                    sockets,
+                )?;
+                let deadline = AbsoluteTime::from_micros(u64::MAX - 1);
+                let run = Run::new(
+                    dns.shared,
+                    Bounds::new(deadline, Instant::now() + Duration::from_secs(5))?,
+                );
+                let mut budget = run.budget(2)?;
+                // Permit only UDP on the second attempt and request TCP fallback.
+                let responder = (allowed == 1).then(|| {
+                    let udp = udp.clone();
+                    tokio::spawn(async move {
+                        let mut packet = [0; 512];
+                        let (len, peer) = udp.recv_from(&mut packet).await?;
+                        let mut header = Header::decode(&packet[..len])?;
+                        header.flags = header
+                            .flags
+                            .with_query_or_response(true)
+                            .with_message_truncated(true);
+                        header.encode(&mut packet[..len])?;
+                        udp.send_to(&packet[..len], peer).await?;
+                        Ok::<_, Box<dyn Error + Send + Sync>>(())
+                    })
+                });
+                let reply = run
+                    .exchange(
+                        b"\x07example\0",
+                        Type::A.0,
+                        address,
+                        &mut budget,
+                        deadline,
+                        QueryFlags {
+                            recursion_desired: false,
+                            dnssec: false,
+                        },
+                    )
+                    .await;
+                assert!(matches!(
+                    reply,
+                    Err(error) if matches!(error.cause(), Cause::Io(error) if error.kind() == io::ErrorKind::PermissionDenied)
+                ));
+                if let Some(responder) = responder {
+                    responder.await?.map_err(io::Error::other)?;
+                }
+                assert_eq!(attempts.load(Ordering::Relaxed), allowed + 1);
+                assert!(matches!(
+                    udp.try_recv_from(&mut [0; 512]),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                ));
+                assert!(matches!(
+                    listener.accept(),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                ));
+            }
+            Ok(())
+        })
+}
+
 fn delegation(security: Option<RecordData<'_>>) -> Result<DnsAttempt, Fault> {
     let secret = ZoneSecret::Edkey(EdkeySecret::from_seed([19; 32]));
     let mut scalars = ['\0'; 16];
@@ -232,10 +365,6 @@ fn delegation(security: Option<RecordData<'_>>) -> Result<DnsAttempt, Fault> {
 }
 
 #[test]
-#[expect(
-    clippy::panic_in_result_fn,
-    reason = "Verifies required trust never starts an ordinary DNS exchange"
-)]
 fn missing_validator_and_expired_trust_do_not_downgrade() -> Result<(), Box<dyn Error>> {
     let mut ds = [0; 36];
     ds[..4].copy_from_slice(&[0x11, 0x22, 15, 2]);
@@ -245,7 +374,12 @@ fn missing_validator_and_expired_trust_do_not_downgrade() -> Result<(), Box<dyn 
         flags: RecordFlags::NONE,
         data: &ds,
     }))?;
-    let dns = RecursiveDns::new(Arc::new(SystemClock), &[], DnsLimits::default())?;
+    let dns = RecursiveDns::new(
+        Arc::new(SystemClock),
+        &[],
+        DnsLimits::default(),
+        SocketPolicy::default(),
+    )?;
     let bounds = Bounds::new(
         AbsoluteTime::from_micros(u64::MAX - 1),
         Instant::now() + Duration::from_secs(5),

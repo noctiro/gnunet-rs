@@ -4,7 +4,11 @@ use crate::FileIdentity;
 #[cfg(feature = "network")]
 use gnunet_crypto::Hash512State;
 use gnunet_native::filesystem::{FileInfo, FileTimes, file_info};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+#[cfg(feature = "extraction")]
+use std::io::ErrorKind;
+#[cfg(feature = "network")]
+use std::path::Path;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Kind {
     File,
@@ -52,6 +56,31 @@ impl Stamp {
         state.update(&self.times.changed.to_be_bytes());
     }
 }
+
+/// Local publication fingerprint over observed entries in traversal order.
+#[cfg(feature = "network")]
+pub(crate) struct TreeFingerprint(Hash512State);
+
+#[cfg(feature = "network")]
+impl TreeFingerprint {
+    pub(crate) fn new() -> Self {
+        let mut state = Hash512State::new();
+        state.update(b"gnunet-rs native tree source v2\0");
+        Self(state)
+    }
+
+    pub(crate) fn record(&mut self, path: &Path, stamp: Stamp) {
+        let bytes = gnunet_native::os_bytes::encode(path.as_os_str());
+        self.0.update(&(bytes.len() as u64).to_be_bytes());
+        self.0.update(&bytes);
+        stamp.hash(&mut self.0);
+    }
+
+    pub(crate) fn finish(self) -> [u8; 64] {
+        self.0.finish()
+    }
+}
+
 pub(crate) fn stamp(file: &File) -> Result<Stamp, SourceError> {
     Stamp::from_info(file_info(file)?)
 }
@@ -66,6 +95,26 @@ fn at_entry(name: OsString, cause: SourceError) -> SourceError {
         name,
         cause: Box::new(cause),
     }
+}
+#[cfg(feature = "extraction")]
+pub(crate) fn is_unavailable(error: &SourceError) -> bool {
+    matches!(error, SourceError::Unsupported)
+        || matches!(error, SourceError::Io(error) if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound))
+}
+
+pub(crate) fn open_observed(
+    parent: &File,
+    original: Stamp,
+    name: &Name,
+) -> Result<File, SourceError> {
+    if stamp(parent)? != original {
+        return Err(SourceError::Changed);
+    }
+    let (file, info) = observe(&Directory::from_file(parent)?, &name.native)?;
+    if Stamp::from_info(info)? != name.stamp || stamp(parent)? != original {
+        return Err(SourceError::Changed);
+    }
+    Ok(file)
 }
 /// One sorted directory listing, with an independent native enumeration cursor.
 /// Only the parent handle stays open; child observations close immediately.
@@ -82,6 +131,63 @@ impl FrameSource {
         max_name_bytes: usize,
         max_names_bytes: usize,
     ) -> Result<Self, SourceError> {
+        Self::scan_including(file, max_children, max_name_bytes, max_names_bytes, |_| {
+            true
+        })
+    }
+
+    /// Charge every enumerated name before an owning layer excludes a child.
+    /// Excluded entries are never observed or opened for publication.
+    pub fn scan_including(
+        file: File,
+        max_children: usize,
+        max_name_bytes: usize,
+        max_names_bytes: usize,
+        include: impl FnMut(&OsStr) -> bool,
+    ) -> Result<Self, SourceError> {
+        Self::scan_with(
+            file,
+            max_children,
+            max_name_bytes,
+            max_names_bytes,
+            include,
+            |name, cause| Err(at_entry(name, cause)),
+        )
+    }
+
+    #[cfg(feature = "extraction")]
+    pub fn scan_skipping(
+        file: File,
+        limits: super::Limits,
+    ) -> Result<(Self, Vec<OsString>), SourceError> {
+        let mut skipped = Vec::new();
+        let frame = Self::scan_with(
+            file,
+            limits.max_children,
+            limits.max_name_bytes,
+            limits.max_retained_name_bytes,
+            |_| true,
+            |name, cause| {
+                if !is_unavailable(&cause) {
+                    return Err(at_entry(name, cause));
+                }
+                skipped.try_reserve(1).map_err(|_| SourceError::Limit)?;
+                skipped.push(name);
+                Ok(())
+            },
+        )?;
+        skipped.sort_unstable();
+        Ok((frame, skipped))
+    }
+
+    fn scan_with(
+        file: File,
+        max_children: usize,
+        max_name_bytes: usize,
+        max_names_bytes: usize,
+        mut include: impl FnMut(&OsStr) -> bool,
+        mut unavailable: impl FnMut(OsString, SourceError) -> Result<(), SourceError>,
+    ) -> Result<Self, SourceError> {
         let original = stamp(&file)?;
         if original.kind != Kind::Directory {
             return Err(SourceError::Unsupported);
@@ -89,20 +195,26 @@ impl FrameSource {
         let parent = Directory::from_file(&file)?;
         let mut names = Vec::new();
         let mut names_bytes = 0_usize;
-        for entry in parent.entries()? {
+        for (index, entry) in parent.entries()?.enumerate() {
             let name = entry?;
             let bytes = name.as_encoded_bytes().len();
-            if names.len() == max_children || bytes > max_name_bytes {
+            if index == max_children || bytes > max_name_bytes {
                 return Err(SourceError::Limit);
             }
             names_bytes = names_bytes
                 .checked_add(bytes)
                 .filter(|total| *total <= max_names_bytes)
                 .ok_or(SourceError::Limit)?;
+            if !include(&name) {
+                continue;
+            }
             let observed =
                 match observe(&parent, &name).and_then(|(_, info)| Stamp::from_info(info)) {
                     Ok(observed) => observed,
-                    Err(cause) => return Err(at_entry(name, cause)),
+                    Err(cause) => {
+                        unavailable(name, cause)?;
+                        continue;
+                    }
                 };
             names.try_reserve(1).map_err(|_| SourceError::Limit)?;
             names.push(Name {
@@ -137,12 +249,6 @@ impl FrameSource {
             .names
             .get(index)
             .ok_or(SourceError::Protocol(gnunet_types::Error::InvalidInput))?;
-        self.verify()?;
-        let (file, info) = observe(&Directory::from_file(&self.file)?, &name.native)?;
-        if Stamp::from_info(info)? != name.stamp {
-            return Err(SourceError::Changed);
-        }
-        self.verify()?;
-        Ok(file)
+        open_observed(&self.file, self.stamp, name)
     }
 }

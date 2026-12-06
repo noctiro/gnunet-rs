@@ -1,12 +1,18 @@
-//! C boundary for platform application owners of the Rust GNUnet peer.
+//! Platform application SDK for the embedded Rust GNUnet peer.
 #![cfg(any(unix, windows))]
 
 mod config;
-#[cfg(target_os = "ios")]
+#[cfg(any(
+    all(target_os = "ios", not(target_abi = "macabi")),
+    target_os = "visionos"
+))]
 mod dns_proxy;
+pub mod gns;
+mod readiness;
 mod vpn;
 mod worker;
 
+pub use readiness::{GnNodeListener, GnNodeSnapshot, gnunet_node_listeners, gnunet_node_snapshot};
 #[cfg(unix)]
 pub use vpn::GnSocketProtection;
 pub use vpn::{GnVpn, GnVpnCommand, GnVpnOptions, GnVpnPrefix, GnVpnToken};
@@ -19,6 +25,37 @@ const SETUP_ERROR: i32 = 2;
 
 /// Opaque handle for one caller-owned worker.
 pub struct GnNode(worker::Node);
+
+impl GnNode {
+    /// Start the same node worker used by native SDK callers. Worker readiness
+    /// is asynchronous; retain the original private directories through `join`.
+    pub fn start(settings: gnunet_node_host::Settings) -> std::io::Result<Self> {
+        worker::Node::start_rust(settings).map(Self)
+    }
+
+    /// Whether the worker currently accepts application operations.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.0.is_ready()
+    }
+
+    /// Request orderly stop. The original worker remains available to join.
+    pub fn stop(&self) {
+        self.0.stop();
+    }
+
+    /// Copy the original startup or runtime diagnostic, if any.
+    #[must_use]
+    pub fn error(&self) -> String {
+        self.0.with_error(str::to_owned)
+    }
+
+    /// Request stop and wait for the worker to retire its original resources.
+    /// Dropping the handle without joining requests stop without blocking.
+    pub fn join(self) {
+        self.0.join();
+    }
+}
 
 /// Borrowed UTF-8 byte range.
 #[repr(C)]
@@ -40,23 +77,9 @@ pub struct GnNodeOptions {
     udp4_bind: GnBytes,
     udp6_bind: GnBytes,
     dns_servers: GnBytes,
+    peer_mode: u32,
     startup_timeout_ms: u32,
     drain_timeout_ms: u32,
-}
-
-/// Initial local readiness facts and current phase of the original worker.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct GnNodeSnapshot {
-    phase: u32,
-    has_ready: u32,
-    peer: [u8; 32],
-    tcp_port: u16,
-    udp4_port: u16,
-    udp6_port: u16,
-    quic_port: u16,
-    http3_port: u16,
-    unix_mtu: u16,
 }
 
 /// Copy options and start one worker. On failure `out` receives null.
@@ -81,11 +104,8 @@ pub unsafe extern "C" fn gnunet_node_start(
         out.write(ptr::null_mut());
     }
     // SAFETY: the caller supplies readable options and their explicit byte extents.
-    let Some(options) = (unsafe {
-        options
-            .as_ref()
-            .and_then(|raw| config::Options::read(raw, false))
-    }) else {
+    let Some(options) = (unsafe { options.as_ref().and_then(|raw| config::Options::read(raw)) })
+    else {
         return INVALID;
     };
     let Ok(worker) = worker::Node::start(options) else {
@@ -151,30 +171,6 @@ pub unsafe extern "C" fn gnunet_node_set_dns_servers(
         return INVALID;
     };
     node.0.set_dns_upstreams(upstreams);
-    OK
-}
-
-/// Copy the node status and the first readiness observation.
-///
-/// # Safety
-/// Keep a non-null handle alive and supply a separate writable output slot.
-#[expect(unsafe_code, reason = "Exported C ABI writes one initialized snapshot")]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gnunet_node_snapshot(
-    node: *const GnNode,
-    out: *mut GnNodeSnapshot,
-) -> i32 {
-    // SAFETY: a non-null node is an owned live handle supplied by the caller.
-    let Some(node) = (unsafe { node.as_ref() }) else {
-        return INVALID;
-    };
-    if out.is_null() {
-        return INVALID;
-    }
-    // SAFETY: the caller keeps the independent output slot writable.
-    unsafe {
-        out.write(node.0.snapshot());
-    }
     OK
 }
 

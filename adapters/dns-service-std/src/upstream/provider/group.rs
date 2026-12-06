@@ -7,7 +7,6 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::Instant;
-use zeroize::Zeroizing;
 
 impl Provider {
     fn peer_failure(
@@ -120,7 +119,6 @@ impl Provider {
                     }
                 };
                 let (bytes, _end, error) = received.into_parts();
-                let bytes = Zeroizing::new(bytes);
                 peer.error = error;
                 if bytes.is_empty() && peer.error.is_some() {
                     let error = peer.error.take().ok_or(Error::Conflict)?;
